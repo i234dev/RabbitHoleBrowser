@@ -582,7 +582,9 @@ impl Worker {
         if due > now + if woken { 30.0 } else { 0.5 } {
             return;
         }
+        let t = Instant::now();
         let out = self.engine.tick(page);
+        trace_time("tick", t);
         self.apply_outcome(out);
     }
 
@@ -648,7 +650,9 @@ impl Worker {
             // "Update the rendering": observers see this frame's layout and
             // what their callbacks change is in the frame painted now.
             if let Some(page) = self.page.as_mut() {
+                let t = Instant::now();
                 let out = self.engine.update_rendering(page);
+                trace_time("update-rendering", t);
                 self.apply_outcome(out);
             }
             if self.page.is_some() {
@@ -1439,9 +1443,16 @@ impl Worker {
         let (seq, runs, old, content, origin) = (a.seq, a.runs.clone(), a.props.clone(), a.content, (p.covered.x, p.covered.y));
         let s = self.view.scale;
         let Some(page) = self.page.as_mut() else { return self.no_follow("no page") };
+        let t = Instant::now();
         self.engine.flush_display_list(page);
+        trace_time("flush-display-list", t);
+        let t = Instant::now();
         self.engine.present(page);
-        if page.scroll_anchored || content != (page.content_width(), page.content_height()) || !self.engine.only_animation_changed(page) {
+        trace_time("present", t);
+        let t = Instant::now();
+        let same = !page.scroll_anchored && content == (page.content_width(), page.content_height()) && self.engine.only_animation_changed(page);
+        trace_time("compare", t);
+        if !same {
             return self.no_follow("more than the animation changed");
         }
         let mut props = old.clone();
@@ -2741,6 +2752,30 @@ fn canvas_below(cv: &Canvas, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32
 fn no_page_layers() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("RH_NO_PAGE_LAYERS").is_some())
+}
+
+/// Per-second totals of the content path while the compositor traces
+/// (`RH_GPU_TRACE`): calls, total and mean milliseconds of each step.
+fn trace_time(key: &'static str, since: Instant) {
+    use std::sync::Mutex;
+    if !super::super::gpu::trace_enabled() {
+        return;
+    }
+    static ACC: Mutex<(Option<Instant>, Vec<(&'static str, f64, u64)>)> = Mutex::new((None, Vec::new()));
+    let Ok(mut acc) = ACC.lock() else { return };
+    let ms = since.elapsed().as_secs_f64() * 1000.0;
+    match acc.1.iter_mut().find(|e| e.0 == key) {
+        Some(e) => { e.1 += ms; e.2 += 1; }
+        None => acc.1.push((key, ms, 1)),
+    }
+    let now = Instant::now();
+    let last = *acc.0.get_or_insert(now);
+    if now.duration_since(last) >= Duration::from_secs(1) {
+        let line: Vec<String> = acc.1.iter().map(|(k, t, n)| format!("{k} n={n} total={t:.1}ms mean={:.3}ms", t / *n as f64)).collect();
+        eprintln!("rh_gpu content-time/s: {}", line.join(" | "));
+        acc.1.clear();
+        acc.0 = Some(now);
+    }
 }
 
 fn debug_time(what: &str, since: Instant) {
