@@ -48,6 +48,12 @@ need a paired Speedometer A/B run with no loss beyond 1 %. Results are recorded
 in dated files under [docs/benchmarks](docs/benchmarks) with the corpus
 revision, the machine and the conditions.
 
+Some of it is subjective. The experience of using a browser every day is hard
+to measure with test suites. So I dogfood it: I try to use RabbitHole as my
+everyday browser on desktop and Android. When a page does not work, an "Open in
+default browser" option sends it to the system browser and I keep going, and
+the failure becomes a bug to fix.
+
 This approach has real risks. Code can overfit to the tests, passing a WPT case
 without implementing the feature in general. Code can grow that nobody fully
 understands. Claims can be inflated. The mitigations are these: the suites are
