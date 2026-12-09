@@ -492,8 +492,10 @@ impl MseInner {
 }
 
 /// Is this MIME type (with codecs) supported by `MediaSource.isTypeSupported`?
-/// Video codecs are demuxed (their frames buffered) even when we cannot
-/// decode the picture yet: the audio plays and the video shows the poster.
+/// Video codecs are accepted only when `video::advertise_codec` allows them:
+/// H.264 needs a platform decoder (otherwise it is refused, and sites fall
+/// back to another codec). A track already selected without a decoder is
+/// still demuxed: the audio plays and the video shows the poster.
 pub fn is_type_supported(mime: &str) -> bool {
     let (base, codecs) = split_mime(mime);
     let audio_codecs: &[&str] = match base.as_str() {

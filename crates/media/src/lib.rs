@@ -13,6 +13,8 @@ pub mod player;
 pub mod source;
 pub mod video;
 pub mod video_stats;
+#[cfg(target_os = "android")]
+mod android_codec;
 #[cfg(windows)]
 mod mf;
 pub mod wav;

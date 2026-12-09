@@ -107,7 +107,7 @@ fn autoplay_policy_seek_and_errors() {
     assert!(out.contains("rejected:NotAllowedError"), "{out}");
     assert!(out.contains("error:4:3"), "{out}");
     // H.264 plays where a decoder is available and advertised (Media
-    // Foundation on Windows).
+    // Foundation on Windows, AMediaCodec on Android).
     let avc = if rabbithole_media::video::can_decode_video("h264") && rabbithole_media::video::advertise_codec("h264") { "probably" } else { "" };
     assert!(out.ends_with(&format!("|probably,probably,{avc},probably,,true,true,false'")), "{out}");
     run(&mut env, &mut host, "a.currentTime = 1.5; log.push('set:' + a.seeking + ':' + a.readyState);");
@@ -251,5 +251,11 @@ fn video_falls_back_from_undecodable_source() {
         "#
     ));
     let out = pump(&mut env, &mut host, 30.0, "log.some(e => e.startsWith('meta') || e === 'error')", "log.join(',') + '|' + v.canPlayType('video/mp4; codecs=\"avc1.42E01E\"') + '|' + v.canPlayType('video/webm; codecs=\"vp9\"')");
-    assert_eq!(out.trim_matches('\''), "source-error,meta:data:video/webm||probably", "{out}");
+    if rabbithole_media::video::can_decode_video("h264") {
+        // With a decoder the H.264 source is picked, and the royalty-free
+        // codecs are hidden from source selection.
+        assert_eq!(out.trim_matches('\''), "meta:data:video/mp4|probably|", "{out}");
+    } else {
+        assert_eq!(out.trim_matches('\''), "source-error,meta:data:video/webm||probably", "{out}");
+    }
 }

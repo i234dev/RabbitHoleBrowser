@@ -161,3 +161,16 @@ fn h264_bitstream_helpers() {
     assert_eq!(&types[..2], &[7, 8]);
     assert!(types.contains(&5));
 }
+
+#[test]
+fn h264_sps_dimensions_match_the_fixtures() {
+    use rabbithole_media::video::{avcc_parameter_sets, h264_sps_dimensions};
+    for (name, codec, size) in [("green-h264-frag.mp4", "avc1.42c00a", (64, 48)), ("blue-h264-bframes-frag.mp4", "avc1.64000a", (66, 42))] {
+        let mut sb = SourceBufferState::new(&format!("video/mp4; codecs=\"{codec}\"")).unwrap();
+        sb.append(&fixture(name)).unwrap();
+        let ps = avcc_parameter_sets(&sb.tracks[0].info.codec_private);
+        assert_eq!(h264_sps_dimensions(&ps[0]), Some(size), "{name}");
+    }
+    assert_eq!(h264_sps_dimensions(&[0x67, 0x42]), None);
+    assert_eq!(h264_sps_dimensions(&[0x68, 0xcb, 0x83, 0xcb, 0x20]), None);
+}

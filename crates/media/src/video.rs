@@ -34,7 +34,8 @@ impl std::fmt::Debug for VideoFrame {
 
 /// Can this build decode the picture of `codec` ("av1", "vp9", "h264")?
 /// AV1 (rav1d) and VP9 (rusty_vp9) everywhere; H.264 through the
-/// operating system's decoder (Media Foundation on Windows).
+/// operating system's decoder (Media Foundation on Windows, the NDK
+/// `AMediaCodec` on Android).
 pub fn can_decode_video(codec: &str) -> bool {
     match codec {
         "av1" | "vp9" => true,
@@ -43,32 +44,39 @@ pub fn can_decode_video(codec: &str) -> bool {
     }
 }
 
+/// Is a platform H.264 decoder usable? (Probed once per process.)
 #[cfg(windows)]
 fn h264_available() -> bool {
     crate::mf::h264_available()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+fn h264_available() -> bool {
+    crate::android_codec::h264_available()
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
 fn h264_available() -> bool {
     false
 }
 
 /// Filter codec advertisements during source selection. This leaves actual
 /// decoder availability intact for a file or track already selected.
+/// `RH_VIDEO_CODECS=all` keeps VP8 / VP9 / AV1 advertised next to H.264.
 pub fn advertise_codec(codec: &str) -> bool {
-    #[cfg(windows)]
     if matches!(codec, "h264" | "vp8" | "vp9" | "av1") {
         use std::sync::OnceLock;
         static ALL: OnceLock<bool> = OnceLock::new();
         let all = *ALL.get_or_init(|| std::env::var("RH_VIDEO_CODECS").as_deref() == Ok("all"));
-        return windows_advertises(codec, h264_available(), all);
+        return advertises(codec, h264_available(), all);
     }
-    let _ = codec;
     true
 }
 
-#[cfg(any(windows, test))]
-fn windows_advertises(codec: &str, h264_available: bool, allow_all: bool) -> bool {
+/// H.264 is advertised only where a decoder exists; the royalty-free
+/// codecs are hidden for source selection when H.264 is available, so
+/// sites pick the hardware-decoded stream.
+fn advertises(codec: &str, h264_available: bool, allow_all: bool) -> bool {
     match codec {
         "h264" => h264_available,
         "vp8" | "vp9" | "av1" => allow_all || !h264_available,
@@ -78,15 +86,16 @@ fn windows_advertises(codec: &str, h264_available: bool, allow_all: bool) -> boo
 
 #[cfg(test)]
 #[test]
-fn windows_codec_advertisements_follow_decoder_availability() {
+fn codec_advertisements_follow_decoder_availability() {
     for codec in ["vp8", "vp9", "av1"] {
-        assert!(!windows_advertises(codec, true, false));
-        assert!(windows_advertises(codec, false, false));
-        assert!(windows_advertises(codec, true, true));
+        assert!(!advertises(codec, true, false));
+        assert!(advertises(codec, false, false));
+        assert!(advertises(codec, true, true));
     }
-    assert!(windows_advertises("h264", true, false));
-    assert!(!windows_advertises("h264", false, true));
-    assert!(windows_advertises("opus", true, false));
+    assert!(advertises("h264", true, false));
+    assert!(!advertises("h264", false, false));
+    assert!(!advertises("h264", false, true));
+    assert!(advertises("opus", true, false));
 }
 
 /// A streaming video decoder: one coded frame (access unit) in, the
@@ -116,6 +125,8 @@ pub fn new_decoder(codec: &str, config: &[u8]) -> Option<Box<dyn VideoDecoder>> 
         "vp9" => Some(Box::new(Vp9Decoder { dec: rusty_vp9::Vp9Decoder::new() })),
         #[cfg(windows)]
         "h264" => crate::mf::MfH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
+        #[cfg(target_os = "android")]
+        "h264" => crate::android_codec::AndroidH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         _ => {
             let _ = config;
             None
@@ -273,6 +284,123 @@ pub fn avcc_parameter_sets(avcc: &[u8]) -> Vec<Vec<u8>> {
         p += n;
     }
     out
+}
+
+/// Coded size of an H.264 SPS NAL unit (header byte included) as the
+/// visible picture: macroblock size minus frame cropping.
+pub fn h264_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
+    struct Bits {
+        d: Vec<u8>,
+        pos: usize,
+    }
+    impl Bits {
+        fn bit(&mut self) -> Option<u32> {
+            let b = *self.d.get(self.pos / 8)?;
+            let v = (b >> (7 - self.pos % 8)) & 1;
+            self.pos += 1;
+            Some(v as u32)
+        }
+        fn bits(&mut self, n: u32) -> Option<u32> {
+            let mut v = 0;
+            for _ in 0..n {
+                v = (v << 1) | self.bit()?;
+            }
+            Some(v)
+        }
+        fn ue(&mut self) -> Option<u32> {
+            let mut zeros = 0;
+            while self.bit()? == 0 {
+                zeros += 1;
+                if zeros > 31 {
+                    return None;
+                }
+            }
+            Some(((1u64 << zeros) - 1 + self.bits(zeros)? as u64) as u32)
+        }
+        fn se(&mut self) -> Option<i32> {
+            let k = self.ue()?;
+            Some(if k & 1 == 1 { k.div_ceil(2) as i32 } else { -((k / 2) as i32) })
+        }
+    }
+    if sps.first().map(|h| h & 0x1f) != Some(7) || sps.len() < 5 {
+        return None;
+    }
+    // Remove emulation-prevention bytes (00 00 03 -> 00 00).
+    let mut rbsp = Vec::with_capacity(sps.len());
+    let mut zeros = 0;
+    for &b in &sps[1..] {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        rbsp.push(b);
+    }
+    let mut r = Bits { d: rbsp, pos: 0 };
+    let profile = r.bits(8)?;
+    r.bits(16)?; // constraint flags + level_idc
+    r.ue()?; // seq_parameter_set_id
+    let mut chroma = 1;
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+        chroma = r.ue()?;
+        if chroma == 3 {
+            r.bit()?; // separate_colour_plane_flag
+        }
+        r.ue()?; // bit_depth_luma_minus8
+        r.ue()?; // bit_depth_chroma_minus8
+        r.bit()?; // qpprime_y_zero_transform_bypass_flag
+        if r.bit()? == 1 {
+            for i in 0..if chroma != 3 { 8 } else { 12 } {
+                if r.bit()? == 1 {
+                    let (mut last, mut next) = (8i32, 8i32);
+                    for _ in 0..if i < 6 { 16 } else { 64 } {
+                        if next != 0 {
+                            next = (last + r.se()? + 256) % 256;
+                        }
+                        if next != 0 {
+                            last = next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r.ue()?; // log2_max_frame_num_minus4
+    match r.ue()? {
+        0 => {
+            r.ue()?;
+        }
+        1 => {
+            r.bit()?;
+            r.se()?;
+            r.se()?;
+            for _ in 0..r.ue()?.min(255) {
+                r.se()?;
+            }
+        }
+        _ => {}
+    }
+    r.ue()?; // max_num_ref_frames
+    r.bit()?; // gaps_in_frame_num_value_allowed_flag
+    let width_mbs = r.ue()?.checked_add(1)?;
+    let height_units = r.ue()?.checked_add(1)?;
+    let frame_mbs_only = r.bit()?;
+    if frame_mbs_only == 0 {
+        r.bit()?; // mb_adaptive_frame_field_flag
+    }
+    r.bit()?; // direct_8x8_inference_flag
+    let (mut left, mut right, mut top, mut bottom) = (0, 0, 0, 0);
+    if r.bit()? == 1 {
+        left = r.ue()?;
+        right = r.ue()?;
+        top = r.ue()?;
+        bottom = r.ue()?;
+    }
+    let crop_x = if chroma == 0 || chroma == 3 { 1 } else { 2 };
+    let crop_y = (2 - frame_mbs_only) * if chroma == 1 { 2 } else { 1 };
+    let w = (width_mbs * 16).checked_sub(crop_x * (left + right))?;
+    let h = ((2 - frame_mbs_only) * height_units * 16).checked_sub(crop_y * (top + bottom))?;
+    (w > 0 && h > 0 && w <= 16384 && h <= 16384).then_some((w, h))
 }
 
 /// An access unit as an Annex B byte stream, with the avcC parameter sets
