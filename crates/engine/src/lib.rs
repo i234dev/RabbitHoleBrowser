@@ -9,6 +9,7 @@
 
 pub mod animations;
 pub mod consent;
+mod cosmetic;
 pub mod diff;
 mod editing;
 pub mod forms;
@@ -20,6 +21,7 @@ pub mod images;
 pub mod incremental;
 pub mod keyscroll;
 pub mod pointer;
+pub mod reader;
 mod resources;
 mod svg_filters;
 mod present;
@@ -1460,6 +1462,15 @@ impl Loader {
         (n, bytes, un, unb)
     }
 
+    /// Forget every cached image and failed fetch (pages keep the ones
+    /// they hold). Used when the blocking rules change, so a request
+    /// blocked earlier is made again, and a cached one is blocked.
+    pub fn clear_image_cache(&self) {
+        let mut caches = self.caches.lock().unwrap();
+        caches.images.clear();
+        caches.image_age.clear();
+    }
+
     /// Drop every cached image no live page holds (all of them with
     /// `force`; otherwise not those fetched moments ago, which a loading
     /// page is about to pick up). Returns bytes freed.
@@ -1940,6 +1951,14 @@ pub struct Page {
     pub script: ScriptState,
     /// Hash of the document's stylesheet sources (to detect changes).
     pub sheet_signature: u64,
+    /// Collect the sheets once more at the next flush (the cosmetic filter
+    /// sheet depends on the classes and ids present after scripts ran: set
+    /// when the `load` event fires).
+    pub cosmetic_rescan: bool,
+    /// The ad blocker's element-hiding sheet, computed when the page is
+    /// built and again at the `load` event (never on other sheet
+    /// collections, which append this cached copy).
+    pub cosmetic_sheet: Option<Stylesheet>,
     /// Scroll position requested by scripts (consumed by the UI).
     pub requested_scroll: Option<(f32, f32)>,
     /// A layout moved `page_scroll` to keep the scroll anchor in place
@@ -2371,6 +2390,8 @@ impl Engine {
             scroll_anchor: None,
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
+            cosmetic_rescan: false,
+            cosmetic_sheet: None,
             image_state: images::ImageState::default(),
             resources: Default::default(),
             svg_filters: Default::default(),
@@ -2416,6 +2437,12 @@ impl Engine {
             if let Some(script) = page.scripts.iter().find(|script| script.runs_during_parse()) {
                 page.frames.begin_parser_lazy_frames(&page.doc, script.node);
             }
+        }
+        // Element hiding (computed once here, once at `load`).
+        let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
+        page.cosmetic_sheet = self.loader.cosmetic_sheet(&page.doc, Some(&origin));
+        if let Some(sheet) = page.cosmetic_sheet.clone() {
+            page.sheets.push(sheet);
         }
         self.restyle(&mut page);
         page

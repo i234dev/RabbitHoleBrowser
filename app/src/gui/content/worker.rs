@@ -262,6 +262,10 @@ struct Worker {
     inner_scroll_target: bool,
     inner_scroll_key: Option<(Option<NodeId>, u64)>,
     sent_title: String,
+    /// Value of the loader's blocked-request counter at the last navigation.
+    blocked_base: u64,
+    /// Was the full filter engine ready at the last top-level navigation?
+    blocker_ready: bool,
     sent_favicon: usize,
     /// Handles the cookie-consent dialog of the current page.
     consent: Option<ConsentDriver>,
@@ -275,6 +279,8 @@ impl Worker {
         let mut engine = if config.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.window_context = config.window_context.as_ref().map(|binding| binding.context());
         engine.loader = config.loader.clone();
+        // A counter of its own: the menu shows what this tab blocked.
+        engine.loader.fetcher.blocked_requests = Arc::new(AtomicU64::new(0));
         // Progressive loading: paint before images and scripts arrive.
         engine.loader.prefetch_images = false;
         engine.loader.defer_scripts = true;
@@ -329,6 +335,8 @@ impl Worker {
             inner_scroll_target: false,
             inner_scroll_key: None,
             sent_title: String::new(),
+            blocked_base: 0,
+            blocker_ready: false,
             sent_favicon: 0,
             consent: None,
             consent_recent: Vec::new(),
@@ -601,7 +609,7 @@ impl Worker {
             self.send(FromContent::Console(lines));
         }
         let inner_scroll_target = self.inner_scroll_target;
-        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus, has_selection: self.has_selection(), wheel_listeners, wheel_blocking, inner_scroll_target };
+        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus, has_selection: self.has_selection(), wheel_listeners, wheel_blocking, inner_scroll_target, blocked: self.blocked_here() };
         if state != self.sent_state {
             self.sent_state = state;
             self.send(FromContent::State(state));
@@ -765,6 +773,12 @@ impl Worker {
                     self.after_script_activity();
                 }
             }
+            ToContent::ShortcutLinks => {
+                if let Some(page) = self.page.as_ref() {
+                    let links = crate::gui::shortcut::scan_page(page);
+                    self.send(FromContent::ShortcutLinks(links));
+                }
+            }
             ToContent::ShowText => {
                 let (u, t) = self.page.as_ref().map(|p| (p.url.to_string(), p.text())).unwrap_or_default();
                 let html = pages::text_page(&u, &t);
@@ -774,6 +788,7 @@ impl Worker {
                 self.pending = None;
                 self.show_html(&html, crate::gui::about_page("text"), true);
             }
+            ToContent::ShowReader { source, push_history } => self.show_reader(source, push_history),
             ToContent::Settings(s) => self.apply_settings(s),
             ToContent::PrintPdf(path) => self.print_pdf(path),
             ToContent::InspectTree => self.send_dom_tree(),
@@ -809,10 +824,18 @@ impl Worker {
         self.engine.scripting = s.javascript;
         self.engine.loader.load_scripts = s.javascript;
         self.engine.loader.load_images = s.images;
-        self.engine.loader.fetcher.block_trackers = s.block_trackers;
         self.engine.loader.fetcher.accept_language = s.accept_language.clone();
         let policy_changed = s.consent != self.config.settings.consent;
         self.config.settings = s;
+        let current = self.page.as_ref().map(|p| p.url.clone()).or_else(|| self.pending.as_ref().map(|(u, _)| u.clone()));
+        match current {
+            Some(url) => {
+                let base = self.blocked_base;
+                self.set_blocking_for(&url);
+                self.blocked_base = base;
+            }
+            None => self.engine.loader.fetcher.block_trackers = self.config.settings.block_trackers,
+        }
         if policy_changed {
             // A new mode applies to the page on screen right away.
             let choice = self.page.as_ref().and_then(|p| self.consent_choice(p));
@@ -911,7 +934,30 @@ impl Worker {
 
     // ---------------------------------------------------------- navigation
 
+    /// Requests blocked in this tab since its last top-level navigation.
+    fn blocked_here(&self) -> u64 {
+        self.engine.loader.fetcher.blocked_requests.load(Ordering::Relaxed).saturating_sub(self.blocked_base)
+    }
+
+    /// Blocking follows the top-level site: the loader (and so every
+    /// subresource, frame and cosmetic filter of the document) is set up
+    /// before the document request. Called for each top-level navigation.
+    fn set_blocking_for(&mut self, url: &Url) {
+        let s = &self.config.settings;
+        let blocking = crate::profile::blocking_for(s.block_trackers, &s.adblock_allowed, url);
+        // Images fetched under other rules (the other blocking state, or the
+        // start-up fallback list) must not be reused by this page.
+        let ready = rabbithole_engine::net::blocker::engine_ready();
+        if self.engine.loader.fetcher.block_trackers != blocking || self.blocker_ready != ready {
+            self.engine.loader.clear_image_cache();
+        }
+        self.blocker_ready = ready;
+        self.engine.loader.fetcher.block_trackers = blocking;
+        self.blocked_base = self.engine.loader.fetcher.blocked_requests.load(Ordering::Relaxed);
+    }
+
     fn navigate(&mut self, request: Request, push_history: bool) {
+        self.set_blocking_for(&request.url);
         // Tell the old page it is going away.
         if let Some(page) = self.page.as_mut() {
             if page.has_scripts() {
@@ -1221,6 +1267,24 @@ impl Worker {
         }
         let ev = crate::autocookies::ConsentEvent { host, url: page.url.to_string(), outcome: r.outcome, choice, button: r.button, vendor: r.vendor, in_frame: r.in_frame, steps: r.steps };
         self.send(FromContent::Consent(ev));
+    }
+
+    /// Reader view of `source` (see `gui::reader_page`): extracted from the
+    /// page when it is the original document, from the cache on reloads;
+    /// without either, the original page is loaded instead.
+    fn show_reader(&mut self, source: Url, push_history: bool) {
+        use crate::gui::reader_page as rp;
+        let html = match rp::resolve(self.page.as_ref(), &source) {
+            rp::Reader::Article(a) => rp::article_html(&a, &source),
+            rp::Reader::Unavailable => rp::unavailable_html(&source),
+            rp::Reader::Missing => return self.navigate(Request::get(source), push_history),
+        };
+        let Some(address) = Url::parse(&rp::address(&source)) else { return };
+        self.generation += 1;
+        self.service_worker_navigation = None;
+        self.navigation_client = None;
+        self.pending = None;
+        self.show_html(&html, address, push_history);
     }
 
     fn update_title(&mut self) {

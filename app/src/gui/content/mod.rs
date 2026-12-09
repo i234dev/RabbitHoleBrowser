@@ -62,6 +62,8 @@ pub struct ContentSettings {
     pub javascript: bool,
     pub images: bool,
     pub block_trackers: bool,
+    /// Sites where blocking is off (registrable domains).
+    pub adblock_allowed: std::collections::BTreeSet<String>,
     /// `Accept-Language` header.
     pub accept_language: String,
     /// Where downloads go.
@@ -78,6 +80,7 @@ impl ContentSettings {
             javascript,
             images,
             block_trackers,
+            adblock_allowed: Default::default(),
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             download_dir: std::env::temp_dir(),
             ask_download: false,
@@ -182,6 +185,10 @@ pub enum ToContent {
     JavascriptUrl(Url),
     /// Show the page's readable text (about:text).
     ShowText,
+    /// Read the manifest and icon links ("Add to home screen").
+    ShortcutLinks,
+    /// Show the reader view (about:reader?url=source) of the page at `source`.
+    ShowReader { source: Url, push_history: bool },
     Settings(ContentSettings),
     /// Render the page to a PDF file.
     PrintPdf(PathBuf),
@@ -218,6 +225,8 @@ pub struct PageState {
     /// Keyboard scrolling would start in an inner scroll container (the
     /// last pressed element is inside one): scroll keys go to the page.
     pub inner_scroll_target: bool,
+    /// Requests the blocker refused in this tab since its last navigation.
+    pub blocked: u64,
 }
 
 /// Messages from a content thread to the UI thread.
@@ -278,6 +287,8 @@ pub enum FromContent {
     /// The content thread died from a Rust panic (message and location);
     /// it no longer answers, the UI shows a crash page in a new one.
     Crashed(String),
+    /// Answer to `ToContent::ShortcutLinks`.
+    ShortcutLinks(crate::gui::shortcut::PageLinks),
 }
 
 /// Callback receiving a tab's messages: (tab id, epoch, message). Called

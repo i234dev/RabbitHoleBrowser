@@ -21,6 +21,29 @@ pub fn is_dark() -> bool {
     DARK.load(Ordering::Relaxed)
 }
 
+
+/// Phone-width layout shared by both themes: no fixed widths, stacked
+/// rows and touch-sized (about 44 px) links and buttons.
+const STYLE_MOBILE: &str = "@media (max-width:700px){
+header{padding:14px 16px}
+main{padding:12px}
+h2{margin:18px 0 6px 0}
+li{padding:10px 12px;overflow-wrap:anywhere}
+li .u{display:block;margin:2px 0 0 0}
+input[type=text],input[type=search]{width:100%!important;box-sizing:border-box;font-size:16px;padding:10px;margin:4px 0}
+select{font-size:16px;padding:10px;max-width:100%}
+button,input[type=submit]{font-size:16px;padding:11px 18px;margin:4px 0}
+.actions{float:none;display:block;margin:0 0 6px 0}
+.actions a{display:inline-block;padding:12px 14px 12px 0;margin:0;font-size:15px}
+.toggle{display:inline-block;padding:12px 16px;margin:4px 8px 4px 0;font-size:14px;border-radius:20px}
+li a{padding:6px 0}
+td{display:block;width:auto;padding:8px 4px}
+td.k{width:auto}
+.card{padding:6px 10px}
+.err{margin:24px auto}
+.err .btn,.err .btn2{padding:14px 18px}
+}";
+
 const STYLE_LIGHT: &str = "<style>
 body{font-family:sans-serif;margin:0;background:#f8f9fa;color:#202124}
 header{background:#1f1b2e;color:#f4efe6;padding:18px 32px;border-bottom:4px solid #e0a84a}
@@ -55,7 +78,7 @@ button,input[type=submit]{padding:5px 12px;border:1px solid #c4c7cc;border-radiu
 .err .btn2{display:inline-block;color:#1a73e8;padding:8px 6px}
 .err details,.err .details{margin-top:24px;color:#5f6368;font-size:13px}
 .err code{background:#eceff1;padding:1px 4px;border-radius:3px}
-</style>";
+";
 
 const STYLE_DARK: &str = "<style>
 body{font-family:sans-serif;margin:0;background:#1e1f22;color:#e8eaed}
@@ -91,15 +114,11 @@ button,input[type=submit]{padding:5px 12px;border:1px solid #5f6368;border-radiu
 .err .btn2{display:inline-block;color:#8ab4f8;padding:8px 6px}
 .err details,.err .details{margin-top:24px;color:#9aa0a6;font-size:13px}
 .err code{background:#303134;padding:1px 4px;border-radius:3px}
-</style>";
+";
 
 /// The stylesheet for the current theme.
-pub fn style() -> &'static str {
-    if is_dark() {
-        STYLE_DARK
-    } else {
-        STYLE_LIGHT
-    }
+pub fn style() -> String {
+    format!("{}{}</style>", if is_dark() { STYLE_DARK } else { STYLE_LIGHT }, STYLE_MOBILE)
 }
 
 pub fn escape(s: &str) -> String {
@@ -107,7 +126,7 @@ pub fn escape(s: &str) -> String {
 }
 
 fn shell(title: &str, body: &str) -> String {
-    format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title>{}</head><body><header><h1>{}</h1></header><main>{body}</main></body></html>", escape(title), style(), escape(title))
+    format!("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title>{}</head><body><header><h1>{}</h1></header><main>{body}</main></body></html>", escape(title), style(), escape(title))
 }
 
 /// Parse `a=1&b=2` (form encoding: `+` is a space).
@@ -186,13 +205,14 @@ pub fn bookmarks_page(bookmarks: &Bookmarks, edit: Option<&str>, bar_shown: bool
         body.push_str(&format!("<div class=\"card\">{}</div>", escape(n)));
     }
     body.push_str(&format!(
-        "<p class=\"muted\">{} bookmarks. Ctrl+D bookmarks the current page. <a class=\"toggle\" href=\"rabbithole://settings/set?key=show_bookmarks_bar&amp;value={}&amp;back=bookmarks\">{} bookmarks bar</a> <a class=\"toggle\" href=\"rabbithole://bookmark/export\">Export to HTML</a></p>",
+        "<p class=\"muted\">{} bookmarks. {} <a class=\"toggle\" href=\"rabbithole://settings/set?key=show_bookmarks_bar&amp;value={}&amp;back=bookmarks\">{} bookmarks bar</a> <a class=\"toggle\" href=\"rabbithole://bookmark/export\">Export to HTML</a></p>",
         bookmarks.items.len(),
+        if cfg!(target_os = "android") { "Tap the star in the address bar to bookmark a page." } else { "Ctrl+D bookmarks the current page." },
         if bar_shown { 0 } else { 1 },
         if bar_shown { "Hide" } else { "Show" }
     ));
     if bookmarks.items.is_empty() {
-        body.push_str("<div class=\"empty\">No bookmarks yet. Press Ctrl+D on a page to bookmark it.</div>");
+        body.push_str("<div class=\"empty\">No bookmarks yet. Bookmark a page with the star in the address bar (Ctrl+D on desktop).</div>");
     }
     let mut folders: Vec<&str> = vec![""];
     folders.extend(bookmarks.folders());
@@ -257,10 +277,10 @@ pub struct DownloadRow {
 
 pub fn downloads_page(rows: &[DownloadRow], dir: &str, ask: bool) -> String {
     let mut body = format!(
-        "<p class=\"muted\">Saving to <code>{}</code> <a class=\"toggle\" href=\"rabbithole://download/open-folder\">Open folder</a> <a class=\"toggle\" href=\"rabbithole://settings/set?key=ask_download&amp;value={}&amp;back=downloads\">{}</a>{}</p>",
+        "<p class=\"muted\">Saving to <code>{}</code> <a class=\"toggle\" href=\"rabbithole://download/open-folder\">Open folder</a> {}{}</p>",
         escape(dir),
-        if ask { 0 } else { 1 },
-        if ask { "Ask where to save: on" } else { "Ask where to save: off" },
+        // Android always saves to the public Downloads folder: no prompt.
+        if cfg!(target_os = "android") { String::new() } else { format!("<a class=\"toggle\" href=\"rabbithole://settings/set?key=ask_download&amp;value={}&amp;back=downloads\">{}</a>", if ask { 0 } else { 1 }, if ask { "Ask where to save: on" } else { "Ask where to save: off" }) },
         if rows.iter().any(|r| !r.active && !r.paused) { " <a class=\"toggle\" href=\"rabbithole://download/clear\">Clear finished</a>" } else { "" }
     );
     if rows.is_empty() {
@@ -351,8 +371,56 @@ fn select_row(label: &str, key: &str, options: &[(&str, &str)], current: &str) -
     )
 }
 
+/// What the settings page shows about the ad and tracker blocker.
+#[derive(Debug, Clone, Default)]
+pub struct AdblockSection {
+    pub lists: Vec<rabbithole_engine::net::blocker::ListInfo>,
+    /// Sites where blocking is off.
+    pub sites: Vec<String>,
+    pub updating: bool,
+    pub private: bool,
+}
+
+fn adblock_section_html(a: &AdblockSection) -> String {
+    let mut out = String::from("<h2>Filter lists</h2><div class=\"card\"><table>");
+    for l in &a.lists {
+        let rules = l.rules.map(|n| format!("{n} rules")).unwrap_or_else(|| "rules loading…".into());
+        out.push_str(&format!(
+            "<tr><td class=\"k\">{}</td><td>version {} &middot; {} &middot; {}</td></tr>",
+            escape(l.name),
+            escape(&l.version),
+            escape(&l.source),
+            escape(&rules)
+        ));
+    }
+    let button = if a.private {
+        "<span class=\"muted\">Not available in private windows</span>".to_string()
+    } else if a.updating {
+        "<span class=\"muted\">Updating…</span>".to_string()
+    } else {
+        "<a class=\"toggle\" href=\"rabbithole://adblock/update\">Update lists now</a>".to_string()
+    };
+    out.push_str(&format!("<tr><td class=\"k\">Update<br><span class=\"muted\" style=\"font-size:12px\">Downloads EasyList and EasyPrivacy from easylist.to</span></td><td>{button}</td></tr>"));
+    out.push_str("</table></div>");
+    out.push_str("<h2>Sites where ads and trackers are allowed</h2>");
+    if a.sites.is_empty() {
+        out.push_str("<div class=\"empty\">None. Use the main menu entry “Ads &amp; trackers” on a page to allow one.</div>");
+    } else {
+        out.push_str("<ul>");
+        for site in &a.sites {
+            out.push_str(&format!(
+                "<li><span class=\"actions\"><a href=\"rabbithole://adblock/remove?{}\">remove</a></span><b>{}</b></li>",
+                escape(&percent_encode(site)),
+                escape(site)
+            ));
+        }
+        out.push_str("</ul>");
+    }
+    out
+}
+
 /// `about:settings`
-pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &str, notice: Option<&str>, private: bool) -> String {
+pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &str, notice: Option<&str>, private: bool, adblock: &AdblockSection) -> String {
     let mut body = String::new();
     if let Some(n) = notice {
         body.push_str(&format!("<div class=\"card\">{}</div>", escape(n)));
@@ -394,6 +462,8 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     body.push_str("<tr><td class=\"k\">Handled cookie dialogs</td><td><a class=\"toggle\" href=\"about:autocookies\">Log and per-site rules</a></td></tr>");
     body.push_str("<tr><td class=\"k\">Clear browsing data</td><td><a class=\"toggle\" href=\"rabbithole://data/clear-history\">History</a><a class=\"toggle\" href=\"rabbithole://data/clear-cookies\">All cookies and site data</a><a class=\"toggle\" href=\"rabbithole://data/clear-cache\">Cache</a></td></tr>");
     body.push_str("</table></div>");
+
+    body.push_str(&adblock_section_html(adblock));
 
     body.push_str("<h2>Downloads</h2><div class=\"card\"><table>");
     let dir_help = format!("Empty: {}", escape(default_download_dir));
@@ -790,7 +860,16 @@ mod tests {
     fn settings_page_has_controls() {
         let s = Settings::default();
         let sites = vec![SiteData { host: "example.com".into(), cookies: 2, zoom: Some(1.5) }];
-        let page = settings_page(&s, &sites, "/home/u/Downloads", None, false);
+        let ad = AdblockSection {
+            lists: vec![rabbithole_engine::net::blocker::ListInfo { name: "easylist", version: "202612090942".into(), source: "bundled".into(), rules: Some(1234), unsupported: Some(5) }],
+            sites: vec!["example.com".into()],
+            updating: false,
+            private: false,
+        };
+        let page = settings_page(&s, &sites, "/home/u/Downloads", None, false, &ad);
+        assert!(page.contains("rabbithole://adblock/update"));
+        assert!(page.contains("rabbithole://adblock/remove?example.com"));
+        assert!(page.contains("202612090942") && page.contains("bundled") && page.contains("1234"));
         assert!(page.contains("rabbithole://settings/set?key=javascript&amp;value=0"));
         assert!(page.contains("<option value=\"duckduckgo\" selected>"));
         assert!(page.contains("rabbithole://data/clear-site?example.com"));

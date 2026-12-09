@@ -14,8 +14,9 @@ Keyboard: `Ctrl+L`/`F6` focus the URL bar, `Enter` navigate, `Esc` cancel,
 `F5`/`Ctrl+R` reload, `Alt+←`/`Alt+→` or `Backspace` history, arrows /
 `PageUp`/`PageDown`/`Space`/`Home`/`End` scroll, `Ctrl+T`/`Ctrl+W` tabs,
 `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+H` history, `Ctrl+J` downloads,
-`Ctrl+Shift+J` JavaScript console, `Ctrl+±` zoom, `F11` fullscreen, `Ctrl+Q`
-quit. Typing something that is not a URL searches DuckDuckGo.
+`Ctrl+Shift+J` JavaScript console, `Ctrl+Shift+X` open in the default
+browser, `Ctrl+±` zoom, `F11` fullscreen, `Ctrl+Q` quit. Typing something
+that is not a URL searches DuckDuckGo.
 
 ## Command line
 

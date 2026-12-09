@@ -1439,6 +1439,7 @@ impl HostEnv for EngineEnv<'_> {
         self.ensure_layout();
         self.page.resources.background = true;
         self.page.script.load_complete = true;
+        self.page.cosmetic_rescan = true;
         if self.page.frame_depth > 0 {
             self.page.script.frame_load_pending = true;
         }
@@ -1953,6 +1954,7 @@ impl Engine {
 
     fn finish_window_load(&self, page: &mut Page) -> ScriptOutcome {
         page.script.load_complete = true;
+        page.cosmetic_rescan = true;
         let Some(mut host) = page.script.host.take() else {
             page.resources.background = true;
             return ScriptOutcome::default();

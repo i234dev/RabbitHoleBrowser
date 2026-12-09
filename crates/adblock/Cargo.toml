@@ -1,0 +1,12 @@
+[package]
+name = "rabbithole-adblock"
+description = "RabbitHole browser engine: EasyList-syntax ad and tracker blocker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Gzip for the bundled filter lists (pure Rust, same backend as rabbithole-net).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

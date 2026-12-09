@@ -100,7 +100,7 @@ fn populate(app: &mut App) {
     }
     app.settings.show_bookmarks_bar = true;
     let area = app.chrome().page_area();
-    let mut page = render_html(&pages::settings_page(&Settings::default(), &[], "/home/user/Downloads", None, false), "about:settings", area.w as u32, area.h as u32);
+    let mut page = render_html(&pages::settings_page(&Settings::default(), &[], "/home/user/Downloads", None, false, &pages::AdblockSection::default()), "about:settings", area.w as u32, area.h as u32);
     app.tabs[2].frame = Some(frame_from(&mut page, area.h * 2.0));
 }
 
@@ -305,7 +305,7 @@ fn about_pages_render() {
     let cases: Vec<(&str, String)> = vec![
         ("about-autocookies.png", pages::autocookies_page(&ac, crate::autocookies::ConsentMode::Reject, "", None, false)),
         ("about-autocookies-search.png", pages::autocookies_page(&ac, crate::autocookies::ConsentMode::Reject, "rechazar", Some("elpais.example: Always reject"), false)),
-        ("about-settings.png", pages::settings_page(&Settings::default(), &sites, "/home/user/Downloads", None, false)),
+        ("about-settings.png", pages::settings_page(&Settings::default(), &sites, "/home/user/Downloads", None, false, &pages::AdblockSection::default())),
         ("about-history.png", pages::history_page(&h, "")),
         ("about-bookmarks.png", pages::bookmarks_page(&b, None, true, None)),
         ("about-downloads.png", pages::downloads_page(&rows, "/home/user/Downloads", false)),
@@ -327,7 +327,7 @@ fn about_pages_render() {
     }
     // Dark variant of the settings page.
     pages::set_dark(true);
-    let html = pages::settings_page(&Settings::default(), &sites, "/home/user/Downloads", None, false);
+    let html = pages::settings_page(&Settings::default(), &sites, "/home/user/Downloads", None, false, &pages::AdblockSection::default());
     pages::set_dark(false);
     let c = render_html(&html, "about:blank", 1000, 760);
     save_png(&c, "about-settings-dark.png");

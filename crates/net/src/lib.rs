@@ -30,6 +30,7 @@ pub mod eventsource;
 mod headers;
 pub mod netlog;
 pub mod robots;
+pub mod blocker;
 
 pub use url::{percent_decode, percent_encode_component, site_of, Url};
 pub use cookies::{Cookie, CookieContext, CookieJar};

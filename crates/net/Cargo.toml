@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 rabbithole-unicode.workspace = true
+rabbithole-adblock.workspace = true
 # Pure-Rust TLS (ring backend, which builds with zig as C compiler).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"

@@ -14,8 +14,17 @@ fn main() {
     let out = args.get(2).map(String::as_str).unwrap_or("shot.png");
     let w: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1200);
     let h: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(900);
-    let t0 = std::time::Instant::now();
     let mut engine = Engine::new();
+    // The ad blocker (network + cosmetic filters) is on as in the browser;
+    // RH_NO_ADBLOCK=1 turns it off. When on, wait for the filter engine so
+    // the page is not loaded with the small fallback list.
+    engine.loader.fetcher.block_trackers = std::env::var("RH_NO_ADBLOCK").is_err();
+    if engine.loader.fetcher.block_trackers {
+        let t = std::time::Instant::now();
+        rabbithole_engine::net::blocker::wait_until_ready();
+        eprintln!("[adblock] engine ready in {:?}", t.elapsed());
+    }
+    let t0 = std::time::Instant::now();
     engine.loader.load_fonts = std::env::var("RH_NO_FONTS").is_err();
     engine.loader.load_images = std::env::var("RH_NO_IMAGES").is_err();
     engine.loader.load_scripts = std::env::var("RH_NO_JS").is_err();
@@ -318,6 +327,14 @@ fn main() {
     engine.render(&page, &mut canvas, 0.0, scroll_y);
     let t3 = std::time::Instant::now();
     image::save_buffer(out, &canvas.to_rgba8(), w, h, image::ExtendedColorType::Rgba8).expect("write png");
+    let rss_kb = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()));
+    eprintln!(
+        "[adblock] enabled={} blocked_requests={} wall={:?} peak_rss_kb={}",
+        engine.loader.fetcher.block_trackers,
+        engine.loader.fetcher.blocked_requests.load(std::sync::atomic::Ordering::Relaxed),
+        t0.elapsed(),
+        rss_kb.map_or("?".to_string(), |v| v.to_string())
+    );
     eprintln!(
         "{} | fonts {:?} load+layout {:?} paint {:?} | {}x{} content {}x{} | {} display items",
         page.title,

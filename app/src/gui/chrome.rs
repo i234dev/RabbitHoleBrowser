@@ -239,13 +239,29 @@ pub enum Action {
     CopySelection,
     SearchSelection,
     ViewText,
+    /// Open the page's reader view (about:reader).
+    ReaderView,
     CopyPageUrl,
+    /// Android: the system share sheet for the current page.
+    SharePage,
+    /// Android: share a link from the context menu.
+    ShareLink(Url),
+    /// Android: open the current page in another browser or app.
+    OpenWith,
+    /// Open the current page in the system's default browser (http/https only).
+    OpenInDefaultBrowser,
+    /// Open a link in the system's default browser (http/https only).
+    OpenLinkInDefaultBrowser(Url),
     SelectOption(NodeId, usize),
     ToggleBookmark,
     ToggleBookmarksBar,
     About,
     ToggleJavaScript,
     ToggleTrackerBlocking,
+    /// Ads and trackers on or off for the current site (reloads the tab).
+    ToggleSiteAds,
+    /// Android: pin the page to the home screen.
+    AddToHomeScreen,
     /// Cycle the cookie-dialog mode (off → reject → accept).
     CycleCookieConsent,
     AutoCookies,
@@ -270,11 +286,13 @@ pub struct MenuItem {
     pub action: Action,
     pub enabled: bool,
     pub separator_before: bool,
+    /// Drawn in the accent colour and bold (the entry to reach for first).
+    pub prominent: bool,
 }
 
 impl MenuItem {
     pub fn new(label: &str, action: Action) -> MenuItem {
-        MenuItem { label: label.into(), shortcut: String::new(), action, enabled: true, separator_before: false }
+        MenuItem { label: label.into(), shortcut: String::new(), action, enabled: true, separator_before: false, prominent: false }
     }
     pub fn key(mut self, shortcut: &str) -> MenuItem {
         self.shortcut = shortcut.into();
@@ -282,6 +300,10 @@ impl MenuItem {
     }
     pub fn disabled(mut self, disabled: bool) -> MenuItem {
         self.enabled = !disabled;
+        self
+    }
+    pub fn prominent(mut self) -> MenuItem {
+        self.prominent = true;
         self
     }
     pub fn sep(mut self) -> MenuItem {
@@ -322,7 +344,9 @@ impl Menu {
         }
         for it in &items {
             let sc = if mobile || it.shortcut.is_empty() { 0.0 } else { fonts.measure(font, UI_FONT * s, &it.shortcut) + 28.0 * s };
-            w = w.max(fonts.measure(font, UI_FONT * s, &it.label) + sc + pad * 2.0);
+            // A prominent label is drawn bold, which is wider.
+            let label = fonts.measure(font, UI_FONT * s, &it.label) * if it.prominent { 1.15 } else { 1.0 };
+            w = w.max(label + sc + pad * 2.0);
         }
         w = w.min(win_w - 8.0 * s).max(40.0 * s);
         let max_visible = (((win_h - 16.0 * s) / item_h).floor() as usize).clamp(1, 24);
@@ -381,7 +405,7 @@ impl Menu {
         }
     }
 
-    pub fn draw(&self, canvas: &mut Canvas, fonts: &FontContext, font: FontId, s: f32) {
+    pub fn draw(&self, canvas: &mut Canvas, fonts: &FontContext, font: FontId, bold: FontId, s: f32) {
         let p = pal();
         let r = self.rect;
         canvas.fill_rounded_rect(Rect::new(r.x + 2.0 * s, r.y + 3.0 * s, r.w, r.h), 6.0 * s, p.shadow);
@@ -398,8 +422,15 @@ impl Menu {
                 canvas.fill_rounded_rect(Rect::new(r.x + 4.0 * s, row.y, r.w - 8.0 * s, row.h), 4.0 * s, p.hover_bg);
             }
             let baseline = row.y + (row.h + m.ascent - m.descent) / 2.0;
-            let color = if it.enabled { p.text } else { p.text_disabled };
-            canvas.draw_text(fonts, font, size, &it.label, r.x + 16.0 * s, baseline, color);
+            let prominent = it.prominent && it.enabled;
+            let color = if prominent {
+                p.accent
+            } else if it.enabled {
+                p.text
+            } else {
+                p.text_disabled
+            };
+            canvas.draw_text(fonts, if prominent { bold } else { font }, size, &it.label, r.x + 16.0 * s, baseline, color);
             if !it.shortcut.is_empty() {
                 let w = fonts.measure(font, size, &it.shortcut);
                 canvas.draw_text(fonts, font, size, &it.shortcut, r.right() - 16.0 * s - w, baseline, p.text_muted);
@@ -433,6 +464,11 @@ pub struct Chrome {
 
 pub const MOBILE_TOP_H: f32 = 52.0;
 pub const MOBILE_BOTTOM_H: f32 = 52.0;
+/// Mobile find bar: row height and the width of its touch buttons.
+pub const MOBILE_FIND_H: f32 = 52.0;
+pub const MOBILE_FIND_BTN: f32 = 44.0;
+/// Width reserved for the "n of m" counter in the mobile find bar.
+pub const MOBILE_FIND_COUNT: f32 = 78.0;
 
 impl Chrome {
     pub fn tab_bar(&self) -> Rect {
@@ -470,7 +506,7 @@ impl Chrome {
     }
 
     pub fn find_bar(&self) -> Rect {
-        let h = if self.find_open { FIND_H * self.s } else { 0.0 };
+        let h = if self.find_open { (if self.mobile { MOBILE_FIND_H } else { FIND_H }) * self.s } else { 0.0 };
         Rect::new(0.0, self.bookmarks_bar().bottom(), self.width, h)
     }
 
@@ -605,14 +641,33 @@ impl Chrome {
     /// The cookie-dialog indicator inside the URL field (right end).
     pub fn consent_icon_rect(&self) -> Rect {
         let f = self.url_field();
-        Rect::new(f.right() - 30.0 * self.s, f.y, 26.0 * self.s, f.h)
+        // On mobile the bookmark star takes the right end of the field.
+        let end = if self.mobile { self.star_rect().x } else { f.right() };
+        Rect::new(end - 30.0 * self.s, f.y, 26.0 * self.s, f.h)
+    }
+
+    /// Mobile: the bookmark star at the right end of the URL field (an
+    /// empty rect on desktop, where it is a toolbar button).
+    pub fn star_rect(&self) -> Rect {
+        if !self.mobile {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
+        let f = self.url_field();
+        let w = 44.0 * self.s;
+        Rect::new(f.right() - w, f.y, w, f.h)
     }
 
     /// The editable text area of the URL field (after the indicator).
     pub fn url_text(&self) -> Rect {
         let f = self.url_field();
         let x = self.security_icon().right() + 2.0 * self.s;
-        let right = if self.consent_icon { self.consent_icon_rect().x - 2.0 * self.s } else { f.right() - 10.0 * self.s };
+        let right = if self.consent_icon {
+            self.consent_icon_rect().x - 2.0 * self.s
+        } else if self.mobile {
+            self.star_rect().x - 2.0 * self.s
+        } else {
+            f.right() - 10.0 * self.s
+        };
         Rect::new(x, f.y, (right - x).max(10.0), f.h)
     }
 
@@ -628,11 +683,24 @@ impl Chrome {
     pub fn find_field(&self) -> Rect {
         let s = self.s;
         let f = self.find_bar();
+        if self.mobile {
+            let x = 8.0 * s;
+            let right = self.find_count_x() - 8.0 * s;
+            return Rect::new(x, f.y + 6.0 * s, (right - x).max(40.0 * s), f.h - 12.0 * s);
+        }
         Rect::new(8.0 * s, f.y + 5.0 * s, 260.0 * s, f.h - 10.0 * s)
     }
 
+    /// Previous (0) and next (1) match buttons.
     pub fn find_button(&self, i: usize) -> Rect {
         let s = self.s;
+        if self.mobile {
+            // Right-aligned: [field][count][prev][next][close].
+            let f = self.find_bar();
+            let w = MOBILE_FIND_BTN * s;
+            let close = self.find_close();
+            return Rect::new(close.x - w * (2.0 - i as f32), f.y, w, f.h);
+        }
         let f = self.find_field();
         Rect::new(f.right() + 8.0 * s + i as f32 * 30.0 * s, f.y, 26.0 * s, f.h)
     }
@@ -640,7 +708,21 @@ impl Chrome {
     pub fn find_close(&self) -> Rect {
         let s = self.s;
         let f = self.find_bar();
+        if self.mobile {
+            let w = MOBILE_FIND_BTN * s;
+            return Rect::new(self.width - w - 4.0 * s, f.y, w, f.h);
+        }
         Rect::new(self.width - 34.0 * s, f.y + 5.0 * s, 26.0 * s, f.h - 10.0 * s)
+    }
+
+    /// Left edge of the "n of m" counter.
+    pub fn find_count_x(&self) -> f32 {
+        let s = self.s;
+        if self.mobile {
+            let w = MOBILE_FIND_BTN * s;
+            return self.find_close().x - 2.0 * w - MOBILE_FIND_COUNT * s;
+        }
+        self.find_button(1).right() + 12.0 * s
     }
 
     /// Text field and buttons of the prompt bar: (field, ok, cancel).
@@ -913,6 +995,49 @@ mod tests {
         assert_eq!(d.devtools_pane().bottom(), bb.y);
         // Desktop never shows Tabs.
         assert_eq!(chrome().button_rect(ToolButton::Tabs).w, 0.0);
+    }
+
+    #[test]
+    fn mobile_star_sits_inside_the_url_field() {
+        let s = 2.625;
+        let c = Chrome { s, width: 1080.0, height: 2000.0, mobile: true, find_open: false, ..chrome() };
+        let (f, star) = (c.url_field(), c.star_rect());
+        assert!(star.w >= 40.0 * s && star.h >= 40.0 * s - 0.01, "{star:?}");
+        assert!(star.x >= f.x && star.right() <= f.right() + 0.01 && star.y >= f.y && star.bottom() <= f.bottom() + 0.01);
+        assert!(star.contains(star.x + 1.0, star.y + 1.0) && !star.contains(f.x + 5.0, f.y + 5.0));
+        // The text never runs under the star, with or without the cookie icon.
+        assert!(c.url_text().right() <= star.x);
+        let k = Chrome { consent_icon: true, ..c };
+        assert!(k.consent_icon_rect().right() <= star.x + 0.01);
+        assert!(k.url_text().right() <= k.consent_icon_rect().x);
+        // Desktop keeps the toolbar button.
+        assert_eq!(chrome().star_rect().w, 0.0);
+        assert!(chrome().button_rect(ToolButton::Star).w > 0.0);
+    }
+
+    #[test]
+    fn mobile_find_bar_is_touch_sized_and_fits() {
+        let s = 2.625;
+        for width in [945.0, 1080.0] {
+            let c = Chrome { s, width, height: 2000.0, mobile: true, find_open: true, ..chrome() };
+            let bar = c.find_bar();
+            assert_eq!(bar.y, c.toolbar().bottom(), "directly under the URL bar");
+            assert!(c.page_area().y >= bar.bottom());
+            let (prev, next, close, field) = (c.find_button(0), c.find_button(1), c.find_close(), c.find_field());
+            for r in [prev, next, close] {
+                assert!(r.w >= 44.0 * s - 0.01 && r.h >= 44.0 * s - 0.01, "{r:?}");
+                assert!(r.x >= 0.0 && r.right() <= width + 0.01 && r.y >= bar.y && r.bottom() <= bar.bottom() + 0.01);
+            }
+            assert!(prev.right() <= next.x + 0.01 && next.right() <= close.x + 0.01);
+            assert!(field.h >= 36.0 * s && field.right() <= c.find_count_x() && c.find_count_x() < prev.x);
+            assert!(field.w > 120.0 * s, "field {field:?}");
+            // Hit testing: every control is hit only by itself.
+            assert!(next.contains(next.x + 3.0, next.y + 3.0) && !prev.contains(next.x + 3.0, next.y + 3.0));
+        }
+        // Desktop geometry is unchanged.
+        let d = chrome();
+        assert_eq!(d.find_bar().h, 72.0);
+        assert_eq!(d.find_field().w, 520.0);
     }
 
     #[test]

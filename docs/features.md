@@ -86,3 +86,11 @@ under [known limitations](../README.md#known-limitations).
   consent dialogs (`about:autocookies`). A Rust panic on one tab's content thread
   is reported as a crashed tab instead of closing the browser; this is not
   process isolation (see the README's security notice).
+- "Open in default browser" (main menu, `Ctrl+Shift+X`) and "Open link in
+  default browser" (first entry of the link context menu, on desktop and Android)
+  send an `http` or `https` address to the system's default browser; other
+  schemes are refused. On Linux and Windows, when RabbitHole is detected as the
+  default browser the address is copied instead. macOS does not detect this:
+  RabbitHole has no app bundle and cannot be registered as the `http` handler
+  there. On Android the app excludes itself and falls back to a chooser when no
+  other default browser is set.

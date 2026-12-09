@@ -13,7 +13,7 @@
 //! writes queued frames, so neither `send` nor `poll` ever blocks.
 
 use crate::cookies::CookieContext;
-use crate::fetch::{is_tracker_host, Fetcher};
+use crate::fetch::Fetcher;
 use crate::h1::{self, H1Conn};
 use crate::transport::{self, base64_encode, Alpn, ReadHalf, WriteHalf};
 use crate::url::Url;
@@ -534,7 +534,8 @@ fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: O
 
 fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, HandshakeError> {
     use HandshakeError::{Connection, Response};
-    if fetcher.block_trackers && is_tracker_host(&url.host) {
+    if fetcher.block_trackers && crate::blocker::should_block_websocket(url, initiator) {
+        fetcher.blocked_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Err(Response(format!("blocked ad/tracker host: {}", url.host)));
     }
     let port = url.port.or(url.default_port()).unwrap_or(80);

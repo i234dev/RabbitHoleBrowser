@@ -12,7 +12,7 @@ use crate::headers::{native_response_headers, native_response_value};
 use crate::url::{percent_decode, percent_encode_component, site_of, Url};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
@@ -737,6 +737,8 @@ pub struct Fetcher {
     pub accept_language: String,
     /// Block requests to known ad/tracker domains (subresources only).
     pub block_trackers: bool,
+    /// Requests refused by the blocker so far (shared by clones).
+    pub blocked_requests: Arc<AtomicU64>,
     /// Connection pools and caches (shared by clones).
     pub net: Arc<NetContext>,
     /// Which identity the request headers present (see [`HeaderProfile`]).
@@ -844,6 +846,7 @@ impl Default for Fetcher {
             cookies: None,
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             block_trackers: true,
+            blocked_requests: Arc::new(AtomicU64::new(0)),
             net: NetContext::shared(),
             header_profile: HeaderProfile::Browser,
             respect_robots: false,
@@ -1637,7 +1640,8 @@ impl Fetcher {
     /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
     /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules.
     fn run(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
-        if self.block_trackers && !req.dest.is_navigation() && is_tracker_host(&req.url.host) {
+        if self.block_trackers && crate::blocker::should_block(req) {
+            self.blocked_requests.fetch_add(1, Ordering::Relaxed);
             return Err(FetchError::Blocked(req.url.host.clone()));
         }
         let api = req.mode.is_some_and(|m| m != RequestMode::Navigate) && !cors_disabled();
@@ -2191,8 +2195,9 @@ impl Fetcher {
     }
 }
 
-/// Ad and tracker domains blocked when `Fetcher::block_trackers` is on
-/// (a small built-in list in the spirit of Brave / uBlock's defaults).
+/// Fallback ad and tracker domains, used only while the filter-list engine
+/// (`rabbithole_adblock`, see `blocker`) is still being built on its
+/// background thread at startup.
 const TRACKER_DOMAINS: &[&str] = &[
     "doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com", "googletagmanager.com",
     "googletagservices.com", "adservice.google.com", "pagead2.googlesyndication.com", "amazon-adsystem.com", "adsrvr.org",
@@ -2277,7 +2282,7 @@ fn sends_fetch_metadata(url: &Url) -> bool {
 }
 
 /// `Sec-Fetch-Site` for a request to `url` initiated from `initiator`.
-fn fetch_site(initiator: Option<&Url>, url: &Url) -> &'static str {
+pub(crate) fn fetch_site(initiator: Option<&Url>, url: &Url) -> &'static str {
     match initiator {
         None => "none",
         Some(i) if !i.is_http() => "none",
@@ -2809,7 +2814,13 @@ mod tests {
         assert!(!super::is_tracker_host("www.wikipedia.org"));
         assert!(!super::is_tracker_host("notdoubleclick.net"));
         let f = Fetcher::default();
-        let req = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);
+        // A cross-site subresource of an http(s) page: blocked (by the
+        // filter lists, or the fallback list while they are being built).
+        let mut req = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);
+        req.initiator = Some(Url::parse_absolute("https://news.example/").unwrap());
         assert!(matches!(f.request(&req), Err(FetchError::Blocked(_))));
+        // Without an http(s) initiator (internal pages): not checked.
+        let internal = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);
+        assert!(!crate::blocker::should_block(&internal));
     }
 }

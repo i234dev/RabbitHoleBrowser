@@ -2178,6 +2178,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rabbithole-adblock"
+version = "0.2.64"
+dependencies = [
+ "flate2",
+]
+
+[[package]]
 name = "rabbithole-agent"
 version = "0.2.64"
 dependencies = [
@@ -2203,6 +2210,7 @@ dependencies = [
  "rabbithole-gfx",
  "rabbithole-js",
  "rabbithole-net",
+ "serde_json",
  "softbuffer",
  "winit",
 ]
@@ -2224,6 +2232,7 @@ name = "rabbithole-engine"
 version = "0.2.64"
 dependencies = [
  "image",
+ "rabbithole-adblock",
  "rabbithole-css",
  "rabbithole-dom",
  "rabbithole-gfx",
@@ -2301,6 +2310,7 @@ version = "0.2.64"
 dependencies = [
  "brotli-decompressor",
  "flate2",
+ "rabbithole-adblock",
  "rabbithole-unicode",
  "rustls",
  "ruzstd",
