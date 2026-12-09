@@ -489,8 +489,9 @@ reports agent-task results supplied by the project owner for v0.1.15 on
 - Audio output on Windows (WASAPI), Linux (PulseAudio/PipeWire/ALSA loaded at
   run time) and macOS (CoreAudio); MP3, AAC, FLAC, Vorbis, Opus, WAV.
 - `<audio>`/`<video>` and Media Source Extensions (YouTube plays), AV1 and VP9
-  video in pure Rust, H.264 and HE-AAC through Windows Media Foundation, Web
-  Audio basics.
+  video in pure Rust, H.264 through the system decoder (Media Foundation on
+  Windows, VideoToolbox on macOS, `AMediaCodec` on Android; see
+  [media codec support](docs/media.md)), Web Audio basics.
 
 **Networking & the browser**
 
@@ -535,7 +536,8 @@ reports agent-task results supplied by the project owner for v0.1.15 on
 - A same-machine Speedometer comparison with Chrome has not been measured.
   The recorded scores cover the documented headless setup (eight runs per
   mode, three iterations per run).
-- H.264/HE-AAC video needs Windows (Media Foundation).
+- No H.264 decoding on Linux. HE-AAC plays as its AAC-LC core (no SBR/PS)
+  on every platform.
 
 ## Building
 
