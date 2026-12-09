@@ -4,7 +4,7 @@
 //! editions without the Media Feature Pack: then H.264 is reported as
 //! unsupported); the COM interfaces are declared by hand.
 
-use crate::video::{h264_to_annexb, avcc_parameter_sets, nv12_to_rgba, Matrix, VideoDecoder, VideoFrame};
+use crate::video::{h264_to_annexb, avcc_parameter_sets, h264_sps_dimensions, nv12_to_rgba, Matrix, VideoDecoder, VideoFrame};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use windows_sys::core::{GUID, HRESULT};
@@ -179,6 +179,9 @@ fn create_transform() -> Option<Com> {
 pub struct MfH264Decoder {
     t: Com,
     param_sets: Vec<Vec<u8>>,
+    /// Visible size from the SPS: the MFT reports the macroblock-aligned
+    /// frame size (1088 lines for 1080p) without the cropping.
+    visible: Option<(usize, usize)>,
     width: usize,
     height: usize,
     stride: usize,
@@ -208,7 +211,9 @@ impl MfH264Decoder {
             if call!(t, T_SET_INPUT_TYPE, fn(u32, *mut c_void, u32), 0, mt.0, 0) < 0 {
                 return None;
             }
-            let mut d = MfH264Decoder { t, param_sets: avcc_parameter_sets(avcc), width: 0, height: 0, stride: 0, matrix: Matrix::Bt709, out_info: OutputStreamInfo::default() };
+            let param_sets = avcc_parameter_sets(avcc);
+            let visible = param_sets.iter().find(|p| p.first().is_some_and(|b| b & 0x1f == 7)).and_then(|sps| h264_sps_dimensions(sps)).map(|(w, h)| (w as usize, h as usize));
+            let mut d = MfH264Decoder { t, param_sets, visible, width: 0, height: 0, stride: 0, matrix: Matrix::Bt709, out_info: OutputStreamInfo::default() };
             if !d.negotiate_output() {
                 return None;
             }
@@ -325,6 +330,7 @@ impl MfH264Decoder {
                 let (w, h, stride) = (self.width, self.height, self.stride.max(self.width));
                 // NV12: the UV plane follows the (16-aligned) Y plane.
                 let y_rows = if data.len() >= stride * h.next_multiple_of(16) * 3 / 2 { h.next_multiple_of(16) } else { h };
+                let (w, h) = self.visible.map_or((w, h), |(vw, vh)| (w.min(vw), h.min(vh)));
                 let conversion = crate::video_stats::clock();
                 let rgba = if w > 0 && h > 0 && data.len() >= stride * y_rows + stride * h.div_ceil(2) { nv12_to_rgba(data, stride, w, h, stride * y_rows, self.matrix) } else { Vec::new() };
                 call!(buf, BUF_UNLOCK, fn());
