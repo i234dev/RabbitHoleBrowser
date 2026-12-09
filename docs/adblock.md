@@ -92,9 +92,16 @@ The engine is built on first use on a background thread
 (`rabbithole_adblock::start_background_load`, started by the first
 cross-origin subresource check). Until it is ready, the old small domain list
 (`fetch::is_tracker_host`) is used as a fallback, so the first navigation
-never waits for the parse (how long it takes: see "Measurements", to be
-filled from the `bench` example); command-line tools that must not use the fallback
-call `rabbithole_net::blocker::wait_until_ready()` (the `shot` example does).
+never waits for the parse (how long it takes: see "Measurements");
+command-line tools that must not use the fallback call
+`rabbithole_net::blocker::wait_until_ready()` (the `shot` example does).
+
+Known gap: a page loaded during that window (for example the tab restored
+at an Android cold start) is filtered only by the small fallback list and
+may show ads. When the engine becomes ready, the next top-level navigation
+in the tab drops the tab's cached images (as it does when the per-site
+toggle changes), so a reload applies the full lists. Seen once on the
+Galaxy S8 (Android 9) during validation on 2026-12-09.
 
 Cosmetic filtering is computed twice per document: when the page is built
 (after parsing) and once more when the window `load` event has fired
