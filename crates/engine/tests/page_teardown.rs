@@ -105,18 +105,20 @@ fn old_heap_is_freed_in_short_slices_and_memory_comes_back() {
     let kept = alloc::thread_bytes_in_use() - before;
     assert!(kept < peak / 5, "kept {} KB of {} KB", kept / 1024, peak / 1024);
 
-    // The free memory goes back to the system without this thread's help.
-    let (reclaimed, decommitted) = (alloc::reclaimed_chunks(), alloc::decommitted_bytes());
-    let (tx, rx) = std::sync::mpsc::channel();
-    assert!(alloc::reclaim_in_background(move |st, took| tx.send((st, took)).unwrap()));
-    // Allocating on this thread meanwhile is fine.
-    let churn: Vec<Vec<u64>> = (0..20_000).map(|i| vec![i as u64; 8]).collect();
-    let (st, took) = rx.recv_timeout(Duration::from_secs(60)).expect("the background reclaim finished");
-    assert!(churn.iter().enumerate().all(|(i, v)| v.iter().all(|&x| x == i as u64)));
-    eprintln!("background reclaim: {st:?} in {took:?}");
-    assert!(st.released_chunks + st.decommitted_pages > 0, "{st:?}");
-    assert!(alloc::reclaimed_chunks() > reclaimed || alloc::decommitted_bytes() > decommitted);
-    drop(churn);
+    // The free memory goes back to the system without this thread's help
+    // (Windows has no reclaim).
+    if !cfg!(windows) {
+        let (reclaimed, decommitted) = (alloc::reclaimed_chunks(), alloc::decommitted_bytes());
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(alloc::reclaim_in_background(move |st, took| tx.send((st, took)).unwrap()));
+        // Allocating on this thread meanwhile is fine.
+        let churn: Vec<Vec<u64>> = (0..20_000).map(|i| vec![i as u64; 8]).collect();
+        let (st, took) = rx.recv_timeout(Duration::from_secs(60)).expect("the background reclaim finished");
+        assert!(churn.iter().enumerate().all(|(i, v)| v.iter().all(|&x| x == i as u64)));
+        eprintln!("background reclaim: {st:?} in {took:?}");
+        assert!(st.released_chunks + st.decommitted_pages > 0, "{st:?}");
+        assert!(alloc::reclaimed_chunks() > reclaimed || alloc::decommitted_bytes() > decommitted);
+    }
     drop(new);
 
     // The page that replaced it still works after all of it.
