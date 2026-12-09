@@ -271,6 +271,14 @@ impl Drop for LiveRealm {
     }
 }
 
+/// (With the `jit` feature the same is done by its `Drop for Realm`.)
+#[cfg(not(feature = "jit"))]
+impl Drop for Realm {
+    fn drop(&mut self) {
+        crate::heap::park(&mut self.heap);
+    }
+}
+
 pub struct Realm {
     live: LiveRealm,
     pub heap: Heap,

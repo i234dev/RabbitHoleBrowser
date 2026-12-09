@@ -368,6 +368,8 @@ pub fn release_deferred_code(deadline: Option<std::time::Instant>) -> bool {
 
 impl Drop for Realm {
     fn drop(&mut self) {
+        // A big heap is freed later, in slices (see `heap::defer_teardown`).
+        crate::heap::park(&mut self.heap);
         // The code its collections queued goes with the realm (embedders
         // and tests expect a dropped realm's code budget back).
         release_deferred_code(None);
