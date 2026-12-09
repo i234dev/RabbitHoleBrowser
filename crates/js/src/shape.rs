@@ -913,6 +913,37 @@ impl PropertyMap {
         }
     }
 
+    /// Idle compaction: visit every stored property value mutably (the
+    /// values of accessors are not visited).
+    pub(crate) fn compact_values(&mut self, f: &mut dyn FnMut(&mut crate::value::Value)) {
+        match &mut self.repr {
+            Repr::Shaped(_) => self.values.iter_mut().for_each(|p| f(&mut p.value)),
+            Repr::Dict(d) => {
+                for (_, p) in d.entries.iter_mut().flatten() {
+                    f(&mut p.value);
+                }
+            }
+        }
+    }
+
+    /// Idle compaction: give back the unused room of the shape-mode value
+    /// vector when it is large enough to matter (two or more spare slots,
+    /// or any spare slot in a map of four or more). Functions still waiting
+    /// for their `prototype` keep their room. Returns the bytes released.
+    /// Nothing relies on the capacity: additions push through `Vec` (the
+    /// native fast paths only read the pointer and the length).
+    pub(crate) fn trim_values(&mut self) -> usize {
+        if !matches!(self.repr, Repr::Shaped(_)) || self.is_lazy_fn() {
+            return 0;
+        }
+        let (len, cap) = (self.values.len(), self.values.capacity());
+        if cap >= len + 2 || (cap > len && len >= 4) {
+            self.values.shrink_to_fit();
+            return (cap - self.values.capacity()) * std::mem::size_of::<Property>();
+        }
+        0
+    }
+
     pub fn values_mut(&mut self) -> Box<dyn Iterator<Item = &mut Property> + '_> {
         match &mut self.repr {
             Repr::Shaped(_) => Box::new(self.values.iter_mut()),

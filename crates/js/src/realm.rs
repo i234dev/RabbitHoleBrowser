@@ -316,6 +316,11 @@ pub struct Realm {
     /// An idle-time cycle was requested ([`Realm::request_idle_gc`]); read
     /// only by `gc_idle`.
     gc_idle_requested: bool,
+    /// The compaction pass that follows a requested idle cycle, while it
+    /// has work left (see [`crate::heap::Compactor`]); and the result of the
+    /// last finished pass.
+    compactor: Option<Box<crate::heap::Compactor>>,
+    last_compaction: Option<crate::heap::CompactStats>,
     pub gc_bytes_budget: isize,
     /// Incremental collector pacing (see [`Realm::maybe_gc`]).
     pub(crate) gcx: GcPacing,
@@ -621,6 +626,8 @@ impl Realm {
             gc_external_bytes: 0,
             gc_external_due: false,
             gc_idle_requested: false,
+            compactor: None,
+            last_compaction: None,
             gc_bytes_budget: GC_MIN_BYTES,
             gcx: GcPacing::from_env(),
             deadline: None,
@@ -1375,17 +1382,35 @@ impl Realm {
         loop {
             let now = std::time::Instant::now();
             if deadline <= now + GC_IDLE_MIN {
-                return self.heap.phase() != crate::heap::GcPhase::Idle;
+                return self.heap.phase() != crate::heap::GcPhase::Idle || self.compactor.is_some();
             }
-            if self.heap.phase() == crate::heap::GcPhase::Idle && !self.gc_idle_requested && !self.gc_due(1, 2) {
-                return false;
+            if self.heap.phase() == crate::heap::GcPhase::Idle {
+                if let Some(mut c) = self.compactor.take() {
+                    // Only after a requested cycle (never for the cycles the
+                    // allocator paces): see `crate::heap::Compactor`.
+                    let t0 = std::time::Instant::now();
+                    let done = self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::until(deadline));
+                    if std::env::var_os("RH_GC_TRACE").is_some() {
+                        eprintln!("[gc] compaction slice {:.2}ms done={done}", t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    if done {
+                        self.last_compaction = Some(c.stats);
+                        return false;
+                    }
+                    self.compactor = Some(c);
+                    return true;
+                }
+                if !self.gc_idle_requested && !self.gc_due(1, 2) {
+                    return false;
+                }
             }
             if self.gc_slice(crate::heap::GcBudget::until(deadline), true) {
-                if self.gc_idle_requested {
-                    self.gc_idle_requested = false;
-                    self.heap.shrink_slots();
+                if !self.gc_idle_requested {
+                    return false;
                 }
-                return false;
+                self.gc_idle_requested = false;
+                self.heap.shrink_slots();
+                self.compactor = Some(Box::default());
             }
         }
     }
@@ -1396,6 +1421,21 @@ impl Realm {
     /// pause). The request is dropped when that cycle finishes.
     pub fn request_idle_gc(&mut self) {
         self.gc_idle_requested = true;
+    }
+
+    /// Result of the last finished compaction pass.
+    pub fn last_compaction(&self) -> Option<crate::heap::CompactStats> {
+        self.last_compaction
+    }
+
+    /// Run a full collection and the whole compaction pass now (measurement
+    /// and tests; the host gets the same work in idle slices).
+    pub fn compact_now(&mut self) -> crate::heap::CompactStats {
+        self.gc_and_shrink();
+        let mut c = crate::heap::Compactor::new();
+        self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::unlimited());
+        self.last_compaction = Some(c.stats);
+        c.stats
     }
 
     /// Whether a requested idle cycle has not finished yet.

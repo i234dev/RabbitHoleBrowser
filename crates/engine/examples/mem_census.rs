@@ -1,5 +1,5 @@
 //! Memory census and navigation-teardown probe:
-//! `cargo run --release -p rabbithole-engine --example mem_census -- <file.html> [--wait-ms N] [--total]`
+//! `cargo run --release -p rabbithole-engine --example mem_census -- <file.html> [--wait-ms N] [--total] [--compact]`
 //!
 //! Loads a local HTML file (as https://example.test/), lets timers run for
 //! N ms (default 2000), forces a full GC, prints the live bytes seen by a
@@ -63,7 +63,7 @@ fn state(tag: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let Some(path) = args.get(1) else {
-        eprintln!("usage: mem_census <file.html> [--wait-ms N] [--total]");
+        eprintln!("usage: mem_census <file.html> [--wait-ms N] [--total] [--compact]");
         std::process::exit(2);
     };
     let wait: u64 = args.iter().position(|a| a == "--wait-ms").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(2000);
@@ -108,6 +108,35 @@ fn main() {
     }
     let js_total: usize = census.js.iter().map(|(_, c)| c.accounted()).sum();
     println!("accounted js={} non_js={} counted_live={}", mb(js_total as isize), mb(census.non_js_bytes() as isize), mb(LIVE.load(Ordering::Relaxed)));
+    if args.iter().any(|a| a == "--compact") {
+        // The idle compaction as the app runs it: a requested cycle, then
+        // slices of the given budget until no work remains.
+        let budget: u64 = args.iter().position(|a| a == "--slice-us").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(4000);
+        engine.request_idle_gc(&mut page);
+        let (mut calls, mut max, mut total) = (0u32, Duration::ZERO, Duration::ZERO);
+        loop {
+            let t = Instant::now();
+            let more = engine.idle_gc(&mut page, t + Duration::from_micros(budget));
+            let d = t.elapsed();
+            calls += 1;
+            max = max.max(d);
+            total += d;
+            if !more {
+                break;
+            }
+        }
+        println!("compact: calls={calls} total={total:?} max_call={max:?} budget={budget}us");
+        if let Some(h) = page.script.host.as_mut() {
+            println!("compact stats: {:?}", h.realm().last_compaction());
+        }
+        state("after_compact");
+        let census = page.memory_census();
+        for l in census.lines() {
+            println!("{l}");
+        }
+        let js_total: usize = census.js.iter().map(|(_, c)| c.accounted()).sum();
+        println!("accounted js={} non_js={} counted_live={}", mb(js_total as isize), mb(census.non_js_bytes() as isize), mb(LIVE.load(Ordering::Relaxed)));
+    }
     // Teardown.
     let before = LIVE.load(Ordering::Relaxed);
     let t = Instant::now();

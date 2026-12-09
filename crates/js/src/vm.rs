@@ -521,10 +521,10 @@ impl Realm {
             return Ok(false);
         }
         let (this, new_target) = if cf & CALL_ARROW != 0 {
-            if c.arguments.is_some() {
+            if c.has_arguments() {
                 return Ok(false);
             }
-            (c.this_value.clone().unwrap_or(Value::Undefined), c.new_target.clone().unwrap_or(Value::Undefined))
+            (c.this_value(), c.new_target())
         } else if cf & CALL_STRICT != 0 {
             (self.vstack[cb + 1].undef_if_empty(), Value::Undefined)
         } else {
@@ -820,10 +820,10 @@ impl Realm {
             return Ok(false);
         }
         let (this, new_target) = if cf & CALL_ARROW != 0 {
-            if c.arguments.is_some() {
+            if c.has_arguments() {
                 return Ok(false);
             }
-            (c.this_value.clone().unwrap_or(Value::Undefined), c.new_target.clone().unwrap_or(Value::Undefined))
+            (c.this_value(), c.new_target())
         } else if cf & CALL_STRICT != 0 {
             (this.undef_if_empty(), Value::Undefined)
         } else {
@@ -1133,7 +1133,7 @@ impl Realm {
     pub(crate) fn prepare_frame(&mut self, id: ObjectId, this: Value, args: &[Value], new_target: Value, is_construct: bool) -> JsResult<Frame> {
         self.ensure_compiled(id)?;
         let (code, parent_scope, this_value, arrow_nt, arrow_args) = match &self.obj(id).kind {
-            ObjectKind::Function(c) => (c.code.clone(), c.scope, c.this_value.clone(), c.new_target.clone(), c.arguments.clone()),
+            ObjectKind::Function(c) => (c.code.clone(), c.scope, Some(c.this_value()), Some(c.new_target()), c.arguments()),
             _ => unreachable!(),
         };
         if code.realm.get() != self.current_realm {
@@ -4363,7 +4363,7 @@ impl Realm {
                         }
                     }
                     if let ObjectKind::Function(c) = &mut self.obj_mut(ctor).kind {
-                        c.fields = Some(f);
+                        c.set_fields(f);
                     }
                 }
                 Op::NewPrivateName(i) => {
@@ -5286,7 +5286,7 @@ impl Realm {
     fn run_field_initializers(&mut self, func: Option<ObjectId>, this: Value) -> JsResult<()> {
         let fields = match func {
             Some(f) => match &self.obj(f).kind {
-                ObjectKind::Function(c) => c.fields.clone(),
+                ObjectKind::Function(c) => c.fields(),
                 _ => None,
             },
             None => None,
@@ -5626,15 +5626,11 @@ impl Realm {
         };
         let frame = &self.frames[fi];
         let flags = code.flags;
-        let closure = Closure {
-            code: code.clone(),
-            scope: Some(frame.scope),
-            this_value: if flags.is_arrow { Some(frame.this.clone()) } else { None },
-            new_target: if flags.is_arrow { Some(frame.new_target.clone()) } else { None },
-            home_object: if flags.is_arrow { self.frame_home_object(frame) } else { None },
-            fields: None,
-            arguments: if flags.is_arrow { frame.extra.as_ref().and_then(|e| e.arguments_obj.clone()) } else { None },
-        };
+        let mut closure = Closure::new(code.clone(), Some(frame.scope));
+        if flags.is_arrow {
+            closure.home_object = self.frame_home_object(frame);
+            closure.set_lexical(frame.this.clone(), frame.new_target.clone(), frame.extra.as_ref().and_then(|e| e.arguments_obj.clone()));
+        }
         let proto = if flags.is_generator && flags.is_async {
             self.intrinsics.others.get("AsyncGeneratorFunctionPrototype").copied().unwrap_or(self.intrinsics.function_proto)
         } else if flags.is_generator {

@@ -383,10 +383,11 @@ impl Heap {
                     c.cap_hist[bucket(capacity)] += 1;
                     for p in values {
                         st.value(&p.value, &mut c);
-                        if let Some(a) = p.acc.as_deref() {
-                            c.accessors.add(1, size_of::<Accessors>() + 2 * size_of::<usize>());
-                            for g in [&a.getter, &a.setter].into_iter().flatten() {
-                                st.value(g, &mut c);
+                        if p.is_accessor() {
+                            // Accessors are stored inline: no extra bytes.
+                            c.accessors.add(1, 0);
+                            if let Some(g) = p.setter() {
+                                st.value(&g, &mut c);
                             }
                         }
                     }
@@ -400,10 +401,11 @@ impl Heap {
                             st.visit(s, &mut c);
                         }
                         st.value(&p.value, &mut c);
-                        if let Some(a) = p.acc.as_deref() {
-                            c.accessors.add(1, size_of::<Accessors>() + 2 * size_of::<usize>());
-                            for g in [&a.getter, &a.setter].into_iter().flatten() {
-                                st.value(g, &mut c);
+                        if p.is_accessor() {
+                            // Accessors are stored inline: no extra bytes.
+                            c.accessors.add(1, 0);
+                            if let Some(g) = p.setter() {
+                                st.value(&g, &mut c);
                             }
                         }
                     }
@@ -422,8 +424,11 @@ impl Heap {
                 ObjectKind::Function(cl) => {
                     payload = size_of::<Closure>();
                     c.closures.add(1, payload);
-                    for v in [&cl.this_value, &cl.new_target, &cl.fields, &cl.arguments].into_iter().flatten() {
-                        st.value(v, &mut c);
+                    if let Some(e) = &cl.extra {
+                        c.closures.add(0, size_of::<crate::heap::ClosureExtra>() + size_of::<usize>());
+                        for v in [&e.this_value, &e.new_target, &e.fields, &e.arguments] {
+                            st.value(v, &mut c);
+                        }
                     }
                     visit_code(&cl.code, &mut c, &mut st, &mut sh);
                 }
