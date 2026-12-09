@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use rabbithole_engine::layout::paint::{PageLayer, VideoPlane};
+use rabbithole_engine::layout::paint::{LayerProps, PageLayer, VideoPlane};
 use rabbithole_engine::script::{FrameTiming, VideoReader};
 
 /// The player holds a weak callback. Dropping the displayed frame releases
@@ -66,6 +66,9 @@ pub struct Frame {
     /// Fixed and sticky content, and what is painted above it, composited
     /// over the canvas in order (each moves its own way while scrolling).
     pub layers: Vec<Arc<PageLayer>>,
+    /// Compositor properties of `layers` (same order; empty or shorter
+    /// means the identity). Updated by `FromContent::LayerProps`.
+    pub layer_props: Vec<LayerProps>,
     pub raster_timing: Option<FrameTiming>,
     /// Pixels (device px).
     pub canvas: Arc<Pixels>,
@@ -235,7 +238,7 @@ mod tests {
             scroll: (0.0, 60.0),
             content: (2.0, 1000.0),
             background: Color::WHITE,
-            layers: Vec::new(), video: None, raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+            layers: Vec::new(), layer_props: Vec::new(), video: None, raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         let mut dst = Canvas::new(2, 20);
         // Scrolled to 70: the frame row 20 (doc y=70) is at the top.

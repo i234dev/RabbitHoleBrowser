@@ -1786,6 +1786,12 @@ impl App {
         let active = idx == self.active;
         match msg {
             FromContent::VideoReady => { if active { self.request_redraw(); } }
+            FromContent::LayerProps { seq, props } => {
+                if let Some(frame) = self.tabs[idx].frame.as_mut().filter(|f| f.seq == seq) {
+                    frame.layer_props = props;
+                    if active { self.request_redraw(); }
+                }
+            }
             FromContent::Frame(frame) => {
                 self.tabs[idx].frame = Some(frame);
                 if active {

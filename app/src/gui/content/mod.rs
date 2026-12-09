@@ -148,6 +148,10 @@ pub enum ToContent {
     Resize(ViewSize),
     /// The tab became visible (frames are only painted while active).
     SetActive(bool),
+    /// The UI composites frames on the GPU (`true`) or in software.
+    /// While it does, transform/opacity animation layers may be sent as
+    /// `FromContent::LayerProps` and scrolling needs fewer repaints.
+    Compositor(bool),
     /// The page scroll position (CSS px) set by the UI.
     Scroll { x: f32, y: f32 },
     /// Pointer at viewport CSS coordinates (may be outside the page area
@@ -224,6 +228,9 @@ pub struct PageState {
 #[derive(Debug, Clone)]
 pub enum FromContent {
     Frame(Frame),
+    /// New compositor properties for the layers of the frame `seq` (only
+    /// sent while the UI said `ToContent::Compositor(true)`).
+    LayerProps { seq: u64, props: Vec<rabbithole_engine::layout::paint::LayerProps> },
     VideoReady,
     /// A new document replaced the old one (first paint follows).
     Committed { url: Url, title: String, push_history: bool },

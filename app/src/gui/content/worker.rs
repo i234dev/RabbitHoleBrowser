@@ -252,6 +252,8 @@ struct Worker {
     cache: Option<PaintCache>,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
+    /// The UI composites on the GPU (`ToContent::Compositor`).
+    compositor: bool,
     paint_stats: PaintStats,
     /// Node outlined for the devtools Elements view.
     inspect: Option<NodeId>,
@@ -322,6 +324,7 @@ impl Worker {
             cache: None,
             layer_cache: Vec::new(),
             fixed_trace: None,
+            compositor: false,
             paint_stats: PaintStats::default(),
             inspect: None,
             sent_hover: ("default", None),
@@ -693,6 +696,12 @@ impl Worker {
             }
             ToContent::MemReport(label) => self.mem_report(label),
             ToContent::Resize(view) => self.resize(view),
+            ToContent::Compositor(on) => {
+                if self.compositor != on {
+                    self.compositor = on;
+                    self.dirty = true;
+                }
+            }
             ToContent::SetActive(active) => {
                 self.active = active;
                 if active {
@@ -1592,6 +1601,7 @@ impl Worker {
         } else { None };
         let frame = Frame {
             layers,
+            layer_props: Vec::new(),
             raster_timing: page.raster_video_timing(viewport),
             video,
             seq: self.frame_seq,
