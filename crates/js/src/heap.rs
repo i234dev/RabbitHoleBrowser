@@ -1210,6 +1210,9 @@ fn freed_object(id: ObjectId) -> ! {
 #[path = "census.rs"]
 mod census;
 pub use census::{HeapCensus, CB};
+#[path = "compact.rs"]
+mod compact;
+pub use compact::{CompactStats, Compactor};
 
 pub const SLOT_BYTES: usize = std::mem::size_of::<Option<Object>>();
 
