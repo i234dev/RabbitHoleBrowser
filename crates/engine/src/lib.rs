@@ -19,6 +19,7 @@ mod service_worker_navigation;
 pub use service_worker_navigation::PendingServiceWorkerNavigation;
 pub mod images;
 pub mod incremental;
+mod deadpage;
 pub mod keyscroll;
 pub mod pointer;
 mod resources;
@@ -2009,6 +2010,11 @@ impl Drop for Page {
                 self.doc.fallback_base = Some(self.base_url.to_string());
             }
             host.retire_document(std::mem::replace(&mut self.doc, Document::new()));
+        }
+        // The passive parts (nodes, styles, layout, display list) are freed
+        // later in slices when the embedder asked for it.
+        if rabbithole_script::js::heap::teardown_deferred() {
+            rabbithole_script::js::heap::park_passive(Box::new(deadpage::DeadPage::take(self)));
         }
     }
 }

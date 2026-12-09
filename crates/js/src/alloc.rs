@@ -221,14 +221,18 @@ static POOL: PoolLock = PoolLock {
 
 struct Cache {
     enabled: bool,
-    lists: [*mut u8; NCLASS],
+    /// The lists allocation takes from (`0..NCLASS`), then the quarantine
+    /// lists (see [`quarantine_frees`]).
+    lists: [*mut u8; 2 * NCLASS],
+    /// Where frees go: 0, or `NCLASS` while quarantining.
+    q: usize,
     /// Bytes allocated minus bytes freed by this thread while enabled
     /// (see [`thread_bytes_in_use`]).
     net: isize,
 }
 
 thread_local! {
-    static CACHE: UnsafeCell<Cache> = const { UnsafeCell::new(Cache { enabled: false, lists: [null_mut(); NCLASS], net: 0 }) };
+    static CACHE: UnsafeCell<Cache> = const { UnsafeCell::new(Cache { enabled: false, lists: [null_mut(); 2 * NCLASS], q: 0, net: 0 }) };
 }
 
 /// Bytes this thread allocated minus the bytes it freed through [`RhAlloc`]
@@ -277,6 +281,45 @@ pub fn disable_size_classes() {
 
 static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// While on, this thread's frees of small blocks go to separate lists that
+/// allocation never takes from, so blocks freed in bulk (a page being torn
+/// down) are not reused by what is allocated meanwhile (the next page),
+/// which would scatter live objects over their chunks and keep them from
+/// being returned. Turn it off when the bulk is freed;
+/// [`reclaim_in_background`] and [`reclaim_stats`] take the quarantined
+/// blocks too (they are otherwise unused until then).
+pub fn quarantine_frees(on: bool) {
+    // (Windows has no reclaim to take the quarantined blocks back.)
+    #[cfg(windows)]
+    let _ = on;
+    #[cfg(not(windows))]
+    let _ = CACHE.try_with(|c| {
+        // SAFETY: the cache is only touched by its own thread.
+        unsafe { (*c.get()).q = if on { NCLASS } else { 0 } };
+    });
+}
+
+/// Move the quarantined blocks to the lists allocation uses.
+unsafe fn merge_quarantine(c: &mut Cache) {
+    for k in 0..NCLASS {
+        let head = c.lists[NCLASS + k];
+        if head.is_null() {
+            continue;
+        }
+        c.lists[NCLASS + k] = null_mut();
+        let mut tail = head;
+        loop {
+            let n = next_of(tail);
+            if n.is_null() {
+                break;
+            }
+            tail = n;
+        }
+        set_next(tail, c.lists[k]);
+        c.lists[k] = head;
+    }
+}
+
 /// Returns a finished thread's cached free blocks to the shared pool (they
 /// were lost with the thread, along with their chunks' memory).
 struct ExitGuard;
@@ -291,6 +334,7 @@ impl Drop for ExitGuard {
             // SAFETY: the cache is only touched by its own thread.
             let c = &mut *c.get();
             c.enabled = false;
+            merge_quarantine(c);
             for k in 0..NCLASS {
                 let head = c.lists[k];
                 if head.is_null() {
@@ -550,6 +594,7 @@ pub fn reclaim_stats() -> ReclaimStats {
         let _ = CACHE.try_with(|c| unsafe {
             // SAFETY: the cache is only touched by its own thread.
             let c = &mut *c.get();
+            merge_quarantine(c);
             POOL.with(|pool| stats = reclaim_locked(pool, c));
         });
         bg::release();
@@ -846,7 +891,7 @@ mod bg {
 
     /// Heads of the lists to work on: the thread cache's and the pool's.
     struct Job {
-        lists: [[usize; NCLASS]; 2],
+        lists: [[usize; NCLASS]; 3],
         done: Done,
     }
 
@@ -867,7 +912,7 @@ mod bg {
         if BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
-        let mut job = Job { lists: [[0; NCLASS]; 2], done };
+        let mut job = Job { lists: [[0; NCLASS]; 3], done };
         // SAFETY: the cache is only touched by its own thread; the pool by
         // its lock.
         unsafe {
@@ -876,11 +921,13 @@ mod bg {
                 for k in 0..NCLASS {
                     job.lists[0][k] = c.lists[k] as usize;
                     c.lists[k] = null_mut();
+                    job.lists[1][k] = c.lists[NCLASS + k] as usize;
+                    c.lists[NCLASS + k] = null_mut();
                 }
             });
             POOL.with(|pool| {
                 for k in 0..NCLASS {
-                    job.lists[1][k] = pool.lists[k];
+                    job.lists[2][k] = pool.lists[k];
                     pool.lists[k] = 0;
                 }
             });
@@ -907,8 +954,8 @@ mod bg {
     }
 
     /// Put blocks back into the pool (walking each list for its tail).
-    unsafe fn restore(lists: &[[usize; NCLASS]; 2]) {
-        for g in 0..2 {
+    unsafe fn restore(lists: &[[usize; NCLASS]; 3]) {
+        for g in 0..3 {
             for k in 0..NCLASS {
                 let head = lists[g][k] as *mut u8;
                 if head.is_null() {
@@ -969,12 +1016,12 @@ mod bg {
         }
     }
 
-    type Lists = [[*mut u8; NCLASS]; 2];
+    type Lists = [[*mut u8; NCLASS]; 3];
 
     /// Rebuild every list without the blocks `gone` names; the others go to
     /// `kept` (block, class). Returns nothing: `heads` and `tails` are updated.
     unsafe fn filter(heads: &mut Lists, tails: &mut Lists, gone: &mut dyn FnMut(usize, usize) -> bool, kept: &mut dyn FnMut(usize, usize)) {
-        for g in 0..2 {
+        for g in 0..3 {
             for k in 0..NCLASS {
                 let size = class_size(k);
                 let mut head: *mut u8 = null_mut();
@@ -1003,22 +1050,22 @@ mod bg {
     }
 
     #[allow(unused_variables, unused_mut)]
-    unsafe fn reclaim_job(job: &[[usize; NCLASS]; 2]) -> ReclaimStats {
+    unsafe fn reclaim_job(job: &[[usize; NCLASS]; 3]) -> ReclaimStats {
         let mut st = ReclaimStats::default();
         let n = 1usize << TABLE_BITS;
-        let mut heads: Lists = [[null_mut(); NCLASS]; 2];
-        for g in 0..2 {
+        let mut heads: Lists = [[null_mut(); NCLASS]; 3];
+        for g in 0..3 {
             for k in 0..NCLASS {
                 heads[g][k] = job[g][k] as *mut u8;
             }
         }
-        let mut tails: Lists = [[null_mut(); NCLASS]; 2];
+        let mut tails: Lists = [[null_mut(); NCLASS]; 3];
         let (Some(free), Some(whole), Some(maybe), Some(cand)) = (Arr::<usize>::zeroed(n), Arr::<u8>::zeroed(n), Arr::<u32>::zeroed(n), Arr::<u32>::zeroed(n)) else {
             restore(job);
             return st;
         };
         // Pass 1: free bytes per chunk.
-        for g in 0..2 {
+        for g in 0..3 {
             for k in 0..NCLASS {
                 let size = class_size(k);
                 let mut total = 0usize;
@@ -1030,7 +1077,7 @@ mod bg {
                     }
                     p = next_of(p);
                 }
-                if g == 0 { st.thread_free += total } else { st.pool_free += total }
+                if g < 2 { st.thread_free += total } else { st.pool_free += total }
             }
         }
         let live = |slot: usize| -> bool {
@@ -1210,7 +1257,7 @@ mod bg {
         }
         // Give the surviving blocks back.
         POOL.with(|pool| {
-            for g in 0..2 {
+            for g in 0..3 {
                 for k in 0..NCLASS {
                     if !heads[g][k].is_null() {
                         set_next(tails[g][k], pool.lists[k] as *mut u8);
@@ -1285,8 +1332,9 @@ unsafe impl GlobalAlloc for RhAlloc {
                 if !c.enabled {
                     return false;
                 }
-                set_next(p, c.lists[k]);
-                c.lists[k] = p;
+                let i = c.q + k;
+                set_next(p, c.lists[i]);
+                c.lists[i] = p;
                 c.net -= layout.size() as isize;
                 true
             });
@@ -1531,6 +1579,58 @@ mod tests {
         assert!(decommitted_bytes() - before >= pages * page_size());
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn quarantined_frees_are_not_reused_until_the_reclaim_takes_them() {
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::spawn(|| unsafe {
+            let a = RhAlloc;
+            enable_for_this_thread();
+            let layout = Layout::from_size_align(80, 8).unwrap();
+            let first: Vec<usize> = (0..3000).map(|_| a.alloc(layout) as usize).collect();
+            let old: std::collections::HashSet<usize> = first.iter().copied().collect();
+            quarantine_frees(true);
+            for p in first {
+                a.dealloc(p as *mut u8, layout);
+            }
+            // Allocation does not take from the quarantine.
+            let second: Vec<usize> = (0..3000).map(|_| a.alloc(layout) as usize).collect();
+            assert!(second.iter().all(|p| !old.contains(p)), "reused a quarantined block");
+            for p in &second {
+                std::ptr::write_bytes(*p as *mut u8, 5, 80);
+            }
+            quarantine_frees(false);
+            // Frees now go back to the usual lists, and the reclaim finds
+            // the quarantined blocks again (nothing is lost).
+            for p in second {
+                a.dealloc(p as *mut u8, layout);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(reclaim_in_background(move |st, _| tx.send(st).unwrap()));
+            let st = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+            assert!(st.thread_free >= 6000 * 80, "{st:?}");
+            // Blocks are served again afterwards.
+            let third: Vec<usize> = (0..3000).map(|_| a.alloc(layout) as usize).collect();
+            for p in &third {
+                std::ptr::write_bytes(*p as *mut u8, 7, 80);
+            }
+            for p in third {
+                a.dealloc(p as *mut u8, layout);
+            }
+            // Quarantined frees are also merged by the synchronous reclaim.
+            let more: Vec<usize> = (0..1000).map(|_| a.alloc(layout) as usize).collect();
+            quarantine_frees(true);
+            for p in more {
+                a.dealloc(p as *mut u8, layout);
+            }
+            quarantine_frees(false);
+            let st = reclaim_stats();
+            assert!(st.thread_free >= 1000 * 80, "{st:?}");
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn classes_cover_sizes() {
         for s in 1..=MAX_SMALL {
@@ -1546,6 +1646,9 @@ mod tests {
 
     #[test]
     fn blocks_round_trip_across_threads() {
+        // It carves from the shared pool: not while a reclaim test counts on
+        // chunks holding its own blocks only.
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let a = RhAlloc;
         enable_for_this_thread();
         unsafe {
