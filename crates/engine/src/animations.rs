@@ -3180,6 +3180,10 @@ pub struct AnimationState {
     /// for registry generation `script_index_gen`.
     script_index: HashMap<NodeId, Vec<usize>>,
     script_index_gen: u64,
+    /// A compositor moves and fades promotable elements by itself: their
+    /// display lists keep a stable shape (see
+    /// [`rabbithole_layout::display_list::build_promoting`]). Off by default.
+    pub promote_layers: bool,
     /// Last id given to a transition or animation.
     next_id: u64,
     /// Style changes seen (transition generations).
@@ -3239,6 +3243,32 @@ impl AnimationState {
     pub(crate) fn base_style(&self, node: NodeId) -> Option<Rc<ComputedStyle>> {
         self.base.get(&node).cloned()
     }
+
+    /// Elements whose running effects change only `transform`, `translate`,
+    /// `rotate`, `scale` or `opacity`, at most [`Self::MAX_PROMOTED`] of them.
+    /// Script (Web Animations) effects are never included.
+    pub(crate) fn compositor_nodes(&self) -> std::collections::HashSet<NodeId> {
+        let cheap = |p: &Prop| matches!(p, Prop::Opacity | Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale);
+        let mut ok: HashMap<NodeId, bool> = HashMap::new();
+        for t in &self.transitions {
+            let e = ok.entry(t.node).or_insert(true);
+            *e &= cheap(&t.prop);
+        }
+        for a in self.animations.iter().filter(|a| !a.finished) {
+            let e = ok.entry(a.node).or_insert(true);
+            *e &= a.frames.iter().all(|f| f.values.iter().all(|(p, _)| cheap(p)));
+        }
+        for n in &self.script_nodes {
+            ok.insert(*n, false);
+        }
+        let mut nodes: Vec<NodeId> = ok.into_iter().filter(|(_, v)| *v).map(|(n, _)| n).collect();
+        nodes.sort_unstable();
+        nodes.truncate(Self::MAX_PROMOTED);
+        nodes.into_iter().collect()
+    }
+
+    /// Most elements promoted to layers at once (each costs a layer).
+    pub const MAX_PROMOTED: usize = 6;
 
     pub(crate) fn has_effects(&self, node: NodeId) -> bool {
         self.transitions.iter().any(|t| t.node == node) || self.animations.iter().any(|a| a.node == node) || self.script_nodes.contains(&node)

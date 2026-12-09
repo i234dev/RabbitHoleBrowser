@@ -2556,7 +2556,7 @@ impl Engine {
     /// and inner scroll offsets).
     pub fn rebuild_display_list(&self, page: &mut Page) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, url, frame_origin, referrer_policy, svg_filters, .. } = page;
+        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, url, frame_origin, referrer_policy, svg_filters, anim, .. } = page;
         let ctx = LayoutContext {
             doc,
             styles,
@@ -2575,7 +2575,15 @@ impl Engine {
             loader: &self.loader, page_url: url, inherited_origin: frame_origin.as_deref(),
             document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters,
         };
-        let old = std::mem::replace(display_list, rabbithole_layout::build_display_list_with_resources(layout, &ctx, highlights.as_ref(), &filters));
+        // With a compositor: simple elements whose transform / opacity
+        // animate become runs it can move without a repaint.
+        let promoted = if anim.promote_layers { anim.compositor_nodes() } else { Default::default() };
+        let built = if promoted.is_empty() {
+            rabbithole_layout::build_display_list_with_resources(layout, &ctx, highlights.as_ref(), &filters)
+        } else {
+            rabbithole_layout::build_display_list_promoting(layout, &ctx, highlights.as_ref(), Some(&filters), &promoted)
+        };
+        let old = std::mem::replace(display_list, built);
         incr.display_list_replaced(old);
         incr.mark_display_list_clean();
     }
