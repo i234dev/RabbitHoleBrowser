@@ -476,7 +476,7 @@ pub fn format_report(r: &Report) -> String {
 pub fn format_state(memory: &str) -> String {
     let mut s = String::from("RabbitHole last known state\n");
     let _ = writeln!(s, "time: {}", utc_text(unix_now()));
-    let _ = writeln!(s, "url: {}", CURRENT_URL.to_string_lossy());
+    let _ = writeln!(s, "origin: {}", url_origin(&CURRENT_URL.to_string_lossy()));
     if !memory.is_empty() {
         let _ = writeln!(s, "memory: {}", memory.trim());
     }
@@ -511,7 +511,7 @@ pub fn is_crash_name(name: &str) -> bool {
     }
     let mut parts = rest.split('-');
     let (Some(date), Some(time), Some(kind), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
-    digits(date, Some(8)) && digits(time, Some(6)) && matches!(kind, "panic" | "tab" | "exit")
+    digits(date, Some(8)) && digits(time, Some(6)) && matches!(kind, "panic" | "tab" | "exit" | "unexpected" | "note")
 }
 
 /// The kind encoded in a crash file name.
@@ -525,6 +525,10 @@ pub fn name_kind(name: &str) -> &'static str {
         "tab"
     } else if stem.ends_with("-exit") {
         "exit"
+    } else if stem.ends_with("-unexpected") {
+        "unexpected"
+    } else if stem.ends_with("-note") {
+        "note"
     } else {
         "?"
     }
@@ -547,6 +551,8 @@ pub struct CrashDir {
 
 const READ_LIST: &str = "read-list.txt";
 const PANIC_LAST: &str = "panic-last.txt";
+const MARKER: &str = "session-running";
+const EXIT_SEEN: &str = "exit-seen";
 
 impl CrashDir {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -643,13 +649,22 @@ impl CrashDir {
         std::fs::OpenOptions::new().append(true).open(self.dir.join(name)).and_then(|mut f| f.write_all(text.as_bytes())).is_ok()
     }
 
-    /// Keep the `keep` newest reports.
+    /// Keep the `keep` newest quiet notes and, separately, the `keep`
+    /// newest other reports (frequent background-kill notes must never
+    /// push real crashes out).
     pub fn rotate(&self, keep: usize) {
         let all = self.list();
-        for old in all.iter().skip(keep) {
-            let _ = std::fs::remove_file(self.dir.join(&old.name));
+        let (mut notes, mut others) = (0, 0);
+        let mut kept = Vec::new();
+        for f in &all {
+            let n = if f.kind == "note" { &mut notes } else { &mut others };
+            if *n < keep {
+                *n += 1;
+                kept.push(f.name.clone());
+            } else {
+                let _ = std::fs::remove_file(self.dir.join(&f.name));
+            }
         }
-        let kept: Vec<String> = all.iter().take(keep).map(|f| f.name.clone()).collect();
         let names: Vec<String> = self.read_names().into_iter().filter(|n| kept.contains(n)).collect();
         self.write_read_names(&names);
     }
@@ -670,6 +685,45 @@ impl CrashDir {
     /// Where the periodically persisted event file goes.
     pub fn events_path(&self) -> PathBuf {
         self.dir.join("events-last.txt")
+    }
+
+    fn marker_path(&self) -> PathBuf {
+        self.dir.join(MARKER)
+    }
+
+    /// Record that a session is in use (`pid`, start time).
+    pub fn write_marker(&self, pid: i32, start: u64) {
+        let _ = std::fs::write(self.marker_path(), format!("pid {pid}\nstart {start}\n"));
+    }
+
+    /// Read and remove the previous session's marker (garbage gives None
+    /// but is removed too).
+    pub fn take_marker(&self) -> Option<Marker> {
+        let text = std::fs::read_to_string(self.marker_path()).ok();
+        let _ = std::fs::remove_file(self.marker_path());
+        let text = text?;
+        let field = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok());
+        Some(Marker { pid: i32::try_from(field("pid ")?).ok()?, start: field("start ")? })
+    }
+
+    pub fn clear_marker(&self) {
+        let _ = std::fs::remove_file(self.marker_path());
+    }
+
+    /// Timestamp (ms) of the newest exit record already looked at.
+    pub fn exit_seen(&self) -> Option<i64> {
+        std::fs::read_to_string(self.dir.join(EXIT_SEEN)).ok()?.trim().parse().ok()
+    }
+
+    pub fn set_exit_seen(&self, ts_ms: i64) {
+        let _ = std::fs::write(self.dir.join(EXIT_SEEN), ts_ms.to_string());
+    }
+
+    /// Is there a native or panic report written at or after `start`
+    /// (unix secs)? It already raised the banner for that session.
+    pub fn has_crash_report_since(&self, start: u64) -> bool {
+        let from = UNIX_EPOCH + Duration::from_secs(start);
+        self.list().iter().any(|f| matches!(f.kind, "native" | "panic") && f.modified >= from)
     }
 
     /// A native report written right after a panic (the abort that follows
@@ -698,7 +752,7 @@ impl CrashDir {
             };
             d <= Duration::from_secs(30)
         };
-        if let Some(f) = self.list().into_iter().find(|f| f.kind != "exit" && f.kind != "tab" && near(f.modified)) {
+        if let Some(f) = self.list().into_iter().find(|f| !matches!(f.kind, "exit" | "tab" | "note" | "unexpected") && near(f.modified)) {
             self.append(&f.name, &format!("\n--- process exit record ---\n{text}"));
             return Some(f.name);
         }
@@ -726,6 +780,293 @@ pub fn session_report(version: &str, revision: &str, device: &str) -> String {
         urls.push(CURRENT_URL.to_string_lossy());
     }
     format_report(&Report { kind: "session", unix_secs: unix_now(), version, revision, device, memory: &memory_line(), urls: &urls, events: &events, ..Default::default() })
+}
+
+// ------------------------------------------------- start-up exit analysis
+
+/// Android's name for an `ApplicationExitInfo` reason code.
+pub fn reason_name(reason: i32) -> &'static str {
+    match reason {
+        1 => "EXIT_SELF",
+        2 => "SIGNALED",
+        3 => "LOW_MEMORY",
+        4 => "CRASH",
+        5 => "CRASH_NATIVE",
+        6 => "ANR",
+        7 => "INITIALIZATION_FAILURE",
+        8 => "PERMISSION_CHANGE",
+        9 => "EXCESSIVE_RESOURCE_USAGE",
+        10 => "USER_REQUESTED",
+        11 => "USER_STOPPED",
+        12 => "DEPENDENCY_DIED",
+        13 => "OTHER",
+        14 => "FREEZER",
+        15 => "PACKAGE_STATE_CHANGE",
+        16 => "PACKAGE_UPDATED",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Worth a report: everything except PERMISSION_CHANGE, USER_REQUESTED,
+/// USER_STOPPED and PACKAGE_UPDATED. Unknown codes count (OEM killers
+/// report odd ones).
+pub fn exit_reason_interesting(reason: i32) -> bool {
+    !matches!(reason, 8 | 10 | 11 | 16)
+}
+
+/// The app itself failed: CRASH, CRASH_NATIVE, ANR, INITIALIZATION_FAILURE.
+fn exit_reason_severe(reason: i32) -> bool {
+    matches!(reason, 4..=7)
+}
+
+/// The session marker: a session was in use (foreground) when written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marker {
+    pub pid: i32,
+    /// Unix seconds.
+    pub start: u64,
+}
+
+static SESSION: OnceLock<(i32, u64)> = OnceLock::new();
+
+/// Mark the session as in use (`true`, keeping the process's original
+/// start time across resumes) or not (`false`: backgrounded or closed
+/// cleanly). A no-op without a crash directory (desktop).
+pub fn mark_running(on: bool) {
+    let Some(dir) = global_dir() else { return };
+    if on {
+        let (pid, start) = *SESSION.get_or_init(|| (std::process::id() as i32, unix_now()));
+        dir.write_marker(pid, start);
+    } else {
+        dir.clear_marker();
+    }
+}
+
+/// One `ApplicationExitInfo` of the previous runs.
+#[derive(Debug, Clone, Default)]
+pub struct ExitRecord {
+    pub ts_ms: i64,
+    pub pid: i32,
+    pub reason: i32,
+    pub status: i32,
+    pub importance: i32,
+    pub pss_kb: i64,
+    pub rss_kb: i64,
+    pub description: String,
+    /// ANR trace (reason 6 only).
+    pub trace: Option<String>,
+}
+
+/// What to do with an exit record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Unread report: the "closed unexpectedly" bar.
+    Banner,
+    /// Quiet note, listed in `about:crashes` only.
+    Note,
+    Ignore,
+}
+
+/// IMPORTANCE_VISIBLE: at most this is "the user could see the app".
+const IMPORTANCE_VISIBLE: i32 = 200;
+/// Most exit records examined per start.
+pub const MAX_EXIT_RECORDS: usize = 16;
+
+/// Decide what each exit record (newer than the stored `exit-seen`,
+/// newest first) deserves, plus the marker-only case. `first_scan`: no
+/// `exit-seen` yet, so only the newest record counts. `covered(start)`:
+/// a native/panic report exists at or after that time. The index is into
+/// `records`, `usize::MAX` for the marker-only banner.
+pub fn plan_startup(marker: Option<&Marker>, records: &[ExitRecord], first_scan: bool, covered: impl Fn(u64) -> bool) -> Vec<(usize, Verdict)> {
+    let n = if first_scan { records.len().min(1) } else { records.len().min(MAX_EXIT_RECORDS) };
+    let mut plan = Vec::new();
+    for (i, r) in records.iter().enumerate().take(n) {
+        let same = marker.is_some_and(|m| m.pid == r.pid);
+        let verdict = if !exit_reason_interesting(r.reason) {
+            if same {
+                Verdict::Note
+            } else {
+                Verdict::Ignore
+            }
+        } else if exit_reason_severe(r.reason) || same || r.importance <= IMPORTANCE_VISIBLE {
+            Verdict::Banner
+        } else {
+            Verdict::Note
+        };
+        plan.push((i, verdict));
+    }
+    if let Some(m) = marker {
+        if !records.iter().any(|r| r.pid == m.pid) && !covered(m.start) {
+            plan.push((usize::MAX, Verdict::Banner));
+        }
+    }
+    plan
+}
+
+/// `time, pid, reason, ...` blocks for every record (the unfiltered list
+/// that goes into each start-up report).
+pub fn format_exit_records(records: &[ExitRecord]) -> String {
+    let mut s = String::from("--- process exit records since the last start (unfiltered) ---\n");
+    if records.is_empty() {
+        s.push_str("(none)\n");
+    }
+    for r in records {
+        s.push_str(&format_exit_record(r));
+        s.push('\n');
+    }
+    s
+}
+
+/// One record as a text block (also logged at start-up).
+pub fn format_exit_record(r: &ExitRecord) -> String {
+    format!(
+        "time: {}\npid: {}\nreason: {} ({})\nstatus: {}\nimportance: {}\npss: {} kB\nrss: {} kB\ndescription: {}\n",
+        utc_text((r.ts_ms.max(0) / 1000) as u64),
+        r.pid,
+        reason_name(r.reason),
+        r.reason,
+        r.status,
+        r.importance,
+        r.pss_kb,
+        r.rss_kb,
+        r.description
+    )
+}
+
+fn report_head(kind: &str, secs: u64) -> String {
+    let rev = revision();
+    let mut s = format!("RabbitHole crash report\nkind: {kind}\ntime: {}\nversion: {VERSION} ({})\n", utc_text(secs), if rev.is_empty() { "unknown revision" } else { rev });
+    if !device().is_empty() {
+        let _ = writeln!(s, "device: {}", device().trim_end());
+    }
+    s
+}
+
+fn report_tail(s: &mut String, all_records: &str, state: &str) {
+    s.push('\n');
+    s.push_str(all_records);
+    if !state.is_empty() {
+        s.push_str("\n--- persisted state of the previous run ---\n");
+        s.push_str(&redact_urls(state));
+    }
+}
+
+/// An `exit` (or quiet `note`) report for one exit record.
+pub fn format_exit_report(kind: &str, r: &ExitRecord, marker: Option<&Marker>, all_records: &str, state: &str) -> String {
+    let mut s = report_head(kind, (r.ts_ms.max(0) / 1000) as u64);
+    let _ = writeln!(s, "reason: {} ({})\nstatus: {}\nimportance: {}", reason_name(r.reason), r.reason, r.status, r.importance);
+    let fg = if marker.is_some_and(|m| m.pid == r.pid) {
+        "yes (marker present)".to_string()
+    } else if r.importance <= IMPORTANCE_VISIBLE {
+        format!("yes (importance {})", r.importance)
+    } else {
+        format!("no (importance {})", r.importance)
+    };
+    let _ = writeln!(s, "foreground at exit: {fg}\npss: {} kB\nrss: {} kB\ndescription: {}", r.pss_kb, r.rss_kb, r.description);
+    if let Some(t) = &r.trace {
+        s.push_str("\n--- ANR trace (first 64 KiB) ---\n");
+        s.push_str(t);
+        s.push('\n');
+    }
+    report_tail(&mut s, all_records, state);
+    s
+}
+
+/// The report for a session that died while in use with no exit record.
+pub fn format_unexpected_report(m: &Marker, now: u64, all_records: &str, state: &str) -> String {
+    let mut s = report_head("unexpected", now);
+    let _ = writeln!(s, "reason: none recorded (Android < 11 or record missing)\nforeground at exit: yes (marker present)\nsession start: {} (pid {})", utc_text(m.start), m.pid);
+    report_tail(&mut s, all_records, state);
+    s
+}
+
+/// Look at the previous run once at start-up: plan, write the reports,
+/// remember the newest record. Returns the names written or extended.
+/// `records` newest first (any order is sorted); `state` is the persisted
+/// `events-last.txt`.
+pub fn run_startup(dir: &CrashDir, marker: Option<Marker>, records: &[ExitRecord], state: &str) -> Vec<String> {
+    let seen = dir.exit_seen();
+    let mut fresh: Vec<ExitRecord> = records.iter().filter(|r| seen.map_or(true, |s| r.ts_ms > s)).cloned().collect();
+    fresh.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms));
+    fresh.truncate(MAX_EXIT_RECORDS);
+    let all = format_exit_records(&fresh);
+    let plan = plan_startup(marker.as_ref(), &fresh, seen.is_none(), |start| dir.has_crash_report_since(start));
+    let mut written = Vec::new();
+    for (i, verdict) in plan {
+        let name = match (verdict, fresh.get(i)) {
+            (Verdict::Ignore, _) => None,
+            (Verdict::Banner, Some(r)) => dir.merge_exit(r.ts_ms.max(0) as u64 / 1000, &format_exit_report("exit", r, marker.as_ref(), &all, state)),
+            (Verdict::Note, Some(r)) => {
+                let name = format!("crash-{}-note.txt", utc_stamp(r.ts_ms.max(0) as u64 / 1000));
+                dir.write_report(&name, &format_exit_report("note", r, marker.as_ref(), &all, state), true).then_some(name)
+            }
+            (Verdict::Banner, None) => marker.as_ref().and_then(|m| {
+                let now = unix_now();
+                let name = format!("crash-{}-unexpected.txt", utc_stamp(now));
+                dir.write_report(&name, &format_unexpected_report(m, now, &all, state), false).then_some(name)
+            }),
+            (Verdict::Note, None) => None,
+        };
+        written.extend(name);
+    }
+    if let Some(newest) = fresh.first() {
+        dir.set_exit_seen(newest.ts_ms);
+    }
+    written
+}
+
+// ------------------------------------------------------------ privacy
+
+/// `scheme://host[:port]` of a URL; `about:` / `data:` / `blob:` give the
+/// scheme only. Never includes a path, query, fragment or credentials.
+pub fn url_origin(url: &str) -> String {
+    let url = url.trim();
+    for scheme in ["about:", "data:", "blob:", "javascript:"] {
+        if url.len() >= scheme.len() && url[..scheme.len()].eq_ignore_ascii_case(scheme) {
+            return scheme.to_ascii_lowercase();
+        }
+    }
+    let Some(i) = url.find("://") else { return String::new() };
+    let rest = &url[i + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..end];
+    let auth = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    format!("{}://{}", &url[..i], auth)
+}
+
+/// Cut every URL-looking token to its origin (`data:` / `blob:` tokens
+/// become `data:…` / `blob:…`); other text and whitespace are kept.
+pub fn redact_urls(text: &str) -> String {
+    fn flush(tok: &mut String, out: &mut String) {
+        if tok.starts_with("data:") {
+            out.push_str("data:…");
+        } else if tok.starts_with("blob:") {
+            out.push_str("blob:…");
+        } else if let Some(i) = tok.find("://") {
+            let start = tok[..i].rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).map_or(0, |p| p + 1);
+            out.push_str(&tok[..start]);
+            out.push_str(&url_origin(&tok[start..]));
+        } else {
+            out.push_str(tok);
+        }
+        tok.clear();
+    }
+    let (mut out, mut tok) = (String::with_capacity(text.len()), String::new());
+    for c in text.chars() {
+        if c.is_whitespace() {
+            flush(&mut tok, &mut out);
+            out.push(c);
+        } else {
+            tok.push(c);
+        }
+    }
+    flush(&mut tok, &mut out);
+    out
+}
+
+/// `VmHWM` in kB from a `memory_line()` text.
+pub fn hwm_kb(memory: &str) -> Option<u64> {
+    memory.split("VmHWM ").nth(1)?.trim().trim_end_matches("kB").parse().ok()
 }
 
 // ------------------------------------------------------------ build info
@@ -770,6 +1111,10 @@ pub enum Trigger {
     Segv,
     Abort,
     TabPanic,
+    /// SIGKILL on itself: like an OEM killer, no handler runs.
+    Kill,
+    /// `exit(3)`: Android records EXIT_SELF with status 3.
+    Exit,
 }
 
 /// Recognise a test trigger typed in the address bar (exact text only).
@@ -779,6 +1124,8 @@ pub fn trigger_for(typed: &str) -> Option<Trigger> {
         "about:crashes?segv" => Some(Trigger::Segv),
         "about:crashes?abort" => Some(Trigger::Abort),
         "about:crashes?tabpanic" => Some(Trigger::TabPanic),
+        "about:crashes?kill" => Some(Trigger::Kill),
+        "about:crashes?exit" => Some(Trigger::Exit),
         _ => None,
     }
 }
@@ -886,7 +1233,7 @@ mod tests {
 
     #[test]
     fn crash_names_are_validated_strictly() {
-        for ok in ["crash-20261207-140309-panic.txt", "crash-20261207-140309-tab.txt", "crash-20261207-140309-exit.txt", "crash-1796652189-native.txt"] {
+        for ok in ["crash-20261207-140309-panic.txt", "crash-20261207-140309-tab.txt", "crash-20261207-140309-exit.txt", "crash-20261207-140309-unexpected.txt", "crash-20261207-140309-note.txt", "crash-1796652189-native.txt"] {
             assert!(is_crash_name(ok), "{ok}");
         }
         for bad in ["../x", "crash-1-native.txt/../../x", "crash-20261207-140309-panic.txt/", "crash-../x-native.txt", "events-last.txt", "crash-20261207-140309-bogus.txt", "crash-2026-1-panic.txt", "crash--native.txt", "a/crash-1796652189-native.txt", "crash-1796652189-native.txt.read", "crash-20261207-140309-panic.txt\n"] {
@@ -978,10 +1325,149 @@ mod tests {
         assert_eq!(unsafe { walk_frames(base + 8, base, &mut out) }, 0);
     }
 
+    fn rec(pid: i32, reason: i32, importance: i32) -> ExitRecord {
+        ExitRecord { ts_ms: 1_700_000_000_000 + pid as i64 * 1000, pid, reason, importance, description: "d".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn exit_reasons_are_filtered() {
+        for r in [8, 10, 11, 16] {
+            assert!(!exit_reason_interesting(r), "{r}");
+        }
+        for r in [0, 1, 2, 3, 13, 14, 15, 99] {
+            assert!(exit_reason_interesting(r), "{r}");
+        }
+        assert_eq!(reason_name(0), "UNKNOWN");
+        assert_eq!(reason_name(99), "UNKNOWN");
+        assert_eq!(reason_name(13), "OTHER");
+    }
+
+    #[test]
+    fn planner_decides_banner_note_or_ignore() {
+        let m = Marker { pid: 10, start: 1_700_000_000 };
+        let none = |_: u64| false;
+        let plan = |m: Option<&Marker>, r: &[ExitRecord]| plan_startup(m, r, false, none);
+        // (a) marker pid matches a SIGNALED record
+        assert_eq!(plan(Some(&m), &[rec(10, 2, 400)]), vec![(0, Verdict::Banner)]);
+        // (b) USER_REQUESTED with the marker: quiet note; (c) without: ignored
+        assert_eq!(plan(Some(&m), &[rec(10, 10, 100)]), vec![(0, Verdict::Note)]);
+        assert_eq!(plan(None, &[rec(10, 10, 100)]), vec![(0, Verdict::Ignore)]);
+        // (d) LOW_MEMORY in the background: note; (e) visible: banner
+        assert_eq!(plan(None, &[rec(11, 3, 400)]), vec![(0, Verdict::Note)]);
+        assert_eq!(plan(None, &[rec(11, 3, 100)]), vec![(0, Verdict::Banner)]);
+        // (f) a severe reason is a banner at any importance
+        assert_eq!(plan(None, &[rec(11, 5, 400)]), vec![(0, Verdict::Banner)]);
+        // (g) OTHER with the marker
+        assert_eq!(plan(Some(&m), &[rec(10, 13, 400)]), vec![(0, Verdict::Banner)]);
+        // (h) marker, no record, nothing written: "unexpected"; (i) covered: nothing
+        assert_eq!(plan(Some(&m), &[]), vec![(usize::MAX, Verdict::Banner)]);
+        assert_eq!(plan(Some(&m), &[rec(11, 3, 400)]), vec![(0, Verdict::Note), (usize::MAX, Verdict::Banner)]);
+        assert!(plan_startup(Some(&m), &[], false, |s| s == 1_700_000_000).is_empty());
+        // (j) the first scan only looks at the newest record
+        assert_eq!(plan_startup(None, &[rec(12, 2, 100), rec(11, 2, 100)], true, none), vec![(0, Verdict::Banner)]);
+        assert_eq!(plan(None, &[rec(12, 2, 100), rec(11, 2, 100)]).len(), 2);
+    }
+
+    #[test]
+    fn marker_round_trip_and_garbage() {
+        let dir = CrashDir::new(temp("marker"));
+        assert_eq!(dir.take_marker(), None);
+        dir.write_marker(4242, 1_700_000_000);
+        assert!(dir.path().join(MARKER).exists());
+        assert_eq!(dir.take_marker(), Some(Marker { pid: 4242, start: 1_700_000_000 }));
+        assert!(!dir.path().join(MARKER).exists());
+        dir.write_marker(1, 2);
+        dir.clear_marker();
+        assert_eq!(dir.take_marker(), None);
+        std::fs::write(dir.path().join(MARKER), "garbage\u{0}").unwrap();
+        assert_eq!(dir.take_marker(), None);
+        assert!(!dir.path().join(MARKER).exists());
+        assert!(!is_crash_name(MARKER));
+    }
+
+    #[test]
+    fn notes_rotate_separately_and_never_take_a_merge() {
+        let dir = CrashDir::new(temp("notes"));
+        for i in 0..7u64 {
+            let name = format!("crash-20261207-1403{i:02}-note.txt");
+            assert!(dir.write_report(&name, "n", true));
+            set_mtime(&dir, &name, 1_700_000_000 + i);
+        }
+        for i in 0..3u64 {
+            let name = format!("crash-20261207-1404{i:02}-exit.txt");
+            assert!(dir.write_report(&name, "e", false));
+            set_mtime(&dir, &name, 1_600_000_000 + i);
+        }
+        dir.rotate(KEEP_REPORTS);
+        let list = dir.list();
+        assert_eq!(list.iter().filter(|f| f.kind == "note").count(), 5);
+        assert_eq!(list.iter().filter(|f| f.kind == "exit").count(), 3);
+        assert!(dir.unread().iter().all(|f| f.kind == "exit"));
+        // a note near the exit time is not extended by a merge
+        let made = dir.merge_exit(1_700_000_003, "exit info").unwrap();
+        assert!(made.ends_with("-exit.txt"));
+        assert!(list.iter().filter(|f| f.kind == "note").all(|f| !dir.read(&f.name).unwrap().contains("exit info")));
+    }
+
+    #[test]
+    fn startup_writes_reports_with_state_and_all_records() {
+        let dir = CrashDir::new(temp("startup"));
+        let m = Marker { pid: 10, start: 1_700_000_000 };
+        let state = "origin: https://example.org\nnav start https://example.org/a/b?q=1#x\nmemory: VmRSS 1kB, VmHWM 2kB\n";
+        let recs = [rec(10, 13, 400), rec(9, 3, 400), rec(8, 10, 100)];
+        dir.set_exit_seen(0);
+        let names = run_startup(&dir, Some(m), &recs, state);
+        assert_eq!(names.len(), 2);
+        assert_eq!(dir.exit_seen(), Some(recs[0].ts_ms));
+        let unread = dir.unread();
+        assert_eq!(unread.len(), 1);
+        let text = dir.read(&unread[0].name).unwrap();
+        assert!(text.contains("kind: exit") && text.contains("reason: OTHER (13)") && text.contains("foreground at exit: yes (marker present)"));
+        assert!(text.contains("--- process exit records since the last start (unfiltered) ---") && text.contains("USER_REQUESTED (10)"));
+        assert!(text.contains("nav start https://example.org") && !text.contains("/a/b") && text.contains("VmHWM 2kB"));
+        assert!(dir.list().iter().any(|f| f.kind == "note" && !f.unread));
+        // seen: nothing new next time, and the marker-only path writes "unexpected"
+        assert!(run_startup(&dir, None, &recs, state).is_empty());
+        let names = run_startup(&dir, Some(m), &[], state);
+        assert!(names[0].ends_with("-unexpected.txt"));
+        let t = dir.read(&names[0]).unwrap();
+        assert!(t.contains("kind: unexpected") && t.contains("none recorded") && t.contains("session start:") && t.contains("(none)"));
+    }
+
+    #[test]
+    fn exit_record_block_lists_every_field() {
+        let mut r = rec(7, 13, 400);
+        r.status = 3;
+        r.pss_kb = 5;
+        r.rss_kb = 6;
+        let t = format_exit_records(&[r]);
+        for want in ["pid: 7", "reason: OTHER (13)", "status: 3", "importance: 400", "pss: 5 kB", "rss: 6 kB", "description: d"] {
+            assert!(t.contains(want), "{want}");
+        }
+        assert!(format_exit_records(&[]).contains("(none)"));
+    }
+
+    #[test]
+    fn origins_and_redaction() {
+        assert_eq!(url_origin("https://user:pw@example.org:8443/a?b#c"), "https://example.org:8443");
+        assert_eq!(url_origin("http://example.org"), "http://example.org");
+        assert_eq!(url_origin("about:crashes?kill"), "about:");
+        assert_eq!(url_origin("data:text/html,<p>x"), "data:");
+        assert_eq!(url_origin("blob:https://example.org/uuid"), "blob:");
+        assert_eq!(url_origin(""), "");
+        let t = "nav start https://example.org/a?b=1\nnav commit tab=0 (https://example.org/x)\nopen data:text/html,secret blob:https://example.org/id\nplain text\n";
+        let r = redact_urls(t);
+        assert_eq!(r, "nav start https://example.org\nnav commit tab=0 (https://example.org\nopen data:… blob:…\nplain text\n");
+        assert_eq!(hwm_kb("VmRSS 100kB, VmHWM 820000kB"), Some(820000));
+        assert_eq!(hwm_kb(""), None);
+    }
+
     #[test]
     fn triggers_match_exact_text_only() {
         assert_eq!(trigger_for("about:crashes?panic"), Some(Trigger::Panic));
         assert_eq!(trigger_for("about:crashes?segv"), Some(Trigger::Segv));
+        assert_eq!(trigger_for("about:crashes?kill"), Some(Trigger::Kill));
+        assert_eq!(trigger_for("about:crashes?exit"), Some(Trigger::Exit));
         assert_eq!(trigger_for("about:crashes?panic "), None);
         assert_eq!(trigger_for("about:crashes"), None);
         assert_eq!(signal_name(11), "SIGSEGV");

@@ -2276,6 +2276,15 @@ impl App {
             }
             Trigger::Abort => std::process::abort(),
             Trigger::TabPanic => self.send_active(ToContent::Crash),
+            Trigger::Kill => {
+                // SAFETY: SIGKILL on ourselves; nothing runs afterwards.
+                #[cfg(target_os = "android")]
+                unsafe {
+                    libc::kill(libc::getpid(), libc::SIGKILL);
+                }
+                std::process::abort()
+            }
+            Trigger::Exit => std::process::exit(3),
         }
     }
 
@@ -2495,6 +2504,7 @@ impl App {
     }
 
     pub(crate) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        crash::mark_running(false);
         self.save_session();
         if !self.options.private {
             self.history.flush(&self.profile.history_path());
@@ -2615,6 +2625,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.wake_tab(a, true);
             }
             self.send_active(ToContent::SetActive(true));
+            crash::mark_running(true);
             self.request_redraw();
             return;
         }
@@ -2684,12 +2695,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.save_zoom();
         self.save_cookies();
+        // The last memory figures go to disk, then the session no longer
+        // counts as in use (a later kill is a background kill).
+        crash_native::persist_events(true);
+        crash::mark_running(false);
     }
 
     /// Android `onLowMemory`: free what can be rebuilt.
     fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
         crash::event(format_args!("memory warning"));
         self.log_memory("low memory");
+        #[cfg(target_os = "android")]
+        crash_native::persist_events(true);
         let no_surface = self.surface.is_none();
         self.release_memory(no_surface);
         if no_surface {
@@ -2714,6 +2731,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(level) = android::take_pending_trim() {
                     crash::event(format_args!("trim memory level={level}"));
                     self.log_memory("trim");
+                    crash_native::persist_events(true);
                     // TRIM_MEMORY_UI_HIDDEN (20) and up: the app is not visible.
                     // RUNNING_LOW (10) and up: the system is short of memory.
                     if level >= 10 {

@@ -537,7 +537,11 @@ pub fn crashes_page(reports: &[(String, &'static str, String)], private: bool) -
         body.push_str(&format!("<div class=\"empty\" style=\"margin-top:16px\">{note}</div>"));
         return shell("Crash reports", &body);
     }
-    for (name, kind, text) in reports {
+    let (notes, real): (Vec<_>, Vec<_>) = reports.iter().partition(|(_, kind, _)| *kind == "note");
+    if real.is_empty() {
+        body.push_str("<div class=\"empty\" style=\"margin-top:16px\">No crash reports.</div>");
+    }
+    for (name, kind, text) in real {
         body.push_str(&format!(
             "<h2>{} <span class=\"muted\">{}</span><span class=\"actions\"><a href=\"rabbithole://crash/copy?name={}\">Copy</a></span></h2><pre style=\"white-space:pre-wrap\">{}</pre>",
             escape(name),
@@ -545,6 +549,17 @@ pub fn crashes_page(reports: &[(String, &'static str, String)], private: bool) -
             escape(&percent_encode(name)),
             escape(text)
         ));
+    }
+    if !notes.is_empty() {
+        body.push_str("<h2>Background exits <span class=\"muted\">(not crashes)</span></h2>");
+        for (name, _, text) in notes {
+            body.push_str(&format!(
+                "<p class=\"muted\">{} <a href=\"rabbithole://crash/copy?name={}\">Copy</a></p><pre class=\"muted\" style=\"white-space:pre-wrap;font-size:0.8em\">{}</pre>",
+                escape(name),
+                escape(&percent_encode(name)),
+                escape(text)
+            ));
+        }
     }
     shell("Crash reports", &body)
 }
@@ -732,6 +747,10 @@ mod tests {
         assert!(page.contains("rabbithole://crash/copy?name=crash-1796652189-native.txt"));
         assert!(page.contains("kind: signal &lt;b&gt;") && page.contains("white-space:pre-wrap"));
         assert!(page.contains("rabbithole://crash/delete-all"));
+        let mixed = crashes_page(&[("crash-20261207-140309-note.txt".into(), "note", "bg <i>".into()), ("crash-20261207-140309-exit.txt".into(), "exit", "real".into())], false);
+        let (real, quiet) = mixed.split_once("Background exits").unwrap();
+        assert!(real.contains("real") && !real.contains("bg") && quiet.contains("(not crashes)") && quiet.contains("bg &lt;i&gt;"));
+        assert!(quiet.contains("rabbithole://crash/copy?name=crash-20261207-140309-note.txt"));
     }
 
     #[test]
