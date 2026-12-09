@@ -20,7 +20,7 @@ use jni::sys::jobject;
 use jni::{jni_sig, jni_str, JValue, JavaVM};
 use winit::platform::android::activity::AndroidApp;
 
-use super::crash::{self, CrashDir, FixedBuf, Report, StaticBuf};
+use super::crash::{self, FixedBuf, Report, StaticBuf};
 
 const FATAL_SIGNALS: [c_int; 6] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT, libc::SIGTRAP];
 
@@ -388,32 +388,56 @@ pub fn promote_panic(thread: &str) {
 
 // ------------------------------------------------------ persisted events
 
-static LAST_PERSIST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+struct Persisted {
+    at: Instant,
+    count: usize,
+    mem_checked: Instant,
+    hwm_kb: u64,
+}
+
+static LAST_PERSIST: Mutex<Option<Persisted>> = Mutex::new(None);
+
+/// Peak-memory growth that is worth a new write without new events.
+const HWM_STEP_KB: u64 = 16 * 1024;
 
 /// Write `events-last.txt` when new events exist and 3 s passed since the
-/// last write (or `force`). Cheap enough for the UI loop.
+/// last write (or `force`), or when VmHWM grew by 16 MB (checked at most
+/// every 10 s) so the last memory figures are on disk after a kill. Cheap
+/// enough for the UI loop.
 pub fn persist_events(force: bool) {
     let count = crash::ring().count();
     let Ok(mut last) = LAST_PERSIST.try_lock() else { return };
-    let due = match *last {
-        Some((_, seen)) if seen == count => false,
-        Some((at, _)) => force || at.elapsed() >= Duration::from_secs(3),
+    let mut memory = None;
+    let due = match last.as_ref() {
         None => true,
+        Some(p) if p.count != count => force || p.at.elapsed() >= Duration::from_secs(3),
+        Some(p) if p.mem_checked.elapsed() >= Duration::from_secs(10) => {
+            let line = crash::memory_line();
+            let grew = crash::hwm_kb(&line).is_some_and(|h| h >= p.hwm_kb + HWM_STEP_KB);
+            memory = Some(line);
+            grew
+        }
+        Some(_) => false,
     };
     if !due {
+        if let (Some(p), Some(_)) = (last.as_mut(), memory) {
+            p.mem_checked = Instant::now();
+        }
         return;
     }
-    *last = Some((Instant::now(), count));
+    let line = memory.unwrap_or_else(crash::memory_line);
+    let now = Instant::now();
+    *last = Some(Persisted { at: now, count, mem_checked: now, hwm_kb: crash::hwm_kb(&line).unwrap_or(0) });
     if let Some(dir) = crash::global_dir() {
-        let _ = std::fs::write(dir.events_path(), crash::format_state(&crash::memory_line()));
+        let _ = std::fs::write(dir.events_path(), crash::format_state(&line));
     }
 }
 
 /// When `persist_events` next has something to do.
 pub fn persist_due() -> Option<Instant> {
     let last = LAST_PERSIST.try_lock().ok()?;
-    match *last {
-        Some((at, seen)) if seen != crash::ring().count() => Some(at + Duration::from_secs(3)),
+    match &*last {
+        Some(p) if p.count != crash::ring().count() => Some(p.at + Duration::from_secs(3)),
         _ => None,
     }
 }
@@ -421,15 +445,28 @@ pub fn persist_due() -> Option<Instant> {
 // ------------------------------------------------------------ start-up scan
 
 /// On start: attach a panic that preceded a native crash to its report,
-/// then add Android's process-exit record of the previous run.
+/// then judge how the previous run ended (session marker and Android's
+/// process-exit records), write the reports and mark this session as
+/// running.
 pub fn startup_scan(app: &AndroidApp) {
     let Some(dir) = crash::global_dir() else { return };
     if let Some(name) = dir.attach_panic_to_native() {
         log::info!("crash: attached the last panic to {name}");
     }
-    if let Err(e) = exit_reasons(app, dir) {
+    let marker = dir.take_marker();
+    let records = exit_records(app).unwrap_or_else(|e| {
         log::warn!("crash: process exit records unavailable: {e}");
+        Vec::new()
+    });
+    for r in &records {
+        log::info!("crash: exit record\n{}", crash::format_exit_record(r));
     }
+    log::info!("crash: previous session marker {marker:?}, {} exit records", records.len());
+    let state = std::fs::read_to_string(dir.events_path()).unwrap_or_default();
+    for name in crash::run_startup(dir, marker, &records, &state) {
+        log::info!("crash: start-up report {name}");
+    }
+    crash::mark_running(true);
 }
 
 pub(crate) fn jstr(env: &jni::Env, obj: JObject) -> String {
@@ -442,100 +479,53 @@ pub(crate) fn jstr(env: &jni::Env, obj: JObject) -> String {
     }
 }
 
-fn reason_name(reason: i32) -> &'static str {
-    match reason {
-        1 => "EXIT_SELF",
-        2 => "SIGNALED",
-        3 => "LOW_MEMORY",
-        4 => "CRASH",
-        5 => "CRASH_NATIVE",
-        6 => "ANR",
-        7 => "INITIALIZATION_FAILURE",
-        8 => "PERMISSION_CHANGE",
-        9 => "EXCESSIVE_RESOURCE_USAGE",
-        10 => "USER_REQUESTED",
-        11 => "USER_STOPPED",
-        12 => "DEPENDENCY_DIED",
-        13 => "OTHER",
-        14 => "FREEZER",
-        15 => "PACKAGE_STATE_CHANGE",
-        16 => "PACKAGE_UPDATED",
-        _ => "UNKNOWN",
-    }
-}
-
-/// Reasons worth a report: SIGNALED, LOW_MEMORY, CRASH, CRASH_NATIVE, ANR,
-/// INITIALIZATION_FAILURE, EXCESSIVE_RESOURCE_USAGE, DEPENDENCY_DIED, FREEZER.
-fn interesting(reason: i32) -> bool {
-    matches!(reason, 2 | 3 | 4 | 5 | 6 | 7 | 9 | 12 | 14)
-}
-
-fn exit_reasons(app: &AndroidApp, dir: &CrashDir) -> Result<(), String> {
+/// Up to 16 of Android's exit records for this package (SDK >= 30).
+fn exit_records(app: &AndroidApp) -> Result<Vec<crash::ExitRecord>, String> {
     if AndroidApp::sdk_version() < 30 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // SAFETY: the VM pointer comes from android-activity and lives for the process.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr() as jobject;
-    let seen_path = dir.path().join("exit-seen");
-    let seen: i64 = std::fs::read_to_string(&seen_path).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
-    let found = vm
-        .attach_current_thread(|env| -> Result<Option<(i64, String)>, jni::errors::Error> {
-            // SAFETY: a global reference owned by android-activity; JObject has no Drop.
-            let activity = unsafe { JObject::from_raw(env, activity_ptr) };
-            let pkg = env.call_method(&activity, jni_str!("getPackageName"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
-            let name: JObject = env.new_string("activity")?.into();
-            let am = env.call_method(&activity, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::from(&name)])?.l()?;
-            let list = env
-                .call_method(&am, jni_str!("getHistoricalProcessExitReasons"), jni_sig!("(Ljava/lang/String;II)Ljava/util/List;"), &[JValue::from(&pkg), JValue::Int(0), JValue::Int(5)])?
-                .l()?;
-            let size = env.call_method(&list, jni_str!("size"), jni_sig!("()I"), &[])?.i()?;
-            if size <= 0 {
-                return Ok(None);
-            }
-            let item = env.call_method(&list, jni_str!("get"), jni_sig!("(I)Ljava/lang/Object;"), &[JValue::Int(0)])?.l()?;
-            let ts = env.call_method(&item, jni_str!("getTimestamp"), jni_sig!("()J"), &[])?.j()?;
-            if ts <= seen {
-                return Ok(None);
-            }
-            let reason = env.call_method(&item, jni_str!("getReason"), jni_sig!("()I"), &[])?.i()?;
-            if !interesting(reason) {
-                return Ok(Some((ts, String::new())));
-            }
-            let status = env.call_method(&item, jni_str!("getStatus"), jni_sig!("()I"), &[])?.i()?;
-            let importance = env.call_method(&item, jni_str!("getImportance"), jni_sig!("()I"), &[])?.i()?;
-            let pss = env.call_method(&item, jni_str!("getPss"), jni_sig!("()J"), &[])?.j()?;
-            let rss = env.call_method(&item, jni_str!("getRss"), jni_sig!("()J"), &[])?.j()?;
-            let desc = env.call_method(&item, jni_str!("getDescription"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
-            let desc = jstr(env, desc);
-            let mut text = format!(
-                "RabbitHole crash report\nkind: exit\ntime: {}\nversion: {} ({})\ndevice: {}\nreason: {} ({reason})\nstatus: {status}\nimportance: {importance}\npss: {pss} kB\nrss: {rss} kB\ndescription: {desc}\n",
-                crash::utc_text((ts / 1000) as u64),
-                crash::VERSION,
-                crash::revision(),
-                device_info(),
-                reason_name(reason),
-            );
-            if reason == 6 {
-                text.push_str("\n--- ANR trace (first 64 KiB) ---\n");
-                text.push_str(&anr_trace(env, &item).unwrap_or_else(|e| format!("(unavailable: {e})")));
-            }
-            if let Ok(events) = std::fs::read_to_string(dir.events_path()) {
-                text.push_str("\n--- persisted events of the previous run ---\n");
-                text.push_str(&events);
-            }
-            Ok(Some((ts, text)))
-        })
-        .map_err(|e| e.to_string())?;
-    if let Some((ts, text)) = found {
-        let _ = std::fs::write(&seen_path, ts.to_string());
-        if !text.is_empty() {
-            if let Some(name) = dir.merge_exit((ts / 1000) as u64, &text) {
-                log::info!("crash: exit record saved in {name}");
+    vm.attach_current_thread(|env| -> Result<Vec<crash::ExitRecord>, jni::errors::Error> {
+        // SAFETY: a global reference owned by android-activity; JObject has no Drop.
+        let activity = unsafe { JObject::from_raw(env, activity_ptr) };
+        let pkg = env.call_method(&activity, jni_str!("getPackageName"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        let name: JObject = env.new_string("activity")?.into();
+        let am = env.call_method(&activity, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::from(&name)])?.l()?;
+        let list = env
+            .call_method(&am, jni_str!("getHistoricalProcessExitReasons"), jni_sig!("(Ljava/lang/String;II)Ljava/util/List;"), &[JValue::from(&pkg), JValue::Int(0), JValue::Int(crash::MAX_EXIT_RECORDS as i32)])?
+            .l()?;
+        let size = env.call_method(&list, jni_str!("size"), jni_sig!("()I"), &[])?.i()?;
+        let mut out = Vec::new();
+        for i in 0..size {
+            // A failing item ends the list but keeps what was read.
+            match exit_record(env, &list, i) {
+                Ok(r) => out.push(r),
+                Err(e) => {
+                    log::warn!("crash: exit record {i} unreadable: {e}");
+                    break;
+                }
             }
         }
-    }
-    Ok(())
+        Ok(out)
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn exit_record(env: &mut jni::Env, list: &JObject, i: i32) -> Result<crash::ExitRecord, jni::errors::Error> {
+    let item = env.call_method(list, jni_str!("get"), jni_sig!("(I)Ljava/lang/Object;"), &[JValue::Int(i)])?.l()?;
+    let ts_ms = env.call_method(&item, jni_str!("getTimestamp"), jni_sig!("()J"), &[])?.j()?;
+    let pid = env.call_method(&item, jni_str!("getPid"), jni_sig!("()I"), &[])?.i()?;
+    let reason = env.call_method(&item, jni_str!("getReason"), jni_sig!("()I"), &[])?.i()?;
+    let status = env.call_method(&item, jni_str!("getStatus"), jni_sig!("()I"), &[])?.i()?;
+    let importance = env.call_method(&item, jni_str!("getImportance"), jni_sig!("()I"), &[])?.i()?;
+    let pss_kb = env.call_method(&item, jni_str!("getPss"), jni_sig!("()J"), &[])?.j()?;
+    let rss_kb = env.call_method(&item, jni_str!("getRss"), jni_sig!("()J"), &[])?.j()?;
+    let desc = env.call_method(&item, jni_str!("getDescription"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+    let description = jstr(env, desc);
+    let trace = (reason == 6).then(|| anr_trace(env, &item).unwrap_or_else(|e| format!("(unavailable: {e})")));
+    Ok(crash::ExitRecord { ts_ms, pid, reason, status, importance, pss_kb, rss_kb, description, trace })
 }
 
 fn anr_trace(env: &mut jni::Env, info: &JObject) -> Result<String, jni::errors::Error> {
@@ -561,7 +551,7 @@ fn anr_trace(env: &mut jni::Env, info: &JObject) -> Result<String, jni::errors::
 
 /// Put `text` on the Android system clipboard (and read it back for the log).
 pub fn clipboard_set(app: &AndroidApp, text: &str) -> bool {
-    // SAFETY: as in `exit_reasons`.
+    // SAFETY: as in `exit_records`.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr() as jobject;
     let r = vm.attach_current_thread(|env| -> Result<i32, jni::errors::Error> {

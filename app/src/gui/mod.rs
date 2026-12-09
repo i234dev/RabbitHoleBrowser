@@ -308,6 +308,9 @@ pub struct App {
     pub(crate) session_saved: Instant,
     /// The previous run did not exit cleanly.
     pub(crate) recovered_crash: bool,
+    /// Android: the previous run was last seen in the background; tabs are
+    /// restored silently.
+    pub(crate) restore_after_background: bool,
     /// The next selection text from the page starts a search.
     pub(crate) pending_search: bool,
     /// Cookie dialogs handled automatically and per-site rules.
@@ -348,7 +351,10 @@ impl App {
             autocookies.log.clear();
         }
         let main_window = !options.private && !options.new_window;
-        let recovered_crash = main_window && profile.running_marker().exists();
+        let previous = if main_window { profile.running_marker().exists().then(|| std::fs::read_to_string(profile.running_marker()).unwrap_or_default()) } else { None };
+        let previous = crate::profile::Profile::previous_run(previous.as_deref());
+        let recovered_crash = previous == crate::profile::PreviousRun::Unclean;
+        let restore_after_background = previous == crate::profile::PreviousRun::Background;
         if main_window {
             let _ = std::fs::write(profile.running_marker(), std::process::id().to_string());
         }
@@ -427,6 +433,7 @@ impl App {
             session_dirty: false,
             session_saved: Instant::now(),
             recovered_crash,
+            restore_after_background,
             pending_search: false,
             autocookies,
             stats: UiStats::new(std::env::var_os("RH_UI_STATS").is_some()),
@@ -2414,6 +2421,15 @@ impl App {
             }
             Trigger::Abort => std::process::abort(),
             Trigger::TabPanic => self.send_active(ToContent::Crash),
+            Trigger::Kill => {
+                // SAFETY: SIGKILL on ourselves; nothing runs afterwards.
+                #[cfg(target_os = "android")]
+                unsafe {
+                    libc::kill(libc::getpid(), libc::SIGKILL);
+                }
+                std::process::abort()
+            }
+            Trigger::Exit => std::process::exit(3),
         }
     }
 
@@ -2633,6 +2649,7 @@ impl App {
     }
 
     pub(crate) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        crash::mark_running(false);
         self.save_session();
         self.save_downloads();
         if !self.options.private {
@@ -2660,7 +2677,7 @@ impl App {
             for (i, u) in explicit.iter().enumerate() {
                 self.new_tab(Some(u), i > 0);
             }
-        } else if self.is_main_window() && (self.settings.restore_session || self.recovered_crash) {
+        } else if self.is_main_window() && (self.settings.restore_session || self.recovered_crash || self.restore_after_background) {
             let session = Session::load(&self.profile.session_path());
             for st in &session.tabs {
                 let at = self.tabs.len();
@@ -2754,6 +2771,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.wake_tab(a, true);
             }
             self.send_active(ToContent::SetActive(true));
+            crash::mark_running(true);
+            if self.is_main_window() && !self.options.private {
+                let _ = std::fs::write(self.profile.running_marker(), std::process::id().to_string());
+            }
             self.request_redraw();
             return;
         }
@@ -2823,12 +2844,21 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.save_zoom();
         self.save_cookies();
+        // The last memory figures go to disk, then the session no longer
+        // counts as in use (a later kill is a background kill).
+        crash_native::persist_events(true);
+        crash::mark_running(false);
+        if self.is_main_window() && !self.options.private {
+            let _ = std::fs::write(self.profile.running_marker(), "background");
+        }
     }
 
     /// Android `onLowMemory`: free what can be rebuilt.
     fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
         crash::event(format_args!("memory warning"));
         self.log_memory("low memory");
+        #[cfg(target_os = "android")]
+        crash_native::persist_events(true);
         let no_surface = self.surface.is_none();
         self.release_memory(no_surface);
         if no_surface {
@@ -2854,6 +2884,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(level) = android::take_pending_trim() {
                     crash::event(format_args!("trim memory level={level}"));
                     self.log_memory("trim");
+                    crash_native::persist_events(true);
                     // TRIM_MEMORY_UI_HIDDEN (20) and up: the app is not visible.
                     // RUNNING_LOW (10) and up: the system is short of memory.
                     if level >= 10 {
