@@ -173,7 +173,7 @@ fn layer_props_become_the_quad_transform_and_opacity() {
     assert_eq!(q.corners[3], [107.0, 73.0]);
     assert_eq!(q.opacity, 0.25);
     assert!(!q.smooth, "a whole-pixel translation stays exact");
-    let rotated = LayerProps { transform: [0.0, 1.0, -1.0, 0.0, 0.0, 0.0], opacity: 1.0 };
+    let rotated = LayerProps { transform: [0.0, 1.0, -1.0, 0.0, 150.0, 0.0], opacity: 1.0 };
     let mut g = f.clone();
     g.layer_props = vec![rotated];
     c.render(&scene(&chrome, Some(&g), 0.0)).unwrap();
