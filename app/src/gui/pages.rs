@@ -371,8 +371,56 @@ fn select_row(label: &str, key: &str, options: &[(&str, &str)], current: &str) -
     )
 }
 
+/// What the settings page shows about the ad and tracker blocker.
+#[derive(Debug, Clone, Default)]
+pub struct AdblockSection {
+    pub lists: Vec<rabbithole_engine::net::blocker::ListInfo>,
+    /// Sites where blocking is off.
+    pub sites: Vec<String>,
+    pub updating: bool,
+    pub private: bool,
+}
+
+fn adblock_section_html(a: &AdblockSection) -> String {
+    let mut out = String::from("<h2>Filter lists</h2><div class=\"card\"><table>");
+    for l in &a.lists {
+        let rules = l.rules.map(|n| format!("{n} rules")).unwrap_or_else(|| "rules loading…".into());
+        out.push_str(&format!(
+            "<tr><td class=\"k\">{}</td><td>version {} &middot; {} &middot; {}</td></tr>",
+            escape(l.name),
+            escape(&l.version),
+            escape(&l.source),
+            escape(&rules)
+        ));
+    }
+    let button = if a.private {
+        "<span class=\"muted\">Not available in private windows</span>".to_string()
+    } else if a.updating {
+        "<span class=\"muted\">Updating…</span>".to_string()
+    } else {
+        "<a class=\"toggle\" href=\"rabbithole://adblock/update\">Update lists now</a>".to_string()
+    };
+    out.push_str(&format!("<tr><td class=\"k\">Update<br><span class=\"muted\" style=\"font-size:12px\">Downloads EasyList and EasyPrivacy from easylist.to</span></td><td>{button}</td></tr>"));
+    out.push_str("</table></div>");
+    out.push_str("<h2>Sites where ads and trackers are allowed</h2>");
+    if a.sites.is_empty() {
+        out.push_str("<div class=\"empty\">None. Use the main menu entry “Ads &amp; trackers” on a page to allow one.</div>");
+    } else {
+        out.push_str("<ul>");
+        for site in &a.sites {
+            out.push_str(&format!(
+                "<li><span class=\"actions\"><a href=\"rabbithole://adblock/remove?{}\">remove</a></span><b>{}</b></li>",
+                escape(&percent_encode(site)),
+                escape(site)
+            ));
+        }
+        out.push_str("</ul>");
+    }
+    out
+}
+
 /// `about:settings`
-pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &str, notice: Option<&str>, private: bool) -> String {
+pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &str, notice: Option<&str>, private: bool, adblock: &AdblockSection) -> String {
     let mut body = String::new();
     if let Some(n) = notice {
         body.push_str(&format!("<div class=\"card\">{}</div>", escape(n)));
@@ -414,6 +462,8 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     body.push_str("<tr><td class=\"k\">Handled cookie dialogs</td><td><a class=\"toggle\" href=\"about:autocookies\">Log and per-site rules</a></td></tr>");
     body.push_str("<tr><td class=\"k\">Clear browsing data</td><td><a class=\"toggle\" href=\"rabbithole://data/clear-history\">History</a><a class=\"toggle\" href=\"rabbithole://data/clear-cookies\">All cookies and site data</a><a class=\"toggle\" href=\"rabbithole://data/clear-cache\">Cache</a></td></tr>");
     body.push_str("</table></div>");
+
+    body.push_str(&adblock_section_html(adblock));
 
     body.push_str("<h2>Downloads</h2><div class=\"card\"><table>");
     let dir_help = format!("Empty: {}", escape(default_download_dir));
@@ -810,7 +860,16 @@ mod tests {
     fn settings_page_has_controls() {
         let s = Settings::default();
         let sites = vec![SiteData { host: "example.com".into(), cookies: 2, zoom: Some(1.5) }];
-        let page = settings_page(&s, &sites, "/home/u/Downloads", None, false);
+        let ad = AdblockSection {
+            lists: vec![rabbithole_engine::net::blocker::ListInfo { name: "easylist", version: "202612090942".into(), source: "bundled".into(), rules: Some(1234), unsupported: Some(5) }],
+            sites: vec!["example.com".into()],
+            updating: false,
+            private: false,
+        };
+        let page = settings_page(&s, &sites, "/home/u/Downloads", None, false, &ad);
+        assert!(page.contains("rabbithole://adblock/update"));
+        assert!(page.contains("rabbithole://adblock/remove?example.com"));
+        assert!(page.contains("202612090942") && page.contains("bundled") && page.contains("1234"));
         assert!(page.contains("rabbithole://settings/set?key=javascript&amp;value=0"));
         assert!(page.contains("<option value=\"duckduckgo\" selected>"));
         assert!(page.contains("rabbithole://data/clear-site?example.com"));

@@ -735,7 +735,7 @@ impl App {
             MenuItem::new("Page text", Action::ViewText),
             MenuItem::new("Developer tools", Action::ToggleDevtools).key("F12"),
             MenuItem::new(if self.settings.javascript { "Disable JavaScript" } else { "Enable JavaScript" }, Action::ToggleJavaScript).sep(),
-            MenuItem::new(if self.settings.block_trackers { "Allow ads & trackers" } else { "Block ads & trackers" }, Action::ToggleTrackerBlocking),
+            self.ads_menu_item(),
             MenuItem::new(&format!("Cookie dialogs: {}", self.settings.cookie_consent.label()), Action::CycleCookieConsent).key("click to change").sep(),
             MenuItem::new("Handled cookie dialogs…", Action::AutoCookies),
             MenuItem::new("Settings", Action::Settings).key("Ctrl+,").sep(),
@@ -748,6 +748,7 @@ impl App {
             if cfg!(target_os = "android") {
                 items.insert(6, MenuItem::new("Share…", Action::SharePage));
                 items.insert(7, MenuItem::new("Open with…", Action::OpenWith));
+                items.insert(8, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
             }
         }
         let m = if chrome.mobile {
@@ -979,6 +980,8 @@ impl App {
             Action::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
             Action::ToggleJavaScript => self.toggle_javascript(),
             Action::ToggleTrackerBlocking => self.toggle_tracker_blocking(),
+            Action::ToggleSiteAds => self.toggle_site_ads(),
+            Action::AddToHomeScreen => self.add_to_home_screen(),
             Action::CycleCookieConsent => self.cycle_cookie_consent(),
             Action::AutoCookies => self.navigate_tab(idx, "about:autocookies", true),
             Action::ToggleDevtools => self.toggle_devtools(),
