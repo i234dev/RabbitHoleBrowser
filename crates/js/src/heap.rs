@@ -1541,6 +1541,38 @@ impl Heap {
         self.objects.len()
     }
 
+    /// Free the heap in pieces: drop objects from the end of the table
+    /// until `deadline` (the clock is read every [`DRAIN_CHUNK`] slots) and
+    /// return whether some are left. Objects refer to each other by id, so
+    /// the order does not matter; the heap must not be used afterwards
+    /// except to drain it further or to drop it (at any point). Meant for
+    /// a heap of a realm that is gone (see [`defer_teardown`]).
+    pub fn drain_step(&mut self, deadline: std::time::Instant) -> bool {
+        #[cfg(feature = "jit")]
+        let _defer = crate::jit::DeferCode::begin();
+        self.marking = false;
+        self.phase = GcPhase::Idle;
+        self.grey = Vec::new();
+        self.weak = Vec::new();
+        self.ephemerons = Default::default();
+        self.swept = Vec::new();
+        while !self.objects.is_empty() {
+            let keep = self.objects.len().saturating_sub(DRAIN_CHUNK);
+            self.objects.truncate(keep);
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+        if self.objects.is_empty() {
+            self.objects = Vec::new();
+            self.marks = Vec::new();
+            self.free = Vec::new();
+            self.live_count = 0;
+            return false;
+        }
+        true
+    }
+
     /// Drop the empty slots at the end of the object table and give the
     /// spare capacity back (call between collections, from the host's
     /// idle/trim path).
@@ -2045,4 +2077,108 @@ pub fn trace_frame(f: &Frame, out: &mut Vec<Value>) {
             push_val(out, v);
         }
     }
+}
+
+/// Slots dropped between two clock reads by [`Heap::drain_step`].
+pub const DRAIN_CHUNK: usize = 64;
+
+/// Heaps smaller than this many slots are freed with their realm.
+const DEFER_MIN_SLOTS: usize = 20_000;
+
+/// Teardown work done since the graveyard was last empty.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TeardownStats {
+    /// Heaps that went through the graveyard.
+    pub heaps: usize,
+    pub slots: usize,
+    pub slices: usize,
+    pub total: std::time::Duration,
+    pub max_slice: std::time::Duration,
+}
+
+#[derive(Default)]
+struct Graveyard {
+    heaps: Vec<Heap>,
+    stats: TeardownStats,
+    finished: Option<TeardownStats>,
+}
+
+thread_local! {
+    static DEFER_TEARDOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GRAVEYARD: std::cell::RefCell<Graveyard> = std::cell::RefCell::new(Graveyard::default());
+}
+
+/// From now on (on this thread) the heap of a large realm that is dropped
+/// is not freed right away but parked, to be freed in slices by
+/// [`teardown_step`] (the embedder must call it; heaps left at thread exit
+/// are dropped with the thread). Everything else of the realm is dropped
+/// as usual, only the objects (and what they own) wait.
+pub fn defer_teardown(on: bool) {
+    DEFER_TEARDOWN.with(|d| d.set(on));
+}
+
+/// A realm is being dropped: park its heap if deferral is on and it is big.
+pub(crate) fn park(heap: &mut Heap) {
+    if heap.len() < DEFER_MIN_SLOTS || !DEFER_TEARDOWN.try_with(|d| d.get()).unwrap_or(false) {
+        return;
+    }
+    let corpse = std::mem::replace(heap, Heap::new());
+    let _ = GRAVEYARD.try_with(|g| match g.try_borrow_mut() {
+        Ok(mut g) => {
+            g.stats.heaps += 1;
+            g.stats.slots += corpse.len();
+            g.heaps.push(corpse);
+        }
+        // Dropped from inside a teardown step: free it now.
+        Err(_) => drop(corpse),
+    });
+}
+
+/// Is some heap waiting to be freed?
+pub fn teardown_pending() -> bool {
+    GRAVEYARD.try_with(|g| g.try_borrow().map_or(true, |g| !g.heaps.is_empty())).unwrap_or(false)
+}
+
+/// Free parked heaps until `deadline`; returns whether some work is left.
+/// When the last heap is gone the statistics of the whole teardown are
+/// available from [`take_teardown_stats`].
+pub fn teardown_step(deadline: std::time::Instant) -> bool {
+    let t0 = std::time::Instant::now();
+    // The borrow is released while objects drop (their destructors may
+    // drop realms, which park or free theirs).
+    let heap = GRAVEYARD.try_with(|g| g.try_borrow_mut().ok().and_then(|mut g| g.heaps.pop())).ok().flatten();
+    if let Some(mut heap) = heap {
+        let more = heap.drain_step(deadline);
+        if more {
+            let _ = GRAVEYARD.try_with(|g| g.borrow_mut().heaps.push(std::mem::replace(&mut heap, Heap::new())));
+        }
+        drop(heap);
+    }
+    #[cfg(feature = "jit")]
+    let mut left = crate::jit::release_deferred_code(Some(deadline));
+    #[cfg(not(feature = "jit"))]
+    let mut left = false;
+    let _ = GRAVEYARD.try_with(|g| {
+        let mut g = g.borrow_mut();
+        let d = t0.elapsed();
+        g.stats.slices += 1;
+        g.stats.total += d;
+        g.stats.max_slice = g.stats.max_slice.max(d);
+        left |= !g.heaps.is_empty();
+        if !left {
+            g.finished = Some(std::mem::take(&mut g.stats));
+        }
+    });
+    left
+}
+
+/// Free everything parked now.
+pub fn teardown_finish() {
+    while teardown_step(std::time::Instant::now() + std::time::Duration::from_secs(3600)) {}
+}
+
+/// The statistics of the last finished teardown, once (None: none finished
+/// since the last call).
+pub fn take_teardown_stats() -> Option<TeardownStats> {
+    GRAVEYARD.try_with(|g| g.try_borrow_mut().ok().and_then(|mut g| g.finished.take())).ok().flatten()
 }

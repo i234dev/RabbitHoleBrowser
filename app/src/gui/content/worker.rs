@@ -31,6 +31,14 @@ const SCRIPT_SLICE: Duration = Duration::from_millis(50);
 /// Longest garbage collector step taken from idle time: input waits at
 /// most this long.
 const IDLE_GC_STEP: Duration = Duration::from_millis(4);
+/// Longest slice of the old page's teardown taken in a turn that has other
+/// work (scripts running, messages handled): small, but every turn takes
+/// one, so the teardown always finishes.
+const BUSY_TEARDOWN_STEP: Duration = Duration::from_millis(2);
+/// A teardown still running this long after the navigation takes slices of
+/// [`ESCALATED_TEARDOWN_STEP`] in busy turns.
+const TEARDOWN_ESCALATE_AFTER: Duration = Duration::from_secs(3);
+const ESCALATED_TEARDOWN_STEP: Duration = Duration::from_millis(8);
 /// The deferred post-load memory reclaim waits for this long without user
 /// input (it cannot be interrupted once started).
 const SETTLE_QUIET: Duration = Duration::from_millis(500);
@@ -246,6 +254,13 @@ struct Worker {
     last_input: Instant,
     /// The last idle collector step left work.
     gc_more: bool,
+    /// Heaps of replaced pages wait to be freed in slices
+    /// (`rabbithole_js::heap::teardown_step`).
+    teardown_more: bool,
+    /// A navigation happened: once its old page is gone, trim the caches
+    /// it held and give the allocator's free memory back (off the
+    /// critical path).
+    post_navigation_due: Option<Instant>,
     /// A `scroll` event was throttled: fire it once the interval passes
     /// (the last position of a gesture must reach scroll listeners and
     /// IntersectionObservers).
@@ -276,6 +291,9 @@ struct Worker {
 
 impl Worker {
     fn new(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, tx: Sender<Inbox>, busy: Arc<AtomicU64>) -> Worker {
+        // The JS heap of a page that is replaced is freed in slices from the
+        // loop (see `teardown_slice`), not in the navigation's turn.
+        rabbithole_js::heap::defer_teardown(true);
         let mut engine = if config.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.window_context = config.window_context.as_ref().map(|binding| binding.context());
         engine.loader = config.loader.clone();
@@ -321,6 +339,8 @@ impl Worker {
             commit_at: None,
             last_input: Instant::now(),
             gc_more: false,
+            teardown_more: false,
+            post_navigation_due: None,
             scroll_event_pending: false,
             dirty: false,
             frame_seq: 0,
@@ -364,7 +384,7 @@ impl Worker {
             // Idle: garbage collector work in short steps, messages first.
             // A settle past its deadline runs before further idle collection.
             let overdue = matches!(self.settle_step(), SettleStep::Run { forced: true });
-            let first = if !overdue && self.idle_gc(wake) {
+            let first = if !overdue && (self.idle_teardown(wake) || self.idle_gc(wake)) {
                 match rx.try_recv() {
                     Ok(m) => Some(m),
                     Err(TryRecvError::Empty) => continue,
@@ -443,6 +463,11 @@ impl Worker {
             self.send_session_changes();
             let t3 = Instant::now();
             self.flush();
+            if self.teardown_more {
+                // A teardown older than this takes bigger slices.
+                let old = self.post_navigation_due.is_some_and(|t| t.elapsed() > TEARDOWN_ESCALATE_AFTER);
+                self.teardown_slice(if old { ESCALATED_TEARDOWN_STEP } else { BUSY_TEARDOWN_STEP });
+            }
             if debug_content() && t0.elapsed() > Duration::from_millis(100) {
                 let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
                 let cpu = match (cpu0, rabbithole_js::realm::thread_cpu_time()) {
@@ -461,6 +486,64 @@ impl Worker {
                 );
             }
         }
+    }
+
+    /// Teardown of replaced pages while nothing is due for at least a
+    /// millisecond, in slices of at most [`IDLE_GC_STEP`]; returns whether
+    /// it did some and more remains. Also runs what waits for the teardown
+    /// to be done.
+    fn idle_teardown(&mut self, wake: Option<Duration>) -> bool {
+        let step = match wake {
+            Some(d) if d < Duration::from_millis(1) => return false,
+            Some(d) => d.min(IDLE_GC_STEP),
+            None => IDLE_GC_STEP,
+        };
+        if self.teardown_more {
+            self.teardown_slice(step);
+            return self.teardown_more;
+        }
+        if self.post_navigation_due.is_some() {
+            self.finish_navigation();
+        }
+        false
+    }
+
+    /// Free parked heaps for at most `step`.
+    fn teardown_slice(&mut self, step: Duration) {
+        self.teardown_more = rabbithole_js::heap::teardown_step(Instant::now() + step);
+        if !self.teardown_more {
+            if let Some(st) = rabbithole_js::heap::take_teardown_stats() {
+                crate::gui::memlog::log_line(&format!(
+                    "teardown tab={} heaps={} slots={} slices={} total={:?} max_slice={:?} since_nav={:?}",
+                    self.tab_id, st.heaps, st.slots, st.slices, st.total, st.max_slice,
+                    self.post_navigation_due.map(|t| t.elapsed())
+                ));
+            }
+        }
+    }
+
+    /// The replaced page is gone (or was small): free what it held in the
+    /// shared caches and hand the allocator's free memory to the system,
+    /// the latter on a thread of its own.
+    fn finish_navigation(&mut self) {
+        let Some(since) = self.post_navigation_due.take() else { return };
+        #[cfg(target_os = "android")]
+        {
+            let t = Instant::now();
+            // The previous page's images are no longer held: let the shared
+            // cache's budget evict them.
+            self.engine.loader.trim_image_cache(false);
+            self.engine.loader.trim_caches(false);
+            let trims = t.elapsed();
+            let tab = self.tab_id;
+            let started = rabbithole_js::alloc::reclaim_in_background(move |st, took| {
+                crate::gui::memlog::log_line(&format!("navigated tab={tab} reclaim={st:?} in {took:?} (background, {:?} after the navigation)", since.elapsed()));
+                crate::gui::memlog::purge();
+            });
+            crate::gui::memlog::log_line(&format!("navigated tab={tab} trims={trims:?} reclaim_started={started} total={:?}", t.elapsed()));
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = since;
     }
 
     /// Collector work while nothing is due for at least a millisecond, in
@@ -482,7 +565,7 @@ impl Worker {
     fn settle_step(&self) -> SettleStep {
         match &self.settle_pending {
             None => SettleStep::Wait,
-            Some(p) => settle_step(p.since.elapsed(), self.last_input.elapsed(), self.gc_more, self.running_scripts.is_some() || self.tick_deferred),
+            Some(p) => settle_step(p.since.elapsed(), self.last_input.elapsed(), self.gc_more, self.running_scripts.is_some() || self.tick_deferred || self.teardown_more),
         }
     }
 
@@ -494,20 +577,36 @@ impl Worker {
         let Some(p) = self.settle_pending.take() else { return };
         let tg = Instant::now();
         if forced {
+            // Past the deadline with collector work left: go on in steps
+            // (this runs again at the next quiet turn) rather than one
+            // synchronous collection of a heavy page.
             if let Some(page) = self.page.as_mut() {
-                page.collect_garbage();
+                self.gc_more = self.engine.idle_gc(page, Instant::now() + IDLE_GC_STEP);
+            } else {
+                self.gc_more = false;
             }
-            self.gc_more = false;
+            if self.gc_more {
+                self.settle_pending = Some(p);
+                return;
+            }
         }
         let gc = tg.elapsed();
         let t = Instant::now();
-        let st = rabbithole_js::alloc::reclaim_stats();
-        let reclaim = t.elapsed();
-        let _ = std::thread::Builder::new().name("purge".into()).spawn(crate::gui::memlog::purge);
+        let tab = self.tab_id;
+        let started = rabbithole_js::alloc::reclaim_in_background(move |st, took| {
+            crate::gui::memlog::log_line(&format!("settle tab={tab} reclaim={st:?} in {took:?} (background)"));
+            crate::gui::memlog::purge();
+        });
+        if !started {
+            // Another reclaim is running (or none can start): purge what the
+            // allocator already returned.
+            let _ = std::thread::Builder::new().name("purge".into()).spawn(crate::gui::memlog::purge);
+        }
         crate::gui::memlog::log_line(&format!(
-            "settle tab={} gc_request={:?} reclaim={st:?} in {reclaim:?} since_load_end={:?} forced={forced} gc={gc:?}",
+            "settle tab={} gc_request={:?} reclaim_started={started} in {:?} since_load_end={:?} forced={forced} gc={gc:?}",
             self.tab_id,
             p.request,
+            t.elapsed(),
             p.since.elapsed()
         ));
     }
@@ -1079,6 +1178,10 @@ impl Worker {
     /// Free what can be rebuilt: paint caches, shared images no page holds,
     /// script garbage, and the allocator's free lists.
     fn trim_memory(&mut self) {
+        // Background state: finish the old pages' teardown now.
+        rabbithole_js::heap::teardown_finish();
+        self.teardown_more = false;
+        self.post_navigation_due = None;
         self.cache = None;
         self.layer_cache.clear();
         self.painted = None;
@@ -1157,25 +1260,14 @@ impl Worker {
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
         self.consent = self.consent_choice(&page).map(|c| ConsentDriver::new(c, Instant::now()));
-        // The old page is dropped here (its script heap, DOM and boxes are
-        // freed synchronously); on Android the phases are timed.
-        #[cfg(target_os = "android")]
+        // The old page goes now, except the objects of its JS heap, which
+        // wait in the graveyard to be freed in slices (see `teardown_slice`).
         let t_drop = Instant::now();
-        let old = self.page.replace(page);
-        drop(old);
-        // The previous page's images are no longer held: let the shared
-        // cache's budget evict them.
-        #[cfg(target_os = "android")]
-        {
-            let drop_old = t_drop.elapsed();
-            let t_trim = Instant::now();
-            self.engine.loader.trim_image_cache(false);
-            self.engine.loader.trim_caches(false);
-            let trims = t_trim.elapsed();
-            let t = Instant::now();
-            let st = rabbithole_js::alloc::reclaim_stats();
-            crate::gui::memlog::log_line(&format!("navigated drop_old={drop_old:?} trims={trims:?} reclaim={:?} stats={st:?}", t.elapsed()));
-        }
+        drop(self.page.replace(page));
+        let dropped = t_drop.elapsed();
+        self.teardown_more = rabbithole_js::heap::teardown_pending();
+        self.post_navigation_due = Some(Instant::now());
+        crate::gui::memlog::log_line(&format!("navigated drop_old={dropped:?} tab={} graveyard={}", self.tab_id, self.teardown_more));
         if let Some(binding) = &self.config.window_context { binding.registry.ready(binding.id, self.tab_id, self.epoch); }
         self.dirty = true;
         if let Some(f) = fragment {
