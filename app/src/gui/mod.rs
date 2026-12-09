@@ -221,6 +221,10 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     /// The GPU presenter (`RH_GPU_COMPOSITE=1`); replaces `surface` while it works.
     pub(crate) gpu: Option<gpu::Presenter>,
+    /// The window chrome changed since the GPU path last painted it.
+    pub(crate) chrome_dirty: std::cell::Cell<bool>,
+    /// What the last GPU chrome pass found (overlay ink in the page area, canvas size).
+    pub(crate) gpu_chrome: (bool, (u32, u32)),
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
     pub(crate) ui_focus: UiFocus,
@@ -351,6 +355,8 @@ impl App {
             window: None,
             surface: None,
             gpu: None,
+            chrome_dirty: std::cell::Cell::new(true),
+            gpu_chrome: (false, (0, 0)),
             sink,
             canvas: Canvas::new(1, 1),
             ui_focus: UiFocus::Page,
@@ -563,6 +569,15 @@ impl App {
     }
 
     pub(crate) fn request_redraw(&self) {
+        self.chrome_dirty.set(true);
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// Redraw because only the page changed (new layer properties): the
+    /// GPU path then reuses the chrome it painted last time.
+    pub(crate) fn request_page_redraw(&self) {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -1844,7 +1859,7 @@ impl App {
             FromContent::LayerProps { seq, props } => {
                 if let Some(frame) = self.tabs[idx].frame.as_mut().filter(|f| f.seq == seq) {
                     frame.layer_props = props;
-                    if active { self.request_redraw(); }
+                    if active { self.request_page_redraw(); }
                 }
             }
             FromContent::Frame(frame) => {

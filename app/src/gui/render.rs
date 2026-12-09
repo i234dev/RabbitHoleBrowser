@@ -127,20 +127,32 @@ impl App {
     /// and chrome. Extra CPU cost over the page area: one fill, one
     /// clipped overlay pass and one scan of the area to recover alpha.
     fn redraw_gpu(&mut self, w: u32, h: u32, full: (u32, u32), offset: (i32, i32)) {
-        self.paint(w, h);
         let area = self.chrome().page_area();
         let Some(mut presenter) = self.gpu.take() else { return };
-        if (presenter.white.width, presenter.white.height) != (w, h) {
-            presenter.white.resize(w, h);
-        }
-        std::mem::swap(&mut self.canvas, &mut presenter.white);
-        self.canvas.push_clip(area);
-        self.canvas.fill_rect(area, Color::WHITE);
-        self.paint_over_page(area, true);
-        self.canvas.pop_clip();
-        std::mem::swap(&mut self.canvas, &mut presenter.white);
-        let rect = super::gpu::plan::IRect::covering(area).intersect(&super::gpu::plan::IRect::new(0, 0, w as i32, h as i32));
-        let overlay = super::gpu::recover_alpha(&mut self.canvas.data, &presenter.white.data, w as usize, rect);
+        // Layer-property updates change only the page: keep the chrome
+        // (and its overlay alpha) from the last full pass.
+        let reuse = !self.chrome_dirty.get() && self.gpu_chrome.1 == (w, h) && (self.canvas.width, self.canvas.height) == (w, h);
+        self.chrome_dirty.set(false);
+        let overlay = if reuse {
+            self.gpu_chrome.0
+        } else {
+            self.gpu = Some(presenter);
+            self.paint(w, h);
+            presenter = self.gpu.take().expect("put back above");
+            if (presenter.white.width, presenter.white.height) != (w, h) {
+                presenter.white.resize(w, h);
+            }
+            std::mem::swap(&mut self.canvas, &mut presenter.white);
+            self.canvas.push_clip(area);
+            self.canvas.fill_rect(area, Color::WHITE);
+            self.paint_over_page(area, true);
+            self.canvas.pop_clip();
+            std::mem::swap(&mut self.canvas, &mut presenter.white);
+            let rect = super::gpu::plan::IRect::covering(area).intersect(&super::gpu::plan::IRect::new(0, 0, w as i32, h as i32));
+            let any = super::gpu::recover_alpha(&mut self.canvas.data, &presenter.white.data, w as usize, rect);
+            self.gpu_chrome = (any, (w, h));
+            any
+        };
         presenter.resize(full);
         let tab = self.tabs.get(self.active);
         let scene = super::gpu::Scene {
