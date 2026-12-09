@@ -15,51 +15,86 @@ pub const ALL: u8 = WRITABLE | ENUMERABLE | CONFIGURABLE;
 /// Built-in methods: writable + configurable, not enumerable.
 pub const HIDDEN: u8 = WRITABLE | CONFIGURABLE;
 
-/// Getter / setter pair of an accessor property (boxed: rare).
+/// Getter / setter pair of an accessor property (a decoded view).
 #[derive(Clone, Debug)]
 pub struct Accessors {
     pub getter: Option<Value>,
     pub setter: Option<Value>,
 }
 
-/// A property slot: 32 bytes (data value + flags; accessors are boxed).
+/// No setter in `Property::setter_id`.
+const NO_SETTER: u32 = u32::MAX;
+
+/// A property slot: 16 bytes. A data property holds its value in `value`.
+/// An accessor property (`ACCESSOR` flag) keeps its getter function in
+/// `value` (`Undefined` when absent) and its setter function as an object
+/// id in `setter_id` (`NO_SETTER` when absent): getters and setters are
+/// always function objects, so no allocation is needed. Code reading
+/// `value` must check `ACCESSOR` first.
 #[derive(Clone, Debug)]
 pub struct Property {
     pub value: Value,
-    acc: Option<Box<Accessors>>,
+    setter_id: u32,
     pub flags: u8,
 }
 
+const _: () = assert!(std::mem::size_of::<Property>() == 16);
+
 /// What a read of an absent property finds (inline caches of misses).
-pub(crate) static ABSENT_PROPERTY: Property = Property { value: Value::Undefined, acc: None, flags: 0 };
+pub(crate) static ABSENT_PROPERTY: Property = Property { value: Value::Undefined, setter_id: NO_SETTER, flags: 0 };
 
 impl Property {
     #[inline]
     pub fn data(value: Value, flags: u8) -> Property {
-        Property { value, acc: None, flags: flags & !ACCESSOR }
+        Property { value, setter_id: NO_SETTER, flags: flags & !ACCESSOR }
     }
     pub fn accessor(getter: Option<Value>, setter: Option<Value>, flags: u8) -> Property {
-        Property { value: Value::Undefined, acc: Some(Box::new(Accessors { getter, setter })), flags: (flags & !WRITABLE) | ACCESSOR }
+        let mut p = Property { value: Value::Undefined, setter_id: NO_SETTER, flags: (flags & !WRITABLE) | ACCESSOR };
+        p.set_getter(getter);
+        p.set_setter(setter);
+        p
     }
+    /// The getter function of an accessor property, if any.
     #[inline]
     pub fn getter(&self) -> Option<&Value> {
-        self.acc.as_ref().and_then(|a| a.getter.as_ref())
+        if self.flags & ACCESSOR != 0 && !self.value.is_undefined() {
+            Some(&self.value)
+        } else {
+            None
+        }
     }
+    /// The setter function of an accessor property, if any.
     #[inline]
-    pub fn setter(&self) -> Option<&Value> {
-        self.acc.as_ref().and_then(|a| a.setter.as_ref())
+    pub fn setter(&self) -> Option<Value> {
+        if self.flags & ACCESSOR != 0 && self.setter_id != NO_SETTER {
+            Some(Value::Object(ObjectId(self.setter_id)))
+        } else {
+            None
+        }
     }
     pub fn getter_cloned(&self) -> Option<Value> {
         self.getter().cloned()
     }
     pub fn setter_cloned(&self) -> Option<Value> {
-        self.setter().cloned()
+        self.setter()
+    }
+    /// Raw setter object id, for the collector (`None` when absent).
+    #[inline]
+    pub(crate) fn setter_object(&self) -> Option<ObjectId> {
+        if self.setter_id != NO_SETTER {
+            Some(ObjectId(self.setter_id))
+        } else {
+            None
+        }
     }
     pub fn set_getter(&mut self, g: Option<Value>) {
-        self.acc.get_or_insert_with(|| Box::new(Accessors { getter: None, setter: None })).getter = g;
+        self.value = match g {
+            Some(v) if v.as_object().is_some() => v,
+            _ => Value::Undefined,
+        };
     }
     pub fn set_setter(&mut self, s: Option<Value>) {
-        self.acc.get_or_insert_with(|| Box::new(Accessors { getter: None, setter: None })).setter = s;
+        self.setter_id = s.and_then(|v| v.as_object()).map_or(NO_SETTER, |o| o.0);
     }
     pub fn is_accessor(&self) -> bool {
         self.flags & ACCESSOR != 0
@@ -107,19 +142,69 @@ impl std::fmt::Debug for NativeFunction {
     }
 }
 
+/// A function closure: 32 bytes. The rarely used parts live in `extra`.
 #[derive(Debug)]
 pub struct Closure {
     pub code: Rc<FunctionCode>,
     pub scope: Option<ObjectId>,
-    /// Lexical `this` for arrows.
-    pub this_value: Option<Value>,
-    /// Lexical `new.target` for arrows.
-    pub new_target: Option<Value>,
     pub home_object: Option<ObjectId>,
-    /// Instance field initializer (class constructors).
-    pub fields: Option<Value>,
+    /// Present only when one of its values is not `undefined`.
+    pub extra: Option<Box<ClosureExtra>>,
+}
+
+const _: () = assert!(std::mem::size_of::<Closure>() == 32);
+
+/// The lexical environment of arrows and the field initializer of class
+/// constructors. `Undefined` means absent in every slot.
+#[derive(Debug)]
+pub struct ClosureExtra {
+    /// Lexical `this` for arrows.
+    pub this_value: Value,
+    /// Lexical `new.target` for arrows.
+    pub new_target: Value,
     /// Lexical `arguments` object for arrows (if any).
-    pub arguments: Option<Value>,
+    pub arguments: Value,
+    /// Instance field initializer (class constructors).
+    pub fields: Value,
+}
+
+impl Closure {
+    pub fn new(code: Rc<FunctionCode>, scope: Option<ObjectId>) -> Closure {
+        Closure { code, scope, home_object: None, extra: None }
+    }
+    fn extra_mut(&mut self) -> &mut ClosureExtra {
+        self.extra.get_or_insert_with(|| Box::new(ClosureExtra { this_value: Value::Undefined, new_target: Value::Undefined, arguments: Value::Undefined, fields: Value::Undefined }))
+    }
+    /// Set the lexical environment of an arrow (undefined parts cost nothing).
+    pub fn set_lexical(&mut self, this_value: Value, new_target: Value, arguments: Option<Value>) {
+        let arguments = arguments.unwrap_or(Value::Undefined);
+        if this_value.is_undefined() && new_target.is_undefined() && arguments.is_undefined() {
+            return;
+        }
+        let e = self.extra_mut();
+        e.this_value = this_value;
+        e.new_target = new_target;
+        e.arguments = arguments;
+    }
+    pub fn set_fields(&mut self, f: Value) {
+        self.extra_mut().fields = f;
+    }
+    /// Lexical `this` of an arrow (`undefined` when none).
+    pub fn this_value(&self) -> Value {
+        self.extra.as_ref().map_or(Value::Undefined, |e| e.this_value.clone())
+    }
+    pub fn new_target(&self) -> Value {
+        self.extra.as_ref().map_or(Value::Undefined, |e| e.new_target.clone())
+    }
+    pub fn arguments(&self) -> Option<Value> {
+        self.extra.as_ref().map(|e| e.arguments.clone()).filter(|v| !v.is_undefined())
+    }
+    pub fn has_arguments(&self) -> bool {
+        self.extra.as_ref().is_some_and(|e| !e.arguments.is_undefined())
+    }
+    pub fn fields(&self) -> Option<Value> {
+        self.extra.as_ref().map(|e| e.fields.clone()).filter(|v| !v.is_undefined())
+    }
 }
 
 #[derive(Debug)]
@@ -1777,9 +1862,8 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
     }
     obj.props.for_each_value(|p| {
         val(f, &p.value);
-        if let Some(a) = &p.acc {
-            opt(f, &a.getter);
-            opt(f, &a.setter);
+        if let Some(o) = p.setter_object() {
+            f(o);
         }
     });
     match &obj.kind {
@@ -1792,13 +1876,15 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
             if let Some(s) = c.scope {
                 f(s);
             }
-            opt(f, &c.this_value);
-            opt(f, &c.new_target);
             if let Some(h) = c.home_object {
                 f(h);
             }
-            opt(f, &c.fields);
-            opt(f, &c.arguments);
+            if let Some(e) = &c.extra {
+                val(f, &e.this_value);
+                val(f, &e.new_target);
+                val(f, &e.arguments);
+                val(f, &e.fields);
+            }
         }
         ObjectKind::Native(n) => {
             for v in &n.captures {

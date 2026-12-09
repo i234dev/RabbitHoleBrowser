@@ -1361,23 +1361,21 @@ impl Gen<'_> {
         self.a.b(both);
         // arrows: the lexical `this` and `new.target` (no lexical `arguments`)
         self.a.bind(arrow);
-        let (t1, t2) = (self.a.label(), self.a.label());
-        self.cmp_mem_x_imm(X9, c.cl_args_tag, c.some_value as i32 as i64);
-        self.a.b_cond(EQ, slow);
+        // (an absent `extra` box reads as undefined for both)
+        let noextra = self.a.label();
         self.a.mov(X5, TAGMIN);
-        self.cmp_mem_x_imm(X9, c.cl_this_tag, c.some_value as i32 as i64);
-        self.a.b_cond(NE, t1);
-        self.a.ldx(X5, X9, c.cl_this_val);
-        self.a.bind(t1);
+        self.a.mov(X6, TAGMIN);
+        self.a.ldx(X1, X9, c.cl_extra);
+        self.a.cbz(W::X64, false, X1, noextra);
+        self.cmp_x_mem(TAGMIN, X1, c.ex_args);
+        self.a.b_cond(NE, slow);
+        self.a.ldx(X5, X1, c.ex_this);
         self.a.cmp(X5, RCMIN);
         self.a.b_cond(HS, slow);
-        self.a.mov(X6, TAGMIN);
-        self.cmp_mem_x_imm(X9, c.cl_nt_tag, c.some_value as i32 as i64);
-        self.a.b_cond(NE, t2);
-        self.a.ldx(X6, X9, c.cl_nt_val);
-        self.a.bind(t2);
+        self.a.ldx(X6, X1, c.ex_nt);
         self.a.cmp(X6, RCMIN);
         self.a.b_cond(HS, slow);
+        self.a.bind(noextra);
         self.a.bind(both);
         // x7 = the closure's scope id
         self.a.ldw(X7, X9, c.cl_scope_id);

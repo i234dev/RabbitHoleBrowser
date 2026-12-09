@@ -341,17 +341,17 @@ pub(crate) struct CallLayout {
     pub typeof_strs: i32,
     /// In `Closure`: the code (`Rc` word; the `FunctionCode` is at that
     /// address plus `code_adj`), the scope (`Option<ObjectId>`), and the
-    /// lexical `this`, `new.target` and `arguments` of arrows
-    /// (`Option<Value>`: tag word and value word, `Some` tag).
+    /// `extra` box (`Option<Box<ClosureExtra>>`: null when absent) whose
+    /// `this_value`, `new_target` and `arguments` values (offsets within
+    /// the box; `undefined` when absent) the lexical environment of arrows.
     pub cl_code: i32,
     pub code_adj: i32,
     pub cl_scope_id: i32,
     pub cl_scope_tag: i32,
-    pub cl_this_tag: i32,
-    pub cl_this_val: i32,
-    pub cl_nt_tag: i32,
-    pub cl_nt_val: i32,
-    pub cl_args_tag: i32,
+    pub cl_extra: i32,
+    pub ex_this: i32,
+    pub ex_nt: i32,
+    pub ex_args: i32,
     pub some_value: u64,
     /// In `FunctionCode`: the constants' pointer, the number of
     /// parameter locations, `call_flags` (byte), `nregs` and `max_depth`
@@ -485,7 +485,11 @@ fn call_probe() -> Result<CallLayout, u32> {
         crate::compiler::compile_program(&program, "probe", "0").map_err(|_| 112u32)?
     };
     let code_addr = &*code as *const crate::bytecode::FunctionCode as usize;
-    let closure = |scope: Option<ObjectId>| Closure { code: code.clone(), scope, this_value: Some(Value::Number(1.5)), new_target: None, home_object: None, fields: None, arguments: None };
+    let closure = |scope: Option<ObjectId>| {
+        let mut c = Closure::new(code.clone(), scope);
+        c.set_lexical(Value::Number(1.5), Value::Undefined, None);
+        c
+    };
     let f1 = Some(crate::heap::Object::new(None, ObjectKind::Function(Box::new(closure(Some(ObjectId(0x2233_4455)))))));
     let kind = std::mem::offset_of!(crate::heap::Object, kind);
     let obj = {
@@ -567,14 +571,22 @@ fn call_probe() -> Result<CallLayout, u32> {
     if unsafe { std::ptr::read((box_addr + cl_scope_id) as *const u32) } != 0x2233_4455 {
         return Err(123);
     }
-    let opt_val_at = |field: usize| (field + tw * 8, field + vw * 8);
-    let (cl_this_tag, cl_this_val) = opt_val_at(std::mem::offset_of!(Closure, this_value));
-    let (cl_nt_tag, cl_nt_val) = opt_val_at(std::mem::offset_of!(Closure, new_target));
-    let (cl_args_tag, _) = opt_val_at(std::mem::offset_of!(Closure, arguments));
-    // SAFETY: reading the live closure's `this_value` words.
+    let cl_extra = std::mem::offset_of!(Closure, extra);
+    let ex_this = std::mem::offset_of!(crate::heap::ClosureExtra, this_value);
+    // SAFETY: the `extra` box pointer word of the live closure and the
+    // `this_value` word inside that box.
     unsafe {
-        if std::ptr::read((box_addr + cl_this_val) as *const u64) != 1.5f64.to_bits() || std::ptr::read((box_addr + cl_this_tag) as *const u64) != some_value {
+        let ep = std::ptr::read((box_addr + cl_extra) as *const usize);
+        if ep == 0 || std::ptr::read((ep + ex_this) as *const u64) != 1.5f64.to_bits() {
             return Err(124);
+        }
+    }
+    // A closure without extra reads as a null word.
+    {
+        let plain = Closure::new(code.clone(), None);
+        // SAFETY: reading the `extra` word of a live closure.
+        if unsafe { std::ptr::read((&plain as *const Closure as usize + cl_extra) as *const usize) } != 0 {
+            return Err(135);
         }
     }
     drop(f1);
@@ -644,11 +656,10 @@ fn call_probe() -> Result<CallLayout, u32> {
         code_adj: i32_of(code_adj)?,
         cl_scope_id: i32_of(cl_scope_id)?,
         cl_scope_tag: i32_of(cl_scope_tag)?,
-        cl_this_tag: i32_of(cl_this_tag)?,
-        cl_this_val: i32_of(cl_this_val)?,
-        cl_nt_tag: i32_of(cl_nt_tag)?,
-        cl_nt_val: i32_of(cl_nt_val)?,
-        cl_args_tag: i32_of(cl_args_tag)?,
+        cl_extra: i32_of(cl_extra)?,
+        ex_this: i32_of(ex_this)?,
+        ex_nt: i32_of(std::mem::offset_of!(crate::heap::ClosureExtra, new_target))?,
+        ex_args: i32_of(std::mem::offset_of!(crate::heap::ClosureExtra, arguments))?,
         some_value,
         fc_consts: i32_of(std::mem::offset_of!(FunctionCode, constants) + cp * w)?,
         fc_params: i32_of(std::mem::offset_of!(FunctionCode, param_locs) + pl * w)?,

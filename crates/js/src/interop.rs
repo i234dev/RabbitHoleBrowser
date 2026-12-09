@@ -478,12 +478,12 @@ impl Realm {
                     return Ok(false);
                 }
                 if ex.is_accessor() {
-                    let same = |a: Option<&Value>, b: Option<&Value>| match (a, b) {
+                    let same = |a: Option<Value>, b: Option<Value>| match (a, b) {
                         (None, None) => true,
-                        (Some(x), Some(y)) => self.same_value(x, y),
+                        (Some(x), Some(y)) => self.same_value(&x, &y),
                         _ => false,
                     };
-                    if !same(prop.getter(), ex.getter()) || !same(prop.setter(), ex.setter()) {
+                    if !same(prop.getter_cloned(), ex.getter_cloned()) || !same(prop.setter(), ex.setter()) {
                         return Ok(false);
                     }
                 }
