@@ -2659,8 +2659,10 @@ impl Engine {
     /// coordinates) by (dx, dy). Returns false when there is none (the
     /// caller should scroll the page instead) or it is already at its limit.
     pub fn scroll_at(&self, page: &mut Page, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        if let Some(scrolled) = self.frame_scroll_at(page, x, y, dx, dy) {
-            return scrolled;
+        // A frame that is at its end hands the step to the containers
+        // around it, then to the caller (the page).
+        if self.frame_scroll_at(page, x, y, dx, dy) == Some(true) {
+            return true;
         }
         let Some(info) = page.layout.scroll_container_at(x, y) else {
             return false;

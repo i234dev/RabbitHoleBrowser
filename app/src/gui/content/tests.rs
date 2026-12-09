@@ -329,6 +329,82 @@ fn touch_scroll_skips_wheel_events_and_chains_to_the_page() {
     assert_eq!(eval_number(&h, &rx, "wheels"), 0.0);
 }
 
+const FRAME_PAGE: &str = "<html><body style='margin:0'>\
+     <iframe id=f srcdoc=\"<body style='margin:0'><div style='height:1000px'>tall</div></body>\" style='display:block;width:300px;height:100px;border:0'></iframe>\
+     <div style='height:3000px'>tall</div></body></html>";
+
+const VIDEO_FRAME_PAGE: &str = "<html><body style='margin:0'>\
+     <iframe id=f srcdoc=\"<body style='margin:0'><video controls width=300 height=100></video></body>\" style='display:block;width:300px;height:100px;border:0'></iframe>\
+     <div style='height:3000px'>tall</div></body></html>";
+
+const FULL_FRAME_PAGE: &str = "<html><body style='margin:0'>\
+     <iframe id=f srcdoc=\"<body style='margin:0'><video controls style='width:100%;height:100%'></video></body>\" style='display:block;width:800px;height:600px;border:0'></iframe>\
+     <div style='height:3000px'>tall</div></body></html>";
+
+fn frame_with(rx: &Received, pred: impl Fn(&Frame) -> bool) -> bool {
+    wait_for(rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if pred(f))).is_some()
+}
+
+/// A scrollable iframe document is reported as a scroll container, so a
+/// touch drag over it takes the content route.
+#[test]
+fn scrollable_frame_is_a_touch_scroll_container() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, FRAME_PAGE);
+    assert!(frame_with(&rx, |f| f.scroll_container_at_axis((20.0, 20.0), (0.0, 0.0), true) && !f.scroll_container_at_axis((20.0, 20.0), (0.0, 0.0), false) && !f.scroll_container_at((20.0, 300.0), (0.0, 0.0))), "iframe document reported, the page below it not");
+}
+
+/// A video in a short iframe that cannot scroll does not take the drag.
+#[test]
+fn video_frame_is_not_a_touch_scroll_container() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, VIDEO_FRAME_PAGE);
+    assert!(frame_with(&rx, |f| f.scroll.1 == 0.0 && !f.scroll_container_at((20.0, 20.0), (0.0, 0.0))), "a video in a short frame does not take the drag");
+}
+
+/// A touch drag in a scrollable iframe scrolls the frame first and hands
+/// the step to the page once the frame is at its end.
+#[test]
+fn touch_scroll_in_a_frame_scrolls_it_then_chains_to_the_page() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, FRAME_PAGE);
+    assert!(frame_with(&rx, |f| f.scroll_container_at((20.0, 20.0), (0.0, 0.0))), "iframe document reported");
+    let top = "document.getElementById('f').contentWindow.scrollY";
+    h.send(ToContent::TouchScroll { x: 20.0, y: 20.0, dx: 0.0, dy: 50.0 });
+    assert_eq!(eval_number(&h, &rx, top), 50.0);
+    h.send(ToContent::TouchScroll { x: 20.0, y: 20.0, dx: 0.0, dy: 5000.0 });
+    assert_eq!(eval_number(&h, &rx, top), 900.0);
+    while rx.try_recv().is_ok() {}
+    h.send(ToContent::TouchScroll { x: 20.0, y: 20.0, dx: 0.0, dy: 40.0 });
+    let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::ScrollBy { .. })).expect("chained to the page");
+    match m {
+        FromContent::ScrollBy { dx, dy } => assert_eq!((dx, dy), (0.0, 40.0)),
+        _ => unreachable!(),
+    }
+}
+
+/// A drag that starts on a video inside an iframe that cannot scroll (a
+/// short one, or one filling the viewport) scrolls the page.
+#[test]
+fn touch_scroll_over_a_video_frame_scrolls_the_page() {
+    for page in [VIDEO_FRAME_PAGE, FULL_FRAME_PAGE] {
+        let (sink, rx) = sink();
+        let h = spawn(1, &sink);
+        load(&h, page);
+        wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+        while rx.try_recv().is_ok() {}
+        h.send(ToContent::TouchScroll { x: 20.0, y: 50.0, dx: 0.0, dy: 40.0 });
+        let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::ScrollBy { .. })).expect("page scrolls");
+        match m {
+            FromContent::ScrollBy { dx, dy } => assert_eq!((dx, dy), (0.0, 40.0)),
+            _ => unreachable!(),
+        }
+    }
+}
+
 /// The UI forgets the page state when a document commits; the worker must
 /// send the new document's state again even if it equals the old one's.
 #[test]
