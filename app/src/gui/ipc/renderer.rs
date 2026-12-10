@@ -126,7 +126,7 @@ impl CookieBroker for RemoteCookieBroker {
 fn use_browser(fetcher: &mut rabbithole_engine::net::Fetcher, net: &Arc<Net>, rpc: &Arc<Rpc>) {
     fetcher.cookies = None;
     fetcher.cookie_broker = Some(Arc::new(RemoteCookieBroker(rpc.clone())));
-    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: net.clone(), rpc: rpc.clone() }));
+    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: net.clone(), rpc: rpc.clone(), tab: None }));
 }
 
 /// `localStorage` and IndexedDB live in the browser, per origin. Writes of
@@ -308,6 +308,9 @@ impl Net {
 struct RemoteNetworkBroker {
     net: Arc<Net>,
     rpc: Arc<Rpc>,
+    /// The tab this broker serves (a tab's loader has its own): its
+    /// top-level navigation is sent as `NetStartNav`.
+    tab: Option<(u64, u64)>,
 }
 
 impl NetworkBroker for RemoteNetworkBroker {
@@ -318,7 +321,13 @@ impl NetworkBroker for RemoteNetworkBroker {
         let id = self.net.next_id();
         let stream = Arc::new(Stream { state: Mutex::new(StreamState::default()), cv: Condvar::new(), check: redirect_check.cloned() });
         lock(&self.net.streams).insert(id, stream.clone());
-        self.net.out.send(&ToBrowser::NetStart { id, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() });
+        // Only the top-level navigation of a tab (set by the load thread for
+        // its first request) is a candidate to move or to become a download.
+        let top_level = crate::gui::loader::take_top_level_navigation() && req.dest == rabbithole_engine::net::Destination::Document;
+        match self.tab.filter(|_| top_level) {
+            Some((tab, epoch)) => self.net.out.send(&ToBrowser::NetStartNav { id, tab, epoch, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() }),
+            None => self.net.out.send(&ToBrowser::NetStart { id, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() }),
+        }
         let head = {
             let deadline = std::time::Instant::now() + HEAD_TIMEOUT;
             let mut state = lock(&stream.state);
@@ -1053,9 +1062,13 @@ impl Proc {
         let hook: DownloadHook = Arc::new(move |request: Request| out.send(&ToBrowser::Download { tab, epoch, request }));
         let backend: Arc<dyn ContextBackend> = Arc::new(RemoteContexts(self.rpc.clone()));
         let window_context = config.window.take().map(|(id, blank)| WindowBinding::remote(backend, id, blank, tab, epoch));
+        // The tab's own loader: the same network broker, but one that knows
+        // the tab (its top-level navigation is reported as such).
+        let mut loader = base.loader.clone();
+        loader.fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: self.net.clone(), rpc: self.rpc.clone(), tab: Some((tab, epoch)) }));
         let content = ContentConfig {
             window_context,
-            loader: base.loader.clone(),
+            loader,
             settings: config.settings,
             local_storage: base.local_storage.clone(),
             indexed_db: base.indexed_db.clone(),

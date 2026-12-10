@@ -1187,6 +1187,13 @@ impl Worker {
                 self.send(FromContent::Loading(None));
                 self.send(FromContent::Status(format!("Downloading {url}")));
             }
+            LoadResult::Loaded(Err(e)) if e.contains(loader::MOVED_MARKER) => {
+                // The browser moved this navigation to another process: it
+                // is not an error and shows nothing here (the UI replaces
+                // this content).
+                self.navigation_client = None;
+                self.pending = None;
+            }
             LoadResult::Loaded(Err(e)) => {
                 self.navigation_client = None;
                 let (url, push) = self.pending.take().unwrap_or_else(|| (crate::gui::about_url(), true));

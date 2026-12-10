@@ -39,7 +39,7 @@ pub use broker::{AbortHandle, BrokeredResponse, BrokeredSocket, LocalNetworkBrok
 pub use cookies::{Cookie, CookieBroker, CookieContext, CookieJar, LocalCookieBroker};
 pub use fetch::{
     base64_decode, bot_user_agent, browser_headers, decode_content, default_user_agent, CHROME_MAJOR, fetch, fetch_many, form_encode, mime_for_extension, parse_content_type, sanitize_filename, ApiResponse, Body, Destination,
-    FetchError, Fetcher, HeaderProfile, NetContext, NetEvent, NetObserver, TimingEvent, TimingObserver, NavigationRedirectContext, RedirectCheck, Request, Response, StreamedResponse,
+    FetchError, Fetcher, HeaderProfile, NetContext, NetEvent, NetObserver, TimingEvent, TimingObserver, NavigationRedirectContext, RedirectCheck, RedirectHandoff, RedirectNext, REDIRECT_HANDED_OFF, Request, Response, StreamedResponse,
 };
 pub use cache::{platform_cache_dir, CacheMode, HttpCache};
 pub use client::Priority;

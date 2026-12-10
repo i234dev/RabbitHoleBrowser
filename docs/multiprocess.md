@@ -137,12 +137,9 @@ messages from the old one ignored). Swap points:
   `ToContent::Navigate`.
 - Page-initiated navigations already come back to the UI as
   `FromContent::Navigate`, which the UI routes; the swap happens there.
-- Server redirects to another site: with network in the renderer
-  (milestone 1) the redirect is followed inside the renderer and the document
-  commits there; the browser sees `FromContent::Committed` with a foreign
-  site and reloads the URL in the right renderer (one extra request). With
-  the brokered network (milestone 2) the browser sees the redirect before the
-  commit and swaps first.
+- Server redirects to another site: the browser sees the redirect before
+  anything commits (the network is brokered) and moves the tab first, see
+  "Redirects" below.
 - `about:blank` popups and same-site `window.open` stay in the opener's
   renderer; cross-site popups get the target site's renderer and talk to the
   opener through the browser-side registry (as today, with IPC in between).
@@ -210,17 +207,61 @@ here applies):
   (`LoadHtml`) swap to `internal:`; the reader view swaps to its source's key.
   New tabs, restored tabs and woken discarded tabs are started for the key of
   the page they will show, so loading it needs no swap.
-- **Redirects.** The renderer follows redirects itself, so the document
-  commits in the old process first. When `FromContent::Committed` carries a
-  `http`, `https` or `file` URL of another site than the process was started
-  for (and the process is not shared, and the commit is not a page the UI
-  generated), the UI swaps and loads the committed URL again with a GET, with
-  the same history behaviour; at most once per navigation. **This costs one
-  extra request, and the page's scripts have already run in the wrong
-  process,** until the network is brokered (milestone 2). The same check
-  covers navigations the UI never routes (a script navigating a named
-  window). A POST that redirects across sites is repeated as a GET of the
-  final URL.
+- **Redirects.** A top-level navigation's request reaches the browser as
+  `NetStartNav { tab, epoch, .. }` (the load thread marks its first request;
+  iframes, subresources and every other request are plain `NetStart`). The
+  browser's redirect loop offers each hop to `RedirectHandoff`
+  (`crates/net/src/fetch.rs`, `host/nav.rs`): when the target's site is not
+  one the renderer's process hosts, the loop stops *before* requesting the
+  target. The browser then (1) sends the tab's sink
+  `FromContent::Navigate { request, push_history }` with the request the
+  redirect rules give (301/302 after POST and 303: GET without body; 307/308:
+  same method and body; the hop's referrer and referrer policy; the
+  `Sec-Fetch-Site`/SameSite chain state; the Location's fragment), which the
+  UI routes like any navigation (`navigate_request`: swap to the target's
+  process, send the request) and (2) ends the renderer's fetch with an error
+  the loader treats as a cancelled navigation (`loader::MOVED_MARKER`: no
+  error page, no commit). `push_history` is the one of the navigation the
+  browser sent the tab, so the redirect replaces the pending entry. The target
+  is requested exactly once, by the new process, as a POST if the redirect
+  said so; the old process never receives a document of the target's site.
+  The browser only hands a redirect over when the request matches the last
+  `ToContent::Navigate`/`ContextNavigate` it sent that tab and nothing was
+  sent since (`stop`, another navigation, generated pages), so a stale load
+  cannot override what the user did meanwhile; the renderer's `tab`/`epoch`
+  only select a tab of its own process and the target comes from the browser's
+  own redirect loop. Same-site redirects, iframe redirects (they render in the
+  parent's process until OOPIF, so they never move the tab), redirects in a
+  process that hosts the target (shared by the process limit) and the
+  `per-tab` model are followed as before. Redirects followed inside the
+  renderer's own code (service worker navigations answer from the worker, not
+  the broker) are not intercepted.
+  **Commit backstop (last resort).** When `FromContent::Committed` still
+  carries a `http`, `https` or `file` URL of another site than the process was
+  started for (and the process is not shared, and the commit is not a page the
+  UI generated), the UI swaps and loads the committed URL again with a GET,
+  with the same history behaviour; at most once per navigation. That costs one
+  extra request and the page's scripts have already run in the wrong process.
+  It now only catches what the browser cannot intercept (a service worker's
+  answer, a script navigating a named window the UI did not route).
+  **A navigation that sent a POST is never replayed by the backstop** (it would
+  repeat the POST as a GET): its page stays in the process it committed in and
+  the event is logged. This is an isolation hole for those paths, chosen over
+  a repeated request; an error page would not undo that the scripts ran.
+- **Navigation downloads.** For a top-level navigation the browser decides
+  from the response head, with the loader's own predicate
+  (`rabbithole_engine::is_download`: `Content-Disposition: attachment`, or a
+  type the page cannot render), before any body is sent. A download goes to
+  the download manager with the stream already open (`loader::spawn_save_stream`:
+  same progress, pause/resume and ask-where events as other downloads), the
+  renderer gets `loader::DOWNLOAD_TAKEN_MARKER` instead of a head, its load
+  ends as a download ("Downloading ..."), and the server sees one request
+  (a POST is not repeated). The renderer's fallback (`ToBrowser::Download`,
+  which fetches the URL again) is only left for a response that did not come
+  through the broker (a service worker's) and "Save link as" (`SaveUrl`), which
+  is browser-initiated and requests once. A cross-site redirect to a download
+  moves the tab first (the new process then gets the download); the tab then
+  shows no document, as for any UI-routed cross-site navigation to a download.
 - **Limit.** `RH_RENDERER_LIMIT` (default 12; 4 on Android, which has no
   renderer processes yet). When a new process would exceed it, the tab joins
   the live web process (not `internal:`, not an opaque one) with the fewest
@@ -231,8 +272,9 @@ here applies):
 
 Not implemented yet:
 
-- A cross-site `ContextNavigate` into a tab is only caught after the commit
-  (above). The UI-side check does not see it.
+- Navigations answered by a service worker, and the rare path that reaches a
+  commit on another site without a broker redirect, are only caught after the
+  commit (the backstop above, one extra request, never for a POST).
 - `about:processes`, memory-pressure based limits, terminating idle
   background renderers (Android).
 - Moving back-forward history entries between processes keeps working through
@@ -508,6 +550,10 @@ functions, unit tested) to every request before running it.
   `NetAck { id, bytes }` as its reader consumes, so the renderer's reader
   thread never blocks and a stalled page stalls only its own stream.
   `NetCancel { id }` (a dropped body or an abort) aborts the transfer.
+  `NetStartNav { id, tab, epoch, req, .. }` is `NetStart` for a tab's
+  top-level navigation; its answer may be a `NetHead` error that ends the load
+  without an error page (moved to another process, or taken over as a
+  download; see "Redirects" and "Navigation downloads" in the process model).
   Redirect checks (CSP): the browser sends `RedirectCheck { id, url }` before
   each hop and waits at most 10 s for `RedirectCheckReply { id, allow }`; no
   answer blocks the redirect. The renderer evaluates its own closure on its

@@ -145,6 +145,15 @@ pub enum ToBrowser {
     /// `RpcCall::AudioOpen`), in the device's format. At most
     /// [`AUDIO_CHUNK_SAMPLES`] samples per message.
     AudioData { stream: u32, samples: Vec<f32> },
+    /// Like `NetStart`, for the top-level navigation of tab `(tab, epoch)`
+    /// (never an iframe or a subresource). The browser may answer with a
+    /// `NetHead` error carrying `loader::MOVED_MARKER` (it moved the
+    /// navigation to another process after a cross-site redirect and told the
+    /// UI) or `loader::DOWNLOAD_TAKEN_MARKER` (it took the response over as a
+    /// download); both end the load without an error page. `tab` and `epoch`
+    /// only select a tab of this process: what to do with the navigation is
+    /// decided from what the browser itself sent that tab.
+    NetStartNav { id: u64, tab: u64, epoch: u64, req: Request, cancellable: bool, has_redirect_check: bool },
 }
 
 /// Most samples (all channels) of one `AudioData` message.
@@ -335,6 +344,15 @@ impl Encode for ToBrowser {
                 w.buf.reserve(samples.len() * 4);
                 for s in samples { w.bytes(&s.to_le_bytes()); }
             }
+            ToBrowser::NetStartNav { id, tab, epoch, req, cancellable, has_redirect_check } => {
+                w.tag(16);
+                id.encode(w);
+                tab.encode(w);
+                epoch.encode(w);
+                req.encode(w);
+                cancellable.encode(w);
+                has_redirect_check.encode(w);
+            }
         }
     }
 }
@@ -373,6 +391,7 @@ impl Decode for ToBrowser {
                 let raw = r.take(n * 4)?;
                 ToBrowser::AudioData { stream, samples: raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
             }
+            16 => ToBrowser::NetStartNav { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, req: Request::decode(r)?, cancellable: bool::decode(r)?, has_redirect_check: bool::decode(r)? },
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
     }
@@ -681,6 +700,7 @@ mod tests {
         let req = Request::get(url("https://a.example.test/")).with_header("x", "y");
         for m in [
             ToBrowser::NetStart { id: 1, req, cancellable: true, has_redirect_check: true },
+            ToBrowser::NetStartNav { id: 2, tab: 3, epoch: 4, req: Request::post(url("https://a.example.test/f"), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: b"x".to_vec() }), cancellable: false, has_redirect_check: false },
             ToBrowser::NetAck { id: 1, bytes: 65536 },
             ToBrowser::NetCancel { id: 1 },
             ToBrowser::RedirectCheckReply { id: 1, allow: false },

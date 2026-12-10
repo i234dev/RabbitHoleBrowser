@@ -52,6 +52,8 @@ use crate::gui::browsing_context::WindowBinding;
 use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromContent, Inbox, PixelData, PixelSource, Pixels, Sink, ToContent, VideoLayer};
 use crate::gui::loader::{self, DownloadPrefs};
 
+mod nav;
+
 /// After this long a renderer that has not exited is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Mapped frame buffers kept per tab (the renderer rotates at most three).
@@ -199,6 +201,8 @@ struct TabEntry {
     videos: VideoStreams,
     /// A `Crashed` message was already delivered for this tab.
     crashed: AtomicBool,
+    /// What the browser last asked the tab to load (see `nav`).
+    nav: Mutex<nav::NavState>,
 }
 
 struct Process {
@@ -500,6 +504,7 @@ impl Host {
             buffers: Mutex::new(Vec::new()),
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
+            nav: Mutex::default(),
         });
         let start_msg = ToRenderer::StartTab {
             tab,
@@ -688,6 +693,7 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
             *lock(&entry.settings) = settings.clone();
             process.update_settings(settings);
         }
+        nav::note_sent(&entry, &msg);
         process.send(&ToRenderer::ToTab { tab, epoch, msg });
         if shutdown {
             shut = true;
@@ -931,7 +937,8 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 process.send(&ToRenderer::Reply { id, payload: reply });
             }
         }
-        ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check),
+        ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check, None),
+        ToBrowser::NetStartNav { id, tab, epoch, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check, Some((tab, epoch))),
         ToBrowser::NetAck { id, bytes } => {
             if let Some(stream) = process.stream(id) {
                 let mut state = lock(&stream.state);
@@ -1024,7 +1031,8 @@ fn spawn_stream_thread(name: String, f: impl FnOnce() + Send + 'static) -> bool 
 }
 
 /// `NetStart`: run the request on a thread of its own and stream the answer.
-fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has_check: bool) {
+/// `nav`: the tab whose top-level navigation this is (`NetStartNav`).
+fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has_check: bool, nav: Option<(u64, u64)>) {
     let Some(stream) = process.open_stream(id) else {
         process.refuse("network", "too many requests in flight or a reused id");
         process.send(&ToRenderer::NetHead { id, result: Err(FetchError::Other("too many requests in flight".into())) });
@@ -1035,7 +1043,7 @@ fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, h
     let started = spawn_stream_thread(format!("rabbithole-net-{id}"), move || {
         let head_sent = std::cell::Cell::new(false);
         let finished = std::cell::Cell::new(false);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| net_run(&worker, id, req, cancellable, has_check, &runner, &head_sent, &finished)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| net_run(&worker, id, req, cancellable, has_check, nav, &runner, &head_sent, &finished)));
         if outcome.is_err() && !finished.get() {
             // A bug in the fetch: tell the renderer instead of leaving it waiting.
             if head_sent.get() {
@@ -1087,19 +1095,23 @@ fn wait_window(process: &Process, stream: &NetStream) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has_check: bool, stream: &Arc<NetStream>, head_sent: &std::cell::Cell<bool>, finished: &std::cell::Cell<bool>) {
+fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has_check: bool, nav: Option<(u64, u64)>, stream: &Arc<NetStream>, head_sent: &std::cell::Cell<bool>, finished: &std::cell::Cell<bool>) {
     let fail = |e: FetchError| {
         head_sent.set(true);
         finished.set(true);
         process.send(&ToRenderer::NetHead { id, result: Err(e) });
     };
-    let plan = match policy::plan_net(req, &process.scope()) {
+    let mut plan = match policy::plan_net(req, &process.scope()) {
         Ok(plan) => plan,
         Err(policy::Refusal(why)) => {
             process.refuse("network", why);
             return fail(FetchError::Other(format!("refused by the browser: {why}")));
         }
     };
+    // A top-level navigation: a cross-site redirect moves the tab, a
+    // download goes to the download manager (see `nav`).
+    let watch = nav.filter(|_| plan.request.dest == rabbithole_engine::net::Destination::Document).and_then(|(tab, epoch)| nav::watch(process, tab, epoch, &plan.request));
+    plan.request.redirect_handoff = watch.as_ref().and_then(|w| w.handoff());
     let page = plan.request.initiator.clone().or_else(|| plan.request.referer.clone()).unwrap_or_else(|| plan.request.url.clone());
     let fetcher = process.fetcher_for(&page, plan.credentials);
     let check = has_check.then(|| {
@@ -1109,7 +1121,13 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     });
     let response = match (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref()) {
         Ok(response) => response,
-        Err(e) => return fail(e),
+        Err(e) => {
+            let error = match &watch {
+                Some(w) => w.settle(e),
+                None => e,
+            };
+            return fail(error);
+        }
     };
     if lock(&stream.state).cancelled {
         if let Some(abort) = response.abort {
@@ -1117,6 +1135,10 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         }
         finished.set(true);
         return;
+    }
+    if let Some(w) = watch.as_ref().filter(|w| w.is_download(&response)) {
+        w.save(response);
+        return fail(FetchError::Other(loader::DOWNLOAD_TAKEN_MARKER.into()));
     }
     *lock(&stream.abort) = response.abort;
     // A cancel that came between the check above and the line before.
@@ -1882,37 +1904,6 @@ pub(crate) mod tests {
         load(&stay, "<!doctype html><title>t</title>");
         assert!(until(&rx_stay, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
         assert!(!gone(shared_pid, 1));
-    }
-
-    #[test]
-    fn a_cross_site_redirect_ends_in_the_target_sites_process() {
-        let target = serve(|_| html_response("<!doctype html><title>landed</title><body>landed</body>"));
-        let origin = serve(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{target}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
-        let start = Url::parse(&format!("http://127.0.0.1:{origin}/")).unwrap();
-        let first_key = sites::key_for_url(&start);
-        assert_eq!(first_key, "http://127.0.0.1");
-        assert_ne!(first_key, sites::key_for_url(&Url::parse(&format!("http://localhost:{target}/")).unwrap()), "loopback names are different sites");
-
-        let t = TestHost::new(ProcessModel::Site, 12);
-        let (h1, rx1) = t.spawn(1, 1, Some(&first_key));
-        h1.send(ToContent::Navigate { request: Request::get(start), push_history: true });
-        let Some(FromContent::Committed { url, push_history, .. }) = until(&rx1, 30, |m| matches!(m, FromContent::Committed { .. })) else { panic!("no commit") };
-        assert_eq!(url.host, "localhost", "the renderer followed the redirect itself");
-        // What the UI does on this commit.
-        let key = sites::commit_swap(Some(&first_key), process_shared(pid_of(&h1)), &url, false, false).expect("the commit is on another site");
-        assert_eq!(key, "http://localhost");
-        let old_pid = pid_of(&h1);
-        let (h2, rx2) = t.spawn(1, 2, Some(&key));
-        drop(h1);
-        h2.send(ToContent::Navigate { request: Request::get(url.clone()), push_history });
-        let Some(FromContent::Committed { url: again, .. }) = until(&rx2, 30, |m| matches!(m, FromContent::Committed { .. })) else { panic!("no second commit") };
-        assert_eq!(again.to_string(), url.to_string());
-        assert_ne!(pid_of(&h2), old_pid);
-        // Loop guard: the second commit does not move again.
-        assert_eq!(sites::commit_swap(Some(&key), false, &again, false, true), None);
-        assert_eq!(sites::commit_swap(Some(&key), false, &again, false, false), None, "and it is on the right site anyway");
-        assert!(has_frame(&rx2));
-        assert!(gone(old_pid, 10));
     }
 
     #[test]
@@ -3197,5 +3188,254 @@ pub(crate) mod tests {
     fn h264_fails_gracefully_where_the_sandbox_has_no_decoder() {
         let _env = ChildEnv::set(&[("RH_SANDBOX_VIDEOTOOLBOX", "0")]);
         assert_eq!(h264_outcome(), "unsupported");
+    }
+
+    // ----------------------------------------------------- navigations (nav.rs)
+
+    /// One request a test server saw.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Seen {
+        host: String,
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    /// Serve `respond(request, port)` (a whole HTTP response) on 127.0.0.1 and
+    /// record every request with its method and body. The two "sites" of these
+    /// tests are the host names `127.0.0.1` and `localhost`, which reach the
+    /// same server and have different site keys (the port is not part of it).
+    fn recording_server(respond: impl Fn(&Seen, u16) -> Vec<u8> + Send + Sync + 'static) -> (u16, Arc<Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let (log, respond) = (seen.clone(), Arc::new(respond));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (log, respond) = (log.clone(), respond.clone());
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    let length: usize = header_of(&head, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let mut body = vec![0u8; length];
+                    if stream.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let host = header_of(&head, "host").unwrap_or_default();
+                    let request = Seen {
+                        host: host.split(':').next().unwrap_or("").to_string(),
+                        method: head.split_whitespace().next().unwrap_or("").to_string(),
+                        path: path_of(&head),
+                        body: String::from_utf8_lossy(&body).to_string(),
+                    };
+                    log.lock().unwrap().push(request.clone());
+                    let _ = stream.write_all(&respond(&request, port));
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn redirect(status: u16, location: &str) -> Vec<u8> {
+        format!("HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+    }
+
+    const FORM: &str = "a=1&b=two";
+
+    fn form() -> rabbithole_engine::net::Body {
+        rabbithole_engine::net::Body { content_type: "application/x-www-form-urlencoded".into(), data: FORM.as_bytes().to_vec() }
+    }
+
+    fn count(seen: &Arc<Mutex<Vec<Seen>>>, host: &str, method: &str, path: &str) -> usize {
+        seen.lock().unwrap().iter().filter(|s| s.host == host && s.method == method && s.path == path).count()
+    }
+
+    /// A server whose `/start` on 127.0.0.1 answers `status` towards
+    /// `localhost:{port}/landing` (a page, whatever the method).
+    fn cross_site_server(status: u16) -> (u16, Arc<Mutex<Vec<Seen>>>) {
+        recording_server(move |r, port| match (r.host.as_str(), r.path.as_str()) {
+            ("127.0.0.1", "/start") => redirect(status, &format!("http://localhost:{port}/landing")),
+            ("localhost", "/landing") => html_response("<!doctype html><title>landed</title><body>landed</body>").into_bytes(),
+            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        })
+    }
+
+    /// Run a top-level navigation of `request` in a renderer for 127.0.0.1 and
+    /// do what the UI does with what the browser sends it: the navigation the
+    /// browser asks for is started in a process for its site. Returns what the
+    /// browser asked for, the PIDs of the two renderers and the final commit.
+    fn follow_cross_site(request: Request, push_history: bool) -> (Request, bool, u32, u32, Url) {
+        let first_key = "http://127.0.0.1";
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h1, rx1) = t.spawn(1, 1, Some(first_key));
+        h1.send(ToContent::Navigate { request, push_history });
+        let mut committed_in_old = false;
+        let moved = until(&rx1, 30, |m| {
+            committed_in_old |= matches!(m, FromContent::Committed { .. });
+            matches!(m, FromContent::Navigate { .. })
+        });
+        let Some(FromContent::Navigate { request: next, push_history: next_push }) = moved else { panic!("the browser did not move the tab") };
+        assert!(!committed_in_old, "nothing committed in the old process");
+        // What the UI does: the swap decision, a handle for the new key, the old one dropped.
+        let key = sites::navigation_swap(Some(first_key), &next.url, true).expect("the target is another site");
+        assert_eq!(key, "http://localhost");
+        let old_pid = pid_of(&h1);
+        let (h2, rx2) = t.spawn(1, 2, Some(&key));
+        drop(h1);
+        h2.send(ToContent::Navigate { request: next.clone(), push_history: next_push });
+        let Some(FromContent::Committed { url, .. }) = until(&rx2, 30, |m| matches!(m, FromContent::Committed { .. })) else { panic!("the target did not commit") };
+        // The old renderer's load ended quietly: no error page, no commit.
+        assert!(until(&rx1, 1, |m| matches!(m, FromContent::Committed { .. })).is_none(), "no page from the old process");
+        (next, next_push, old_pid, pid_of(&h2), url)
+    }
+
+    #[test]
+    fn a_cross_site_redirect_ends_in_the_target_sites_process_without_a_second_request() {
+        let (port, seen) = cross_site_server(302);
+        let (next, push, old_pid, new_pid, url) = follow_cross_site(Request::get(u(&format!("http://127.0.0.1:{port}/start"))), true);
+        assert_eq!((url.host.as_str(), url.path.as_str()), ("localhost", "/landing"));
+        assert_ne!(old_pid, new_pid);
+        assert!(push, "the redirect keeps the history behaviour of the navigation");
+        assert_eq!(next.method, "GET");
+        assert_eq!(count(&seen, "127.0.0.1", "GET", "/start"), 1, "the origin was requested once");
+        assert_eq!(count(&seen, "localhost", "GET", "/landing"), 1, "the target was requested once");
+        assert_eq!(seen.lock().unwrap().len(), 2, "nothing else was requested");
+        assert!(gone(old_pid, 10));
+    }
+
+    #[test]
+    fn a_post_redirected_across_sites_with_307_reaches_the_target_once_as_a_post() {
+        let (port, seen) = cross_site_server(307);
+        let (next, _push, _old, _new, url) = follow_cross_site(Request::post(u(&format!("http://127.0.0.1:{port}/start")), form()), false);
+        assert_eq!(url.path, "/landing");
+        assert_eq!(next.method, "POST");
+        assert_eq!(next.body.as_ref().map(|b| b.data.clone()), Some(FORM.as_bytes().to_vec()));
+        assert_eq!(count(&seen, "127.0.0.1", "POST", "/start"), 1);
+        assert_eq!(count(&seen, "localhost", "POST", "/landing"), 1);
+        assert_eq!(seen.lock().unwrap().iter().find(|s| s.host == "localhost").unwrap().body, FORM, "with the body");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_post_redirected_across_sites_with_308_keeps_method_and_body() {
+        let (port, seen) = cross_site_server(308);
+        let (next, ..) = follow_cross_site(Request::post(u(&format!("http://127.0.0.1:{port}/start")), form()), true);
+        assert_eq!(next.method, "POST");
+        assert_eq!(count(&seen, "localhost", "POST", "/landing"), 1);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_post_redirected_across_sites_with_303_becomes_one_get() {
+        let (port, seen) = cross_site_server(303);
+        let (next, _push, _old, _new, url) = follow_cross_site(Request::post(u(&format!("http://127.0.0.1:{port}/start")), form()), true);
+        assert_eq!(url.path, "/landing");
+        assert_eq!((next.method.as_str(), next.body.is_none()), ("GET", true));
+        assert_eq!(count(&seen, "127.0.0.1", "POST", "/start"), 1, "the origin received one POST");
+        assert_eq!(count(&seen, "localhost", "GET", "/landing"), 1, "the target received one GET");
+        assert_eq!(seen.lock().unwrap().iter().find(|s| s.host == "localhost").unwrap().body, "");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_same_site_redirect_stays_in_the_process() {
+        let (port, seen) = recording_server(|r, port| match r.path.as_str() {
+            "/start" => redirect(302, &format!("http://127.0.0.1:{port}/next")),
+            "/next" => html_response("<!doctype html><title>next</title><body>next</body>").into_bytes(),
+            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        });
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h, rx) = t.spawn(1, 1, Some("http://127.0.0.1"));
+        h.send(ToContent::Navigate { request: Request::get(u(&format!("http://127.0.0.1:{port}/start"))), push_history: true });
+        let mut moved = false;
+        let committed = until(&rx, 30, |m| {
+            moved |= matches!(m, FromContent::Navigate { .. });
+            matches!(m, FromContent::Committed { .. })
+        });
+        let Some(FromContent::Committed { url, .. }) = committed else { panic!("no commit") };
+        assert_eq!(url.path, "/next");
+        assert!(!moved, "no process move");
+        assert_eq!(count(&seen, "127.0.0.1", "GET", "/start"), 1);
+        assert_eq!(count(&seen, "127.0.0.1", "GET", "/next"), 1);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_post_navigation_that_is_a_download_is_requested_once_and_saved_by_the_browser() {
+        let payload: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+        let served = payload.clone();
+        let (port, seen) = recording_server(move |_, _| {
+            let mut out = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=\"export.bin\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len()).into_bytes();
+            out.extend_from_slice(&served);
+            out
+        });
+        let dir = std::env::temp_dir().join(format!("rh-ipc-navdownload-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let mut cfg = config(view());
+        cfg.settings.download_dir = dir.clone();
+        let (h, rx) = t.spawn_with(1, 1, Some("http://127.0.0.1"), cfg);
+        h.send(ToContent::Navigate { request: Request::post(u(&format!("http://127.0.0.1:{port}/export")), form()), push_history: true });
+        let mut committed = false;
+        let mut status = None;
+        let done = until(&rx, 30, |m| {
+            committed |= matches!(m, FromContent::Committed { .. });
+            if let FromContent::Status(text) = m {
+                status = Some(text.clone());
+            }
+            matches!(m, FromContent::Download(crate::gui::loader::DownloadEvent::Done { .. }))
+        });
+        let Some(FromContent::Download(crate::gui::loader::DownloadEvent::Done { error, .. })) = done else { panic!("no download") };
+        assert_eq!(error, None);
+        assert_eq!(std::fs::read(dir.join("export.bin")).unwrap(), payload, "the file has every byte");
+        assert!(!committed, "the renderer showed no page: it received no body");
+        assert!(status.is_some_and(|s| s.starts_with("Downloading")), "the load ended as a download");
+        // Give a second request time to show up.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(count(&seen, "127.0.0.1", "POST", "/export"), 1, "the server saw one POST");
+        assert_eq!(seen.lock().unwrap().len(), 1, "and nothing else");
+        assert_eq!(seen.lock().unwrap()[0].body, FORM);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_iframe_redirected_across_sites_stays_in_the_parent_process() {
+        let (port, seen) = recording_server(|r, port| match (r.host.as_str(), r.path.as_str()) {
+            ("127.0.0.1", "/page") => html_response("<!doctype html><title>parent</title><body>p<iframe src=\"/frame\" width=\"100\" height=\"50\"></iframe></body>").into_bytes(),
+            ("127.0.0.1", "/frame") => redirect(302, &format!("http://localhost:{port}/inner")),
+            ("localhost", "/inner") => html_response("<!doctype html><title>inner</title><body>inner</body>").into_bytes(),
+            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        });
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h, rx) = t.spawn(1, 1, Some("http://127.0.0.1"));
+        let pid = pid_of(&h);
+        h.send(ToContent::Navigate { request: Request::get(u(&format!("http://127.0.0.1:{port}/page"))), push_history: true });
+        let mut moved = false;
+        let mut commits = 0;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while count(&seen, "localhost", "GET", "/inner") == 0 && Instant::now() < deadline {
+            if let Ok(m) = rx.recv_timeout(Duration::from_millis(100)) {
+                moved |= matches!(m, FromContent::Navigate { .. });
+                commits += matches!(m, FromContent::Committed { .. }) as usize;
+            }
+        }
+        // Let late messages arrive.
+        while let Ok(m) = rx.recv_timeout(Duration::from_millis(500)) {
+            moved |= matches!(m, FromContent::Navigate { .. });
+            commits += matches!(m, FromContent::Committed { .. }) as usize;
+        }
+        assert_eq!(count(&seen, "localhost", "GET", "/inner"), 1, "the frame followed its redirect once");
+        assert_eq!(count(&seen, "127.0.0.1", "GET", "/frame"), 1);
+        assert!(!moved, "an iframe never moves the tab");
+        assert_eq!(commits, 1, "one document committed, the parent");
+        assert_eq!(pid_of(&h), pid);
     }
 }

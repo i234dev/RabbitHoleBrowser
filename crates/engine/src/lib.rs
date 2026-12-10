@@ -590,6 +590,14 @@ pub enum Loaded {
     Download(StreamedResponse),
 }
 
+/// Is a navigation response saved instead of shown? `Content-Disposition:
+/// attachment`, or a type the page cannot render. The one rule the loader
+/// and the browser process (which decides for top-level navigations before
+/// the renderer receives any body) share.
+pub fn is_download(content_disposition: Option<&str>, content_type: &str) -> bool {
+    content_disposition.is_some_and(|cd| cd.trim_start().to_ascii_lowercase().starts_with("attachment")) || !is_displayable(content_type)
+}
+
 /// Can a response of this content type be rendered as a page?
 pub fn is_displayable(content_type: &str) -> bool {
     let ct = content_type.trim().to_ascii_lowercase();
@@ -670,11 +678,7 @@ impl Loader {
             return self.load(&req.url.to_string(), viewport).map(Loaded::Page);
         }
         let stream = self.fetcher.request_stream(req)?;
-        let attachment = stream
-            .header("content-disposition")
-            .map(|cd| cd.trim_start().to_ascii_lowercase().starts_with("attachment"))
-            .unwrap_or(false);
-        if attachment || !is_displayable(&stream.content_type) {
+        if is_download(stream.header("content-disposition"), &stream.content_type) {
             return Ok(Loaded::Download(stream));
         }
         let resp = stream.into_response(self.fetcher.max_body)?;

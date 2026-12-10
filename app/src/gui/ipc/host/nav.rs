@@ -1,0 +1,131 @@
+//! Top-level navigations through the network broker (`NetStartNav`): what the
+//! browser does with them before the renderer sees anything.
+//!
+//! - **Cross-site redirects.** The broker runs the redirect loop. When a hop's
+//!   target belongs to a site the renderer's process does not host, the loop
+//!   stops there ([`NavWatch::handoff`]): the browser tells the tab's UI to
+//!   navigate to the target with the request the redirect rules give (method,
+//!   body, referrer, `Sec-Fetch-Site` state), which swaps the tab to the right
+//!   process like any other cross-site navigation, and ends the renderer's
+//!   fetch with `loader::MOVED_MARKER`. The target is requested once, by the
+//!   new process; the old one never receives a document of the target's site.
+//! - **Downloads.** The response head is judged with the loader's own rule
+//!   (`rabbithole_engine::is_download`). A download goes to the download
+//!   manager with the stream already open (one request, no body reaches the
+//!   renderer) and the renderer's fetch ends with `loader::DOWNLOAD_TAKEN_MARKER`.
+//!
+//! The UI is the only authority for what a tab navigates to: a redirect is
+//! only handed over when the request matches the navigation the browser itself
+//! last sent to that tab (`ToContent::Navigate`/`ContextNavigate`), and not
+//! when anything else was sent to the tab since.
+
+use super::*;
+
+use rabbithole_engine::net::{BrokeredResponse, RedirectHandoff};
+
+/// What the browser last asked a tab to load.
+#[derive(Default)]
+pub(super) struct NavState {
+    /// Counts the messages that start, replace or cancel a load.
+    seq: u64,
+    /// The navigation in flight: its URL and whether it adds a history entry.
+    pending: Option<(Url, bool)>,
+}
+
+/// Remember what the UI sends a tab (called for every message to the tab).
+pub(super) fn note_sent(entry: &TabEntry, msg: &ToContent) {
+    let (url, push_history) = match msg {
+        ToContent::Navigate { request, push_history } => (Some(request.url.clone()), *push_history),
+        ToContent::ContextNavigate { request, replace, .. } => (Some(request.url.clone()), !*replace),
+        ToContent::LoadHtml { .. } | ToContent::Stop | ToContent::ShowReader { .. } | ToContent::ShowText | ToContent::TraverseSameDocument(_) => (None, false),
+        _ => return,
+    };
+    let mut state = lock(&entry.nav);
+    state.seq += 1;
+    state.pending = url.map(|url| (url, push_history));
+}
+
+/// The same navigation target, fragments aside.
+fn same_target(a: &Url, b: &Url) -> bool {
+    a.without_fragment().to_string() == b.without_fragment().to_string()
+}
+
+/// What the browser watches for one top-level navigation of a tab.
+pub(super) struct NavWatch {
+    entry: Arc<TabEntry>,
+    process: Arc<Process>,
+    tab: u64,
+    epoch: u64,
+    /// `Some((push_history, seq))` when the navigation is the one the browser
+    /// sent the tab (a redirect may be handed over); `seq` is the tab's
+    /// counter at that time.
+    redirect: Option<(bool, u64)>,
+    /// The request a handed-off redirect asked for.
+    moved: Mutex<Option<Request>>,
+}
+
+/// Start watching the navigation `req` of tab `(tab, epoch)`. None: no such
+/// tab (it is gone, the browser has nothing to tell).
+pub(super) fn watch(process: &Arc<Process>, tab: u64, epoch: u64, req: &Request) -> Option<Arc<NavWatch>> {
+    let entry = process.entry(tab, epoch)?;
+    let redirect = if process.restrict {
+        let mut state = lock(&entry.nav);
+        match state.pending.take() {
+            Some((url, push_history)) if same_target(&url, &req.url) => Some((push_history, state.seq)),
+            other => {
+                state.pending = other;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Some(Arc::new(NavWatch { entry, process: process.clone(), tab, epoch, redirect, moved: Mutex::new(None) }))
+}
+
+impl NavWatch {
+    /// The redirect hook for the navigation's request, when its redirects may
+    /// be handed over: a hop to a site the process does not host stops the
+    /// fetch and keeps the request the redirect asks for.
+    pub(super) fn handoff(self: &Arc<Self>) -> Option<RedirectHandoff> {
+        self.redirect?;
+        let (watch, scope) = (self.clone(), self.process.scope());
+        Some(RedirectHandoff(Arc::new(move |next| {
+            if !matches!(next.request.url.scheme.as_str(), "http" | "https") || scope.hosts(&next.request.url) {
+                return false;
+            }
+            *lock(&watch.moved) = Some(next.request.clone());
+            true
+        })))
+    }
+
+    /// The fetch failed with `error`: when it stopped at a handed-off redirect
+    /// tell the UI to navigate to the target and return the error the
+    /// renderer's load must end with; otherwise `error` unchanged.
+    pub(super) fn settle(&self, error: FetchError) -> FetchError {
+        let Some(next) = lock(&self.moved).take() else { return error };
+        let Some((push_history, seq)) = self.redirect else { return error };
+        // The UI replaces this navigation, the redirect replaces its history
+        // entry (or adds the one the navigation would have added). Nothing
+        // else must have been sent to the tab meanwhile.
+        if lock(&self.entry.nav).seq == seq && self.process.entry(self.tab, self.epoch).is_some() {
+            eprintln!("rabbithole: renderer {}: {} redirects to another site: moving the tab", self.process.pid, next.method);
+            (self.entry.sink)(self.tab, self.epoch, FromContent::Navigate { request: next, push_history });
+        }
+        FetchError::Other(loader::MOVED_MARKER.into())
+    }
+
+    /// Is this response a download (the loader's rule)?
+    pub(super) fn is_download(&self, response: &BrokeredResponse) -> bool {
+        let (disposition, content_type) = response.disposition_and_type();
+        rabbithole_engine::is_download(disposition.as_deref(), &content_type)
+    }
+
+    /// Hand the open response to the download manager.
+    pub(super) fn save(&self, response: BrokeredResponse) {
+        let settings = lock(&self.entry.settings).clone();
+        let prefs = DownloadPrefs { dir: settings.download_dir, ask: settings.ask_download, next_id: self.entry.next_download_id.clone() };
+        let (sink, tab, epoch) = (self.entry.sink.clone(), self.tab, self.epoch);
+        loader::spawn_save_stream(response.into_streamed(), prefs, move |d| sink(tab, epoch, FromContent::Download(d)));
+    }
+}

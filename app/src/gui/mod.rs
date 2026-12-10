@@ -1283,6 +1283,7 @@ impl App {
         let tab = &mut self.tabs[idx];
         tab.generated_docs = 0;
         tab.redirect_swapped = false;
+        tab.nav_not_replayable = !matches!(req.method.as_str(), "GET" | "HEAD");
         tab.restore_scroll = None;
         tab.loading = Some(url.clone());
         tab.load_phase = None;
@@ -1649,12 +1650,16 @@ impl App {
         loader::spawn_resume(self.engine.loader.clone(), url, path, id, control, move |e| sink(0, 0, FromContent::Download(e)));
     }
 
-    /// Site processes: a document committed on a site other than the
-    /// renderer's (a redirect, a navigation the UI did not route). The
-    /// document is dropped with the renderer, and the committed URL is loaded
-    /// again with a GET in the right one, once per navigation. This costs a
-    /// second request until the network is brokered (docs/multiprocess.md).
-    /// True when the commit was swallowed.
+    /// Site processes, last resort: a document committed on a site other than
+    /// the renderer's. Server redirects of top-level navigations never get
+    /// here (the browser moves the tab before anything commits, see
+    /// `ipc::host::nav`); this catches what it cannot intercept (a navigation
+    /// answered by a service worker, a script navigating a named window the
+    /// UI did not route). The document is dropped with the renderer and the
+    /// committed URL is loaded again with a GET in the right one, once per
+    /// navigation: one extra request. A navigation that sent a POST is never
+    /// replayed (that would repeat it, as a GET): its page stays where it is
+    /// and the event is logged. True when the commit was swallowed.
     fn commit_needs_swap(&mut self, idx: usize, url: &Url, push_history: bool) -> bool {
         if !sites::active() {
             return false;
@@ -1668,6 +1673,12 @@ impl App {
             tab.redirect_swapped = false;
             return false;
         };
+        if tab.nav_not_replayable {
+            tab.redirect_swapped = false;
+            crash::event(format_args!("commit on another site tab={idx} {url} -> {key}: not replayed (POST)"));
+            eprintln!("rabbithole: {url} committed outside its site's renderer after a POST: shown in place, not repeated");
+            return false;
+        }
         tab.redirect_swapped = true;
         crash::event(format_args!("commit on another site tab={idx} {url} -> {key}"));
         eprintln!("rabbithole: {url} committed outside its site's renderer: moving to {key}");
