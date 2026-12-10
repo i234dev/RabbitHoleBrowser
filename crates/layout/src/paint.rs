@@ -157,6 +157,18 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                 let Some(a) = origin else { fallback!("transformed-video", index) };
                 // A scaled video is placed by the transform, unsnapped.
                 let dest = if a.0 == 1.0 && a.1 == 1.0 { image_rect(map_rect(a, *rect)) } else { map_rect(a, *rect) };
+                // A child frame's raster drawn 1:1 lands on whole device pixels (see paint).
+                let dest = match (image.frame_raster, a.0 == 1.0 && a.1 == 1.0) {
+                    (true, true) => {
+                        let r = map_rect(a, *rect);
+                        let (w, h) = (image.width as f32, image.height as f32);
+                        if (r.w * scale - w).abs() <= 0.01 && (r.h * scale - h).abs() <= 0.01 {
+                            let (x, y) = (((r.x - viewport.x) * scale).round(), ((r.y - raster_y) * scale).round());
+                            Rect::new(viewport.x + x / scale, raster_y + y / scale, w / scale, h / scale)
+                        } else { dest }
+                    }
+                    _ => dest,
+                };
                 let visible = dest.intersect(&clip);
                 if plane.is_some() { fallback!("multiple-images", index); }
                 masked = irregular;
@@ -981,6 +993,19 @@ fn snap(r: Rect, canvas: &Canvas) -> Rect {
         return r;
     }
     snap_edges(r)
+}
+
+/// Where the raster of a child frame goes when it is drawn 1:1 under an
+/// axis-aligned scale and translation: its device origin rounded to a whole
+/// pixel (so the picture is copied, not resampled), in local coordinates.
+/// None when it is not drawn 1:1.
+fn frame_raster_rect(r: Rect, image: &rabbithole_gfx::Image, canvas: &Canvas) -> Option<Rect> {
+    let m = canvas.transform();
+    if m[1] != 0.0 || m[2] != 0.0 || !(m[0] > 0.0 && m[3] > 0.0) { return None; }
+    let (w, h) = (image.width as f32, image.height as f32);
+    if (r.w * m[0] - w).abs() > 0.01 || (r.h * m[3] - h).abs() > 0.01 { return None; }
+    let (x, y) = ((r.x * m[0] + m[4]).round(), (r.y * m[3] + m[5]).round());
+    Some(Rect::new((x - m[4]) / m[0], (y - m[5]) / m[3], w / m[0], h / m[3]))
 }
 
 fn snap_edges(r: Rect) -> Rect {
@@ -1885,7 +1910,8 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
             }
         }
         DisplayItem::Image { rect, src, image, opacity, pixelated } => {
-            let r = snap(rect.translate(dx, dy), canvas);
+            let r = if image.frame_raster { frame_raster_rect(rect.translate(dx, dy), image, canvas) } else { None };
+            let r = r.unwrap_or_else(|| snap(rect.translate(dx, dy), canvas));
             if r.intersect(&view).is_empty() {
                 return;
             }

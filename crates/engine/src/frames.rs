@@ -1588,7 +1588,9 @@ impl Engine {
             };
             // Nothing changed since the last raster.
             let Some(raster) = raster else { continue };
-            let img = Arc::new(raster.with_natural_size(natural.0, natural.1));
+            let mut raster = raster.with_natural_size(natural.0, natural.1);
+            raster.frame_raster = true;
+            let img = Arc::new(raster);
             let old = c.image.replace(img.clone());
             let node = c.node;
             page.invalidate_video_foreground();

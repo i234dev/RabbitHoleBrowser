@@ -726,6 +726,19 @@ mod video_tests {
         <video id=v></video><div class=bar><button></button></div>";
 
     #[test]
+    fn a_frame_at_a_fractional_device_offset_is_copied_at_whole_pixels() {
+        // 14 CSS px at 2.75 is device pixel 38.5; 8 px is 22.
+        let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "", "");
+        assert_frame_layer(&html, 2.75, 1, NOTHING, 3);
+        assert_frame_layer(&html, 2.6, 1, NOTHING, 3);
+        let bar = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", BAR_CHILD, "", "");
+        assert_frame_layer(&bar, 2.75, 1, NOTHING, 3);
+        assert_frame_layer(&bar.replace("<iframe ", "<iframe sandbox "), 2.75, 1, NOTHING, 3);
+        let both = page_with_frame("margin:8.3px 0 0 13.9px;width:120px;height:80px", BAR_CHILD, "<div style=\"height:3.3px\"></div>", "");
+        assert_frame_layer(&both, 2.75, 1, NOTHING, 3);
+    }
+
+    #[test]
     fn a_backdrop_filter_over_the_frame_video_keeps_the_layer() {
         // Tolerance 3 per channel: the filter reads pixels the compositor scaled.
         let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", BAR_CHILD, "", "");
