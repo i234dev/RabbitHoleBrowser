@@ -6,7 +6,9 @@
 //! the worst time one loop iteration took. `--legacy` replays the old
 //! single-threaded design, where building the page (style, layout,
 //! scripts), timers and painting ran on the UI thread, and reports the
-//! worst of those steps. `--shot` saves the last frame's canvas as a PNG;
+//! worst of those steps. `--until JS` stops early once the expression is
+//! true (polled every 500 ms, `--seconds` is the limit), `--eval JS` prints
+//! `eval: <result>` at the end, `--size WxH` sets the window. `--shot` saves the last frame's canvas as a PNG;
 //! with `RH_MULTIPROCESS=1` the tab runs in a renderer process and the
 //! report adds its pid, resident memory and frame delivery times.
 
@@ -28,32 +30,54 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut legacy = false;
     let mut seconds = 15u64;
     let mut shot = None;
+    let mut probe = Probe::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--legacy" => legacy = true,
             "--seconds" => seconds = it.next().and_then(|s| s.parse().ok()).ok_or("--seconds needs a number")?,
             "--shot" => shot = Some(it.next().ok_or("--shot needs a file name")?.clone()),
+            "--until" => probe.until = Some(it.next().ok_or("--until needs a JavaScript expression")?.clone()),
+            "--eval" => probe.eval = Some(it.next().ok_or("--eval needs a JavaScript expression")?.clone()),
+            "--size" => probe.size = Some(parse_size(it.next().ok_or("--size needs WxH")?)?),
             s if !s.starts_with('-') => url = Some(s.to_string()),
             other => return Err(format!("unknown option `{other}`")),
         }
     }
-    let url = url.ok_or("usage: rabbithole ui-bench <URL> [--legacy] [--seconds N] [--shot FILE.png]")?;
+    let url = url.ok_or("usage: rabbithole ui-bench <URL> [--legacy] [--seconds N] [--shot FILE.png] [--until JS] [--eval JS] [--size WxH]")?;
     let url = Url::parse(&super::omnibox::resolve_input(&url, crate::settings::SearchEngine::DuckDuckGo, "about:home")).ok_or("bad URL")?;
     if legacy {
         legacy_run(url, Duration::from_secs(seconds))
     } else {
-        threaded_run(url, Duration::from_secs(seconds), shot)
+        threaded_run(url, Duration::from_secs(seconds), shot, probe)
     }
 }
 
-fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<(), String> {
+/// Options of the threaded run that need the page's script: stop when
+/// `until` evaluates to true, print `eval` at the end, window size.
+#[derive(Default)]
+struct Probe {
+    until: Option<String>,
+    eval: Option<String>,
+    size: Option<(u32, u32)>,
+}
+
+fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    let (w, h) = text.split_once('x').ok_or("--size needs WxH")?;
+    match (w.parse::<u32>(), h.parse::<u32>()) {
+        (Ok(w), Ok(h)) if (200..=8192).contains(&w) && (200..=8192).contains(&h) => Ok((w, h)),
+        _ => Err("--size needs WxH between 200 and 8192".into()),
+    }
+}
+
+fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe) -> Result<(), String> {
+    let (w, h) = opts.size.unwrap_or((W, H));
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
     let sink: Sink = Arc::new(move |_tab, _epoch, msg| {
         let _ = tx.lock().unwrap().send((Instant::now(), msg));
     });
-    let view = ViewSize::new(W, H - 120, 1.0);
+    let view = ViewSize::new(w, h - 120, 1.0);
     let config = ContentConfig {
         window_context: None,
         loader: rabbithole_engine::Loader::new(),
@@ -79,8 +103,8 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<()
     // Scroll positions sent and when, to time the frame painted for each.
     let mut scrolls_sent: std::collections::VecDeque<(f32, Instant)> = Default::default();
     let mut scroll_latencies: Vec<Duration> = Vec::new();
-    let mut window = Canvas::new(W, H);
-    let area = Rect::new(0.0, 80.0, W as f32, (H - 120) as f32);
+    let mut window = Canvas::new(w, h);
+    let area = Rect::new(0.0, 80.0, w as f32, (h - 120) as f32);
     let mut frame: Option<Frame> = None;
     let mut scroll = 0.0f32;
     let (mut first_paint, mut committed, mut done) = (None, None, None);
@@ -90,8 +114,19 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<()
     let mut stalls_over_16 = 0u32;
     // Content-thread busy periods: (start stamp, longest duration seen).
     let mut periods: Vec<(u64, Duration)> = Vec::new();
+    // `--until`: one poll in flight at a time, every 500 ms.
+    let mut poll_pending = false;
+    let mut last_poll: Option<Instant> = None;
+    let mut until_reached: Option<Duration> = None;
     while start.elapsed() < duration {
         let tick = Instant::now();
+        if let Some(expr) = &opts.until {
+            if !poll_pending && last_poll.map_or(true, |t| t.elapsed() >= Duration::from_millis(500)) {
+                handle.send(ToContent::Eval(expr.clone()));
+                poll_pending = true;
+                last_poll = Some(Instant::now());
+            }
+        }
         while let Ok((t, msg)) = rx.try_recv() {
             match msg {
                 FromContent::Frame(f) => {
@@ -111,6 +146,12 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<()
                     done.get_or_insert(t.duration_since(start));
                 }
                 FromContent::ScrollTo { y, .. } => scroll = y,
+                FromContent::EvalResult(r) if poll_pending => {
+                    poll_pending = false;
+                    if r.trim() == "true" {
+                        until_reached = Some(start.elapsed());
+                    }
+                }
                 FromContent::Crashed(why) => println!("tab crashed: {why}"),
                 _ => {}
             }
@@ -139,10 +180,36 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<()
             }
         }
         iterations += 1;
+        if until_reached.is_some() {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(16).saturating_sub(spent));
+    }
+    // `--eval`: one evaluation at the end (after a poll still in flight).
+    let mut final_eval = None;
+    if let Some(expr) = &opts.eval {
+        handle.send(ToContent::Eval(expr.clone()));
+        let mut skip = poll_pending as u32;
+        let wait = Instant::now();
+        while final_eval.is_none() && wait.elapsed() < Duration::from_secs(30) {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((_, FromContent::EvalResult(r))) if skip > 0 => {
+                    let _ = r;
+                    skip -= 1;
+                }
+                Ok((_, FromContent::EvalResult(r))) => final_eval = Some(r),
+                _ => {}
+            }
+        }
     }
     println!("mode: content thread (new)");
     println!("url: {url}");
+    if opts.until.is_some() {
+        match until_reached {
+            Some(t) => println!("until: reached after {:.2} s", t.as_secs_f64()),
+            None => println!("until: not reached within {} s", duration.as_secs()),
+        }
+    }
     println!("commit: {}", fmt(committed));
     println!("first paint: {}", fmt(first_paint));
     println!("load finished: {}", fmt(done));
@@ -180,6 +247,11 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<()
                 p95.as_secs_f64() * 1000.0
             );
         }
+    }
+    match (&opts.eval, final_eval) {
+        (Some(_), Some(r)) => println!("eval: {}", r.trim()),
+        (Some(_), None) => println!("eval: no result"),
+        _ => {}
     }
     if let Some(path) = shot {
         match &frame {

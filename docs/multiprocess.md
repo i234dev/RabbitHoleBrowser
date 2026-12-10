@@ -827,6 +827,81 @@ between sandboxed and unsandboxed runs are inside the run-to-run noise. The
 screenshots of the sandboxed and thread-mode runs of all three pages are
 identical pixel for pixel (system fonts included). Linux has not been measured.
 
+### Measurements of 2026-12-10: Speedometer and startup
+
+Machine: Apple M5 Mac, macOS 27.2.1 (26B131). Release profile with
+`CARGO_PROFILE_RELEASE_STRIP=false`, `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`,
+`RUSTFLAGS=-Cforce-frame-pointers=yes`, JIT on (`RABBITHOLE_JIT=on`), the same
+flags and toolchain for every binary compared in a table. Suite: Speedometer 3.1
+(local copy `speedometer-3.1-1386415be8fe`, served from 127.0.0.1),
+`iterationCount=3`, started automatically. The "score" is the page's own
+(1000 / geomean of the suite means in ms), printed with one decimal; the
+percentages below are computed from the unrounded geomean. Machine otherwise
+idle (no other Speedometer, no builds). The scripts are not in the repository
+(`s065-ui.sh`, `s065-start.sh` next to `macsp.sh` on the Mac).
+
+**Flag off: engine cost of block S.** `shot` example (engine only, no
+multiprocess code can run in it), base `87b5cf23` (`all-065-preview`) against
+this branch (`d961842a` plus the `ui-bench` options), rotating order, 30 rounds
+(10 + 20 in a second series). Two runs hung before the first Speedometer
+iteration (one of A, one of B; see below), so 28 paired rounds are used.
+
+| Measure | A (base) | B (block S, flag off) | Conditions |
+|---|---|---|---|
+| Mean score | 13.52 | 13.53 | 28 paired rounds |
+| Geomean of suite means | 73.94 ms | 73.91 ms | same |
+| B against A, per round (score, + is faster) | mean +0.04 %, sd 0.45 | min -0.62 %, max +1.46 % | same; no difference outside the noise |
+| Subtests that moved most (median of paired ratios) | TodoMVC-jQuery -0.55 %, React-Redux -0.23 %, WebComponents -0.19 % | Preact-Complex-DOM +0.67 %, TipTap +0.55 %, Lit-Complex-DOM +0.48 % | all within the spread of single rounds |
+
+Conclusion: no measurable engine cost with `RH_MULTIPROCESS` unset.
+
+Hangs seen: in 30 rounds the `shot` harness stalled once on each side (B in
+round 9 of the first series, A in round 4 of the second): the page loads
+(`build_page` is logged), then the process sleeps in the harness wait loop with
+the Speedometer never finishing (killed by the 400 s timeout). One hang per
+side in 30 runs each says the stall is not specific to block S, but its
+cause was not investigated (a `sample` of the stuck B process showed only the
+main thread waiting).
+
+**Flag on: the real path (`rabbithole ui-bench`).** `ui-bench` was extended
+with `--until JS` (poll every 500 ms, `--seconds` is the limit), `--eval JS`
+(printed as `eval: ...`) and `--size WxH`; with the options absent it behaves as
+before. It runs the page under the 60 Hz present-and-scroll loop of the GUI,
+1280x900, so its scores are lower than the `shot` ones above and the two tables
+must not be compared with each other. Three modes, rotating order, 5 rounds:
+
+| Mode | Mean score | Geomean | Against thread mode, per round (score) | Renderer RSS at the end |
+|---|---|---|---|---|
+| thread (no `RH_MULTIPROCESS`) | 11.56 | 86.5 ms | - | (in the browser process) |
+| `RH_MULTIPROCESS=1`, sandbox on (Seatbelt) | 11.46 | 87.3 ms | mean -0.92 %, min -1.74 %, max -0.03 % | 1287-1300 MB |
+| `RH_MULTIPROCESS=1 RH_SANDBOX=0` | 11.48 | 87.2 ms | mean -0.85 %, min -1.66 %, max -0.02 % | 1289-1297 MB |
+
+Reading: running the tab in a renderer process costs about 1 % of the score
+in this test; the sandbox itself adds nothing visible (0.07 %, inside the
+noise of 5 rounds). The Speedometer finishes after 12.7-12.9 s in all modes.
+The scroll-to-frame latency printed by `ui-bench` during the suite is 930-950 ms
+on average (p95 about 1.8 s): the content side is busy running the benchmark
+and the 60 Hz loop queues scroll requests, so this is a stress figure, not the
+latency of an idle page.
+
+**Startup and memory on a tiny page** (`<h1>` and one paragraph served from
+127.0.0.1, `ui-bench --seconds 4`, 5 runs per mode, first run of each mode shown
+separately because it is slower: 53 / 52 / 40 ms):
+
+| Measure | thread | multiprocess, sandboxed | multiprocess, `RH_SANDBOX=0` |
+|---|---|---|---|
+| First frame from start of `spawn`, runs 2-5 | 30-31 ms | 45-46 ms | 39 ms |
+| First frame, run 1 (cold) | 53 ms | 52 ms | 40 ms |
+| Renderer RSS at the end | (in browser process) | 55.8-58.2 MB | 56.3-56.5 MB |
+| Peak RSS of the `ui-bench` (browser) process (`time -l`) | 56.6-56.9 MB | 18.7-21.8 MB | 18.6-18.7 MB |
+
+So one renderer process costs roughly 15 ms of start-up (about 6 ms more with
+the sandbox applied) and its browser process plus renderer add up to about 75 MB
+against 57 MB for the same page in thread mode (the browser side holds a shared
+buffer and the IPC state; one run each, not decomposed). RSS of 1, 2 and 4
+renderers was not measured: `ui-bench` opens a single tab, and driving several
+sites needs the GUI.
+
 ## Status of this document
 
 Written 2026-12-09 for 0.2.65 (branch `security-065`). Sections describing
