@@ -2047,6 +2047,8 @@ mod video_plane_tests {
             let mut page = Canvas::new(w, h);
             page.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             paint_with_fixed_origin(&stale, &mut page, &fonts, 0.0, 0.0, (0.0, 0.0));
+            // Video compositing works in device pixels: it needs an identity transform.
+            page.pop_transform();
             let plane = video_plane(&fresh, &new, viewport, scale, &fonts).expect("rounded clip is a layer");
             assert!(!plane.clipped.is_empty());
             assert!(plane.foreground.is_some());
