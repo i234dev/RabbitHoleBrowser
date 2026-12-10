@@ -3036,6 +3036,12 @@ pub(crate) mod tests {
             if let Some(px) = with_video.as_ref().and_then(video_pixel) {
                 last = Some(px);
                 if want(px) {
+                    // The canvas can show the first picture before the first
+                    // VideoPicture message is handled: wait for the stream.
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while process_video_pictures(pid) == 0 && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                     return Ok((px, process_video_pictures(pid)));
                 }
             }
