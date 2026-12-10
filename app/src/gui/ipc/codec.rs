@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::gfx::{Color, Image, Rect};
-use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoPlane, MAX_VIDEO_BACKDROPS};
+use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
 use rabbithole_engine::layout::StickyPatch;
 use rabbithole_engine::net::{
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
@@ -873,6 +873,33 @@ impl Encode for VideoInfo {
                 v.encode(w);
             }
         }
+        // A group filter holds pixel-wise functions only (no blur, shadow or url).
+        match p.group_filter() {
+            Some(g) => {
+                w.u8(1);
+                w.len(g.filters.len());
+                for f in &g.filters {
+                    let (tag, v) = match f {
+                        FilterOp::Brightness(v) => (1u8, *v), FilterOp::Contrast(v) => (2, *v),
+                        FilterOp::Grayscale(v) => (3, *v), FilterOp::Sepia(v) => (4, *v), FilterOp::Saturate(v) => (5, *v),
+                        FilterOp::HueRotate(v) => (6, *v), FilterOp::Invert(v) => (7, *v), FilterOp::Opacity(v) => (8, *v),
+                        FilterOp::Blur(_) | FilterOp::DropShadow { .. } | FilterOp::Url(_) => (255, 0.0),
+                    };
+                    w.u8(tag);
+                    v.encode(w);
+                }
+                match &g.inner {
+                    Some(f) => {
+                        w.u8(1);
+                        let (width, pixels) = f.parts();
+                        w.len(width);
+                        w.u32_vec(pixels);
+                    }
+                    None => w.u8(0),
+                }
+            }
+            None => w.u8(0),
+        }
     }
 }
 
@@ -945,7 +972,37 @@ impl Decode for VideoInfo {
         if n > MAX_VIDEO_BACKDROPS { return Err(WireError::Length(n as u64)); }
         let mut backdrops = Vec::with_capacity(n);
         for _ in 0..n { backdrops.push(decode_backdrop(r)?); }
-        Ok(VideoInfo { stream, size, plane: VideoPlane::from_parts(dest, src, clip, pixelated, foreground, edges, clipped, device_clip, offset, backdrops) })
+        let group = match r.u8()? {
+            0 => None,
+            1 => {
+                let n = r.len(5)?;
+                if n > MAX_GROUP_FILTERS { return Err(WireError::Length(n as u64)); }
+                let mut filters = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let tag = r.u8()?;
+                    let v = f32::decode(r)?;
+                    if !v.is_finite() || v.abs() > 1e4 { return Err(WireError::Invalid("group filter")); }
+                    filters.push(match tag {
+                        1 => FilterOp::Brightness(v), 2 => FilterOp::Contrast(v), 3 => FilterOp::Grayscale(v),
+                        4 => FilterOp::Sepia(v), 5 => FilterOp::Saturate(v), 6 => FilterOp::HueRotate(v), 7 => FilterOp::Invert(v),
+                        8 => FilterOp::Opacity(v), _ => return Err(WireError::Invalid("group filter tag")),
+                    });
+                }
+                let inner = match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let width = r.len(0)?;
+                        let pixels = r.u32_vec()?;
+                        if width > MAX_DIMENSION as usize || pixels.len() > MAX_VIDEO_FOREGROUND { return Err(WireError::Invalid("group foreground")); }
+                        Some(Arc::new(RasterForeground::from_parts(width, pixels).ok_or(WireError::Invalid("group foreground"))?))
+                    }
+                    _ => return Err(WireError::Invalid("group foreground tag")),
+                };
+                Some(VideoGroupFilter { filters, inner })
+            }
+            _ => return Err(WireError::Invalid("group filter flag")),
+        };
+        Ok(VideoInfo { stream, size, plane: VideoPlane::from_parts(dest, src, clip, pixelated, foreground, edges, clipped, device_clip, offset, backdrops, group) })
     }
 }
 
@@ -1671,6 +1728,8 @@ mod tests {
                 Some(Arc::new(foreground)), vec![(0, 0, 0x00ff_ffff), (5, 1, 0x0000_ff00)], vec![(1, 2, 0x0012_3456, 100), (3, 0, 0x00ab_cdef, 0)],
                 Rect::new(8.0, 16.0, 128.0, 96.0), 12.5,
                 vec![VideoBackdrop { rect: Rect::new(0.0, 60.0, 128.0, 36.0), radii: [(4.0, 4.0), (0.0, 0.0), (0.0, 0.0), (4.0, 4.0)], filters: vec![FilterOp::Blur(8.0), FilterOp::Saturate(1.5)] }],
+                Some(VideoGroupFilter { filters: vec![FilterOp::Brightness(0.5), FilterOp::Grayscale(1.0)],
+                    inner: Some(Arc::new(RasterForeground::from_parts(2, vec![0xff00_0001, 2]).unwrap())) }),
             ),
         }
     }
@@ -1685,6 +1744,9 @@ mod tests {
         assert_eq!(back.plane.edges(), info.plane.edges());
         assert_eq!(back.plane.clipped(), info.plane.clipped());
         assert_eq!(back.plane.backdrops(), info.plane.backdrops());
+        let (a, b) = (back.plane.group_filter().expect("group"), info.plane.group_filter().unwrap());
+        assert_eq!(a.filters, b.filters);
+        assert_eq!(a.inner.as_ref().map(|f| f.parts().1.to_vec()), b.inner.as_ref().map(|f| f.parts().1.to_vec()));
         assert_eq!(back.plane.backdrops().len(), 1);
         assert_eq!((back.plane.device_clip(), back.plane.raster_offset_y()), (info.plane.device_clip(), 12.5));
         assert_eq!(back.plane.foreground.as_ref().unwrap().parts(), info.plane.foreground.as_ref().unwrap().parts());
@@ -1727,6 +1789,7 @@ mod tests {
             info.plane.foreground.clone(), Vec::new(), vec![(u32::MAX, u32::MAX, 0, 1), (63, 47, 0, 254), (1 << 30, 0, 0, 0)],
             Rect::new(0.0, 0.0, 64.0, 48.0), 0.0,
             vec![VideoBackdrop { rect: Rect::new(-1e6, -1e6, 2e6, 2e6), radii: [(1e6, 1e6); 4], filters: vec![FilterOp::Blur(1e4)] }],
+            Some(VideoGroupFilter { filters: vec![FilterOp::Brightness(1e4), FilterOp::HueRotate(1e4)], inner: None }),
         );
         let mut dst = Canvas::new(64, 48);
         let rgba = vec![200u8; 64 * 48 * 4];
