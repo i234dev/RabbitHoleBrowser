@@ -111,6 +111,7 @@
   }
   function rejectPlay(el, s, name, msg) {
     const p = takePending(s);
+    if (p.length) debug(`pending play() rejected: ${name}`);
     if (p.length) queue(el, () => p.forEach((x) => x.reject(domError(msg, name))));
   }
   // "Notify about playing": fire playing and resolve pending promises.
@@ -557,7 +558,9 @@
   method(ME, 'play', function () {
     const el = this;
     const s = st(el);
+    debug(`play() id=${s.id} paused=${s.paused} ready=${s.readyState} net=${s.networkState} muted=${isMuted(el, s)} active=${!!(g.navigator.userActivation && g.navigator.userActivation.hasBeenActive)}`);
     if (!allowedToPlay(el, s)) {
+      debug('play() rejected: NotAllowedError');
       return Promise.reject(domError("play() failed because the user didn't interact with the document first.", 'NotAllowedError'));
     }
     if (s.error && s.error.code === MEDIA_ERR_SRC_NOT_SUPPORTED) {
@@ -863,6 +866,7 @@
       const m = b.ms[MSS];
       if (m.readyState === 'ended') { m.readyState = 'open'; N.msSet(m.id, 'ended', 0); queueTask(() => b.ms.dispatchEvent(new Event('sourceopen'))); }
       const r = N.sbAppend(m.id, b.idx, data);
+      debug(`appendBuffer sb=${b.idx} bytes=${data.byteLength} err=${r.error || ''} quota=${!!r.quota} inits=${r.inits ? r.inits.length : 0}`);
       if (r.quota) throw domError("Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.", 'QuotaExceededError');
       b.updating = true;
       queueTask(() => {

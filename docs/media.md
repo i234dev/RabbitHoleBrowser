@@ -68,6 +68,36 @@ system's decoder for H.264. It bundles no H.264 decoder. Status as of 0.2.65
   not resume unless the page attaches a source again.
 - `about:media` lists the open decoders with how long each has been open.
 
+## Playback quality counters
+
+- `getVideoPlaybackQuality()` reports what the player did with the pictures
+  it decoded: `totalVideoFrames` is the pictures put up for the page
+  (`shown`) plus the pictures the player skipped as late (`dropped`), and
+  `droppedVideoFrames` is only the latter. A picture that reached the page
+  or a video layer counts as presented even when the page then replaced it
+  before painting it: when the page's copy path cannot keep up (for example
+  8 of 24 pictures per second painted), those pictures are not reported as
+  dropped. Adaptive players step their quality down on the dropped ratio, so
+  reporting page-side overwrites as drops would lower the quality of a
+  stream the decoder handles. `about:media` shows the overwritten-unread
+  count separately.
+- A slow decoder shows up as fewer pictures, not as drops: pictures that
+  arrive late are presented late, and only pictures superseded by a later
+  due picture are dropped. `corruptedVideoFrames` is always 0.
+- `navigator.mediaCapabilities.decodingInfo()` answers `supported`, `smooth`
+  and `powerEfficient` alike from the codec check; it does not look at the
+  frame size.
+
+## Response bodies
+
+- Streamed `fetch()` bodies are read through the network thread. Reads that
+  the page issues one after another (media players that fetch segments part
+  by part) are served within the same turn of the event loop when their data
+  has already arrived (8 ms budget per turn), instead of one read per turn.
+  On a page whose turns take a second or more, one read per turn starved
+  segment-by-segment players: the first segment never reached
+  `SourceBuffer.appendBuffer` and the video stayed black.
+
 ## Audio
 
 | Codec | All platforms |

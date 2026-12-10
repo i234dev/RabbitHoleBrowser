@@ -132,6 +132,7 @@ fn script_log_to_logcat() {
     }
     std::env::set_var("RH_JS_LOG", "1");
     std::env::set_var("RH_DEBUG_FETCH", "1");
+    std::env::set_var("RH_MEDIA_DEBUG", "1");
     // SAFETY: `fds[0]` is the read end of the pipe, owned by nothing else.
     let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
     let _ = std::thread::Builder::new().name("rh-js-log".into()).spawn(move || {

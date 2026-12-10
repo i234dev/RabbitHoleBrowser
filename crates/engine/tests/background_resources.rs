@@ -389,3 +389,88 @@ fn resources_requested_during_loading_apply_before_load() {
     assert_eq!(early, text_width(&engine, &mut page), "measured with the web font");
     assert_eq!(eval(&engine, &mut page, "window.atLoad"), "33px", "the sheet applied before load");
 }
+
+/// A body made of many small parts, all already received, is read in a few
+/// turns of the page's event loop, not one turn per part: a turn can take a
+/// long time on a busy page, and segment-by-segment media players read their
+/// responses part by part.
+#[test]
+fn buffered_fetch_body_parts_are_read_within_a_few_turns() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    const PARTS: usize = 40;
+    let server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let target = {
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let target = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                target
+            };
+            if target != "/parts" {
+                let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                continue;
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").unwrap();
+            for _ in 0..PARTS {
+                socket.write_all(b"4\r\nabcd\r\n").unwrap();
+                socket.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            socket.write_all(b"0\r\n\r\n").unwrap();
+            return;
+        }
+    });
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    let mut page = engine.load_html("<!doctype html><p>Fetch control</p>", Url::parse(&origin).unwrap(), Viewport { width: 640.0, height: 480.0 });
+    eval(&engine, &mut page, r#"
+        var reads = 0, total = 0, finished = false, failure = '', got = false;
+        (async () => {
+            const response = await fetch('/parts');
+            got = true;
+            await new Promise(r => setTimeout(r, 600));
+            const reader = response.body.getReader();
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                reads++;
+                total += value.byteLength;
+            }
+            finished = true;
+        })().catch(e => failure = String(e));
+    "#);
+    let end = Instant::now() + Duration::from_secs(10);
+    while eval(&engine, &mut page, "got") != "true" {
+        assert!(Instant::now() < end, "no response: {}", eval(&engine, &mut page, "failure"));
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Let every part arrive and the page start reading.
+    let settle = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < settle {
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut turns = 0;
+    while eval(&engine, &mut page, "finished") != "true" {
+        assert!(Instant::now() < end, "body not read: {} reads {}", eval(&engine, &mut page, "failure"), eval(&engine, &mut page, "reads"));
+        engine.tick(&mut page);
+        turns += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(eval(&engine, &mut page, "total"), (PARTS * 4).to_string());
+    let reads: usize = eval(&engine, &mut page, "reads").parse().unwrap();
+    assert!(reads > 10, "the body should arrive in many parts, got {reads}");
+    assert!(turns < reads / 2, "{reads} parts took {turns} turns");
+    server.join().unwrap();
+}
