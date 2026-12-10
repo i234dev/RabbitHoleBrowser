@@ -741,6 +741,12 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
 }
 
 impl HostState {
+    /// Number of live media players.
+    #[cfg(test)]
+    pub(crate) fn media_player_count(&self) -> usize {
+        self.media.players.len()
+    }
+
     /// Live media players (the event loop polls them).
     pub fn media_active(&self) -> bool {
         !self.media.players.is_empty() || !self.media.voices.is_empty()

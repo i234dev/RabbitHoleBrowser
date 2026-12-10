@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::gfx::{Color, Image, Rect};
-use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoPlane};
+use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoPlane, MAX_VIDEO_BACKDROPS};
 use rabbithole_engine::layout::StickyPatch;
 use rabbithole_engine::net::{
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
@@ -36,7 +36,7 @@ use rabbithole_engine::net::{
 use rabbithole_engine::net::{FetchError, Response, ResponseType};
 use rabbithole_engine::net::CookieContext;
 use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest};
-use rabbithole_engine::style::{Edges, Length};
+use rabbithole_engine::style::{Edges, FilterOp, Length};
 use rabbithole_engine::{Modifiers, Viewport};
 
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
@@ -617,7 +617,7 @@ fn decode_icon(r: &mut Reader) -> Result<Option<Arc<Image>>, WireError> {
             if rgba.len() as u64 != width as u64 * height as u64 * 4 { return Err(WireError::Invalid("icon pixels")); }
             Ok(Some(Arc::new(Image {
                 width, height, rgba, video_frame: false, natural_width, natural_height,
-                anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None,
+                frame_raster: false, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None,
             })))
         }
         _ => Err(WireError::Invalid("option")),
@@ -852,7 +852,48 @@ impl Encode for VideoInfo {
         }
         p.device_clip().encode(w);
         p.raster_offset_y().encode(w);
+        // Boxes with a `url()` or `drop-shadow()` filter never reach a plane.
+        w.len(p.backdrops().len());
+        for b in p.backdrops() {
+            b.rect.encode(w);
+            for (h, v) in b.radii { h.encode(w); v.encode(w); }
+            w.len(b.filters.len());
+            for f in &b.filters {
+                let (tag, v) = match f {
+                    FilterOp::Blur(v) => (0u8, *v), FilterOp::Brightness(v) => (1, *v), FilterOp::Contrast(v) => (2, *v),
+                    FilterOp::Grayscale(v) => (3, *v), FilterOp::Sepia(v) => (4, *v), FilterOp::Saturate(v) => (5, *v),
+                    FilterOp::HueRotate(v) => (6, *v), FilterOp::Invert(v) => (7, *v), FilterOp::Opacity(v) => (8, *v),
+                    FilterOp::DropShadow { .. } | FilterOp::Url(_) => (255, 0.0),
+                };
+                w.u8(tag);
+                v.encode(w);
+            }
+        }
     }
+}
+
+fn decode_backdrop(r: &mut Reader) -> Result<VideoBackdrop, WireError> {
+    let rect = sane_rect(Rect::decode(r)?)?;
+    let mut radii = [(0.0f32, 0.0f32); 4];
+    for corner in &mut radii {
+        let (h, v) = (f32::decode(r)?, f32::decode(r)?);
+        if ![h, v].iter().all(|x| x.is_finite() && (0.0..=1e7).contains(x)) { return Err(WireError::Invalid("backdrop radii")); }
+        *corner = (h, v);
+    }
+    let n = r.len(5)?;
+    if n > 16 { return Err(WireError::Length(n as u64)); }
+    let mut filters = Vec::with_capacity(n);
+    for _ in 0..n {
+        let tag = r.u8()?;
+        let v = f32::decode(r)?;
+        if !v.is_finite() || v.abs() > 1e4 { return Err(WireError::Invalid("backdrop filter")); }
+        filters.push(match tag {
+            0 => FilterOp::Blur(v), 1 => FilterOp::Brightness(v), 2 => FilterOp::Contrast(v), 3 => FilterOp::Grayscale(v),
+            4 => FilterOp::Sepia(v), 5 => FilterOp::Saturate(v), 6 => FilterOp::HueRotate(v), 7 => FilterOp::Invert(v),
+            8 => FilterOp::Opacity(v), _ => return Err(WireError::Invalid("backdrop filter tag")),
+        });
+    }
+    Ok(VideoBackdrop { rect, radii, filters })
 }
 
 /// A rectangle of finite, moderate numbers.
@@ -896,7 +937,11 @@ impl Decode for VideoInfo {
         let device_clip = sane_rect(Rect::decode(r)?)?;
         let offset = f32::decode(r)?;
         if !offset.is_finite() || offset.abs() > 1e7 { return Err(WireError::Invalid("video offset")); }
-        Ok(VideoInfo { stream, size, plane: VideoPlane::from_parts(dest, src, clip, pixelated, foreground, edges, clipped, device_clip, offset) })
+        let n = r.len(1)?;
+        if n > MAX_VIDEO_BACKDROPS { return Err(WireError::Length(n as u64)); }
+        let mut backdrops = Vec::with_capacity(n);
+        for _ in 0..n { backdrops.push(decode_backdrop(r)?); }
+        Ok(VideoInfo { stream, size, plane: VideoPlane::from_parts(dest, src, clip, pixelated, foreground, edges, clipped, device_clip, offset, backdrops) })
     }
 }
 
@@ -977,6 +1022,8 @@ impl Encode for ToContent {
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
             ToContent::RepaintEveryScroll => w.tag(255),
+            #[cfg(test)]
+            ToContent::TestVideoFrame { .. } => w.tag(254),
         }
     }
 }
@@ -1193,6 +1240,7 @@ mod tests {
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38,
             #[cfg(test)] T::RepaintEveryScroll => 255,
+            #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
     const TO_COUNT: usize = 39;
@@ -1261,7 +1309,7 @@ mod tests {
     fn icon() -> Arc<Image> {
         Arc::new(Image {
             width: 2, height: 1, rgba: vec![1, 2, 3, 4, 5, 6, 7, 8], video_frame: false, natural_width: 16, natural_height: 8,
-            anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None,
+            frame_raster: false, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None,
         })
     }
 
@@ -1616,6 +1664,7 @@ mod tests {
                 Rect::new(8.0, 16.0, 128.0, 96.0), Rect::new(0.0, 0.0, 64.0, 48.0), Rect::new(8.0, 16.0, 128.0, 96.0), false,
                 Some(Arc::new(foreground)), vec![(0, 0, 0x00ff_ffff), (5, 1, 0x0000_ff00)], vec![(1, 2, 0x0012_3456, 100), (3, 0, 0x00ab_cdef, 0)],
                 Rect::new(8.0, 16.0, 128.0, 96.0), 12.5,
+                vec![VideoBackdrop { rect: Rect::new(0.0, 60.0, 128.0, 36.0), radii: [(4.0, 4.0), (0.0, 0.0), (0.0, 0.0), (4.0, 4.0)], filters: vec![FilterOp::Blur(8.0), FilterOp::Saturate(1.5)] }],
             ),
         }
     }
@@ -1629,6 +1678,8 @@ mod tests {
         assert_eq!((back.plane.dest, back.plane.src, back.plane.clip, back.plane.pixelated), (info.plane.dest, info.plane.src, info.plane.clip, false));
         assert_eq!(back.plane.edges(), info.plane.edges());
         assert_eq!(back.plane.clipped(), info.plane.clipped());
+        assert_eq!(back.plane.backdrops(), info.plane.backdrops());
+        assert_eq!(back.plane.backdrops().len(), 1);
         assert_eq!((back.plane.device_clip(), back.plane.raster_offset_y()), (info.plane.device_clip(), 12.5));
         assert_eq!(back.plane.foreground.as_ref().unwrap().parts(), info.plane.foreground.as_ref().unwrap().parts());
         for n in 0..bytes.len() {
@@ -1669,6 +1720,7 @@ mod tests {
             Rect::new(0.0, 0.0, 64.0, 48.0), Rect::new(0.0, 0.0, 64.0, 48.0), Rect::new(0.0, 0.0, 64.0, 48.0), false,
             info.plane.foreground.clone(), Vec::new(), vec![(u32::MAX, u32::MAX, 0, 1), (63, 47, 0, 254), (1 << 30, 0, 0, 0)],
             Rect::new(0.0, 0.0, 64.0, 48.0), 0.0,
+            vec![VideoBackdrop { rect: Rect::new(-1e6, -1e6, 2e6, 2e6), radii: [(1e6, 1e6); 4], filters: vec![FilterOp::Blur(1e4)] }],
         );
         let mut dst = Canvas::new(64, 48);
         let rgba = vec![200u8; 64 * 48 * 4];

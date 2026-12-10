@@ -38,6 +38,36 @@ system's decoder for H.264. It bundles no H.264 decoder. Status as of 0.2.65
 - Linux: no H.264 decoder. A run-time binding to a system libavcodec was
   considered and not implemented.
 
+## Presentation
+
+- A video gets its own compositor layer when its picture can be placed with
+  a rectangular clip. New pictures then reach the window without being copied
+  into the page and without repainting it. `about:media` shows the layer rate
+  and, when a video cannot be a layer, the reason.
+- Videos inside iframes (same-origin, cross-origin and nested) get layers
+  too, provided the frame is drawn at its own size with nothing painted over
+  the video and the video is not cut by the frame's edge. Otherwise the video
+  falls back to copying each picture into the frame, which rasterizes the
+  frame again and repaints the page. Known fallbacks: scaled or transformed
+  iframes, a video partly hidden by the frame's edge or an overflow clip of
+  the page, and ink painted over the video.
+- A `backdrop-filter` box inside the video's rectangle (a player's control
+  bar) keeps the layer: its filter is applied to each new picture when the
+  layer is composited. Boxes that reach outside the video, use `url()` or
+  `drop-shadow()`, sit in an opacity group or under a rotation fall back.
+- The browser's focus ring is drawn only for keyboard focus
+  (`:focus-visible`) and never around a focused iframe, so tapping a
+  player's controls keeps the layer.
+- `about:media` counts the reasons a video could not be a layer in each
+  ten-second window.
+- When a video loses its layer, the page copy of its picture is refreshed at
+  the next paint.
+- A media element that stays out of the document for 10 s releases its
+  player and platform decoder. Inserting or playing it again loads it from
+  where it stopped. A Media Source Extensions element released this way does
+  not resume unless the page attaches a source again.
+- `about:media` lists the open decoders with how long each has been open.
+
 ## Audio
 
 | Codec | All platforms |
@@ -51,6 +81,21 @@ system's decoder for H.264. It bundles no H.264 decoder. Status as of 0.2.65
   `AMediaCodec`). It is used only for AAC streams Symphonia refuses. HE-AAC
   streams are accepted by Symphonia, so in practice they play as the AAC-LC
   core on every platform.
+
+## Audio output
+
+| Platform | Output |
+|----------|--------|
+| Windows | WASAPI |
+| macOS | AudioQueue |
+| Linux | PulseAudio, else ALSA |
+| Android | AAudio (`libaaudio.so`, loaded at run time) |
+
+- Until the 0.2.66 development cycle Android had no audio output: every
+  media element played silently.
+- `about:media` lists the audio output (backend, rate, channels, frames
+  written and underruns in the last ten seconds) and the audio decoders in
+  use.
 
 ## Validation (0.2.65 development, 2026-12-09)
 

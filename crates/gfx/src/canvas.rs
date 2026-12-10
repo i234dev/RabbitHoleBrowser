@@ -225,6 +225,12 @@ impl Canvas {
         }
     }
 
+    /// A canvas holding `data` (`width * height` pixels): no fill pass.
+    pub fn from_pixels(width: u32, height: u32, data: Vec<u32>) -> Canvas {
+        assert_eq!(data.len(), (width * height) as usize, "pixel count");
+        Canvas { width, height, data, clips: Vec::new(), transforms: Vec::new(), layers: Vec::new(), image_smoothing: true }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width;
         self.height = height;

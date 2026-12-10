@@ -278,6 +278,24 @@
     active.delete(el);
   }
 
+  const DETACHED_RELEASE_MS = 10000;
+  function releaseDetached(el, s) {
+    if (!s.id) return;
+    s.releasedTime = s.time;
+    s.released = true;
+    N.mediaDestroy(s.id);
+    s.id = 0;
+    active.delete(el);
+  }
+
+  // Back in use after its player was released: load again where it stopped.
+  function reloadReleased(el, s) {
+    const t = s.releasedTime || 0;
+    s.released = false;
+    loadAlgorithm(el);
+    if (t > 0 && s.readyState === HAVE_NOTHING) s.defaultStart = t;
+  }
+
   function loadAlgorithm(el) {
     const s = st(el);
     const wasState = s.networkState;
@@ -546,7 +564,8 @@
       return Promise.reject(domError('The element has no supported sources.', 'NotSupportedError'));
     }
     const p = new Promise((resolve, reject) => s.pending.push({ resolve, reject }));
-    if (s.networkState === NETWORK_EMPTY) loadAlgorithm(el);
+    if (s.released) reloadReleased(el, s);
+    else if (s.networkState === NETWORK_EMPTY) loadAlgorithm(el);
     else if (s.preloadNone && !s.id) { s.forceLoad = true; const url = s.currentSrc; s.networkState = NETWORK_LOADING; startFetch(el, s, url, null); }
     if (s.ended && s.playbackRate !== -1) { seek(el, s, 0); }
     s.autoplaying = false;
@@ -618,9 +637,23 @@
         tryNextSource(el, s);
       }
     } else if (what === 'inserted') {
-      if (s.networkState === NETWORK_EMPTY && (el.hasAttribute('src') || el.querySelector('source'))) loadAlgorithm(el);
+      if (s.released && el.isConnected) {
+        reloadReleased(el, s);
+      } else if (s.networkState === NETWORK_EMPTY && (el.hasAttribute('src') || el.querySelector('source'))) loadAlgorithm(el);
     } else if (what === 'removed') {
-      queueMicrotask(() => { if (!el.isConnected && !s.paused) el.pause(); });
+      queueMicrotask(() => {
+        if (el.isConnected) return;
+        if (!s.paused) el.pause();
+        // A detached element keeps its player, and with it a platform
+        // decoder (a scarce resource on phones), until it is collected, which
+        // we cannot observe: release the player when it stays detached.
+        if (s.id && !s.releaseTimer) {
+          s.releaseTimer = setTimeout(() => {
+            s.releaseTimer = 0;
+            if (!el.isConnected) releaseDetached(el, s);
+          }, DETACHED_RELEASE_MS);
+        }
+      });
     }
   });
   // Elements created by the parser.

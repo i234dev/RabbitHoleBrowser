@@ -998,6 +998,14 @@ impl Worker {
             ToContent::Crash => panic!("deliberate content thread crash"),
             #[cfg(test)]
             ToContent::RepaintEveryScroll => self.legacy_scroll = true,
+            #[cfg(test)]
+            ToContent::TestVideoFrame { id, in_frame, phase } => {
+                if let Some(page) = self.page.as_mut() {
+                    self.engine.feed_test_video(page, in_frame, &id, phase);
+                    self.dirty = true;
+                    self.after_script_activity();
+                }
+            }
         }
     }
 
@@ -1695,7 +1703,7 @@ impl Worker {
         self.adopt_anchor_scroll();
         let Some(page) = self.page.as_mut() else { return };
         let video_paint = page.video_paint_start();
-        let _perf = page.incr.video_frame_pending.then(|| {
+        let _perf = (page.incr.video_frame_pending || page.frames_video_pending()).then(|| {
             rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::Paints, 1);
             rabbithole_engine::script::perf::timer(rabbithole_engine::script::perf::Counter::PaintNs)
         });
@@ -1866,13 +1874,10 @@ impl Worker {
         // With layers, UI highlights are layers too and the frame's pixels
         // are a plain copy of the page canvas; otherwise they are painted
         // over a copy.
-        let mut frame_canvas = if plan.is_some() { Canvas::new(1, 1) } else { Canvas::new(w, h) };
-        let frame_pixels = match &plan {
-            Some(_) => Some(Pixels::from_slice(w, h, &cv.data)),
-            None => {
-                frame_canvas.data.copy_from_slice(&cv.data);
-                None
-            }
+        let (mut frame_canvas, frame_pixels) = match &plan {
+            Some(_) => (Canvas::new(1, 1), Some(Pixels::from_slice(w, h, &cv.data))),
+            // One pass over the page canvas (no fill before the copy).
+            None => (Canvas::from_pixels(w, h, cv.data.clone()), None),
         };
         // Layers anchored to the document can follow the canvas too.
         let layer_update = update.as_ref().filter(|_| {
@@ -1983,7 +1988,7 @@ impl Worker {
         // and would be covered by a video layer. A focus ring only matters
         // when it overlaps a video (a tapped control often keeps focus).
         let video: Vec<VideoLayer> = if self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty() {
-            let ring = self.focus.and_then(|n| page.rect_of(n)).map(|r| Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0));
+            let ring = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page).and_then(|n| page.rect_of(n)).map(|r| Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0));
             let planes = page.video_planes_in_raster(viewport, s, origin.1);
             // A fixed element reports page coordinates of the scrolled view.
             let covered_by_ring = ring.is_some_and(|r| planes.iter().any(|(p, _, _)|
@@ -2069,7 +2074,8 @@ impl Worker {
         };
         add(self.inspect, self.inspect.and_then(|n| page.rect_of(n)));
         add(self.edit.as_ref().map(|e| e.node), self.edit.as_ref().and_then(|e| page.rect_of(e.node)));
-        add(self.focus, self.focus.and_then(|n| page.rect_of(n)));
+        let ring = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page);
+        add(ring, ring.and_then(|n| page.rect_of(n)));
         if !self.find.query.is_empty() {
             for r in &self.find.matches { add(None, Some(*r)); }
         }
@@ -2078,6 +2084,20 @@ impl Worker {
         let y0 = (b.y * s - 8.0).floor().clamp(0.0, h as f32) as u32;
         let y1 = (b.bottom() * s + 8.0).ceil().clamp(0.0, h as f32) as u32;
         (y1 > y0).then_some((y0, y1))
+    }
+
+    /// The element the UI draws a focus ring around: the focused element
+    /// when it matches `:focus-visible` (keyboard focus, text entry; not a
+    /// tap on a button), except a text control being edited (it has its own
+    /// frame) and a frame owner, whose document draws any ring it needs.
+    /// Painting and the video-layer check both use this.
+    fn ring_node(focus: Option<NodeId>, edit: Option<NodeId>, page: &Page) -> Option<NodeId> {
+        let n = focus?;
+        if edit == Some(n) || Engine::is_frame_owner(page, n) {
+            return None;
+        }
+        let visible = if page.state.focused == Some(n) { page.state.focus_visible } else { page.focus_should_be_visible(n) };
+        visible.then_some(n)
     }
 
     /// Selection, find highlights, focus ring and caret.
@@ -2108,11 +2128,9 @@ impl Worker {
                 }
             }
         }
-        if let Some(n) = self.focus {
-            if self.edit.as_ref().map(|e| e.node != n).unwrap_or(true) {
-                if let Some(r) = page.rect_of(n).and_then(|r| place(Some(n), r)) {
-                    canvas.stroke_rect(Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0), [2.0; 4], [ACCENT; 4], [0; 4], 3.0);
-                }
+        if let Some(n) = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page) {
+            if let Some(r) = page.rect_of(n).and_then(|r| place(Some(n), r)) {
+                canvas.stroke_rect(Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0), [2.0; 4], [ACCENT; 4], [0; 4], 3.0);
             }
         }
         if let Some(edit) = &self.edit {

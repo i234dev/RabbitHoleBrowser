@@ -5,7 +5,8 @@
 //! Backends: WASAPI (Windows, shared mode, event driven), PulseAudio /
 //! PipeWire (through `libpulse-simple`, loaded at run time) and ALSA
 //! (`libasound`, loaded at run time) on Linux and the BSDs, CoreAudio
-//! (AudioQueue) on macOS, and a "null" sink that consumes audio in real
+//! (AudioQueue) on macOS, AAudio (`libaaudio.so`, loaded at run time) on
+//! Android, and a "null" sink that consumes audio in real
 //! time without a device (`RH_AUDIO=null`, and the fallback when no device
 //! can be opened, so media clocks still advance).
 //!
@@ -14,10 +15,12 @@
 //! sound card); [`stats`] counts and checksums the mixed samples.
 
 mod null;
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod pulse;
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod alsa;
+#[cfg(target_os = "android")]
+mod aaudio;
 #[cfg(windows)]
 mod wasapi;
 #[cfg(target_os = "macos")]
@@ -45,7 +48,7 @@ pub trait AudioOutput: Send {
     fn write(&mut self, data: &[f32]) -> Result<(), String>;
     /// Audio written but not yet heard, in seconds.
     fn latency(&self) -> f64;
-    /// Short backend name ("wasapi", "pulse", "alsa", "coreaudio", "null").
+    /// Short backend name ("wasapi", "pulse", "alsa", "coreaudio", "aaudio", "null").
     fn name(&self) -> &'static str;
 }
 
@@ -157,8 +160,29 @@ fn open_backend() -> Result<Box<dyn Backend>, String> {
     }
 }
 
+/// Whether the `RH_AUDIO` value `want` (lower case, empty = automatic)
+/// selects the backend `backend`.
+fn wants_backend(want: &str, backend: &str) -> bool {
+    if want.is_empty() {
+        return true;
+    }
+    match backend {
+        "pulse" => want == "pulse" || want == "pipewire",
+        "aaudio" => want == "aaudio" || want == "android",
+        other => want == other,
+    }
+}
+
+/// Interleaved `f32` samples to 16-bit (rounded, clamped) into `out`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn f32_to_i16(data: &[f32], out: &mut Vec<i16>) {
+    out.clear();
+    out.extend(data.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16));
+}
+
 /// Open the platform device (ignoring any output factory): the backend
-/// chosen by `RH_AUDIO` (`null`, `pulse`, `alsa`, `wasapi`, `coreaudio`) or
+/// chosen by `RH_AUDIO` (`null`, `pulse`, `alsa`, `wasapi`, `coreaudio`,
+/// `aaudio`) or
 /// the first that works. The browser opens the device of a renderer with this.
 pub fn open_platform_output() -> Result<Box<dyn AudioOutput>, String> {
     let capture = CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -179,22 +203,31 @@ pub fn open_platform_output() -> Result<Box<dyn AudioOutput>, String> {
     let mut errors: Vec<String> = Vec::new();
     #[cfg(windows)]
     {
-        if want.is_empty() || want == "wasapi" {
+        if wants_backend(&want, "wasapi") {
             match wasapi::WasapiBackend::open() {
                 Ok(b) => return Ok(Box::new(b)),
                 Err(e) => errors.push(format!("wasapi: {e}")),
             }
         }
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
     {
-        if want.is_empty() || want == "pulse" || want == "pipewire" {
+        if wants_backend(&want, "aaudio") {
+            match aaudio::AAudioBackend::open() {
+                Ok(b) => return Ok(Box::new(b)),
+                Err(e) => errors.push(format!("aaudio: {e}")),
+            }
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    {
+        if wants_backend(&want, "pulse") {
             match pulse::PulseBackend::open() {
                 Ok(b) => return Ok(Box::new(b)),
                 Err(e) => errors.push(format!("pulse: {e}")),
             }
         }
-        if want.is_empty() || want == "alsa" {
+        if wants_backend(&want, "alsa") {
             match alsa::AlsaBackend::open() {
                 Ok(b) => return Ok(Box::new(b)),
                 Err(e) => errors.push(format!("alsa: {e}")),
@@ -203,7 +236,7 @@ pub fn open_platform_output() -> Result<Box<dyn AudioOutput>, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        if want.is_empty() || want == "coreaudio" {
+        if wants_backend(&want, "coreaudio") {
             match coreaudio::CoreAudioBackend::open() {
                 Ok(b) => return Ok(Box::new(b)),
                 Err(e) => errors.push(format!("coreaudio: {e}")),
@@ -549,6 +582,7 @@ impl Mixer {
             m.backend_name = backend.name();
             m.rate = backend.rate();
         }
+        note_output(backend.as_ref(), self.lock().device_error.as_deref());
         if std::env::var("RH_AUDIO_DEBUG").is_ok() {
             eprintln!("[audio] output: {} {} Hz {} ch", backend.name(), backend.rate(), backend.channels());
         }
@@ -566,6 +600,8 @@ impl Mixer {
                     let mut m = self.lock();
                     m.backend_name = backend.name();
                     m.rate = backend.rate();
+                    drop(m);
+                    note_output(backend.as_ref(), None);
                     continue;
                 }
             };
@@ -576,6 +612,7 @@ impl Mixer {
                     let mut m = self.lock();
                     if m.sinks.iter().all(|w| w.strong_count() == 0) {
                         m.running = false;
+                        crate::perf::clear_decoder_note(OUTPUT_NOTE);
                         return;
                     }
                 }
@@ -619,9 +656,24 @@ impl Mixer {
                 let mut m = self.lock();
                 m.backend_name = backend.name();
                 m.rate = backend.rate();
+                drop(m);
+                note_output(backend.as_ref(), None);
             }
         }
     }
+}
+
+/// `about:media` note id of the mixer's output line.
+const OUTPUT_NOTE: usize = 0xA0D1_FFFE;
+
+/// Tell `about:media` which audio output the mixer writes to (and why a
+/// device could not be opened, if the null sink took its place).
+fn note_output(backend: &dyn Backend, device_error: Option<&str>) {
+    let text = match device_error {
+        Some(e) => format!("audio output: {} ({} Hz), no device ({e}); playing silently", backend.name(), backend.rate()),
+        None => format!("audio output: {}, {} Hz, {} ch", backend.name(), backend.rate(), backend.channels()),
+    };
+    crate::perf::set_decoder_note(OUTPUT_NOTE, text);
 }
 
 fn soft_clip(x: f32) -> f32 {

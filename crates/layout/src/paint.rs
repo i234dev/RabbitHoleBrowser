@@ -39,6 +39,24 @@ pub struct VideoPlane {
     device_clip: Rect,
     // Difference between the first visible raster row and the logical scroll.
     raster_offset_y: f32,
+    // `backdrop-filter` boxes over the video, in painting order.
+    backdrops: std::sync::Arc<[VideoBackdrop]>,
+}
+
+/// Most `backdrop-filter` boxes a plane carries.
+pub const MAX_VIDEO_BACKDROPS: usize = 8;
+
+/// A `backdrop-filter` box painted over a video. The filter is applied to
+/// what is under it (the new picture and the page) each time the plane is
+/// composited; the box's own background and content are in the foreground.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoBackdrop {
+    /// CSS pixels relative to the top left of [`VideoPlane::clip`] (the
+    /// device clip, so it moves with it). Always inside the visible video.
+    pub rect: Rect,
+    pub radii: Radii,
+    /// Plain filter functions only (no `url()`, no `drop-shadow()`).
+    pub filters: Vec<rabbithole_style::FilterOp>,
 }
 
 pub fn video_plane(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>, viewport: Rect, scale: f32, fonts: &FontContext) -> Option<VideoPlane> {
@@ -82,6 +100,13 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
     let raster_y = canvas_y - blit_y / scale;
     let raster_view = Rect::new(viewport.x, raster_y, viewport.w, viewport.h);
     let mut clips = vec![(raster_view, false)];
+    // Whether each pushed clip is itself irregular (for backdrops).
+    let mut own_irregular: Vec<bool> = Vec::new();
+    let mut video_depth = 0;
+    let mut backdrops: Vec<VideoBackdrop> = Vec::new();
+    // Painted bounds (document coordinates) of the foreground items so far;
+    // None when unknown.
+    let mut foreground_bounds: Vec<Option<Rect>> = Vec::new();
     let mut layers: Vec<Rect> = Vec::new();
     let mut plane: Option<VideoPlane> = None;
     let mut target_index = 0;
@@ -116,9 +141,11 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                     clip.intersect(&if matches!(item, D::PushClip(_)) && a.0 == 1.0 && a.1 == 1.0 { image_rect(r) } else { r })
                 });
                 let scaled = origin.is_some_and(|a| a.0 != 1.0 || a.1 != 1.0);
-                clips.push((bounds, irregular || scaled || origin.is_none() || !matches!(item, D::PushClip(_))));
+                let own = scaled || origin.is_none() || !matches!(item, D::PushClip(_));
+                own_irregular.push(own);
+                clips.push((bounds, irregular || own));
             }
-            D::PopClip => { clips.pop().ok_or("unbalanced-clips")?; }
+            D::PopClip => { clips.pop().ok_or("unbalanced-clips")?; own_irregular.pop(); }
             D::PushLayer(r) => {
                 // begin_layer saves one extra device pixel around its bounds.
                 let pad = 1.0 / scale;
@@ -130,6 +157,23 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                 let Some(a) = origin else { fallback!("transformed-video", index) };
                 // A scaled video is placed by the transform, unsnapped.
                 let dest = if a.0 == 1.0 && a.1 == 1.0 { image_rect(map_rect(a, *rect)) } else { map_rect(a, *rect) };
+                // A child frame's raster drawn 1:1 lands on whole device pixels (see paint),
+                // cropped to the device extent of the box.
+                let mut frame_src = None;
+                let dest = match (image.frame_raster, a.0 == 1.0 && a.1 == 1.0) {
+                    (true, true) => {
+                        let r = map_rect(a, *rect);
+                        let origin = ((r.x - viewport.x) * scale, (r.y - raster_y) * scale);
+                        match frame_extent(origin, (r.w * scale, r.h * scale), image) {
+                            Some((x, y, w, h)) => {
+                                if w < image.width as f32 || h < image.height as f32 { frame_src = Some(Rect::new(0.0, 0.0, w, h)); }
+                                Rect::new(viewport.x + x / scale, raster_y + y / scale, w / scale, h / scale)
+                            }
+                            None => dest,
+                        }
+                    }
+                    _ => dest,
+                };
                 let visible = dest.intersect(&clip);
                 if plane.is_some() { fallback!("multiple-images", index); }
                 masked = irregular;
@@ -144,13 +188,14 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                 let visible = Rect::new(viewport.x + left / scale, raster_y + top / scale,
                     device_clip.w / scale, device_clip.h / scale);
                 // The normal image painter treats near-full crops as full.
-                let src = if src.x <= 0.0 && src.y <= 0.0 && (src.w - image.width as f32).abs() < 0.5 &&
+                let src = if let Some(cropped) = frame_src { cropped } else if src.x <= 0.0 && src.y <= 0.0 && (src.w - image.width as f32).abs() < 0.5 &&
                     (src.h - image.height as f32).abs() < 0.5 {
                     Rect::new(0.0, 0.0, image.width as f32, image.height as f32)
                 } else { *src };
                 if !*pixelated && (src.w > 4.0 * dest.w * scale || src.h > 4.0 * dest.h * scale) { fallback!("heavy-downscale", index); }
                 target_index = index;
-                plane = Some(VideoPlane { dest, src, clip: visible, pixelated: *pixelated, foreground: None, edges: Default::default(), clipped: Default::default(), device_clip, raster_offset_y: raster_y - viewport.y });
+                video_depth = own_irregular.len();
+                plane = Some(VideoPlane { dest, src, clip: visible, pixelated: *pixelated, foreground: None, edges: Default::default(), clipped: Default::default(), device_clip, raster_offset_y: raster_y - viewport.y, backdrops: Default::default() });
             }
             _ => {
                 let Some(v) = &plane else { continue };
@@ -169,15 +214,51 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                         }
                     }
                 }
+                if let D::BackdropFilter { rect, radii, filters, svg } = item {
+                    use rabbithole_style::FilterOp;
+                    let Some(a) = origin else { fallback!("backdrop-transform", index) };
+                    if a.0 != 1.0 || a.1 != 1.0 { fallback!("backdrop-scaled", index); }
+                    let r = map_rect(a, *rect);
+                    // It reads nothing outside its own box.
+                    if r.intersect(&v.clip).is_empty() { continue; }
+                    if svg.is_some() || filters.iter().any(|f| matches!(f, FilterOp::Url(_) | FilterOp::DropShadow { .. })) { fallback!("backdrop-svg", index); }
+                    if !layers.is_empty() { fallback!("backdrop-in-layer", index); }
+                    // Only the video's rectangle is recomputed (the compositor
+                    // clips the filter to it); the page raster already holds
+                    // the filtered box everywhere else. A pixel-wise filter
+                    // gives the same pixels inside the video whatever the box
+                    // does outside it, so such a box may reach past the
+                    // picture (a control bar wider than a letterboxed video).
+                    // A blur reads, and spreads into, the pixels around each
+                    // one: outside the picture those depend on the new
+                    // picture too, which the layer cannot refresh, and the
+                    // box's own ink outside it is not kept.
+                    let inside = |outer: Rect| r.x >= outer.x - 1e-3 && r.y >= outer.y - 1e-3 && r.right() <= outer.right() + 1e-3 && r.bottom() <= outer.bottom() + 1e-3;
+                    let spatial = filters.iter().any(|f| matches!(f, FilterOp::Blur(v) if *v != 0.0));
+                    if spatial && (!inside(v.clip) || !inside(clip)) { fallback!("backdrop-beyond-video", index); }
+                    let base = video_depth.min(own_irregular.len());
+                    if own_irregular[base..].iter().any(|&b| b) { fallback!("backdrop-clipped", index); }
+                    if backdrops.len() >= MAX_VIDEO_BACKDROPS { fallback!("backdrop-many", index); }
+                    // The foreground is one raster painted over the filtered
+                    // backdrop: ink painted before this box would be
+                    // filtered with the rest, and it is not in the raster
+                    // underneath. Other boxes before it count too.
+                    if foreground_bounds.iter().any(|b| b.map_or(true, |b| !b.intersect(&r).is_empty())) { fallback!("backdrop-over-foreground", index); }
+                    backdrops.push(VideoBackdrop { rect: r.translate(-v.clip.x, -v.clip.y), radii: *radii, filters: filters.clone() });
+                    foreground_bounds.push(Some(r));
+                    continue;
+                }
                 match item {
                     D::Filtered { .. } => fallback!("filter", index),
                     D::Blended { .. } => fallback!("mix-blend-mode", index),
                     D::Isolated { .. } => fallback!("isolated-blend-group", index),
-                    D::BackdropFilter { .. } => fallback!("backdrop-filter", index),
                     D::Transform3d(_) => fallback!("3d-group", index),
                     _ => {}
                 }
                 foreground_items.push(index);
+                // Clips, transforms and fixed scopes paint nothing themselves.
+                if matches!(item, D::PushClip(_) | D::PushClipRounded(..) | D::PushClipPath { .. } | D::PopClip | D::PushTransform(_) | D::PopTransform | D::PushFixed | D::PopFixed) { continue; }
+                foreground_bounds.push(origin.and_then(|a| crate::damage::item_bounds(item).map(|b| map_rect(a, b))));
             }
         }
     }
@@ -191,6 +272,15 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
         plane.capture_edges(list, target_index, viewport, scale, fonts, background, device_dest);
     }
     if masked { plane.capture_clip_mask(list, target_index, viewport, scale, fonts, background); }
+    // A box over a pixel the clip leaves partly uncovered would filter the
+    // restored mix instead of the page.
+    for b in &backdrops {
+        let device = Rect::new(b.rect.x * scale, b.rect.y * scale, b.rect.w * scale, b.rect.h * scale);
+        if plane.clipped.iter().any(|&(x, y, _, _)| !Rect::new(x as f32, y as f32, 1.0, 1.0).intersect(&device).is_empty()) {
+            fallback!("backdrop-rounded", target_index);
+        }
+    }
+    plane.backdrops = backdrops.into();
     Ok(plane)
 }
 
@@ -258,6 +348,54 @@ impl VideoPlane {
     /// fully uncovered. For serialization between processes.
     pub fn clipped(&self) -> &[ClippedPixel] { &self.clipped }
 
+    /// The plane of a video inside a child frame, for the frame's owner.
+    /// The frame's raster (scrolled to `frame_scroll`, this plane being
+    /// built for it) is drawn 1:1 with its origin at device pixel `at` of
+    /// the owner's raster, which starts at document point `owner_origin`
+    /// (`owner_offset_y`: see [`VideoPlane::raster_offset_y`]). Edges, the
+    /// irregular clip and the foreground are relative to the device clip,
+    /// so they move with it.
+    pub fn in_frame(&self, frame_scroll: (f32, f32), at: (f32, f32), owner_origin: (f32, f32), owner_offset_y: f32, scale: f32) -> VideoPlane {
+        let from_y = frame_scroll.1 + self.raster_offset_y;
+        let map = |r: Rect| Rect::new(owner_origin.0 + ((r.x - frame_scroll.0) * scale + at.0) / scale,
+            owner_origin.1 + ((r.y - from_y) * scale + at.1) / scale, r.w, r.h);
+        VideoPlane { dest: map(self.dest), clip: map(self.clip), device_clip: self.device_clip.translate(at.0, at.1),
+            raster_offset_y: owner_offset_y, ..self.clone() }
+    }
+
+    /// Why this plane cannot stay under content that another plane
+    /// (a frame's picture) is drawn over: the device `region` of the
+    /// raster touches pixels an irregular clip leaves uncovered, or ink
+    /// painted above the plane.
+    pub fn obstructs(&self, region: Rect) -> Option<&'static str> {
+        let (ox, oy) = (self.device_clip.x, self.device_clip.y);
+        if self.clipped.iter().any(|&(x, y, _, _)| !Rect::new(ox + x as f32, oy + y as f32, 1.0, 1.0).intersect(&region).is_empty()) {
+            return Some("frame-rounded");
+        }
+        // Filters would read the frame's picture instead of the video.
+        let scale = if self.clip.w > 0.0 { self.device_clip.w / self.clip.w } else { 1.0 };
+        if self.backdrops.iter().any(|b| !Rect::new(ox + b.rect.x * scale, oy + b.rect.y * scale, b.rect.w * scale, b.rect.h * scale).intersect(&region).is_empty()) {
+            return Some("frame-backdrop");
+        }
+        if let Some(f) = &self.foreground {
+            let rows = f.pixels.len() / f.width.max(1);
+            let r = region.intersect(&Rect::new(ox, oy, f.width as f32, rows as f32));
+            if !r.is_empty() {
+                for y in r.y.floor() as usize..r.bottom().ceil() as usize {
+                    for x in r.x.floor() as usize..r.right().ceil() as usize {
+                        if f.pixels[(y - oy as usize) * f.width + (x - ox as usize)] >> 24 != 0 {
+                            return Some("frame-obstructed");
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The `backdrop-filter` boxes over the video, in painting order.
+    pub fn backdrops(&self) -> &[VideoBackdrop] { &self.backdrops }
+
     /// The visible video in device pixels (relative to the raster).
     pub fn device_clip(&self) -> Rect { self.device_clip }
 
@@ -268,8 +406,8 @@ impl VideoPlane {
     /// validated them. Compositing checks every number it uses.
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(dest: Rect, src: Rect, clip: Rect, pixelated: bool, foreground: Option<std::sync::Arc<RasterForeground>>,
-        edges: Vec<(u32, u32, u32)>, clipped: Vec<ClippedPixel>, device_clip: Rect, raster_offset_y: f32) -> VideoPlane {
-        VideoPlane { dest, src, clip, pixelated, foreground, edges: edges.into(), clipped: clipped.into(), device_clip, raster_offset_y }
+        edges: Vec<(u32, u32, u32)>, clipped: Vec<ClippedPixel>, device_clip: Rect, raster_offset_y: f32, backdrops: Vec<VideoBackdrop>) -> VideoPlane {
+        VideoPlane { dest, src, clip, pixelated, foreground, edges: edges.into(), clipped: clipped.into(), device_clip, raster_offset_y, backdrops: backdrops.into() }
     }
 
     fn capture_edges(&mut self, list: &DisplayList, target: usize, viewport: Rect, scale: f32,
@@ -321,6 +459,7 @@ impl VideoPlane {
             });
         if drawn {
             self.restore_clipped(canvas, clip, visible);
+            self.filter_backdrops(canvas, clip, visible, scale);
             if let Some(foreground) = &self.foreground { foreground.paint(canvas, clip, area); }
         }
         drawn
@@ -328,6 +467,21 @@ impl VideoPlane {
 }
 
 impl VideoPlane {
+    /// Apply the plane's `backdrop-filter` boxes, in order, to what is on
+    /// the canvas now (the picture, with the page where it does not cover).
+    /// Clipped to `visible` (the page area during a resize).
+    fn filter_backdrops(&self, canvas: &mut Canvas, clip: Rect, visible: Rect, scale: f32) {
+        if self.backdrops.is_empty() || !gfx_ext_available() { return; }
+        canvas.push_clip(visible);
+        // CSS pixels relative to the device clip, drawn at its place.
+        canvas.push_transform([scale, 0.0, 0.0, scale, clip.x, clip.y]);
+        for b in self.backdrops.iter() {
+            backdrop_filter(b.rect, b.radii, &b.filters, None, canvas, 0.0, 0.0, true);
+        }
+        canvas.pop_transform();
+        canvas.pop_clip();
+    }
+
     /// Put the page back under the pixels an irregular clip does not cover.
     fn restore_clipped(&self, canvas: &mut Canvas, clip: Rect, visible: Rect) {
         let v = visible.intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
@@ -855,6 +1009,34 @@ fn snap(r: Rect, canvas: &Canvas) -> Rect {
         return r;
     }
     snap_edges(r)
+}
+
+/// Whole device pixels `(x, y, w, h)` that the raster of a child frame covers
+/// when it is drawn 1:1: its box's device extent, `round(origin)` to
+/// `round(origin + size)`. The raster has `ceil(size)` pixels, so the last
+/// row or column of a fractional size is left out. `origin` and `size` are in
+/// device pixels. None when the raster is not drawn 1:1.
+pub(crate) fn frame_extent(origin: (f32, f32), size: (f32, f32), image: &rabbithole_gfx::Image) -> Option<(f32, f32, f32, f32)> {
+    let fits = |d: f32, s: u32| (d - s as f32).abs() <= 0.01 || (s as f32 - d.ceil()).abs() <= 0.01;
+    if !fits(size.0, image.width) || !fits(size.1, image.height) { return None; }
+    let (x, y) = (origin.0.round(), origin.1.round());
+    let w = ((origin.0 + size.0).round() - x).clamp(1.0, image.width as f32);
+    let h = ((origin.1 + size.1).round() - y).clamp(1.0, image.height as f32);
+    Some((x, y, w, h))
+}
+
+/// Where the raster of a child frame goes when it is drawn 1:1 under an
+/// axis-aligned scale and translation (see [`frame_extent`]), in local
+/// coordinates, with the part of the raster to draw when the box is a pixel
+/// smaller than the raster. None when it is not drawn 1:1 (or the crop needs
+/// the extended painter and `ext` is off).
+fn frame_raster_rect(r: Rect, image: &rabbithole_gfx::Image, canvas: &Canvas, ext: bool) -> Option<(Rect, Option<Rect>)> {
+    let m = canvas.transform();
+    if m[1] != 0.0 || m[2] != 0.0 || !(m[0] > 0.0 && m[3] > 0.0) { return None; }
+    let (x, y, w, h) = frame_extent((r.x * m[0] + m[4], r.y * m[3] + m[5]), (r.w * m[0], r.h * m[3]), image)?;
+    let crop = (w < image.width as f32 || h < image.height as f32).then(|| Rect::new(0.0, 0.0, w, h));
+    if crop.is_some() && !ext { return None; }
+    Some((Rect::new((x - m[4]) / m[0], (y - m[5]) / m[3], w / m[0], h / m[3]), crop))
 }
 
 fn snap_edges(r: Rect) -> Rect {
@@ -1402,11 +1584,19 @@ fn paint_isolated(bounds: Rect, items: &[DisplayItem], canvas: &mut Canvas, font
 /// `backdrop-filter`: filter the canvas pixels under `rect`.
 #[allow(clippy::too_many_arguments)]
 fn paint_backdrop(rect: Rect, radii: Radii, filters: &[rabbithole_style::FilterOp], svg: Option<&crate::filter::UrlFilters>, canvas: &mut Canvas, fonts: &FontContext, st: &mut State, view: Rect) {
-    let local = snap(rect.translate(st.dx, st.dy), canvas);
-    if !st.ext {
+    let _ = view;
+    backdrop_filter(rect, radii, filters, svg.map(|u| (u, fonts)), canvas, st.dx, st.dy, st.ext);
+}
+
+/// Filter what is on `canvas` inside `rect` (translated by `dx`, `dy`,
+/// under the canvas transform) in place. `svg`: the `url()` filters with
+/// the fonts their text needs; without it, `url()` entries are skipped.
+#[allow(clippy::too_many_arguments)]
+fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::FilterOp], svg: Option<(&crate::filter::UrlFilters, &FontContext)>, canvas: &mut Canvas, dx: f32, dy: f32, ext: bool) {
+    let local = snap(rect.translate(dx, dy), canvas);
+    if !ext {
         return;
     }
-    let _ = view;
     let Some((x0, y0, w, h)) = device_bounds(canvas, local) else { return };
     // The filter input is the backdrop within the border box; blurs see
     // it extended by mirroring at the box edges (no bleeding in from
@@ -1430,10 +1620,10 @@ fn paint_backdrop(rect: Rect, radii: Radii, filters: &[rabbithole_style::FilterO
     }
     let mut px = crate::filter::from_opaque(&data, pw, ph);
     match svg {
-        Some(u) => {
+        Some((u, fonts)) => {
             // Layout coordinates → buffer pixels.
             let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -((x0 - e) as f32), -((y0 - e) as f32)], canvas.transform());
-            let lm = rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, st.dx, st.dy]);
+            let lm = rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, dx, dy]);
             px = u.apply(filters, px, &lm, device_scale(&canvas.transform()), fonts);
         }
         None => crate::filter::apply(&mut px, filters, device_scale(&canvas.transform())),
@@ -1751,7 +1941,12 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
             }
         }
         DisplayItem::Image { rect, src, image, opacity, pixelated } => {
-            let r = snap(rect.translate(dx, dy), canvas);
+            let placed = if image.frame_raster { frame_raster_rect(rect.translate(dx, dy), image, canvas, st.ext) } else { None };
+            let (r, crop) = match placed {
+                Some((r, crop)) => (r, crop),
+                None => (snap(rect.translate(dx, dy), canvas), None),
+            };
+            let src = crop.as_ref().unwrap_or(src);
             if r.intersect(&view).is_empty() {
                 return;
             }
@@ -2162,6 +2357,243 @@ mod video_plane_tests {
                 }
             }
         }
+    }
+
+    /// A bar with `backdrop-filter` over the bottom of a video, holding a
+    /// button, over a page: the picture is composited, then the filter runs
+    /// on it, then the bar's own ink goes over.
+    fn backdrop_scene(image: Arc<Image>, bar: Rect, filters: Vec<rabbithole_style::FilterOp>) -> DisplayList {
+        let mut list = DisplayList::default();
+        list.items.push(DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 120.0, 90.0), color: Color::rgb(27, 53, 91), radius: 0.0 });
+        list.items.push(DisplayItem::Image { rect: Rect::new(10.0, 8.0, 100.0, 70.0), src: Rect::new(0.0, 0.0, 72.0, 48.0), image, opacity: 1.0, pixelated: false });
+        list.items.push(DisplayItem::BackdropFilter { rect: bar, radii: [(0.0, 0.0); 4], filters, svg: None });
+        list.items.push(DisplayItem::Rect { rect: bar, color: Color::rgba(0, 0, 0, 77), radius: 0.0 });
+        list.items.push(DisplayItem::Rect { rect: Rect::new(bar.x + 6.0, bar.y + 4.0, 12.0, bar.h - 8.0), color: Color::rgba(240, 240, 240, 230), radius: 2.0 });
+        list
+    }
+
+    fn pattern(phase: u8) -> Arc<Image> {
+        let pixels = (0..72 * 48).flat_map(|i| [(i * 19) as u8 ^ phase, (i * 81) as u8, (i * 13) as u8 ^ phase, 255]).collect();
+        let mut image = Image::new(72, 48, pixels);
+        image.video_frame = true;
+        Arc::new(image)
+    }
+
+    fn paint_scene(list: &DisplayList, fonts: &FontContext, scale: f32) -> Canvas {
+        let mut c = Canvas::new((120.0 * scale) as u32, (90.0 * scale) as u32);
+        c.clear(Color::WHITE);
+        c.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        paint_with_fixed_origin(list, &mut c, fonts, 0.0, 0.0, (0.0, 0.0));
+        c.pop_transform();
+        c
+    }
+
+    #[test]
+    fn backdrop_filter_over_the_video_follows_each_new_picture() {
+        use rabbithole_style::FilterOp;
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 120.0, 90.0);
+        let (old, next) = (pattern(0), pattern(219));
+        for scale in [1.0f32, 1.5, 2.0, 2.75] {
+            for (bar, filters) in [
+                (Rect::new(10.0, 52.0, 100.0, 26.0), vec![FilterOp::Blur(4.0)]),
+                (Rect::new(30.0, 40.0, 50.0, 20.0), vec![FilterOp::Blur(2.0), FilterOp::Saturate(1.8)]),
+            ] {
+                let first = backdrop_scene(old.clone(), bar, filters.clone());
+                let mut actual = paint_scene(&first, &fonts, scale);
+                let plane = video_plane(&first, &old, viewport, scale, &fonts).expect("a backdrop over the video keeps the layer");
+                assert_eq!(plane.backdrops().len(), 1);
+                assert!(plane.foreground.is_some());
+                let area = Rect::new(0.0, 0.0, actual.width as f32, actual.height as f32);
+                for image in [&next, &old, &next] {
+                    let expected = paint_scene(&backdrop_scene(image.clone(), bar, filters.clone()), &fonts, scale);
+                    assert!(plane.composite(&mut actual, image.pixels(), (72, 48), area, (0.0, 0.0), scale));
+                    // Tolerance 3 per channel: the picture is scaled by the
+                    // compositor, and the filter sees those pixels.
+                    let mut worst = 0;
+                    for (a, b) in actual.data.iter().zip(&expected.data) {
+                        for shift in [0, 8, 16] { worst = worst.max(((a >> shift) & 255u32).abs_diff((b >> shift) & 255)); }
+                    }
+                    assert!(worst <= 3, "scale {scale} bar {bar:?}: pixels differ by {worst}");
+                }
+                // The filter really changes the picture under the bar.
+                let unfiltered = paint_scene(&backdrop_scene(next.clone(), bar, Vec::new()), &fonts, scale);
+                assert_ne!(unfiltered.data, actual.data);
+            }
+        }
+    }
+
+    #[test]
+    fn pixelwise_backdrop_wider_than_the_picture_matches_a_repaint() {
+        use rabbithole_style::FilterOp;
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 120.0, 90.0);
+        let (old, next) = (pattern(0), pattern(219));
+        for scale in [1.0f32, 2.75] {
+            for (bar, filters) in [
+                // Wider than the picture (10..110) on both sides, and on one.
+                (Rect::new(0.0, 52.0, 120.0, 26.0), vec![FilterOp::Saturate(1.8), FilterOp::Brightness(0.7)]),
+                (Rect::new(40.0, 40.0, 80.0, 30.0), vec![FilterOp::Invert(0.8)]),
+                (Rect::new(0.0, 52.0, 120.0, 26.0), vec![FilterOp::Blur(0.0), FilterOp::Contrast(1.6)]),
+            ] {
+                let first = backdrop_scene(old.clone(), bar, filters.clone());
+                let mut actual = paint_scene(&first, &fonts, scale);
+                let plane = video_plane(&first, &old, viewport, scale, &fonts).expect("a wide pixel-wise backdrop keeps the layer");
+                assert_eq!(plane.backdrops().len(), 1);
+                let area = Rect::new(0.0, 0.0, actual.width as f32, actual.height as f32);
+                for image in [&next, &old, &next] {
+                    let expected = paint_scene(&backdrop_scene(image.clone(), bar, filters.clone()), &fonts, scale);
+                    assert!(plane.composite(&mut actual, image.pixels(), (72, 48), area, (0.0, 0.0), scale));
+                    let mut worst = 0;
+                    for (a, b) in actual.data.iter().zip(&expected.data) {
+                        for shift in [0, 8, 16] { worst = worst.max(((a >> shift) & 255u32).abs_diff((b >> shift) & 255)); }
+                    }
+                    assert!(worst <= 3, "scale {scale} bar {bar:?}: pixels differ by {worst}");
+                }
+                let unfiltered = paint_scene(&backdrop_scene(next.clone(), bar, Vec::new()), &fonts, scale);
+                assert_ne!(unfiltered.data, actual.data);
+            }
+        }
+    }
+
+    #[test]
+    fn clips_and_transforms_before_a_backdrop_are_not_ink() {
+        use rabbithole_style::FilterOp;
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 120.0, 90.0);
+        let image = pattern(0);
+        let bar = Rect::new(10.0, 52.0, 100.0, 26.0);
+        let mut list = backdrop_scene(image.clone(), bar, vec![FilterOp::Blur(4.0)]);
+        // Empty clip and transform scopes over the bar, after the video.
+        for (i, item) in [DisplayItem::PushClip(Rect::new(0.0, 0.0, 120.0, 90.0)), DisplayItem::PopClip,
+            DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), DisplayItem::PopTransform,
+            DisplayItem::PushFixed, DisplayItem::PopFixed].into_iter().enumerate() {
+            list.items.insert(2 + i, item);
+        }
+        let plane = video_plane_checked(&list, &image, viewport, 1.0, &fonts, Color::WHITE, 0.0).expect("structure paints nothing");
+        assert_eq!(plane.backdrops().len(), 1);
+        // Ink over the bar still rejects.
+        list.items.insert(2, DisplayItem::Rect { rect: Rect::new(40.0, 60.0, 8.0, 8.0), color: Color::rgba(255, 0, 0, 128), radius: 0.0 });
+        assert_eq!(video_plane_checked(&list, &image, viewport, 1.0, &fonts, Color::WHITE, 0.0).err(), Some("backdrop-over-foreground"));
+    }
+
+    #[test]
+    fn a_frame_raster_with_a_fractional_size_is_cropped_to_its_box() {
+        let fonts = FontContext::new();
+        // 220 CSS px at 2.625 is 577.5 device px: the raster has 578 rows.
+        let (scale, width, height) = (2.625f32, 40.0f32, 30.0f32);
+        let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
+        assert_ne!(height * scale, h as f32);
+        let mut image = Image::new(w, h, (0..w * h).flat_map(|i| [(i % 251) as u8, (i % 241) as u8, 9, 255]).collect());
+        image.frame_raster = true;
+        let image = Arc::new(image);
+        let (ox, oy) = (3.3f32, 4.04f32); // 10.6 device px down: the box ends a row before the raster does
+        let mut list = DisplayList::default();
+        list.items.push(DisplayItem::Image { rect: Rect::new(ox, oy, width, height), src: Rect::new(0.0, 0.0, w as f32, h as f32), image: image.clone(), opacity: 1.0, pixelated: false });
+        let viewport = Rect::new(0.0, 0.0, 60.0, 50.0);
+        let plane = video_plane_checked(&list, &image, viewport, scale, &fonts, Color::WHITE, 0.0).expect("a fractional frame is placed 1:1");
+        let (x0, y0) = ((ox * scale).round(), (oy * scale).round());
+        let (x1, y1) = (((ox + width) * scale).round(), ((oy + height) * scale).round());
+        assert_eq!((plane.dest.w * scale, plane.dest.h * scale), (x1 - x0, y1 - y0));
+        assert_eq!((plane.src.w, plane.src.h), (x1 - x0, y1 - y0));
+        assert!(plane.src.h < h as f32 || plane.src.w < w as f32, "cropped to the box");
+        // Painted: exactly the box's device pixels carry the raster, nothing else changes.
+        let mut c = Canvas::new((60.0 * scale) as u32, (50.0 * scale) as u32);
+        c.clear(Color::WHITE);
+        c.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        paint_with_fixed_origin(&list, &mut c, &fonts, 0.0, 0.0, (0.0, 0.0));
+        c.pop_transform();
+        for y in 0..c.height {
+            for x in 0..c.width {
+                let inside = (x as f32) >= x0 && (x as f32) < x1 && (y as f32) >= y0 && (y as f32) < y1;
+                let got = c.data[(y * c.width + x) as usize] & 0xffffff;
+                if inside {
+                    let (sx, sy) = (x - x0 as u32, y - y0 as u32);
+                    let i = sy * w + sx;
+                    let want = ((i % 251) << 16) | ((i % 241) << 8) | 9;
+                    assert_eq!(got, want, "pixel {x},{y} is the raster's {sx},{sy}");
+                } else {
+                    assert_eq!(got, 0xffffff, "pixel {x},{y} outside the box is untouched");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn backdrop_filter_that_cannot_be_split_names_the_reason() {
+        use rabbithole_style::FilterOp;
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 120.0, 90.0);
+        let image = pattern(0);
+        let bar = Rect::new(10.0, 52.0, 100.0, 26.0);
+        let reason = |list: &DisplayList| video_plane_checked(list, &image, viewport, 1.0, &fonts, Color::WHITE, 0.0).err();
+        let base = backdrop_scene(image.clone(), bar, vec![FilterOp::Blur(4.0)]);
+        assert_eq!(reason(&base), None);
+        // An SVG filter reference.
+        assert_eq!(reason(&backdrop_scene(image.clone(), bar, vec![FilterOp::Url("#f".into())])), Some("backdrop-svg"));
+        // Ink painted before the box, under it.
+        let mut over = base.clone();
+        over.items.insert(2, DisplayItem::Rect { rect: Rect::new(40.0, 60.0, 8.0, 8.0), color: Color::rgba(255, 0, 0, 128), radius: 0.0 });
+        assert_eq!(reason(&over), Some("backdrop-over-foreground"));
+        // The same ink away from the box is fine.
+        let mut apart = base.clone();
+        apart.items.insert(2, DisplayItem::Rect { rect: Rect::new(40.0, 12.0, 8.0, 8.0), color: Color::rgba(255, 0, 0, 128), radius: 0.0 });
+        assert_eq!(reason(&apart), None);
+        // A blurred box reaching past the video.
+        let wide = backdrop_scene(image.clone(), Rect::new(10.0, 52.0, 110.0, 26.0), vec![FilterOp::Blur(4.0)]);
+        assert_eq!(reason(&wide), Some("backdrop-beyond-video"));
+        // A pixel-wise one may.
+        let wide = backdrop_scene(image.clone(), Rect::new(10.0, 52.0, 110.0, 26.0), vec![FilterOp::Saturate(1.8)]);
+        assert_eq!(reason(&wide), None);
+        // A rotated one, and a scaled one.
+        let mut rotated = base.clone();
+        rotated.items.insert(2, DisplayItem::PushTransform([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
+        rotated.items.insert(4, DisplayItem::PopTransform);
+        assert_eq!(reason(&rotated), Some("backdrop-transform"));
+        let mut scaled = base.clone();
+        scaled.items.insert(2, DisplayItem::PushTransform([1.1, 0.0, 0.0, 1.1, 0.0, 0.0]));
+        scaled.items.insert(4, DisplayItem::PopTransform);
+        assert_eq!(reason(&scaled), Some("backdrop-scaled"));
+        // Inside an opacity group.
+        let mut layer = base.clone();
+        layer.items.insert(2, DisplayItem::PushLayer(viewport));
+        layer.items.insert(4, DisplayItem::PopLayer(0.5));
+        assert_eq!(reason(&layer), Some("backdrop-in-layer"));
+        // Inside its own rounded clip.
+        let mut rounded = base.clone();
+        rounded.items.insert(2, DisplayItem::PushClipRounded(bar, [(6.0, 6.0); 4]));
+        rounded.items.insert(4, DisplayItem::PopClip);
+        assert_eq!(reason(&rounded), Some("backdrop-clipped"));
+    }
+
+    /// Per-frame cost of the filter for a 360x44 CSS px bar, blur(8px), at 2.75.
+    #[test]
+    fn backdrop_filter_cost_per_frame() {
+        use rabbithole_style::FilterOp;
+        let fonts = FontContext::new();
+        let scale = 2.75f32;
+        let (w, h) = (360.0f32, 203.0f32);
+        let viewport = Rect::new(0.0, 0.0, w, h);
+        let image = pattern(0);
+        let scene = |filters: Vec<FilterOp>| {
+            let mut list = DisplayList::default();
+            list.items.push(DisplayItem::Image { rect: viewport, src: Rect::new(0.0, 0.0, 72.0, 48.0), image: image.clone(), opacity: 1.0, pixelated: false });
+            let bar = Rect::new(0.0, h - 44.0, w, 44.0);
+            if !filters.is_empty() { list.items.push(DisplayItem::BackdropFilter { rect: bar, radii: [(0.0, 0.0); 4], filters, svg: None }); }
+            list.items.push(DisplayItem::Rect { rect: bar, color: Color::rgba(0, 0, 0, 77), radius: 0.0 });
+            list
+        };
+        let time = |list: &DisplayList| {
+            let plane = video_plane(list, &image, viewport, scale, &fonts).expect("layer");
+            let mut c = Canvas::new((w * scale) as u32, (h * scale) as u32);
+            let area = Rect::new(0.0, 0.0, c.width as f32, c.height as f32);
+            plane.composite(&mut c, image.pixels(), (72, 48), area, (0.0, 0.0), scale);
+            let start = std::time::Instant::now();
+            for _ in 0..20 { plane.composite(&mut c, image.pixels(), (72, 48), area, (0.0, 0.0), scale); }
+            start.elapsed().as_secs_f64() * 1000.0 / 20.0
+        };
+        let (plain, blurred) = (time(&scene(Vec::new())), time(&scene(vec![FilterOp::Blur(8.0)])));
+        eprintln!("rh_video backdrop cost: composite {plain:.2} ms without, {blurred:.2} ms with blur(8px) over 360x44 CSS px at scale {scale}");
     }
 
     #[test]

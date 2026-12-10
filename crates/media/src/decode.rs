@@ -62,6 +62,35 @@ struct OpusState {
 /// An audio decoder for one track.
 pub struct Decoder {
     inner: Inner,
+    /// `about:media` note id (see [`crate::perf::set_decoder_note`]).
+    note: usize,
+}
+
+static NOTE_IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0xA0D2_0000);
+
+impl Decoder {
+    /// Wrap a decoder and list it on `about:media`.
+    fn make(inner: Inner, params: &AudioCodecParameters) -> Decoder {
+        let engine = match &inner {
+            Inner::Symphonia(_) => "symphonia",
+            Inner::Opus(_) => "libopus",
+            #[cfg(windows)]
+            Inner::MfAac(_) => "media foundation",
+            #[cfg(target_os = "android")]
+            Inner::AndroidAac(_) => "AMediaCodec",
+        };
+        let note = NOTE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ch = params.channels.as_ref().map(|c| c.count()).unwrap_or(0);
+        let rate = params.sample_rate.unwrap_or(0);
+        crate::perf::set_decoder_note(note, format!("audio decoder {} ({engine}), {rate} Hz, {ch} ch", codec_name(params)));
+        Decoder { inner, note }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        crate::perf::clear_decoder_note(self.note);
+    }
 }
 
 /// Short codec name for diagnostics ("opus", "aac", "mp3", ...).
@@ -83,7 +112,7 @@ pub fn codec_name(params: &AudioCodecParameters) -> &'static str {
 impl Decoder {
     pub fn new(params: &AudioCodecParameters) -> Result<Decoder, String> {
         if params.codec == CODEC_ID_OPUS {
-            return Ok(Decoder { inner: Inner::Opus(OpusState::new(params)?) });
+            return Ok(Decoder::make(Inner::Opus(OpusState::new(params)?), params));
         }
         let opts = AudioDecoderOptions::default();
         let dec = match symphonia::default::get_codecs().make_audio_decoder(params, &opts) {
@@ -97,7 +126,7 @@ impl Decoder {
                         let rate = params.sample_rate.unwrap_or(44_100);
                         let ch = params.channels.as_ref().map(|c| c.count() as u32).unwrap_or(2);
                         if let Some(d) = crate::mf::MfAacDecoder::new(asc, rate, ch) {
-                            return Ok(Decoder { inner: Inner::MfAac(d) });
+                            return Ok(Decoder::make(Inner::MfAac(d), params));
                         }
                     }
                 }
@@ -109,14 +138,14 @@ impl Decoder {
                         let rate = params.sample_rate.unwrap_or(44_100);
                         let ch = params.channels.as_ref().map(|c| c.count() as u32).unwrap_or(2);
                         if let Some(d) = crate::android_codec::AndroidAacDecoder::new(asc, rate, ch) {
-                            return Ok(Decoder { inner: Inner::AndroidAac(d) });
+                            return Ok(Decoder::make(Inner::AndroidAac(d), params));
                         }
                     }
                 }
                 return Err(format!("unsupported audio codec: {e}"));
             }
         };
-        Ok(Decoder { inner: Inner::Symphonia(dec) })
+        Ok(Decoder::make(Inner::Symphonia(dec), params))
     }
 
     /// Decode one packet (one container frame / block).

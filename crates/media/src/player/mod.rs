@@ -123,6 +123,10 @@ struct Shared {
 struct VideoOut {
     frame: Option<VideoFrame>,
     serial: u64,
+    /// The picture in `frame` was not read by anyone yet.
+    unread: bool,
+    /// Media time of the previously shown picture (for the content rate).
+    last_pts: Option<f64>,
     shown: u64,
     dropped: u64,
     generation: u64,
@@ -135,6 +139,13 @@ struct VideoOut {
 pub struct VideoReader(Weak<Shared>);
 
 impl VideoReader {
+    /// A reader of no player (it never has a picture), for tests of
+    /// embedders that only place videos.
+    #[doc(hidden)]
+    pub fn detached() -> VideoReader {
+        VideoReader(Weak::new())
+    }
+
     /// Do both readers look at the same player?
     pub fn same_player(&self, other: &VideoReader) -> bool {
         Weak::ptr_eq(&self.0, &other.0)
@@ -148,10 +159,11 @@ impl VideoReader {
 
     pub fn current(&self) -> Option<(u64, VideoFrame)> {
         let shared = self.0.upgrade()?;
-        let v = shared.video.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v = shared.video.lock().unwrap_or_else(|e| e.into_inner());
         if shared.stop.load(Ordering::Acquire) || v.generation != shared.seek_gen.load(Ordering::Acquire) {
             return None;
         }
+        v.unread = false;
         Some((v.serial, v.frame.clone()?))
     }
 }
@@ -350,10 +362,11 @@ impl Player {
     /// The current video picture when it changed since `serial`:
     /// (new serial, frame).
     pub fn video_frame(&self, serial: u64) -> Option<(u64, VideoFrame)> {
-        let v = self.shared.video.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v = self.shared.video.lock().unwrap_or_else(|e| e.into_inner());
         if v.serial == serial {
             return None;
         }
+        v.unread = false;
         v.frame.clone().map(|f| (v.serial, f))
     }
 
@@ -995,6 +1008,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             gen = g;
             dec.flush();
             decode_work = Duration::ZERO;
+            crate::perf::add(crate::perf::Counter::Flushed, queue.len() as u64);
             queue.clear();
             need_key = true;
             // A seek leaves its target in the wall clock.
@@ -1014,6 +1028,15 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
         }
         if let Some(f) = due {
             let mut v = shared.video.lock().unwrap_or_else(|e| e.into_inner());
+            if v.unread && v.frame.is_some() {
+                crate::perf::add(crate::perf::Counter::Overwritten, 1);
+            }
+            if let Some(prev) = v.last_pts.filter(|p| f.pts > *p && f.pts - *p < 1.0) {
+                crate::perf::add(crate::perf::Counter::PtsGaps, 1);
+                crate::perf::add(crate::perf::Counter::PtsGapUs, ((f.pts - prev) * 1e6) as u64);
+            }
+            v.last_pts = Some(f.pts);
+            v.unread = true;
             v.frame = Some(f);
             v.serial += 1;
             v.shown += 1;
@@ -1074,7 +1097,10 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                         // A later init segment changed the configuration: drain
                         // the old decoder, build a new one, wait for a key frame.
                         for f in dec.end_of_stream() {
-                            if f.pts >= skip_before {
+                            crate::perf::add(crate::perf::Counter::Decoded, 1);
+                            if f.pts < skip_before {
+                                crate::perf::add(crate::perf::Counter::SkippedBeforeSeek, 1);
+                            } else {
                                 let at = queue.partition_point(|q| q.pts <= f.pts);
                                 queue.insert(at, f);
                             }
@@ -1115,8 +1141,10 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                 decode_work = Duration::ZERO;
             }
         }
+        crate::perf::add(crate::perf::Counter::Decoded, frames.len() as u64);
         for f in frames {
             if f.pts < skip_before {
+                crate::perf::add(crate::perf::Counter::SkippedBeforeSeek, 1);
                 continue;
             }
             let at = queue.partition_point(|q| q.pts <= f.pts);

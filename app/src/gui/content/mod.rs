@@ -210,6 +210,10 @@ pub enum ToContent {
     /// compare what the UI shows ahead of a repaint with the repaint.
     #[cfg(test)]
     RepaintEveryScroll,
+    /// Tests: hand a picture to the video with this id (in the first frame
+    /// when `in_frame`), as a decoder would.
+    #[cfg(test)]
+    TestVideoFrame { id: String, in_frame: bool, phase: u8 },
 }
 
 /// What the UI should know about the page to route input.

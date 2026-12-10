@@ -306,3 +306,38 @@ fn can_play_type_is_not_filtered_by_mse_preference() {
     let mse = if std::env::var("RH_VIDEO_CODECS").as_deref() == Ok("all") || !rabbithole_media::video::can_decode_video("h264") { "true" } else { "false" };
     assert_eq!(out.trim_matches('\''), format!("probably|{mse}"), "{out}");
 }
+
+/// A media element that stays out of the document releases its player (and
+/// with it any platform decoder); a short move does not, and putting it
+/// back loads it again.
+#[test]
+fn detached_media_element_releases_its_player() {
+    null_audio();
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    run(&mut env, &mut host, &format!(
+        r#"{WAV_JS}
+        const url = URL.createObjectURL(new Blob([wav(30, 8000)], {{ type: 'audio/wav' }}));
+        window.a = document.createElement('audio');
+        a.muted = true;
+        a.src = url;
+        document.body.appendChild(a);
+        window.b = document.createElement('audio');
+        b.muted = true;
+        b.src = url;
+        document.body.appendChild(b);
+        "#
+    ));
+    pump(&mut env, &mut host, 5.0, "a.readyState >= 1 && b.readyState >= 1", "0");
+    assert_eq!(host.state.borrow().media_player_count(), 2);
+    // Moved within one task: keeps its player; detached for 10 s: released.
+    run(&mut env, &mut host, "const p = a.parentNode; p.removeChild(a); p.appendChild(a); document.body.removeChild(b);");
+    pump(&mut env, &mut host, 11.0, "false", "0");
+    assert_eq!(host.state.borrow().media_player_count(), 1);
+    // Put back: loads again.
+    run(&mut env, &mut host, "document.body.appendChild(b);");
+    pump(&mut env, &mut host, 5.0, "b.readyState >= 1", "0");
+    assert_eq!(host.state.borrow().media_player_count(), 2);
+    run(&mut env, &mut host, "a.remove(); b.remove();");
+    pump(&mut env, &mut host, 11.0, "false", "0");
+    assert_eq!(host.state.borrow().media_player_count(), 0);
+}

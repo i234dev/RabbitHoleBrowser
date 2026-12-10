@@ -539,6 +539,8 @@ impl AndroidH264Decoder {
                                     self.got_picture = true;
                                     self.history.clear();
                                     out.push(f);
+                                } else {
+                                    crate::perf::add(crate::perf::Counter::Unconverted, 1);
                                 }
                             }
                         }
