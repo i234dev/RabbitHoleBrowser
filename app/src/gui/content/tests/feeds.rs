@@ -473,3 +473,32 @@ fn infinite_scroll_inside_a_scroll_container() {
     assert_eq!(eval(&h, &rx, "box.scrollTop = 1500; box.scrollTop"), "1500");
     assert_eq!(eval(&h, &rx, "document.documentElement.scrollHeight"), "600");
 }
+
+/// A scroll that stays inside the painted overscan needs no repaint, but
+/// IntersectionObservers must still run: a short feed whose canvas already
+/// reaches the end of the document only learns that its sentinel came into
+/// view from the rendering update after the scroll. (No `Eval` while
+/// waiting: running a script would itself trigger a rendering update.)
+#[test]
+fn intersection_observers_run_for_scrolls_inside_the_painted_overscan() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    // 800x600 view: an 850 px document fits in the first canvas
+    // (viewport plus overscan), so scrolling to its end repaints nothing.
+    load(&h, r#"<body style="margin:0"><div style="height:840px;background:linear-gradient(#abc,#cba)"></div><div id="sentinel" style="height:10px"></div><script>
+new IntersectionObserver(function (es) {
+  es.forEach(function (e) {
+    if (e.isIntersecting) { var d = document.createElement('div'); d.style.height = '500px'; document.body.appendChild(d); }
+  });
+}).observe(document.getElementById('sentinel'));
+</script></body>"#);
+    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if f.content.1 > 800.0)).expect("first frame");
+    std::thread::sleep(Duration::from_millis(300));
+    for i in 1..=10 {
+        h.send(ToContent::Scroll { x: 0.0, y: 25.0 * i as f32 });
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    // The callback appends a block: the next frame shows the taller page.
+    wait_for(&rx, 1, Duration::from_secs(5), |m| matches!(m, FromContent::Frame(f) if f.content.1 > 1300.0))
+        .expect("the sentinel came into view without an IntersectionObserver notification");
+}
