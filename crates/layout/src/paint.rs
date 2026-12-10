@@ -247,6 +247,8 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                     _ => {}
                 }
                 foreground_items.push(index);
+                // Clips, transforms and fixed scopes paint nothing themselves.
+                if matches!(item, D::PushClip(_) | D::PushClipRounded(..) | D::PushClipPath { .. } | D::PopClip | D::PushTransform(_) | D::PopTransform | D::PushFixed | D::PopFixed) { continue; }
                 foreground_bounds.push(origin.and_then(|a| crate::damage::item_bounds(item).map(|b| map_rect(a, b))));
             }
         }
@@ -2410,6 +2412,27 @@ mod video_plane_tests {
                 assert_ne!(unfiltered.data, actual.data);
             }
         }
+    }
+
+    #[test]
+    fn clips_and_transforms_before_a_backdrop_are_not_ink() {
+        use rabbithole_style::FilterOp;
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 120.0, 90.0);
+        let image = pattern(0);
+        let bar = Rect::new(10.0, 52.0, 100.0, 26.0);
+        let mut list = backdrop_scene(image.clone(), bar, vec![FilterOp::Blur(4.0)]);
+        // Empty clip and transform scopes over the bar, after the video.
+        for (i, item) in [DisplayItem::PushClip(Rect::new(0.0, 0.0, 120.0, 90.0)), DisplayItem::PopClip,
+            DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), DisplayItem::PopTransform,
+            DisplayItem::PushFixed, DisplayItem::PopFixed].into_iter().enumerate() {
+            list.items.insert(2 + i, item);
+        }
+        let plane = video_plane_checked(&list, &image, viewport, 1.0, &fonts, Color::WHITE, 0.0).expect("structure paints nothing");
+        assert_eq!(plane.backdrops().len(), 1);
+        // Ink over the bar still rejects.
+        list.items.insert(2, DisplayItem::Rect { rect: Rect::new(40.0, 60.0, 8.0, 8.0), color: Color::rgba(255, 0, 0, 128), radius: 0.0 });
+        assert_eq!(video_plane_checked(&list, &image, viewport, 1.0, &fonts, Color::WHITE, 0.0).err(), Some("backdrop-over-foreground"));
     }
 
     #[test]
