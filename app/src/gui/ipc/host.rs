@@ -40,15 +40,16 @@ use rabbithole_engine::script::WindowHost;
 use rabbithole_engine::{FileStorageBroker, Loader, LocalStorage, StorageBroker};
 
 use super::child::{describe_exit, renderer_command, spawn_with_channel};
-use super::codec::decode_frame_with;
+use super::codec::{decode_frame_with, video_size_ok, VideoInfo, MAX_VIDEO_BYTES};
+use super::media::{open_audio, AudioStream, VideoStreams};
 use super::policy::{self, Scope};
 use super::sites;
 use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK, NET_WINDOW};
 use super::shm::SharedBuffer;
 use super::transport::{Channel, Message};
-use super::wire::{from_bytes, to_bytes, Reader};
+use super::wire::{from_bytes, to_bytes, Decode, Reader, WireError};
 use crate::gui::browsing_context::WindowBinding;
-use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromContent, Inbox, PixelData, PixelSource, Pixels, Sink, ToContent};
+use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromContent, Inbox, PixelData, PixelSource, Pixels, Sink, ToContent, VideoLayer};
 use crate::gui::loader::{self, DownloadPrefs};
 
 /// After this long a renderer that has not exited is killed.
@@ -194,6 +195,8 @@ struct TabEntry {
     busy: Arc<AtomicU64>,
     /// Mapped buffers by id, most recently used last.
     buffers: Mutex<Vec<(u32, Arc<SharedBuffer>)>>,
+    /// The video streams the renderer sends pictures for.
+    videos: VideoStreams,
     /// A `Crashed` message was already delivered for this tab.
     crashed: AtomicBool,
 }
@@ -237,6 +240,10 @@ struct Process {
     /// The sandbox layers the renderer reported (None: not reported yet; an
     /// empty list: it runs without a sandbox).
     sandbox: Mutex<Option<Vec<String>>>,
+    /// Bytes of mapped video pictures (see `media::MAX_VIDEO_PROCESS_BYTES`).
+    video_bytes: Arc<AtomicUsize>,
+    /// The audio output opened for this renderer, if any.
+    audio: Mutex<Option<Arc<AudioStream>>>,
     /// What a test build's renderer self-check reported.
     #[cfg(test)]
     reports: Mutex<Vec<String>>,
@@ -455,6 +462,13 @@ pub fn process_reports(pid: u32) -> Vec<String> {
     lock(&host().procs).iter().find(|p| p.pid == pid).map(|p| lock(&p.reports).clone()).unwrap_or_default()
 }
 
+/// Video pictures the browser received from renderer `pid`, over all its tabs.
+#[cfg(test)]
+pub fn process_video_pictures(pid: u32) -> usize {
+    let process = lock(&host().procs).iter().find(|p| p.pid == pid).cloned();
+    process.map_or(0, |p| lock(&p.tabs).values().map(|e| e.videos.pictures()).sum())
+}
+
 /// Does the renderer process `pid` host `key` (a shared process that took it)?
 pub fn process_hosts(pid: u32, key: &str) -> bool {
     !sites::is_opaque(key) && lock(&host().procs).iter().any(|p| p.pid == pid && lock(&p.keys).iter().any(|k| k == key))
@@ -484,6 +498,7 @@ impl Host {
             settings: Mutex::new(config.settings.clone()),
             busy,
             buffers: Mutex::new(Vec::new()),
+            videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
         });
         let start_msg = ToRenderer::StartTab {
@@ -595,6 +610,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         active: AtomicUsize::new(0),
         refused: Mutex::new(HashSet::new()),
         sandbox: Mutex::new(None),
+        video_bytes: Arc::new(AtomicUsize::new(0)),
+        audio: Mutex::new(None),
         #[cfg(test)]
         reports: Mutex::new(Vec::new()),
     });
@@ -718,6 +735,9 @@ fn reader_loop(process: Arc<Process>) {
         process.closing.store(true, Ordering::SeqCst);
     }
     let _ = process.out.send(None);
+    if let Some(audio) = lock(&process.audio).take() {
+        audio.close();
+    }
     process.channel.shutdown();
     let status = reap(&process);
     process.exited.store(true, Ordering::SeqCst);
@@ -830,10 +850,47 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 let pixels = (width as usize).checked_mul(height as usize)?;
                 Some(Arc::new(Pixels { width, height, data: PixelData::shared(lease.clone(), pixels) }))
             });
+            // After the frame: whether it shows a video, and where.
+            let video = match reader.u8() {
+                Ok(0) => Ok(None),
+                Ok(1) => VideoInfo::decode(&mut reader).map(Some),
+                _ => Err(WireError::Invalid("video flag")),
+            };
             // On any failure the lease is dropped, which releases the buffer.
-            match frame {
-                Ok(frame) if reader.is_empty() && sane(&frame) => (entry.sink)(tab, epoch, FromContent::Frame(frame)),
-                _ => {}
+            if let (Ok(mut frame), Ok(video)) = (frame, video) {
+                if reader.is_empty() && sane(&frame) {
+                    frame.video = video.map(|info| VideoLayer::remote(info.plane, info.size, entry.videos.get_or_create(info.stream).remote.clone()));
+                    (entry.sink)(tab, epoch, FromContent::Frame(frame));
+                }
+            }
+        }
+        ToBrowser::VideoPicture { tab, epoch, stream, buffer, buffer_len, width, height, seq: _ } => {
+            if fds.len() > 1 {
+                return false;
+            }
+            let Some(entry) = process.entry(tab, epoch) else { return true };
+            let Ok(len) = usize::try_from(buffer_len) else { return false };
+            if !video_size_ok(width, height) || len > MAX_VIDEO_BYTES || len < width as usize * height as usize * 4 {
+                return false;
+            }
+            let rx = entry.videos.get_or_create(stream);
+            let out = process.out.clone();
+            let release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = out.send(Some(to_bytes(&ToRenderer::VideoRelease { tab, epoch, stream, buffer })));
+            });
+            match rx.receive(&process.video_bytes, fds.pop(), buffer, len, (width, height), release) {
+                Ok(true) => (entry.sink)(tab, epoch, FromContent::VideoReady),
+                Ok(false) => {}
+                Err(()) => return false,
+            }
+        }
+        ToBrowser::AudioData { stream, samples } => {
+            let current = lock(&process.audio).clone();
+            if let Some(audio) = current.filter(|a| a.id == stream) {
+                if !audio.push(samples) {
+                    process.refuse("audio data", "more than the queue holds, or not whole frames");
+                    return false;
+                }
             }
         }
         ToBrowser::Busy { tab, epoch, since_ms_ago } => {
@@ -843,6 +900,26 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             }
         }
         ToBrowser::Call { id, tab, epoch, call } => {
+            // Audio belongs to the process, not to a tab.
+            match &call {
+                RpcCall::AudioOpen => {
+                    let new = open_audio(process.out.clone(), id);
+                    if let Some(old) = lock(&process.audio).replace(new) {
+                        old.close();
+                    }
+                    return true;
+                }
+                RpcCall::AudioClose { stream } => {
+                    let mut audio = lock(&process.audio);
+                    if audio.as_ref().is_some_and(|a| a.id == *stream) {
+                        if let Some(old) = audio.take() {
+                            old.close();
+                        }
+                    }
+                    return true;
+                }
+                _ => {}
+            }
             if let RpcCall::ReadFile { url } = call {
                 if id != 0 {
                     start_file_read(process, id, url);
@@ -2072,6 +2149,8 @@ pub(crate) mod tests {
             active: AtomicUsize::new(0),
             refused: Mutex::new(HashSet::new()),
             sandbox: Mutex::new(None),
+            video_bytes: Arc::new(AtomicUsize::new(0)),
+            audio: Mutex::new(None),
             #[cfg(test)]
             reports: Mutex::new(Vec::new()),
         });
@@ -2874,5 +2953,243 @@ pub(crate) mod tests {
         assert_eq!(report_of(pid_of(&handle), "file_open"), "ok", "the control: without the sandbox the file opens");
         assert_eq!(report_of(pid_of(&handle), "read_dir"), "ok");
         exercise_page(&handle, &rx, rig.port, &local, &jar);
+    }
+
+    // ------------------------------------------------------- video and audio
+
+    /// Serves the media fixtures (with byte ranges) and a page per fixture:
+    /// `/video/<file>` and `/audio/<file>`.
+    fn media_server() -> u16 {
+        serve_conn(|head, mut stream| {
+            let path = path_of(&head);
+            if let Some(name) = path.strip_prefix("/f/") {
+                let data = std::fs::read(format!("{}/../crates/media/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap_or_default();
+                let mime = match name.rsplit('.').next().unwrap_or("") {
+                    "webm" => "video/webm",
+                    "mp4" => "video/mp4",
+                    "ogg" => "audio/ogg",
+                    "opus" => "audio/ogg; codecs=opus",
+                    _ => "application/octet-stream",
+                };
+                let range = header_of(&head, "range").and_then(|r| {
+                    let spec = r.strip_prefix("bytes=")?;
+                    let (a, b) = spec.split_once('-')?;
+                    let a: usize = a.parse().ok()?;
+                    let b: usize = b.parse().ok().unwrap_or(data.len().saturating_sub(1));
+                    (a < data.len()).then(|| (a, b.min(data.len() - 1)))
+                });
+                let (status, extra, body) = match range {
+                    Some((a, b)) => ("206 Partial Content", format!("Content-Range: bytes {a}-{b}/{}\r\n", data.len()), &data[a..=b]),
+                    None => ("200 OK", String::new(), &data[..]),
+                };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+                return;
+            }
+            let page = if let Some(file) = path.strip_prefix("/video/") {
+                format!("<!doctype html><body style=\"margin:0;background:#fff\"><video id=v width=128 height=96 muted loop src=\"/f/{file}\"></video><script>var v=document.getElementById('v');v.muted=true;v.play();</script></body>")
+            } else if let Some(file) = path.strip_prefix("/audio/") {
+                format!("<!doctype html><body><audio id=a loop src=\"/f/{file}\"></audio><script>var a=document.getElementById('a');a.play();</script></body>")
+            } else {
+                String::new()
+            };
+            respond(&mut stream, "text/html", "", page.as_bytes());
+        })
+    }
+
+    /// Composite the frame's video layer over a canvas the size of the view
+    /// and read the pixel at the middle of the 128x96 video box.
+    fn video_pixel(frame: &Frame) -> Option<(u8, u8, u8)> {
+        use rabbithole_engine::gfx::{Canvas, Rect};
+        let mut dst = Canvas::new(320, 240);
+        frame.present(&mut dst, Rect::new(0.0, 0.0, 320.0, 240.0), frame.scroll, frame.scale);
+        let px = dst.data[48 * 320 + 64];
+        Some(((px >> 16) as u8, (px >> 8) as u8, px as u8))
+    }
+
+    /// Play `file` in a sandboxed renderer and wait until the browser shows
+    /// a picture whose middle pixel satisfies `want`. Returns the pixel and
+    /// the pictures received.
+    fn play_video(file: &str, want: impl Fn((u8, u8, u8)) -> bool) -> Result<((u8, u8, u8), usize), String> {
+        let port = media_server();
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
+        let pid = pid_of(&handle);
+        let layers = layers_of(&handle);
+        assert!(!layers.is_empty(), "the renderer is sandboxed");
+        navigate(&handle, &format!("http://127.0.0.1:{port}/video/{file}"));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut with_video: Option<Frame> = None;
+        let mut last = None;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(FromContent::Frame(f)) => {
+                    if f.video.is_some() {
+                        with_video = Some(f);
+                    }
+                }
+                Ok(FromContent::Crashed(why)) => return Err(format!("the renderer crashed: {why}")),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if let Some(px) = with_video.as_ref().and_then(video_pixel) {
+                last = Some(px);
+                if want(px) {
+                    return Ok((px, process_video_pictures(pid)));
+                }
+            }
+        }
+        Err(format!("no matching picture in 60 s (frame with a video layer: {}, last pixel {last:?}, pictures {})", with_video.is_some(), process_video_pictures(pid)))
+    }
+
+    #[test]
+    fn a_vp9_video_plays_in_a_sandboxed_renderer_and_the_browser_composites_it() {
+        let (px, pictures) = play_video("blue-vp9.webm", |(r, g, b)| b > 180 && r < 70 && g < 70).unwrap();
+        assert!(pictures >= 1, "VideoPicture messages arrived: {pictures} ({px:?})");
+    }
+
+    #[test]
+    fn an_av1_video_plays_in_a_sandboxed_renderer_and_the_browser_composites_it() {
+        let (px, pictures) = play_video("red-av1.webm", |(r, g, b)| r > 180 && g < 70 && b < 70).unwrap();
+        assert!(pictures >= 1, "VideoPicture messages arrived: {pictures} ({px:?})");
+    }
+
+    /// Only one test at a time may replace the browser's audio device.
+    static AUDIO_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn audio_from_a_sandboxed_renderer_reaches_the_browsers_device_and_dies_with_the_renderer() {
+        let _one = AUDIO_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let capture = rabbithole_engine::script::media_audio::install_capture();
+        let _env = ChildEnv::set(&[("RH_AUTOPLAY", "1")]);
+        let port = media_server();
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, _rx) = t.spawn(1, 1, Some(KEY_127));
+        let pid = pid_of(&handle);
+        assert!(!layers_of(&handle).is_empty(), "the renderer is sandboxed");
+        navigate(&handle, &format!("http://127.0.0.1:{port}/audio/tone.ogg"));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while capture.non_silent().0 < 2000 {
+            assert!(Instant::now() < deadline, "no audio reached the browser's device: frames {} non-silent {:?} opened/closed {:?}", capture.frames(), capture.non_silent(), capture.opened_closed());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (loud, peak) = capture.non_silent();
+        assert!(peak > 0.05, "a tone, not noise floor: peak {peak} over {loud} samples");
+        assert_eq!(capture.format(), (48_000, 2));
+        let (opened, closed) = capture.opened_closed();
+        assert!(opened >= 1 && closed < opened, "the device is open while the page plays: {opened}/{closed}");
+        // Kill the renderer while it plays: the browser closes the stream.
+        // SAFETY: SIGKILL to the renderer child this test started.
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            let (o, c) = capture.opened_closed();
+            if c >= o {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the browser closed the device of the dead renderer: {o}/{c}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn the_browser_credits_audio_it_plays_and_refuses_a_renderer_that_floods_it() {
+        let _one = AUDIO_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let capture = rabbithole_engine::script::media_audio::install_capture();
+        let cfg = config(view());
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let RpcReply::Audio(Ok(format)) = raw.call(1, RpcCall::AudioOpen) else { panic!("the browser opens its device") };
+        assert_eq!((format.rate, format.channels, format.name.as_str()), (48_000, 2, "capture"));
+        // 0.3 s of a tone, credited back as the device consumes it.
+        let tone: Vec<f32> = (0..14_400).flat_map(|i| { let s = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5; [s, s] }).collect();
+        raw.send(&ToBrowser::AudioData { stream: format.stream, samples: tone });
+        let mut credited = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while credited < 14_400 {
+            assert!(Instant::now() < deadline, "credits so far: {credited}");
+            if let Some(ToRenderer::AudioCredit { stream, frames, .. }) = raw.next(Duration::from_millis(200)) {
+                assert_eq!(stream, format.stream);
+                credited += frames as u64;
+            }
+        }
+        assert!(capture.non_silent().0 > 1000, "the tone reached the device");
+        // Not whole frames, then more than a second at once: protocol violations.
+        raw.send(&ToBrowser::AudioData { stream: format.stream, samples: vec![0.1; 3] });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !process.closing.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "a partial frame is refused");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while capture.opened_closed().1 < capture.opened_closed().0 {
+            assert!(Instant::now() < deadline, "the device of the refused renderer was closed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let RpcReply::Audio(Ok(format)) = raw.call(2, RpcCall::AudioOpen) else { panic!("the browser opens its device") };
+        raw.send(&ToBrowser::AudioData { stream: format.stream, samples: vec![0.0; 100_000] });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !process.closing.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "more than a second of audio at once is refused");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Play the H.264 fixture in a sandboxed renderer: "played" (the browser
+    /// shows green) or "unsupported" (the page gets `MEDIA_ERR_SRC_NOT_SUPPORTED`).
+    /// Either way the renderer must carry on.
+    fn h264_outcome() -> &'static str {
+        let port = media_server();
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
+        assert!(!layers_of(&handle).is_empty(), "the renderer is sandboxed");
+        navigate(&handle, &format!("http://127.0.0.1:{port}/video/green-h264-frag.mp4"));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut with_video: Option<Frame> = None;
+        let mut next_probe = Instant::now();
+        let mut last_pixel = None;
+        let outcome = loop {
+            assert!(Instant::now() < deadline, "neither played nor failed in 60 s (video layer: {}, last pixel {last_pixel:?})", with_video.is_some());
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(FromContent::Frame(f)) if f.video.is_some() => with_video = Some(f),
+                Ok(FromContent::Crashed(why)) => panic!("the renderer crashed: {why}"),
+                _ => {}
+            }
+            if let Some((r, g, b)) = with_video.as_ref().and_then(video_pixel) {
+                last_pixel = Some((r, g, b));
+                if g as i32 > r as i32 + 60 && g as i32 > b as i32 + 60 {
+                    break "played";
+                }
+            }
+            if Instant::now() >= next_probe {
+                next_probe = Instant::now() + Duration::from_millis(500);
+                handle.send(ToContent::Eval("(function(){var v=document.getElementById('v');return v&&v.error?String(v.error.code):'-'})()".into()));
+                if let Some(FromContent::EvalResult(text)) = until(&rx, 5, |m| matches!(m, FromContent::EvalResult(_))) {
+                    if text.contains('4') {
+                        break "unsupported";
+                    }
+                }
+            }
+        };
+        assert_eq!(eval(&handle, &rx, "1+1"), "2", "the renderer still answers");
+        outcome
+    }
+
+    /// The Seatbelt profile lets VideoToolbox decode (see `crates/sandbox/src/macos.rs`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn h264_plays_in_a_sandboxed_renderer_on_macos() {
+        assert_eq!(h264_outcome(), "played");
+    }
+
+    /// Without the VideoToolbox rules (macOS, `RH_SANDBOX_VIDEOTOOLBOX=0`) or
+    /// without a system decoder (Linux) the page fails gracefully.
+    #[test]
+    fn h264_fails_gracefully_where_the_sandbox_has_no_decoder() {
+        let _env = ChildEnv::set(&[("RH_SANDBOX_VIDEOTOOLBOX", "0")]);
+        assert_eq!(h264_outcome(), "unsupported");
     }
 }

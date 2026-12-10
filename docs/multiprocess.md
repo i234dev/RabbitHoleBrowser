@@ -242,10 +242,9 @@ Not implemented yet:
 ### Utility processes (later)
 
 - A GPU process when ROADMAP phase 3 lands (compositing and WebGL on the GPU).
-- An audio/media process: the audio mixer (`crates/media/src/audio`) is a
-  process-wide singleton that opens the device. In a sandboxed renderer the
-  device is not reachable; PCM goes to the browser (or an audio process) over
-  a shared-memory ring, and the media clock comes back.
+- A dedicated audio/media process: today the audio device is opened by the
+  browser, one output per renderer (see [Video and audio](#video-and-audio-across-processes)).
+  A separate process (or a shared-memory ring instead of messages) is a later option.
 
 ## IPC
 
@@ -315,12 +314,85 @@ acceptable, so pixels go through shared memory:
 - The renderer never maps browser memory. A renderer that keeps writing into a
   buffer it does not own any more can only corrupt its own tab's image.
 
-Video: today the UI pulls decoded pictures from the decoder at present time
-(`VideoLayer::present` in `frame.rs`), which needs the decoder in the browser
-process. Across processes the renderer composites the video plane itself and
-sends a frame per video picture (`VideoReady` becomes a repaint in the
-renderer). This costs a full-frame paint per video picture; a dedicated
-video shared-memory ring that the UI composites, as today, is the follow-up.
+Video: the decoder stays in the renderer; the browser composites the video
+over the frame, as in thread mode, from pictures it receives through shared
+memory. See [Video and audio](#video-and-audio-across-processes).
+
+### Video and audio across processes
+
+**Video pictures.** In thread mode the UI pulls decoded pictures from the
+decoder at present time (`VideoLayer::present` in `frame.rs`). A
+`VideoLayer` now has a source: `Local` (the live `VideoReader`, thread mode,
+unchanged) or `Remote` (the latest picture of a stream a renderer sent).
+
+- A frame that has a video layer carries its `VideoPlane` (rectangles, the
+  page foreground over the video, the partially covered edge pixels; a codec
+  in `codec.rs`, `VideoInfo`) after the frame in the same `Frame` message,
+  plus the stream number of the video's player. Decoding checks every number:
+  finite rectangles, picture size 1..=8192 per side and at most 128 MiB,
+  bounded edge and foreground sizes; the compositor also clamps the
+  foreground to its own size. A frame sent inline (no free frame buffer) has
+  no video layer for that frame.
+- The renderer keeps the layer of the last frame of each tab alive (that
+  keeps the decoder's wake-up registered) and a pump thread per tab: on every
+  new decoded picture it copies `pic.rgba` into a shared buffer of a pool of
+  at most three per stream and sends `VideoPicture { tab, epoch, stream,
+  buffer, buffer_len, width, height, seq }` (the descriptor is attached the
+  first time a buffer is used). No free buffer means the picture is skipped;
+  a `VideoRelease` nudges the pump to send the latest one. All video buffers
+  of a renderer together stay under 192 MiB.
+- The browser maps each buffer read-only, keeps the latest picture of the
+  stream (zero copy; the compositor reads the mapping) and sends
+  `VideoRelease { tab, epoch, stream, buffer }` when the picture is replaced
+  and no frame is compositing it. A `VideoPicture` triggers the same redraw
+  (`VideoReady`) that thread mode uses, coalesced until the UI presents. Bounds
+  in the browser: at most 4 streams per tab, 6 mapped buffers per stream and
+  384 MiB mapped per renderer process; more is a protocol violation.
+- `Frame.raster_timing` is still dropped across processes.
+
+**Audio.** The mixer thread of a process is the one that talks to the device
+(`crates/media/src/audio`). `rabbithole_media::audio` now has a public
+`AudioOutput` trait (the former private `Backend`) and `set_output_factory`;
+only a renderer sets it, so thread mode is unchanged.
+
+- The renderer's factory returns a `RemoteAudioOutput`. Opening it is the
+  call `AudioOpen`; the browser opens a real backend (honouring `RH_AUDIO`) on
+  a thread of its own, per renderer (a second `AudioOpen` replaces the first),
+  and answers `Audio(stream, rate, channels, backend name, latency)`.
+- `write` sends the mixed PCM as `AudioData { stream, samples }` (interleaved
+  f32 in the device's format, at most 16384 frames per message). `wait` blocks
+  while 125 ms or more of audio is in flight; the browser's thread consumes
+  what it has queued as the device asks for data (silence when the queue is
+  empty) and returns `AudioCredit { stream, frames, latency_s }` for the real
+  frames it wrote (batched per 10 ms, and at once when the queue runs dry).
+  The renderer's mixer therefore paces itself on the real device, and
+  `latency()` is the frames in flight divided by the rate plus the device's
+  own latency, so media clocks and A/V sync keep the thread-mode meaning.
+- The browser queues at most 1 s per renderer; a renderer that sends more,
+  or a partial frame, is a protocol violation (the process is dropped).
+  Samples are clamped to [-1, 1] and NaN becomes 0 before they reach the
+  device. When the renderer dies or `AudioClose` arrives the thread closes
+  the device.
+- The forced `RH_AUDIO=null` of sandboxed renderers is gone: the renderer
+  never opens a device (CoreAudio crashed under Seatbelt), only the browser does.
+
+**Remaining gaps of video and audio.**
+
+- Every decoded picture is copied to shared memory (one CPU copy of
+  `width * height * 4` bytes); there is no GPU or `IOSurface` hand-over. A
+  picture is dropped when the three buffers of a stream are all on screen.
+- A frame that has to be sent inline (no free frame buffer) has no video
+  layer for that frame; the next frame has it again.
+- The worker still paints frames while a video plays (the H.264 smoke run
+  received 395 frames in 8 s with renderer processes and 401 in thread mode);
+  this change did not touch that.
+- Audio goes over the message channel (about 100 messages a second while a
+  stream runs), not a shared-memory ring; one output per renderer process, so
+  two renderers playing at once open two device streams the OS mixes.
+- Linux was not run for this change (the pull request's CI does): the tests
+  use the same sandboxed renderers there (seccomp and Landlock), and H.264 is
+  unsupported on Linux.
+- The H.264 rules for the macOS profile were found on one Mac (Apple M5).
 
 ### Synchronous calls
 
@@ -375,7 +447,7 @@ The browser never blocks on a renderer.
 | Downloads, "Save as", Print to PDF | browser (renderer sends the request or the bytes) | browser |
 | WebSocket, EventSource | renderer | browser, brokered as streams |
 | WebRTC (UDP) | renderer | not available in a sandboxed renderer until brokered |
-| Audio output | renderer (own mixer) | browser or audio process (later); silent in a sandboxed renderer until then |
+| Audio output | renderer (own mixer) | the renderer's mixer sends PCM to the browser, which owns the device (one output per renderer) |
 | Fonts | renderer scans system fonts at start | scanned and files opened before entering the sandbox; data read on demand through the open descriptors |
 | Time zone data, `/dev/urandom` | lazily on use | preloaded before entering the sandbox (`getrandom` syscall afterwards) |
 
@@ -586,18 +658,49 @@ Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
 
 **Fails gracefully inside the sandbox** (no crash, feature unavailable):
 
-- Audio output: a sandboxed renderer sets `RH_AUDIO=null` (unless it is set),
-  so the mixer uses its silent backend, which keeps the media clock running.
-  Without that, opening CoreAudio inside Seatbelt crashed the renderer
-  (SIGBUS) when a page played audio. Audio is brokered in a later step.
+- Audio output: the renderer does not open a device; its mixer sends PCM to
+  the browser (see above). With `RH_AUDIO=null` the browser's backend is the
+  silent one. A browser that cannot open a device answers `AudioOpen` with an
+  error and the renderer's mixer plays silently, as it does when no device opens.
 - H.264 on macOS decodes through VideoToolbox, which needs system services
   Seatbelt denies: in a sandboxed renderer the session cannot be created, the
   codec is reported unsupported and a `<video>` with H.264 fails with
-  `MEDIA_ERR_SRC_NOT_SUPPORTED` (checked on the Apple M5 Mac; no crash).
-  Video decoding is brokered or moved to a utility process in a later step.
+  `MEDIA_ERR_SRC_NOT_SUPPORTED` (checked on the Apple M5 Mac; no crash; a test
+  covers it). VP9 and AV1 (pure Rust decoders) play in the sandbox. What
+  VideoToolbox needs is added to the profile and described below.
 - WebRTC (UDP) and any other direct socket: refused; not brokered yet.
 - `/proc` readers (JIT's RWX self-check, memory diagnostics) return no data.
 - Fonts beyond the preload budget, as above.
+
+**H.264 and the Seatbelt profile (macOS, measured 2026-12-10).** Decoding H.264
+through VideoToolbox in a sandboxed renderer needs, on top of the profile
+above (found by bisecting on an Apple M5, macOS 27.2.1; the test
+`h264_plays_in_a_sandboxed_renderer_on_macos` is the check, run from a
+profile that was `(allow default)` first and then narrowed rule by rule):
+
+```
+(allow mach-lookup (global-name "com.apple.coremedia.videodecoder"))
+(allow file-read* (subpath "/System/Library"))
+(allow file-read-metadata)
+(allow iokit-open (iokit-user-client-class "AppleAVDUserClient")
+                  (iokit-user-client-class "IOSurfaceRootUserClient"))
+```
+
+Without the Mach service or the read access of `/System/Library` the session
+cannot be created (H.264 is reported unsupported, no crash). Without
+`file-read-metadata` or the two IOKit user clients the page hangs or the
+renderer crashes with SIGSEGV; `AGXDeviceUserClient` (the GPU) is not needed.
+Reading file contents outside `/System/Library` stays refused (the self-check
+test still passes); `stat` of any path is allowed. What this costs: two kernel
+driver entry points (the hardware decoder, which parses the page's bitstream,
+and IOSurface) are reachable from the renderer, and the profile depends on
+what this macOS release's VideoToolbox does, so an update may need another
+rule and, until it has one, a failing session may crash the renderer instead
+of failing gracefully. `RH_SANDBOX_VIDEOTOOLBOX=0` leaves the four rules out
+(H.264 is then unsupported in sandboxed renderers, and a test covers that).
+Intel Macs and other macOS releases were not tested. Moving the decoder out
+of the renderer (a utility process with these rules) is the way to avoid
+widening the renderer.
 
 ### Linux
 
@@ -637,8 +740,11 @@ few names, `mach-lookup` of nothing (or the minimum the font and time zone
 code needs after warm-up, found by testing), `file-read*` of nothing after
 warm-up, `ipc-posix-shm` for our own buffers, signals to self, and
 `dynamic-code-generation` for the JIT. No `network*`, no `file-write*`, no
-`process-exec`, no `process-fork`. A failure to apply the profile aborts the
-renderer (it does not run unsandboxed).
+`process-exec`, no `process-fork`. For H.264 (VideoToolbox) four more rules
+are appended (the video decoder Mach service, read of `/System/Library`,
+`file-read-metadata`, two IOKit user clients; see "H.264 and the Seatbelt
+profile"); `RH_SANDBOX_VIDEOTOOLBOX=0` leaves them out. A failure to apply the
+profile aborts the renderer (it does not run unsandboxed).
 
 ### Windows (later milestone)
 
@@ -697,6 +803,16 @@ from 127.0.0.1; partial and historical until repeated on more machines.
 | Sandboxed renderer RSS after 8 s | 102.1 / 81.4 / 105.2 MB (unsandboxed `RH_SANDBOX=0`: 91.0 / 80.8 / 105.2 MB) | 2026-12-10, Apple M5 Mac, release, Seatbelt; synthetic pages from 127.0.0.1: text+images (`/text`), cookie+localStorage+fetch (`/state`), 60 images and text (`/long`); `ui-bench --seconds 8`, system fonts on |
 | Sandboxed first frame from spawn | 41 / 44 / 52 ms (unsandboxed: 38 / 39 / 41 ms; thread mode: 32 / 31 / 38 ms) | same runs |
 | Sandboxed scroll sent to the frame painted for it | mean 11.5 / 17.0 / 8.5 ms, p95 17.2 / 17.9 / 21.0 ms (n=4 / 2 / 27; unsandboxed mean 15.5 / 13.6 / 8.1 ms) | same runs, browser clock; the `/text` and `/state` pages are short, so few scrolls |
+
+| Video pictures sent to the browser | 960 pictures in 8 s (64x48 H.264 clip, sandboxed; 660 unsandboxed on a second run); copy into the shared buffer 0-1 us per picture | 2026-12-10, Apple M5 Mac, release, `RH_MEDIA_STATS=1` (the renderer prints every 60 pictures), `ui-bench --seconds 8`, local clip served from 127.0.0.1, single run |
+| Copy of one 1920x1080 RGBA picture into a reused shared buffer | 0.29 ms (8.3 MB, 200 repetitions) | 2026-12-10, Apple M5 Mac, test profile (`timing_video_picture_copy`), memory-to-memory only, no decoder |
+| Renderer RSS after 8 s with video | 216 MB sandboxed with H.264 (VideoToolbox), 244 MB unsandboxed; 87 MB sandboxed with the VP9 clip (82 MB on the audio page) | same runs |
+| Audio in a sandboxed renderer | `/audio` page plays (`currentTime` 0.86 s at the 3 s mark, thread mode 0.78 s); the browser's backend is CoreAudio, the renderer's output is `remote` | same machine, release, `RH_AUTOPLAY=1`, single run; A/V sync was not measured numerically |
+
+The video and audio rows come from tiny local clips (the fixtures of
+`crates/media/tests`): they show the paths work and what the copy costs, not
+what a 1080p stream costs end to end. The VP9 clip is a single still picture
+(no throughput figure); no larger clip was available.
 
 The sandboxed rows are single runs on one machine: differences of a few ms
 between sandboxed and unsandboxed runs are inside the run-to-run noise. The

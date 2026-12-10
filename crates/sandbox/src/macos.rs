@@ -22,6 +22,10 @@ extern "C" {
 /// - POSIX shared memory limited to our frame buffer names (`/rh.` prefix,
 ///   see app/src/gui/ipc/shm.rs: created and unlinked right away);
 /// - dynamic-code-generation for the JIT (`MAP_JIT` mappings).
+///
+/// H.264 decodes through VideoToolbox, which needs more ([`VIDEOTOOLBOX`]);
+/// `RH_SANDBOX_VIDEOTOOLBOX=0` leaves those rules out (H.264 is then reported
+/// unsupported in the renderer, no crash).
 const PROFILE: &str = "\
 (version 1)
 (deny default)
@@ -32,8 +36,30 @@ const PROFILE: &str = "\
 (allow dynamic-code-generation)
 ";
 
+/// What a VideoToolbox H.264 decode session needs (found by testing on an
+/// Apple M5, macOS 27.2: each line is necessary, and with all four the session
+/// is created and decodes; any one missing makes the session fail or, for the
+/// last two, can crash the renderer):
+/// - the one Mach service of the video decoder;
+/// - read access to `/System/Library` on the operating system volume (frameworks,
+///   decoder plug-ins and resources; read-only, immutable, no user data);
+/// - metadata (`stat`) of any path: CoreMedia stats paths all over (including
+///   the executable's own); contents of files outside `/System/Library` stay unreadable;
+/// - the hardware decoder's user client and `IOSurface` (decoded pictures are
+///   IOSurfaces). These are kernel driver entry points: the price of H.264.
+const VIDEOTOOLBOX: &str = "\
+(allow mach-lookup (global-name \"com.apple.coremedia.videodecoder\"))
+(allow file-read* (subpath \"/System/Library\"))
+(allow file-read-metadata)
+(allow iokit-open (iokit-user-client-class \"AppleAVDUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\"))
+";
+
 pub fn enter() -> Result<Status, String> {
-    let profile = CString::new(PROFILE).map_err(|e| e.to_string())?;
+    let mut text = PROFILE.to_string();
+    if std::env::var("RH_SANDBOX_VIDEOTOOLBOX").as_deref() != Ok("0") {
+        text.push_str(VIDEOTOOLBOX);
+    }
+    let profile = CString::new(text).map_err(|e| e.to_string())?;
     let mut err: *mut c_char = std::ptr::null_mut();
     // SAFETY: profile is NUL terminated; err receives an allocated message on failure.
     let r = unsafe { sandbox_init(profile.as_ptr(), 0, &mut err) };

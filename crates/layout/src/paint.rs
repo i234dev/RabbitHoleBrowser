@@ -168,6 +168,24 @@ pub fn video_plane_in_raster(list: &DisplayList, target: &std::sync::Arc<rabbith
 }
 
 impl VideoPlane {
+    /// Page colours of the partially covered device pixels `(x, y, 0x00RRGGBB)`
+    /// relative to [`VideoPlane::device_clip`]. For serialization between processes.
+    pub fn edges(&self) -> &[(u32, u32, u32)] { &self.edges }
+
+    /// The visible video in device pixels (relative to the raster).
+    pub fn device_clip(&self) -> Rect { self.device_clip }
+
+    /// Difference between the first visible raster row and the logical scroll.
+    pub fn raster_offset_y(&self) -> f32 { self.raster_offset_y }
+
+    /// Rebuild a plane from its parts (see the accessors); the caller has
+    /// validated them. Compositing checks every number it uses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(dest: Rect, src: Rect, clip: Rect, pixelated: bool, foreground: Option<std::sync::Arc<RasterForeground>>,
+        edges: Vec<(u32, u32, u32)>, device_clip: Rect, raster_offset_y: f32) -> VideoPlane {
+        VideoPlane { dest, src, clip, pixelated, foreground, edges: edges.into(), device_clip, raster_offset_y }
+    }
+
     fn capture_edges(&mut self, list: &DisplayList, target: usize, viewport: Rect, scale: f32,
         fonts: &FontContext, background: Color, dest: Rect) {
         let clip = self.device_clip;
@@ -297,7 +315,10 @@ impl RasterForeground {
     /// Restore the page foreground over a freshly drawn video, clipped to
     /// the current page area when the window is being resized.
     pub fn paint(&self, canvas: &mut Canvas, dest: Rect, area: Rect) {
-        let clip = dest.intersect(&area).intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
+        // Never read outside the band (it may come from another process).
+        let rows = self.pixels.len() / self.width.max(1);
+        let band = Rect::new(dest.x, dest.y, self.width as f32, rows as f32);
+        let clip = dest.intersect(&area).intersect(&band).intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
         if clip.is_empty() { return; }
         let (x0, y0) = (clip.x as usize, clip.y as usize);
         let n = clip.right() as usize - x0;

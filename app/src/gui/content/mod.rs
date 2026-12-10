@@ -19,7 +19,7 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
-pub use frame::{Frame, PixelData, PixelSource, Pixels};
+pub use frame::{Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVideo, VideoLayer};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

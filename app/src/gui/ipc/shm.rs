@@ -142,6 +142,21 @@ impl SharedBuffer {
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr() as *const u32, self.len / 4) }
     }
 
+    /// Read access as bytes (decoded video pictures). Same caveat as
+    /// [`SharedBuffer::as_slice_u32`].
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: the mapping is `len` bytes long and lives as long as `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr() as *const u8, self.len) }
+    }
+
+    /// Write access as bytes. Panics on a read-only mapping.
+    pub fn as_mut_bytes(&mut self) -> &mut [u8] {
+        assert!(self.writable, "read-only shared buffer");
+        // SAFETY: as above; `&mut self` makes this process's access exclusive;
+        // the mapping is PROT_WRITE because `writable` is true.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
     /// Write access as pixels. Panics on a read-only mapping.
     pub fn as_mut_slice_u32(&mut self) -> &mut [u32] {
         assert!(self.writable, "read-only shared buffer");

@@ -2,18 +2,68 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use rabbithole_engine::layout::paint::{PageLayer, VideoPlane};
 use rabbithole_engine::script::{FrameTiming, VideoReader};
 
-/// The player holds a weak callback. Dropping the displayed frame releases
-/// its subscription even when the decoder is waiting for input.
+/// Where a video layer's pictures come from.
+#[derive(Clone)]
+enum VideoSource {
+    /// The decoder in this process (the player holds a weak callback;
+    /// dropping the displayed frame releases its subscription even when the
+    /// decoder is waiting for input).
+    Local { reader: VideoReader, _wake: Arc<dyn Fn() + Send + Sync> },
+    /// Pictures a renderer process sent through shared memory.
+    Remote(Arc<RemoteVideo>),
+}
+
 #[derive(Clone)]
 pub struct VideoLayer {
     plane: VideoPlane,
-    reader: VideoReader,
+    source: VideoSource,
     size: (u32, u32),
     pending: Arc<AtomicBool>,
-    _wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Memory holding one decoded picture (straight RGBA, `width * height * 4`
+/// bytes at the start). The contents may change while it is shown if the
+/// other process misbehaves (a torn picture, never a memory-safety problem).
+pub trait PictureSource: Send + Sync {
+    fn bytes(&self) -> &[u8];
+}
+
+/// The latest picture of a video stream a renderer process sent. Shared by
+/// every frame that shows the stream; the lease of the previous picture is
+/// returned to the renderer when the next one replaces it (and nobody is
+/// still compositing it).
+pub struct RemoteVideo {
+    latest: Mutex<Option<(Arc<dyn PictureSource>, (u32, u32))>>,
+    /// A redraw was requested and `present` did not run yet.
+    pending: AtomicBool,
+}
+
+impl RemoteVideo {
+    pub fn new() -> RemoteVideo {
+        RemoteVideo { latest: Mutex::new(None), pending: AtomicBool::new(false) }
+    }
+
+    /// Show `picture` (`size` pixels) from now on. True when the UI must be
+    /// told to redraw (no redraw is already waiting).
+    pub fn set(&self, picture: Arc<dyn PictureSource>, size: (u32, u32)) -> bool {
+        let old = self.latest.lock().unwrap_or_else(|e| e.into_inner()).replace((picture, size));
+        drop(old);
+        !self.pending.swap(true, Ordering::AcqRel)
+    }
+
+    fn current(&self) -> Option<(Arc<dyn PictureSource>, (u32, u32))> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Default for RemoteVideo {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VideoLayer {
@@ -24,17 +74,51 @@ impl VideoLayer {
             if !flag.swap(true, Ordering::AcqRel) { redraw(); }
         });
         reader.listen(&wake);
-        Self { plane, reader, size, pending, _wake: wake }
+        Self { plane, source: VideoSource::Local { reader, _wake: wake }, size, pending }
+    }
+
+    /// A layer showing the pictures of a renderer process's stream.
+    pub fn remote(plane: VideoPlane, size: (u32, u32), video: Arc<RemoteVideo>) -> Self {
+        Self { plane, source: VideoSource::Remote(video), size, pending: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// What a renderer needs to forward the pictures: the plane, the size of
+    /// the pictures and the decoder's reader. None for a remote layer.
+    pub(crate) fn local_parts(&self) -> Option<(&VideoPlane, (u32, u32), &VideoReader)> {
+        match &self.source {
+            VideoSource::Local { reader, .. } => Some((&self.plane, self.size, reader)),
+            VideoSource::Remote(_) => None,
+        }
+    }
+
+    /// Allow the next picture to request a redraw again (the owner of a
+    /// local layer that never calls `present`).
+    pub(crate) fn rearm(&self) {
+        self.pending.store(false, Ordering::Release);
     }
 
     fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<FrameTiming> {
-        self.pending.store(false, Ordering::Release);
-        let (_, pic) = self.reader.current()?;
-        if (pic.width, pic.height) != self.size { return None; }
-        if self.plane.composite(dst, &pic.rgba, self.size, area, scroll, scale) {
-            return pic.timing;
+        match &self.source {
+            VideoSource::Local { reader, .. } => {
+                self.pending.store(false, Ordering::Release);
+                let (_, pic) = reader.current()?;
+                if (pic.width, pic.height) != self.size { return None; }
+                if self.plane.composite(dst, &pic.rgba, self.size, area, scroll, scale) {
+                    return pic.timing;
+                }
+                None
+            }
+            VideoSource::Remote(video) => {
+                video.pending.store(false, Ordering::Release);
+                let (picture, size) = video.current()?;
+                if size != self.size { return None; }
+                let bytes = picture.bytes();
+                let len = (size.0 as usize).checked_mul(size.1 as usize)?.checked_mul(4)?;
+                // The renderer's timing diagnostics do not cross processes.
+                self.plane.composite(dst, bytes.get(..len)?, size, area, scroll, scale);
+                None
+            }
         }
-        None
     }
 }
 

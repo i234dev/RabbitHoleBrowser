@@ -38,6 +38,8 @@ pub use frames::FrameProxyDocument;
 mod media;
 pub use rabbithole_media::video_stats::FrameTiming;
 pub use rabbithole_media::player::VideoReader;
+/// The audio mixer's output seam and test capture (see `rabbithole_media::audio`).
+pub use rabbithole_media::audio::{self as media_audio, AudioOutput};
 mod node;
 mod reflect;
 mod inner_text;

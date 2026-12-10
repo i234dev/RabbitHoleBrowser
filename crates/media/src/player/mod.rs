@@ -135,6 +135,11 @@ struct VideoOut {
 pub struct VideoReader(Weak<Shared>);
 
 impl VideoReader {
+    /// Do both readers look at the same player?
+    pub fn same_player(&self, other: &VideoReader) -> bool {
+        Weak::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn listen(&self, wake: &Arc<dyn Fn() + Send + Sync>) {
         if let Some(shared) = self.0.upgrade() {
             shared.video.lock().unwrap_or_else(|e| e.into_inner()).wake = Some(Arc::downgrade(wake));

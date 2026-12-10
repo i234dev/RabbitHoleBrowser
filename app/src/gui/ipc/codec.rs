@@ -18,6 +18,8 @@
 //!   decodes to an error.
 //! - `Frame.video` and `Frame.raster_timing` are not encoded. The canvas
 //!   pixels may travel out of band ([`encode_frame`] / [`decode_frame`]).
+//!   The video plane of a frame follows the frame in the same message
+//!   ([`VideoInfo`]); the pictures themselves go through shared memory.
 //! - `Length::Math` (an index into a per-process table) in a sticky inset
 //!   is sent as `auto`.
 
@@ -25,7 +27,7 @@ use std::sync::Arc;
 
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::gfx::{Color, Image, Rect};
-use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground};
+use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoPlane};
 use rabbithole_engine::layout::StickyPatch;
 use rabbithole_engine::net::{
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
@@ -791,6 +793,101 @@ pub fn decode_frame_with(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Op
     Ok(Frame { seq, video: None, layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers) })
 }
 
+// ------------------------------------------------------------------- video
+
+/// Largest width or height of a video picture a renderer may send.
+pub const MAX_VIDEO_DIMENSION: u32 = 8192;
+/// Largest video picture (RGBA bytes): 4096 x 8192 pixels.
+pub const MAX_VIDEO_BYTES: usize = 128 * 1024 * 1024;
+/// Most partially covered pixels a video plane lists.
+const MAX_VIDEO_EDGES: usize = 1 << 18;
+/// Most pixels of the page foreground over a video.
+const MAX_VIDEO_FOREGROUND: usize = 1 << 24;
+
+/// Is `(width, height)` a picture size the browser accepts?
+pub fn video_size_ok(width: u32, height: u32) -> bool {
+    width >= 1 && height >= 1 && width <= MAX_VIDEO_DIMENSION && height <= MAX_VIDEO_DIMENSION
+        && (width as usize).saturating_mul(height as usize).saturating_mul(4) <= MAX_VIDEO_BYTES
+}
+
+/// The video of a frame: which stream shows it, the size of its pictures and
+/// where the pictures go.
+pub struct VideoInfo {
+    pub stream: u32,
+    pub size: (u32, u32),
+    pub plane: VideoPlane,
+}
+
+impl Encode for VideoInfo {
+    fn encode(&self, w: &mut Writer) {
+        w.u32(self.stream);
+        w.u32(self.size.0);
+        w.u32(self.size.1);
+        let p = &self.plane;
+        p.dest.encode(w);
+        p.src.encode(w);
+        p.clip.encode(w);
+        p.pixelated.encode(w);
+        match &p.foreground {
+            Some(f) => {
+                w.u8(1);
+                let (width, pixels) = f.parts();
+                w.len(width);
+                w.u32_vec(pixels);
+            }
+            None => w.u8(0),
+        }
+        w.len(p.edges().len());
+        for &(x, y, color) in p.edges() {
+            w.u32(x);
+            w.u32(y);
+            w.u32(color);
+        }
+        p.device_clip().encode(w);
+        p.raster_offset_y().encode(w);
+    }
+}
+
+/// A rectangle of finite, moderate numbers.
+fn sane_rect(r: Rect) -> Result<Rect, WireError> {
+    if [r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite() && v.abs() <= 1e7) && r.w >= 0.0 && r.h >= 0.0 {
+        Ok(r)
+    } else {
+        Err(WireError::Invalid("video rect"))
+    }
+}
+
+impl Decode for VideoInfo {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        let stream = r.u32()?;
+        let size = (r.u32()?, r.u32()?);
+        if !video_size_ok(size.0, size.1) { return Err(WireError::Invalid("video size")); }
+        let dest = sane_rect(Rect::decode(r)?)?;
+        let src = sane_rect(Rect::decode(r)?)?;
+        let clip = sane_rect(Rect::decode(r)?)?;
+        let pixelated = bool::decode(r)?;
+        let foreground = match r.u8()? {
+            0 => None,
+            1 => {
+                let width = r.len(0)?;
+                let pixels = r.u32_vec()?;
+                if width > MAX_DIMENSION as usize || pixels.len() > MAX_VIDEO_FOREGROUND { return Err(WireError::Invalid("video foreground")); }
+                Some(Arc::new(RasterForeground::from_parts(width, pixels).ok_or(WireError::Invalid("video foreground"))?))
+            }
+            _ => return Err(WireError::Invalid("video foreground tag")),
+        };
+        // Each edge takes three u32.
+        let n = r.len(12)?;
+        if n > MAX_VIDEO_EDGES { return Err(WireError::Length(n as u64)); }
+        let mut edges = Vec::with_capacity(n.min(4096));
+        for _ in 0..n { edges.push((r.u32()?, r.u32()?, r.u32()?)); }
+        let device_clip = sane_rect(Rect::decode(r)?)?;
+        let offset = f32::decode(r)?;
+        if !offset.is_finite() || offset.abs() > 1e7 { return Err(WireError::Invalid("video offset")); }
+        Ok(VideoInfo { stream, size, plane: VideoPlane::from_parts(dest, src, clip, pixelated, foreground, edges, device_clip, offset) })
+    }
+}
+
 // --------------------------------------------------------------- messages
 
 impl Encode for ToContent {
@@ -1492,5 +1589,69 @@ mod tests {
         for tag in [FROM_COUNT as u32, 1000, u32::MAX] {
             assert!(matches!(from_bytes::<FromContent>(&tag.to_le_bytes()), Err(WireError::Tag("FromContent", _))));
         }
+    }
+
+    fn sample_video() -> VideoInfo {
+        let foreground = RasterForeground::from_parts(2, vec![0xff00_0001, 2, 3, 0x8000_0006]).unwrap();
+        VideoInfo {
+            stream: 3,
+            size: (64, 48),
+            plane: VideoPlane::from_parts(
+                Rect::new(8.0, 16.0, 128.0, 96.0), Rect::new(0.0, 0.0, 64.0, 48.0), Rect::new(8.0, 16.0, 128.0, 96.0), false,
+                Some(Arc::new(foreground)), vec![(0, 0, 0x00ff_ffff), (5, 1, 0x0000_ff00)], Rect::new(8.0, 16.0, 128.0, 96.0), 12.5,
+            ),
+        }
+    }
+
+    #[test]
+    fn video_info_round_trips_and_rejects_hostile_values() {
+        let info = sample_video();
+        let bytes = to_bytes(&info);
+        let back: VideoInfo = from_bytes(&bytes).unwrap();
+        assert_eq!((back.stream, back.size), (3, (64, 48)));
+        assert_eq!((back.plane.dest, back.plane.src, back.plane.clip, back.plane.pixelated), (info.plane.dest, info.plane.src, info.plane.clip, false));
+        assert_eq!(back.plane.edges(), info.plane.edges());
+        assert_eq!((back.plane.device_clip(), back.plane.raster_offset_y()), (info.plane.device_clip(), 12.5));
+        assert_eq!(back.plane.foreground.as_ref().unwrap().parts(), info.plane.foreground.as_ref().unwrap().parts());
+        for n in 0..bytes.len() {
+            assert!(from_bytes::<VideoInfo>(&bytes[..n]).is_err(), "truncated at {n}");
+        }
+        // Sizes: zero, above the dimension cap, above the byte cap.
+        for size in [(0u32, 48u32), (64, 0), (8193, 8), (8192, 8192)] {
+            let mut bad = bytes.clone();
+            bad[4..8].copy_from_slice(&size.0.to_le_bytes());
+            bad[8..12].copy_from_slice(&size.1.to_le_bytes());
+            assert!(from_bytes::<VideoInfo>(&bad).is_err(), "{size:?}");
+        }
+        // A NaN or huge rectangle.
+        for value in [f32::NAN, f32::INFINITY, 1e12] {
+            let mut bad = bytes.clone();
+            bad[12..16].copy_from_slice(&value.to_le_bytes());
+            assert!(from_bytes::<VideoInfo>(&bad).is_err(), "{value}");
+        }
+        // An edge count far beyond the message.
+        let mut w = Writer::new();
+        w.u32(1);
+        w.u32(8);
+        w.u32(8);
+        for r in [Rect::new(0.0, 0.0, 8.0, 8.0); 3] { r.encode(&mut w); }
+        w.u8(0);
+        w.u8(0);
+        w.u64(u64::MAX);
+        assert!(from_bytes::<VideoInfo>(&w.buf).is_err());
+    }
+
+    #[test]
+    fn a_hostile_foreground_cannot_make_the_compositor_read_outside_it() {
+        use rabbithole_engine::gfx::Canvas;
+        // A 2x2 foreground over a plane whose device clip is much larger.
+        let mut info = sample_video();
+        info.plane = VideoPlane::from_parts(
+            Rect::new(0.0, 0.0, 64.0, 48.0), Rect::new(0.0, 0.0, 64.0, 48.0), Rect::new(0.0, 0.0, 64.0, 48.0), false,
+            info.plane.foreground.clone(), Vec::new(), Rect::new(0.0, 0.0, 64.0, 48.0), 0.0,
+        );
+        let mut dst = Canvas::new(64, 48);
+        let rgba = vec![200u8; 64 * 48 * 4];
+        assert!(info.plane.composite(&mut dst, &rgba, (64, 48), Rect::new(0.0, 0.0, 64.0, 48.0), (0.0, 0.0), 1.0));
     }
 }

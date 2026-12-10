@@ -26,6 +26,8 @@ pub mod child;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod policy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod media;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod host;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod renderer;

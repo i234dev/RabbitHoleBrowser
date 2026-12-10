@@ -64,6 +64,13 @@ pub enum ToRenderer {
     WsData { id: u64, bytes: Vec<u8> },
     /// WebSocket `id` closed (the server closed it or the connection failed).
     WsClose { id: u64 },
+    /// The browser dropped the picture in `buffer` of video stream `stream`:
+    /// the renderer may write into it again.
+    VideoRelease { tab: u64, epoch: u64, stream: u32, buffer: u32 },
+    /// The audio device consumed `frames` frames of the PCM sent for audio
+    /// stream `stream`; `latency_s` is the device's own latency (written but
+    /// not yet heard) at that moment.
+    AudioCredit { stream: u32, frames: u32, latency_s: f32 },
 }
 
 /// Bytes of a stream's body the browser sends before it waits for `NetAck`s.
@@ -129,6 +136,33 @@ pub enum ToBrowser {
     /// Lines of a test build's self-check, which the browser keeps only in
     /// tests (see `renderer::self_check`).
     TestReport { lines: Vec<String> },
+    /// A decoded picture of video stream `stream` (RGBA, `width * height * 4`
+    /// bytes at the start of shared buffer `buffer`, `buffer_len` bytes in
+    /// all). The descriptor is attached the first time a buffer id is used for
+    /// the stream. `seq` increases with every picture of a stream.
+    VideoPicture { tab: u64, epoch: u64, stream: u32, buffer: u32, buffer_len: u64, width: u32, height: u32, seq: u64 },
+    /// Interleaved f32 PCM for audio stream `stream` (opened with
+    /// `RpcCall::AudioOpen`), in the device's format. At most
+    /// [`AUDIO_CHUNK_SAMPLES`] samples per message.
+    AudioData { stream: u32, samples: Vec<f32> },
+}
+
+/// Most samples (all channels) of one `AudioData` message.
+pub const AUDIO_CHUNK_SAMPLES: usize = 16384 * 8;
+/// Seconds of PCM the browser queues per renderer at most (more is a protocol
+/// violation: the renderer waits for credits).
+pub const AUDIO_QUEUE_SECS: f64 = 1.0;
+
+/// What the browser's audio device looks like to a renderer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioFormat {
+    pub stream: u32,
+    pub rate: u32,
+    pub channels: u32,
+    /// The backend that opened ("pulse", "coreaudio", "null"...).
+    pub name: String,
+    /// The device's latency right after opening (seconds).
+    pub latency_s: f32,
 }
 
 /// Operations the renderer asks the browser to run.
@@ -163,6 +197,11 @@ pub enum RpcCall {
     IdbLoad { origin: String },
     IdbSave { origin: String, name: String, snapshot: Vec<u8> },
     IdbDelete { origin: String, name: String },
+    /// Open the browser's audio output for this renderer (replacing any it
+    /// had). The answer is `RpcReply::Audio`.
+    AudioOpen,
+    /// Close audio stream `stream`.
+    AudioClose { stream: u32 },
 }
 
 /// Answers to calls that expect one.
@@ -182,6 +221,8 @@ pub enum RpcReply {
     Snapshots(Vec<(String, Vec<u8>)>),
     /// The result of a storage write.
     Done(Result<(), String>),
+    /// The result of `AudioOpen`.
+    Audio(Result<AudioFormat, String>),
 }
 
 // ---------------------------------------------------------------- codecs
@@ -210,6 +251,8 @@ impl Encode for ToRenderer {
             ToRenderer::WsOpen { id, result } => { w.tag(9); id.encode(w); encode_result(result, w); }
             ToRenderer::WsData { id, bytes } => { w.tag(10); id.encode(w); w.byte_vec(bytes); }
             ToRenderer::WsClose { id } => { w.tag(11); id.encode(w); }
+            ToRenderer::VideoRelease { tab, epoch, stream, buffer } => { w.tag(12); tab.encode(w); epoch.encode(w); stream.encode(w); buffer.encode(w); }
+            ToRenderer::AudioCredit { stream, frames, latency_s } => { w.tag(13); stream.encode(w); frames.encode(w); latency_s.encode(w); }
         }
     }
 }
@@ -237,6 +280,8 @@ impl Decode for ToRenderer {
             9 => ToRenderer::WsOpen { id: u64::decode(r)?, result: decode_result(r)? },
             10 => ToRenderer::WsData { id: u64::decode(r)?, bytes: r.byte_vec()? },
             11 => ToRenderer::WsClose { id: u64::decode(r)? },
+            12 => ToRenderer::VideoRelease { tab: u64::decode(r)?, epoch: u64::decode(r)?, stream: u32::decode(r)?, buffer: u32::decode(r)? },
+            13 => ToRenderer::AudioCredit { stream: u32::decode(r)?, frames: u32::decode(r)?, latency_s: f32::decode(r)? },
             t => return Err(WireError::Tag("ToRenderer", t)),
         })
     }
@@ -272,6 +317,24 @@ impl Encode for ToBrowser {
             ToBrowser::WsClose { id } => { w.tag(11); id.encode(w); }
             ToBrowser::Sandbox { layers } => { w.tag(12); layers.encode(w); }
             ToBrowser::TestReport { lines } => { w.tag(13); lines.encode(w); }
+            ToBrowser::VideoPicture { tab, epoch, stream, buffer, buffer_len, width, height, seq } => {
+                w.tag(14);
+                tab.encode(w);
+                epoch.encode(w);
+                stream.encode(w);
+                buffer.encode(w);
+                buffer_len.encode(w);
+                width.encode(w);
+                height.encode(w);
+                seq.encode(w);
+            }
+            ToBrowser::AudioData { stream, samples } => {
+                w.tag(15);
+                stream.encode(w);
+                w.len(samples.len());
+                w.buf.reserve(samples.len() * 4);
+                for s in samples { w.bytes(&s.to_le_bytes()); }
+            }
         }
     }
 }
@@ -293,6 +356,23 @@ impl Decode for ToBrowser {
             11 => ToBrowser::WsClose { id: u64::decode(r)? },
             12 => ToBrowser::Sandbox { layers: Vec::<String>::decode(r)? },
             13 => ToBrowser::TestReport { lines: Vec::<String>::decode(r)? },
+            14 => ToBrowser::VideoPicture {
+                tab: u64::decode(r)?,
+                epoch: u64::decode(r)?,
+                stream: u32::decode(r)?,
+                buffer: u32::decode(r)?,
+                buffer_len: u64::decode(r)?,
+                width: u32::decode(r)?,
+                height: u32::decode(r)?,
+                seq: u64::decode(r)?,
+            },
+            15 => {
+                let stream = u32::decode(r)?;
+                let n = r.len(4)?;
+                if n > AUDIO_CHUNK_SAMPLES { return Err(WireError::Length(n as u64)); }
+                let raw = r.take(n * 4)?;
+                ToBrowser::AudioData { stream, samples: raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
+            }
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
     }
@@ -331,6 +411,8 @@ impl Encode for RpcCall {
             RpcCall::IdbLoad { origin } => { w.tag(21); origin.encode(w); }
             RpcCall::IdbSave { origin, name, snapshot } => { w.tag(22); origin.encode(w); name.encode(w); w.byte_vec(snapshot); }
             RpcCall::IdbDelete { origin, name } => { w.tag(23); origin.encode(w); name.encode(w); }
+            RpcCall::AudioOpen => w.tag(24),
+            RpcCall::AudioClose { stream } => { w.tag(25); stream.encode(w); }
         }
     }
 }
@@ -367,6 +449,8 @@ impl Decode for RpcCall {
             21 => RpcCall::IdbLoad { origin: String::decode(r)? },
             22 => RpcCall::IdbSave { origin: String::decode(r)?, name: String::decode(r)?, snapshot: r.byte_vec()? },
             23 => RpcCall::IdbDelete { origin: String::decode(r)?, name: String::decode(r)? },
+            24 => RpcCall::AudioOpen,
+            25 => RpcCall::AudioClose { stream: u32::decode(r)? },
             t => return Err(WireError::Tag("RpcCall", t)),
         })
     }
@@ -391,6 +475,7 @@ impl Encode for RpcReply {
                 }
             }
             RpcReply::Done(result) => { w.tag(8); encode_result(result, w); }
+            RpcReply::Audio(result) => { w.tag(9); encode_result(result, w); }
         }
     }
 }
@@ -415,6 +500,7 @@ impl Decode for RpcReply {
                 RpcReply::Snapshots(snapshots)
             }
             8 => RpcReply::Done(decode_result(r)?),
+            9 => RpcReply::Audio(decode_result(r)?),
             t => return Err(WireError::Tag("RpcReply", t)),
         })
     }
@@ -464,6 +550,15 @@ impl Decode for NetHeadData {
             kind: ResponseType::decode(r)?,
             url_list: Vec::<Url>::decode(r)?,
         })
+    }
+}
+
+impl Encode for AudioFormat {
+    fn encode(&self, w: &mut Writer) { self.stream.encode(w); self.rate.encode(w); self.channels.encode(w); self.name.encode(w); self.latency_s.encode(w); }
+}
+impl Decode for AudioFormat {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(AudioFormat { stream: u32::decode(r)?, rate: u32::decode(r)?, channels: u32::decode(r)?, name: String::decode(r)?, latency_s: f32::decode(r)? })
     }
 }
 
@@ -595,9 +690,22 @@ mod tests {
             ToBrowser::Sandbox { layers: vec!["seccomp".into(), "landlock".into()] },
             ToBrowser::Sandbox { layers: vec![] },
             ToBrowser::TestReport { lines: vec!["file=denied".into()] },
+            ToBrowser::VideoPicture { tab: 1, epoch: 2, stream: 3, buffer: 4, buffer_len: 4096, width: 32, height: 8, seq: 9 },
+            ToBrowser::AudioData { stream: 1, samples: vec![0.0, -0.5, 1.0, 0.25] },
+            ToBrowser::AudioData { stream: 1, samples: Vec::new() },
         ] {
             same(&m);
         }
+        for m in [
+            ToRenderer::VideoRelease { tab: 1, epoch: 2, stream: 3, buffer: 4 },
+            ToRenderer::AudioCredit { stream: 1, frames: 480, latency_s: 0.02 },
+            ToRenderer::Reply { id: 3, payload: RpcReply::Audio(Ok(AudioFormat { stream: 1, rate: 48000, channels: 2, name: "null".into(), latency_s: 0.0 })) },
+            ToRenderer::Reply { id: 3, payload: RpcReply::Audio(Err("no device".into())) },
+        ] {
+            same(&m);
+        }
+        same(&RpcCall::AudioOpen);
+        same(&RpcCall::AudioClose { stream: 7 });
         for c in [
             RpcCall::ReadFile { url: url("file:///tmp/x") },
             RpcCall::LocalLoad { origin: "https://a.example.test".into() },
@@ -610,6 +718,22 @@ mod tests {
         ] {
             same(&c);
         }
+    }
+
+    #[test]
+    fn hostile_audio_messages_are_bounded() {
+        // A huge announced sample count in a tiny message, and one above the cap.
+        let mut w = Writer::new();
+        w.tag(15);
+        w.u32(1);
+        w.u64(u64::MAX);
+        assert!(from_bytes::<ToBrowser>(&w.buf).is_err());
+        let mut w = Writer::new();
+        w.tag(15);
+        w.u32(1);
+        w.len(AUDIO_CHUNK_SAMPLES + 1);
+        w.buf.resize(w.buf.len() + (AUDIO_CHUNK_SAMPLES + 1) * 4, 0);
+        assert!(from_bytes::<ToBrowser>(&w.buf).is_err(), "above the chunk cap");
     }
 
     #[test]

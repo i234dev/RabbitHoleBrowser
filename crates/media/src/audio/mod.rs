@@ -28,8 +28,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-/// A platform audio device the mixer writes to.
-pub(crate) trait Backend: Send {
+/// An audio device the mixer writes to: a platform backend, or whatever
+/// [`set_output_factory`] installs (a renderer process sends the PCM to the
+/// browser, which owns the real device).
+pub trait AudioOutput: Send {
     /// Device sample rate (Hz).
     fn rate(&self) -> u32;
     /// Device channel count (the mixer produces stereo; extra channels are
@@ -47,9 +49,129 @@ pub(crate) trait Backend: Send {
     fn name(&self) -> &'static str;
 }
 
-/// Open the platform device: the backend chosen by `RH_AUDIO`
-/// (`null`, `pulse`, `alsa`, `wasapi`, `coreaudio`) or the first that works.
+pub(crate) use AudioOutput as Backend;
+
+/// Opens the output the mixer writes to (see [`set_output_factory`]).
+pub type OutputFactory = Box<dyn Fn() -> Result<Box<dyn AudioOutput>, String> + Send + Sync>;
+
+static FACTORY: OnceLock<OutputFactory> = OnceLock::new();
+
+/// Make the mixer of this process open its output with `factory` instead of
+/// the platform device (the first call wins; call it before any sink exists).
+/// Only a sandboxed renderer sets it; everything else keeps the platform backends.
+pub fn set_output_factory(factory: OutputFactory) {
+    let _ = FACTORY.set(factory);
+}
+
+/// What a test installs in place of the platform device: `Some` makes
+/// [`open_platform_output`] return a capturing, real-time paced output.
+static CAPTURE: Mutex<Option<Arc<Capture>>> = Mutex::new(None);
+
+/// Everything a capture output (see [`install_capture`]) was given.
+#[derive(Default)]
+pub struct Capture {
+    st: Mutex<CaptureState>,
+}
+
+#[derive(Default)]
+struct CaptureState {
+    /// Interleaved samples written (at most the first 10 seconds are kept).
+    samples: Vec<f32>,
+    frames: u64,
+    opened: u32,
+    closed: u32,
+    rate: u32,
+    channels: usize,
+}
+
+impl Capture {
+    fn st(&self) -> std::sync::MutexGuard<'_, CaptureState> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Frames written so far.
+    pub fn frames(&self) -> u64 {
+        self.st().frames
+    }
+    /// Samples written above the noise floor (|s| > 16/32768) and the peak.
+    pub fn non_silent(&self) -> (u64, f32) {
+        let st = self.st();
+        let loud = st.samples.iter().filter(|s| s.abs() > 16.0 / 32768.0).count() as u64;
+        (loud, st.samples.iter().fold(0.0f32, |p, s| p.max(s.abs())))
+    }
+    /// Outputs opened and closed (dropped) so far.
+    pub fn opened_closed(&self) -> (u32, u32) {
+        let st = self.st();
+        (st.opened, st.closed)
+    }
+    /// Sample rate and channel count of the last output opened.
+    pub fn format(&self) -> (u32, usize) {
+        let st = self.st();
+        (st.rate, st.channels)
+    }
+}
+
+/// Test hook: from now on [`open_platform_output`] returns an output that
+/// paces like the null sink and records what it is given. The handle is
+/// shared by every output opened afterwards. Not for production code.
+#[doc(hidden)]
+pub fn install_capture() -> Arc<Capture> {
+    let capture = Arc::new(Capture::default());
+    *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture.clone());
+    capture
+}
+
+struct CaptureOutput {
+    pace: null::NullBackend,
+    log: Arc<Capture>,
+}
+
+impl AudioOutput for CaptureOutput {
+    fn rate(&self) -> u32 { self.pace.rate() }
+    fn channels(&self) -> usize { self.pace.channels() }
+    fn wait(&mut self) -> Result<usize, String> { self.pace.wait() }
+    fn write(&mut self, data: &[f32]) -> Result<(), String> {
+        let mut st = self.log.st();
+        st.frames += (data.len() / 2) as u64;
+        if st.samples.len() < 48_000 * 2 * 10 {
+            st.samples.extend_from_slice(data);
+        }
+        drop(st);
+        self.pace.write(data)
+    }
+    fn latency(&self) -> f64 { 0.0 }
+    fn name(&self) -> &'static str { "capture" }
+}
+
+impl Drop for CaptureOutput {
+    fn drop(&mut self) {
+        self.log.st().closed += 1;
+    }
+}
+
+/// Open the output this process mixes into: the installed factory, else the
+/// platform device ([`open_platform_output`]).
 fn open_backend() -> Result<Box<dyn Backend>, String> {
+    match FACTORY.get() {
+        Some(factory) => factory(),
+        None => open_platform_output(),
+    }
+}
+
+/// Open the platform device (ignoring any output factory): the backend
+/// chosen by `RH_AUDIO` (`null`, `pulse`, `alsa`, `wasapi`, `coreaudio`) or
+/// the first that works. The browser opens the device of a renderer with this.
+pub fn open_platform_output() -> Result<Box<dyn AudioOutput>, String> {
+    let capture = CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(log) = capture {
+        let pace = null::NullBackend::new();
+        {
+            let mut st = log.st();
+            st.opened += 1;
+            st.rate = pace.rate();
+            st.channels = pace.channels();
+        }
+        return Ok(Box::new(CaptureOutput { pace, log }));
+    }
     let want = std::env::var("RH_AUDIO").unwrap_or_default().to_ascii_lowercase();
     if want == "null" || want == "none" {
         return Ok(Box::new(null::NullBackend::new()));

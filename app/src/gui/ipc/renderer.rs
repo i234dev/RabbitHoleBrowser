@@ -21,24 +21,24 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, OwnedFd};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CookieBroker, CookieContext, FetchError, NetworkBroker, RedirectCheck, Request, Response, SocketWriter, Url};
-use rabbithole_engine::script::{IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
+use rabbithole_engine::script::{AudioOutput, IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
 use rabbithole_engine::{Loader, LocalStorage, StorageBroker};
 
 use super::child::channel_from_inherited_fd;
-use super::codec::encode_frame;
+use super::codec::{encode_frame, video_size_ok, VideoInfo};
 use super::policy;
-use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK};
+use super::protocol::{AudioFormat, NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, AUDIO_CHUNK_SAMPLES, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK};
 use super::shm::SharedBuffer;
 use super::transport::Channel;
-use super::wire::{from_bytes, to_bytes, Writer};
+use super::wire::{from_bytes, to_bytes, Encode, Writer};
 use crate::gui::browsing_context::{BlankOrigin, ContextBackend, WindowBinding};
-use crate::gui::content::{now_ms, spawn_worker_thread, ContentConfig, DownloadHook, Frame, FromContent, Inbox, Sink, ToContent};
+use crate::gui::content::{now_ms, spawn_worker_thread, ContentConfig, DownloadHook, Frame, FromContent, Inbox, Sink, ToContent, VideoLayer};
 
 /// Most shared buffers per tab.
 const MAX_BUFFERS: usize = 3;
@@ -680,6 +680,315 @@ impl Pool {
     }
 }
 
+// ------------------------------------------------------------------- video
+
+/// Most shared buffers per video stream.
+const MAX_VIDEO_BUFFERS: usize = 3;
+/// Bytes of video pictures in shared buffers this renderer holds at most (all tabs).
+const VIDEO_BUDGET: usize = 192 * 1024 * 1024;
+static VIDEO_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+struct VideoSlot {
+    id: u32,
+    buf: SharedBuffer,
+    /// The browser still shows (or maps) the picture in it.
+    busy: bool,
+    /// The descriptor went to the browser.
+    sent: bool,
+}
+
+impl Drop for VideoSlot {
+    fn drop(&mut self) {
+        VIDEO_BYTES.fetch_sub(self.buf.len(), Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct VideoStream {
+    /// The layer of the last frame: it keeps the decoder's wake-up alive.
+    layer: Option<VideoLayer>,
+    /// The stream number the browser knows the layer's player by.
+    stream: u32,
+    slots: Vec<VideoSlot>,
+    next_id: u32,
+    /// The decoder's serial of the last picture sent.
+    sent_serial: Option<u64>,
+    seq: u64,
+    /// Copy statistics (`RH_MEDIA_STATS=1`).
+    copies: u64,
+    copy_ns: u64,
+}
+
+/// The video of one tab: forwards the decoder's pictures to the browser
+/// through shared memory. A thread started with the first video frame does
+/// the copies, so the decoder and the worker never wait for them.
+struct VideoState {
+    inner: Mutex<VideoStream>,
+    wake: SyncSender<()>,
+    pump: Mutex<Option<Receiver<()>>>,
+}
+
+impl VideoState {
+    fn new() -> Arc<VideoState> {
+        let (wake, rx) = sync_channel(1);
+        Arc::new(VideoState { inner: Mutex::new(VideoStream::default()), wake, pump: Mutex::new(Some(rx)) })
+    }
+
+    fn nudge(&self) {
+        let _ = self.wake.try_send(());
+    }
+
+    /// The frame being sent has `layer`: remember it and describe it for the browser.
+    fn attach(self: &Arc<Self>, layer: VideoLayer, out: &Out, tab: u64, epoch: u64) -> Option<VideoInfo> {
+        let (plane, size, reader) = layer.local_parts()?;
+        if !video_size_ok(size.0, size.1) {
+            return None;
+        }
+        let (plane, reader) = (plane.clone(), reader.clone());
+        let mut st = lock(&self.inner);
+        let same = st.layer.as_ref().and_then(|l| l.local_parts()).is_some_and(|(_, _, r)| r.same_player(&reader));
+        if !same {
+            st.stream = st.stream.wrapping_add(1).max(1);
+            st.sent_serial = None;
+            st.slots.clear();
+        }
+        let stream = st.stream;
+        st.layer = Some(layer);
+        drop(st);
+        if let Some(rx) = lock(&self.pump).take() {
+            let weak = Arc::downgrade(self);
+            let out = out.clone();
+            let spawned = std::thread::Builder::new().name("rabbithole-video".into()).spawn(move || video_pump(weak, rx, out, tab, epoch));
+            if spawned.is_err() {
+                return None;
+            }
+        }
+        if !same {
+            self.nudge();
+        }
+        Some(VideoInfo { stream, size, plane })
+    }
+
+    fn release(&self, stream: u32, buffer: u32) {
+        let mut st = lock(&self.inner);
+        if st.stream != stream {
+            return;
+        }
+        if let Some(slot) = st.slots.iter_mut().find(|s| s.id == buffer) {
+            slot.busy = false;
+        }
+        drop(st);
+        // A picture may have been skipped while every buffer was busy.
+        self.nudge();
+    }
+
+    /// Send the decoder's current picture if the browser does not have it.
+    fn send_current(&self, out: &Out, tab: u64, epoch: u64) {
+        let reader = {
+            let st = lock(&self.inner);
+            let Some(layer) = &st.layer else { return };
+            // The next picture may ask for a redraw again.
+            layer.rearm();
+            let Some((_, _, reader)) = layer.local_parts() else { return };
+            reader.clone()
+        };
+        let Some((serial, pic)) = reader.current() else { return };
+        let bytes = pic.rgba.len();
+        if !video_size_ok(pic.width, pic.height) || pic.width as usize * pic.height as usize * 4 != bytes {
+            return;
+        }
+        let mut st = lock(&self.inner);
+        if st.sent_serial == Some(serial) {
+            return;
+        }
+        // Free buffers of another size go; a busy buffer is not touched.
+        st.slots.retain(|s| s.busy || s.buf.len() == bytes);
+        let index = match st.slots.iter().position(|s| !s.busy && s.buf.len() == bytes) {
+            Some(i) => i,
+            None if st.slots.len() < MAX_VIDEO_BUFFERS && VIDEO_BYTES.load(Ordering::Relaxed) + bytes <= VIDEO_BUDGET => {
+                let Ok(buf) = SharedBuffer::create(bytes) else { return };
+                VIDEO_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                st.next_id = st.next_id.wrapping_add(1);
+                let id = st.next_id;
+                st.slots.push(VideoSlot { id, buf, busy: false, sent: false });
+                st.slots.len() - 1
+            }
+            // Every buffer is on screen: skip this picture; the release of one nudges the pump.
+            None => return,
+        };
+        let started = std::time::Instant::now();
+        let stream = st.stream;
+        let slot = &mut st.slots[index];
+        slot.buf.as_mut_bytes()[..bytes].copy_from_slice(&pic.rgba);
+        let copy = started.elapsed();
+        slot.busy = true;
+        let (id, len) = (slot.id, slot.buf.len());
+        let fd = if slot.sent {
+            None
+        } else {
+            match slot.buf.fd().try_clone_to_owned() {
+                Ok(fd) => {
+                    slot.sent = true;
+                    Some(fd)
+                }
+                Err(_) => {
+                    slot.busy = false;
+                    return;
+                }
+            }
+        };
+        st.sent_serial = Some(serial);
+        st.seq += 1;
+        let seq = st.seq;
+        st.copies += 1;
+        st.copy_ns += copy.as_nanos() as u64;
+        if st.copies % 60 == 0 && std::env::var("RH_MEDIA_STATS").as_deref() == Ok("1") {
+            eprintln!("rh_video ipc pictures={} copy_avg_us={:.0} size={}x{}", st.copies, st.copy_ns as f64 / st.copies as f64 / 1000.0, pic.width, pic.height);
+        }
+        drop(st);
+        let msg = ToBrowser::VideoPicture { tab, epoch, stream, buffer: id, buffer_len: len as u64, width: pic.width, height: pic.height, seq };
+        let _ = out.0.send(Outbound { payload: to_bytes(&msg), fd });
+    }
+}
+
+/// The thread that copies pictures; it ends when the tab's state is dropped.
+fn video_pump(state: std::sync::Weak<VideoState>, rx: Receiver<()>, out: Out, tab: u64, epoch: u64) {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        let Some(state) = state.upgrade() else { return };
+        state.send_current(&out, tab, epoch);
+    }
+}
+
+// ------------------------------------------------------------------- audio
+
+/// The renderer's end of its audio output (the device is the browser's).
+struct AudioLink {
+    rpc: Arc<Rpc>,
+    out: Out,
+    st: Mutex<AudioState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct AudioState {
+    /// The open stream (0: none).
+    stream: u32,
+    /// Frames sent and not yet consumed by the device.
+    in_flight: u64,
+    /// The device's own latency at the last credit.
+    device_latency: f64,
+}
+
+static AUDIO_LINK: OnceLock<Arc<AudioLink>> = OnceLock::new();
+
+impl AudioLink {
+    fn credit(&self, stream: u32, frames: u32, latency_s: f32) {
+        let mut st = lock(&self.st);
+        if st.stream == stream {
+            st.in_flight = st.in_flight.saturating_sub(frames as u64);
+            st.device_latency = if latency_s.is_finite() { latency_s.clamp(0.0, 5.0) as f64 } else { 0.0 };
+            drop(st);
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// The audio output of a renderer: PCM goes to the browser, whose device
+/// consumes it and returns credits. `wait` blocks until fewer than
+/// [`RemoteAudioOutput::target`] frames are in flight, so the mixer paces
+/// itself on the real device and its latency figure (frames in flight plus
+/// the device's own) keeps media clocks and A/V sync right.
+struct RemoteAudioOutput {
+    link: Arc<AudioLink>,
+    stream: u32,
+    rate: u32,
+    channels: usize,
+}
+
+impl RemoteAudioOutput {
+    fn open(link: &Arc<AudioLink>) -> Result<Box<dyn AudioOutput>, String> {
+        match link.rpc.call(0, 0, RpcCall::AudioOpen) {
+            RpcReply::Audio(Ok(AudioFormat { stream, rate, channels, latency_s, .. })) => {
+                if rate == 0 || rate > 384_000 || channels == 0 || channels > 8 {
+                    return Err("the browser's audio device has an unusable format".into());
+                }
+                *lock(&link.st) = AudioState { stream, in_flight: 0, device_latency: latency_s.clamp(0.0, 5.0) as f64 };
+                Ok(Box::new(RemoteAudioOutput { link: link.clone(), stream, rate, channels: channels as usize }))
+            }
+            RpcReply::Audio(Err(e)) => Err(e),
+            _ => Err("the browser did not open an audio output".into()),
+        }
+    }
+
+    /// Frames in flight above which `wait` blocks (125 ms).
+    fn target(&self) -> u64 {
+        (self.rate as u64 / 8).max(1024)
+    }
+}
+
+impl AudioOutput for RemoteAudioOutput {
+    fn rate(&self) -> u32 {
+        self.rate
+    }
+    fn channels(&self) -> usize {
+        self.channels
+    }
+    fn wait(&mut self) -> Result<usize, String> {
+        let target = self.target();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut st = lock(&self.link.st);
+        loop {
+            if st.stream != self.stream {
+                return Err("audio stream replaced".into());
+            }
+            if st.in_flight < target {
+                return Ok(((target - st.in_flight) as usize).clamp(1, 16384));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("the browser stopped consuming audio".into());
+            }
+            st = self.link.cv.wait_timeout(st, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+    fn write(&mut self, data: &[f32]) -> Result<(), String> {
+        let frames = data.len() / self.channels;
+        {
+            let mut st = lock(&self.link.st);
+            if st.stream != self.stream {
+                return Err("audio stream replaced".into());
+            }
+            st.in_flight += frames as u64;
+        }
+        let chunk = (AUDIO_CHUNK_SAMPLES / self.channels) * self.channels;
+        for part in data[..frames * self.channels].chunks(chunk) {
+            self.link.out.send(&ToBrowser::AudioData { stream: self.stream, samples: part.to_vec() });
+        }
+        Ok(())
+    }
+    fn latency(&self) -> f64 {
+        let st = lock(&self.link.st);
+        st.in_flight as f64 / self.rate as f64 + st.device_latency
+    }
+    fn name(&self) -> &'static str {
+        "remote"
+    }
+}
+
+impl Drop for RemoteAudioOutput {
+    fn drop(&mut self) {
+        let mut st = lock(&self.link.st);
+        if st.stream == self.stream {
+            *st = AudioState::default();
+        }
+        drop(st);
+        self.link.rpc.notify(0, 0, RpcCall::AudioClose { stream: self.stream });
+    }
+}
+
 // -------------------------------------------------------------------- tabs
 
 struct TabCtx {
@@ -687,7 +996,7 @@ struct TabCtx {
     pool: Mutex<Pool>,
     busy: Arc<AtomicU64>,
     last_busy: AtomicU64,
-    video_noted: AtomicBool,
+    video: Arc<VideoState>,
 }
 
 /// What every tab of this process shares, built when the Hello arrives.
@@ -725,6 +1034,12 @@ impl Proc {
             next_download_id: Arc::new(AtomicU64::new(1)),
         };
         let _ = self.base.set(base);
+        // The audio device is the browser's: the mixer of this process sends
+        // its PCM there (a sandboxed renderer cannot open a device).
+        let link = Arc::new(AudioLink { rpc: self.rpc.clone(), out: self.out.clone(), st: Mutex::new(AudioState::default()), cv: Condvar::new() });
+        if AUDIO_LINK.set(link.clone()).is_ok() {
+            rabbithole_engine::script::media_audio::set_output_factory(Box::new(move || RemoteAudioOutput::open(&link)));
+        }
         // From here on any code path that bypasses the broker fails loudly.
         rabbithole_engine::net::transport::forbid_direct_network();
     }
@@ -754,7 +1069,7 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), pool: Mutex::new(Pool::default()), busy: busy.clone(), last_busy: AtomicU64::new(0), video_noted: AtomicBool::new(false) });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), pool: Mutex::new(Pool::default()), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -773,8 +1088,9 @@ impl Proc {
             FromContent::Frame(frame) => send_frame(&out, &ctx, tab, epoch, frame),
             // Downloads go through the hook; nothing else crosses wrongly.
             FromContent::Download(_) => {}
-            // The video layer is not composited across processes yet.
-            FromContent::VideoReady => {}
+            // The decoder has a new picture: the video pump copies it into
+            // shared memory for the browser to composite.
+            FromContent::VideoReady => ctx.video.nudge(),
             other => out.send(&ToBrowser::FromTab { tab, epoch, msg: other }),
         })
     }
@@ -806,9 +1122,9 @@ struct ContentConfigParts {
 /// Send a frame: pixels into a free shared buffer when there is one, else
 /// inline (correct, slower).
 fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
-    if frame.video.take().is_some() && !ctx.video_noted.swap(true, Ordering::Relaxed) {
-        eprintln!("rabbithole renderer: tab {tab}: video is not composited across processes yet");
-    }
+    // The browser composites the video: it gets the plane with the frame and
+    // the pictures through the video pump.
+    let video = frame.video.take().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
     frame.raster_timing = None;
     let (w, h) = (frame.canvas.width as usize, frame.canvas.height as usize);
     let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { lock(&ctx.pool).put(&frame.canvas.data) } else { None };
@@ -816,6 +1132,10 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
         Some((buffer, buffer_len, fd)) => {
             let mut w = Writer::new();
             encode_frame(&frame, &mut w, false);
+            match &video {
+                Some(info) => { w.u8(1); info.encode(&mut w); }
+                None => w.u8(0),
+            }
             let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta: w.buf };
             let _ = out.0.send(Outbound { payload: to_bytes(&msg), fd });
         }
@@ -868,13 +1188,6 @@ fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
     // Random numbers need nothing: `fill_random` uses getrandom/getentropy.
     let layers = match rabbithole_sandbox::enter_renderer_sandbox() {
         Ok(rabbithole_sandbox::Status::Applied { layers }) => {
-            // The audio mixer would open a device lazily, which a sandboxed
-            // process cannot reach (CoreAudio crashes the process under
-            // Seatbelt): use the silent backend, which keeps the media clock.
-            // Set before any other thread exists.
-            if std::env::var_os("RH_AUDIO").is_none() {
-                std::env::set_var("RH_AUDIO", "null");
-            }
             layers.into_iter().map(str::to_string).collect()
         }
         Ok(rabbithole_sandbox::Status::Disabled(why)) => {
@@ -980,6 +1293,12 @@ pub fn run() -> i32 {
                     lock(&ctx.pool).release(buffer);
                 }
             }
+            ToRenderer::VideoRelease { tab, epoch, stream, buffer } => {
+                let ctx = lock(&proc.tabs).get(&(tab, epoch)).cloned();
+                if let Some(ctx) = ctx {
+                    ctx.video.release(stream, buffer);
+                }
+            }
             other => deliver(&proc.rpc, &proc.net, other),
         }
     }
@@ -998,7 +1317,12 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
         ToRenderer::WsData { id, bytes } => net.on_ws_data(id, bytes),
         ToRenderer::WsClose { id } => net.on_ws_close(id),
         // Tab messages are not for this function.
-        ToRenderer::Hello { .. } | ToRenderer::StartTab { .. } | ToRenderer::ToTab { .. } | ToRenderer::Release { .. } => {}
+        ToRenderer::AudioCredit { stream, frames, latency_s } => {
+            if let Some(link) = AUDIO_LINK.get() {
+                link.credit(stream, frames, latency_s);
+            }
+        }
+        ToRenderer::Hello { .. } | ToRenderer::StartTab { .. } | ToRenderer::ToTab { .. } | ToRenderer::Release { .. } | ToRenderer::VideoRelease { .. } => {}
     }
 }
 
@@ -1130,5 +1454,23 @@ mod tests {
         assert!(fd.is_some());
         assert!(big_id != id1 && big_id != id3);
         assert!(pool.slots.len() <= MAX_BUFFERS);
+    }
+
+    /// Prints numbers only: the CPU-side cost of handing one 1080p picture
+    /// to the browser (a copy into a reused shared buffer). Run with `--nocapture`.
+    #[test]
+    fn timing_video_picture_copy() {
+        let (w, h) = (1920usize, 1080usize);
+        let rgba: Vec<u8> = (0..w * h * 4).map(|i| i as u8).collect();
+        let mut buf = SharedBuffer::create(rgba.len()).unwrap();
+        buf.as_mut_bytes().copy_from_slice(&rgba);
+        const N: usize = 200;
+        let t0 = std::time::Instant::now();
+        for _ in 0..N {
+            buf.as_mut_bytes().copy_from_slice(&rgba);
+        }
+        let each = t0.elapsed() / N as u32;
+        println!("TIMING video picture copy 1920x1080 RGBA ({} bytes) into a shared buffer: {each:?} each over {N}", rgba.len());
+        assert!(each < Duration::from_millis(100));
     }
 }
