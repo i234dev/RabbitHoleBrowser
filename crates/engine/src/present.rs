@@ -15,7 +15,7 @@
 
 use crate::{Engine, Page};
 use rabbithole_dom::NodeId;
-use rabbithole_gfx::{FontContext, Image};
+use rabbithole_gfx::{FontContext, Image, Rect};
 use rabbithole_layout::{DisplayItem, LayoutBox};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -394,7 +394,33 @@ pub(crate) fn swap_images(items: &mut [DisplayItem], swaps: &[(Arc<Image>, Arc<I
     }
 }
 
-fn contains_images(items: &[DisplayItem], swaps: &[(Arc<Image>, Arc<Image>)]) -> bool {
+/// [`swap_images`] for display variants: `new` has the same natural size
+/// as `old` but another pixel size, so the source rectangles of the
+/// swapped items are scaled to it.
+pub(crate) fn swap_variants(items: &mut [DisplayItem], swaps: &[(Arc<Image>, Arc<Image>)]) {
+    for it in items {
+        match it {
+            DisplayItem::Image { image, src, .. } => {
+                if let Some((old, new)) = swaps.iter().find(|(old, _)| Arc::ptr_eq(old, image)) {
+                    let (fx, fy) = (new.width as f32 / old.width as f32, new.height as f32 / old.height as f32);
+                    *src = Rect::new(src.x * fx, src.y * fy, src.w * fx, src.h * fy);
+                    *image = new.clone();
+                }
+            }
+            DisplayItem::ImageTiled { image, .. } => {
+                if let Some((_, new)) = swaps.iter().find(|(old, _)| Arc::ptr_eq(old, image)) {
+                    *image = new.clone();
+                }
+            }
+            DisplayItem::LayerMask(items) | DisplayItem::Filtered { items, .. } | DisplayItem::Blended { items, .. } | DisplayItem::Isolated { items, .. } => swap_variants(items, swaps),
+            DisplayItem::MaskComposite(layers) => layers.iter_mut().for_each(|l| swap_variants(&mut l.0, swaps)),
+            DisplayItem::Transform3d(g) => swap_variants(&mut g.items, swaps),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn contains_images(items: &[DisplayItem], swaps: &[(Arc<Image>, Arc<Image>)]) -> bool {
     items.iter().any(|it| match it {
         DisplayItem::Image { image, .. } | DisplayItem::ImageTiled { image, .. } => swaps.iter().any(|(old, _)| Arc::ptr_eq(old, image)),
         DisplayItem::LayerMask(items) | DisplayItem::Filtered { items, .. } | DisplayItem::Blended { items, .. } | DisplayItem::Isolated { items, .. } => contains_images(items, swaps),
@@ -405,7 +431,7 @@ fn contains_images(items: &[DisplayItem], swaps: &[(Arc<Image>, Arc<Image>)]) ->
 }
 
 /// Replace the images `swaps` names in the boxes of a layout tree.
-fn swap_box_images(b: &mut LayoutBox, swaps: &[(Arc<Image>, Arc<Image>)]) {
+pub(crate) fn swap_box_images(b: &mut LayoutBox, swaps: &[(Arc<Image>, Arc<Image>)]) {
     if let Some(image) = b.image.as_mut() {
         if let Some((_, new)) = swaps.iter().find(|(old, _)| Arc::ptr_eq(old, image)) {
             *image = new.clone();

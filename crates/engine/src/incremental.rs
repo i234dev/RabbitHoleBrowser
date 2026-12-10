@@ -303,6 +303,21 @@ impl IncrementalState {
         }
     }
 
+    /// A background image `old` was replaced by `new` (a display variant)
+    /// in the page: layout need not look at it again.
+    pub(crate) fn background_replaced(&mut self, old: &Arc<rabbithole_gfx::Image>, new: &Arc<rabbithole_gfx::Image>) {
+        let ptr = |v: &Arc<rabbithole_gfx::Image>| Arc::as_ptr(v) as *const u8 as usize;
+        let (o, n) = (ptr(old), ptr(new));
+        let mut any = false;
+        for e in self.bg_seen.iter_mut().filter(|e| e.1 == o) {
+            e.1 = n;
+            any = true;
+        }
+        if any {
+            self.bg_seen.sort();
+        }
+    }
+
     /// A new display list replaced `old`.
     pub(crate) fn display_list_replaced(&mut self, old: rabbithole_layout::DisplayList) {
         if let CanvasSync::Current(s) = self.canvas {

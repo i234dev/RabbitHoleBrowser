@@ -906,7 +906,9 @@ impl HostEnv for EngineEnv<'_> {
         Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), None))
     }
     fn image_pixels(&mut self, node: NodeId, honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
-        let img = self.page.images.get(&node).filter(|img| !img.broken)?.clone();
+        self.page.images.get(&node).filter(|img| !img.broken)?;
+        // A display variant is decoded again at full size first.
+        let img = self.engine.full_image_for_script(self.page, node)?;
         // Only images turned by their EXIF orientation look at the style.
         if let Some(raw) = img.unoriented.as_ref().filter(|_| honor_orientation) {
             if self.computed_style(node).is_some_and(|s| s.image_orientation_none) {
