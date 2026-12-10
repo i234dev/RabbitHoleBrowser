@@ -82,6 +82,21 @@ system's decoder for H.264. It bundles no H.264 decoder. Status as of 0.2.65
   streams are accepted by Symphonia, so in practice they play as the AAC-LC
   core on every platform.
 
+## Audio output
+
+| Platform | Output |
+|----------|--------|
+| Windows | WASAPI |
+| macOS | AudioQueue |
+| Linux | PulseAudio, else ALSA |
+| Android | AAudio (`libaaudio.so`, loaded at run time) |
+
+- Until the 0.2.66 development cycle Android had no audio output: every
+  media element played silently.
+- `about:media` lists the audio output (backend, rate, channels, frames
+  written and underruns in the last ten seconds) and the audio decoders in
+  use.
+
 ## Validation (0.2.65 development, 2026-12-09)
 
 - Unit and fixture tests in `crates/media` (`green-h264-frag.mp4` 64x48
