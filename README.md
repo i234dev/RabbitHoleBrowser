@@ -136,7 +136,7 @@ their own threads.
   `AMediaCodec` on Android), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.64)
+## Status (v0.2.65)
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
