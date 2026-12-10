@@ -60,6 +60,14 @@ export RANLIB_aarch64_linux_android=${RANLIB_aarch64_linux_android:-$TC/llvm-ran
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
 IFS=. read -r MAJ MIN PAT <<<"$VERSION"
 VERSION_CODE=$((MAJ * 1000000 + MIN * 1000 + PAT))
+# Test builds (RH_APK_TEST=1): the next release's versionCode, so the
+# installer offers an update over the current release and the next release
+# still installs over the test build, and a versionName naming the revision.
+APK_VERSION_NAME=$VERSION
+if [ "${RH_APK_TEST:-}" = 1 ]; then
+    VERSION_CODE=$((VERSION_CODE + 1))
+    APK_VERSION_NAME="$VERSION-test.${RABBITHOLE_GIT_REV:-$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
+fi
 OUT=${1:-"$ROOT/rabbithole-android-$VERSION.apk"}
 
 cd "$ROOT"
@@ -94,7 +102,7 @@ trap 'rm -rf "$WORK"' EXIT
 "$BUILD_TOOLS/aapt2" link -o "$WORK/base.apk" -I "$ANDROID_JAR" \
     --manifest "$HERE/android/AndroidManifest.xml" \
     --min-sdk-version $API --target-sdk-version $TARGET_SDK \
-    --version-code $VERSION_CODE --version-name "$VERSION" \
+    --version-code $VERSION_CODE --version-name "$APK_VERSION_NAME" \
     "$WORK/res.zip"
 # The activity class: javac, then d8 into classes.dex.
 mkdir -p "$WORK/classes" "$WORK/dex"
