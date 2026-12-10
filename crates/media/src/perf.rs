@@ -85,14 +85,14 @@ struct Last {
 static LAST: Mutex<Option<Last>> = Mutex::new(None);
 
 /// What each live decoder reported: (id, text), set by the platform decoders.
-static DECODERS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+static DECODERS: Mutex<Vec<(usize, Instant, String)>> = Mutex::new(Vec::new());
 
 /// Describe the decoder `id` (name, output layout) for `about:media`.
 pub fn set_decoder_note(id: usize, text: String) {
     let mut notes = DECODERS.lock().unwrap_or_else(|e| e.into_inner());
     match notes.iter_mut().find(|n| n.0 == id) {
-        Some(n) => n.1 = text,
-        None => notes.push((id, text)),
+        Some(n) => n.2 = text,
+        None => notes.push((id, Instant::now(), text)),
     }
 }
 
@@ -102,7 +102,7 @@ pub fn clear_decoder_note(id: usize) {
 }
 
 fn decoder_notes() -> Vec<String> {
-    DECODERS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|n| n.1.clone()).collect()
+    DECODERS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|n| format!("{}; open {} s", n.2, n.1.elapsed().as_secs())).collect()
 }
 
 static LAYER_REJECTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
@@ -237,9 +237,9 @@ mod tests {
     fn decoder_notes_replace_and_clear() {
         set_decoder_note(0xfeed, "a".into());
         set_decoder_note(0xfeed, "b".into());
-        assert_eq!(decoder_notes().iter().filter(|n| *n == "b").count(), 1);
-        assert!(!decoder_notes().iter().any(|n| n == "a"));
+        assert_eq!(decoder_notes().iter().filter(|n| *n == "b; open 0 s").count(), 1);
+        assert!(!decoder_notes().iter().any(|n| n.starts_with("a;")));
         clear_decoder_note(0xfeed);
-        assert!(!decoder_notes().iter().any(|n| n == "b"));
+        assert!(!decoder_notes().iter().any(|n| n.starts_with("b;")));
     }
 }
