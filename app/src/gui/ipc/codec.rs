@@ -1022,6 +1022,8 @@ impl Encode for ToContent {
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
             ToContent::RepaintEveryScroll => w.tag(255),
+            #[cfg(test)]
+            ToContent::TestVideoFrame { .. } => w.tag(254),
         }
     }
 }
@@ -1238,6 +1240,7 @@ mod tests {
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38,
             #[cfg(test)] T::RepaintEveryScroll => 255,
+            #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
     const TO_COUNT: usize = 39;

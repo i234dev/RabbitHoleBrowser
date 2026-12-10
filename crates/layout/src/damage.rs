@@ -246,6 +246,13 @@ fn damage_by(old: &DisplayList, new: &DisplayList, scroll: (f32, f32), equal: im
     while suf < n - pre && equal(&a[a.len() - 1 - suf], &b[b.len() - 1 - suf]) {
         suf += 1;
     }
+    // One picture replaced by another of the same size and place (a video
+    // frame, an iframe's raster): only the pixels that differ.
+    if a.len() - suf == pre + 1 && b.len() - suf == pre + 1 {
+        if let Some(area) = changed_picture_area(a, b, pre, scroll) {
+            return Some(area.map(|r| merge_rects(vec![Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)])).unwrap_or_default());
+        }
+    }
     let mut out = Vec::new();
     if !range_damage(a, pre, a.len() - suf, scroll, &mut out) || !range_damage(b, pre, b.len() - suf, scroll, &mut out) {
         return None;
@@ -278,4 +285,98 @@ pub fn merge_rects(rects: Vec<Rect>) -> Vec<Rect> {
         merged = vec![all];
     }
     merged
+}
+
+
+/// The device-space area of `old[at]` that shows different pixels in
+/// `new[at]`, when both are the same picture drawn the same way with only
+/// its pixels replaced (outer None: not that case, or not cheaply bounded;
+/// inner None: the pixels are the same).
+fn changed_picture_area(old: &[DisplayItem], new: &[DisplayItem], at: usize, scroll: (f32, f32)) -> Option<Option<Rect>> {
+    use DisplayItem as D;
+    let (D::Image { rect: r1, src: s1, image: i1, opacity: o1, pixelated: p1 }, D::Image { rect: r2, src: s2, image: i2, opacity: o2, pixelated: p2 }) = (&old[at], &new[at]) else { return None };
+    if r1 != r2 || s1 != s2 || o1 != o2 || p1 != p2 || (i1.width, i1.height) != (i2.width, i2.height) || i1.rgba.len() != i2.rgba.len()
+        || i1.is_animated() || i2.is_animated() || i1.vector.is_some() || i2.vector.is_some() || s1.w <= 0.0 || s1.h <= 0.0 {
+        return None;
+    }
+    let mut st = State::default();
+    for it in &old[..at] {
+        st.step(it);
+    }
+    if !st.layers.is_empty() {
+        return None;
+    }
+    let (w, h) = (i1.width as usize, i1.height as usize);
+    if i1.rgba.len() != w * h * 4 || w == 0 {
+        return None;
+    }
+    let row = w * 4;
+    let (mut y0, mut y1, mut x0, mut x1) = (usize::MAX, 0usize, usize::MAX, 0usize);
+    for y in 0..h {
+        let (a, b) = (&i1.rgba[y * row..(y + 1) * row], &i2.rgba[y * row..(y + 1) * row]);
+        if a == b {
+            continue;
+        }
+        // First and last differing 32-byte blocks, then their pixels.
+        let first = a.chunks(32).zip(b.chunks(32)).position(|(p, q)| p != q).unwrap_or(0) * 32;
+        let last_chunk = a.chunks(32).zip(b.chunks(32)).rposition(|(p, q)| p != q).unwrap_or(0);
+        let last = (last_chunk * 32 + 32).min(row);
+        y0 = y0.min(y);
+        y1 = y;
+        x0 = x0.min(first / 4);
+        x1 = x1.max(last.div_ceil(4));
+    }
+    if y0 == usize::MAX {
+        return Some(None);
+    }
+    // Source pixels -> destination, one source pixel of margin for sampling.
+    let (kx, ky) = (r1.w / s1.w, r1.h / s1.h);
+    let margin = 1.0;
+    let dest = Rect::new(
+        r1.x + (s1.x + x0 as f32 - margin) * kx,
+        r1.y + (s1.y + y0 as f32 - margin) * ky,
+        ((x1 - x0) as f32 + 2.0 * margin) * kx,
+        ((y1 - y0 + 1) as f32 + 2.0 * margin) * ky,
+    );
+    st.to_device(dest.intersect(r1), scroll).map(Some)
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    use rabbithole_gfx::Image;
+
+    fn list(image: Image) -> DisplayList {
+        let mut l = DisplayList::default();
+        l.items.push(DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 100.0, 100.0), color: rabbithole_gfx::Color::WHITE, radius: 0.0 });
+        l.items.push(DisplayItem::Image { rect: Rect::new(10.0, 20.0, 40.0, 20.0), src: Rect::new(0.0, 0.0, 80.0, 40.0), image: Arc::new(image), opacity: 1.0, pixelated: false });
+        l.items.push(DisplayItem::Rect { rect: Rect::new(0.0, 90.0, 100.0, 10.0), color: rabbithole_gfx::Color::WHITE, radius: 0.0 });
+        l
+    }
+
+    fn picture(changed: Option<(usize, usize, usize, usize)>) -> Image {
+        let mut px = vec![200u8; 80 * 40 * 4];
+        if let Some((x0, y0, x1, y1)) = changed {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    px[(y * 80 + x) * 4] = 7;
+                }
+            }
+        }
+        Image::new(80, 40, px)
+    }
+
+    #[test]
+    fn a_replaced_picture_damages_only_the_pixels_that_changed() {
+        let old = list(picture(None));
+        let new = list(picture(Some((40, 10, 60, 30))));
+        let d = damage(&old, &new, (0.0, 0.0)).expect("bounded");
+        assert_eq!(d.len(), 1);
+        // Source pixels 40..60 x 10..30 are drawn at half size from (10, 20).
+        let r = d[0];
+        assert!(r.x <= 30.0 && r.right() >= 40.0 && r.y <= 25.0 && r.bottom() >= 35.0, "{r:?}");
+        assert!(r.w < 25.0 && r.h < 17.0, "tighter than the whole picture: {r:?}");
+        // Identical pixels in a new image: nothing to repaint.
+        assert_eq!(damage(&old, &list(picture(None)), (0.0, 0.0)).unwrap(), Vec::<Rect>::new());
+    }
 }

@@ -290,11 +290,11 @@ pub struct ChildFrame {
     /// the document is only there for scripts, never painted or hit.
     script_only: bool,
     /// The child changed: [`Engine::paint_frames`] must look at it.
-    dirty: bool,
+    pub(crate) dirty: bool,
     /// The child changed since `image` was painted (it is painted again
     /// when the page is presented).
     unpainted: bool,
-    image: Option<Arc<Image>>,
+    pub(crate) image: Option<Arc<Image>>,
     /// The child painted at device scale 1, kept to repaint only what
     /// changed (like the top-level page) instead of everything.
     canvas: Option<Canvas>,
@@ -977,12 +977,23 @@ impl Engine {
         }
     }
 
+    /// Whether `node` owns a child frame (an `<iframe>`, `<frame>`, ...).
+    pub fn is_frame_owner(page: &Page, node: NodeId) -> bool {
+        Self::child_index(page, node).is_some()
+    }
+
     fn child_index(page: &Page, node: NodeId) -> Option<usize> {
         page.frames.children.iter().position(|c| c.node == node)
     }
 }
 
 impl Page {
+    /// Whether the video of a child frame (nested ones included) has a
+    /// picture the page has not painted yet.
+    pub fn frames_video_pending(&self) -> bool {
+        self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.incr.video_frame_pending || p.frames_video_pending()))
+    }
+
     /// The child owning the press can hold capture outside its viewport.
     pub(crate) fn captured_pointer_frame(&self) -> Option<NodeId> {
         let node = self.pointer.frame_press?;
@@ -1579,13 +1590,12 @@ impl Engine {
             page.incr.frame_rasters += 1;
             let natural = attr_size(&page.doc, c.node);
             let natural = (natural.0.round() as u32, natural.1.round() as u32);
-            let raster = if self.device_pixel_ratio.max(1.0) == 1.0 {
-                self.render_frame_damage(child, c.size, &mut c.canvas, c.image.as_deref(), natural)
-            } else {
-                c.canvas = None;
-                self.present(child);
-                Some(self.render_frame(child, &child.display_list, c.size))
-            };
+            let raster = self.render_frame_damage(child, c.size, &mut c.canvas, c.image.as_deref(), natural);
+            // A new video picture in the frame is a video update of this
+            // page too (paint statistics, video-only damage).
+            if std::mem::take(&mut child.incr.video_frame_pending) {
+                page.incr.video_frame_pending = true;
+            }
             // Nothing changed since the last raster.
             let Some(raster) = raster else { continue };
             let mut raster = raster.with_natural_size(natural.0, natural.1);
@@ -1637,14 +1647,15 @@ impl Engine {
         }
     }
 
-    /// [`Engine::render_frame`] at device scale 1 into the frame's kept
+    /// [`Engine::render_frame`] into the frame's kept
     /// canvas, repainting only the regions whose display items changed
     /// since the last paint (the same pixels as a full repaint). `old`,
     /// the previous raster, gives the pixels outside those regions; None
     /// when nothing changed and `old` can stay.
     fn render_frame_damage(&self, child: &mut Page, size: (f32, f32), kept: &mut Option<Canvas>, old: Option<&Image>, natural: (u32, u32)) -> Option<Image> {
-        let pw = size.0.ceil().clamp(1.0, MAX_RASTER) as u32;
-        let ph = size.1.ceil().clamp(1.0, MAX_RASTER) as u32;
+        let scale = self.device_pixel_ratio.max(1.0);
+        let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
+        let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let mut fresh = false;
         if kept.as_ref().is_none_or(|c| c.width != pw || c.height != ph) {
             *kept = Some(Canvas::new(pw, ph));
@@ -1652,7 +1663,7 @@ impl Engine {
             fresh = true;
         }
         let canvas = kept.as_mut().expect("kept frame canvas");
-        let damage = self.render_damage(child, canvas);
+        let damage = self.render_damage_scaled(child, canvas, scale);
         // The previous raster holds this canvas' pixels before the repaint.
         let old = old.filter(|o| !fresh && o.width == pw && o.height == ph && o.anim.is_none() && o.vector.is_none());
         let Some(old) = old else { return Some(Image::new(pw, ph, canvas.to_rgba8())) };
@@ -1684,7 +1695,7 @@ impl Engine {
 
     /// Paint a child page's display list `list` at its scroll position
     /// into an image of the frame's size (device pixels).
-    fn render_frame(&self, child: &Page, list: &rabbithole_layout::DisplayList, size: (f32, f32)) -> Image {
+    pub(crate) fn render_frame(&self, child: &Page, list: &rabbithole_layout::DisplayList, size: (f32, f32)) -> Image {
         let scale = self.device_pixel_ratio.max(1.0);
         let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;

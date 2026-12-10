@@ -1168,7 +1168,7 @@ impl Engine {
         page.incr.painted_dl = None;
         page.incr.canvas = CanvasSync::Current(new);
         let damage: Vec<Rect> = damage.into_iter().map(|r| r.intersect(&full)).filter(|r| !r.is_empty()).collect();
-        self.repaint_regions(page, canvas, &damage);
+        self.repaint_regions(page, canvas, &damage, 1.0);
         damage
     }
 
@@ -1178,14 +1178,24 @@ impl Engine {
     /// call (or after a scroll not done through `render_scrolled`) paints
     /// everything. Returns the repainted device rectangles.
     pub fn render_damage(&self, page: &mut Page, canvas: &mut rabbithole_gfx::Canvas) -> Vec<rabbithole_gfx::Rect> {
+        self.render_damage_scaled(page, canvas, 1.0)
+    }
+
+    /// [`Engine::render_damage`] for a canvas holding the page magnified by
+    /// `scale`: the display list damage (CSS px) is repainted as whole device
+    /// pixels, the same pixels as [`Engine::render_scaled`]. Returns the
+    /// repainted device rectangles.
+    pub fn render_damage_scaled(&self, page: &mut Page, canvas: &mut rabbithole_gfx::Canvas, scale: f32) -> Vec<rabbithole_gfx::Rect> {
         use rabbithole_gfx::Rect;
         self.present(page);
         let scroll = page.page_scroll;
         let full = Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32);
+        let css_full = Rect::new(0.0, 0.0, canvas.width as f32 / scale, canvas.height as f32 / scale);
         let damage = match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
             (CanvasSync::Current(s), _) if s == scroll => Vec::new(),
             (CanvasSync::Stale(s), Some(prev)) if s == scroll => match rabbithole_layout::display_list_damage(prev, &page.display_list, scroll) {
-                Some(d) => d.into_iter().map(|r| r.intersect(&full)).filter(|r| !r.is_empty()).collect(),
+                Some(d) => d.into_iter().map(|r| r.intersect(&css_full)).filter(|r| !r.is_empty())
+                    .map(|r| Rect::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale)).collect(),
                 None => vec![full],
             },
             _ => vec![full],
@@ -1193,9 +1203,9 @@ impl Engine {
         page.incr.painted_dl = None;
         page.incr.canvas = CanvasSync::Current(scroll);
         if damage.len() == 1 && damage[0] == full {
-            self.render(page, canvas, scroll.0, scroll.1);
+            self.render_scaled(page, canvas, scroll.0, scroll.1, scale);
         } else {
-            self.repaint_regions(page, canvas, &damage);
+            self.repaint_regions(page, canvas, &damage, scale);
         }
         damage
     }
@@ -1225,16 +1235,17 @@ impl Engine {
         page.incr.canvas = CanvasSync::Current(origin);
     }
 
-    fn repaint_regions(&self, page: &Page, canvas: &mut rabbithole_gfx::Canvas, damage: &[rabbithole_gfx::Rect]) {
+    fn repaint_regions(&self, page: &Page, canvas: &mut rabbithole_gfx::Canvas, damage: &[rabbithole_gfx::Rect], scale: f32) {
         use rabbithole_gfx::Rect;
         let scroll = page.page_scroll;
         let damage = rabbithole_layout::merge_damage(damage.to_vec());
         // Mostly everything: one full pass is cheaper than several clipped.
         let area: f32 = damage.iter().map(|r| r.w * r.h).sum();
         if area > 0.6 * canvas.width as f32 * canvas.height as f32 {
-            self.render(page, canvas, scroll.0, scroll.1);
+            self.render_scaled(page, canvas, scroll.0, scroll.1, scale);
             return;
         }
+        let scaled = (scale - 1.0).abs() > 1e-3;
         for r in &damage {
             // Snap to whole pixels so the repaint covers what it clips.
             let r = Rect::new(r.x.floor(), r.y.floor(), (r.right().ceil() - r.x.floor()).max(0.0), (r.bottom().ceil() - r.y.floor()).max(0.0));
@@ -1244,7 +1255,14 @@ impl Engine {
                 canvas.fill_rect(r, page.background);
             }
             canvas.pop_clip();
-            rabbithole_layout::paint_region(&page.display_list, canvas, &page.fonts, scroll.0, scroll.1, r);
+            if scaled {
+                canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+                let css = Rect::new(r.x / scale, r.y / scale, r.w / scale, r.h / scale);
+                rabbithole_layout::paint_region(&page.display_list, canvas, &page.fonts, scroll.0, scroll.1, css);
+                canvas.pop_transform();
+            } else {
+                rabbithole_layout::paint_region(&page.display_list, canvas, &page.fonts, scroll.0, scroll.1, r);
+            }
         }
     }
 }

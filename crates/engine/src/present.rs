@@ -341,6 +341,23 @@ impl Engine {
         }
     }
 
+    /// Test support for embedders: give the video `id` of `page` (of its
+    /// first frame when `in_frame`) a picture from a player that never
+    /// produces one, as a decoder would.
+    #[doc(hidden)]
+    pub fn feed_test_video(&self, page: &mut Page, in_frame: bool, id: &str, phase: u8) {
+        let target: &mut Page = if in_frame {
+            match page.frames.children.first_mut() {
+                Some(c) => { c.dirty = true; match c.page.as_deref_mut() { Some(p) => p, None => return } }
+                None => return,
+            }
+        } else { page };
+        let Some(node) = target.doc.element_by_id(id) else { return };
+        target.track_video(node, rabbithole_script::VideoReader::detached());
+        let rgba = (0..64 * 36u32).flat_map(|i| [(i as u8).wrapping_mul(3) ^ phase, (i >> 3) as u8, phase, 255]).collect();
+        self.replace_video_frame(target, node, 64, 36, rgba);
+    }
+
     /// Bring everything painting `page` reads up to date: layout, the
     /// display list, inline SVG rasters and the rasters of child frames
     /// changed since they were last painted (recursively). Embedders call
@@ -816,5 +833,88 @@ mod video_tests {
         assert!(page.has_video_resync());
         assert_eq!(page.video_planes_in_raster(view(), 1.0, 0.0).len(), 1);
         assert!(!page.has_video_resync(), "a video that stays layered needs no refresh");
+    }
+
+    /// A frame raster repainted by damage (the video rectangle) holds the
+    /// pixels of a full repaint at fractional device scales too.
+    #[test]
+    fn frame_raster_by_damage_matches_a_full_repaint_at_any_scale() {
+        for scale in [1.0f32, 2.0, 2.75] {
+            let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "<p>Text</p>", "<p>after</p>");
+            let (engine, mut page) = frame_scene(&html, scale, 1, 0, NOTHING);
+            let node = child_at(&mut page, 1).doc.element_by_id("v").unwrap();
+            for phase in [37u8, 219, 91] {
+                engine.replace_video_frame(child_at(&mut page, 1), node, 8, 6, picture(phase));
+                page.frames.children[0].dirty = true;
+                let rasters = page.incr.frame_rasters;
+                engine.sync_dirty_frames(&mut page);
+                engine.present(&mut page);
+                assert_eq!(page.incr.frame_rasters, rasters + 1, "the frame was repainted (scale {scale})");
+                let c = &page.frames.children[0];
+                let image = c.image.clone().expect("frame raster");
+                let child = c.page.as_deref().unwrap();
+                let full = engine.render_frame(child, &child.display_list, c.size);
+                assert_eq!((image.width, image.height), (full.width, full.height), "scale {scale}");
+                assert!(image.rgba == full.rgba, "damage raster differs from a full repaint at scale {scale}, phase {phase}");
+            }
+        }
+    }
+
+    /// Per-stage cost of one picture of a video in an iframe at a phone's
+    /// device scale: the copy into the frame's page, the frame raster, the
+    /// parent's display list and its damage repaint.
+    /// `cargo test --release -p rabbithole-engine --lib frame_video_stage_costs -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn frame_video_stage_costs() {
+        let scale: f32 = std::env::var("RH_BENCH_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(2.75);
+        let child = "<style>*{margin:0}body{background:#fff;font:14px sans-serif}video{display:block;margin:6px 0 0 20px;width:240px;height:135px}h3{padding:4px 20px}</style><h3>Clip title</h3><video id=v></video><p style='padding:4px 20px'>0:12 / 0:30 more text under the player</p>";
+        let html = format!("<style>*{{margin:0}}iframe{{display:block;border:0;width:360px;height:220px;margin:40px 0 0 26px}}</style><p>Post text above the embed</p><iframe srcdoc=\"{}\"></iframe><p>More text below</p>", escape(child));
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.set_device_pixel_ratio(scale);
+        let vp = crate::Viewport { width: 412.0, height: 800.0 };
+        let mut page = engine.load_html(&html, rabbithole_net::Url::parse("https://example.test/").unwrap(), vp);
+        for _ in 0..100 {
+            engine.tick(&mut page);
+            if page.frames.children.first().and_then(|c| c.page.as_deref()).is_some_and(|p| p.doc.element_by_id("v").is_some()) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let node = child_at(&mut page, 1).doc.element_by_id("v").expect("video");
+        child_at(&mut page, 1).track_video(node, rabbithole_script::VideoReader::detached());
+        let (w, h) = (640u32, 360u32);
+        let pic = |phase: u32| -> Vec<u8> { (0..w * h).flat_map(|i| [(i.wrapping_mul(7) ^ phase) as u8, (i >> 3) as u8, phase as u8, 255]).collect() };
+        engine.replace_video_frame(child_at(&mut page, 1), node, w, h, pic(0));
+        let mut canvas = rabbithole_gfx::Canvas::new((412.0 * scale) as u32, (800.0 * scale) as u32);
+        for _ in 0..3 { engine.sync_dirty_frames(&mut page); page.frames.children[0].dirty = true; engine.present(&mut page); }
+        engine.mark_painted(&mut page, (0.0, 0.0));
+        let mut t = [0f64; 5];
+        let n = 60u32;
+        let mut area = 0f64;
+        for i in 1..=n {
+            let a = std::time::Instant::now();
+            let rgba = pic(i);
+            engine.replace_video_frame(child_at(&mut page, 1), node, w, h, rgba);
+            let b = std::time::Instant::now();
+            page.frames.children[0].dirty = true;
+            engine.sync_dirty_frames(&mut page);
+            engine.paint_frames(&mut page);
+            let c = std::time::Instant::now();
+            engine.present(&mut page);
+            let d = std::time::Instant::now();
+            let damage = engine.paint_damage_since(&mut page, (0.0, 0.0));
+            let regions: Vec<Rect> = match damage { Some(d) => d.iter().map(|r| Rect::new((r.x * scale).floor(), (r.y * scale).floor(), (r.w * scale).ceil() + 1.0, (r.h * scale).ceil() + 1.0)).collect(), None => vec![Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32)] };
+            area += regions.iter().map(|r| (r.w * r.h) as f64).sum::<f64>();
+            canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+            for r in &regions {
+                rabbithole_layout::paint::paint_items_region(&page.display_list.items, &mut canvas, &page.fonts, 0.0, 0.0, Rect::new(r.x / scale, r.y / scale, r.w / scale, r.h / scale), (0.0, 0.0));
+            }
+            canvas.pop_transform();
+            engine.mark_painted(&mut page, (0.0, 0.0));
+            let e = std::time::Instant::now();
+            for (k, (x, y)) in [(a, b), (b, c), (c, d), (d, e)].iter().enumerate() { t[k] += (*y - *x).as_secs_f64() * 1000.0; }
+            t[4] += (e - a).as_secs_f64() * 1000.0;
+        }
+        let m = |v: f64| v / n as f64;
+        eprintln!("scale {scale}: copy {:.2} ms, frame sync {:.2} ms, present (frame raster + parent list) {:.2} ms, parent damage+paint {:.2} ms (avg area {:.0} px), total {:.2} ms/frame => {:.1} frames/s", m(t[0]), m(t[1]), m(t[2]), m(t[3]), area / n as f64, m(t[4]), 1000.0 / m(t[4]));
     }
 }
