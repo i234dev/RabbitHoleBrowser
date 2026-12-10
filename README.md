@@ -143,7 +143,7 @@ their own threads.
 | 1. Engines and web compatibility | HTML, CSS, layout, JS, Wasm, web APIs | Mostly done | Conformance suites at the levels below and the smoke-site list usable; remaining work is long-tail |
 | 2. Usability | Android app and mobile UI, memory use, media, ad blocking | In progress for 0.2.65 | Daily browsing of the smoke sites on both test phones without crashes or memory kills; ad blocking on by default |
 | 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
-| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Not started | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
+| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Experimental on Linux and macOS, off by default (`RH_MULTIPROCESS=1`); Windows and Android not started | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
 | 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Not started | Measured Speedometer speedups over the baseline JIT, plus hardening |
 | 6. Embeddable engine | Public API of the engine | Not started | A stable Rust API to embed the engine in other applications |
 
@@ -155,11 +155,11 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 | Measure | Result | Date and revision | Corpus and conditions |
 |---|---|---|---|
 | test262 | 99.99 % (46,060 / 46,064 run) | 2026-11-30, 0.2.57 candidate `5ab2d9b4` | Corpus `2e58f87`, profile ci, 8 workers, interpreter and forced JIT. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
-| WPT testharness | 94.6 % of subtests (2,049,634 / 2,167,309; 38,242 pages) | 2026-12-06, 0.2.64 candidate `16687e91` | WPT `831baf28`, native manifest, wptserve-only variants excluded, i7-12700H under WSL2. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-2026-12-06-v0.2.64.md) |
+| WPT testharness | 94.6 % of subtests (2,049,634 / 2,167,309; 38,242 pages) | 2026-12-06, 0.2.64 candidate `16687e91` | WPT `831baf28`, native manifest, wptserve-only variants excluded, i7-12700H under WSL2. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-2026-12-06-v0.2.64.md). 0.2.65 against 0.2.64 on a MacBook Air M5 (macOS, 10 December): 2,049,734 vs 2,049,740 subtests, losses explained. [Record](docs/benchmarks/wpt-2026-12-10-v0.2.65.md) |
 | WPT CSS reftests | 87.0 % (17,066 / 19,627) | 2026-11-30, `5ab2d9b4` | WPT `831baf28`, 8 workers, automatic mouse actions. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-11-30, `5ab2d9b4` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebGL Khronos conformance | `conformance` 80,708 / 80,881 subtests; `conformance2` 256,925 / 257,004; 1,696 of 1,891 pages without failures, 97 pages not finishing in 30 s | 2026-12-03, 0.2.61 `83d3dfa1` | KhronosGroup/WebGL `39443210`, deqp excluded, MacBook Air M5. Subtest counts are not conformance; Three.js compatibility is not established. [Record](docs/webgl.md#conformance-record) |
-| Speedometer 3.1 | Median geometric mean 75.93 ms for 0.2.64 (`3b6c760e`) vs 75.92 ms for 0.2.63; pair ratio 1.0001 (9 of 18 pairs faster) | 2026-12-06 | Corpus `1386415be8fe`, MacBook Air M5 on AC power, headless `shot` build, native JIT. Release-to-release comparison only; no same-machine comparison with other browsers has been measured. [Record](docs/benchmarks/speedometer-2026-12-06-v0.2.64.md) |
+| Speedometer 3.1 | Median geometric mean 73.8 ms for the 0.2.65 candidate (`29313cfb`) vs 75.9 ms for 0.2.64; pair ratio 1.0282 (20 of 20 pairs faster) | 2026-12-10 | Corpus `1386415be8fe`, MacBook Air M5 on AC power, headless `shot` build, native JIT. Release-to-release comparison only; no same-machine comparison with other browsers has been measured. [Record](docs/benchmarks/speedometer-2026-12-10-v0.2.65.md) |
 | Acid2 and Acid3 | Acid2: 0 pixels different from the reference; Acid3: 100 / 100 | 2026-11-29, 0.2.56 candidate `51dc6a1c` | Both JIT modes. [Record](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | html5lib tree construction; WHATWG URL | 1,945 / 1,945; 899 / 899 (+ 278 / 278 setters) | 2026-11-30, `5ab2d9b4`; 2026-11-29, `51dc6a1c` | WPT `831baf28`, profile ci. [html5lib](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) · [URL](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 
@@ -185,7 +185,8 @@ committed records.
 - No H.264 decoding on Linux. HE-AAC plays as its AAC-LC core (no SBR/PS)
   on every platform.
 - Memory use on heavy pages is high; reducing it is part of the current phase,
-  especially on Android.
+  especially on Android. On a 4 GB phone with more than a hundred tabs, a
+  heavy page can stay blank for minutes while the app is short of memory.
 - Complex sign-in flows (for example Google Account) have layout and
   interaction gaps.
 - WebRTC: data channels only, with no camera, microphone or media tracks.

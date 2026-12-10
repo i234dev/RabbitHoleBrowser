@@ -474,9 +474,10 @@ The browser runs the real `Fetcher::run` with:
   documented gap);
 - cookies attached and stored in the browser only; `document.cookie` answers
   only for the renderer's sites, without `HttpOnly` cookies;
-- CORS and CORB-like checks in the browser: no-cors responses of types a page
-  cannot use (JSON, HTML, XML to a cross-site no-cors request) are emptied
-  before they reach the renderer.
+- CORS checks in the browser. Planned, not implemented yet: CORB-like checks
+  that empty no-cors responses of types a page cannot use (JSON, HTML, XML to
+  a cross-site no-cors request) before they reach the renderer; today such
+  opaque bodies reach the renderer.
 
 WebSocket (`crates/net/src/websocket.rs`, which calls `transport::connect`
 itself) and EventSource are brokered the same way as streams. `file:` URLs

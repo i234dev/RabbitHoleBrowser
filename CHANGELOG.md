@@ -6,6 +6,47 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.65
+
+Version 0.2.65 adds an experimental multiprocess and sandbox mode on Linux and
+macOS, off by default and enabled with `RH_MULTIPROCESS=1`. Tabs run in
+renderer processes keyed by site (up to 12, `RH_RENDERER_LIMIT`); each
+renderer enters an operating system sandbox (seccomp-bpf and Landlock on
+Linux, Seatbelt on macOS) and reaches the network, cookies, storage, files,
+video and audio only through the browser process under a strict per-site
+policy. Cross-site iframes still run in their parent's renderer and get no
+cookies or storage there, no CORB-like filtering is applied yet, WebRTC is
+unavailable in that mode, and Windows and Android still run content in
+threads. See [docs/multiprocess.md](docs/multiprocess.md).
+
+The browser gains an EasyList-syntax ad and tracker blocker (EasyList and
+EasyPrivacy bundled, a per-site switch and updatable lists), a reader view
+(`about:reader`, F9) and an "Open in default browser" command. Every video is
+composited as its own layer; H.264 is decoded by the system on Android and
+macOS. The Android app gains a mobile layout, the system fonts, an
+application icon, link forwarding, public downloads with share and open-with,
+home screen shortcuts, background tab discarding and a smaller JavaScript
+heap, a sliced teardown of the previous page, crash reports with the system
+exit reasons, a fix for the thread-local key exhaustion that aborted some
+phones, and touch scrolling that passes from iframes to the page. WebGL 1
+exposes `WEBGL_draw_buffers`. The boolean media features `(hover)`,
+`(any-hover)`, `(pointer)` and `(any-pointer)` now match their values, and
+only image inputs map their `width` and `height` attributes.
+
+Known regressions: `MediaSource.isTypeSupported` reports VP8, VP9 and AV1 as
+unsupported where H.264 decodes natively (now including macOS), which fails
+WebM-based media-source tests; and `getComputedStyle` of the `::before` of an
+`appearance: none` checkbox or radio no longer matches its child box. On a
+4 GB phone with more than a hundred tabs, a heavy page can stay blank for
+minutes while the app is short of memory.
+
+Speedometer 3.1 on a MacBook Air M5 on 10 December measured the candidate
+`29313cfb` against 0.2.64 at a median pair ratio of 1.0282 (20 of 20 pairs
+faster). The full WPT testharness run of both versions on the same Mac passed
+2,049,734 and 2,049,740 subtests of about 2,167,000; the losses are
+explained, and two of them are fixed in the release.
+[Speedometer](docs/benchmarks/speedometer-2026-12-10-v0.2.65.md) · [WPT](docs/benchmarks/wpt-2026-12-10-v0.2.65.md)
+
 ## Notes current at 0.2.64
 
 RabbitHole is young but already runs real, heavy sites: Google search,
