@@ -44,15 +44,40 @@ pub enum Counter {
     Shown,
     /// Pictures a player skipped because a newer one was already due.
     LateDrops,
+    /// Pictures the decoders returned (every platform decoder, per picture).
+    Decoded,
+    /// Decoded pictures thrown away because they precede a seek target.
+    SkippedBeforeSeek,
+    /// Decoded pictures thrown away from the queue by a seek or restart.
+    Flushed,
+    /// Pictures replaced on a player's output before anything read them.
+    Overwritten,
+    /// Gaps between consecutive shown pictures of a player (count).
+    PtsGaps,
+    /// Sum of those gaps in the media timeline, microseconds.
+    PtsGapUs,
+    /// Output buffers a platform decoder produced but could not convert.
+    Unconverted,
+    /// Window redraws requested by a new picture (`VideoReady`).
+    RedrawsVideo,
+    /// Window redraws requested by a new page frame.
+    RedrawsFrame,
+    /// Window redraws requested by the event loop's timed wake-ups.
+    RedrawsTimer,
 }
 
-const COUNTERS: usize = 16;
+const COUNTERS: usize = 26;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static VALUES: [AtomicU64; COUNTERS] = [ZERO; COUNTERS];
 
 pub fn add(counter: Counter, n: u64) {
     VALUES[counter as usize].fetch_add(n, Relaxed);
+}
+
+/// The running total of a counter (for tests and diagnostics).
+pub fn total(counter: Counter) -> u64 {
+    VALUES[counter as usize].load(Relaxed)
 }
 
 /// Adds the time since its creation to a counter when dropped.
@@ -148,7 +173,7 @@ pub fn summary(period: Duration) -> Option<String> {
         return None;
     }
     let d = |c: Counter| values[c as usize].saturating_sub(prev.values[c as usize]);
-    let moved = d(Counter::Handoffs) > 0 || d(Counter::VideoLayers) > 0 || d(Counter::Shown) > 0;
+    let moved = d(Counter::Handoffs) > 0 || d(Counter::VideoLayers) > 0 || d(Counter::Shown) > 0 || d(Counter::Decoded) > 0;
     let mut line = format_line(secs, &d);
     let rejects = take_rejects();
     if !rejects.is_empty() {
@@ -165,13 +190,28 @@ pub fn summary(period: Duration) -> Option<String> {
     }
 }
 
+/// The picture rate of the content: shown pictures per second of media time
+/// between them ("?" before two pictures were shown).
+fn content_fps(gaps: u64, gap_us: u64) -> String {
+    if gaps == 0 || gap_us == 0 {
+        return "?".to_string();
+    }
+    format!("{:.1}", gaps as f64 * 1e6 / gap_us as f64)
+}
+
 fn format_line(secs: f64, d: &dyn Fn(Counter) -> u64) -> String {
     let per = |c: Counter| d(c) as f64 / secs;
     let avg_ms = |ns: Counter, n: Counter| d(ns) as f64 / d(n).max(1) as f64 / 1e6;
     format!(
-        "players shown {:.1}/s late-dropped {:.1}/s | page handoffs {:.1}/s (copied {:.1}/s, {:.2} ms each, {:.1} MB/s) paints {:.1}/s ({:.2} ms) | wakes {:.1}/s sent {:.1}/s | window redraws {:.1}/s compose {:.2} ms (video layer {:.2} ms x{:.1}/s) copy {:.2} ms present {:.2} ms",
+        "decoded {:.1}/s, content {} fps | players shown {:.1}/s late-dropped {:.1}/s (seek-skipped {:.1}/s, flushed {:.1}/s, overwritten unread {:.1}/s, unconvertible {:.1}/s) | page handoffs {:.1}/s (copied {:.1}/s, {:.2} ms each, {:.1} MB/s) paints {:.1}/s ({:.2} ms) | wakes {:.1}/s sent {:.1}/s | window redraws {:.1}/s (from pictures {:.1}/s, page frames {:.1}/s, timer {:.1}/s, other {:.1}/s) compose {:.2} ms (video layer {:.2} ms x{:.1}/s) copy {:.2} ms present {:.2} ms",
+        per(Counter::Decoded),
+        content_fps(d(Counter::PtsGaps), d(Counter::PtsGapUs)),
         per(Counter::Shown),
         per(Counter::LateDrops),
+        per(Counter::SkippedBeforeSeek),
+        per(Counter::Flushed),
+        per(Counter::Overwritten),
+        per(Counter::Unconverted),
         per(Counter::Handoffs),
         per(Counter::HandoffCopies),
         avg_ms(Counter::HandoffNs, Counter::HandoffCopies),
@@ -181,6 +221,10 @@ fn format_line(secs: f64, d: &dyn Fn(Counter) -> u64) -> String {
         per(Counter::Wakes),
         per(Counter::WakesSent),
         per(Counter::Redraws),
+        per(Counter::RedrawsVideo),
+        per(Counter::RedrawsFrame),
+        per(Counter::RedrawsTimer),
+        (d(Counter::Redraws) as f64 - (d(Counter::RedrawsVideo) + d(Counter::RedrawsFrame) + d(Counter::RedrawsTimer)) as f64).max(0.0) / secs,
         avg_ms(Counter::ComposeNs, Counter::Redraws),
         avg_ms(Counter::VideoLayerNs, Counter::VideoLayers),
         per(Counter::VideoLayers),
@@ -245,7 +289,24 @@ mod tests {
         };
         let line = format_line(2.0, &d);
         assert!(line.contains("handoffs 30.0/s (copied 30.0/s, 2.00 ms each"), "{line}");
-        assert!(line.contains("window redraws 10.0/s compose 10.00 ms"), "{line}");
+        assert!(line.contains("window redraws 10.0/s (from pictures 0.0/s, page frames 0.0/s, timer 0.0/s, other 10.0/s) compose 10.00 ms"), "{line}");
+    }
+
+    #[test]
+    fn content_rate_and_discards_are_reported() {
+        assert_eq!(content_fps(0, 0), "?");
+        // 15 gaps of 1/15 s: a 15 fps picture sequence.
+        assert_eq!(content_fps(15, 1_000_000), "15.0");
+        let d = |c: Counter| match c {
+            Counter::Decoded => 300,
+            Counter::Shown => 160,
+            Counter::SkippedBeforeSeek => 90,
+            Counter::Flushed => 30,
+            Counter::Overwritten => 20,
+            _ => 0,
+        };
+        let line = format_line(10.0, &d);
+        assert!(line.starts_with("decoded 30.0/s, content ? fps | players shown 16.0/s late-dropped 0.0/s (seek-skipped 9.0/s, flushed 3.0/s, overwritten unread 2.0/s, unconvertible 0.0/s)"), "{line}");
     }
 
     #[test]

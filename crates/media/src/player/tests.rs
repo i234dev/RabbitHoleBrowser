@@ -184,3 +184,38 @@ fn mse_h264_configuration_change_rebuilds_the_decoder() {
     // (The first configuration's 64x48 frames may be presented too briefly
     // to sample; the 66x42 High-profile frames prove the rebuild.)
 }
+
+#[test]
+fn every_decoded_picture_is_accounted_for() {
+    null_env();
+    if !crate::video::can_decode_video("h264") {
+        return;
+    }
+    let read = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let h = MseHandle::new();
+    let mut sb = SourceBufferState::new("video/mp4; codecs=\"avc1.42c00a\"").unwrap();
+    sb.append(&read("green-h264-frag.mp4")).unwrap();
+    {
+        let mut m = h.lock();
+        m.duration = sb.buffered().last().unwrap().1;
+        m.ended = true;
+        m.buffers.push(sb);
+    }
+    let p = Player::new(PlayerSource::Mse(h.clone()));
+    p.play();
+    let t0 = Instant::now();
+    let mut serial = 0;
+    while p.video_stats().0 == 0 {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", p.status());
+        if let Some((s, _)) = p.video_frame(serial) {
+            serial = s;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (shown, dropped) = p.video_stats();
+    // Counters are process-wide (other tests add to them): the decoders
+    // returned at least what this player shown and dropped.
+    use crate::perf::{total, Counter};
+    assert!(total(Counter::Decoded) >= shown + dropped, "decoded {} shown {shown} dropped {dropped}", total(Counter::Decoded));
+    assert!(total(Counter::Shown) >= shown);
+}

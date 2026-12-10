@@ -223,10 +223,19 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                     if r.intersect(&v.clip).is_empty() { continue; }
                     if svg.is_some() || filters.iter().any(|f| matches!(f, FilterOp::Url(_) | FilterOp::DropShadow { .. })) { fallback!("backdrop-svg", index); }
                     if !layers.is_empty() { fallback!("backdrop-in-layer", index); }
-                    // Only the video's rectangle is recomputed: the filter
-                    // must not read (or paint) what the page raster holds.
+                    // Only the video's rectangle is recomputed (the compositor
+                    // clips the filter to it); the page raster already holds
+                    // the filtered box everywhere else. A pixel-wise filter
+                    // gives the same pixels inside the video whatever the box
+                    // does outside it, so such a box may reach past the
+                    // picture (a control bar wider than a letterboxed video).
+                    // A blur reads, and spreads into, the pixels around each
+                    // one: outside the picture those depend on the new
+                    // picture too, which the layer cannot refresh, and the
+                    // box's own ink outside it is not kept.
                     let inside = |outer: Rect| r.x >= outer.x - 1e-3 && r.y >= outer.y - 1e-3 && r.right() <= outer.right() + 1e-3 && r.bottom() <= outer.bottom() + 1e-3;
-                    if !inside(v.clip) || !inside(clip) { fallback!("backdrop-beyond-video", index); }
+                    let spatial = filters.iter().any(|f| matches!(f, FilterOp::Blur(v) if *v != 0.0));
+                    if spatial && (!inside(v.clip) || !inside(clip)) { fallback!("backdrop-beyond-video", index); }
                     let base = video_depth.min(own_irregular.len());
                     if own_irregular[base..].iter().any(|&b| b) { fallback!("backdrop-clipped", index); }
                     if backdrops.len() >= MAX_VIDEO_BACKDROPS { fallback!("backdrop-many", index); }
@@ -2415,6 +2424,39 @@ mod video_plane_tests {
     }
 
     #[test]
+    fn pixelwise_backdrop_wider_than_the_picture_matches_a_repaint() {
+        use rabbithole_style::FilterOp;
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 120.0, 90.0);
+        let (old, next) = (pattern(0), pattern(219));
+        for scale in [1.0f32, 2.75] {
+            for (bar, filters) in [
+                // Wider than the picture (10..110) on both sides, and on one.
+                (Rect::new(0.0, 52.0, 120.0, 26.0), vec![FilterOp::Saturate(1.8), FilterOp::Brightness(0.7)]),
+                (Rect::new(40.0, 40.0, 80.0, 30.0), vec![FilterOp::Invert(0.8)]),
+                (Rect::new(0.0, 52.0, 120.0, 26.0), vec![FilterOp::Blur(0.0), FilterOp::Contrast(1.6)]),
+            ] {
+                let first = backdrop_scene(old.clone(), bar, filters.clone());
+                let mut actual = paint_scene(&first, &fonts, scale);
+                let plane = video_plane(&first, &old, viewport, scale, &fonts).expect("a wide pixel-wise backdrop keeps the layer");
+                assert_eq!(plane.backdrops().len(), 1);
+                let area = Rect::new(0.0, 0.0, actual.width as f32, actual.height as f32);
+                for image in [&next, &old, &next] {
+                    let expected = paint_scene(&backdrop_scene(image.clone(), bar, filters.clone()), &fonts, scale);
+                    assert!(plane.composite(&mut actual, image.pixels(), (72, 48), area, (0.0, 0.0), scale));
+                    let mut worst = 0;
+                    for (a, b) in actual.data.iter().zip(&expected.data) {
+                        for shift in [0, 8, 16] { worst = worst.max(((a >> shift) & 255u32).abs_diff((b >> shift) & 255)); }
+                    }
+                    assert!(worst <= 3, "scale {scale} bar {bar:?}: pixels differ by {worst}");
+                }
+                let unfiltered = paint_scene(&backdrop_scene(next.clone(), bar, Vec::new()), &fonts, scale);
+                assert_ne!(unfiltered.data, actual.data);
+            }
+        }
+    }
+
+    #[test]
     fn clips_and_transforms_before_a_backdrop_are_not_ink() {
         use rabbithole_style::FilterOp;
         let fonts = FontContext::new();
@@ -2497,9 +2539,12 @@ mod video_plane_tests {
         let mut apart = base.clone();
         apart.items.insert(2, DisplayItem::Rect { rect: Rect::new(40.0, 12.0, 8.0, 8.0), color: Color::rgba(255, 0, 0, 128), radius: 0.0 });
         assert_eq!(reason(&apart), None);
-        // A box reaching past the video.
+        // A blurred box reaching past the video.
         let wide = backdrop_scene(image.clone(), Rect::new(10.0, 52.0, 110.0, 26.0), vec![FilterOp::Blur(4.0)]);
         assert_eq!(reason(&wide), Some("backdrop-beyond-video"));
+        // A pixel-wise one may.
+        let wide = backdrop_scene(image.clone(), Rect::new(10.0, 52.0, 110.0, 26.0), vec![FilterOp::Saturate(1.8)]);
+        assert_eq!(reason(&wide), None);
         // A rotated one, and a scaled one.
         let mut rotated = base.clone();
         rotated.items.insert(2, DisplayItem::PushTransform([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));

@@ -2118,10 +2118,16 @@ impl App {
         }
         let active = idx == self.active;
         match msg {
-            FromContent::VideoReady => { if active { self.request_redraw(); } }
+            FromContent::VideoReady => {
+                if active {
+                    rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsVideo, 1);
+                    self.request_redraw();
+                }
+            }
             FromContent::Frame(frame) => {
                 if active {
                     self.stats.scroll.frame_arrived(frame.scroll.1);
+                    rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsFrame, 1);
                 }
                 self.tabs[idx].frame = Some(frame);
                 if active {
@@ -3148,6 +3154,7 @@ impl ApplicationHandler<UserEvent> for App {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.expire_toasts();
             self.tick_scroll();
+            rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsTimer, 1);
             self.request_redraw();
         }
     }
