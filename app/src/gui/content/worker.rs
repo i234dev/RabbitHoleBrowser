@@ -34,6 +34,61 @@ const OVERSCAN_AHEAD: f32 = 0.75;
 const OVERSCAN_BEHIND: f32 = 0.25;
 /// Repaint once less than this fraction of the ahead margin is left.
 const AHEAD_REPAINT_FRACTION: f32 = 0.5;
+/// A fast scroll grows the ahead margin up to this many viewport heights
+/// (the canvas then reaches 3.5 viewports instead of 2).
+const OVERSCAN_AHEAD_MAX: f32 = 2.25;
+/// Margin kept behind a fast scroll, in viewport heights.
+const OVERSCAN_BEHIND_FAST: f32 = 0.1;
+/// Faster than this many viewport heights per second counts as a fling.
+const FAST_SCROLL_VH_PER_S: f32 = 1.0;
+/// The ahead margin covers this many expected paint times of scrolling.
+const PAINT_SAFETY: f32 = 2.0;
+/// Expected paint time before any scroll paint was measured.
+const PAINT_EMA_START: f32 = 0.15;
+/// A velocity estimate older than this is zero.
+const VELOCITY_STALE: Duration = Duration::from_millis(250);
+
+/// Scroll velocity from successive scroll positions (CSS px per second,
+/// signed, exponentially smoothed over about 80 ms).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ScrollVelocity {
+    v: f32,
+    last: Option<(Instant, f32)>,
+}
+
+impl ScrollVelocity {
+    /// The page is at scroll position `y` at time `now`.
+    pub(crate) fn update(&mut self, now: Instant, y: f32) {
+        let Some((t, y0)) = self.last else {
+            self.last = Some((now, y));
+            return;
+        };
+        let dt = now.saturating_duration_since(t).as_secs_f32();
+        // Messages handled in one burst: let the displacement accumulate.
+        if dt < 0.004 {
+            return;
+        }
+        let a = dt / (dt + 0.08);
+        self.v += a * ((y - y0) / dt - self.v);
+        self.last = Some((now, y));
+    }
+
+    /// Speed (px/s, never negative); zero once the scroll has stopped.
+    pub(crate) fn speed(&self, now: Instant) -> f32 {
+        match self.last {
+            Some((t, _)) if now.saturating_duration_since(t) <= VELOCITY_STALE => self.v.abs(),
+            _ => 0.0,
+        }
+    }
+}
+
+/// Margin to paint ahead of a scroll, in viewport heights: what the scroll
+/// covers in `PAINT_SAFETY` paint times (`paint_s` seconds), between the
+/// resting scrolling margin and the fling maximum.
+pub(crate) fn ahead_margin(speed: f32, paint_s: f32, viewport_height: f32) -> f32 {
+    let reach = speed * paint_s.clamp(0.05, 1.5) * PAINT_SAFETY / viewport_height.max(1.0);
+    reach.clamp(OVERSCAN_AHEAD, OVERSCAN_AHEAD_MAX)
+}
 /// A scroll direction is trusted for this long after the last scroll.
 const SCROLL_DIR_TTL: Duration = Duration::from_millis(500);
 /// Load-time scripts run in slices of about this long; the frame is
@@ -290,6 +345,13 @@ struct Worker {
     /// and when it happened: the overscan is biased ahead of it.
     scroll_dir: i8,
     scroll_dir_at: Instant,
+    /// Scroll velocity and a moving average of the paint time (s) of paints
+    /// done while scrolling: they size the margin painted ahead.
+    velocity: ScrollVelocity,
+    paint_ema: f32,
+    /// The last canvas was larger than at rest (a fling): trimmed once the
+    /// scroll stops.
+    fast_canvas: bool,
     /// Tests: paint as before pixel reuse and directional overscan.
     legacy_scroll: bool,
     dirty: bool,
@@ -378,6 +440,9 @@ impl Worker {
             scroll_event_pending: false,
             scroll_dir: 0,
             scroll_dir_at: Instant::now(),
+            velocity: ScrollVelocity::default(),
+            paint_ema: PAINT_EMA_START,
+            fast_canvas: false,
             legacy_scroll: false,
             dirty: false,
             frame_seq: 0,
@@ -716,6 +781,11 @@ impl Worker {
             let left = SCROLL_EVENT_INTERVAL.saturating_sub(self.last_scroll_dispatch.elapsed()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
         }
+        if self.fast_canvas {
+            // Come back to trim the canvas once the scroll has stopped.
+            let left = (SCROLL_DIR_TTL.saturating_sub(self.scroll_dir_at.elapsed()) + Duration::from_millis(5)).as_secs_f64() * 1000.0;
+            wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
+        }
         wait.map(|ms| Duration::from_micros((ms * 1000.0) as u64))
     }
 
@@ -794,6 +864,10 @@ impl Worker {
         if self.load_phase == Some("Loading images") && !images_loading {
             self.load_phase = None;
             self.send(FromContent::Loading(None));
+        }
+        if self.fast_canvas && self.scroll_dir_at.elapsed() >= SCROLL_DIR_TTL {
+            // The fling is over: paint again at the resting size.
+            self.dirty = true;
         }
         if self.dirty && self.active {
             // "Update the rendering": observers see this frame's layout and
@@ -1553,6 +1627,7 @@ impl Worker {
         if y != self.scroll.1 {
             self.scroll_dir = if y > self.scroll.1 { 1 } else { -1 };
             self.scroll_dir_at = Instant::now();
+            self.velocity.update(self.scroll_dir_at, y);
         }
         self.scroll = (x, y);
         if let Some(page) = self.page.as_mut() {
@@ -1607,6 +1682,14 @@ impl Worker {
         }
     }
 
+    /// Margin to keep painted ahead of the scroll now, in viewport heights.
+    fn ahead_margin_now(&self) -> f32 {
+        if self.legacy_scroll || legacy_scroll_paint() {
+            return OVERSCAN_AHEAD;
+        }
+        ahead_margin(self.velocity.speed(Instant::now()), self.paint_ema, self.view.viewport.height)
+    }
+
     /// Does the last frame still show the viewport at the current scroll?
     fn needs_repaint_at_scroll(&self) -> bool {
         let Some(p) = &self.painted else { return true };
@@ -1617,9 +1700,10 @@ impl Worker {
         // Margin that must remain painted in each direction. Scrolling in a
         // direction asks for half of the ahead margin (so the next paint
         // starts early and is partial); nothing is asked behind.
+        let ahead = vh * self.ahead_margin_now() * AHEAD_REPAINT_FRACTION;
         let (top_slack, bottom_slack) = match self.scroll_dir {
-            1 => (0.0, vh * OVERSCAN_AHEAD * AHEAD_REPAINT_FRACTION),
-            -1 => (vh * OVERSCAN_AHEAD * AHEAD_REPAINT_FRACTION, 0.0),
+            1 => (0.0, ahead),
+            -1 => (ahead, 0.0),
             _ => (vh * OVERSCAN * 0.25, vh * OVERSCAN * 0.25),
         };
         let (top, bottom) = (self.scroll.1, self.scroll.1 + vh);
@@ -1710,17 +1794,24 @@ impl Worker {
         let content_h = page.content_height().max(vp.height);
         // More margin ahead of a scroll in progress than behind it.
         let dir = if self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL && !self.legacy_scroll && !legacy_scroll_paint() { self.scroll_dir } else { 0 };
+        // A fling gets a margin sized for the time a paint takes, and less
+        // behind it.
+        let speed = if dir != 0 { self.velocity.speed(Instant::now()) } else { 0.0 };
+        let fast = speed > FAST_SCROLL_VH_PER_S * vp.height;
+        let (behind, ahead) = (if fast { OVERSCAN_BEHIND_FAST } else { OVERSCAN_BEHIND }, ahead_margin(speed, self.paint_ema, vp.height));
         let (margin_top, margin_bottom) = match dir {
-            1 => (OVERSCAN_BEHIND, OVERSCAN_AHEAD),
-            -1 => (OVERSCAN_AHEAD, OVERSCAN_BEHIND),
+            1 => (behind, ahead),
+            -1 => (ahead, behind),
             _ => (OVERSCAN, OVERSCAN),
         };
+        self.fast_canvas = margin_top + margin_bottom > 2.0 * OVERSCAN + 1e-3;
         let (margin_top, margin_bottom) = (vp.height * margin_top, vp.height * margin_bottom);
         // The canvas origin sits on a whole device pixel, so moving it
         // shifts the old pixels exactly.
         let oy = ((sy - margin_top).max(0.0) * s).floor() / s;
         let bottom = (sy + vp.height + margin_bottom).min(content_h.max(sy + vp.height));
-        let max_h = self.view.height as f32 * (1.0 + 2.0 * OVERSCAN) + 2.0;
+        // Two viewports at rest; up to 3.5 during a fling.
+        let max_h = self.view.height as f32 * (1.0 + (margin_top + margin_bottom) / vp.height) + 2.0;
         let h = (((bottom - oy) * s).ceil()).clamp(1.0, max_h.min(16384.0)) as u32;
         let w = self.view.width.max(1);
         let origin = (sx, oy);
@@ -1781,22 +1872,31 @@ impl Worker {
         if let Some(c) = self.cache.take() {
             old_origin = Some(c.origin);
             let can_reuse = c.fixed_split == fixed_split && c.fixed_scroll == fixed_scroll && (fixed_scroll.is_none() || (video_update && c.origin == origin));
-            let compatible = can_reuse && s >= 1.0 && (c.scale - s).abs() < 1e-4 && c.canvas.width == w && c.canvas.height == h && c.origin.0 == origin.0;
+            let compatible = can_reuse && s >= 1.0 && (c.scale - s).abs() < 1e-4 && c.canvas.width == w && c.origin.0 == origin.0;
             let shift = (origin.1 - c.origin.1) * s;
             let dy = shift.round() as i64;
-            let exact = (shift - dy as f32).abs() < 0.01 && dy.unsigned_abs() < h as u64;
+            let old_h = c.canvas.height;
+            let exact = (shift - dy as f32).abs() < 0.01 && dy.unsigned_abs() < h.min(old_h) as u64;
             let old_damage_origin = c.fixed_scroll.unwrap_or(c.origin);
             let damage = if compatible && exact { self.engine.paint_damage_since(page, old_damage_origin) } else { None };
             let mut cv = c.canvas;
             match damage {
                 Some(damage) => {
-                    shift_rows(&mut cv, dy);
+                    if old_h == h {
+                        shift_rows(&mut cv, dy);
+                    } else {
+                        cv = reframe_rows(&cv, h, dy);
+                    }
                     // Damage (CSS px relative to the old origin) → device px now.
                     let mut regions: Vec<Rect> = damage.iter().map(|r| Rect::new(r.x * s, (r.y + old_damage_origin.1 - origin.1) * s, r.w * s, r.h * s)).collect();
-                    if dy > 0 {
-                        regions.push(Rect::new(0.0, (h as i64 - dy) as f32, w as f32, dy as f32));
-                    } else if dy < 0 {
-                        regions.push(Rect::new(0.0, 0.0, w as f32, (-dy) as f32));
+                    // Rows with no old pixels behind them: above (the page
+                    // scrolled up) and below (scrolled down, or a taller canvas).
+                    let (top, bottom) = ((-dy).clamp(0, h as i64), (old_h as i64 - dy).clamp(0, h as i64));
+                    if top > 0 {
+                        regions.push(Rect::new(0.0, 0.0, w as f32, top as f32));
+                    }
+                    if bottom < h as i64 {
+                        regions.push(Rect::new(0.0, bottom as f32, w as f32, (h as i64 - bottom) as f32));
                     }
                     let full = Rect::new(0.0, 0.0, w as f32, h as f32);
                     let regions: Vec<Rect> = rabbithole_engine::layout::merge_damage(regions)
@@ -1825,7 +1925,7 @@ impl Worker {
                         PARTIAL_PAINTS.fetch_add(1, Ordering::Relaxed);
                         update = Some((dy, regions));
                         partial = Some(cv);
-                    } else {
+                    } else if cv.height == h {
                         spare = Some(cv);
                     }
                 }
@@ -2017,6 +2117,9 @@ impl Worker {
             scroll_containers: Arc::new(containers),
         };
         self.paint_stats.nanos += paint_start.elapsed().as_nanos() as u64;
+        if dir != 0 {
+            self.paint_ema = 0.6 * self.paint_ema + 0.4 * paint_start.elapsed().as_secs_f32();
+        }
         #[cfg(test)]
         {
             let mut all = TEST_PAINT_STATS.lock().unwrap();
@@ -3181,6 +3284,18 @@ fn shift_rows(c: &mut Canvas, dy: i64) {
         let n = c.data.len() - d;
         c.data.copy_within(..n, d);
     }
+}
+
+/// A canvas of `h` rows holding the rows of `c` moved up by `dy` (down when
+/// negative); rows without a source are left blank (the caller paints them).
+fn reframe_rows(c: &Canvas, h: u32, dy: i64) -> Canvas {
+    let w = c.width as usize;
+    let mut out = Canvas::new(c.width, h);
+    let from = dy.max(0) as usize;
+    let to = (-dy).max(0) as usize;
+    let rows = (c.height as usize).saturating_sub(from).min((h as usize).saturating_sub(to));
+    out.data[to * w..(to + rows) * w].copy_from_slice(&c.data[from * w..(from + rows) * w]);
+    out
 }
 
 #[cfg(test)]

@@ -167,6 +167,106 @@ fn many_images_with_a_fixed_button() {
     run(704, "images", STEPS, true);
 }
 
+/// A fast scroll grows the painted canvas ahead of it, every frame still
+/// equals a fresh paint, and the canvas is back at the resting size (two
+/// viewports) once the scroll stops. `back`: the fling runs upwards.
+fn fling(tab: u64, kind: &str, back: bool) {
+    let html = page(kind);
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &html);
+    wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+    settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(300));
+    let (rsink, rrx) = self::sink();
+    let reference = spawn(tab + 1000, &rsink);
+    load(&reference, &html);
+    wait_for(&rrx, tab + 1000, Duration::from_secs(30), is_frame).expect("reference frame");
+    settle(&rrx, tab + 1000, Duration::from_millis(500), Duration::from_millis(300));
+    let rest_h = (VIEW.1 * 2 + 2) as u32;
+    let start = if back { 7000.0f32 } else { 0.0 };
+    if back {
+        h.send(ToContent::Scroll { x: 0.0, y: start });
+        settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(300));
+    }
+    // 200 px every 16 ms: twenty viewports per second.
+    let step = if back { -200.0f32 } else { 200.0 };
+    let mut y = start;
+    for _ in 0..30 {
+        y += step;
+        h.send(ToContent::Scroll { x: 0.0, y });
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let mut max_h = 0;
+    let mut last = None;
+    let mut wait = Duration::from_millis(1500);
+    while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, wait, is_frame) {
+        max_h = max_h.max(f.canvas.height);
+        last = Some(f);
+        wait = Duration::from_millis(1200);
+    }
+    let frame = last.expect("frames during and after the fling");
+    eprintln!("{kind}: fling to {y}: max canvas {max_h}, final canvas {} stats {:?}", frame.canvas.height, stats(tab));
+    assert!(max_h > rest_h as u32 + 20, "{kind}: the canvas grew during the fling ({max_h})");
+    assert!(max_h <= (VIEW.1 as f32 * 3.5) as u32 + 2, "{kind}: canvas within 3.5 viewports ({max_h})");
+    assert!(frame.canvas.height <= rest_h, "{kind}: canvas back at the resting size ({})", frame.canvas.height);
+    assert_eq!(frame.scroll.1, y);
+    let away = if back { 0.0 } else { frame.content.1 - VIEW.1 as f32 };
+    reference.send(ToContent::Scroll { x: 0.0, y: away });
+    settle(&rrx, tab + 1000, Duration::from_millis(400), Duration::from_millis(200));
+    reference.send(ToContent::Scroll { x: 0.0, y });
+    let fresh = settle(&rrx, tab + 1000, Duration::from_millis(400), Duration::from_millis(200)).expect("reference frame");
+    let bad = mismatches(&present(&frame, (0.0, y)), &present(&fresh, (0.0, y)));
+    assert_eq!(bad, 0, "{kind}: {bad} pixels differ from a fresh paint after the fling");
+}
+
+#[test]
+fn fling_down_with_fixed_button() {
+    fling(711, "images", false);
+}
+
+#[test]
+fn fling_up_with_sticky_and_fixed() {
+    fling(712, "sticky-and-fixed", true);
+}
+
+#[test]
+fn scroll_velocity_estimate() {
+    use super::super::worker::{ahead_margin, ScrollVelocity};
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    let mut v = ScrollVelocity::default();
+    assert_eq!(v.speed(ms(0)), 0.0);
+    // 16 px per 16 ms = 1000 px/s, up or down.
+    for i in 0..30u64 {
+        v.update(ms(16 * i), 16.0 * i as f32);
+    }
+    let s = v.speed(ms(16 * 29));
+    assert!((s - 1000.0).abs() < 60.0, "steady 1000 px/s, got {s}");
+    // Updates closer than 4 ms accumulate instead of inflating the estimate.
+    v.update(ms(16 * 29 + 1), 16.0 * 29.0 + 1.0);
+    assert!((v.speed(ms(16 * 29 + 1)) - s).abs() < 1.0);
+    // Scrolling the other way keeps a positive speed.
+    let mut up = ScrollVelocity::default();
+    for i in 0..30u64 {
+        up.update(ms(16 * i), 5000.0 - 32.0 * i as f32);
+    }
+    assert!((up.speed(ms(16 * 29)) - 2000.0).abs() < 120.0);
+    // A stopped scroll has no speed.
+    assert_eq!(v.speed(ms(16 * 29 + 400)), 0.0);
+    // A long pause then a small move is slow.
+    v.update(ms(5000), 500.0);
+    assert!(v.speed(ms(5000)) < 100.0);
+    // The margin: the resting 0.75 viewport for slow scrolls, growing with
+    // speed and paint time, never beyond 2.25.
+    assert_eq!(ahead_margin(0.0, 0.15, 800.0), 0.75);
+    assert_eq!(ahead_margin(1000.0, 0.15, 800.0), 0.75);
+    let m = ahead_margin(3000.0, 0.3, 800.0);
+    assert!((m - 2.25).abs() < 1e-3 || (m > 0.75 && m < 2.25));
+    assert!((ahead_margin(2000.0, 0.3, 800.0) - 1.5).abs() < 1e-3);
+    assert!(ahead_margin(2000.0, 0.6, 800.0) > ahead_margin(2000.0, 0.3, 800.0));
+    assert_eq!(ahead_margin(50000.0, 1.0, 800.0), 2.25);
+}
+
 /// Timing of a drag over an image-heavy feed with a sticky header and a fixed
 /// bar: `RH_BENCH_DIR=<dir with index.html and img*.png> cargo test --release
 /// scroll_bench -- --ignored --nocapture` (add `RH_LEGACY_SCROLL_PAINT=1` for the
