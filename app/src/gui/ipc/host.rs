@@ -234,6 +234,12 @@ struct Process {
     active: AtomicUsize,
     /// Kinds of refusal already logged.
     refused: Mutex<HashSet<&'static str>>,
+    /// The sandbox layers the renderer reported (None: not reported yet; an
+    /// empty list: it runs without a sandbox).
+    sandbox: Mutex<Option<Vec<String>>>,
+    /// What a test build's renderer self-check reported.
+    #[cfg(test)]
+    reports: Mutex<Vec<String>>,
 }
 
 /// The browser-side fetcher of a process and the settings that shape each request.
@@ -436,6 +442,19 @@ pub fn process_shared(pid: u32) -> bool {
     lock(&host().procs).iter().any(|p| p.pid == pid && p.shared.load(Ordering::SeqCst))
 }
 
+/// The sandbox layers renderer process `pid` reported entering: None before
+/// it reported (or for an unknown process), an empty list when it runs without
+/// one (`RH_SANDBOX=0`, an unsupported platform).
+pub fn process_sandbox(pid: u32) -> Option<Vec<String>> {
+    lock(&host().procs).iter().find(|p| p.pid == pid).and_then(|p| lock(&p.sandbox).clone())
+}
+
+/// Lines a test build's renderer reported from its self-check.
+#[cfg(test)]
+pub fn process_reports(pid: u32) -> Vec<String> {
+    lock(&host().procs).iter().find(|p| p.pid == pid).map(|p| lock(&p.reports).clone()).unwrap_or_default()
+}
+
 /// Does the renderer process `pid` host `key` (a shared process that took it)?
 pub fn process_hosts(pid: u32, key: &str) -> bool {
     !sites::is_opaque(key) && lock(&host().procs).iter().any(|p| p.pid == pid && lock(&p.keys).iter().any(|k| k == key))
@@ -575,6 +594,9 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         streams: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
         refused: Mutex::new(HashSet::new()),
+        sandbox: Mutex::new(None),
+        #[cfg(test)]
+        reports: Mutex::new(Vec::new()),
     });
     let host = CONFIG.get();
     process.send(&ToRenderer::Hello {
@@ -869,6 +891,25 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             if let Some(entry) = process.entry(tab, epoch) {
                 start_download(&entry, tab, epoch, request);
             }
+        }
+        ToBrowser::Sandbox { layers } => {
+            // Once per process; layer names are short and few.
+            let mut slot = lock(&process.sandbox);
+            if slot.is_some() || layers.len() > 8 || layers.iter().any(|l| l.len() > 32) {
+                return false;
+            }
+            *slot = Some(layers);
+        }
+        ToBrowser::TestReport { lines } => {
+            #[cfg(test)]
+            {
+                let mut reports = lock(&process.reports);
+                if reports.len() < 64 {
+                    reports.extend(lines.into_iter().take(64).map(|l| l.chars().take(512).collect::<String>()));
+                }
+            }
+            #[cfg(not(test))]
+            let _ = lines;
         }
     }
     true
@@ -1337,26 +1378,6 @@ pub(crate) mod tests {
         if std::env::var("RH_IPC_RENDERER_CHILD").as_deref() != Ok("1") {
             return;
         }
-        if let Ok(addr) = std::env::var("RH_IPC_PROBE_ADDR") {
-            // Once the renderer has entered its restricted state, try the
-            // network directly (a path that bypasses the broker) and record
-            // what happened for the test that started this process.
-            std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(30);
-                while !rabbithole_engine::net::transport::direct_network_forbidden() {
-                    if Instant::now() > deadline {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                let (host, port) = addr.rsplit_once(':').unwrap();
-                let result = match rabbithole_engine::net::transport::tcp_connect(host, port.parse().unwrap(), Duration::from_secs(2)) {
-                    Ok(_) => "connected".to_string(),
-                    Err(e) => format!("refused: {:?}", e.kind()),
-                };
-                let _ = std::fs::write(std::env::temp_dir().join(format!("rh-ipc-probe-{}", std::process::id())), result);
-            });
-        }
         let code = super::super::renderer::run();
         std::process::exit(code);
     }
@@ -1380,9 +1401,38 @@ pub(crate) mod tests {
         })
     }
 
+    rabbithole_tls::thread_local! {
+        /// Extra environment for the renderers this thread starts.
+        static CHILD_ENV: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// While alive, renderers started from this thread get `vars` as well.
+    struct ChildEnv;
+
+    impl ChildEnv {
+        fn set(vars: &[(&str, &str)]) -> ChildEnv {
+            CHILD_ENV.with(|e| *e.borrow_mut() = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+            ChildEnv
+        }
+    }
+
+    impl Drop for ChildEnv {
+        fn drop(&mut self) {
+            CHILD_ENV.with(|e| e.borrow_mut().clear());
+        }
+    }
+
     fn test_renderer_command() -> Command {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
+        // Renderers sandbox themselves unless a test asks otherwise: do not
+        // inherit the switches from the developer's shell.
+        cmd.env_remove("RH_SANDBOX").env_remove("RH_SANDBOX_STRICT");
         cmd.args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"]).env("RH_IPC_RENDERER_CHILD", "1").env("RH_IPC_PROBE_ADDR", probe_addr()).stdout(Stdio::null());
+        CHILD_ENV.with(|e| {
+            for (k, v) in e.borrow().iter() {
+                cmd.env(k, v);
+            }
+        });
         cmd
     }
 
@@ -2021,6 +2071,9 @@ pub(crate) mod tests {
             streams: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
             refused: Mutex::new(HashSet::new()),
+            sandbox: Mutex::new(None),
+            #[cfg(test)]
+            reports: Mutex::new(Vec::new()),
         });
         let writer = channel.clone();
         std::thread::spawn(move || writer_loop(writer, out_rx));
@@ -2673,16 +2726,7 @@ pub(crate) mod tests {
         let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
         navigate(&handle, &format!("http://127.0.0.1:{port}/"));
         assert!(until(&rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some(), "the page loaded through the broker");
-        let probe = std::env::temp_dir().join(format!("rh-ipc-probe-{}", pid_of(&handle)));
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let result = loop {
-            if let Ok(text) = std::fs::read_to_string(&probe) {
-                break text;
-            }
-            assert!(Instant::now() < deadline, "the renderer did not report its connect attempt");
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let _ = std::fs::remove_file(&probe);
+        let result = report_of(pid_of(&handle), "probe");
         assert!(result.starts_with("refused"), "a direct connect from the renderer must fail: {result}");
         assert_eq!(PROBE_CONNECTIONS.load(Ordering::SeqCst), 0, "no renderer reached the probe listener");
     }
@@ -2699,5 +2743,136 @@ pub(crate) mod tests {
         navigate(&handle, &format!("http://127.0.0.1:{page_port}/"));
         let text = eval_until(&handle, &rx, "window.__m", "hello|");
         assert!(text.contains("origin:http://127.0.0.1:"), "{text}");
+    }
+
+    /// The value a test build's renderer reported for `name` (`name=value`
+    /// lines), waiting up to 30 s for it.
+    fn report_of(pid: u32, name: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(value) = process_reports(pid).iter().find_map(|l| l.strip_prefix(&format!("{name}="))) {
+                return value.to_string();
+            }
+            assert!(Instant::now() < deadline, "the renderer did not report {name}: {:?}", process_reports(pid));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The sandbox layers of a renderer, waiting up to 30 s for its report.
+    fn layers_of(handle: &ContentHandle) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(layers) = handle.sandbox_layers() {
+                return layers;
+            }
+            assert!(Instant::now() < deadline, "the renderer never reported its sandbox");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Checksum the JIT-hot loop of the sandbox tests computes.
+    fn loop_checksum() -> u32 {
+        (0..1_000_000u32).fold(0u32, |s, i| (s + i % 7 * 3) % 65521)
+    }
+
+    /// A page served from 127.0.0.1 (through the network broker) with its
+    /// own stylesheet, and a self-check temp file and listener for the
+    /// renderer to try to reach directly.
+    struct SelfCheckRig {
+        file: std::path::PathBuf,
+        addr: String,
+        connections: Arc<AtomicUsize>,
+        port: u16,
+    }
+
+    impl SelfCheckRig {
+        fn new(name: &str) -> SelfCheckRig {
+            let file = std::env::temp_dir().join(format!("rh-selfcheck-{name}-{}", std::process::id()));
+            std::fs::write(&file, b"secret").unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let counter = connections.clone();
+            std::thread::spawn(move || {
+                for _ in listener.incoming() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let port = serve_conn(|_h, mut stream| respond(&mut stream, "text/html", "", b"<!doctype html><title>sandboxed</title><body style=\"background:#0000ff\">sandboxed page</body>"));
+            SelfCheckRig { file, addr, connections, port }
+        }
+
+        fn env(&self) -> Vec<(&str, String)> {
+            vec![("RH_RENDERER_SELFTEST", "1".into()), ("RH_RENDERER_SELFTEST_FILE", self.file.display().to_string()), ("RH_RENDERER_SELFTEST_ADDR", self.addr.clone())]
+        }
+    }
+
+    impl Drop for SelfCheckRig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
+
+    /// What a page needs from a renderer, through the brokers: a frame, a
+    /// JIT-hot loop, `localStorage` (saved in the browser) and a cookie.
+    fn exercise_page(handle: &ContentHandle, rx: &Received, port: u16, local: &Arc<Mutex<rabbithole_engine::LocalStorage>>, jar: &Arc<Mutex<CookieJar>>) {
+        navigate(handle, &format!("http://127.0.0.1:{port}/"));
+        assert!(until(rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some(), "the page loaded through the broker");
+        let blue = Color::rgb(0, 0, 255).to_u32();
+        assert!(until(rx, 30, |m| matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&blue))).is_some(), "a frame was rendered");
+        let sum = eval(handle, rx, "(function(){var s=0;for(var i=0;i<1000000;i++){s=(s+(i%7)*3)%65521}return s})()");
+        assert_eq!(sum, loop_checksum().to_string(), "the hot loop computed its checksum");
+        eval(handle, rx, "localStorage.setItem('sb','1'); document.cookie='sbc=1; path=/'; 1");
+        assert!(eval(handle, rx, "document.cookie + '|' + localStorage.getItem('sb') + '|' + new Date(0).getTime() + '|' + new Date(86400000).toString().length + '|' + typeof crypto.getRandomValues(new Uint8Array(4))").contains("sbc=1|1|0|"));
+        let origin = format!("http://127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while local.lock().unwrap().get(&origin, "sb").as_deref() != Some("1") {
+            assert!(Instant::now() < deadline, "localStorage reached the browser");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(jar.lock().unwrap().script_cookies(&u(&format!("{origin}/"))).contains("sbc=1"), "the cookie reached the browser's jar");
+    }
+
+    #[test]
+    fn a_sandboxed_renderer_cannot_open_files_or_sockets_but_pages_still_work() {
+        let rig = SelfCheckRig::new("on");
+        assert!(std::fs::File::open(&rig.file).is_ok(), "the browser itself can read the file");
+        let env = rig.env();
+        let _env = ChildEnv::set(&env.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+        let (cfg, jar) = cfg_with_jar();
+        let local = cfg.local_storage.clone();
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = t.spawn_with(1, 1, Some(KEY_127), cfg);
+        let pid = pid_of(&handle);
+        let layers = layers_of(&handle);
+        if cfg!(target_os = "macos") {
+            assert!(layers.iter().any(|l| l == "seatbelt"), "{layers:?}");
+        } else {
+            assert!(layers.iter().any(|l| l == "seccomp"), "{layers:?}");
+        }
+        for attempt in ["file_open", "file_read", "file_create", "read_dir", "urandom", "tcp_connect", "udp_bind", "spawn"] {
+            let result = report_of(pid, attempt);
+            assert!(result.starts_with("err:"), "{attempt} must fail in a sandboxed renderer, got {result}");
+        }
+        assert_eq!(report_of(pid, "random_bytes"), "ok", "random numbers need no file");
+        assert!(!std::path::Path::new(&format!("{}.new", rig.file.display())).exists(), "no file was created");
+        exercise_page(&handle, &rx, rig.port, &local, &jar);
+        assert_eq!(rig.connections.load(Ordering::SeqCst), 0, "the renderer never reached the listener");
+    }
+
+    #[test]
+    fn rh_sandbox_0_runs_an_unsandboxed_renderer_and_pages_still_load() {
+        let rig = SelfCheckRig::new("off");
+        let mut env = rig.env();
+        env.push(("RH_SANDBOX", "0".into()));
+        let _env = ChildEnv::set(&env.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+        let (cfg, jar) = cfg_with_jar();
+        let local = cfg.local_storage.clone();
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = t.spawn_with(1, 1, Some(KEY_127), cfg);
+        assert_eq!(layers_of(&handle), Vec::<String>::new(), "no layers with RH_SANDBOX=0");
+        assert_eq!(report_of(pid_of(&handle), "file_open"), "ok", "the control: without the sandbox the file opens");
+        assert_eq!(report_of(pid_of(&handle), "read_dir"), "ok");
+        exercise_page(&handle, &rx, rig.port, &local, &jar);
     }
 }

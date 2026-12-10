@@ -1644,6 +1644,10 @@ impl EngineEnv<'_> {
 /// Fill with pseudo-random bytes (OS entropy when available, else a
 /// time-seeded xorshift).
 pub fn fill_random(buf: &mut [u8]) {
+    // `getrandom`/`getentropy`: no file access, so it works in a sandboxed renderer.
+    if rabbithole_sandbox::random_bytes(buf).is_ok() {
+        return;
+    }
     #[cfg(unix)]
     {
         use std::io::Read;

@@ -18,7 +18,7 @@ pub mod raster;
 pub mod stroke;
 mod shaping;
 pub mod color_glyph;
-pub use shaping::{DecorationMetrics, FontFeature, MetricOverrides, ShapeFeatures, LANGUAGE_TAG};
+pub use shaping::{preload_system_fonts, DecorationMetrics, FontFeature, MetricOverrides, ShapeFeatures, LANGUAGE_TAG};
 
 #[cfg(test)]
 mod tests_v02;

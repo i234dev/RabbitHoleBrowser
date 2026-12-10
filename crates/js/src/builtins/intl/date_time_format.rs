@@ -325,6 +325,11 @@ fn zone_table() -> &'static std::collections::HashMap<String, (String, String)> 
     })
 }
 
+/// Build the zone table now (see [`super::preload_time_zones`]).
+pub(super) fn preload() {
+    let _ = zone_table();
+}
+
 /// Primary time zone identifiers for `Intl.supportedValuesOf("timeZone")`:
 /// the tzdata Zone entries (`UTC` for `Etc/UTC`), sorted.
 pub(super) fn time_zone_ids() -> Vec<String> {

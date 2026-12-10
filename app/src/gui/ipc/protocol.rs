@@ -122,6 +122,13 @@ pub enum ToBrowser {
     WsConnect { id: u64, url: Url, protocols: Vec<String>, initiator: Option<Url> },
     WsData { id: u64, bytes: Vec<u8> },
     WsClose { id: u64 },
+    /// The sandbox the renderer entered, sent once before it starts any tab:
+    /// the names of the layers that took effect (empty: none, `RH_SANDBOX=0`
+    /// or an unsupported platform).
+    Sandbox { layers: Vec<String> },
+    /// Lines of a test build's self-check, which the browser keeps only in
+    /// tests (see `renderer::self_check`).
+    TestReport { lines: Vec<String> },
 }
 
 /// Operations the renderer asks the browser to run.
@@ -263,6 +270,8 @@ impl Encode for ToBrowser {
             ToBrowser::WsConnect { id, url, protocols, initiator } => { w.tag(9); id.encode(w); url.encode(w); protocols.encode(w); initiator.encode(w); }
             ToBrowser::WsData { id, bytes } => { w.tag(10); id.encode(w); w.byte_vec(bytes); }
             ToBrowser::WsClose { id } => { w.tag(11); id.encode(w); }
+            ToBrowser::Sandbox { layers } => { w.tag(12); layers.encode(w); }
+            ToBrowser::TestReport { lines } => { w.tag(13); lines.encode(w); }
         }
     }
 }
@@ -282,6 +291,8 @@ impl Decode for ToBrowser {
             9 => ToBrowser::WsConnect { id: u64::decode(r)?, url: Url::decode(r)?, protocols: Vec::<String>::decode(r)?, initiator: Option::<Url>::decode(r)? },
             10 => ToBrowser::WsData { id: u64::decode(r)?, bytes: r.byte_vec()? },
             11 => ToBrowser::WsClose { id: u64::decode(r)? },
+            12 => ToBrowser::Sandbox { layers: Vec::<String>::decode(r)? },
+            13 => ToBrowser::TestReport { lines: Vec::<String>::decode(r)? },
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
     }
@@ -581,6 +592,9 @@ mod tests {
             ToBrowser::WsConnect { id: 2, url: url("wss://a.example.test/s"), protocols: vec!["a".into(), "b".into()], initiator: Some(url("https://a.example.test/")) },
             ToBrowser::WsData { id: 2, bytes: vec![9; 10] },
             ToBrowser::WsClose { id: 2 },
+            ToBrowser::Sandbox { layers: vec!["seccomp".into(), "landlock".into()] },
+            ToBrowser::Sandbox { layers: vec![] },
+            ToBrowser::TestReport { lines: vec!["file=denied".into()] },
         ] {
             same(&m);
         }

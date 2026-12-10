@@ -50,6 +50,23 @@ pub fn script_fallback_families(ch: char) -> &'static [&'static str] {
     }
 }
 
+/// Lower-cased system families the generic font names and the script
+/// fallbacks resolve to: the ones worth keeping first when memory is limited
+/// (see [`crate::shaping::preload_system_fonts`]).
+pub(crate) fn priority_families() -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    let generics = ["sans-serif", "system-ui", "serif", "monospace", "cursive", "fantasy", "emoji", "math", "fangsong"];
+    for name in generics {
+        for android in [false, true] {
+            set.extend(generic_candidates_for(name, android).into_iter().flatten().map(|f| f.to_ascii_lowercase()));
+        }
+    }
+    for ch in ['a', '\u{5d0}', '\u{627}', '\u{905}', '\u{985}', '\u{e01}', '\u{ac00}', '\u{3042}', '\u{4e00}', '\u{1f600}', '\u{2603}', '\u{3b1}', '\u{2200}'] {
+        set.extend(script_fallback_families(ch).iter().map(|f| f.to_ascii_lowercase()));
+    }
+    set
+}
+
 /// Platform default candidates for the generic families.
 fn generic_candidates(name: &str) -> Option<&'static [&'static str]> {
     generic_candidates_for(name, cfg!(target_os = "android"))

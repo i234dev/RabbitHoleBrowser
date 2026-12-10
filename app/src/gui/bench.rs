@@ -111,6 +111,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<()
                     done.get_or_insert(t.duration_since(start));
                 }
                 FromContent::ScrollTo { y, .. } => scroll = y,
+                FromContent::Crashed(why) => println!("tab crashed: {why}"),
                 _ => {}
             }
         }
@@ -156,6 +157,11 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<()
     println!("longest busy periods (ms): {}", top.join(" "));
     if let Some(pid) = handle.renderer_pid() {
         println!("mode: renderer process (RH_MULTIPROCESS=1), pid {pid}");
+        match handle.sandbox_layers() {
+            Some(layers) if layers.is_empty() => println!("sandbox: none (RH_SANDBOX=0 or unsupported)"),
+            Some(layers) => println!("sandbox: {}", layers.join("+")),
+            None => println!("sandbox: not reported"),
+        }
         match renderer_rss_kb(pid) {
             Some(kb) => println!("renderer RSS after the run: {:.1} MB", kb as f64 / 1024.0),
             None => println!("renderer RSS after the run: unavailable"),

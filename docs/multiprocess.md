@@ -231,8 +231,8 @@ Not implemented yet:
 - Moving back-forward history entries between processes keeps working through
   swaps, but scroll and form state of the left document are lost, as for any
   reload.
-- Out-of-process iframes, the network broker and the sandbox: later
-  milestones.
+- Out-of-process iframes: a later milestone. The network broker and the
+  sandbox exist (see their sections).
 - The shared-process fallback weakens isolation by design when more than the
   limit's worth of sites are open.
 - The tests start renderers from the test binary; no test drives the
@@ -376,7 +376,7 @@ The browser never blocks on a renderer.
 | WebSocket, EventSource | renderer | browser, brokered as streams |
 | WebRTC (UDP) | renderer | not available in a sandboxed renderer until brokered |
 | Audio output | renderer (own mixer) | browser or audio process (later); silent in a sandboxed renderer until then |
-| Fonts | renderer scans system fonts at start | same, before entering the sandbox |
+| Fonts | renderer scans system fonts at start | scanned and files opened before entering the sandbox; data read on demand through the open descriptors |
 | Time zone data, `/dev/urandom` | lazily on use | preloaded before entering the sandbox (`getrandom` syscall afterwards) |
 
 ### Network broker (milestone 2)
@@ -535,9 +535,69 @@ silicon it uses `MAP_JIT` with per-thread `pthread_jit_write_protect_np`.
 
 ## Sandbox per platform
 
-The renderer enters the sandbox after its warm-up, before it accepts any
-page: fonts scanned, time zone table loaded, random seed taken, IPC socket
-and shared-memory buffers set up. After that it has no way to open files.
+**State (milestone 2, desktop).** Every renderer process (`RH_MULTIPROCESS=1`)
+enters the OS sandbox in `renderer::run`, on the main thread, right after
+`Hello` and before any other thread of the process exists and before any tab
+starts: first the warm-up below, then `forbid_direct_network()`, then
+`rabbithole_sandbox::enter_renderer_sandbox()`. The writer and busy threads
+start after it. If the sandbox cannot be applied the renderer prints the error
+and exits with code 4 (`EXIT_SANDBOX`): the tab shows the crash page, it does
+not run unsandboxed. The renderer reports the layers that took effect with
+`ToBrowser::Sandbox` (once, before any tab is started); the browser keeps them
+per process (`ContentHandle::sandbox_layers`, printed by `ui-bench` as
+`sandbox: ...`). Test builds also have a self-check (`renderer::self_check`,
+`RH_RENDERER_SELFTEST=1`) that tries a file open, create and read, `read_dir`,
+`/dev/urandom`, a TCP connect, a UDP bind and a process spawn after the sandbox
+is entered and reports each result; the real-process tests assert that every
+one fails and that a page still loads, runs a JIT-hot loop, stores
+`localStorage` and a cookie and gets a frame, all through the brokers.
+
+Environment: `RH_SANDBOX=0` runs the renderer unsandboxed (logged once by the
+renderer, empty layer list); `RH_SANDBOX_STRICT=1` makes the Linux filter kill
+the process on a syscall outside the allowlist instead of returning `EPERM`.
+Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
+
+**Warm-up** (everything that later needs the file system, done before entering):
+
+- System fonts: `rabbithole_gfx::preload_system_fonts()` scans the font
+  directories (headers only, as before) and opens the font files, keeping the
+  descriptors; a descriptor opened before the sandbox keeps working inside it
+  (`pread`), so face data is still read on demand, only for the faces pages
+  use, and every tab's `load_system_fonts` uses the scan and these files and
+  never opens a path. Files of the generic and script-fallback families come
+  first; at most `RH_FONT_PRELOAD_FILES` (default 96) files are kept, because
+  descriptors are limited (256 by default on macOS). Faces of other files are
+  unavailable in a sandboxed renderer and pages fall back to the bundled
+  fonts. Without the preload (thread mode) fonts load lazily from disk as
+  before. (A first version read the font data into memory instead: renderer
+  RSS rose from about 80 MB to 334 MB and the first frame took 2-3 times
+  longer, so it was dropped.)
+- Time zones: `rabbithole_js::builtins::intl::preload_time_zones()` loads the
+  local zone (`TZ`, `/etc/localtime`) and the zone name table. A zone looked up
+  by name later (`timeZone: "Asia/Tokyo"`) reads its zoneinfo file on demand and
+  falls back to the embedded database when the read fails, which has the same
+  rules.
+- Randomness: `scripting::fill_random` uses `rabbithole_sandbox::random_bytes`
+  (`getrandom` / `getentropy`) and only falls back to `/dev/urandom` when that
+  fails.
+- The IPC socket, the frame shared-memory buffers (created after the sandbox
+  with `memfd_create` / `shm_open`, both allowed) and the broker channels need
+  nothing else.
+
+**Fails gracefully inside the sandbox** (no crash, feature unavailable):
+
+- Audio output: a sandboxed renderer sets `RH_AUDIO=null` (unless it is set),
+  so the mixer uses its silent backend, which keeps the media clock running.
+  Without that, opening CoreAudio inside Seatbelt crashed the renderer
+  (SIGBUS) when a page played audio. Audio is brokered in a later step.
+- H.264 on macOS decodes through VideoToolbox, which needs system services
+  Seatbelt denies: in a sandboxed renderer the session cannot be created, the
+  codec is reported unsupported and a `<video>` with H.264 fails with
+  `MEDIA_ERR_SRC_NOT_SUPPORTED` (checked on the Apple M5 Mac; no crash).
+  Video decoding is brokered or moved to a utility process in a later step.
+- WebRTC (UDP) and any other direct socket: refused; not brokered yet.
+- `/proc` readers (JIT's RWX self-check, memory diagnostics) return no data.
+- Fonts beyond the preload budget, as above.
 
 ### Linux
 
@@ -631,9 +691,17 @@ from 127.0.0.1; partial and historical until repeated on more machines.
 
 | Measure | Value | Conditions |
 |---|---|---|
-| Renderer RSS after 8 s | 64.7 / 88.3 / 98.2 MB | 2026-12-10, Apple M5 Mac, release; text+images / JS animation / long scrolling page |
+| Renderer RSS after 8 s | 64.7 / 88.3 / 98.2 MB | 2026-12-10, Apple M5 Mac, release; text+images / JS animation / long scrolling page; no sandbox yet (block S worker 7) |
 | First frame from spawn | 52 / 38 / 58 ms (thread mode: 36 / 34 / 42 ms) | same runs |
 | Scroll sent to the frame painted for it | mean 1.5 / 8.9 / 4.3 ms, p95 1.5 / 24.3 / 10.4 ms (n=1 / 350 / 26) | same runs, browser clock; the animation page repaints every frame |
+| Sandboxed renderer RSS after 8 s | 102.1 / 81.4 / 105.2 MB (unsandboxed `RH_SANDBOX=0`: 91.0 / 80.8 / 105.2 MB) | 2026-12-10, Apple M5 Mac, release, Seatbelt; synthetic pages from 127.0.0.1: text+images (`/text`), cookie+localStorage+fetch (`/state`), 60 images and text (`/long`); `ui-bench --seconds 8`, system fonts on |
+| Sandboxed first frame from spawn | 41 / 44 / 52 ms (unsandboxed: 38 / 39 / 41 ms; thread mode: 32 / 31 / 38 ms) | same runs |
+| Sandboxed scroll sent to the frame painted for it | mean 11.5 / 17.0 / 8.5 ms, p95 17.2 / 17.9 / 21.0 ms (n=4 / 2 / 27; unsandboxed mean 15.5 / 13.6 / 8.1 ms) | same runs, browser clock; the `/text` and `/state` pages are short, so few scrolls |
+
+The sandboxed rows are single runs on one machine: differences of a few ms
+between sandboxed and unsandboxed runs are inside the run-to-run noise. The
+screenshots of the sandboxed and thread-mode runs of all three pages are
+identical pixel for pixel (system fonts included). Linux has not been measured.
 
 ## Status of this document
 

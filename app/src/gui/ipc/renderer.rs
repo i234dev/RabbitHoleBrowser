@@ -852,6 +852,59 @@ fn busy_loop(proc: Arc<Proc>) {
     }
 }
 
+/// Exit code of a renderer that could not enter its sandbox.
+pub const EXIT_SANDBOX: i32 = 4;
+
+/// Everything the renderer will need from the file system, then the OS sandbox
+/// (docs/multiprocess.md, "Sandbox per platform"). Runs on the main thread
+/// right after `Hello`, before any other thread exists. Err is the exit code:
+/// a renderer that cannot sandbox itself does not run (the browser shows the
+/// crash page); `RH_SANDBOX=0` is the only way to run without.
+fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
+    // System fonts: scanned and read now; later font contexts use this set.
+    rabbithole_engine::gfx::preload_system_fonts();
+    // The local time zone and the zone name table.
+    rabbithole_js::builtins::intl::preload_time_zones();
+    // Random numbers need nothing: `fill_random` uses getrandom/getentropy.
+    let layers = match rabbithole_sandbox::enter_renderer_sandbox() {
+        Ok(rabbithole_sandbox::Status::Applied { layers }) => {
+            // The audio mixer would open a device lazily, which a sandboxed
+            // process cannot reach (CoreAudio crashes the process under
+            // Seatbelt): use the silent backend, which keeps the media clock.
+            // Set before any other thread exists.
+            if std::env::var_os("RH_AUDIO").is_none() {
+                std::env::set_var("RH_AUDIO", "null");
+            }
+            layers.into_iter().map(str::to_string).collect()
+        }
+        Ok(rabbithole_sandbox::Status::Disabled(why)) => {
+            eprintln!("rabbithole renderer: running WITHOUT the sandbox ({why})");
+            Vec::new()
+        }
+        Ok(rabbithole_sandbox::Status::Unsupported) => {
+            eprintln!("rabbithole renderer: no sandbox on this platform");
+            Vec::new()
+        }
+        Err(e) => {
+            eprintln!("rabbithole renderer: could not enter the sandbox: {e}");
+            return Err(EXIT_SANDBOX);
+        }
+    };
+    out.send(&ToBrowser::Sandbox { layers });
+    Ok(())
+}
+
+/// The writer and busy threads (after the sandbox, see `run`).
+fn start_threads(proc: &Arc<Proc>, channel: &Arc<Channel>, rx: Receiver<Outbound>) -> Result<(), i32> {
+    let channel = channel.clone();
+    if std::thread::Builder::new().name("rabbithole-ipc-write".into()).spawn(move || writer_loop(channel, rx)).is_err() {
+        return Err(2);
+    }
+    let proc = proc.clone();
+    let _ = std::thread::Builder::new().name("rabbithole-busy".into()).spawn(move || busy_loop(proc));
+    Ok(())
+}
+
 /// Entry point of `rabbithole --renderer`.
 pub fn main() -> ExitCode {
     ExitCode::from(run() as u8)
@@ -878,16 +931,11 @@ pub fn run() -> i32 {
         tabs: Mutex::new(HashMap::new()),
         base: OnceLock::new(),
     });
-    {
-        let channel = channel.clone();
-        if std::thread::Builder::new().name("rabbithole-ipc-write".into()).spawn(move || writer_loop(channel, rx)).is_err() {
-            return 2;
-        }
-    }
-    {
-        let proc = proc.clone();
-        let _ = std::thread::Builder::new().name("rabbithole-busy".into()).spawn(move || busy_loop(proc));
-    }
+    // The writer and busy threads start only after the sandbox is entered
+    // (below, on `Hello`), so that the whole process is covered even where a
+    // Landlock domain only reaches threads created after it. Until then
+    // messages for the browser wait in the queue.
+    let mut pending_threads = Some(rx);
     loop {
         let message = match channel.recv() {
             Ok(Some(m)) => m,
@@ -909,7 +957,20 @@ pub fn run() -> i32 {
             }
         };
         match decoded {
-            ToRenderer::Hello { filter_lists, private } => proc.hello(filter_lists, private),
+            ToRenderer::Hello { filter_lists, private } => {
+                // Only the first `Hello` counts: the sandbox is entered once.
+                if let Some(rx) = pending_threads.take() {
+                    proc.hello(filter_lists, private);
+                    if let Err(code) = warm_up_and_sandbox(&proc.out) {
+                        return code;
+                    }
+                    if let Err(code) = start_threads(&proc, &channel, rx) {
+                        return code;
+                    }
+                    #[cfg(test)]
+                    self_check::run(&proc.out);
+                }
+            }
             ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window } => {
                 proc.start_tab(tab, epoch, ContentConfigParts { settings, view, system_fonts, console_to_stderr, window });
             }
@@ -984,6 +1045,60 @@ pub(super) fn storage_for_tests(rpc: &Arc<Rpc>) -> Arc<dyn StorageBroker> {
 
 fn queue() -> (Sender<Outbound>, Receiver<Outbound>) {
     channel()
+}
+
+/// Checks that only test builds run in a renderer (the tests start renderers
+/// from the test binary), reported to the browser as `TestReport` lines
+/// `name=ok` or `name=err:<kind>`.
+#[cfg(test)]
+mod self_check {
+    use super::*;
+
+    fn outcome<T>(name: &str, r: io::Result<T>) -> String {
+        match r {
+            Ok(_) => format!("{name}=ok"),
+            Err(e) => format!("{name}=err:{:?}", e.kind()),
+        }
+    }
+
+    pub(super) fn run(out: &Out) {
+        // `RH_IPC_PROBE_ADDR`: a connect through the engine's own transport,
+        // which `forbid_direct_network` must refuse (a path that bypasses the
+        // broker), reported as `probe=...`.
+        if let Ok(addr) = std::env::var("RH_IPC_PROBE_ADDR") {
+            let out = out.clone();
+            std::thread::spawn(move || {
+                let (host, port) = addr.rsplit_once(':').unwrap();
+                let result = match rabbithole_engine::net::transport::tcp_connect(host, port.parse().unwrap(), Duration::from_secs(2)) {
+                    Ok(_) => "probe=connected".to_string(),
+                    Err(e) => format!("probe=refused:{:?}", e.kind()),
+                };
+                out.send(&ToBrowser::TestReport { lines: vec![result] });
+            });
+        }
+        // `RH_RENDERER_SELFTEST=1`: after the sandbox is entered, try what a
+        // compromised renderer would: raw file, directory, TCP, UDP and
+        // process operations that bypass every broker. All must fail.
+        if std::env::var("RH_RENDERER_SELFTEST").as_deref() == Ok("1") {
+            let file = std::env::var("RH_RENDERER_SELFTEST_FILE").unwrap_or_default();
+            let addr = std::env::var("RH_RENDERER_SELFTEST_ADDR").unwrap_or_default();
+            let mut lines = vec![
+                outcome("file_open", std::fs::File::open(&file)),
+                outcome("file_read", std::fs::read(&file)),
+                outcome("file_create", std::fs::File::create(format!("{file}.new"))),
+                outcome("read_dir", std::fs::read_dir("/").map(|_| ())),
+                outcome("urandom", std::fs::File::open("/dev/urandom")),
+                outcome("tcp_connect", addr.parse().map_err(io::Error::other).and_then(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(2)))),
+                outcome("udp_bind", std::net::UdpSocket::bind("127.0.0.1:0")),
+                outcome("spawn", std::process::Command::new("/bin/sh").args(["-c", "true"]).spawn()),
+            ];
+            // What must keep working without the file system.
+            let mut random = [0u8; 16];
+            lines.push(outcome("random_bytes", rabbithole_sandbox::random_bytes(&mut random)));
+            rabbithole_engine::scripting::fill_random(&mut random);
+            out.send(&ToBrowser::TestReport { lines });
+        }
+    }
 }
 
 #[cfg(test)]
