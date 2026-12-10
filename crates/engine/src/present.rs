@@ -719,6 +719,37 @@ mod video_tests {
         assert_frame_layer(&page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "", corner), 1.0, 1, NOTHING, 0);
     }
 
+    /// A control bar with `backdrop-filter` over the bottom of the video, holding a button.
+    const BAR_CHILD: &str = "<style>*{margin:0}body{background:#cde}video{display:block;margin:10px 0 0 12px;width:40px;height:30px}\
+        .bar{position:absolute;left:12px;top:30px;width:40px;height:10px;backdrop-filter:blur(2px);background:rgba(0,0,0,.3)}\
+        .bar button{display:block;margin:2px 0 0 4px;width:10px;height:6px;padding:0;border:0;background:#fe8}</style>\
+        <video id=v></video><div class=bar><button></button></div>";
+
+    #[test]
+    fn a_backdrop_filter_over_the_frame_video_keeps_the_layer() {
+        // Tolerance 3 per channel: the filter reads pixels the compositor scaled.
+        let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", BAR_CHILD, "", "");
+        assert_frame_layer(&html, 1.0, 1, NOTHING, 3);
+        assert_frame_layer(&html, 2.5, 1, NOTHING, 3);
+        let cross = html.replace("<iframe ", "<iframe sandbox ");
+        assert_frame_layer(&cross, 1.0, 1, NOTHING, 3);
+        assert_frame_layer(&cross, 2.0, 1, NOTHING, 3);
+        // The plane really carries the filter.
+        let (_, mut page) = frame_scene(&cross, 2.0, 1, 0, NOTHING);
+        let planes = page.video_planes_in_raster(view(), 2.0, 0.0);
+        assert_eq!(planes[0].0.backdrops().len(), 1);
+    }
+
+    #[test]
+    fn ink_under_a_frame_backdrop_or_an_owner_backdrop_leaves_the_video_unlayered() {
+        // Painted before the bar and overlapping it: the one foreground raster cannot be split.
+        let under = BAR_CHILD.replace("<div class=bar>", "<div style=\"position:absolute;left:20px;top:32px;width:10px;height:6px;background:#f00\"></div><div class=bar>");
+        assert_frame_rejected(&page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", &under, "", ""), 1.0, 1, NOTHING);
+        // A filter in the owner over the frame's video would read the frame's picture.
+        let over = "<div style=\"position:absolute;left:30px;top:30px;width:30px;height:12px;backdrop-filter:blur(2px)\"></div>";
+        assert_frame_rejected(&page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "", over), 1.0, 1, NOTHING);
+    }
+
     #[test]
     fn a_scaled_or_rounded_frame_is_not_a_layer() {
         let scaled = page_with_frame("margin:8px 0 0 14px;width:60px;height:40px;transform-origin:0 0;transform:scale(1.5)", CHILD, "", "");
