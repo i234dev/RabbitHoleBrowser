@@ -133,14 +133,67 @@ impl Drop for Multiprocess {
     }
 }
 
-/// Is `RH_MULTIPROCESS=1` set? Read once.
+/// Does this platform have renderer processes (Linux and macOS)? Windows and
+/// Android keep tabs on threads whatever `RH_MULTIPROCESS` says.
+pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
+/// Renderer processes are on by default where `supported`; `RH_MULTIPROCESS=0`
+/// turns them off and `1` keeps them on. Any other value is on too, and
+/// `true` in the second field reports it as unrecognised (logged once).
+fn parse_enabled(value: Option<&str>, supported: bool) -> (bool, bool) {
+    if !supported {
+        return (false, false);
+    }
+    match value.map(str::trim) {
+        None | Some("") | Some("1") => (true, false),
+        Some("0") => (false, false),
+        Some(_) => (true, true),
+    }
+}
+
+/// Are tabs hosted in renderer processes? On by default on Linux and macOS,
+/// off with `RH_MULTIPROCESS=0`, always off elsewhere. Read once. Unit tests
+/// run in thread mode unless they hold a [`Multiprocess`] guard, so the suite
+/// does not depend on the default or the environment.
 pub fn enabled() -> bool {
     #[cfg(test)]
-    if let Some(forced) = FORCED.with(|f| f.get()) {
-        return forced;
+    return FORCED.with(|f| f.get()).unwrap_or(false);
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| parse_enabled(std::env::var("RH_MULTIPROCESS").ok().as_deref(), SUPPORTED).0)
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RH_MULTIPROCESS").is_ok_and(|v| v == "1"))
+}
+
+/// One line on stderr at start-up saying which mode this process runs in.
+pub fn log_mode() {
+    let value = std::env::var("RH_MULTIPROCESS").ok();
+    let (on, unrecognised) = parse_enabled(value.as_deref(), SUPPORTED);
+    if unrecognised {
+        eprintln!("rabbithole: RH_MULTIPROCESS={:?} is not 0 or 1; renderer processes stay on", value.unwrap_or_default());
+    }
+    eprintln!("rabbithole: {}", mode_description(on));
+}
+
+/// What `about:version` and the start-up log say about renderer processes.
+pub fn mode_description(on: bool) -> String {
+    if !SUPPORTED {
+        return "renderer processes: off (not available on this platform; tabs run on threads)".to_string();
+    }
+    if !on {
+        return "renderer processes: off (RH_MULTIPROCESS=0; tabs run on threads in the browser process, no sandbox)".to_string();
+    }
+    let sandbox = if std::env::var("RH_SANDBOX").is_ok_and(|v| v == "0") { "sandbox off (RH_SANDBOX=0)" } else { "sandboxed" };
+    let model = match process_model() {
+        ProcessModel::Site => "one process per site",
+        ProcessModel::PerTab => "one process per tab",
+    };
+    format!("renderer processes: on ({sandbox}, {model})")
+}
+
+/// The current mode as one line, for `about:version`.
+pub fn current_mode_description() -> String {
+    mode_description(enabled())
 }
 
 /// How tabs map to renderer processes (`RH_PROCESS_MODEL`).
@@ -174,7 +227,7 @@ pub fn process_model() -> ProcessModel {
     *MODEL.get_or_init(|| parse_model(std::env::var("RH_PROCESS_MODEL").ok().as_deref()))
 }
 
-/// Renderer processes with the site model: `RH_MULTIPROCESS=1` and not `per-tab`.
+/// Renderer processes with the site model: enabled and not `per-tab`.
 pub fn site_mode() -> bool {
     #[cfg(test)]
     if let Some(host) = HOST_FOR_TESTS.with(|h| h.borrow().clone()) {
