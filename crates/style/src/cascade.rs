@@ -2593,6 +2593,8 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
         v.parse::<f32>().ok().map(|n| format!("{n}px"))
     };
     match tag {
+        // Only an image button maps its width and height (HTML §15.4.3).
+        "input" if !el.attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("image")) => {}
         // A canvas's width/height attributes set its bitmap (natural) size,
         // not its CSS size (HTML §15.4.3 maps them only for the others).
         "img" | "td" | "th" | "table" | "iframe" | "video" | "embed" | "object" | "hr" | "col" | "colgroup" | "svg" | "input" | "select" => {
