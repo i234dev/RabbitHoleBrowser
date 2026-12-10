@@ -42,6 +42,9 @@ fn grouped(value: u64) -> String {
 }
 
 fn main() {
+    // Explicit rerun-if lines below replace the default "any file changed"
+    // rule, so the script must name itself.
+    println!("cargo:rerun-if-changed=build.rs");
     let manifest = env::var_os("CARGO_MANIFEST_DIR").unwrap();
     let root = Path::new(&manifest).join("../..");
     let js = read(&root, "crates/js/tests/test262_baseline.txt");
