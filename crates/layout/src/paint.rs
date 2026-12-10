@@ -11,6 +11,16 @@ use rabbithole_gfx::{Canvas, Color, FontContext, FontId, Matrix, Paint, Point, R
 use rabbithole_style::{BorderStyle, Shadow, TextDecorationStyle};
 use std::sync::OnceLock;
 
+/// Scale x, scale y, translation x, translation y.
+type Aff = (f32, f32, f32, f32);
+
+fn map_rect((sx, sy, tx, ty): Aff, r: Rect) -> Rect {
+    Rect::new(r.x * sx + tx, r.y * sy + ty, r.w * sx, r.h * sy)
+}
+
+/// A device pixel the video covers only partly because of an irregular clip.
+pub type ClippedPixel = (u32, u32, u32, u8);
+
 /// Geometry in scrolled document coordinates for an opaque video image
 /// and the source-over content painted above it.
 #[derive(Clone, Debug)]
@@ -22,6 +32,10 @@ pub struct VideoPlane {
     pub foreground: Option<std::sync::Arc<RasterForeground>>,
     // Underlying page colours of partially covered device pixels only.
     edges: std::sync::Arc<[(u32, u32, u32)]>,
+    // Device pixels (relative to `device_clip`) that an irregular clip
+    // (rounded corners, a clip path) leaves partly or fully uncovered:
+    // x, y, page colour underneath, coverage 0..=254.
+    clipped: std::sync::Arc<[ClippedPixel]>,
     device_clip: Rect,
     // Difference between the first visible raster row and the logical scroll.
     raster_offset_y: f32,
@@ -40,6 +54,12 @@ pub fn video_plane_on_background(list: &DisplayList, target: &std::sync::Arc<rab
 /// content still uses the logical viewport, including its fractional scroll.
 pub fn video_plane_in_raster(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>,
     viewport: Rect, scale: f32, fonts: &FontContext, background: Color, canvas_y: f32) -> Option<VideoPlane> {
+    video_plane_checked(list, target, viewport, scale, fonts, background, canvas_y).ok()
+}
+
+/// Like [`video_plane_in_raster`], naming the reason when the video cannot be a layer.
+pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>,
+    viewport: Rect, scale: f32, fonts: &FontContext, background: Color, canvas_y: f32) -> Result<VideoPlane, &'static str> {
     use DisplayItem as D;
     macro_rules! fallback {
         ($reason:expr, $index:expr) => {{
@@ -47,14 +67,16 @@ pub fn video_plane_in_raster(list: &DisplayList, target: &std::sync::Arc<rabbith
             if *TRACE.get_or_init(|| std::env::var("RH_VIDEO_LAYER_TRACE").as_deref() == Ok("1")) {
                 eprintln!("rh_video fallback {} {}", $index, $reason);
             }
-            return None;
+            return Err($reason);
         }};
     }
-    let mut origin = Some((0.0, 0.0));
+    // Maps coordinates local to the current transform stack to document
+    // coordinates, while it only translates and scales (positive factors).
+    let mut origin: Option<Aff> = Some((1.0, 1.0, 0.0, 0.0));
     let mut origins = Vec::new();
     // An irregular clip still bounds later draws, but a picture inside it
     // cannot be composited with a single rectangular clip.
-    if !scale.is_finite() || scale <= 0.0 { return None; }
+    if !scale.is_finite() || scale <= 0.0 { return Err("bad-scale"); }
     // The GUI blits the overscanned page at this whole-device-pixel offset.
     let blit_y = ((canvas_y - viewport.y) * scale).round();
     let raster_y = canvas_y - blit_y / scale;
@@ -63,6 +85,7 @@ pub fn video_plane_in_raster(list: &DisplayList, target: &std::sync::Arc<rabbith
     let mut layers: Vec<Rect> = Vec::new();
     let mut plane: Option<VideoPlane> = None;
     let mut target_index = 0;
+    let mut masked = false;
     let mut foreground_items = Vec::new();
     // The content image and rectangular clip both use snap() at unit
     // scale. At other scales they retain the original CSS coordinates.
@@ -74,39 +97,42 @@ pub fn video_plane_in_raster(list: &DisplayList, target: &std::sync::Arc<rabbith
         }
     };
     for (index, item) in list.items.iter().enumerate() {
-        let (clip, irregular) = *clips.last()?;
+        let (clip, irregular) = *clips.last().ok_or("unbalanced-clips")?;
         match item {
             D::PushTransform(m) => {
                 origins.push(origin);
-                origin = origin.filter(|_| m[..4] == [1.0, 0.0, 0.0, 1.0])
-                    .map(|(x, y)| (x + m[4], y + m[5]));
+                let axis_aligned = m.iter().all(|v| v.is_finite()) && m[1] == 0.0 && m[2] == 0.0 && m[0] > 0.0 && m[3] > 0.0;
+                origin = origin.filter(|_| axis_aligned)
+                    .map(|(sx, sy, tx, ty)| (sx * m[0], sy * m[3], sx * m[4] + tx, sy * m[5] + ty));
             }
             D::PushFixed => {
                 origins.push(origin);
-                origin = origin.map(|_| (viewport.x, viewport.y));
+                origin = origin.map(|_| (1.0, 1.0, viewport.x, viewport.y));
             }
-            D::PopFixed | D::PopTransform => origin = origins.pop()?,
+            D::PopFixed | D::PopTransform => origin = origins.pop().ok_or("unbalanced-transforms")?,
             D::PushClip(r) | D::PushClipRounded(r, _) | D::PushClipPath { bounds: r, .. } => {
-                let bounds = origin.map_or(clip, |(x, y)| {
-                    let r = r.translate(x, y);
-                    clip.intersect(&if matches!(item, D::PushClip(_)) { image_rect(r) } else { r })
+                let bounds = origin.map_or(clip, |a| {
+                    let r = map_rect(a, *r);
+                    clip.intersect(&if matches!(item, D::PushClip(_)) && a.0 == 1.0 && a.1 == 1.0 { image_rect(r) } else { r })
                 });
-                clips.push((bounds, irregular || origin.is_none() || !matches!(item, D::PushClip(_))));
+                let scaled = origin.is_some_and(|a| a.0 != 1.0 || a.1 != 1.0);
+                clips.push((bounds, irregular || scaled || origin.is_none() || !matches!(item, D::PushClip(_))));
             }
-            D::PopClip => { clips.pop()?; }
+            D::PopClip => { clips.pop().ok_or("unbalanced-clips")?; }
             D::PushLayer(r) => {
                 // begin_layer saves one extra device pixel around its bounds.
                 let pad = 1.0 / scale;
-                let bounds = origin.map_or(clip, |(x, y)| Rect::new(r.x+x-pad, r.y+y-pad, r.w+2.0*pad, r.h+2.0*pad));
+                let bounds = origin.map_or(clip, |a| { let r = map_rect(a, *r); Rect::new(r.x-pad, r.y-pad, r.w+2.0*pad, r.h+2.0*pad) });
                 layers.push(clip.intersect(&bounds));
             }
-            D::PopLayer(_) => { layers.pop()?; }
+            D::PopLayer(_) => { layers.pop().ok_or("unbalanced-layers")?; }
             D::Image { rect, src, image, opacity, pixelated } if std::sync::Arc::ptr_eq(image, target) => {
-                let Some((x,y)) = origin else { fallback!("transformed-video", index) };
-                let dest = image_rect(rect.translate(x, y));
+                let Some(a) = origin else { fallback!("transformed-video", index) };
+                // A scaled video is placed by the transform, unsnapped.
+                let dest = if a.0 == 1.0 && a.1 == 1.0 { image_rect(map_rect(a, *rect)) } else { map_rect(a, *rect) };
                 let visible = dest.intersect(&clip);
                 if plane.is_some() { fallback!("multiple-images", index); }
-                if irregular { fallback!("nonrectangular-video-clip", index); }
+                masked = irregular;
                 if !layers.is_empty() || *opacity != 1.0 { fallback!("video-opacity-group", index); }
                 if visible.is_empty() { fallback!("outside-viewport", index); }
                 let device = |v: f32, origin: f32| (v - origin) * scale;
@@ -122,9 +148,9 @@ pub fn video_plane_in_raster(list: &DisplayList, target: &std::sync::Arc<rabbith
                     (src.h - image.height as f32).abs() < 0.5 {
                     Rect::new(0.0, 0.0, image.width as f32, image.height as f32)
                 } else { *src };
-                if !*pixelated && (src.w > 4.0 * dest.w * scale || src.h > 4.0 * dest.h * scale) { return None; }
+                if !*pixelated && (src.w > 4.0 * dest.w * scale || src.h > 4.0 * dest.h * scale) { fallback!("heavy-downscale", index); }
                 target_index = index;
-                plane = Some(VideoPlane { dest, src, clip: visible, pixelated: *pixelated, foreground: None, edges: Default::default(), device_clip, raster_offset_y: raster_y - viewport.y });
+                plane = Some(VideoPlane { dest, src, clip: visible, pixelated: *pixelated, foreground: None, edges: Default::default(), clipped: Default::default(), device_clip, raster_offset_y: raster_y - viewport.y });
             }
             _ => {
                 let Some(v) = &plane else { continue };
@@ -136,10 +162,10 @@ pub fn video_plane_in_raster(list: &DisplayList, target: &std::sync::Arc<rabbith
                 // The normal foreground painter replays affine transforms.
                 // Include ink conservatively if a simple translated bounding
                 // box is unavailable (glyph overhang, a rotated control).
-                if let Some((x, y)) = origin {
+                if let Some(a) = origin {
                     if !matches!(item, D::Text { .. }) {
                         if let Some(bounds) = crate::damage::item_bounds(item) {
-                            if bounds.translate(x, y).intersect(&clip).intersect(&v.clip).is_empty() { continue; }
+                            if map_rect(a, bounds).intersect(&clip).intersect(&v.clip).is_empty() { continue; }
                         }
                     }
                 }
@@ -157,17 +183,72 @@ pub fn video_plane_in_raster(list: &DisplayList, target: &std::sync::Arc<rabbith
     }
     let Some(mut plane) = plane else { fallback!("no-top-level-image", list.items.len()) };
     if !foreground_items.is_empty() {
-        plane.foreground = RasterForeground::raster(list, target_index, &foreground_items, plane.clip, viewport, scale, fonts)?;
+        plane.foreground = RasterForeground::raster(list, target_index, &foreground_items, plane.clip, viewport, scale, fonts).ok_or("foreground-unrenderable")?;
     }
     let device_dest = Rect::new((plane.dest.x - viewport.x) * scale, (plane.dest.y - raster_y) * scale,
         plane.dest.w * scale, plane.dest.h * scale);
     if [device_dest.x, device_dest.y, device_dest.right(), device_dest.bottom()].iter().any(|v| v.fract() != 0.0) {
         plane.capture_edges(list, target_index, viewport, scale, fonts, background, device_dest);
     }
-    Some(plane)
+    if masked { plane.capture_clip_mask(list, target_index, viewport, scale, fonts, background); }
+    Ok(plane)
+}
+
+/// Blend `video` over `page` with `coverage` 0..=254 (premultiplied-free RGB).
+fn blend_clipped(page: u32, video: u32, coverage: u8) -> u32 {
+    let c = coverage as u32;
+    let channel = |shift: u32| {
+        let (p, v) = ((page >> shift) & 255, (video >> shift) & 255);
+        (p * (255 - c) + v * c + 127) / 255
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 impl VideoPlane {
+    /// Record the pixels of the video rectangle that the enclosing rounded or
+    /// path clips do not fully cover, with the page colour under them, so that
+    /// `composite` can restore them after painting the rectangular picture.
+    fn capture_clip_mask(&mut self, list: &DisplayList, target: usize, viewport: Rect, scale: f32,
+        fonts: &FontContext, background: Color) {
+        use DisplayItem as D;
+        let clip = self.device_clip;
+        let (w, h) = (clip.w as u32, clip.h as u32);
+        if w == 0 || h == 0 { return; }
+        let fixed = (viewport.x - self.clip.x, viewport.y - self.clip.y);
+        let view = Rect::new(-1e7, -1e7, 2e7, 2e7);
+        let setup = |canvas: &mut Canvas| {
+            canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+            State::nested(-self.clip.x, -self.clip.y, fixed, gfx_ext_available())
+        };
+        // Coverage: white fill through the clips replayed up to the video.
+        let mut cover = Canvas::new(w, h);
+        cover.clear(Color::BLACK);
+        let mut state = setup(&mut cover);
+        for item in list.items[..target].iter() {
+            if matches!(item, D::PushClip(_) | D::PushClipRounded(..) | D::PushClipPath { .. } | D::PopClip |
+                D::PushFixed | D::PopFixed | D::PushTransform(_) | D::PopTransform) {
+                paint_item(item, &mut cover, fonts, &mut state, view);
+            }
+        }
+        let fill = D::Rect { rect: Rect::new(-1e5, -1e5, 2e5, 2e5), color: Color::WHITE, radius: 0.0 };
+        paint_item(&fill, &mut cover, fonts, &mut state, view);
+        // The page underneath: everything painted before the video.
+        let mut page = Canvas::new(w, h);
+        page.clear(Color::WHITE);
+        if background.a != 0 { page.fill_rect(Rect::new(0.0, 0.0, clip.w, clip.h), background); }
+        let mut state = setup(&mut page);
+        for item in &list.items[..target] { paint_item(item, &mut page, fonts, &mut state, view); }
+        let mut out = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let coverage = ((cover.data[i] >> 8) & 255) as u8;
+                if coverage < 255 { out.push((x, y, page.data[i] & 0xffffff, coverage)); }
+            }
+        }
+        self.clipped = out.into();
+    }
+
     fn capture_edges(&mut self, list: &DisplayList, target: usize, viewport: Rect, scale: f32,
         fonts: &FontContext, background: Color, dest: Rect) {
         let clip = self.device_clip;
@@ -216,9 +297,24 @@ impl VideoPlane {
                 }
             });
         if drawn {
+            self.restore_clipped(canvas, clip, visible);
             if let Some(foreground) = &self.foreground { foreground.paint(canvas, clip, area); }
         }
         drawn
+    }
+}
+
+impl VideoPlane {
+    /// Put the page back under the pixels an irregular clip does not cover.
+    fn restore_clipped(&self, canvas: &mut Canvas, clip: Rect, visible: Rect) {
+        let v = visible.intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
+        for &(x, y, page, coverage) in self.clipped.iter() {
+            let (px, py) = (clip.x + x as f32, clip.y + y as f32);
+            if px >= v.x && px < v.right() && py >= v.y && py < v.bottom() {
+                let i = py as usize * canvas.width as usize + px as usize;
+                canvas.data[i] = blend_clipped(page, canvas.data[i], coverage);
+            }
+        }
     }
 }
 
@@ -1918,5 +2014,123 @@ mod video_plane_tests {
         }
         list.items.push(DisplayItem::Filtered { bounds: rect, filters: Vec::new(), svg: None, items: Vec::new() });
         assert!(video_plane(&list, &image, viewport, 1.0, &fonts).is_none());
+    }
+
+    /// A video inside `border-radius` + `overflow: hidden` is still a layer: its
+    /// corners show the page, and content above it stays visible.
+    #[test]
+    fn rounded_clip_keeps_the_corners_of_the_page() {
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 80.0, 50.0);
+        let picture = |v: u8| {
+            let mut image = Image::new(16, 16, [v, v, v, 255].repeat(256));
+            image.video_frame = true;
+            Arc::new(image)
+        };
+        let (old, new) = (picture(0), picture(255));
+        let rect = Rect::new(10.0, 10.0, 40.0, 30.0);
+        let scene = |image: Arc<Image>| {
+            let mut list = DisplayList::default();
+            list.items.push(DisplayItem::Rect { rect: viewport, color: Color::rgb(20, 60, 200), radius: 0.0 });
+            list.items.push(DisplayItem::PushClipRounded(rect, [(12.0, 12.0); 4]));
+            list.items.push(DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 16.0, 16.0), image, opacity: 1.0, pixelated: false });
+            list.items.push(DisplayItem::Rect { rect: Rect::new(14.0, 30.0, 20.0, 6.0), color: Color::rgb(200, 30, 30), radius: 0.0 });
+            list.items.push(DisplayItem::PopClip);
+            list
+        };
+        let (stale, fresh) = (scene(old), scene(new.clone()));
+        for scale in [1.0f32, 2.0] {
+            let (w, h) = ((80.0 * scale) as u32, (50.0 * scale) as u32);
+            let mut reference = Canvas::new(w, h);
+            reference.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+            paint_with_fixed_origin(&fresh, &mut reference, &fonts, 0.0, 0.0, (0.0, 0.0));
+            let mut page = Canvas::new(w, h);
+            page.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+            paint_with_fixed_origin(&stale, &mut page, &fonts, 0.0, 0.0, (0.0, 0.0));
+            // Video compositing works in device pixels: it needs an identity transform.
+            page.pop_transform();
+            let plane = video_plane(&fresh, &new, viewport, scale, &fonts).expect("rounded clip is a layer");
+            assert!(!plane.clipped.is_empty());
+            assert!(plane.foreground.is_some());
+            let area = Rect::new(0.0, 0.0, w as f32, h as f32);
+            assert!(plane.composite(&mut page, new.pixels(), (16, 16), area, (0.0, 0.0), scale));
+            let corner = (10.0 * scale) as usize * w as usize + (10.0 * scale) as usize;
+            assert_eq!(page.data[corner] & 0xffffff, 0x143cc8, "scale {scale}: the corner shows the page");
+            let centre = (25.0 * scale) as usize * w as usize + (20.0 * scale) as usize;
+            assert_eq!(page.data[centre] & 0xffffff, 0xffffff);
+            for (i, (a, b)) in reference.data.iter().zip(&page.data).enumerate() {
+                for shift in [0, 8, 16] {
+                    let (r, o) = ((a >> shift) & 255u32, (b >> shift) & 255u32);
+                    assert!(r.abs_diff(o) <= 3, "scale {scale} pixel {i}: {a:x} vs {b:x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checked_plane_names_the_reason() {
+        let image = Arc::new(Image::new(4, 4, vec![255; 64]));
+        let viewport = Rect::new(0.0, 0.0, 80.0, 50.0);
+        let mut list = DisplayList::default();
+        list.items = vec![
+            DisplayItem::PushLayer(viewport),
+            DisplayItem::Image { rect: viewport, src: Rect::new(0.0, 0.0, 4.0, 4.0), image: image.clone(), opacity: 1.0, pixelated: true },
+            DisplayItem::PopLayer(0.5),
+        ];
+        let fonts = FontContext::new();
+        let reason = video_plane_checked(&list, &image, viewport, 1.0, &fonts, Color::WHITE, 0.0).err();
+        assert_eq!(reason, Some("video-opacity-group"));
+    }
+
+    /// A video inside `transform: scale(1.005)` (a zoom some players apply) is
+    /// placed by the transform and stays a layer.
+    #[test]
+    fn scaled_video_is_a_layer() {
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 80.0, 50.0);
+        let picture = |v: u8| {
+            let mut image = Image::new(16, 16, [v, v, v, 255].repeat(256));
+            image.video_frame = true;
+            Arc::new(image)
+        };
+        let (old, new) = (picture(0), picture(255));
+        let rect = Rect::new(10.0, 10.0, 40.0, 30.0);
+        let scene = |image: Arc<Image>| {
+            let mut list = DisplayList::default();
+            list.items.push(DisplayItem::Rect { rect: viewport, color: Color::rgb(20, 60, 200), radius: 0.0 });
+            list.items.push(DisplayItem::PushClip(Rect::new(0.0, 0.0, 80.0, 50.0)));
+            list.items.push(DisplayItem::PushTransform([1.1, 0.0, 0.0, 1.1, -3.0, -2.0]));
+            list.items.push(DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 16.0, 16.0), image, opacity: 1.0, pixelated: false });
+            list.items.push(DisplayItem::Rect { rect: Rect::new(14.0, 30.0, 20.0, 6.0), color: Color::rgb(200, 30, 30), radius: 0.0 });
+            list.items.push(DisplayItem::PopTransform);
+            list.items.push(DisplayItem::PopClip);
+            list
+        };
+        let (stale, fresh) = (scene(old), scene(new.clone()));
+        let plane = video_plane(&fresh, &new, viewport, 1.0, &fonts).expect("a scaled video is a layer");
+        assert!((plane.dest.x - 8.0).abs() < 1e-3 && (plane.dest.w - 44.0).abs() < 1e-3, "{:?}", plane.dest);
+        assert!((plane.dest.y - 9.0).abs() < 1e-3 && (plane.dest.h - 33.0).abs() < 1e-3, "{:?}", plane.dest);
+        // A rotation still is not.
+        let mut rotated = fresh.clone();
+        rotated.items[2] = DisplayItem::PushTransform([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(video_plane_checked(&rotated, &new, viewport, 1.0, &fonts, Color::WHITE, 0.0).err(), Some("transformed-video"));
+        let mut reference = Canvas::new(80, 50);
+        reference.push_transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        paint_with_fixed_origin(&fresh, &mut reference, &fonts, 0.0, 0.0, (0.0, 0.0));
+        let mut page = Canvas::new(80, 50);
+        page.push_transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        paint_with_fixed_origin(&stale, &mut page, &fonts, 0.0, 0.0, (0.0, 0.0));
+        let area = Rect::new(0.0, 0.0, 80.0, 50.0);
+        assert!(plane.composite(&mut page, new.pixels(), (16, 16), area, (0.0, 0.0), 1.0));
+        for y in 0..50usize {
+            for x in 0..80usize {
+                // Skip the antialiased perimeter of the scaled picture.
+                if x < 10 || x > 50 || y < 11 || y > 40 { continue; }
+                let (a, b) = (reference.data[y * 80 + x], page.data[y * 80 + x]);
+                for shift in [0, 8, 16] {
+                    assert!(((a >> shift) & 255).abs_diff((b >> shift) & 255) <= 3, "pixel {x},{y}: {a:x} vs {b:x}");
+                }
+            }
+        }
     }
 }

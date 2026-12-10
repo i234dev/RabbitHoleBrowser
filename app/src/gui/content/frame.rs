@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use rabbithole_engine::layout::paint::{PageLayer, VideoPlane};
-use rabbithole_engine::script::{FrameTiming, VideoReader};
+use rabbithole_engine::script::{perf::{self, Counter}, FrameTiming, VideoReader};
 
 /// The player holds a weak callback. Dropping the displayed frame releases
 /// its subscription even when the decoder is waiting for input.
@@ -21,7 +21,11 @@ impl VideoLayer {
         let pending = Arc::new(AtomicBool::new(false));
         let flag = pending.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if !flag.swap(true, Ordering::AcqRel) { redraw(); }
+            perf::add(Counter::Wakes, 1);
+            if !flag.swap(true, Ordering::AcqRel) {
+                perf::add(Counter::WakesSent, 1);
+                redraw();
+            }
         });
         reader.listen(&wake);
         Self { plane, reader, size, pending, _wake: wake }
@@ -31,6 +35,8 @@ impl VideoLayer {
         self.pending.store(false, Ordering::Release);
         let (_, pic) = self.reader.current()?;
         if (pic.width, pic.height) != self.size { return None; }
+        perf::add(Counter::VideoLayers, 1);
+        let _t = perf::timer(Counter::VideoLayerNs);
         if self.plane.composite(dst, &pic.rgba, self.size, area, scroll, scale) {
             return pic.timing;
         }
@@ -62,7 +68,8 @@ impl Pixels {
 pub struct Frame {
     /// Increases with every frame of a tab.
     pub seq: u64,
-    pub video: Option<VideoLayer>,
+    /// Videos the window composites from their players (live pictures).
+    pub video: Vec<VideoLayer>,
     /// Fixed and sticky content, and what is painted above it, composited
     /// over the canvas in order (each moves its own way while scrolling).
     pub layers: Vec<Arc<PageLayer>>,
@@ -125,7 +132,11 @@ impl Frame {
             }
         }
         if scroll == self.scroll && scale == self.scale {
-            if let Some(timing) = self.video.as_ref().and_then(|v| v.present(dst, area, scroll, scale)) {
+            let mut timing = None;
+            for v in &self.video {
+                timing = v.present(dst, area, scroll, scale).or(timing);
+            }
+            if let Some(timing) = timing {
                 return Some((timing, "layer"));
             }
             return self.raster_timing.clone().map(|t| (t, "content"));
@@ -235,7 +246,7 @@ mod tests {
             scroll: (0.0, 60.0),
             content: (2.0, 1000.0),
             background: Color::WHITE,
-            layers: Vec::new(), video: None, raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         let mut dst = Canvas::new(2, 20);
         // Scrolled to 70: the frame row 20 (doc y=70) is at the top.

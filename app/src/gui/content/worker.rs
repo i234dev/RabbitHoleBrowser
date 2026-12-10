@@ -1624,6 +1624,10 @@ impl Worker {
         self.adopt_anchor_scroll();
         let Some(page) = self.page.as_mut() else { return };
         let video_paint = page.video_paint_start();
+        let _perf = page.incr.video_frame_pending.then(|| {
+            rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::Paints, 1);
+            rabbithole_engine::script::perf::timer(rabbithole_engine::script::perf::Counter::PaintNs)
+        });
         self.dirty = false;
         // Child frames are rasterized now, when a frame is shown.
         self.engine.present(page);
@@ -1814,13 +1818,31 @@ impl Worker {
         let covered = Rect::new(origin.0, origin.1, w as f32 / s, h as f32 / s);
         self.frame_seq += 1;
         let viewport = Rect::new(sx, sy, vp.width, vp.height);
-        let video = if self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty() && self.focus.is_none() {
-            page.video_plane_in_raster(viewport, s, origin.1).map(|(plane, reader, size)| {
-                let sink = self.sink.clone();
-                let (tab, epoch) = (self.tab_id, self.epoch);
-                VideoLayer::new(plane, reader, size, move || sink(tab, epoch, FromContent::VideoReady))
-            })
-        } else { None };
+        // The inspector, find bar and text edits are painted over the page
+        // and would be covered by a video layer. A focus ring only matters
+        // when it overlaps a video (a tapped control often keeps focus).
+        let video: Vec<VideoLayer> = if self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty() {
+            let ring = self.focus.and_then(|n| page.rect_of(n)).map(|r| Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0));
+            let planes = page.video_planes_in_raster(viewport, s, origin.1);
+            // A fixed element reports page coordinates of the scrolled view.
+            let covered_by_ring = ring.is_some_and(|r| planes.iter().any(|(p, _, _)|
+                !r.intersect(&p.clip).is_empty() || !r.translate(sx, sy).intersect(&p.clip).is_empty()));
+            if covered_by_ring {
+                rabbithole_engine::script::perf::note_layer_reject("focus-ring-over-video");
+                page.clear_video_layers();
+                Vec::new()
+            } else {
+                planes.into_iter().map(|(plane, reader, size)| {
+                    let sink = self.sink.clone();
+                    let (tab, epoch) = (self.tab_id, self.epoch);
+                    VideoLayer::new(plane, reader, size, move || sink(tab, epoch, FromContent::VideoReady))
+                }).collect()
+            }
+        } else {
+            rabbithole_engine::script::perf::note_layer_reject("inspector-edit-or-find-bar");
+            page.clear_video_layers();
+            Vec::new()
+        };
         let frame = Frame {
             layers,
             raster_timing: page.raster_video_timing(viewport),

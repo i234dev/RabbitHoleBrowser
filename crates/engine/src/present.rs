@@ -151,6 +151,9 @@ pub(crate) struct VideoSource {
     reader: rabbithole_script::VideoReader,
     geometry: Option<VideoGeometry>,
     timing: Option<rabbithole_script::FrameTiming>,
+    /// The last frame handed to the embedder carries a layer for this video,
+    /// so it shows new pictures without a page repaint.
+    layered: Option<(u32, u32)>,
 }
 
 struct VideoGeometry {
@@ -162,59 +165,91 @@ struct VideoGeometry {
     plane: Option<rabbithole_layout::paint::VideoPlane>,
 }
 
+/// A video the embedder can composite itself: its plane, the reader of its
+/// current picture and the picture size the plane was built for.
+pub type VideoPlaneSource = (rabbithole_layout::paint::VideoPlane, rabbithole_script::VideoReader, (u32, u32));
+
 impl Page {
     pub(crate) fn trace_video_source(&mut self, node: NodeId, timing: &rabbithole_script::FrameTiming) {
-        if let Some(source) = self.video_source.as_mut().filter(|s| s.node == node) {
+        if let Some(source) = self.video_sources.iter_mut().find(|s| s.node == node) {
             source.timing = Some(timing.clone());
         }
     }
 
     /// Timing of the content raster when media tracing is enabled.
     pub fn raster_video_timing(&self, viewport: rabbithole_gfx::Rect) -> Option<rabbithole_script::FrameTiming> {
-        let source = self.video_source.as_ref()?;
-        let timing = source.timing.as_ref()?;
-        let rect = self.rect_of(source.node)?;
-        (!rect.intersect(&viewport).is_empty()).then(|| timing.clone())
+        self.video_sources.iter().find_map(|source| {
+            let timing = source.timing.as_ref()?;
+            let rect = self.rect_of(source.node)?;
+            (!rect.intersect(&viewport).is_empty()).then(|| timing.clone())
+        })
     }
 
     pub(crate) fn invalidate_video_foreground(&mut self) {
-        if let Some(source) = self.video_source.as_mut() { source.geometry = None; }
+        for source in &mut self.video_sources { source.geometry = None; }
     }
 
     pub(crate) fn track_video(&mut self, node: NodeId, reader: rabbithole_script::VideoReader) {
-        if let Some(source) = self.video_source.as_mut().filter(|s| s.node == node) {
+        if let Some(source) = self.video_sources.iter_mut().find(|s| s.node == node) {
             source.reader = reader;
         } else {
-            self.video_source = Some(Box::new(VideoSource { node, reader, geometry: None, timing: None }));
+            self.video_sources.push(VideoSource { node, reader, geometry: None, timing: None, layered: None });
         }
+    }
+
+    /// Does the embedder composite pictures of this size for `node` itself?
+    /// Then a new picture needs neither a copy into the page nor a repaint.
+    pub fn video_layered(&self, node: NodeId, size: (u32, u32)) -> bool {
+        rabbithole_script::perf::fast_path() && self.video_sources.iter().any(|s| s.node == node && s.layered == Some(size))
+    }
+
+    /// The frame being delivered has no video layers (they are off, or an
+    /// overlay such as the inspector or find bar is painted over the page).
+    pub fn clear_video_layers(&mut self) {
+        for source in &mut self.video_sources { source.layered = None; }
     }
 
     /// Cache both eligible and obstructed geometry across picture-only
     /// replacements. Layout, display list rebuilds, scrolling and zoom
     /// invalidate it. Inner scroll translations rebuild the display list.
-    pub fn video_plane(&mut self, viewport: rabbithole_gfx::Rect, scale: f32) -> Option<(rabbithole_layout::paint::VideoPlane, rabbithole_script::VideoReader, (u32, u32))> {
-        self.video_plane_in_raster(viewport, scale, viewport.y)
+    pub fn video_planes(&mut self, viewport: rabbithole_gfx::Rect, scale: f32) -> Vec<VideoPlaneSource> {
+        self.video_planes_in_raster(viewport, scale, viewport.y)
     }
 
     /// Use the backing canvas origin when an overscanned page is blitted at a rounded offset.
-    pub fn video_plane_in_raster(&mut self, viewport: rabbithole_gfx::Rect, scale: f32, canvas_y: f32) -> Option<(rabbithole_layout::paint::VideoPlane, rabbithole_script::VideoReader, (u32, u32))> {
-        let source = self.video_source.as_mut()?;
+    /// Marks the returned videos as layered: the caller delivers them with the frame.
+    pub fn video_planes_in_raster(&mut self, viewport: rabbithole_gfx::Rect, scale: f32, canvas_y: f32) -> Vec<VideoPlaneSource> {
         static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *DISABLED.get_or_init(|| std::env::var("RH_MEDIA_DISABLE_VIDEO_LAYER").as_deref() == Ok("1")) { return None; }
-        let image = self.images.get(&source.node)?;
-        if !image.video_frame { return None; }
-        let size = (image.width, image.height);
+        if *DISABLED.get_or_init(|| std::env::var("RH_MEDIA_DISABLE_VIDEO_LAYER").as_deref() == Ok("1")) { return Vec::new(); }
+        let images = &self.images;
+        self.video_sources.retain(|s| images.get(&s.node).is_some_and(|i| i.video_frame));
+        // Without the fast path only a lone video gets a layer.
+        let allow = rabbithole_script::perf::fast_path() || self.video_sources.len() == 1;
         let generation = self.incr.generation();
-        if let Some(g) = &source.geometry {
-            if g.generation == generation && g.viewport == viewport && g.canvas_y == canvas_y && g.scale == scale && g.size == size {
-                return Some((g.plane.clone()?, source.reader.clone(), size));
+        let mut out = Vec::new();
+        for source in &mut self.video_sources {
+            source.layered = None;
+            let Some(image) = self.images.get(&source.node) else { continue };
+            let size = (image.width, image.height);
+            let plane = match &source.geometry {
+                Some(g) if g.generation == generation && g.viewport == viewport && g.canvas_y == canvas_y && g.scale == scale && g.size == size => g.plane.clone(),
+                _ => {
+                    let plane = if allow {
+                        match rabbithole_layout::paint::video_plane_checked(&self.display_list, image, viewport, scale, &self.fonts, self.background, canvas_y) {
+                            Ok(plane) => Some(plane),
+                            Err(reason) => { rabbithole_script::perf::note_layer_reject(reason); None }
+                        }
+                    } else { rabbithole_script::perf::note_layer_reject("several-videos-no-fast-path"); None };
+                    source.geometry = Some(VideoGeometry { generation, viewport, canvas_y, scale, size, plane: plane.clone() });
+                    plane
+                }
+            };
+            if let Some(plane) = plane {
+                source.layered = Some(size);
+                out.push((plane, source.reader.clone(), size));
             }
         }
-        let plane = if self.images.values().filter(|i| i.video_frame).take(2).count() == 1 {
-            rabbithole_layout::paint::video_plane_in_raster(&self.display_list, image, viewport, scale, &self.fonts, self.background, canvas_y)
-        } else { None };
-        source.geometry = Some(VideoGeometry { generation, viewport, canvas_y, scale, size, plane: plane.clone() });
-        Some((plane?, source.reader.clone(), size))
+        out
     }
 }
 

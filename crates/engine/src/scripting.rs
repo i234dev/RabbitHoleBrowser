@@ -860,6 +860,9 @@ impl HostEnv for EngineEnv<'_> {
         self.page.track_video(node, reader);
         self.engine.replace_video_frame(self.page, node, width, height, rgba);
     }
+    fn video_layered(&mut self, node: NodeId, width: u32, height: u32) -> bool {
+        self.page.video_layered(node, (width, height))
+    }
     fn trace_video_frame(&mut self, node: NodeId, timing: rabbithole_script::FrameTiming) {
         self.page.trace_video_source(node, &timing);
         self.page.incr.video_timings.retain(|(n, _)| *n != node);
