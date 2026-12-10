@@ -206,6 +206,10 @@ pub enum ToContent {
     /// Panic on the content thread (tests of the crash recovery, and the
     /// typed `about:crashes?tabpanic` trigger).
     Crash,
+    /// Tests: paint at every scroll message, as before pixel reuse, to
+    /// compare what the UI shows ahead of a repaint with the repaint.
+    #[cfg(test)]
+    RepaintEveryScroll,
 }
 
 /// What the UI should know about the page to route input.

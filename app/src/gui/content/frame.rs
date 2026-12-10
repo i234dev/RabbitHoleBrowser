@@ -189,6 +189,11 @@ impl std::ops::Deref for PixelData {
 }
 
 impl Pixels {
+    /// A copy of `data` (`width` x `height` device px) in one pass.
+    pub fn from_slice(width: u32, height: u32, data: &[u32]) -> Pixels {
+        Pixels { width, height, data: data.to_vec().into() }
+    }
+
     /// Take the pixels of a painted canvas.
     pub fn from_canvas(canvas: &mut Canvas) -> Pixels {
         Pixels { width: canvas.width, height: canvas.height, data: std::mem::take(&mut canvas.data).into() }

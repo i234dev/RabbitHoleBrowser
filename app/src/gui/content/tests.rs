@@ -23,6 +23,7 @@ mod selection;
 mod service_workers;
 mod sso;
 mod scroll_events;
+mod scroll_reuse;
 mod spa;
 
 /// Messages received by the fake UI: (when, tab id, message).
@@ -750,6 +751,8 @@ fn frame_at(rx: &Received, y: f32) -> Frame {
 fn fixed_header_below_a_scrolling_box_stays_in_paint_order() {
     let (sink, rx) = sink();
     let h = spawn(1, &sink);
+    // These compare the UI ahead of a repaint with the repaint itself.
+    h.send(ToContent::RepaintEveryScroll);
     let html = "<body style='margin:0;height:2000px'><header style='position:fixed;top:0;width:100%;height:60px;background:red'></header><div style='position:relative;z-index:2;width:40px;height:60px;background:blue'></div>";
     load(&h, html);
     let (_, FromContent::Frame(f)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap() else { unreachable!() };
@@ -768,6 +771,8 @@ fn fixed_header_below_a_scrolling_box_stays_in_paint_order() {
 fn fixed_groups_around_scrolling_content_stay_in_place() {
     let (sink, rx) = sink();
     let h = ContentHandle::spawn(1, 1, config(ViewSize::new(400, 300, 1.25)), sink.clone());
+    // These compare the UI ahead of a repaint with the repaint itself.
+    h.send(ToContent::RepaintEveryScroll);
     h.send(ToContent::SetActive(true));
     // Header, a box above it, footer, and a tall box above the footer.
     let html = "<style>*{margin:0}main{height:2500px;background:linear-gradient(black,white)}\
@@ -802,6 +807,8 @@ fn fixed_groups_around_scrolling_content_stay_in_place() {
 fn sticky_header_stays_in_place_until_its_container_ends() {
     let (sink, rx) = sink();
     let h = ContentHandle::spawn(1, 1, config(ViewSize::new(400, 300, 1.25)), sink.clone());
+    // These compare the UI ahead of a repaint with the repaint itself.
+    h.send(ToContent::RepaintEveryScroll);
     h.send(ToContent::SetActive(true));
     // The heading sticks from scroll 50 to 630, then leaves with its section.
     let html = "<style>*{margin:0}#before{height:50px;background:#ddd}section{height:600px;background:linear-gradient(#123,#9ab)}\
@@ -969,6 +976,8 @@ fn fixed_bars_keep_their_pixels_through_every_scroll_frame() {
     let (sink, rx) = sink();
     let view = ViewSize::new(400, 300, 1.25);
     let h = ContentHandle::spawn(1, 1, config(view), sink.clone());
+    // These compare the UI ahead of a repaint with the repaint itself.
+    h.send(ToContent::RepaintEveryScroll);
     h.send(ToContent::SetActive(true));
     let html = "<style>*{margin:0}header,footer{position:fixed;left:0;width:100%;height:20px;color:white;background:#781753}header{top:0}footer{bottom:0;background:#285539}main{height:2500px;background:linear-gradient(black,white)}</style><main></main><header>Top</header><footer>Bottom</footer>";
     load(&h, html);
