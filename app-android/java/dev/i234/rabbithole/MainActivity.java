@@ -39,6 +39,80 @@ public class MainActivity extends NativeActivity {
 
     private static native void nativeTrim(int level);
 
+    private static native void nativeVisible(boolean visible);
+
+    private static native void nativeBack();
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        try {
+            nativeVisible(true);
+        } catch (UnsatisfiedLinkError e) {
+            // Native side not registered yet: it starts in the foreground.
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        try {
+            nativeVisible(false);
+        } catch (UnsatisfiedLinkError e) {
+            // Native side not registered yet.
+        }
+        super.onStop();
+    }
+
+    /**
+     * Back: the native side closes a menu, goes back in history or calls
+     * sendToBackground(). Never finish the activity: a finished NativeActivity
+     * cannot be started again in the same process (winit's event loop is
+     * created once).
+     */
+    @Override
+    public void onBackPressed() {
+        try {
+            nativeBack();
+        } catch (UnsatisfiedLinkError e) {
+            moveTaskToBack(true);
+        }
+    }
+
+    /** Relaunch the app shortly after this process ends (last resort). */
+    public void scheduleRestart() {
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (launch == null) {
+                return;
+            }
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            int flags = PendingIntent.FLAG_CANCEL_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent pi = PendingIntent.getActivity(this, 4103, launch, flags);
+            ((android.app.AlarmManager) getSystemService(Context.ALARM_SERVICE)).set(android.app.AlarmManager.RTC, System.currentTimeMillis() + 500, pi);
+        } catch (RuntimeException e) {
+            // The user can start the app again from the launcher.
+        }
+    }
+
+    /** Send the app to the background (called by the native side). */
+    public void sendToBackground() {
+        runOnUiThread(() -> moveTaskToBack(true));
+    }
+
+    /**
+     * The activity is going away. winit's event loop cannot be created a
+     * second time in this process, so end the process: the state was saved
+     * by onStop, and the next launch starts fresh. EXIT_SELF with status 0
+     * is not reported as a crash.
+     */
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (!isChangingConfigurations()) {
+            System.exit(0);
+        }
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);

@@ -26,7 +26,7 @@ impl App {
         #[cfg(not(target_os = "android"))]
         let full = size;
         let (Some(nw), Some(nh)) = (NonZeroU32::new(full.width), NonZeroU32::new(full.height)) else { return };
-        if w == 0 || h == 0 || self.surface.is_none() {
+        if w == 0 || h == 0 || self.surface.is_none() || self.hidden {
             return;
         }
         if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {

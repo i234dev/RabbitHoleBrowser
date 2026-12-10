@@ -872,6 +872,14 @@ const IMPORTANCE_VISIBLE: i32 = 200;
 /// Most exit records examined per start.
 pub const MAX_EXIT_RECORDS: usize = 16;
 
+/// A non-severe record whose importance says the app was not visible
+/// (perceptible, service, top-sleeping, cached, ...): the system closed it
+/// in the background. Importance 0 means unknown and does not count. Vendor
+/// killers (description like "[UNKNOWN] o-kill(4010)") fall under this rule.
+fn closed_in_background(r: &ExitRecord) -> bool {
+    !exit_reason_severe(r.reason) && r.importance > IMPORTANCE_VISIBLE
+}
+
 /// Decide what each exit record (newer than the stored `exit-seen`,
 /// newest first) deserves, plus the marker-only case. `first_scan`: no
 /// `exit-seen` yet, so only the newest record counts. `covered(start)`:
@@ -882,13 +890,21 @@ pub fn plan_startup(marker: Option<&Marker>, records: &[ExitRecord], first_scan:
     let mut plan = Vec::new();
     for (i, r) in records.iter().enumerate().take(n) {
         let same = marker.is_some_and(|m| m.pid == r.pid);
-        let verdict = if !exit_reason_interesting(r.reason) {
+        let verdict = if r.reason == 1 && r.status == 0 {
+            // EXIT_SELF, status 0: the app ended itself on purpose (relaunch).
+            Verdict::Ignore
+        } else if !exit_reason_interesting(r.reason) {
             if same {
                 Verdict::Note
             } else {
                 Verdict::Ignore
             }
-        } else if exit_reason_severe(r.reason) || same || r.importance <= IMPORTANCE_VISIBLE {
+        } else if exit_reason_severe(r.reason) {
+            Verdict::Banner
+        } else if closed_in_background(r) {
+            // The system's importance beats a stale in-use marker.
+            Verdict::Note
+        } else if same || r.importance <= IMPORTANCE_VISIBLE {
             Verdict::Banner
         } else {
             Verdict::Note
@@ -955,7 +971,13 @@ fn report_tail(s: &mut String, all_records: &str, state: &str) {
 pub fn format_exit_report(kind: &str, r: &ExitRecord, marker: Option<&Marker>, all_records: &str, state: &str) -> String {
     let mut s = report_head(kind, (r.ts_ms.max(0) / 1000) as u64);
     let _ = writeln!(s, "reason: {} ({})\nstatus: {}\nimportance: {}", reason_name(r.reason), r.reason, r.status, r.importance);
-    let fg = if marker.is_some_and(|m| m.pid == r.pid) {
+    let fg = if closed_in_background(r) {
+        if marker.is_some_and(|m| m.pid == r.pid) {
+            format!("no (importance {}; stale in-use marker)", r.importance)
+        } else {
+            format!("no (importance {})", r.importance)
+        }
+    } else if marker.is_some_and(|m| m.pid == r.pid) {
         "yes (marker present)".to_string()
     } else if r.importance <= IMPORTANCE_VISIBLE {
         format!("yes (importance {})", r.importance)
@@ -963,6 +985,9 @@ pub fn format_exit_report(kind: &str, r: &ExitRecord, marker: Option<&Marker>, a
         format!("no (importance {})", r.importance)
     };
     let _ = writeln!(s, "foreground at exit: {fg}\npss: {} kB\nrss: {} kB\ndescription: {}", r.pss_kb, r.rss_kb, r.description);
+    if closed_in_background(r) {
+        s.push_str("classified: closed by the system in the background (not a crash)\n");
+    }
     if let Some(t) = &r.trace {
         s.push_str("\n--- ANR trace (first 64 KiB) ---\n");
         s.push_str(t);
@@ -1347,8 +1372,15 @@ mod tests {
         let m = Marker { pid: 10, start: 1_700_000_000 };
         let none = |_: u64| false;
         let plan = |m: Option<&Marker>, r: &[ExitRecord]| plan_startup(m, r, false, none);
-        // (a) marker pid matches a SIGNALED record
-        assert_eq!(plan(Some(&m), &[rec(10, 2, 400)]), vec![(0, Verdict::Banner)]);
+        // (a) marker pid matches a SIGNALED record: visible banner, cached note
+        assert_eq!(plan(Some(&m), &[rec(10, 2, 100)]), vec![(0, Verdict::Banner)]);
+        assert_eq!(plan(Some(&m), &[rec(10, 2, 400)]), vec![(0, Verdict::Note)]);
+        assert_eq!(plan(Some(&m), &[rec(10, 3, 400)]), vec![(0, Verdict::Note)]);
+        // CRASH at 400 stays a banner; unknown importance falls back to the marker
+        assert_eq!(plan(Some(&m), &[rec(10, 4, 400)]), vec![(0, Verdict::Banner)]);
+        assert_eq!(plan(Some(&m), &[rec(10, 13, 0)]), vec![(0, Verdict::Banner)]);
+        // a deliberate self exit (status 0) is ignored
+        assert_eq!(plan(Some(&m), &[rec(10, 1, 100)]), vec![(0, Verdict::Ignore)]);
         // (b) USER_REQUESTED with the marker: quiet note; (c) without: ignored
         assert_eq!(plan(Some(&m), &[rec(10, 10, 100)]), vec![(0, Verdict::Note)]);
         assert_eq!(plan(None, &[rec(10, 10, 100)]), vec![(0, Verdict::Ignore)]);
@@ -1357,8 +1389,9 @@ mod tests {
         assert_eq!(plan(None, &[rec(11, 3, 100)]), vec![(0, Verdict::Banner)]);
         // (f) a severe reason is a banner at any importance
         assert_eq!(plan(None, &[rec(11, 5, 400)]), vec![(0, Verdict::Banner)]);
-        // (g) OTHER with the marker
-        assert_eq!(plan(Some(&m), &[rec(10, 13, 400)]), vec![(0, Verdict::Banner)]);
+        // (g) OTHER with the marker: banner while visible, note in the background
+        assert_eq!(plan(Some(&m), &[rec(10, 13, 100)]), vec![(0, Verdict::Banner)]);
+        assert_eq!(plan(Some(&m), &[rec(10, 13, 400)]), vec![(0, Verdict::Note)]);
         // (h) marker, no record, nothing written: "unexpected"; (i) covered: nothing
         assert_eq!(plan(Some(&m), &[]), vec![(usize::MAX, Verdict::Banner)]);
         assert_eq!(plan(Some(&m), &[rec(11, 3, 400)]), vec![(0, Verdict::Note), (usize::MAX, Verdict::Banner)]);
@@ -1366,6 +1399,22 @@ mod tests {
         // (j) the first scan only looks at the newest record
         assert_eq!(plan_startup(None, &[rec(12, 2, 100), rec(11, 2, 100)], true, none), vec![(0, Verdict::Banner)]);
         assert_eq!(plan(None, &[rec(12, 2, 100), rec(11, 2, 100)]).len(), 2);
+    }
+
+    #[test]
+    fn oem_background_kill_is_a_quiet_note() {
+        let m = Marker { pid: 4010, start: 1_700_000_000 };
+        let mut r = rec(4010, 13, 400);
+        r.description = "[UNKNOWN] o-kill(4010)".into();
+        r.rss_kb = 91_000;
+        assert_eq!(plan_startup(Some(&m), &[r.clone()], false, |_| false), vec![(0, Verdict::Note)]);
+        let text = format_exit_report("note", &r, Some(&m), "", "");
+        assert!(text.contains("foreground at exit: no (importance 400; stale in-use marker)"), "{text}");
+        assert!(text.contains("classified: closed by the system in the background (not a crash)"), "{text}");
+        assert!(!text.contains("yes (marker present)"));
+        // A visible record keeps the old wording and has no classification.
+        let v = format_exit_report("exit", &rec(4010, 13, 100), Some(&m), "", "");
+        assert!(v.contains("foreground at exit: yes (marker present)") && !v.contains("classified:"), "{v}");
     }
 
     #[test]
@@ -1414,7 +1463,7 @@ mod tests {
         let dir = CrashDir::new(temp("startup"));
         let m = Marker { pid: 10, start: 1_700_000_000 };
         let state = "origin: https://example.org\nnav start https://example.org/a/b?q=1#x\nmemory: VmRSS 1kB, VmHWM 2kB\n";
-        let recs = [rec(10, 13, 400), rec(9, 3, 400), rec(8, 10, 100)];
+        let recs = [rec(10, 13, 100), rec(9, 3, 400), rec(8, 10, 100)];
         dir.set_exit_seen(0);
         let names = run_startup(&dir, Some(m), &recs, state);
         assert_eq!(names.len(), 2);

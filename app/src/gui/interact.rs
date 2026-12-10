@@ -1151,7 +1151,7 @@ impl App {
         // Popups: Esc closes; arrows navigate menus.
         if self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some() {
             match &event.logical_key {
-                Key::Named(NamedKey::Escape) => {
+                Key::Named(NamedKey::Escape) | Key::Named(NamedKey::BrowserBack) => {
                     self.menu = None;
                     self.context_menu = None;
                     self.dropdown = None;
@@ -1290,7 +1290,7 @@ impl App {
                 let home = self.settings.homepage.clone();
                 return self.navigate_tab(idx, &home, true);
             }
-            Key::Named(NamedKey::BrowserBack) => return self.go_history(-1),
+            Key::Named(NamedKey::BrowserBack) => return self.back_action(),
             Key::Named(NamedKey::BrowserForward) => return self.go_history(1),
             Key::Named(NamedKey::BrowserRefresh) => return self.reload(false),
             Key::Character(c) if alt && c.to_lowercase() == "d" => return self.focus_url_field(),

@@ -366,6 +366,9 @@ static PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
 /// URLs other apps asked us to open, and trim levels, waiting for the UI thread.
 static PENDING_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PENDING_TRIM: Mutex<Option<i32>> = Mutex::new(None);
+/// The latest visibility the activity reported (`onStart` / `onStop`).
+static PENDING_VISIBLE: Mutex<Option<bool>> = Mutex::new(None);
+static PENDING_BACK: Mutex<bool> = Mutex::new(false);
 
 pub fn set_proxy(proxy: EventLoopProxy<UserEvent>) {
     let _ = PROXY.set(Mutex::new(proxy));
@@ -385,6 +388,38 @@ pub fn take_pending_urls() -> Vec<String> {
 
 pub fn take_pending_trim() -> Option<i32> {
     PENDING_TRIM.lock().ok().and_then(|mut t| t.take())
+}
+
+pub fn take_pending_visible() -> Option<bool> {
+    PENDING_VISIBLE.lock().ok().and_then(|mut v| v.take())
+}
+
+pub fn take_pending_back() -> bool {
+    PENDING_BACK.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or(false)
+}
+
+/// `MainActivity.nativeVisible(boolean)`: onStart (true) / onStop (false).
+extern "system" fn native_visible<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, visible: bool) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        if let Ok(mut v) = PENDING_VISIBLE.lock() {
+            *v = Some(visible);
+        }
+        wake(UserEvent::Visibility);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `MainActivity.nativeBack()`: the back gesture or key reached the activity.
+extern "system" fn native_back<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        if let Ok(mut b) = PENDING_BACK.lock() {
+            *b = true;
+        }
+        wake(UserEvent::Back);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 /// `MainActivity.nativeIntent(String)`: onNewIntent with a VIEW link.
@@ -427,6 +462,8 @@ pub fn register_natives(app: &AndroidApp) {
             [
                 NativeMethod::from_raw_parts(jni_str!("nativeIntent"), jni_str!("(Ljava/lang/String;)V"), native_intent as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeTrim"), jni_str!("(I)V"), native_trim as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeVisible"), jni_str!("(Z)V"), native_visible as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
             ]
         };
         unsafe { env.register_native_methods(&class, &methods) }
@@ -502,6 +539,19 @@ fn with_activity<T>(f: impl for<'a> FnOnce(&mut jni::Env<'a>, &JObject<'a>) -> R
             None
         }
     }
+}
+
+/// Send the task to the background instead of finishing the activity.
+pub fn move_task_to_back() {
+    with_activity(|env, a| env.call_method(a, jni_str!("sendToBackground"), jni_sig!("()V"), &[]).map(|_| ()));
+}
+
+/// Last resort when the event loop cannot be created again: schedule a
+/// relaunch of the launcher activity and end the process with status 0.
+pub fn restart_process() -> ! {
+    with_activity(|env, a| env.call_method(a, jni_str!("scheduleRestart"), jni_sig!("()V"), &[]).map(|_| ()));
+    crash::mark_running(false);
+    std::process::exit(0)
 }
 
 /// Ask for the permissions downloads need (storage on Android 8-9,
