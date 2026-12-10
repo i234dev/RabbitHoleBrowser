@@ -258,6 +258,46 @@ impl VideoPlane {
     /// fully uncovered. For serialization between processes.
     pub fn clipped(&self) -> &[ClippedPixel] { &self.clipped }
 
+    /// The plane of a video inside a child frame, for the frame's owner.
+    /// The frame's raster (scrolled to `frame_scroll`, this plane being
+    /// built for it) is drawn 1:1 with its origin at device pixel `at` of
+    /// the owner's raster, which starts at document point `owner_origin`
+    /// (`owner_offset_y`: see [`VideoPlane::raster_offset_y`]). Edges, the
+    /// irregular clip and the foreground are relative to the device clip,
+    /// so they move with it.
+    pub fn in_frame(&self, frame_scroll: (f32, f32), at: (f32, f32), owner_origin: (f32, f32), owner_offset_y: f32, scale: f32) -> VideoPlane {
+        let from_y = frame_scroll.1 + self.raster_offset_y;
+        let map = |r: Rect| Rect::new(owner_origin.0 + ((r.x - frame_scroll.0) * scale + at.0) / scale,
+            owner_origin.1 + ((r.y - from_y) * scale + at.1) / scale, r.w, r.h);
+        VideoPlane { dest: map(self.dest), clip: map(self.clip), device_clip: self.device_clip.translate(at.0, at.1),
+            raster_offset_y: owner_offset_y, ..self.clone() }
+    }
+
+    /// Why this plane cannot stay under content that another plane
+    /// (a frame's picture) is drawn over: the device `region` of the
+    /// raster touches pixels an irregular clip leaves uncovered, or ink
+    /// painted above the plane.
+    pub fn obstructs(&self, region: Rect) -> Option<&'static str> {
+        let (ox, oy) = (self.device_clip.x, self.device_clip.y);
+        if self.clipped.iter().any(|&(x, y, _, _)| !Rect::new(ox + x as f32, oy + y as f32, 1.0, 1.0).intersect(&region).is_empty()) {
+            return Some("frame-rounded");
+        }
+        if let Some(f) = &self.foreground {
+            let rows = f.pixels.len() / f.width.max(1);
+            let r = region.intersect(&Rect::new(ox, oy, f.width as f32, rows as f32));
+            if !r.is_empty() {
+                for y in r.y.floor() as usize..r.bottom().ceil() as usize {
+                    for x in r.x.floor() as usize..r.right().ceil() as usize {
+                        if f.pixels[(y - oy as usize) * f.width + (x - ox as usize)] >> 24 != 0 {
+                            return Some("frame-obstructed");
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// The visible video in device pixels (relative to the raster).
     pub fn device_clip(&self) -> Rect { self.device_clip }
 

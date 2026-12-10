@@ -298,9 +298,16 @@ pub struct ChildFrame {
     /// The child painted at device scale 1, kept to repaint only what
     /// changed (like the top-level page) instead of everything.
     canvas: Option<Canvas>,
+    /// Where the owner draws `image` (see [`Page::frame_plane_candidates`]).
+    plane: Option<FramePlane>,
 }
 
 impl ChildFrame {
+    /// The frame's page changed (a script did not tell): it is painted again.
+    pub(crate) fn mark_changed(&mut self, changed: bool) {
+        self.dirty |= changed;
+    }
+
     /// The browsing context keeps its current document while its script runs.
     pub(crate) fn has_document(&self) -> bool {
         self.page.is_some() || DETACHED.with(|d| d.borrow().iter().any(|&(id, _)| id == self.id))
@@ -371,6 +378,10 @@ struct ParserFrameFrontier {
 }
 
 impl Frames {
+    pub(crate) fn child_page_mut(&mut self, index: usize) -> Option<&mut Page> {
+        self.children.get_mut(index)?.page.as_deref_mut()
+    }
+
     pub fn get(&self, node: NodeId) -> Option<&ChildFrame> {
         self.children.iter().find(|f| f.node == node)
     }
@@ -1238,7 +1249,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None, plane: None });
                     if matches!(page.doc.tag(node), Some("iframe" | "frame")) {
                         page.doc.track_frame_owner(node);
                     }
@@ -1466,7 +1477,7 @@ impl Engine {
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None, plane: None });
         page.doc.track_frame_owner(node);
         Some(id)
     }
@@ -1515,7 +1526,7 @@ impl Engine {
     /// that has never been painted is painted now (its raster is what
     /// layout sees as the iframe's image). Returns true when any frame
     /// changed (the embedder should present a new frame).
-    fn paint_frames(&self, page: &mut Page) -> bool {
+    pub(crate) fn paint_frames(&self, page: &mut Page) -> bool {
         let mut any = false;
         let mut first = false;
         for c in page.frames.children.iter_mut() {
@@ -2704,5 +2715,112 @@ impl EngineEnv<'_> {
         let from_origin = origin_of(self.page);
         self.engine.frames.borrow_mut().outbox.push(FrameMessage { from: self.page.frame_id, from_origin, to: target, data, target_origin });
         set_mail_pending();
+    }
+}
+
+/// Where a frame's raster is drawn in its owner, as last placed (the
+/// owner's display list is walked again only when one of these changes).
+struct FramePlane {
+    generation: u64,
+    viewport: Rect,
+    canvas_y: f32,
+    scale: f32,
+    image: Arc<Image>,
+    plane: Result<rabbithole_layout::paint::VideoPlane, &'static str>,
+}
+
+fn contains_rect(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x - 1e-3 && inner.y >= outer.y - 1e-3 && inner.right() <= outer.right() + 1e-3 && inner.bottom() <= outer.bottom() + 1e-3
+}
+
+impl Page {
+    pub(crate) fn forget_frame_planes(&mut self) {
+        for c in &mut self.frames.children { c.plane = None; }
+    }
+
+    /// Videos of child frames no longer have layers.
+    pub(crate) fn clear_frame_video_layers(&mut self) {
+        for c in &mut self.frames.children {
+            if let Some(child) = c.page.as_mut() { child.clear_video_layers(); }
+        }
+    }
+
+    /// Add the planes of the videos in child frames (nested ones too) to
+    /// `out`, in this page's raster coordinates (`viewport` and `canvas_y`
+    /// as for [`Page::video_planes_in_raster`]).
+    ///
+    /// A frame's picture is an image of its raster in this page's display
+    /// list. When it is drawn 1:1, its video is placed against the frame's
+    /// own display list (its scroll and size, the same device scale) and
+    /// moved by where the picture lands on this page's device grid
+    /// (`at`, whole device pixels): device pixel (x, y) of the frame's
+    /// raster is pixel (at.x + x, at.y + y) of this one, which is how the
+    /// owner paints the picture. The result is the same pixels as copying
+    /// the picture into the frame and painting everything again, so a new
+    /// picture needs neither a copy, a frame raster nor an owner repaint.
+    /// Cases it cannot place stay unlayered (the reason is noted):
+    /// a scaled, cropped or transformed picture, ink over the video or an
+    /// irregular clip touching it, and a video clipped by the frame
+    /// itself or one of its owner's clips (not by the viewport).
+    pub(crate) fn frame_plane_candidates(&mut self, viewport: Rect, scale: f32, canvas_y: f32, out: &mut Vec<crate::present::PlaneCandidate>) {
+        use rabbithole_script::perf::note_layer_reject as reject;
+        if !self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.has_video_sources())) {
+            return;
+        }
+        let generation = self.incr.generation();
+        let Page { frames, display_list, fonts, background, .. } = self;
+        for (index, c) in frames.children.iter_mut().enumerate() {
+            let (Some(child), Some(image)) = (c.page.as_mut(), c.image.clone()) else { continue };
+            if c.script_only || !child.has_video_sources() { continue; }
+            // The picture must show what the frame's display list says.
+            if c.unpainted || frames_unpainted(child) { reject("frame-unpainted"); continue; }
+            let (sx, sy) = child.page_scroll;
+            let inner = Rect::new(sx, sy, image.width as f32 / scale, image.height as f32 / scale);
+            let found = child.plane_candidates(inner, scale, sy);
+            if found.is_empty() { continue; }
+            let owner = match &c.plane {
+                Some(p) if p.generation == generation && p.viewport == viewport && p.canvas_y == canvas_y && p.scale == scale && Arc::ptr_eq(&p.image, &image) => p.plane.clone(),
+                _ => {
+                    let plane = rabbithole_layout::paint::video_plane_checked(display_list, &image, viewport, scale, fonts, *background, canvas_y);
+                    c.plane = Some(FramePlane { generation, viewport, canvas_y, scale, image: image.clone(), plane: plane.clone() });
+                    plane
+                }
+            };
+            let owner = match owner {
+                Ok(p) => p,
+                Err(why) => {
+                    reject(match why {
+                        "outside-viewport" => "frame-outside-viewport",
+                        "transformed-video" => "frame-transformed",
+                        "no-top-level-image" => "frame-not-drawn",
+                        "video-opacity-group" => "frame-opacity",
+                        _ => "frame-unplaceable",
+                    });
+                    continue;
+                }
+            };
+            // Drawn at its size, whole, with nothing cropped.
+            let (src, dest) = (owner.src, owner.dest);
+            if (src.w - image.width as f32).abs() > 0.01 || (src.h - image.height as f32).abs() > 0.01 || src.x.abs() > 0.01 || src.y.abs() > 0.01
+                || (dest.w * scale - src.w).abs() > 0.01 || (dest.h * scale - src.h).abs() > 0.01 {
+                reject("frame-scaled");
+                continue;
+            }
+            let raster_y = viewport.y + owner.raster_offset_y();
+            let at = (((dest.x - viewport.x) * scale).round(), ((dest.y - raster_y) * scale).round());
+            let seen_area = Rect::new(0.0, 0.0, viewport.w * scale, viewport.h * scale);
+            for mut cand in found {
+                let plane = cand.plane.in_frame((sx, sy), at, (viewport.x, raster_y), owner.raster_offset_y(), scale);
+                let seen = plane.device_clip().intersect(&seen_area);
+                if seen.is_empty() { reject("frame-outside-viewport"); continue; }
+                // What is outside the owner's visible part of the picture
+                // (the frame's edge, an owner's clip) would still show.
+                if !contains_rect(owner.device_clip(), seen) { reject("frame-clipped-video"); continue; }
+                if let Some(why) = owner.obstructs(seen) { reject(why); continue; }
+                cand.path.insert(0, index);
+                cand.plane = plane;
+                out.push(cand);
+            }
+        }
     }
 }

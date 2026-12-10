@@ -135,6 +135,13 @@ struct VideoOut {
 pub struct VideoReader(Weak<Shared>);
 
 impl VideoReader {
+    /// A reader of no player (it never has a picture), for tests of
+    /// embedders that only place videos.
+    #[doc(hidden)]
+    pub fn detached() -> VideoReader {
+        VideoReader(Weak::new())
+    }
+
     /// Do both readers look at the same player?
     pub fn same_player(&self, other: &VideoReader) -> bool {
         Weak::ptr_eq(&self.0, &other.0)

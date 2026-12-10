@@ -154,6 +154,9 @@ pub(crate) struct VideoSource {
     /// The last frame handed to the embedder carries a layer for this video,
     /// so it shows new pictures without a page repaint.
     layered: Option<(u32, u32)>,
+    /// The layer was dropped: the page's copy of the picture is as old as
+    /// the layer and is refreshed when the page is next presented.
+    resync: bool,
 }
 
 struct VideoGeometry {
@@ -187,13 +190,14 @@ impl Page {
 
     pub(crate) fn invalidate_video_foreground(&mut self) {
         for source in &mut self.video_sources { source.geometry = None; }
+        self.forget_frame_planes();
     }
 
     pub(crate) fn track_video(&mut self, node: NodeId, reader: rabbithole_script::VideoReader) {
         if let Some(source) = self.video_sources.iter_mut().find(|s| s.node == node) {
             source.reader = reader;
         } else {
-            self.video_sources.push(VideoSource { node, reader, geometry: None, timing: None, layered: None });
+            self.video_sources.push(VideoSource { node, reader, geometry: None, timing: None, layered: None, resync: false });
         }
     }
 
@@ -219,8 +223,10 @@ impl Page {
 
     /// The frame being delivered has no video layers (they are off, or an
     /// overlay such as the inspector or find bar is painted over the page).
+    /// Videos of child frames are included.
     pub fn clear_video_layers(&mut self) {
-        for source in &mut self.video_sources { source.layered = None; }
+        for source in &mut self.video_sources { source.resync |= source.layered.take().is_some(); }
+        self.clear_frame_video_layers();
     }
 
     /// Cache both eligible and obstructed geometry across picture-only
@@ -232,17 +238,30 @@ impl Page {
 
     /// Use the backing canvas origin when an overscanned page is blitted at a rounded offset.
     /// Marks the returned videos as layered: the caller delivers them with the frame.
+    /// Videos inside child frames (nested ones too) come with planes
+    /// placed in this page's coordinates when the frame's picture is drawn
+    /// unscaled and unobstructed (see `frames.rs`).
     pub fn video_planes_in_raster(&mut self, viewport: rabbithole_gfx::Rect, scale: f32, canvas_y: f32) -> Vec<VideoPlaneSource> {
         static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *DISABLED.get_or_init(|| std::env::var("RH_MEDIA_DISABLE_VIDEO_LAYER").as_deref() == Ok("1")) { return Vec::new(); }
+        self.clear_video_layers();
+        let found = self.plane_candidates(viewport, scale, canvas_y);
+        found.into_iter().map(|c| {
+            self.mark_layered(&c.path, c.source, c.size);
+            (c.plane, c.reader, c.size)
+        }).collect()
+    }
+
+    /// The planes of this page's videos and of those in its child frames,
+    /// in this page's raster coordinates. Nothing is marked layered yet.
+    pub(crate) fn plane_candidates(&mut self, viewport: rabbithole_gfx::Rect, scale: f32, canvas_y: f32) -> Vec<PlaneCandidate> {
         let images = &self.images;
         self.video_sources.retain(|s| images.get(&s.node).is_some_and(|i| i.video_frame));
         // Without the fast path only a lone video gets a layer.
         let allow = rabbithole_script::perf::fast_path() || self.video_sources.len() == 1;
         let generation = self.incr.generation();
         let mut out = Vec::new();
-        for source in &mut self.video_sources {
-            source.layered = None;
+        for (index, source) in self.video_sources.iter_mut().enumerate() {
             let Some(image) = self.images.get(&source.node) else { continue };
             let size = (image.width, image.height);
             let plane = match &source.geometry {
@@ -259,12 +278,45 @@ impl Page {
                 }
             };
             if let Some(plane) = plane {
-                source.layered = Some(size);
-                out.push((plane, source.reader.clone(), size));
+                out.push(PlaneCandidate { path: Vec::new(), source: index, plane, reader: source.reader.clone(), size });
             }
         }
+        self.frame_plane_candidates(viewport, scale, canvas_y, &mut out);
         out
     }
+
+    /// The video source `source` of the page reached through child frames
+    /// `path` shows its pictures through a layer.
+    fn mark_layered(&mut self, path: &[usize], source: usize, size: (u32, u32)) {
+        match path.split_first() {
+            None => {
+                let s = &mut self.video_sources[source];
+                (s.layered, s.resync) = (Some(size), false);
+            }
+            Some((&i, rest)) => {
+                if let Some(child) = self.frames.child_page_mut(i) { child.mark_layered(rest, source, size); }
+            }
+        }
+    }
+
+    pub(crate) fn has_video_resync(&self) -> bool {
+        self.video_sources.iter().any(|s| s.resync) || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.has_video_resync()))
+    }
+
+    pub(crate) fn has_video_sources(&self) -> bool {
+        !self.video_sources.is_empty() || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.has_video_sources()))
+    }
+}
+
+/// A video that can be a layer: where it is, its reader and the picture
+/// size the plane was built for, with the way to its page (child frame
+/// indexes from the page asked) and its index among that page's sources.
+pub(crate) struct PlaneCandidate {
+    pub path: Vec<usize>,
+    pub source: usize,
+    pub plane: rabbithole_layout::paint::VideoPlane,
+    pub reader: rabbithole_script::VideoReader,
+    pub size: (u32, u32),
 }
 
 impl Engine {
@@ -290,6 +342,9 @@ impl Engine {
     /// this before painting a page's display list themselves;
     /// [`Engine::render_damage`] and the other incremental paths call it.
     pub fn present(&self, page: &mut Page) {
+        if page.has_video_resync() && self.resync_videos(page) {
+            self.paint_frames(page);
+        }
         self.flush_display_list(page);
         if !page.incr.pending_svgs.is_empty() {
             match page.incr.present_area {
@@ -308,6 +363,31 @@ impl Engine {
         if crate::frames::frames_unpainted(page) {
             self.raster_frames(page, false);
         }
+    }
+
+    /// Copy the current pictures into the videos that lost their layer
+    /// (and those of child frames, which are then marked changed).
+    /// Returns whether a picture was replaced in the page or its frames.
+    fn resync_videos(&self, page: &mut Page) -> bool {
+        let mut any = false;
+        for c in page.frames.children.iter_mut() {
+            if let Some(child) = c.page.as_mut().filter(|p| p.has_video_resync()) {
+                let changed = self.resync_videos(child);
+                c.mark_changed(changed);
+                any |= changed;
+            }
+        }
+        for i in 0..page.video_sources.len() {
+            if !std::mem::take(&mut page.video_sources[i].resync) { continue; }
+            let node = page.video_sources[i].node;
+            let Some((_, frame)) = page.video_sources[i].reader.current() else { continue };
+            // (A new size needs layout: the next picture from the player does that.)
+            if page.images.get(&node).is_some_and(|img| (img.width, img.height) == (frame.width, frame.height)) {
+                self.replace_video_frame(page, node, frame.width, frame.height, frame.rgba.as_ref().clone());
+                any = true;
+            }
+        }
+        any
     }
 
     /// Rasterize the pending inline SVGs `wanted` selects (and still
@@ -486,5 +566,195 @@ mod video_tests {
         assert!(!damage.is_empty() && damage.iter().all(|r| r.w < 100.0 && r.h < 100.0));
         assert_eq!(canvas.data[2020], 0x00ff00);
         assert_eq!(page.incr.generation(), generation);
+    }
+
+    // ---- Videos inside child frames ----
+
+    const VIEW: (f32, f32) = (160.0, 120.0);
+
+    fn escape(html: &str) -> String {
+        html.replace('&', "&amp;").replace('"', "&quot;")
+    }
+
+    /// An 8x6 picture that differs in every pixel between phases.
+    fn picture(phase: u8) -> Vec<u8> {
+        (0..48u32).flat_map(|i| [(i * 19) as u8 ^ phase, (i * 7) as u8, phase.wrapping_add(i as u8), 255]).collect()
+    }
+
+    fn child_at<'a>(page: &'a mut Page, depth: usize) -> &'a mut Page {
+        let mut page = page;
+        for _ in 0..depth {
+            page = page.frames.children[0].page.as_mut().expect("child page");
+        }
+        page
+    }
+
+    /// `html` loaded with the picture of `phase` in the video `#v` of the
+    /// frame `depth` levels down, everything painted.
+    fn frame_scene(html: &str, scale: f32, depth: usize, phase: u8, setup: &dyn Fn(&Engine, &mut Page)) -> (Engine, Page) {
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.set_device_pixel_ratio(scale);
+        let mut page = engine.load_html(html, rabbithole_net::Url::parse("https://example.test/").unwrap(),
+            crate::Viewport { width: VIEW.0, height: VIEW.1 });
+        for _ in 0..100 {
+            engine.tick(&mut page);
+            let mut p = &page;
+            let mut found = true;
+            for _ in 0..depth {
+                match p.frames.children.first().and_then(|c| c.page.as_deref()) {
+                    Some(child) => p = child,
+                    None => { found = false; break; }
+                }
+            }
+            if found && p.doc.element_by_id("v").is_some() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let child = child_at(&mut page, depth);
+        let node = child.doc.element_by_id("v").expect("video in frame");
+        child.track_video(node, rabbithole_script::VideoReader::detached());
+        engine.replace_video_frame(child, node, 8, 6, picture(phase));
+        for _ in 0..3 { engine.sync_dirty_frames(&mut page); engine.present(&mut page); }
+        setup(&engine, &mut page);
+        for _ in 0..3 { engine.sync_dirty_frames(&mut page); engine.present(&mut page); }
+        (engine, page)
+    }
+
+    fn raster(engine: &Engine, page: &mut Page, scale: f32) -> rabbithole_gfx::Canvas {
+        engine.present(page);
+        let mut canvas = rabbithole_gfx::Canvas::new((VIEW.0 * scale) as u32, (VIEW.1 * scale) as u32);
+        canvas.clear(rabbithole_gfx::Color::WHITE);
+        canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        rabbithole_layout::paint(&page.display_list, &mut canvas, &page.fonts, page.page_scroll.0, page.page_scroll.1);
+        canvas.pop_transform();
+        canvas
+    }
+
+    fn view() -> Rect { Rect::new(0.0, 0.0, VIEW.0, VIEW.1) }
+
+    /// The frame's video becomes a layer, and drawing a new picture over
+    /// the old raster gives the pixels of painting everything with it.
+    fn assert_frame_layer(html: &str, scale: f32, depth: usize, setup: &dyn Fn(&Engine, &mut Page), tolerance: u32) {
+        let (engine, mut page) = frame_scene(html, scale, depth, 0, setup);
+        let mut actual = raster(&engine, &mut page, scale);
+        let planes = page.video_planes_in_raster(view(), scale, 0.0);
+        assert_eq!(planes.len(), 1, "one plane for the frame's video");
+        let node = child_at(&mut page, depth).doc.element_by_id("v").unwrap();
+        assert!(child_at(&mut page, depth).video_layered(node, (8, 6)), "the frame's source is layered");
+        let (plane, _, size) = &planes[0];
+        let area = Rect::new(0.0, 0.0, actual.width as f32, actual.height as f32);
+        let next = Image::new(8, 6, picture(219));
+        assert!(plane.composite(&mut actual, next.pixels(), *size, area, (0.0, 0.0), scale));
+        let (engine, mut reference) = frame_scene(html, scale, depth, 219, setup);
+        let expected = raster(&engine, &mut reference, scale);
+        assert_eq!((actual.width, actual.height), (expected.width, expected.height));
+        let wrong = actual.data.iter().zip(&expected.data).filter(|(a, b)|
+            [0, 8, 16].iter().any(|s| ((*a >> s) & 255).abs_diff((*b >> s) & 255) > tolerance)).count();
+        assert_eq!(wrong, 0, "pixels differ from a full repaint (scale {scale})");
+        // Without layers the pictures are copied again.
+        page.clear_video_layers();
+        assert!(!child_at(&mut page, depth).video_layered(node, (8, 6)));
+    }
+
+    fn assert_frame_rejected(html: &str, scale: f32, depth: usize, setup: &dyn Fn(&Engine, &mut Page)) {
+        let (engine, mut page) = frame_scene(html, scale, depth, 0, setup);
+        engine.present(&mut page);
+        assert!(page.video_planes_in_raster(view(), scale, 0.0).is_empty());
+        let node = child_at(&mut page, depth).doc.element_by_id("v").unwrap();
+        assert!(!child_at(&mut page, depth).video_layered(node, (8, 6)), "an unplaced video keeps copying pictures");
+    }
+
+    const CHILD: &str = "<style>*{margin:0}body{background:#cde}video{display:block;margin:10px 0 0 12px;width:40px;height:30px}</style><video id=v></video>";
+
+    fn page_with_frame(frame_style: &str, child: &str, before: &str, after: &str) -> String {
+        format!("<style>*{{margin:0}}iframe{{display:block;border:0;{frame_style}}}</style>{before}<iframe srcdoc=\"{}\"></iframe>{after}", escape(child))
+    }
+
+    const NOTHING: &dyn Fn(&Engine, &mut Page) = &|_, _| {};
+
+    #[test]
+    fn a_video_in_a_same_origin_frame_is_a_layer() {
+        let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "", "");
+        assert_frame_layer(&html, 1.0, 1, NOTHING, 0);
+        assert_frame_layer(&html, 2.0, 1, NOTHING, 2);
+    }
+
+    #[test]
+    fn a_video_in_a_cross_origin_frame_is_a_layer() {
+        // A sandboxed document without allow-same-origin has an opaque origin.
+        let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "", "").replace("<iframe ", "<iframe sandbox ");
+        assert_frame_layer(&html, 1.0, 1, NOTHING, 0);
+    }
+
+    #[test]
+    fn a_frame_at_a_fractional_offset_is_snapped_like_its_picture() {
+        let child = CHILD.replace("margin:10px 0 0 12px", "margin:10.3px 0 0 11.6px");
+        let html = page_with_frame("margin:0 0 0 7.6px;width:120px;height:80px", &child, "<div style=\"height:10.4px\"></div>", "");
+        assert_frame_layer(&html, 1.0, 1, NOTHING, 0);
+    }
+
+    #[test]
+    fn a_scrolled_frame_places_its_video_at_the_frame_scroll() {
+        let child = CHILD.replace("margin:10px 0 0 12px", "margin:100px 0 300px 12px");
+        let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", &child, "", "");
+        assert_frame_layer(&html, 1.0, 1, &|engine, page| { engine.frame_scroll_at(page, 30.0, 30.0, 0.0, 60.0); }, 0);
+        // The frame really scrolled: the video is 40px above where it starts.
+        let (_, page) = frame_scene(&html, 1.0, 1, 0, &|engine, page| { engine.frame_scroll_at(page, 30.0, 30.0, 0.0, 60.0); });
+        assert_eq!(page.frames.children[0].page.as_ref().unwrap().page_scroll.1, 60.0);
+    }
+
+    #[test]
+    fn a_frame_partly_below_the_viewport_keeps_its_layer() {
+        // The video starts at row 110 and the viewport ends at 120: only
+        // the viewport clips it.
+        let html = page_with_frame("margin:90px 0 0 14px;width:120px;height:80px", &CHILD.replace("margin:10px 0 0 12px", "margin:20px 0 0 12px"), "", "");
+        assert_frame_layer(&html, 1.0, 1, NOTHING, 0);
+    }
+
+    #[test]
+    fn content_over_the_frame_video_leaves_it_unlayered() {
+        let over = "<div style=\"position:absolute;left:30px;top:20px;width:30px;height:30px;background:#36c\"></div>";
+        assert_frame_rejected(&page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "", over), 1.0, 1, NOTHING);
+        // Ink elsewhere over the frame does not touch the video.
+        let corner = "<div style=\"position:absolute;left:110px;top:70px;width:20px;height:12px;background:#36c\"></div>";
+        assert_frame_layer(&page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "", corner), 1.0, 1, NOTHING, 0);
+    }
+
+    #[test]
+    fn a_scaled_or_rounded_frame_is_not_a_layer() {
+        let scaled = page_with_frame("margin:8px 0 0 14px;width:60px;height:40px;transform-origin:0 0;transform:scale(1.5)", CHILD, "", "");
+        assert_frame_rejected(&scaled, 1.0, 1, NOTHING);
+        // A rounded frame clips its corners; its video is in the middle,
+        // so it keeps a layer only when the corners are not under it.
+        let child = CHILD.replace("margin:10px 0 0 12px;width:40px;height:30px", "margin:0;width:120px;height:80px");
+        let rounded = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px;border-radius:30px;overflow:hidden", &child, "", "");
+        assert_frame_rejected(&rounded, 1.0, 1, NOTHING);
+    }
+
+    #[test]
+    fn a_video_in_a_nested_frame_is_a_layer() {
+        let inner = CHILD.to_string();
+        let middle = format!("<style>*{{margin:0}}iframe{{display:block;border:0;margin:6px 0 0 9px;width:90px;height:60px}}</style><iframe srcdoc=\"{}\"></iframe>", escape(&inner));
+        let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", &middle, "", "");
+        assert_frame_layer(&html, 1.0, 2, NOTHING, 0);
+    }
+
+    #[test]
+    fn dropping_a_frame_layer_refreshes_the_page_copy_and_far_frame_videos_still_play() {
+        let child = CHILD.replace("margin:10px 0 0 12px", "margin:3000px 0 0 12px");
+        let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", &child, "", "");
+        let (_, mut page) = frame_scene(&html, 1.0, 1, 0, NOTHING);
+        let node = child_at(&mut page, 1).doc.element_by_id("v").unwrap();
+        // A video far down a frame's own document is still handed pictures
+        // (only the top-level page skips far videos), so it keeps playing.
+        assert!(child_at(&mut page, 1).frame_depth != 0 && child_at(&mut page, 1).video_near_viewport(node));
+        // Dropping a layer marks the picture copy as stale.
+        let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "", "");
+        let (_, mut page) = frame_scene(&html, 1.0, 1, 0, NOTHING);
+        assert_eq!(page.video_planes_in_raster(view(), 1.0, 0.0).len(), 1);
+        assert!(!page.has_video_resync());
+        page.clear_video_layers();
+        assert!(page.has_video_resync());
+        assert_eq!(page.video_planes_in_raster(view(), 1.0, 0.0).len(), 1);
+        assert!(!page.has_video_resync(), "a video that stays layered needs no refresh");
     }
 }
