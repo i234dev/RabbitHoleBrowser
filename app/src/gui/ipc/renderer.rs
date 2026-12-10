@@ -326,7 +326,13 @@ impl NetworkBroker for RemoteNetworkBroker {
         let top_level = crate::gui::loader::take_top_level_navigation() && req.dest == rabbithole_engine::net::Destination::Document;
         match self.tab.filter(|_| top_level) {
             Some((tab, epoch)) => self.net.out.send(&ToBrowser::NetStartNav { id, tab, epoch, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() }),
-            None => self.net.out.send(&ToBrowser::NetStart { id, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() }),
+            None => {
+                // Which tab the request belongs to (tracker exception, blocked count).
+                if let Some((tab, epoch)) = self.tab {
+                    self.net.out.send(&ToBrowser::NetTab { id, tab, epoch });
+                }
+                self.net.out.send(&ToBrowser::NetStart { id, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() })
+            }
         }
         let head = {
             let deadline = std::time::Instant::now() + HEAD_TIMEOUT;
@@ -370,6 +376,7 @@ impl NetworkBroker for RemoteNetworkBroker {
             content_length: head.content_length,
             kind: head.kind,
             url_list: head.url_list,
+            raw_head: None,
             body: Box::new(RemoteBody { net: self.net.clone(), id, stream, current: Vec::new(), pos: 0, unacked: 0 }),
             abort,
         })
@@ -386,6 +393,9 @@ impl NetworkBroker for RemoteNetworkBroker {
         let id = self.net.next_id();
         let socket = Arc::new(Socket { state: Mutex::new(SocketState::default()), cv: Condvar::new() });
         lock(&self.net.sockets).insert(id, socket.clone());
+        if let Some((tab, epoch)) = self.tab {
+            self.net.out.send(&ToBrowser::NetTab { id, tab, epoch });
+        }
         self.net.out.send(&ToBrowser::WsConnect { id, url: url.clone(), protocols: protocols.to_vec(), initiator: initiator.cloned() });
         let opened = {
             let deadline = std::time::Instant::now() + WS_OPEN_TIMEOUT;
@@ -1376,6 +1386,14 @@ pub(super) fn browser_fetcher_for_tests(net: &Arc<Net>, rpc: &Arc<Rpc>) -> rabbi
     let mut fetcher = rabbithole_engine::net::Fetcher::isolated();
     fetcher.timeout = Duration::from_secs(10);
     use_browser(&mut fetcher, net, rpc);
+    fetcher
+}
+
+/// Like [`browser_fetcher_for_tests`], for requests of tab (`tab`, `epoch`).
+#[cfg(test)]
+pub(super) fn tab_fetcher_for_tests(net: &Arc<Net>, rpc: &Arc<Rpc>, tab: u64, epoch: u64) -> rabbithole_engine::net::Fetcher {
+    let mut fetcher = browser_fetcher_for_tests(net, rpc);
+    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: net.clone(), rpc: rpc.clone(), tab: Some((tab, epoch)) }));
     fetcher
 }
 

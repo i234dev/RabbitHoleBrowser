@@ -521,10 +521,26 @@ The browser runs the real `Fetcher::run` with:
   documented gap);
 - cookies attached and stored in the browser only; `document.cookie` answers
   only for the renderer's sites, without `HttpOnly` cookies;
-- CORS checks in the browser. Planned, not implemented yet: CORB-like checks
-  that empty no-cors responses of types a page cannot use (JSON, HTML, XML to
-  a cross-site no-cors request) before they reach the renderer; today such
-  opaque bodies reach the renderer.
+- CORS checks in the browser, and Opaque Response Blocking (ORB,
+  `crates/net/src/orb.rs`, implemented): a cross-origin response to a `no-cors`
+  request (or to an element load: image, script, stylesheet, media, font) of a
+  type the page cannot use but could steal (HTML, XML, JSON, PDF and other
+  documents, `text/plain` or unknown types that start like HTML, XML or JSON,
+  any `nosniff` response of those types, JSON anti-hijacking prefixes such as
+  `)]}'`, error statuses of those types) never reaches the renderer: the
+  request fails with a network error (`fetch` rejects with a `TypeError`, an
+  element fires `error`) and no head or body byte is sent. Only these
+  responses are read ahead (the first 1 KiB, before the head is forwarded);
+  same-origin, CORS and navigation responses and responses decided by their
+  head alone (stylesheets, responses without a type) are not delayed. The rules
+  and their differences from the ORB specification (a CORB-like denylist with
+  sniffing instead of the specification's allowlist, no JavaScript parse) are
+  in the module's documentation. The first block in a process is logged.
+  A hostile renderer can claim an initiator equal to the response's origin to
+  make a response "same-origin"; that is bounded by the site policy below (a
+  foreign initiator sends no credentials, an own one is the site's own data), so
+  ORB protects credentialed data of other sites against bugs and against
+  Spectre-style reads, not against a renderer that has taken over its own site.
 
 WebSocket (`crates/net/src/websocket.rs`, which calls `transport::connect`
 itself) and EventSource are brokered the same way as streams. `file:` URLs
@@ -543,7 +559,9 @@ functions, unit tested) to every request before running it.
 
 **Protocol** (`protocol.rs`, bounded decoding as everywhere):
 
-- Requests: `NetStart { id, req, cancellable, has_redirect_check }` (renderer),
+- Requests: `NetTab { id, tab, epoch }` (renderer, just before a `NetStart` or
+  `WsConnect` of that id: which tab the request belongs to),
+  `NetStart { id, req, cancellable, has_redirect_check }` (renderer),
   then `NetHead { id, result }`, `NetData { id, chunk }` (at most 64 KiB), `NetEnd
   { id, error }` (browser). Flow control: the browser keeps at most
   `NET_WINDOW` (512 KiB) unacknowledged per stream and the renderer sends
@@ -561,9 +579,17 @@ functions, unit tested) to every request before running it.
 - Each `NetStart` runs on its own browser thread (never the reader thread),
   with at most 128 streams, WebSockets and file reads at once per process;
   the excess gets an error. The fetcher is the App's loader fetcher (cookie
-  jar, disk cache, blocker, `NetContext`) with the tracker setting and
-  `Accept-Language` of the tab's last `Settings`. Network events are
-  reported once, by the renderer.
+  jar, disk cache, blocker, `NetContext`) with the `Accept-Language` of the
+  tab's last `Settings`. The tracker setting and its per-site exception come
+  from the tab the request names in `NetTab` (and that the process has): its
+  `Settings` and its top-level page, which the browser learns from the UI's own
+  navigations (`Navigate`, `ContextNavigate`, `LoadHtml`), never from the
+  initiator the renderer claims. A request that names no tab of the process
+  gets the global setting and no exception. Requests the blocker refuses are
+  counted per tab in the browser (`TabEntry::blocked`, restarted at each
+  top-level navigation); the browser puts that count in every `PageState` it
+  forwards and sends one itself when the count changes, which is what the menu
+  shows. Network events are reported once, by the renderer.
 - WebSocket: `WsConnect { id, url, protocols, initiator }`, `WsOpen`, then raw
   frame bytes both ways as `WsData` and `WsClose` (the renderer keeps the frame
   protocol; reads are flow controlled with `NetAck`, writes go through a
@@ -637,12 +663,17 @@ that joined because of `RH_RENDERER_LIMIT`). With the `site` process model:
   per-origin quota, but there is no cap on the number of origins of its sites
   or on the rate of calls. IndexedDB is bounded by the existing per-origin
   limit.
-- Not carried over: the per-site "allow trackers" exception (the tracker
-  setting is the tab's global one; it applies to the page the request comes
-  from, from the browser's settings), the per-tab blocked-request counter in the
-  menu, WebRTC (UDP is not brokered), and `Fetcher::download` (still the
-  browser's own path). A `localStorage` change by one process is not
-  pushed to another process that already read that origin.
+- Not carried over: WebRTC (UDP is not brokered), and `Fetcher::download`
+  (still the browser's own path). A `localStorage` change by one process is not
+  pushed to another process that already read that origin. The per-site tracker
+  exception follows the tab's top-level page as the UI last navigated it: a
+  redirect of the top-level document to another site keeps the exception of the
+  requested one (as in thread mode). The blocked count covers brokered requests
+  and WebSockets; cosmetic filtering stays in the renderer and is not counted.
+- ORB is not a defense against a renderer that lies about its initiator (see
+  the network broker section), and it can break a site that serves scripts or
+  images with an HTML, XML or JSON `Content-Type` whose body does not give it
+  away, together with `nosniff`. Thread mode applies ORB only with `RH_ORB=1`.
 - Requests are not rate limited beyond the stream cap.
 
 ## JIT policy per process

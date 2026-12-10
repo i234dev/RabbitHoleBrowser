@@ -803,6 +803,10 @@ pub struct Fetcher {
     pub block_trackers: bool,
     /// Requests refused by the blocker so far (shared by clones).
     pub blocked_requests: Arc<AtomicU64>,
+    /// Apply Opaque Response Blocking to this fetcher's own responses (see
+    /// [`crate::orb`]). Default: `RH_ORB=1`. The browser process of the
+    /// multiprocess mode applies it itself, per stream, and keeps this off.
+    pub orb: bool,
     /// Connection pools and caches (shared by clones).
     pub net: Arc<NetContext>,
     /// Which identity the request headers present (see [`HeaderProfile`]).
@@ -952,6 +956,7 @@ impl Default for Fetcher {
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             block_trackers: true,
             blocked_requests: Arc::new(AtomicU64::new(0)),
+            orb: crate::orb::enabled_by_env(),
             net: NetContext::shared(),
             header_profile: HeaderProfile::Browser,
             respect_robots: false,
@@ -1196,6 +1201,9 @@ struct Outcome {
     kind: ResponseType,
     url_list: Vec<Url>,
     body_abort: Option<BodyAbort>,
+    /// The real status and headers of an opaque response (which carries none),
+    /// for Opaque Response Blocking; never handed to a page.
+    raw_head: Option<(u16, Vec<(String, String)>)>,
 }
 
 #[derive(Default)]
@@ -1751,6 +1759,25 @@ impl Fetcher {
     /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
     /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules.
     fn run(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
+        let mut out = self.run_hops(req, cancellable)?;
+        if self.orb && self.network_broker.is_none() {
+            let initiator = req.initiator.as_ref().or(req.referer.as_ref());
+            let (status, headers) = match &out.raw_head {
+                Some((s, h)) => (*s, h.as_slice()),
+                None => (out.status, out.headers.as_slice()),
+            };
+            let meta = crate::orb::Meta { mode: req.mode, dest: req.dest, initiator, url_list: &out.url_list, status, headers };
+            match crate::orb::gate(&meta, out.body, false) {
+                Ok(passed) => out.body = passed.body,
+                Err(crate::orb::GateError::Blocked(why)) => return Err(FetchError::Other(format!("blocked by ORB: {why}"))),
+                Err(crate::orb::GateError::Read(e)) => return Err(FetchError::Io(e.to_string())),
+            }
+        }
+        Ok(out)
+    }
+
+    /// `run` without Opaque Response Blocking.
+    fn run_hops(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
         if let Some(broker) = &self.network_broker {
             let r = broker.run(req, cancellable, req.redirect_check.as_ref())?;
             return Ok(Outcome {
@@ -1764,6 +1791,7 @@ impl Fetcher {
                 kind: r.kind,
                 url_list: r.url_list,
                 body_abort: if cancellable { r.abort.map(BodyAbort::new) } else { None },
+                raw_head: r.raw_head,
             });
         }
         if self.block_trackers && crate::blocker::should_block(req) {
@@ -1888,7 +1916,7 @@ impl Fetcher {
                         let kind = if api { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
                         let reason = if kind == ResponseType::OpaqueRedirect { Some(String::new()) } else { hop.reason };
-                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
+                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort, raw_head: None });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -1960,6 +1988,7 @@ impl Fetcher {
             if matches!(req.dest, Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet) && script_mime_blocked(&hop.headers) {
                 return Err(FetchError::Other(format!("{url}: MIME type not allowed for scripts")));
             }
+            let raw_head = (tainting == ResponseType::Opaque).then(|| (hop.status, hop.headers.clone()));
             let (status, headers, body, kind) = match tainting {
                 ResponseType::Opaque => {
                     let body: Box<dyn Read + Send> = if cancellable && hop.body_abort.is_some() {
@@ -1974,7 +2003,7 @@ impl Fetcher {
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
             let reason = if kind == ResponseType::Opaque { Some(String::new()) } else { hop.reason };
-            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
+            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort, raw_head });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -2090,7 +2119,7 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason } = outcome;
+            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, raw_head: _ } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
@@ -2309,6 +2338,7 @@ impl Fetcher {
             content_length: o.content_length,
             kind: o.kind,
             url_list: o.url_list,
+            raw_head: o.raw_head,
             body: o.body,
             abort: o.body_abort.map(|a| Box::new(move || a.cancel()) as crate::broker::AbortHandle),
         })

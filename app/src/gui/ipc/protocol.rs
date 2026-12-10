@@ -154,6 +154,11 @@ pub enum ToBrowser {
     /// only select a tab of this process: what to do with the navigation is
     /// decided from what the browser itself sent that tab.
     NetStartNav { id: u64, tab: u64, epoch: u64, req: Request, cancellable: bool, has_redirect_check: bool },
+    /// The tab (and epoch) the next `NetStart` or `WsConnect` with this `id`
+    /// belongs to; sent just before it. The browser checks the pair against
+    /// the tabs of the process and takes the page's top-level site (tracker
+    /// exception) and the blocked-request counter from the tab it knows.
+    NetTab { id: u64, tab: u64, epoch: u64 },
 }
 
 /// Most samples (all channels) of one `AudioData` message.
@@ -353,6 +358,7 @@ impl Encode for ToBrowser {
                 cancellable.encode(w);
                 has_redirect_check.encode(w);
             }
+            ToBrowser::NetTab { id, tab, epoch } => { w.tag(17); id.encode(w); tab.encode(w); epoch.encode(w); }
         }
     }
 }
@@ -392,6 +398,7 @@ impl Decode for ToBrowser {
                 ToBrowser::AudioData { stream, samples: raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
             }
             16 => ToBrowser::NetStartNav { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, req: Request::decode(r)?, cancellable: bool::decode(r)?, has_redirect_check: bool::decode(r)? },
+            17 => ToBrowser::NetTab { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)? },
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
     }
@@ -713,6 +720,7 @@ mod tests {
             ToBrowser::VideoPicture { tab: 1, epoch: 2, stream: 3, buffer: 4, buffer_len: 4096, width: 32, height: 8, seq: 9 },
             ToBrowser::AudioData { stream: 1, samples: vec![0.0, -0.5, 1.0, 0.25] },
             ToBrowser::AudioData { stream: 1, samples: Vec::new() },
+            ToBrowser::NetTab { id: 7, tab: 3, epoch: 2 },
         ] {
             same(&m);
         }
