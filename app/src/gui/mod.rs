@@ -13,6 +13,7 @@ mod android_present;
 #[cfg(not(target_os = "android"))]
 mod appicon;
 pub mod bench;
+pub mod session;
 pub mod chrome;
 pub mod console;
 pub mod content;
@@ -992,8 +993,16 @@ impl App {
     }
 
     pub(crate) fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
+        if self.close_tab_keep_app(idx) {
+            self.shutdown(event_loop);
+        }
+    }
+
+    /// `close_tab` without the event loop: true when the last tab was closed
+    /// and the caller must shut the app down (`ui-session` has no event loop).
+    pub(crate) fn close_tab_keep_app(&mut self, idx: usize) -> bool {
         if idx >= self.tabs.len() {
-            return;
+            return false;
         }
         self.scrollbar_drag = None;
         // Dropping the tab's handle shuts its content thread down.
@@ -1001,13 +1010,13 @@ impl App {
         self.closed.push(ClosedTab { history: tab.history_strings(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
         self.session_dirty = true;
         if self.tabs.is_empty() {
-            self.shutdown(event_loop);
-            return;
+            return true;
         }
         let new_active = if idx < self.active || (idx == self.active && idx >= self.tabs.len()) { self.active.saturating_sub(1) } else { self.active };
         self.active = new_active.min(self.tabs.len() - 1);
         let a = self.active;
         self.activate_tab(a);
+        false
     }
 
     /// Ctrl+Shift+T: reopen the last closed tab with its history.
@@ -1976,7 +1985,7 @@ impl App {
 
     // ------------------------------------------------------ content events
 
-    fn on_content(&mut self, event_loop: &ActiveEventLoop, tab_id: u64, epoch: u64, msg: FromContent) {
+    fn on_content(&mut self, event_loop: Option<&ActiveEventLoop>, tab_id: u64, epoch: u64, msg: FromContent) {
         // Reserved contexts may outlive their opener or its renderer epoch.
         if let FromContent::OpenContext(id) = msg { self.open_context_tab(id); return; }
         if let FromContent::FocusContext(id) = msg {
@@ -1985,7 +1994,12 @@ impl App {
             return;
         }
         if let FromContent::CloseContext(id) = msg {
-            if let Some(index) = self.context_tab(id) { self.close_tab(index, event_loop); }
+            if let Some(index) = self.context_tab(id) {
+                match event_loop {
+                    Some(event_loop) => self.close_tab(index, event_loop),
+                    None => { self.close_tab_keep_app(index); }
+                }
+            }
             return;
         }
         // Downloads outlive the tab that started them.
@@ -2994,7 +3008,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let t = Instant::now();
         match event {
-            UserEvent::Content { tab_id, epoch, msg } => self.on_content(event_loop, tab_id, epoch, msg),
+            UserEvent::Content { tab_id, epoch, msg } => self.on_content(Some(event_loop), tab_id, epoch, msg),
             UserEvent::Task(f) => f(self),
             UserEvent::Intent => {
                 #[cfg(target_os = "android")]
