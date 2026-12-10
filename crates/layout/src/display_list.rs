@@ -2655,8 +2655,10 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             oblique: false,
         });
         // Timeline and volume.
+        // Videos have a fullscreen button at the right end.
+        let fs_w = if audio { 0.0 } else { 36.0 };
         let tl_x = px + 110.0;
-        let tl_end = bar.right() - 44.0;
+        let tl_end = bar.right() - 44.0 - fs_w;
         if tl_end - tl_x > 20.0 {
             let w = tl_end - tl_x;
             let frac = |t: f64| if ui.duration.is_finite() && ui.duration > 0.0 { (t / ui.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
@@ -2671,7 +2673,20 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             self.list.push(DisplayItem::Rect { rect: Rect::new(tl_x + w * played - 5.0, cy - 5.0, 10.0, 10.0), color: fg, radius: 5.0 });
         }
-        let vx = bar.right() - 30.0;
+        if !audio {
+            // Four corner brackets.
+            let (fx, l, t) = (bar.right() - 18.0, 4.0, 1.5);
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let (cx, cy2) = (fx + sx * 6.0, cy + sy * 6.0);
+                let x0 = if sx < 0.0 { cx } else { cx - t };
+                let y0 = if sy < 0.0 { cy2 } else { cy2 - t };
+                let hx = if sx < 0.0 { cx } else { cx - l };
+                let vy = if sy < 0.0 { cy2 } else { cy2 - l };
+                self.list.push(DisplayItem::Rect { rect: Rect::new(hx, y0, l, t), color: fg, radius: 0.0 });
+                self.list.push(DisplayItem::Rect { rect: Rect::new(x0, vy, t, l), color: fg, radius: 0.0 });
+            }
+        }
+        let vx = bar.right() - 30.0 - fs_w;
         if vx > px + 30.0 {
             self.list.push(DisplayItem::Rect { rect: Rect::new(vx, cy - 3.0, 4.0, 6.0), color: fg, radius: 0.0 });
             if ui.muted || ui.volume <= 0.0 {

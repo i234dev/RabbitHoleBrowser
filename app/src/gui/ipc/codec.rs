@@ -524,6 +524,8 @@ impl Encode for PageState {
         self.has_selection.encode(w);
         self.inner_scroll_target.encode(w);
         self.blocked.encode(w);
+        self.fullscreen.encode(w);
+        self.orientation.code().encode(w);
     }
 }
 impl Decode for PageState {
@@ -537,6 +539,8 @@ impl Decode for PageState {
             has_selection: bool::decode(r)?,
             inner_scroll_target: bool::decode(r)?,
             blocked: u64::decode(r)?,
+            fullscreen: bool::decode(r)?,
+            orientation: crate::gui::content::OrientationLock::from_code(u8::decode(r)?),
         })
     }
 }
@@ -964,6 +968,7 @@ impl Encode for ToContent {
             ToContent::LoadHtml { html, url, push_history } => { w.tag(3); html.encode(w); url.encode(w); push_history.encode(w); }
             ToContent::TraverseSameDocument(url) => { w.tag(4); url.encode(w); }
             ToContent::Stop => w.tag(5),
+            ToContent::ExitFullscreen => w.tag(39),
             ToContent::TrimMemory => w.tag(6),
             ToContent::Settle => w.tag(7),
             ToContent::MemReport(label) => { w.tag(8); label.encode(w); }
@@ -1096,6 +1101,7 @@ impl Decode for ToContent {
             36 => ToContent::SaveUrl(Url::decode(r)?),
             37 => ToContent::Shutdown,
             38 => ToContent::Crash,
+            39 => ToContent::ExitFullscreen,
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1238,12 +1244,12 @@ mod tests {
             T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::Eval(_) => 25,
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
-            T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38,
+            T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = 39;
+    const TO_COUNT: usize = 40;
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1302,7 +1308,7 @@ mod tests {
             T::InspectNode(Some(5)),
             T::InspectAt { x: 10.0, y: 20.0 },
             T::SaveUrl(url("https://example.test/file.bin")),
-            T::Shutdown, T::Crash,
+            T::Shutdown, T::Crash, T::ExitFullscreen,
         ]
     }
 
@@ -1354,7 +1360,7 @@ mod tests {
             F::HistoryTraversed { delta: 1, url: url("https://example.test/b") },
             F::Favicon(Some(icon())),
             F::Hover { cursor: "pointer", link: Some(url("https://example.test/l")) },
-            F::State(PageState { editing: true, key_listeners: false, focused: true, wheel_listeners: true, wheel_blocking: false, has_selection: true, inner_scroll_target: true, blocked: 99 }),
+            F::State(PageState { editing: true, key_listeners: false, focused: true, wheel_listeners: true, wheel_blocking: false, has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, orientation: crate::gui::content::OrientationLock::Landscape }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
             F::Navigate { request: request(), push_history: true },

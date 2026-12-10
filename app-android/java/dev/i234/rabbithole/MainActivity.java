@@ -94,6 +94,40 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    /**
+     * A fullscreen page (video player): hide the status and navigation bars
+     * (they come back with an edge swipe, transiently) and draw into the
+     * display cutout. Called by the native side.
+     */
+    public void setImmersive(boolean on) {
+        runOnUiThread(() -> {
+            android.view.Window window = getWindow();
+            android.view.View decor = window.getDecorView();
+            if (Build.VERSION.SDK_INT >= 28) {
+                android.view.WindowManager.LayoutParams lp = window.getAttributes();
+                lp.layoutInDisplayCutoutMode = on
+                        ? android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        : android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+                window.setAttributes(lp);
+            }
+            if (on) {
+                decor.setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            } else {
+                decor.setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_VISIBLE);
+            }
+        });
+    }
+
+    /** Lock the orientation (an ActivityInfo.SCREEN_ORIENTATION_* value; -1: unspecified). */
+    public void setOrientation(int orientation) {
+        runOnUiThread(() -> setRequestedOrientation(orientation));
+    }
+
     /** Send the app to the background (called by the native side). */
     public void sendToBackground() {
         runOnUiThread(() -> moveTaskToBack(true));

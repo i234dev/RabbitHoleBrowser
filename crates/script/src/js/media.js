@@ -1036,9 +1036,15 @@
     const h = audio ? Math.min(r.height, 54) : Math.min(40, r.height);
     const toggle = () => { if (el.paused || el.ended) el.play().catch(() => {}); else el.pause(); };
     if (y < r.height - h) { if (!audio) toggle(); return; }
-    const tlx = 124, tle = r.width - 44;
+    // Videos: a fullscreen button at the right end, then the volume.
+    const fsw = audio ? 0 : 36;
+    const tlx = 124, tle = r.width - 44 - fsw;
     if (x < 40) toggle();
-    else if (x >= r.width - 36) el.muted = !el.muted;
+    else if (!audio && x >= r.width - 36) {
+      const d = el.ownerDocument;
+      if (d.fullscreenElement === el) d.exitFullscreen().catch(() => {}); else el.requestFullscreen().catch(() => {});
+    }
+    else if (x >= r.width - 36 - fsw) el.muted = !el.muted;
     else if (x >= tlx - 6 && x <= tle + 6 && tle > tlx) { const d = el.duration; if (Number.isFinite(d)) el.currentTime = Math.max(0, Math.min(1, (x - tlx) / (tle - tlx))) * d; }
   }, true);
 

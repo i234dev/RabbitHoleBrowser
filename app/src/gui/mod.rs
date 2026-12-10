@@ -321,6 +321,11 @@ pub struct App {
     pub(crate) mono_font: FontId,
     pub(crate) anim_start: Instant,
     pub(crate) fullscreen: bool,
+    /// The active page has a fullscreen element and the window shows it
+    /// without toolbars (system bars hidden on Android).
+    pub(crate) page_fullscreen: bool,
+    /// The orientation applied for the fullscreen page (Android).
+    pub(crate) page_orientation: content::OrientationLock,
     pub(crate) settings: Settings,
     /// The operating system prefers dark colours.
     pub(crate) os_dark: bool,
@@ -455,6 +460,8 @@ impl App {
             mono_font,
             anim_start: Instant::now(),
             fullscreen: false,
+            page_fullscreen: false,
+            page_orientation: content::OrientationLock::None,
             settings,
             os_dark: false,
             dark: false,
@@ -540,7 +547,7 @@ impl App {
             width: size.width.max(1) as f32,
             height: size.height.max(1) as f32,
             find_open: self.tabs.get(self.active).map(|t| t.find.open).unwrap_or(false),
-            fullscreen: self.fullscreen,
+            fullscreen: self.fullscreen || self.page_fullscreen,
             devtools_open: self.devtools_open,
             bookmarks_bar: self.settings.show_bookmarks_bar,
             prompt_open: self.save_prompt.is_some(),
@@ -1061,6 +1068,14 @@ impl App {
     /// Back key or gesture: close the open popup or overlay, else go back
     /// in history, else (Android) send the app to the background.
     pub(crate) fn back_action(&mut self) {
+        // Back leaves a page's fullscreen first (the page sees
+        // `fullscreenchange`, as with `document.exitFullscreen()`).
+        if self.page_fullscreen {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.send(ToContent::ExitFullscreen);
+            }
+            return;
+        }
         if self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some() {
             self.close_popups();
             self.request_redraw();
@@ -3160,6 +3175,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_page_fullscreen();
         self.stats.report();
         self.check_background_memory();
         if self.session_dirty && self.session_saved.elapsed() >= SESSION_SAVE_EVERY {
@@ -3265,6 +3281,44 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl App {
+    /// Follow the active page's fullscreen element: hide the toolbars, the
+    /// system bars (Android) and lock the orientation it asked for. A
+    /// page left in the background does not keep fullscreen.
+    pub(crate) fn sync_page_fullscreen(&mut self) {
+        let active = self.active;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i != active && tab.state.fullscreen {
+                tab.send(ToContent::ExitFullscreen);
+            }
+        }
+        let (on, orientation) = match self.tabs.get(active) {
+            Some(t) if t.state.fullscreen => (true, t.state.orientation),
+            _ => (false, content::OrientationLock::None),
+        };
+        if on == self.page_fullscreen && orientation == self.page_orientation {
+            return;
+        }
+        let changed = on != self.page_fullscreen;
+        self.page_fullscreen = on;
+        self.page_orientation = orientation;
+        #[cfg(target_os = "android")]
+        {
+            if changed {
+                android::set_immersive(on);
+            }
+            android::set_orientation(orientation);
+        }
+        #[cfg(not(target_os = "android"))]
+        if changed && !self.fullscreen {
+            if let Some(w) = &self.window {
+                w.set_fullscreen(if on { Some(Fullscreen::Borderless(None)) } else { None });
+            }
+        }
+        self.ui_focus = UiFocus::Page;
+        self.toolbar_cache.invalidate();
+        self.request_redraw();
+    }
+
     pub(crate) fn toggle_fullscreen(&mut self) {
         self.fullscreen = !self.fullscreen;
         if let Some(w) = &self.window {

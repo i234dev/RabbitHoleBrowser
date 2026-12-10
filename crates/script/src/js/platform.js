@@ -184,13 +184,28 @@
     constructor() { super(); ILLEGAL(); }
     get type() { return g.innerWidth >= g.innerHeight ? 'landscape-primary' : 'portrait-primary'; }
     get angle() { return 0; }
-    lock() { return Promise.reject(domError('screen.orientation.lock() is not available on this device.', 'NotSupportedError')); }
-    unlock() {}
+    // Locking needs a fullscreen document and a device that can rotate
+    // (the embedder says so through N.orientationLock); the lock ends
+    // with fullscreen.
+    lock(orientation) {
+      const kinds = ['any', 'natural', 'landscape', 'portrait', 'portrait-primary', 'portrait-secondary', 'landscape-primary', 'landscape-secondary'];
+      const kind = String(orientation);
+      if (!kinds.includes(kind)) return Promise.reject(new TypeError("Failed to execute 'lock' on 'ScreenOrientation': The provided value '" + kind + "' is not a valid enum value of type OrientationLockType."));
+      if (!g.document.fullscreenElement && !(N.fullscreenElements(g.document).length)) return Promise.reject(domError('The page needs to be fullscreen in order to call screen.orientation.lock().', 'SecurityError'));
+      if (!N.orientationLock(kind)) return Promise.reject(domError('screen.orientation.lock() is not available on this device.', 'NotSupportedError'));
+      return Promise.resolve();
+    }
+    unlock() { N.orientationLock(); }
   }
   tag(ScreenOrientation, 'ScreenOrientation');
   N.installHandlers(ScreenOrientation.prototype, ['change']);
   define('ScreenOrientation', ScreenOrientation);
   if (g.screen) { const so = make(ScreenOrientation); try { delete g.screen.orientation; } catch (e) {} Object.defineProperty(g.Screen.prototype, 'orientation', { get() { return so; }, configurable: true, enumerable: true }); }
+  // `change` when a resize turns the window between portrait and landscape.
+  { let last = g.innerWidth >= g.innerHeight; g.addEventListener('resize', () => {
+    const now = g.innerWidth >= g.innerHeight;
+    if (now !== last) { last = now; try { g.screen.orientation.dispatchEvent(new Event('change')); } catch (_) {} }
+  }); }
   for (const k of ['isExtended']) acc(g.Screen, k, function () { return false; });
   N.installHandlers(g.Screen.prototype, ['change']);
 
@@ -546,6 +561,13 @@
   }
   method(g.Document, 'webkitExitFullscreen', function () { return this.exitFullscreen(); }, true);
   method(g.Element, 'webkitRequestFullscreen', function () { return this.requestFullscreen(); }, true);
+  // Video elements: the older WebKit video fullscreen API.
+  if (g.HTMLVideoElement) {
+    method(g.HTMLVideoElement, 'webkitEnterFullscreen', function () { this.requestFullscreen().catch(() => {}); }, true);
+    method(g.HTMLVideoElement, 'webkitExitFullscreen', function () { const d = this.ownerDocument; if (d.fullscreenElement === this) d.exitFullscreen().catch(() => {}); }, true);
+    acc(g.HTMLVideoElement, 'webkitSupportsFullscreen', function () { return true; });
+    acc(g.HTMLVideoElement, 'webkitDisplayingFullscreen', function () { return this.ownerDocument.fullscreenElement === this; });
+  }
   N.installHandlers(g.Element.prototype, ['fullscreenchange', 'fullscreenerror'].filter((n) => !Object.prototype.hasOwnProperty.call(g.Element.prototype, 'on' + n)));
   N.installHandlers(g.Document.prototype, ['fullscreenchange', 'fullscreenerror'].filter((n) => !Object.prototype.hasOwnProperty.call(g.Document.prototype, 'on' + n)));
 

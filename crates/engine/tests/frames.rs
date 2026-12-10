@@ -2516,3 +2516,33 @@ fn present_skips_changed_frames_far_from_the_painted_area() {
     e.present(&mut page);
     assert_eq!(page.incr.frame_rasters, base + 2);
 }
+
+#[test]
+fn host_exit_leaves_fullscreen_in_the_frame_and_its_parent() {
+    let mut e = engine();
+    let inner = r#"<style>body{margin:0}</style><div id="player" style="width:200px;height:100px"><button id="b" style="width:100px;height:40px">go</button></div>
+        <script>
+        window.changes = 0;
+        document.addEventListener('fullscreenchange', () => { window.changes++; });
+        document.getElementById('b').addEventListener('click', () => {
+            document.getElementById('player').requestFullscreen().catch(() => {});
+        });
+        </script>"#;
+    let mut page = load(
+        &mut e,
+        &format!(r#"<body style="margin:0"><iframe id="f" allowfullscreen style="border:0;width:300px;height:200px" srcdoc="{}"></iframe>"#, escape_attr(inner)),
+    );
+    assert!(!page.fullscreen_active());
+    e.click_at(&mut page, 50.0, 20.0, Modifiers::default());
+    settle(&e, &mut page);
+    assert!(page.fullscreen_active(), "the frame's container is fullscreen in the top-level document");
+    assert_eq!(eval(&e, child(&mut page, 0), "document.fullscreenElement && document.fullscreenElement.id"), "player");
+    assert_eq!(eval(&e, child(&mut page, 0), "String(window.changes)"), "1");
+    // Back / a system gesture: the host unfullscreens everything.
+    assert!(page.exit_fullscreen_all());
+    settle(&e, &mut page);
+    assert!(!page.fullscreen_active());
+    assert_eq!(eval(&e, child(&mut page, 0), "String(document.fullscreenElement)"), "null");
+    assert_eq!(eval(&e, child(&mut page, 0), "String(window.changes)"), "2", "fullscreenchange fires on exit");
+    assert!(!page.exit_fullscreen_all());
+}

@@ -19,6 +19,7 @@ pub fn computed_style_value(style: &rabbithole_style::ComputedStyle, prop: &str)
 mod docparser;
 mod document;
 mod element;
+pub use element::{clear_orientation_lock, orientation_lock, set_orientation_supported};
 mod env;
 mod events;
 pub mod focus;
