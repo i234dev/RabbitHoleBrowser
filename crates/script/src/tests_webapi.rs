@@ -1723,6 +1723,54 @@ fn aborted_network_response_consumers_reject_before_the_next_microtask() {
     server.join().unwrap();
 }
 
+/// A page that replaces `window.Response` (polyfills, instrumentation) must
+/// still be able to read network response bodies with the Body mixin methods.
+#[test]
+fn network_body_methods_work_after_the_page_replaces_the_response_global() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut env = crate::tests::MockEnv::new("<body></body>");
+    env.url = rabbithole_net::Url::parse_absolute(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    env.net = Some(rabbithole_net::Fetcher::isolated());
+    let mut host = crate::ScriptHost::new(&mut env);
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+                if line.as_slice() == b"\r\n" { break; }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"a\":42}").unwrap();
+        }
+    });
+    let mut output = run(&mut env, &mut host, r#"
+        (async () => {
+            const Native = window.Response;
+            window.Response = class extends Native {};
+            const text = await (await fetch('/partial')).text();
+            const json = await (await fetch('/partial')).json();
+            console.log(text, json.a);
+        })().catch(error => console.log(String(error)));
+    "#);
+    let start = Instant::now();
+    while output.is_empty() && start.elapsed() < Duration::from_secs(5) {
+        let before = env.logs.len();
+        host.run_timers(&mut env, 1000.0 + start.elapsed().as_secs_f64() * 1000.0);
+        host.run_jobs(&mut env);
+        output.extend(env.logs[before..].iter().filter(|(level, _)| level == "log").map(|(_, msg)| msg.clone()));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(output, ["{\"a\":42} 42"]);
+    server.join().unwrap();
+}
+
 #[test]
 fn opaque_fetch_keeps_transport_open_until_abort_without_exposing_the_body() {
     use std::io::{BufRead, BufReader, Read, Write};

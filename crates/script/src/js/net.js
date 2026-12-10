@@ -390,6 +390,8 @@
       });
     }
   }
+  // The Response installed above; the page may later replace `g.Response`.
+  const InstalledResponse = g.Response;
   for (const C of [g.Request, g.Response]) {
     if (!C) continue;
     for (const m of ['text', 'json', 'arrayBuffer', 'blob', 'formData', 'bytes']) {
@@ -401,15 +403,16 @@
         } catch (error) {
           return Promise.reject(error);
         }
-        const state = C === g.Response ? liveBodies.get(this) : undefined;
+        const state = liveBodies.get(this);
         // An aborted network body already has its error. Acquiring a reader
         // would disturb it and delay rejection through the stream machinery.
         if (state?.aborted) return Promise.reject(state.reason);
-        const sb = bodyStream(this) ?? (C === g.Response && N.hasNetworkFetchBody(this) ? this.body : undefined);
+        // Test the native body, not `C === g.Response`: a page may replace the global.
+        const sb = bodyStream(this) ?? (N.hasNetworkFetchBody(this) ? this.body : undefined);
         if (sb) {
           const headers = this.headers;
           return drain(sb).then(({ bytes }) => {
-            const tmp = new g.Response(bytes, { headers });
+            const tmp = new InstalledResponse(bytes, { headers });
             return m === 'bytes' ? orig.call(tmp).then((b) => new Uint8Array(b)) : orig.call(tmp);
           });
         }
@@ -426,7 +429,7 @@
         const existing = bodyStream(this);
         if (existing) return existing;
         if (!N.hasFetchBody(this)) return null;
-        if (C === g.Response && N.hasNetworkFetchBody(this)) {
+        if (N.hasNetworkFetchBody(this)) {
           const stream = makeLiveBody(this);
           bodies.set(this, stream);
           return stream;
