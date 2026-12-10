@@ -105,15 +105,30 @@ fn decoder_notes() -> Vec<String> {
     DECODERS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|n| format!("{}; open {} s", n.2, n.1.elapsed().as_secs())).collect()
 }
 
-static LAYER_REJECTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// Why videos could not be composited as layers in the current window,
+/// with how many times each reason was noted.
+static LAYER_REJECTS: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
 
-/// Remember why a video could not be composited as a layer (each distinct
-/// reason is kept once, shown in the summary line).
+/// Remember why a video could not be composited as a layer (counted per
+/// reason; the summary line shows the reasons of its window and starts over).
 pub fn note_layer_reject(reason: &'static str) {
     let mut r = LAYER_REJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    if !r.contains(&reason) && r.len() < 8 {
-        r.push(reason);
+    if let Some(e) = r.iter_mut().find(|e| e.0 == reason) {
+        e.1 = e.1.saturating_add(1);
+    } else if r.len() < 16 {
+        r.push((reason, 1));
     }
+}
+
+/// "a x3, b x1": the most frequent reason first.
+fn format_rejects(mut rejects: Vec<(&'static str, u32)>) -> String {
+    rejects.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    rejects.iter().map(|(r, n)| format!("{r} x{n}")).collect::<Vec<_>>().join(", ")
+}
+
+/// The reasons noted since the last call (and forget them).
+fn take_rejects() -> String {
+    format_rejects(std::mem::take(&mut *LAYER_REJECTS.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
 /// A one-line summary of the last `period` or more, when pictures reached the
@@ -135,7 +150,7 @@ pub fn summary(period: Duration) -> Option<String> {
     let d = |c: Counter| values[c as usize].saturating_sub(prev.values[c as usize]);
     let moved = d(Counter::Handoffs) > 0 || d(Counter::VideoLayers) > 0 || d(Counter::Shown) > 0;
     let mut line = format_line(secs, &d);
-    let rejects = LAYER_REJECTS.lock().unwrap_or_else(|e| e.into_inner()).join(",");
+    let rejects = take_rejects();
     if !rejects.is_empty() {
         line.push_str(" | layer-reject: ");
         line.push_str(&rejects);
@@ -231,6 +246,29 @@ mod tests {
         let line = format_line(2.0, &d);
         assert!(line.contains("handoffs 30.0/s (copied 30.0/s, 2.00 ms each"), "{line}");
         assert!(line.contains("window redraws 10.0/s compose 10.00 ms"), "{line}");
+    }
+
+    #[test]
+    fn rejects_are_counted_per_window() {
+        // (The reasons are process-wide: other tests may note their own.)
+        let _ = take_rejects();
+        for _ in 0..3 { note_layer_reject("test-reason-a"); }
+        note_layer_reject("test-reason-b");
+        for _ in 0..5 { note_layer_reject("test-reason-c"); }
+        let window = take_rejects();
+        let at = |r: &str| window.find(r).unwrap_or(usize::MAX);
+        assert!(window.contains("test-reason-c x5, ") && window.contains("test-reason-a x3") && window.contains("test-reason-b x1"), "{window}");
+        assert!(at("test-reason-c") < at("test-reason-a") && at("test-reason-a") < at("test-reason-b"), "most frequent first: {window}");
+        // The next window starts empty.
+        assert!(!take_rejects().contains("test-reason"));
+        note_layer_reject("test-reason-b");
+        assert!(take_rejects().contains("test-reason-b x1"));
+    }
+
+    #[test]
+    fn rejects_formatting() {
+        assert_eq!(format_rejects(vec![("frame-scaled", 58), ("focus-ring-over-video", 60)]), "focus-ring-over-video x60, frame-scaled x58");
+        assert_eq!(format_rejects(Vec::new()), "");
     }
 
     #[test]

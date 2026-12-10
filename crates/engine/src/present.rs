@@ -166,6 +166,8 @@ struct VideoGeometry {
     scale: f32,
     size: (u32, u32),
     plane: Option<rabbithole_layout::paint::VideoPlane>,
+    /// Why there is no plane (noted again whenever the cached answer is used).
+    reject: Option<&'static str>,
 }
 
 /// A video the embedder can composite itself: its plane, the reader of its
@@ -256,7 +258,9 @@ impl Page {
     /// in this page's raster coordinates. Nothing is marked layered yet.
     pub(crate) fn plane_candidates(&mut self, viewport: rabbithole_gfx::Rect, scale: f32, canvas_y: f32) -> Vec<PlaneCandidate> {
         let images = &self.images;
-        self.video_sources.retain(|s| images.get(&s.node).is_some_and(|i| i.video_frame));
+        let doc = &self.doc;
+        // A video taken out of the document no longer counts.
+        self.video_sources.retain(|s| doc.is_connected(s.node) && images.get(&s.node).is_some_and(|i| i.video_frame));
         // Without the fast path only a lone video gets a layer.
         let allow = rabbithole_script::perf::fast_path() || self.video_sources.len() == 1;
         let generation = self.incr.generation();
@@ -264,19 +268,20 @@ impl Page {
         for (index, source) in self.video_sources.iter_mut().enumerate() {
             let Some(image) = self.images.get(&source.node) else { continue };
             let size = (image.width, image.height);
-            let plane = match &source.geometry {
-                Some(g) if g.generation == generation && g.viewport == viewport && g.canvas_y == canvas_y && g.scale == scale && g.size == size => g.plane.clone(),
+            let (plane, reject) = match &source.geometry {
+                Some(g) if g.generation == generation && g.viewport == viewport && g.canvas_y == canvas_y && g.scale == scale && g.size == size => (g.plane.clone(), g.reject),
                 _ => {
-                    let plane = if allow {
+                    let (plane, reject) = if allow {
                         match rabbithole_layout::paint::video_plane_checked(&self.display_list, image, viewport, scale, &self.fonts, self.background, canvas_y) {
-                            Ok(plane) => Some(plane),
-                            Err(reason) => { rabbithole_script::perf::note_layer_reject(reason); None }
+                            Ok(plane) => (Some(plane), None),
+                            Err(reason) => (None, Some(reason)),
                         }
-                    } else { rabbithole_script::perf::note_layer_reject("several-videos-no-fast-path"); None };
-                    source.geometry = Some(VideoGeometry { generation, viewport, canvas_y, scale, size, plane: plane.clone() });
-                    plane
+                    } else { (None, Some("several-videos-no-fast-path")) };
+                    source.geometry = Some(VideoGeometry { generation, viewport, canvas_y, scale, size, plane: plane.clone(), reject });
+                    (plane, reject)
                 }
             };
+            if let Some(reason) = reject { rabbithole_script::perf::note_layer_reject(reason); }
             if let Some(plane) = plane {
                 out.push(PlaneCandidate { path: Vec::new(), source: index, plane, reader: source.reader.clone(), size });
             }
