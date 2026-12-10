@@ -119,3 +119,34 @@ fn null_sink_plays_in_real_time() {
     assert_eq!(s.backend, "null");
     assert!(s.frames > 0 && s.nonsilent_samples > 0 && s.peak > 0.3, "{s:?}");
 }
+
+#[test]
+fn backend_selection_by_name() {
+    // Automatic selection considers every backend.
+    for b in ["aaudio", "pulse", "alsa", "wasapi", "coreaudio"] {
+        assert!(wants_backend("", b), "{b}");
+    }
+    assert!(wants_backend("aaudio", "aaudio") && wants_backend("android", "aaudio"));
+    assert!(!wants_backend("aaudio", "pulse") && !wants_backend("aaudio", "alsa"));
+    assert!(wants_backend("pulse", "pulse") && wants_backend("pipewire", "pulse"));
+    assert!(!wants_backend("pulse", "aaudio") && !wants_backend("alsa", "aaudio"));
+    assert!(wants_backend("alsa", "alsa") && !wants_backend("alsa", "pulse"));
+}
+
+#[test]
+fn i16_conversion_rounds_and_clamps() {
+    let mut out = vec![7i16; 3];
+    f32_to_i16(&[0.0, 1.0, -1.0, 2.0, -3.0, 0.5, -0.5], &mut out);
+    assert_eq!(out, vec![0, 32767, -32767, 32767, -32767, 16384, -16384]);
+}
+
+#[test]
+fn output_is_listed_on_about_media() {
+    null_env();
+    let sink = AudioSink::new();
+    sink.set_playing(true);
+    std::thread::sleep(Duration::from_millis(100));
+    let text = crate::perf::about_text();
+    assert!(text.contains("audio output: "), "{text}");
+    drop(sink);
+}
