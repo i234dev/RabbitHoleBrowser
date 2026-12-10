@@ -2420,3 +2420,45 @@ fn remembered_size_replaces_contain_intrinsic_size_with_auto() {
         assert_eq!((b.rect.w, b.rect.h), expect, "{cis} {skip} {remembered}");
     }
 }
+
+#[test]
+fn a_wide_blur_filter_keeps_the_interior_and_softens_the_edge() {
+    // A blur this wide is rendered at a reduced size and enlarged.
+    let fx = Fixture::new(
+        "<div id=b></div>",
+        "html,body{margin:0;background:white} #b{width:200px;height:200px;background:rgb(0,128,0);filter:blur(24px);margin:60px}",
+    );
+    let mut canvas = Canvas::new(400, 400);
+    paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+    let px = |x: usize, y: usize| canvas.data[y * 400 + x];
+    let ch = |c: u32, s: u32| ((c >> s) & 0xff) as i32;
+    // The middle of the box is still its colour.
+    let mid = px(160, 160);
+    assert!((ch(mid, 8) - 128).abs() <= 3 && ch(mid, 16) <= 3, "{mid:06x}");
+    // On the edge the colour is about half way to the white background.
+    let edge = px(60, 160);
+    assert!(ch(edge, 16) > 90 && ch(edge, 16) < 165, "{edge:06x}");
+    // Far outside nothing is left.
+    assert_eq!(px(390, 390), 0xffffff);
+}
+
+#[test]
+fn a_wide_blur_filter_under_a_page_scale_stays_fast_and_in_bounds() {
+    // The way the Android layers paint: a scaled canvas and a tall group.
+    let fx = Fixture::new(
+        "<div id=b></div>",
+        "html,body{margin:0;background:white} #b{width:520px;height:2600px;background:rgb(0,128,0);filter:blur(24px);margin:30px}",
+    );
+    let list = fx.display_list();
+    let (w, h) = (1500u32, 6000u32);
+    let mut canvas = Canvas::new(w, h);
+    canvas.clear(rabbithole_gfx::Color::WHITE);
+    canvas.push_transform([2.6, 0.0, 0.0, 2.6, 0.0, -300.0]);
+    let t = std::time::Instant::now();
+    crate::paint::paint_items(&list.items, &mut canvas, &fx.fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+    let took = t.elapsed();
+    canvas.pop_transform();
+    let mid = canvas.data[(3000 * w + 1000) as usize];
+    assert!(((mid >> 8) & 0xff) as i32 - 128 <= 4 && (mid >> 16) & 0xff <= 4, "{mid:06x}");
+    assert!(took.as_millis() < 3000, "{took:?}");
+}
