@@ -1921,6 +1921,11 @@ pub struct Link {
     pub href: Url,
 }
 
+/// Image installs run by the timer tick, and the time they took (µs); read by
+/// the app's scroll statistics.
+pub static IMAGE_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static IMAGE_INSTALL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A loaded, styled and laid out document.
 /// Pages (documents and frames) alive in the process.
 pub static LIVE_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

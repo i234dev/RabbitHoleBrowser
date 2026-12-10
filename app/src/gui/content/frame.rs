@@ -282,6 +282,16 @@ impl Frame {
         None
     }
 
+    /// Device px of a viewport `vh` CSS px tall at vertical `scroll` that the
+    /// frame's canvas does not cover (page edges do not count).
+    pub fn missing_px(&self, vh: f32, scroll: f32, scale: f32) -> f32 {
+        let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
+        let top = if self.origin.1 <= 0.0 { 0.0 } else { (self.origin.1 - scroll).max(0.0) };
+        let covered_bottom = self.origin.1 + self.canvas.height as f32 / s;
+        let bottom = if covered_bottom >= self.content.1 - 0.5 { 0.0 } else { (scroll + vh - covered_bottom).max(0.0) };
+        (top + bottom) * s
+    }
+
     /// Is a wheel at viewport point `css` (CSS px) over a scroll container?
     pub fn scroll_container_at(&self, css: (f32, f32), scroll: (f32, f32)) -> bool {
         container_at(&self.scroll_containers, css, scroll, None)

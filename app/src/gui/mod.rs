@@ -35,6 +35,7 @@ pub mod pdf;
 mod render;
 pub mod smooth;
 pub mod memlog;
+pub mod scrollstats;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
@@ -527,6 +528,13 @@ impl App {
     }
 
     /// Device pixels per CSS pixel for the active tab.
+    /// Device px of the viewport the last frame does not paint (scroll stats).
+    fn missing_page_px(&self) -> f32 {
+        let Some(tab) = self.tabs.get(self.active) else { return 0.0 };
+        let Some(frame) = tab.frame.as_ref() else { return 0.0 };
+        frame.missing_px(self.css_viewport().height, tab.scroll.1, self.page_scale())
+    }
+
     pub(crate) fn page_scale(&self) -> f32 {
         self.ui_scale() * self.tabs.get(self.active).map(|t| t.zoom).unwrap_or(1.0)
     }
@@ -1853,6 +1861,7 @@ impl App {
         if (nx, ny) != tab.scroll {
             tab.scroll = (nx, ny);
             tab.send(ToContent::Scroll { x: nx, y: ny });
+            self.stats.scroll.sent(ny);
             self.request_redraw();
             self.update_hover();
         }
@@ -1990,6 +1999,9 @@ impl App {
         match msg {
             FromContent::VideoReady => { if active { self.request_redraw(); } }
             FromContent::Frame(frame) => {
+                if active {
+                    self.stats.scroll.frame_arrived(frame.scroll.1);
+                }
                 self.tabs[idx].frame = Some(frame);
                 if active {
                     // The document may have shrunk under the scroll position.
@@ -3072,7 +3084,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => {
                 self.tick_scroll();
-                self.redraw()
+                self.redraw();
+                if scrollstats::on() {
+                    let missing = self.missing_page_px();
+                    self.stats.scroll.redraw(t.elapsed().as_secs_f32() * 1000.0, missing);
+                }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => {

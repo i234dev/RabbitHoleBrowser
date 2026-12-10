@@ -22,6 +22,7 @@ use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
 use crate::gui::input::TextBuffer;
 use crate::gui::loader::{self, DownloadPrefs, LoadJob, LoadOutcome, LoadResult};
 use crate::gui::pages;
+use crate::gui::scrollstats::{self, C as Stat};
 
 /// Overscan above and below the viewport, in viewport heights.
 const OVERSCAN: f32 = 0.5;
@@ -727,8 +728,13 @@ impl Worker {
         if due > now + if woken { 30.0 } else { 0.5 } {
             return;
         }
+        let st = if self.active { scrollstats::start() } else { None };
         let out = self.engine.tick(page);
         self.apply_outcome(out);
+        if st.is_some() {
+            scrollstats::count(Stat::TickN);
+        }
+        scrollstats::end(Stat::TickUs, st);
     }
 
     /// Scroll the container under viewport point (x, y) by (dx, dy); when
@@ -793,8 +799,10 @@ impl Worker {
             // "Update the rendering": observers see this frame's layout and
             // what their callbacks change is in the frame painted now.
             if let Some(page) = self.page.as_mut() {
+                let st = scrollstats::start();
                 let out = self.engine.update_rendering(page);
                 self.apply_outcome(out);
+                scrollstats::end(Stat::RenderUs, st);
             }
             if self.page.is_some() {
                 self.paint();
@@ -1579,7 +1587,12 @@ impl Worker {
         if self.last_scroll_dispatch.elapsed() >= SCROLL_EVENT_INTERVAL {
             self.scroll_event_pending = false;
             self.last_scroll_dispatch = Instant::now();
+            let st = if self.active { scrollstats::start() } else { None };
             self.dispatch_window("scroll");
+            if st.is_some() {
+                scrollstats::count(Stat::ScrollEvN);
+            }
+            scrollstats::end(Stat::ScrollEvUs, st);
         } else {
             self.scroll_event_pending = true;
         }
@@ -1657,16 +1670,20 @@ impl Worker {
 
     fn paint(&mut self) {
         let t = Instant::now();
+        let st = scrollstats::start();
         self.paint_frame();
+        scrollstats::end_paint(st);
         debug_time("paint", t);
     }
 
     fn paint_frame(&mut self) {
         let paint_start = Instant::now();
         // Layout first: scroll anchoring may move the viewport.
+        let st = scrollstats::start();
         if let Some(page) = self.page.as_mut() {
             self.engine.flush_display_list(page);
         }
+        scrollstats::end(Stat::LayoutUs, st);
         self.adopt_anchor_scroll();
         let Some(page) = self.page.as_mut() else { return };
         let video_paint = page.video_paint_start();
@@ -1676,7 +1693,9 @@ impl Worker {
         });
         self.dirty = false;
         // Child frames are rasterized now, when a frame is shown.
+        let present_t = scrollstats::start();
         self.engine.present(page);
+        scrollstats::end(Stat::PresentUs, present_t);
         let present_end = video_paint.map(|_| Instant::now());
         let s = self.view.scale;
         let vp = self.view.viewport;
@@ -1704,7 +1723,9 @@ impl Worker {
         // (`RH_NO_PAGE_LAYERS` paints a single canvas, for comparisons.)
         let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()))
             && !no_page_layers();
+        let plan_t = scrollstats::start();
         let plan = if layered { page.display_list.layer_plan() } else { Err("no-fixed") };
+        scrollstats::end(Stat::PlanUs, plan_t);
         if layered {
             let reason = plan.as_ref().err().copied().unwrap_or("promoted");
             if self.fixed_trace != Some(reason) {
@@ -1743,6 +1764,7 @@ impl Worker {
         // With fixed/sticky items only reuse pixels for an unmoved viewport.
         // `partial`: the cached pixels brought up to date; `spare`: a
         // canvas of the right size to repaint fully.
+        let base_t = scrollstats::start();
         let mut partial: Option<Canvas> = None;
         let mut spare: Option<Canvas> = None;
         // How the base pixels were brought up to date: rows shifted and
@@ -1790,6 +1812,7 @@ impl Worker {
                             paint_items_region(&page.display_list.items[..base_end], &mut cv, &page.fonts, origin.0, origin.1, css, fixed_origin);
                             cv.pop_transform();
                         }
+                        scrollstats::count(Stat::Partial);
                         self.paint_stats.partial += 1;
                         self.paint_stats.partial_area += area as u64;
                         PARTIAL_PAINTS.fetch_add(1, Ordering::Relaxed);
@@ -1820,10 +1843,13 @@ impl Worker {
                 cv.push_transform([s, 0.0, 0.0, s, 0.0, 0.0]);
                 paint_items(&page.display_list.items[..base_end], &mut cv, &page.fonts, origin.0, origin.1, raster_view, fixed_origin);
                 cv.pop_transform();
+                scrollstats::count(Stat::Full);
                 self.paint_stats.full += 1;
                 cv
             }
         };
+        scrollstats::end(Stat::BaseUs, base_t);
+        let copy_t = scrollstats::start();
         // With layers, UI highlights are layers too and the frame's pixels
         // are a plain copy of the page canvas; otherwise they are painted
         // over a copy.
@@ -1842,6 +1868,8 @@ impl Worker {
                 && (c.motion == LayerMotion::Fixed || c.key.4 == old))
                 && self.layer_cache.iter().map(|c| c.kind).eq(plan.layers.iter().map(|l| l.0).filter(|k| !matches!(k, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_))))
         });
+        scrollstats::end(Stat::CopyUs, copy_t);
+        let layers_t = scrollstats::start();
         let mut layers = Vec::new();
         let mut cache = Vec::new();
         if let Some(plan) = &plan {
@@ -1912,6 +1940,8 @@ impl Worker {
             }
         }
         self.layer_cache = cache;
+        scrollstats::end(Stat::LayersUs, layers_t);
+        let tail_t = scrollstats::start();
         let raster_end = video_paint.map(|_| Instant::now());
         self.engine.mark_painted(page, damage_origin);
         page.incr.video_frame_pending = false;
@@ -1961,12 +1991,17 @@ impl Worker {
             page.clear_video_layers();
             Vec::new()
         };
+        scrollstats::end(Stat::TailUs, tail_t);
+        let pixels_t = scrollstats::start();
+        let canvas = Arc::new(frame_pixels.unwrap_or_else(|| Pixels::from_canvas(&mut frame_canvas)));
+        scrollstats::end(Stat::CopyUs, pixels_t);
+        let tail2_t = scrollstats::start();
         let frame = Frame {
             layers,
             raster_timing: page.raster_video_timing(viewport),
             video,
             seq: self.frame_seq,
-            canvas: Arc::new(frame_pixels.unwrap_or_else(|| Pixels::from_canvas(&mut frame_canvas))),
+            canvas,
             origin,
             scale: s,
             scroll: (sx, sy),
@@ -1982,6 +2017,7 @@ impl Worker {
             all.push((self.tab_id, self.paint_stats));
         }
         self.painted = Some(Painted { covered, scroll: (sx, sy), scale: s, scroll_dependent });
+        scrollstats::end(Stat::TailUs, tail2_t);
         self.send(FromContent::Frame(frame));
         #[cfg(target_os = "android")]
         if let Some(at) = self.commit_at.take() {

@@ -136,7 +136,7 @@ pub fn apply_device_limits(loader: &rabbithole_engine::Loader) {
 
 /// Android system property (empty when unset).
 #[cfg(target_os = "android")]
-fn system_property(name: &str) -> String {
+pub(crate) fn system_property(name: &str) -> String {
     extern "C" {
         fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
     }
