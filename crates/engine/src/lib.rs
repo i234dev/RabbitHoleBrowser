@@ -237,6 +237,27 @@ impl Page {
         }
         freed
     }
+
+    /// Memory trim: a full collection, then the whole compaction pass (equal
+    /// strings shared, spare room of property and element vectors given
+    /// back) in one go, in the page's script heap and its frames'. Meant
+    /// for a hidden app: the pass takes a few hundred milliseconds on a
+    /// large heap. Returns the objects freed.
+    pub fn compact_garbage(&mut self) -> usize {
+        let mut freed = 0;
+        if let Some(host) = self.script.host.as_mut() {
+            let realm = host.realm();
+            let before = realm.heap_report().0;
+            realm.compact_now();
+            freed += before.saturating_sub(realm.heap_report().0);
+        }
+        for child in self.frames.children.iter_mut() {
+            if let Some(p) = child.page.as_mut() {
+                freed += p.compact_garbage();
+            }
+        }
+        freed
+    }
 }
 
 /// Resource loader: fetches a document and everything it references.

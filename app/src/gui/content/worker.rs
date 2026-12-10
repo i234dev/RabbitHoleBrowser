@@ -1276,7 +1276,13 @@ impl Worker {
         self.dirty = true;
         let freed_images = self.engine.loader.trim_image_cache(true);
         self.engine.loader.trim_caches(true);
-        let freed_objects = self.page.as_mut().map(|p| p.collect_garbage()).unwrap_or(0);
+        self.engine.fonts.trim_memory();
+        let t0 = std::time::Instant::now();
+        // Compaction stalls this thread for up to a few seconds on a large
+        // heap: only while the tab is not shown (app hidden or background tab).
+        let compact = !self.active;
+        let freed_objects = self.page.as_mut().map(|p| if compact { p.compact_garbage() } else { p.collect_garbage() }).unwrap_or(0);
+        crate::gui::memlog::log_line(&format!("trim script heap collected (compacted={compact}) in {:?}", t0.elapsed()));
         rabbithole_js::trim_thread_caches();
         let st = rabbithole_js::alloc::reclaim_stats();
         crate::gui::memlog::log_line(&format!("trim reclaim={st:?}"));

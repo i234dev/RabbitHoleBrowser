@@ -39,6 +39,8 @@ mod media;
 pub use rabbithole_media::video_stats::FrameTiming;
 pub use rabbithole_media::player::VideoReader;
 pub use rabbithole_media::perf;
+/// Media Source buffers (byte budget and diagnostics).
+pub use rabbithole_media::mse as media_mse;
 /// The audio mixer's output seam and test capture (see `rabbithole_media::audio`).
 pub use rabbithole_media::audio::{self as media_audio, AudioOutput};
 mod node;

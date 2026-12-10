@@ -59,6 +59,16 @@ impl ShaperFace {
 type PlanKey = (usize, rustybuzz::Direction, Option<rustybuzz::Script>, Option<rustybuzz::Language>, Vec<(u32, u32)>);
 
 impl ShapingState {
+    /// Drop the SFNT bytes held for shaping, the parsed shaper faces and
+    /// plans and the shaped runs; all of it is rebuilt on demand.
+    pub(crate) fn trim(&self) {
+        self.cache.borrow_mut().clear();
+        self.cache_len.set(0);
+        self.plans.borrow_mut().clear();
+        self.faces.borrow_mut().clear();
+        self.data.borrow_mut().clear();
+    }
+
     /// (faces with loaded SFNT data, distinct bytes of that data).
     pub(crate) fn data_report(&self) -> (usize, usize) {
         let data = self.data.borrow();

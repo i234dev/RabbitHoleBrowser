@@ -173,6 +173,37 @@ static GC_GROWTH_DIVISOR: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 pub fn set_gc_growth_divisor(divisor: usize) {
     GC_GROWTH_DIVISOR.store(divisor.max(1), std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Most objects allocated between two cycles (see [`Realm::gc_cycle_done`]),
+/// unless the heap left by the last cycle is larger than twice this. The
+/// object table never shrinks below its highest live slot and a forced
+/// finish only comes after four times this many allocations, so on devices
+/// with little memory the default (no cap) let one busy page grow the table
+/// to millions of slots of 96 bytes.
+static GC_MAX_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+pub fn set_gc_max_objects(objects: usize) {
+    GC_MAX_OBJECTS.store(objects.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The trigger for the next cycle: `base`, limited by [`GC_MAX_OBJECTS`]
+/// (which never goes below half the objects the last cycle left alive, so a
+/// large live heap is not collected again and again).
+fn capped_gc_threshold(base: usize, live: usize) -> usize {
+    cap_threshold(base, live, GC_MAX_OBJECTS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn cap_threshold(base: usize, live: usize, cap: usize) -> usize {
+    base.min(cap.max(live / 2))
+}
+
+/// Receiver of one line per finished collection cycle (diagnostics; the
+/// Android app installs one when `debug.rabbithole.gctrace` is 1).
+static GC_LOG: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+pub fn set_gc_log(hook: fn(&str)) {
+    let _ = GC_LOG.set(hook);
+}
 /// Host memory of dropped frames that alone makes a collection due (at
 /// least; more when the heap's own budget is larger): a page closing a
 /// frame now and then collects on its usual schedule.
@@ -1181,6 +1212,8 @@ impl Realm {
     pub fn gc(&mut self) -> usize {
         let t0 = std::time::Instant::now();
         self.heap.finish_cycle();
+        // Nothing is allocated while this cycle runs.
+        self.gcx.cycle_alloc = self.heap.allocated_total;
         self.reap_realms();
         let roots = self.gc_roots();
         self.prepare_weak_realms();
@@ -1214,8 +1247,27 @@ impl Realm {
     fn gc_cycle_done(&mut self, cycle_start: std::time::Instant) {
         let freed = self.heap.last_freed;
         let g = self.gcx.growth;
-        self.gc_threshold = (self.heap.live_count.max(50_000) * g / 100).max(freed / 2);
+        // The objects allocated while an incremental cycle ran are all kept
+        // by it (allocated black), so a busy page's count after the cycle
+        // is mostly garbage that the next cycle frees; sizing the next
+        // trigger from it made every cycle later and longer. With a cap set
+        // (devices with little memory) the trigger follows the objects the
+        // cycle itself found alive.
+        let during = self.heap.allocated_total.saturating_sub(self.gcx.cycle_alloc);
+        let live = if GC_MAX_OBJECTS.load(std::sync::atomic::Ordering::Relaxed) == usize::MAX { self.heap.live_count } else { self.heap.live_count.saturating_sub(during) };
+        self.gc_threshold = capped_gc_threshold((live.max(50_000) * g / 100).max(freed / 2), live);
         let in_use = crate::alloc::thread_bytes_in_use();
+        if let Some(log) = GC_LOG.get() {
+            log(&format!(
+                "gc cycle {:.1}ms slices={} freed={freed} live={} found_alive={live} slots={} threshold={} in_use={}",
+                cycle_start.elapsed().as_secs_f64() * 1000.0,
+                self.gcx.slices,
+                self.heap.live_count,
+                self.heap.len(),
+                self.gc_threshold,
+                in_use
+            ));
+        }
         if crate::gcstats::enabled() {
             crate::gcstats::record_cycle();
         }
@@ -1912,5 +1964,24 @@ mod script_cache_tests {
                 assert_eq!(Rc::ptr_eq(key, code.source.as_ref().unwrap()), shared);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod gc_cap_tests {
+    use super::cap_threshold;
+
+    #[test]
+    fn cap_limits_the_trigger() {
+        assert_eq!(cap_threshold(750_000, 290_000, 150_000), 150_000);
+        // No cap: unchanged.
+        assert_eq!(cap_threshold(750_000, 290_000, usize::MAX), 750_000);
+        // A trigger below the cap is kept.
+        assert_eq!(cap_threshold(100_000, 50_000, 150_000), 100_000);
+    }
+
+    #[test]
+    fn cap_never_goes_below_half_the_live_heap() {
+        assert_eq!(cap_threshold(4_000_000, 2_000_000, 150_000), 1_000_000);
     }
 }
