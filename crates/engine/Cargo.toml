@@ -23,6 +23,7 @@ rabbithole-adblock.workspace = true
 rabbithole-layout.workspace = true
 rabbithole-svg.workspace = true
 rabbithole-script.workspace = true
+rabbithole-sandbox.workspace = true
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }

@@ -22,4 +22,4 @@ mod mf;
 mod vt;
 pub mod wav;
 
-pub use audio::{stats as audio_stats, AudioSink, AudioStats};
+pub use audio::{stats as audio_stats, AudioOutput, AudioSink, AudioStats};

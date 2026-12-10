@@ -2162,6 +2162,7 @@ dependencies = [
  "arboard",
  "dirs",
  "image",
+ "libc",
  "miniz_oxide 0.8.9",
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
@@ -2171,6 +2172,7 @@ dependencies = [
  "rabbithole-gfx",
  "rabbithole-js",
  "rabbithole-net",
+ "rabbithole-sandbox",
  "rabbithole-tls",
  "serde",
  "serde_json",
@@ -2242,6 +2244,7 @@ dependencies = [
  "rabbithole-html",
  "rabbithole-layout",
  "rabbithole-net",
+ "rabbithole-sandbox",
  "rabbithole-script",
  "rabbithole-style",
  "rabbithole-svg",
@@ -2338,6 +2341,13 @@ dependencies = [
  "str0m",
  "time",
  "x509-parser",
+]
+
+[[package]]
+name = "rabbithole-sandbox"
+version = "0.2.64"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

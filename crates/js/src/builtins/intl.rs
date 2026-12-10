@@ -31,6 +31,17 @@ use list_format::list_parts;
 
 pub use date_time_format::{date_to_locale, DateDefaults};
 
+/// Load everything the date builtins read from the disk, once: the local
+/// time zone (`TZ`, `/etc/localtime`) and the table of zone names. A renderer
+/// calls this before entering its sandbox; without it the same data loads on
+/// first use. Zones looked up by name afterwards (`timeZone: "Asia/Tokyo"`)
+/// read their zoneinfo file on demand and, when that fails (no file access),
+/// use the embedded database, which has the same rules.
+pub fn preload_time_zones() {
+    let _ = super::date::tz();
+    date_time_format::preload();
+}
+
 // ------------------------------------------------------------- locales
 
 #[derive(Debug, Clone, PartialEq)]

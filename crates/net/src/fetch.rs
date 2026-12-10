@@ -4,7 +4,8 @@
 
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
-use crate::cookies::{CookieContext, CookieJar};
+use crate::broker::{BrokeredResponse, NetworkBroker};
+use crate::cookies::{CookieBroker, CookieContext, CookieJar};
 use crate::cors::{self, CredentialsMode, PreflightCache, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
 use crate::RequestHeaderValue;
 use crate::h1::Framing;
@@ -316,6 +317,28 @@ impl Destination {
 pub struct NavigationRedirectContext {
     site: &'static str,
     same_site_chain: bool,
+}
+
+impl NavigationRedirectContext {
+    /// The worst `Sec-Fetch-Site` value seen along the chain (`none`,
+    /// `same-origin`, `same-site` or `cross-site`). For serialization.
+    pub fn site(&self) -> &'static str { self.site }
+
+    /// Whether every hop so far stayed same-site. For serialization.
+    pub fn same_site_chain(&self) -> bool { self.same_site_chain }
+
+    /// Rebuild a context received from another process. `site` is mapped
+    /// onto the known values; anything else becomes `cross-site`, the most
+    /// restrictive one.
+    pub fn from_parts(site: &str, same_site_chain: bool) -> NavigationRedirectContext {
+        let site = match site {
+            "none" => "none",
+            "same-origin" => "same-origin",
+            "same-site" => "same-site",
+            _ => "cross-site",
+        };
+        NavigationRedirectContext { site, same_site_chain }
+    }
 }
 
 /// A check of each redirect target before it is fetched (Fetch "main
@@ -733,6 +756,14 @@ pub struct Fetcher {
     pub headers: Vec<(String, String)>,
     /// Shared cookie jar (None = cookies disabled).
     pub cookies: Option<Arc<Mutex<CookieJar>>>,
+    /// Cookie store reached through a broker (another process). When set it
+    /// is used instead of `cookies`.
+    pub cookie_broker: Option<Arc<dyn CookieBroker>>,
+    /// Network and `file:` access performed by another process (a sandboxed
+    /// renderer). When set, `run`, `file:` reads and WebSocket connections
+    /// go through it and this fetcher never uses its own cookies, cache,
+    /// connection pool, blocker or files. See [`crate::broker`].
+    pub network_broker: Option<Arc<dyn NetworkBroker>>,
     /// `Accept-Language` value.
     pub accept_language: String,
     /// Block requests to known ad/tracker domains (subresources only).
@@ -836,6 +867,45 @@ pub fn bot_user_agent() -> String {
     format!("Mozilla/5.0 (compatible; RabbitHoleBot/{v}; +https://github.com/i234dev/RabbitHoleBrowser) RabbitHole/{v}")
 }
 
+impl Fetcher {
+    /// The `Cookie` header for a request, from the broker if set, else the jar.
+    pub fn cookie_header(&self, url: &Url, ctx: &CookieContext) -> Option<String> {
+        if let Some(b) = &self.cookie_broker {
+            return b.request_header(url, ctx);
+        }
+        self.cookies.as_ref().and_then(|jar| jar.lock().unwrap().header_for_context(url, ctx))
+    }
+
+    /// Store the `Set-Cookie` values of a response, in the broker if set, else the jar.
+    pub fn store_cookies(&self, url: &Url, ctx: &CookieContext, set_cookie_values: &[String]) {
+        if let Some(b) = &self.cookie_broker {
+            b.store_response_cookies(url, ctx, set_cookie_values);
+        } else if let Some(jar) = &self.cookies {
+            jar.lock().unwrap().store_from_response(url, set_cookie_values, ctx);
+        }
+    }
+
+    /// `document.cookie` getter (broker first, then the jar; empty without either).
+    pub fn script_cookies(&self, url: &Url) -> String {
+        if let Some(b) = &self.cookie_broker {
+            return b.script_cookies(url);
+        }
+        match &self.cookies {
+            Some(jar) => jar.lock().unwrap().script_cookies(url),
+            None => String::new(),
+        }
+    }
+
+    /// `document.cookie = value` setter (broker first, then the jar).
+    pub fn store_script_cookie(&self, url: &Url, value: &str) {
+        if let Some(b) = &self.cookie_broker {
+            b.store_script_cookie(url, value);
+        } else if let Some(jar) = &self.cookies {
+            jar.lock().unwrap().store_from_script(url, value);
+        }
+    }
+}
+
 impl Default for Fetcher {
     fn default() -> Self {
         Fetcher {
@@ -844,6 +914,8 @@ impl Default for Fetcher {
             max_body: 32 * 1024 * 1024,
             headers: Vec::new(),
             cookies: None,
+            cookie_broker: None,
+            network_broker: None,
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             block_trackers: true,
             blocked_requests: Arc::new(AtomicU64::new(0)),
@@ -1227,7 +1299,10 @@ impl Fetcher {
     pub fn fetch(&self, url: &Url) -> Result<Response, FetchError> {
         match url.scheme.as_str() {
             "http" | "https" => self.request(&Request::get(url.clone())),
-            "file" => self.fetch_file(url),
+            "file" => match &self.network_broker {
+                Some(broker) => broker.read_file(url),
+                None => self.fetch_file(url),
+            },
             "data" => fetch_data(url),
             "about" => {
                 if url.path == "blank" || url.path.is_empty() {
@@ -1373,6 +1448,9 @@ impl Fetcher {
     /// if known). Returns the final response metadata (headers, no body).
     /// Returns Err(FetchError::Other("cancelled")) when `progress` returns false.
     pub fn download(&self, req: &Request, dest: &std::path::Path, mut progress: impl FnMut(u64, Option<u64>) -> bool) -> Result<Response, FetchError> {
+        if self.network_broker.is_some() {
+            return Err(FetchError::Other("downloads are performed by the browser process".into()));
+        }
         if !req.url.is_http() {
             let resp = self.fetch(&req.url)?;
             std::fs::write(dest, &resp.body).map_err(|e| FetchError::Io(e.to_string()))?;
@@ -1640,6 +1718,21 @@ impl Fetcher {
     /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
     /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules.
     fn run(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
+        if let Some(broker) = &self.network_broker {
+            let r = broker.run(req, cancellable, req.redirect_check.as_ref())?;
+            return Ok(Outcome {
+                url: r.url,
+                status: r.status,
+                reason: r.reason,
+                headers: r.headers,
+                body: r.body,
+                content_length: r.content_length,
+                h1_framing: None,
+                kind: r.kind,
+                url_list: r.url_list,
+                body_abort: if cancellable { r.abort.map(BodyAbort::new) } else { None },
+            });
+        }
         if self.block_trackers && crate::blocker::should_block(req) {
             self.blocked_requests.fetch_add(1, Ordering::Relaxed);
             return Err(FetchError::Blocked(req.url.host.clone()));
@@ -1734,7 +1827,7 @@ impl Fetcher {
                 None
             };
             let cookie = if include_creds {
-                self.cookies.as_ref().and_then(|jar| jar.lock().unwrap().header_for_context(&url, &cookie_ctx))
+                self.cookie_header(&url, &cookie_ctx)
             } else {
                 None
             };
@@ -1742,10 +1835,10 @@ impl Fetcher {
             let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie);
             let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some())?;
             if include_creds {
-                if let Some(jar) = &self.cookies {
+                if self.cookie_broker.is_some() || self.cookies.is_some() {
                     let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| native_response_value(v).into_owned()).collect();
                     if !set.is_empty() {
-                        jar.lock().unwrap().store_from_response(&url, &set, &cookie_ctx);
+                        self.store_cookies(&url, &cookie_ctx, &set);
                     }
                 }
             }
@@ -2136,6 +2229,28 @@ fn dest_name(dest: Destination) -> &'static str {
 
 
 impl Fetcher {
+    /// The browser side of [`NetworkBroker::run`]: the real redirect loop,
+    /// with the outcome as plain data.
+    pub(crate) fn run_for_broker(&self, req: &Request, cancellable: bool) -> Result<BrokeredResponse, FetchError> {
+        let o = self.run(req, cancellable)?;
+        Ok(BrokeredResponse {
+            url: o.url,
+            status: o.status,
+            reason: o.reason,
+            headers: o.headers,
+            content_length: o.content_length,
+            kind: o.kind,
+            url_list: o.url_list,
+            body: o.body,
+            abort: o.body_abort.map(|a| Box::new(move || a.cancel()) as crate::broker::AbortHandle),
+        })
+    }
+
+    /// The browser side of [`NetworkBroker::read_file`].
+    pub(crate) fn read_file_local(&self, url: &Url) -> Result<Response, FetchError> {
+        self.fetch_file(url)
+    }
+
     fn fetch_file(&self, url: &Url) -> Result<Response, FetchError> {
         let path = url.file_path().ok_or_else(|| FetchError::Other("invalid file URL".into()))?;
         let meta = std::fs::metadata(&path).map_err(|e| FetchError::Io(format!("{}: {e}", path.display())))?;

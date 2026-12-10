@@ -17,6 +17,7 @@ pub mod forms;
 pub mod frames;
 mod home;
 mod service_worker_navigation;
+mod storage_broker;
 pub use service_worker_navigation::PendingServiceWorkerNavigation;
 pub mod images;
 pub mod incremental;
@@ -62,6 +63,8 @@ pub use rabbithole_script::js::realm::LIVE_REALMS;
 /// Freeing the JS heaps of replaced pages in slices (see `rabbithole_js::heap`).
 pub use rabbithole_script::js::heap::{defer_teardown, take_teardown_stats, teardown_finish, teardown_pending, teardown_step, TeardownStats};
 pub use images::{choose_candidate, eval_sizes, media_matches, parse_srcset, select_image, ImageChoice, ImageInfo, SrcCandidate};
+pub use rabbithole_script::StorageBroker;
+pub use storage_broker::FileStorageBroker;
 pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -2107,6 +2110,13 @@ impl Engine {
     pub fn set_indexed_db_storage_path(&mut self, path: std::path::PathBuf) -> std::io::Result<()> {
         self.indexed_db = rabbithole_script::IndexedDbRegistry::open(path)?;
         Ok(())
+    }
+
+    /// Route `localStorage` and IndexedDB through `broker` instead of files
+    /// (sandboxed renderer). Cache Storage stays in memory.
+    pub fn set_storage_broker(&mut self, broker: Arc<dyn StorageBroker>) {
+        self.local_storage = Arc::new(Mutex::new(LocalStorage::with_broker(broker.clone())));
+        self.indexed_db = rabbithole_script::IndexedDbRegistry::with_broker(broker);
     }
 
     /// Configure Cache Storage data budgets without clearing existing entries.

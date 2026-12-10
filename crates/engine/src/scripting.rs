@@ -223,12 +223,52 @@ pub struct LocalStorage {
     data: HashMap<String, HashMap<String, String>>,
     path: Option<std::path::PathBuf>,
     dirty: bool,
+    /// Brokered mode: the browser process owns the data. Origins are loaded
+    /// on first access and every change is written through.
+    broker: Option<std::sync::Arc<dyn rabbithole_script::StorageBroker>>,
+    loaded: std::collections::HashSet<String>,
 }
 
 impl LocalStorage {
+    /// Storage with no file access: data comes from and goes to `broker`,
+    /// per origin. [`LocalStorage::save`] does nothing in this mode.
+    pub fn with_broker(broker: std::sync::Arc<dyn rabbithole_script::StorageBroker>) -> LocalStorage {
+        LocalStorage { broker: Some(broker), ..Default::default() }
+    }
+
+    /// Load `origin` from the broker the first time it is used.
+    fn ensure(&mut self, origin: &str) {
+        let Some(broker) = &self.broker else { return };
+        if self.loaded.contains(origin) {
+            return;
+        }
+        let area: HashMap<String, String> = broker.local_load(origin).into_iter().collect();
+        self.loaded.insert(origin.to_string());
+        if !area.is_empty() {
+            self.data.insert(origin.to_string(), area);
+        }
+    }
+
+    /// Every key and value of `origin`'s area.
+    pub fn entries(&mut self, origin: &str) -> Vec<(String, String)> {
+        self.ensure(origin);
+        self.data.get(origin).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+    }
+
     pub fn load(path: std::path::PathBuf) -> LocalStorage {
         let mut ls = LocalStorage { path: Some(path.clone()), ..Default::default() };
         if let Ok(text) = std::fs::read_to_string(&path) {
+            ls.read_contents(&text);
+        }
+        ls
+    }
+
+    /// Read the profile file once and keep the data in memory only: the
+    /// result has no save path, so nothing ever writes it back (renderer
+    /// processes, whose changes are not persisted).
+    pub fn load_read_only(path: &std::path::Path) -> LocalStorage {
+        let mut ls = LocalStorage::default();
+        if let Ok(text) = std::fs::read_to_string(path) {
             ls.read_contents(&text);
         }
         ls
@@ -268,6 +308,10 @@ impl LocalStorage {
 
     /// Restore a saved session while retaining this storage area's persistence.
     pub fn restore_snapshot(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.broker.is_some() {
+            // A brokered renderer has no file access; the browser restores its own data.
+            return Ok(());
+        }
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -280,11 +324,16 @@ impl LocalStorage {
         Ok(())
     }
 
-    pub fn get(&self, origin: &str, key: &str) -> Option<String> {
+    pub fn get(&mut self, origin: &str, key: &str) -> Option<String> {
+        self.ensure(origin);
         self.data.get(origin)?.get(key).cloned()
     }
 
     pub fn set(&mut self, origin: &str, key: &str, value: Option<&str>) {
+        self.ensure(origin);
+        if let Some(broker) = &self.broker {
+            broker.local_set(origin, key, value);
+        }
         let m = self.data.entry(origin.to_string()).or_default();
         match value {
             Some(v) => {
@@ -297,11 +346,13 @@ impl LocalStorage {
         self.dirty = true;
     }
 
-    pub fn keys(&self, origin: &str) -> Vec<String> {
+    pub fn keys(&mut self, origin: &str) -> Vec<String> {
+        self.ensure(origin);
         self.data.get(origin).map(|m| m.keys().cloned().collect()).unwrap_or_default()
     }
 
-    fn usage_bytes(&self, origin: &str) -> usize {
+    fn usage_bytes(&mut self, origin: &str) -> usize {
+        self.ensure(origin);
         self.data.get(origin).map_or(0, |area| {
             area.iter().map(|(key, value)| (storage_units(key) + storage_units(value)) * 2).sum()
         })
@@ -309,22 +360,34 @@ impl LocalStorage {
 
     /// Whether setting `key` to `value` would take the origin's area past
     /// [`STORAGE_QUOTA`].
-    pub fn exceeds_quota(&self, origin: &str, key: &str, value: &str) -> bool {
+    pub fn exceeds_quota(&mut self, origin: &str, key: &str, value: &str) -> bool {
+        self.ensure(origin);
         storage_exceeds(self.data.get(origin), key, value)
     }
 
     pub fn clear_origin(&mut self, origin: &str) {
+        if let Some(broker) = &self.broker {
+            broker.local_clear(origin);
+            self.loaded.insert(origin.to_string());
+        }
         self.data.remove(origin);
         self.dirty = true;
     }
 
-    /// Origins with stored data.
+    /// Origins with stored data (brokered mode: only origins loaded so far).
     pub fn origins(&self) -> Vec<String> {
         self.data.iter().filter(|(_, m)| !m.is_empty()).map(|(o, _)| o.clone()).collect()
     }
 
     /// Forget everything (clear browsing data).
     pub fn clear_all(&mut self) {
+        if let Some(broker) = &self.broker {
+            // The renderer cannot enumerate the browser's origins; it clears
+            // the ones it has seen.
+            for origin in self.loaded.iter() {
+                broker.local_clear(origin);
+            }
+        }
         self.data.clear();
         self.dirty = true;
     }
@@ -941,15 +1004,10 @@ impl HostEnv for EngineEnv<'_> {
         self.navigate_form_request(form, submitter, request);
     }
     fn cookies(&mut self) -> String {
-        match &self.engine.loader.fetcher.cookies {
-            Some(jar) => jar.lock().unwrap().script_cookies(&self.page.url),
-            None => String::new(),
-        }
+        self.engine.loader.fetcher.script_cookies(&self.page.url)
     }
     fn set_cookie(&mut self, value: &str) {
-        if let Some(jar) = &self.engine.loader.fetcher.cookies {
-            jar.lock().unwrap().store_from_script(&self.page.url, value);
-        }
+        self.engine.loader.fetcher.store_script_cookie(&self.page.url, value);
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
         if local {
@@ -1589,6 +1647,10 @@ impl EngineEnv<'_> {
 /// Fill with pseudo-random bytes (OS entropy when available, else a
 /// time-seeded xorshift).
 pub fn fill_random(buf: &mut [u8]) {
+    // `getrandom`/`getentropy`: no file access, so it works in a sandboxed renderer.
+    if rabbithole_sandbox::random_bytes(buf).is_ok() {
+        return;
+    }
     #[cfg(unix)]
     {
         use std::io::Read;

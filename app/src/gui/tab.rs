@@ -51,6 +51,13 @@ pub struct Tab {
     pub discarded: bool,
     /// Scroll position to restore once a discarded tab has reloaded.
     pub restore_scroll: Option<(f32, f32)>,
+    /// Pages the UI generated (`LoadHtml`) that have not committed yet: their
+    /// commits carry the URL they stand for and say nothing about the process
+    /// (site process model).
+    pub generated_docs: u8,
+    /// The renderer was already replaced for the navigation in progress after
+    /// it committed on another site (redirect): the loop guard.
+    pub redirect_swapped: bool,
     /// Latest painted frame.
     pub frame: Option<Frame>,
     pub title: String,
@@ -109,6 +116,8 @@ impl Tab {
             content: None,
             discarded: false,
             restore_scroll: None,
+            generated_docs: 0,
+            redirect_swapped: false,
             frame: None,
             title: String::from("New tab"),
             current_url: None,

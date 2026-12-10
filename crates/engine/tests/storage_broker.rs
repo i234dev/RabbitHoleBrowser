@@ -1,0 +1,384 @@
+//! A renderer-side engine persisting through a `StorageBroker`, with no paths.
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rabbithole_engine::net::Url;
+use rabbithole_engine::script::IndexedDbRegistry;
+use rabbithole_engine::{Engine, FileStorageBroker, LocalStorage, Page, StorageBroker, Viewport};
+
+const VIEWPORT: Viewport = Viewport { width: 640.0, height: 480.0 };
+const A: &str = "http://a.example.test/";
+const B: &str = "http://b.example.test/";
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!("rh-broker-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir(&path).unwrap();
+        Scratch(path)
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn engine() -> Engine {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine
+}
+
+fn brokered(broker: &Arc<dyn StorageBroker>) -> Engine {
+    let mut engine = engine();
+    engine.set_storage_broker(broker.clone());
+    engine
+}
+
+fn page(engine: &mut Engine, url: &str) -> Page {
+    engine.load_html("<!doctype html><body>broker test", Url::parse(url).unwrap(), VIEWPORT)
+}
+
+fn wait(engine: &Engine, page: &mut Page, condition: &str) {
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end {
+        if engine.eval_in_page(page, condition) == "true" { return; }
+        engine.tick(page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("condition did not settle: {condition}; console={:?}", page.take_console());
+}
+
+fn file_broker(dir: &Path) -> Arc<FileStorageBroker> {
+    Arc::new(FileStorageBroker::open(dir.join("localstorage.txt"), dir.join("indexed-db")).unwrap())
+}
+
+/// Create a database, a store and two records.
+const IDB_WRITE: &str = r#"
+  var finished = false;
+  const init = indexedDB.open('notes', 3);
+  init.onupgradeneeded = () => {
+    const store = init.result.createObjectStore('records', {keyPath: 'id', autoIncrement: true});
+    store.add({name: 'one'});
+    store.add({name: 'two'});
+  };
+  init.onsuccess = () => { init.result.close(); finished = true; };
+"#;
+
+fn idb_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "idb"))
+        .map(|path| (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap()))
+        .collect()
+}
+
+#[test]
+fn local_storage_is_shared_through_the_broker_persists_and_separates_origins() {
+    let scratch = Scratch::new();
+    let file = file_broker(&scratch.0);
+    let broker: Arc<dyn StorageBroker> = file.clone();
+    {
+        let mut first = brokered(&broker);
+        let mut page_a = page(&mut first, A);
+        first.eval_in_page(&mut page_a, "localStorage.setItem('k', 'v1'); localStorage.setItem('gone', 'x'); localStorage.removeItem('gone')");
+        let mut page_b = page(&mut first, B);
+        first.eval_in_page(&mut page_b, "localStorage.setItem('k', 'other')");
+
+        // A second engine through the same broker sees the data per origin.
+        let mut second = brokered(&broker);
+        let mut seen_a = page(&mut second, A);
+        assert_eq!(second.eval_in_page(&mut seen_a, "localStorage.getItem('k') + '|' + localStorage.length"), "'v1|1'");
+        let mut seen_b = page(&mut second, B);
+        assert_eq!(second.eval_in_page(&mut seen_b, "localStorage.getItem('k')"), "'other'");
+        // Writes from the second engine reach the broker too.
+        second.eval_in_page(&mut seen_a, "localStorage.setItem('second', '2')");
+    }
+    file.flush().unwrap();
+    drop(broker);
+    drop(file);
+
+    let reopened = file_broker(&scratch.0);
+    let mut area = reopened.local_load("http://a.example.test");
+    area.sort();
+    assert_eq!(area, [("k".to_string(), "v1".to_string()), ("second".to_string(), "2".to_string())]);
+    assert_eq!(reopened.local_load("http://b.example.test"), [("k".to_string(), "other".to_string())]);
+    assert!(reopened.local_load("http://c.example.test").is_empty());
+
+    // A fresh renderer-side engine reads it back with clear() persisting as well.
+    let broker: Arc<dyn StorageBroker> = reopened.clone();
+    let mut third = brokered(&broker);
+    let mut again = page(&mut third, A);
+    assert_eq!(third.eval_in_page(&mut again, "localStorage.getItem('k')"), "'v1'");
+    third.eval_in_page(&mut again, "localStorage.clear()");
+    drop(third);
+    assert!(reopened.local_load("http://a.example.test").is_empty());
+    assert_eq!(reopened.local_load("http://b.example.test").len(), 1);
+}
+
+#[test]
+fn local_storage_quota_still_applies_with_a_broker() {
+    let scratch = Scratch::new();
+    let broker: Arc<dyn StorageBroker> = file_broker(&scratch.0);
+    let mut engine = brokered(&broker);
+    let mut page = page(&mut engine, A);
+    let outcome = engine.eval_in_page(&mut page, "try { localStorage.setItem('big', 'x'.repeat(6 * 1024 * 1024)); 'stored' } catch (e) { e.name }");
+    assert_eq!(outcome, "'QuotaExceededError'");
+    assert!(broker.local_load("http://a.example.test").is_empty());
+    engine.eval_in_page(&mut page, "localStorage.setItem('small', 'x'.repeat(1000))");
+    assert_eq!(broker.local_load("http://a.example.test").len(), 1);
+}
+
+#[test]
+fn indexed_db_bytes_match_the_non_broker_path_and_survive_a_fresh_broker() {
+    let direct = Scratch::new();
+    let brokered_dir = Scratch::new();
+    {
+        let mut engine = engine();
+        engine.set_indexed_db_storage_path(direct.0.join("indexed-db")).unwrap();
+        let mut page = page(&mut engine, A);
+        engine.eval_in_page(&mut page, IDB_WRITE);
+        wait(&engine, &mut page, "finished === true");
+    }
+    {
+        let file = file_broker(&brokered_dir.0);
+        let broker: Arc<dyn StorageBroker> = file;
+        let mut engine = brokered(&broker);
+        let mut page = page(&mut engine, A);
+        engine.eval_in_page(&mut page, IDB_WRITE);
+        wait(&engine, &mut page, "finished === true");
+        assert!(engine.indexed_db.usage("http://a.example.test") > 0);
+    }
+    let expected = idb_files(&direct.0.join("indexed-db"));
+    assert_eq!(expected.len(), 1);
+    assert_eq!(idb_files(&brokered_dir.0.join("indexed-db")), expected);
+
+    // A fresh broker over the same directory serves the data to a new renderer;
+    // another origin sees nothing.
+    let broker: Arc<dyn StorageBroker> = file_broker(&brokered_dir.0);
+    let mut engine = brokered(&broker);
+    let mut page_a = page(&mut engine, A);
+    engine.eval_in_page(&mut page_a, r#"
+      var count = -1, version = -1;
+      const request = indexedDB.open('notes');
+      request.onsuccess = () => {
+        const db = request.result; version = db.version;
+        const get = db.transaction('records').objectStore('records').count();
+        get.onsuccess = () => { count = get.result; db.close(); };
+      };
+    "#);
+    wait(&engine, &mut page_a, "count === 2 && version === 3");
+    let mut page_b = page(&mut engine, B);
+    engine.eval_in_page(&mut page_b, "var dbs = -1; indexedDB.databases().then(list => dbs = list.length)");
+    wait(&engine, &mut page_b, "dbs === 0");
+
+    // Deleting the database goes through the broker and is durable.
+    engine.eval_in_page(&mut page_a, "var deleted = false; indexedDB.deleteDatabase('notes').onsuccess = () => deleted = true");
+    wait(&engine, &mut page_a, "deleted === true");
+    drop((page_a, page_b));
+    drop(engine);
+    drop(broker);
+    let reopened = file_broker(&brokered_dir.0);
+    assert!(reopened.idb_load("http://a.example.test").is_empty());
+}
+
+#[test]
+fn file_broker_rejects_snapshots_for_another_origin_or_garbage() {
+    let scratch = Scratch::new();
+    let broker = file_broker(&scratch.0);
+    assert!(broker.idb_save("http://a.example.test", "notes", b"not a snapshot".to_vec()).is_err());
+    assert!(broker.idb_load("http://a.example.test").is_empty());
+}
+
+/// A broker with no files at all: proves the renderer side needs none.
+#[derive(Default)]
+struct MemoryBroker {
+    local: Mutex<BTreeMap<(String, String), String>>,
+    idb: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    calls: Mutex<Vec<String>>,
+}
+impl StorageBroker for MemoryBroker {
+    fn local_load(&self, origin: &str) -> Vec<(String, String)> {
+        self.calls.lock().unwrap().push(format!("local_load {origin}"));
+        self.local.lock().unwrap().iter().filter(|((o, _), _)| o == origin).map(|((_, k), v)| (k.clone(), v.clone())).collect()
+    }
+    fn local_set(&self, origin: &str, key: &str, value: Option<&str>) {
+        let mut local = self.local.lock().unwrap();
+        match value {
+            Some(value) => { local.insert((origin.into(), key.into()), value.into()); }
+            None => { local.remove(&(origin.to_string(), key.to_string())); }
+        }
+    }
+    fn local_clear(&self, origin: &str) { self.local.lock().unwrap().retain(|(o, _), _| o != origin); }
+    fn idb_load(&self, origin: &str) -> Vec<(String, Vec<u8>)> {
+        self.calls.lock().unwrap().push(format!("idb_load {origin}"));
+        self.idb.lock().unwrap().iter().filter(|((o, _), _)| o == origin).map(|((_, n), b)| (n.clone(), b.clone())).collect()
+    }
+    fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> std::io::Result<()> {
+        self.idb.lock().unwrap().insert((origin.into(), name.into()), snapshot);
+        Ok(())
+    }
+    fn idb_delete(&self, origin: &str, name: &str) -> std::io::Result<()> {
+        self.idb.lock().unwrap().remove(&(origin.to_string(), name.to_string()));
+        Ok(())
+    }
+}
+
+#[test]
+fn renderer_side_needs_no_files_and_loads_each_origin_once() {
+    let memory = Arc::new(MemoryBroker::default());
+    let broker: Arc<dyn StorageBroker> = memory.clone();
+    let mut engine = brokered(&broker);
+    let mut page = page(&mut engine, A);
+    engine.eval_in_page(&mut page, "localStorage.setItem('a', '1'); localStorage.getItem('a'); localStorage.getItem('b')");
+    engine.eval_in_page(&mut page, IDB_WRITE);
+    wait(&engine, &mut page, "finished === true");
+    assert_eq!(memory.local.lock().unwrap().len(), 1);
+    let snapshots = memory.idb.lock().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert!(snapshots.values().next().unwrap().starts_with(b"RHIDB\0\x01"));
+    let calls = memory.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|call| call.starts_with("local_load")).count(), 1);
+    assert_eq!(calls.iter().filter(|call| call.starts_with("idb_load")).count(), 1);
+}
+
+const ORIGIN_A: &str = "http://a.example.test";
+
+/// The browser process's own objects, a broker wrapping them, and a
+/// non-brokered engine sharing the same objects (a thread-mode tab).
+struct Shared {
+    _scratch: Scratch,
+    dir: PathBuf,
+    local: Arc<Mutex<LocalStorage>>,
+    registry: IndexedDbRegistry,
+    broker: Arc<dyn StorageBroker>,
+}
+
+fn shared() -> Shared {
+    let scratch = Scratch::new();
+    let dir = scratch.0.clone();
+    let local = Arc::new(Mutex::new(LocalStorage::load(dir.join("localstorage.txt"))));
+    let registry = IndexedDbRegistry::open(dir.join("indexed-db")).unwrap();
+    let broker: Arc<dyn StorageBroker> = Arc::new(FileStorageBroker::shared(local.clone(), registry.clone()));
+    Shared { _scratch: scratch, dir, local, registry, broker }
+}
+
+fn direct(shared: &Shared) -> Engine {
+    let mut engine = engine();
+    engine.share_local_storage(shared.local.clone());
+    engine.indexed_db = shared.registry.clone();
+    engine
+}
+
+#[test]
+fn brokered_and_direct_engines_share_local_storage_immediately() {
+    let shared = shared();
+    let mut remote = brokered(&shared.broker);
+    let mut tab = direct(&shared);
+
+    // A write made by the non-brokered tab before the renderer touches the origin.
+    let mut direct_a = page(&mut tab, A);
+    tab.eval_in_page(&mut direct_a, "localStorage.setItem('from-tab', '1')");
+    let mut remote_a = page(&mut remote, A);
+    assert_eq!(remote.eval_in_page(&mut remote_a, "localStorage.getItem('from-tab')"), "'1'");
+
+    // Writes by the brokered engine are visible to the tab at once, without any flush.
+    remote.eval_in_page(&mut remote_a, "localStorage.setItem('from-remote', '2')");
+    assert_eq!(tab.eval_in_page(&mut direct_a, "localStorage.getItem('from-remote')"), "'2'");
+    remote.eval_in_page(&mut remote_a, "localStorage.removeItem('from-tab')");
+    assert_eq!(tab.eval_in_page(&mut direct_a, "String(localStorage.getItem('from-tab'))"), "'null'");
+
+    // The data is the App's own object; a save point (or flush) persists it.
+    assert_eq!(shared.local.lock().unwrap().get(ORIGIN_A, "from-remote").as_deref(), Some("2"));
+    shared.local.lock().unwrap().save().unwrap();
+    assert!(std::fs::read_to_string(shared.dir.join("localstorage.txt")).unwrap().contains("from-remote"));
+}
+
+#[test]
+fn flush_writes_brokered_local_storage_changes() {
+    let scratch = Scratch::new();
+    let file = file_broker(&scratch.0);
+    let broker: Arc<dyn StorageBroker> = file.clone();
+    broker.local_set("http://a.example.test", "k", Some("v"));
+    assert!(!scratch.0.join("localstorage.txt").exists());
+    file.flush().unwrap();
+    assert!(std::fs::read_to_string(scratch.0.join("localstorage.txt")).unwrap().contains("k\tv"));
+}
+
+#[test]
+fn indexed_db_saved_through_the_broker_is_visible_to_a_direct_engine_and_on_disk() {
+    let shared = shared();
+    let mut remote = brokered(&shared.broker);
+    let mut remote_page = page(&mut remote, A);
+    remote.eval_in_page(&mut remote_page, IDB_WRITE);
+    wait(&remote, &mut remote_page, "finished === true");
+
+    let mut tab = direct(&shared);
+    let mut tab_page = page(&mut tab, A);
+    tab.eval_in_page(&mut tab_page, r#"
+      var count = -1, version = -1;
+      const request = indexedDB.open('notes');
+      request.onsuccess = () => {
+        const db = request.result; version = db.version;
+        const get = db.transaction('records').objectStore('records').count();
+        get.onsuccess = () => { count = get.result; db.close(); };
+      };
+    "#);
+    wait(&tab, &mut tab_page, "count === 2 && version === 3");
+
+    // The registry's snapshot bytes are the bytes of the one file on disk.
+    let snapshots = shared.registry.snapshots(ORIGIN_A);
+    assert_eq!(snapshots.len(), 1);
+    // The database name is the serialized form the script layer uses as its key.
+    assert_eq!(snapshots[0].0, "\"notes\"");
+    let files = idb_files(&shared.dir.join("indexed-db"));
+    assert_eq!(files.len(), 1);
+    assert_eq!(files.values().next().unwrap(), &snapshots[0].1);
+
+    // Deleting through the broker updates both memory and disk.
+    shared.broker.idb_delete(ORIGIN_A, "\"notes\"").unwrap();
+    assert!(shared.registry.snapshots(ORIGIN_A).is_empty());
+    drop((remote_page, tab_page, remote, tab));
+    let bytes_after = idb_files(&shared.dir.join("indexed-db"));
+    assert!(bytes_after.values().all(|bytes| bytes != &snapshots[0].1));
+}
+
+#[test]
+fn broker_rejects_snapshots_that_do_not_match_the_call_or_are_malformed() {
+    let shared = shared();
+    let mut remote = brokered(&shared.broker);
+    let mut remote_page = page(&mut remote, A);
+    remote.eval_in_page(&mut remote_page, IDB_WRITE);
+    wait(&remote, &mut remote_page, "finished === true");
+    let good = shared.registry.snapshots(ORIGIN_A).remove(0).1;
+    let before = idb_files(&shared.dir.join("indexed-db"));
+
+    // The embedded (origin, name) must equal the call's.
+    assert!(shared.broker.idb_save("http://b.example.test", "notes", good.clone()).is_err());
+    assert!(shared.broker.idb_save(ORIGIN_A, "\"other\"", good.clone()).is_err());
+    // The plain, unserialized name does not match the embedded key either.
+    assert!(shared.broker.idb_save(ORIGIN_A, "notes", good.clone()).is_err());
+
+    // Malformed bytes never panic and are rejected.
+    let mut trailing = good.clone();
+    trailing.push(0);
+    let mut huge_length = good[..7].to_vec();
+    huge_length.extend_from_slice(&u64::MAX.to_le_bytes());
+    let mut bad_header = good.clone();
+    bad_header[0] ^= 0xff;
+    let mut cases: Vec<Vec<u8>> = vec![Vec::new(), good[..7].to_vec(), huge_length, trailing, bad_header, vec![0xff; 64]];
+    for cut in 0..good.len() {
+        cases.push(good[..cut].to_vec());
+    }
+    for case in cases {
+        assert!(shared.broker.idb_save(ORIGIN_A, "\"notes\"", case).is_err());
+    }
+
+    // Nothing changed in memory or on disk.
+    assert_eq!(shared.registry.snapshots(ORIGIN_A), vec![("\"notes\"".to_string(), good.clone())]);
+    assert_eq!(idb_files(&shared.dir.join("indexed-db")), before);
+    // A valid snapshot for the right (origin, name) is still accepted.
+    shared.broker.idb_save(ORIGIN_A, "\"notes\"", good).unwrap();
+}

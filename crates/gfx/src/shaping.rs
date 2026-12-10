@@ -74,10 +74,85 @@ impl ShapingState {
     }
 }
 
+/// Font files opened ahead of time by [`preload_system_fonts`], by path, with
+/// their size. Once set it is the only source: a face whose file is not in it
+/// is unavailable (a sandboxed process cannot open files), so no later call
+/// touches the path names.
+#[cfg(unix)]
+static PRELOADED: std::sync::OnceLock<std::collections::HashMap<std::path::PathBuf, (std::fs::File, u64)>> = std::sync::OnceLock::new();
+#[cfg(not(unix))]
+static PRELOADED: std::sync::OnceLock<std::collections::HashMap<std::path::PathBuf, ()>> = std::sync::OnceLock::new();
+
+/// Most font files [`preload_system_fonts`] keeps open (descriptors are
+/// limited: 256 by default on macOS).
+const PRELOAD_FILES: usize = 96;
+
+/// Scan the system fonts and open their files, once, for a process that is
+/// about to lose access to the file system (a sandboxed renderer). Descriptors
+/// opened before the sandbox keep working inside it, so the data is still read
+/// on demand (`pread`), only for the faces pages use, as without the preload.
+/// Later [`FontContext::load_system_fonts`](crate::font::FontContext::load_system_fonts)
+/// calls in the process use the scan and these files and never open a path.
+/// Files of the families the generic font names and script fallbacks resolve
+/// to come first; at most `RH_FONT_PRELOAD_FILES` (default 96) files are kept
+/// and faces of the others are unavailable (pages fall back to the bundled
+/// fonts). Returns (faces available, files opened). A second call does nothing.
+pub fn preload_system_fonts() -> (usize, usize) {
+    #[cfg(not(unix))]
+    {
+        (0, 0)
+    }
+    #[cfg(unix)]
+    {
+        let mut report = (0, 0);
+        PRELOADED.get_or_init(|| {
+            let max = std::env::var("RH_FONT_PRELOAD_FILES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(PRELOAD_FILES);
+            let mut faces = crate::font_ext::sysfonts::scan_system_fonts();
+            let wanted = crate::font_ext::priority_families();
+            // Stable: the scan order is kept within each class.
+            faces.sort_by_key(|f| !wanted.contains(&f.family.to_ascii_lowercase()));
+            let mut files = std::collections::HashMap::new();
+            let mut usable = 0;
+            for f in &faces {
+                if files.contains_key(&f.path) {
+                    usable += 1;
+                    continue;
+                }
+                if files.len() >= max {
+                    continue;
+                }
+                if let Ok(file) = std::fs::File::open(&f.path) {
+                    if let Ok(len) = file.metadata().map(|m| m.len()) {
+                        files.insert(f.path.clone(), (file, len));
+                        usable += 1;
+                    }
+                }
+            }
+            report = (usable, files.len());
+            files
+        });
+        report
+    }
+}
+
+/// Face bytes of a file opened by [`preload_system_fonts`], read with `pread`.
+#[cfg(unix)]
+fn preloaded_face_bytes(path: &std::path::Path, index: u32) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let (file, len) = PRELOADED.get()?.get(path)?;
+    if *len > 512 * 1024 * 1024 {
+        return None;
+    }
+    let mut data = vec![0u8; *len as usize];
+    file.read_exact_at(&mut data, 0).ok()?;
+    crate::font_ext::sfnt::extract_face(&data, index)
+}
+
 /// SFNT bytes of a system font face, shared by every thread of the process
 /// (each tab's content thread has its own font context; reading the files
 /// once per thread multiplied big CJK / emoji faces). Entries are weak: the
-/// memory goes when the last user drops it.
+/// memory goes when the last user drops it. With [`preload_system_fonts`]
+/// done, only the files it opened are used.
 fn shared_face_bytes(path: &std::path::Path, index: u32) -> Option<Arc<Vec<u8>>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, Weak};
@@ -89,9 +164,20 @@ fn shared_face_bytes(path: &std::path::Path, index: u32) -> Option<Arc<Vec<u8>>>
     }
     // Read outside the lock; a racing thread may read it too, the later
     // insert simply replaces the entry.
-    let data = std::fs::read(path).ok()?;
-    let bytes = Arc::new(crate::font_ext::sfnt::extract_face(&data, index)?);
-    drop(data);
+    let face = if PRELOADED.get().is_some() {
+        #[cfg(unix)]
+        {
+            preloaded_face_bytes(path, index)?
+        }
+        #[cfg(not(unix))]
+        {
+            return None;
+        }
+    } else {
+        let data = std::fs::read(path).ok()?;
+        crate::font_ext::sfnt::extract_face(&data, index)?
+    };
+    let bytes = Arc::new(face);
     if let Ok(mut c) = cache.lock() {
         c.retain(|_, w| w.strong_count() > 0);
         c.insert(key, Arc::downgrade(&bytes));

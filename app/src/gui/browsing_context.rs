@@ -23,16 +23,64 @@ pub struct BlankOrigin {
     pub key: String,
     pub base_url: Url,
 }
+/// What a content worker asks of the context owner. In the browser process
+/// the owner is [`BrowsingContexts`] itself; in a renderer process these
+/// calls go over IPC to the browser, which runs them against the registry for
+/// the (tab, epoch) the renderer was given.
+pub trait ContextBackend: Send + Sync {
+    fn ready(&self, id: u64, tab: u64, epoch: u64);
+    fn acknowledge(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool;
+    fn prepare_blank(&self, id: u64, tab: u64, epoch: u64, seed: BlankOrigin) -> bool;
+    fn allow_javascript(&self, id: u64, tab: u64, epoch: u64, expected: &str) -> bool;
+    fn host(&self, id: u64, tab: u64, epoch: u64) -> Arc<dyn WindowHost>;
+}
+
+#[derive(Clone)]
+enum Backend {
+    Local(Arc<BrowsingContexts>),
+    Remote(Arc<dyn ContextBackend>),
+}
+
 #[derive(Clone)]
 pub struct WindowBinding {
-    pub registry: Arc<BrowsingContexts>,
+    backend: Backend,
     pub id: u64,
     pub initial_blank: bool,
     tab: u64,
     epoch: u64,
 }
 impl WindowBinding {
-    pub fn context(&self) -> WindowContext { WindowContext { id: self.id, host: Arc::new(RendererWindowHost { registry:self.registry.clone(),id:self.id,tab:self.tab,epoch:self.epoch }) } }
+    /// A binding whose context owner lives in another process.
+    pub fn remote(backend: Arc<dyn ContextBackend>, id: u64, initial_blank: bool, tab: u64, epoch: u64) -> WindowBinding {
+        WindowBinding { backend: Backend::Remote(backend), id, initial_blank, tab, epoch }
+    }
+    /// The registry, when it is in this process (the browser side).
+    pub fn registry(&self) -> Option<&Arc<BrowsingContexts>> {
+        match &self.backend { Backend::Local(registry) => Some(registry), Backend::Remote(_) => None }
+    }
+    pub fn context(&self) -> WindowContext {
+        match &self.backend {
+            Backend::Local(registry) => WindowContext { id: self.id, host: Arc::new(RendererWindowHost { registry: registry.clone(), id: self.id, tab: self.tab, epoch: self.epoch }) },
+            Backend::Remote(backend) => WindowContext { id: self.id, host: backend.host(self.id, self.tab, self.epoch) },
+        }
+    }
+    pub fn ready(&self) {
+        match &self.backend { Backend::Local(r) => r.ready(self.id, self.tab, self.epoch), Backend::Remote(b) => b.ready(self.id, self.tab, self.epoch) }
+    }
+    pub fn acknowledge(&self, ticket: u64) -> bool {
+        match &self.backend { Backend::Local(r) => r.acknowledge(self.id, self.tab, self.epoch, ticket), Backend::Remote(b) => b.acknowledge(self.id, self.tab, self.epoch, ticket) }
+    }
+    pub fn prepare_blank(&self, seed: BlankOrigin) -> bool {
+        match &self.backend { Backend::Local(r) => r.prepare_blank(self.id, self.tab, self.epoch, seed), Backend::Remote(b) => b.prepare_blank(self.id, self.tab, self.epoch, seed) }
+    }
+    pub fn allow_javascript(&self, expected: &str) -> bool {
+        match &self.backend { Backend::Local(r) => r.allow_javascript(self.id, self.tab, self.epoch, expected), Backend::Remote(b) => b.allow_javascript(self.id, self.tab, self.epoch, expected) }
+    }
+    /// The content for this binding ended (browser side bookkeeping; a
+    /// renderer process leaves it to the browser, which sees the exit).
+    pub fn renderer_gone(&self) {
+        if let Backend::Local(r) = &self.backend { r.renderer_gone(self.id, self.tab, self.epoch); }
+    }
 }
 struct Record {
     info: WindowInfo,
@@ -64,19 +112,19 @@ impl BrowsingContexts {
         let mut s=self.state.lock().unwrap();
         if let Some((&id,r))=s.records.iter_mut().find(|(_,r)|!r.info.closed&&r.owner.is_some_and(|(owner,_)|owner==tab)) {
             r.owner=Some((tab,epoch));r.route=None;r.ready=false;
-            return WindowBinding{registry:self.clone(),id,initial_blank:false,tab,epoch};
+            return WindowBinding{backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch};
         }
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         s.next+=1;let id=s.next;let key=self.opaque(&mut s);
         s.records.insert(id,Record { info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,creation_notified:false,pending:BTreeMap::new(),pending_bytes:0 });
-        WindowBinding { registry:self.clone(),id,initial_blank:false,tab,epoch }
+        WindowBinding { backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch }
     }
     /// UI adopts an already reserved popup, never a second context identity.
     pub fn popup_binding(self: &Arc<Self>, id:u64, tab:u64, epoch:u64) -> Option<WindowBinding> {
         let mut s=self.state.lock().unwrap();let r=s.records.get_mut(&id)?;
         if r.info.closed || !r.script_opened || r.owner.is_some() { return None; }
         r.owner=Some((tab,epoch));
-        Some(WindowBinding {registry:self.clone(),id,initial_blank:true,tab,epoch})
+        Some(WindowBinding {backend:Backend::Local(self.clone()),id,initial_blank:true,tab,epoch})
     }
     pub(crate) fn attach(&self,id:u64,tab:u64,epoch:u64,tx:Sender<Inbox>) {
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return};

@@ -24,6 +24,11 @@ _Both images were produced by RabbitHole's renderer: every pixel comes from its 
 > privileges. Do not use RabbitHole for banking, email, password managers or
 > other sensitive accounts. Report security issues through
 > [GitHub issues](https://github.com/i234dev/RabbitHoleBrowser/issues).
+>
+> An experimental multiprocess mode (`RH_MULTIPROCESS=1`, Linux and macOS
+> only, off by default) runs pages in sandboxed renderer processes, one per
+> site. It is not the default and has known gaps; see
+> [docs/multiprocess.md](docs/multiprocess.md).
 
 ## Why this exists
 
@@ -171,7 +176,8 @@ committed records.
 
 ## Known limitations
 
-- No process isolation, sandbox or site isolation (see the security notice).
+- No process isolation, sandbox or site isolation by default (see the security
+  notice; `RH_MULTIPROCESS=1` is experimental).
 - WebGL1 and WebGL2 are experimental software implementations: no
   multisampling (`antialias` is always false), no compressed textures, no
   WebGPU, and Three.js compatibility is not established. See

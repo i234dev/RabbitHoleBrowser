@@ -412,6 +412,18 @@ fn fail(sh: &Shared, tx: &Sender<WsEvent>, msg: String) {
 enum WsWriter {
     Tcp(WriteHalf),
     H2(crate::h2::H2Tunnel),
+    /// A socket owned by the browser process (network broker).
+    Brokered(Arc<dyn crate::broker::SocketWriter>),
+}
+
+impl crate::broker::SocketWriter for WsWriter {
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        WsWriter::send(self, data)
+    }
+
+    fn shutdown(&self) {
+        WsWriter::shutdown(self)
+    }
 }
 
 impl WsWriter {
@@ -419,6 +431,7 @@ impl WsWriter {
         match self {
             WsWriter::Tcp(w) => w.send(data),
             WsWriter::H2(t) => t.send(data),
+            WsWriter::Brokered(w) => w.send(data),
         }
     }
 
@@ -426,6 +439,7 @@ impl WsWriter {
         match self {
             WsWriter::Tcp(w) => w.shutdown(),
             WsWriter::H2(t) => t.shutdown(),
+            WsWriter::Brokered(w) => w.shutdown(),
         }
     }
 }
@@ -441,6 +455,25 @@ fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Opti
         Err(HandshakeError::Connection(e) | HandshakeError::Response(e)) => Err(e),
         Ok(h) => Ok(h),
     }
+}
+
+/// The browser side of `NetworkBroker::websocket_connect`: the handshake,
+/// returned as plain reader/writer halves.
+pub(crate) fn connect_raw(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<crate::broker::BrokeredSocket, String> {
+    let (reader, writer, protocol, extensions, deflate) = handshake(fetcher, url, protocols, initiator)?;
+    Ok(crate::broker::BrokeredSocket { reader, writer: Arc::new(writer), protocol, extensions, deflate: deflate.map(|d| d.server_no_context_takeover) })
+}
+
+/// The handshake through the fetcher's network broker.
+fn handshake_brokered(broker: &dyn crate::broker::NetworkBroker, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, String> {
+    let s = broker.websocket_connect(url, protocols, initiator)?;
+    // The extensions come from the browser: parse them again so a
+    // misbehaving peer cannot make us inflate without having negotiated it.
+    let deflate = match (parse_extensions(&s.extensions)?, s.deflate) {
+        (Some(_), Some(server_no_context_takeover)) => Some(Deflate { server_no_context_takeover }),
+        _ => None,
+    };
+    Ok((s.reader, WsWriter::Brokered(s.writer), s.protocol, s.extensions, deflate))
 }
 
 enum HandshakeError {
@@ -461,10 +494,8 @@ fn handshake_headers(fetcher: &Fetcher, http_url: &Url, protocols: &[String], in
     headers.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
     headers.push(("Accept-Language".into(), fetcher.accept_language.clone()));
     let ctx = CookieContext::new(initiator, http_url, false, "GET");
-    if let Some(jar) = &fetcher.cookies {
-        if let Some(c) = jar.lock().unwrap().header_for_context(http_url, &ctx) {
-            headers.push(("Cookie".into(), c));
-        }
+    if let Some(c) = fetcher.cookie_header(http_url, &ctx) {
+        headers.push(("Cookie".into(), c));
     }
     headers.push(("Sec-WebSocket-Extensions".into(), "permessage-deflate".into()));
     if !protocols.is_empty() {
@@ -477,10 +508,10 @@ fn handshake_headers(fetcher: &Fetcher, http_url: &Url, protocols: &[String], in
 /// extensions.
 fn handshake_response(fetcher: &Fetcher, http_url: &Url, ctx: &CookieContext, protocols: &[String], headers: &[(String, String)]) -> Result<(String, String, Option<Deflate>), String> {
     let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
-    if let Some(jar) = &fetcher.cookies {
+    if fetcher.cookie_broker.is_some() || fetcher.cookies.is_some() {
         let set: Vec<String> = headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v.clone()).collect();
         if !set.is_empty() {
-            jar.lock().unwrap().store_from_response(http_url, &set, ctx);
+            fetcher.store_cookies(http_url, ctx, &set);
         }
     }
     let protocol = get("sec-websocket-protocol").unwrap_or("").to_string();
@@ -604,7 +635,11 @@ fn write_upgrade(conn: &mut H1Conn, url: &Url, headers: &[(String, String)]) -> 
 
 #[allow(clippy::too_many_arguments)]
 fn run(fetcher: Fetcher, url: Url, protocols: Vec<String>, initiator: Option<Url>, sh: Arc<Shared>, tx: Sender<WsEvent>, cmd_rx: Receiver<Cmd>, pong_tx: Sender<Cmd>) {
-    let (mut reader, writer, protocol, extensions, deflate) = match handshake(&fetcher, &url, &protocols, initiator.as_ref()) {
+    let handshake_result = match &fetcher.network_broker {
+        Some(broker) => handshake_brokered(broker.as_ref(), &url, &protocols, initiator.as_ref()),
+        None => handshake(&fetcher, &url, &protocols, initiator.as_ref()),
+    };
+    let (mut reader, writer, protocol, extensions, deflate) = match handshake_result {
         Ok(x) => x,
         Err(e) => {
             fail(&sh, &tx, e);

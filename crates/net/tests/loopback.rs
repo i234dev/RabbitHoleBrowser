@@ -1335,3 +1335,84 @@ fn post_navigation_redirected_across_origins_sends_origin_null() {
     assert_eq!((last.method.as_str(), last.body.as_slice()), ("POST", b"a=b".as_slice()), "307 keeps method and body");
     assert_eq!(last.header("origin"), Some("null"), "redirected away from a cross-origin URL: tainted origin");
 }
+
+// ------------------------------------------------------ cookie broker
+
+/// Runs the same cookie scenario against a fetcher using the jar directly
+/// (`broker == false`) or a `LocalCookieBroker` over the jar. Returns the
+/// `Cookie` header the server saw per request, the stored cookies and
+/// `document.cookie` as scripts see it.
+fn broker_scenario(broker: bool) -> (Vec<(String, Option<String>)>, Vec<(String, String, bool, String)>, String) {
+    let server = serve(Arc::new(|req| match req.path.as_str() {
+        "/set" => (
+            200,
+            hv(&[
+                ("set-cookie", "sid=1; Path=/"),
+                ("set-cookie", "hidden=2; Path=/; HttpOnly"),
+                ("set-cookie", "lax=3; Path=/; SameSite=Lax"),
+                ("set-cookie", "strict=4; Path=/; SameSite=Strict"),
+            ]),
+            b"ok".to_vec(),
+        ),
+        "/r1" => (302, hv(&[("location", "/r2"), ("set-cookie", "a=1; Path=/")]), Vec::new()),
+        "/r2" => (302, hv(&[("location", "/final"), ("set-cookie", "b=2; Path=/")]), Vec::new()),
+        _ => (200, hv(&[("cache-control", "no-store")]), b"end".to_vec()),
+    }));
+    let jar = Arc::new(Mutex::new(CookieJar::new()));
+    let mut f = Fetcher::isolated();
+    f.timeout = Duration::from_secs(5);
+    if broker {
+        f.cookie_broker = Some(Arc::new(LocalCookieBroker(jar.clone())));
+    } else {
+        f.cookies = Some(jar.clone());
+    }
+    f.request(&Request::get(server.url("/set"))).unwrap();
+    f.request(&Request::get(server.url("/r1"))).unwrap();
+    f.request(&Request::get(server.url("/final"))).unwrap();
+    // Cross-site contexts: a top-level navigation and a subresource.
+    let other = Url::parse_absolute("http://other.test/").unwrap();
+    f.request(&Request::get(server.url("/final")).with_referer(other.clone())).unwrap();
+    f.request(&Request::get(server.url("/final")).with_referer(other).with_dest(Destination::Image)).unwrap();
+    let seen = server.requests().into_iter().map(|r| (r.path.clone(), r.header("cookie").map(str::to_string))).collect();
+    let mut stored: Vec<_> = jar.lock().unwrap().cookies().iter().map(|c| (c.name.clone(), c.value.clone(), c.http_only, c.same_site.clone())).collect();
+    stored.sort();
+    let script = f.script_cookies(&server.url("/final"));
+    (seen, stored, script)
+}
+
+#[test]
+fn cookie_broker_matches_direct_jar() {
+    let direct = broker_scenario(false);
+    let brokered = broker_scenario(true);
+    assert_eq!(direct, brokered);
+    let (seen, stored, script) = brokered;
+    assert_eq!(stored.len(), 6, "{stored:?}");
+    // Plain Set-Cookie and the redirect chain: later hops see earlier cookies.
+    assert_eq!(seen[0].1, None);
+    assert_eq!(seen[1].1.as_deref(), Some("sid=1; hidden=2; lax=3; strict=4"));
+    assert_eq!(seen[2].1.as_deref(), Some("sid=1; hidden=2; lax=3; strict=4; a=1"));
+    assert_eq!(seen[3].1.as_deref(), Some("sid=1; hidden=2; lax=3; strict=4; a=1; b=2"));
+    // Same-site request: everything. Cross-site top-level GET: no Strict.
+    assert_eq!(seen[4].1.as_deref(), Some("sid=1; hidden=2; lax=3; strict=4; a=1; b=2"));
+    assert!(seen[5].1.as_deref().is_some_and(|c| !c.contains("strict=") && c.contains("lax=3")), "{:?}", seen[5]);
+    // Cross-site subresource: neither Lax nor Strict (unspecified counts as Lax).
+    assert_eq!(seen[6].1, None);
+    // HttpOnly is not visible to scripts.
+    assert!(!script.contains("hidden"), "{script}");
+    assert!(script.contains("sid=1"), "{script}");
+}
+
+#[test]
+fn cookie_broker_script_cookies_round_trip() {
+    let jar = Arc::new(Mutex::new(CookieJar::new()));
+    let mut f = Fetcher::isolated();
+    f.cookie_broker = Some(Arc::new(LocalCookieBroker(jar.clone())));
+    let url = Url::parse_absolute("http://127.0.0.1:1/page").unwrap();
+    f.store_script_cookie(&url, "js=1; path=/");
+    assert_eq!(f.script_cookies(&url), "js=1");
+    assert_eq!(jar.lock().unwrap().header_for(&url).as_deref(), Some("js=1"));
+    // Without a jar or broker nothing is stored and nothing is read.
+    let bare = Fetcher::isolated();
+    bare.store_script_cookie(&url, "x=1");
+    assert_eq!(bare.script_cookies(&url), "");
+}

@@ -14,7 +14,7 @@ the README.
 | 1. Engines and web compatibility | Mostly done |
 | 2. Usability | In progress for 0.2.65 |
 | 3. GPU compositing | Design written, milestone 1 in progress |
-| 4. Multiprocess and sandboxing | Not started |
+| 4. Multiprocess and sandboxing | Experimental on Linux and macOS (off by default) |
 | 5. Optimizing JIT and JIT hardening | Not started |
 | 6. Embeddable engine | Not started |
 
@@ -189,8 +189,13 @@ gains.
 
 ## Phase 4. Multiprocess and sandboxing
 
-**Status:** not started. Everything currently runs in one process, which is the
-main blocker for sensitive use.
+**Status:** experimental on Linux and macOS behind `RH_MULTIPROCESS=1` (off by
+default): site-keyed renderer processes in an OS sandbox (seccomp-bpf and
+Landlock, Seatbelt), with network, cookies, storage, files, video and audio
+brokered by the browser process. By default everything still runs in one
+process, which is the main blocker for sensitive use. Android, Windows and
+out-of-process iframes are not started. See
+[multiprocess.md](multiprocess.md).
 
 Outline:
 

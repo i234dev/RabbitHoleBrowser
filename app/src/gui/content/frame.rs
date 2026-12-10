@@ -2,18 +2,68 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use rabbithole_engine::layout::paint::{PageLayer, VideoPlane};
 use rabbithole_engine::script::{perf::{self, Counter}, FrameTiming, VideoReader};
 
-/// The player holds a weak callback. Dropping the displayed frame releases
-/// its subscription even when the decoder is waiting for input.
+/// Where a video layer's pictures come from.
+#[derive(Clone)]
+enum VideoSource {
+    /// The decoder in this process (the player holds a weak callback;
+    /// dropping the displayed frame releases its subscription even when the
+    /// decoder is waiting for input).
+    Local { reader: VideoReader, _wake: Arc<dyn Fn() + Send + Sync> },
+    /// Pictures a renderer process sent through shared memory.
+    Remote(Arc<RemoteVideo>),
+}
+
 #[derive(Clone)]
 pub struct VideoLayer {
     plane: VideoPlane,
-    reader: VideoReader,
+    source: VideoSource,
     size: (u32, u32),
     pending: Arc<AtomicBool>,
-    _wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Memory holding one decoded picture (straight RGBA, `width * height * 4`
+/// bytes at the start). The contents may change while it is shown if the
+/// other process misbehaves (a torn picture, never a memory-safety problem).
+pub trait PictureSource: Send + Sync {
+    fn bytes(&self) -> &[u8];
+}
+
+/// The latest picture of a video stream a renderer process sent. Shared by
+/// every frame that shows the stream; the lease of the previous picture is
+/// returned to the renderer when the next one replaces it (and nobody is
+/// still compositing it).
+pub struct RemoteVideo {
+    latest: Mutex<Option<(Arc<dyn PictureSource>, (u32, u32))>>,
+    /// A redraw was requested and `present` did not run yet.
+    pending: AtomicBool,
+}
+
+impl RemoteVideo {
+    pub fn new() -> RemoteVideo {
+        RemoteVideo { latest: Mutex::new(None), pending: AtomicBool::new(false) }
+    }
+
+    /// Show `picture` (`size` pixels) from now on. True when the UI must be
+    /// told to redraw (no redraw is already waiting).
+    pub fn set(&self, picture: Arc<dyn PictureSource>, size: (u32, u32)) -> bool {
+        let old = self.latest.lock().unwrap_or_else(|e| e.into_inner()).replace((picture, size));
+        drop(old);
+        !self.pending.swap(true, Ordering::AcqRel)
+    }
+
+    fn current(&self) -> Option<(Arc<dyn PictureSource>, (u32, u32))> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Default for RemoteVideo {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VideoLayer {
@@ -28,19 +78,55 @@ impl VideoLayer {
             }
         });
         reader.listen(&wake);
-        Self { plane, reader, size, pending, _wake: wake }
+        Self { plane, source: VideoSource::Local { reader, _wake: wake }, size, pending }
+    }
+
+    /// A layer showing the pictures of a renderer process's stream.
+    pub fn remote(plane: VideoPlane, size: (u32, u32), video: Arc<RemoteVideo>) -> Self {
+        Self { plane, source: VideoSource::Remote(video), size, pending: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// What a renderer needs to forward the pictures: the plane, the size of
+    /// the pictures and the decoder's reader. None for a remote layer.
+    pub(crate) fn local_parts(&self) -> Option<(&VideoPlane, (u32, u32), &VideoReader)> {
+        match &self.source {
+            VideoSource::Local { reader, .. } => Some((&self.plane, self.size, reader)),
+            VideoSource::Remote(_) => None,
+        }
+    }
+
+    /// Allow the next picture to request a redraw again (the owner of a
+    /// local layer that never calls `present`).
+    pub(crate) fn rearm(&self) {
+        self.pending.store(false, Ordering::Release);
     }
 
     fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<FrameTiming> {
-        self.pending.store(false, Ordering::Release);
-        let (_, pic) = self.reader.current()?;
-        if (pic.width, pic.height) != self.size { return None; }
-        perf::add(Counter::VideoLayers, 1);
-        let _t = perf::timer(Counter::VideoLayerNs);
-        if self.plane.composite(dst, &pic.rgba, self.size, area, scroll, scale) {
-            return pic.timing;
+        match &self.source {
+            VideoSource::Local { reader, .. } => {
+                self.pending.store(false, Ordering::Release);
+                let (_, pic) = reader.current()?;
+                if (pic.width, pic.height) != self.size { return None; }
+                perf::add(Counter::VideoLayers, 1);
+                let _t = perf::timer(Counter::VideoLayerNs);
+                if self.plane.composite(dst, &pic.rgba, self.size, area, scroll, scale) {
+                    return pic.timing;
+                }
+                None
+            }
+            VideoSource::Remote(video) => {
+                video.pending.store(false, Ordering::Release);
+                let (picture, size) = video.current()?;
+                if size != self.size { return None; }
+                perf::add(Counter::VideoLayers, 1);
+                let _t = perf::timer(Counter::VideoLayerNs);
+                let bytes = picture.bytes();
+                let len = (size.0 as usize).checked_mul(size.1 as usize)?.checked_mul(4)?;
+                // The renderer's timing diagnostics do not cross processes.
+                self.plane.composite(dst, bytes.get(..len)?, size, area, scroll, scale);
+                None
+            }
         }
-        None
     }
 }
 
@@ -52,13 +138,60 @@ use rabbithole_engine::gfx::{Canvas, Color, Rect};
 pub struct Pixels {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u32>,
+    pub data: PixelData,
+}
+
+/// Where a frame's pixels live: an owned vector, or memory shared with a
+/// renderer process (read-only here; the lease gives the buffer back when
+/// the last reference to the frame goes away).
+#[derive(Clone)]
+pub enum PixelData {
+    Owned(Vec<u32>),
+    Shared(Arc<dyn PixelSource>, usize),
+}
+
+/// Memory a frame can borrow its pixels from. The contents may change
+/// while the frame is on screen if the other process misbehaves (a torn
+/// image, never a memory-safety problem for readers).
+pub trait PixelSource: Send + Sync {
+    fn pixels(&self) -> &[u32];
+}
+
+impl Default for PixelData {
+    fn default() -> PixelData {
+        PixelData::Owned(Vec::new())
+    }
+}
+
+impl From<Vec<u32>> for PixelData {
+    fn from(v: Vec<u32>) -> PixelData {
+        PixelData::Owned(v)
+    }
+}
+
+impl PixelData {
+    /// The first `len` pixels of a shared source (`len` is checked against
+    /// the source: a shorter source gives an empty image).
+    pub fn shared(source: Arc<dyn PixelSource>, len: usize) -> PixelData {
+        let len = if len <= source.pixels().len() { len } else { 0 };
+        PixelData::Shared(source, len)
+    }
+}
+
+impl std::ops::Deref for PixelData {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            PixelData::Owned(v) => v,
+            PixelData::Shared(source, len) => &source.pixels()[..*len],
+        }
+    }
 }
 
 impl Pixels {
     /// Take the pixels of a painted canvas.
     pub fn from_canvas(canvas: &mut Canvas) -> Pixels {
-        Pixels { width: canvas.width, height: canvas.height, data: std::mem::take(&mut canvas.data) }
+        Pixels { width: canvas.width, height: canvas.height, data: std::mem::take(&mut canvas.data).into() }
     }
 }
 
@@ -233,10 +366,12 @@ mod tests {
 
     #[test]
     fn present_shifts_by_scroll_difference() {
-        let mut c = Pixels { width: 2, height: 100, data: vec![0; 200] };
+        let mut c = Pixels { width: 2, height: 100, data: vec![0; 200].into() };
         for y in 0..100u32 {
-            c.data[(y * 2) as usize] = y;
-            c.data[(y * 2 + 1) as usize] = y;
+            if let PixelData::Owned(v) = &mut c.data {
+                v[(y * 2) as usize] = y;
+                v[(y * 2 + 1) as usize] = y;
+            }
         }
         let f = Frame {
             seq: 1,

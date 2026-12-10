@@ -450,26 +450,47 @@ static GLOBAL: RwLock<Option<Arc<Engine>>> = RwLock::new(None);
 static BUILD: Mutex<()> = Mutex::new(());
 static PROFILE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static BACKGROUND: OnceLock<()> = OnceLock::new();
+static OVERRIDES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// Directory with user copies of the lists: `<profile>/filters/<name>.txt`.
 pub fn filters_dir(profile_dir: &Path) -> PathBuf {
     profile_dir.join("filters")
 }
 
-/// Text of one list of the default engine: the bundled copy unless a newer
-/// downloaded copy exists in the profile.
-fn default_text(name: &str, dir: Option<&Path>) -> String {
+/// A newer, valid user copy of list `name` in `dir`, if there is one.
+fn user_text(name: &str, dir: &Path) -> Option<String> {
+    let user = std::fs::read_to_string(dir.join(format!("{name}.txt"))).ok()?;
     let bundled = bundled_list(name).unwrap_or_default();
-    if let Some(dir) = dir {
-        if let Ok(user) = std::fs::read_to_string(dir.join(format!("{name}.txt"))) {
-            if let (Ok(uv), Some(bv)) = (validate_list(&user), list_version(&bundled)) {
-                if newer(&uv, bv) {
-                    return user;
-                }
-            }
-        }
+    match (validate_list(&user), list_version(&bundled)) {
+        (Ok(uv), Some(bv)) if newer(&uv, bv) => Some(user),
+        _ => None,
     }
-    bundled
+}
+
+/// The newer user copies of the lists in `<profile_dir>/filters/` as
+/// `(name, text)`: what a process that cannot read the profile (a sandboxed
+/// renderer) needs to build the same engine, see [`set_list_overrides`].
+pub fn user_list_overrides(profile_dir: &Path) -> Vec<(String, String)> {
+    let dir = filters_dir(profile_dir);
+    LISTS.iter().filter_map(|(name, _)| user_text(name, &dir).map(|text| (name.to_string(), text))).collect()
+}
+
+/// Use these list texts instead of reading `<profile>/filters/` (the engine
+/// is built from them and the bundled lists). Call before the engine is built.
+pub fn set_list_overrides(lists: Vec<(String, String)>) {
+    *OVERRIDES.lock().unwrap() = lists;
+}
+
+/// Text of one list of the default engine: the bundled copy unless a newer
+/// downloaded copy exists (given by [`set_list_overrides`] or in the profile).
+fn default_text(name: &str, dir: Option<&Path>) -> String {
+    if let Some((_, text)) = OVERRIDES.lock().unwrap().iter().find(|(n, _)| n == name) {
+        return text.clone();
+    }
+    if let Some(user) = dir.and_then(|dir| user_text(name, dir)) {
+        return user;
+    }
+    bundled_list(name).unwrap_or_default()
 }
 
 /// Builds the default engine one list at a time: each list's text is freed

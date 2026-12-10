@@ -117,6 +117,10 @@ pub fn download_lists(
     fetcher: &Fetcher,
     profile_dir: &Path,
 ) -> Vec<(&'static str, Result<String, String>)> {
+    if fetcher.network_broker.is_some() {
+        // List updates write the profile directory: browser process only.
+        return rabbithole_adblock::LISTS.iter().map(|(name, _)| (*name, Err("filter lists are updated by the browser process".to_string()))).collect();
+    }
     rabbithole_adblock::LISTS
         .iter()
         .map(|(name, url)| {
@@ -143,6 +147,20 @@ pub fn init(profile_dir: &Path) {
         rabbithole_adblock::load_user_lists(&dir);
         preload();
     });
+}
+
+/// The newer user copies of the filter lists in `<profile_dir>/filters/` as
+/// `(name, text)`, for a process that cannot read the profile (see
+/// [`set_list_overrides`]).
+pub fn user_list_overrides(profile_dir: &Path) -> Vec<(String, String)> {
+    rabbithole_adblock::user_list_overrides(profile_dir)
+}
+
+/// Build the filter engine from these list texts (and the bundled lists)
+/// instead of reading the profile, then start building it in the background.
+pub fn set_list_overrides(lists: Vec<(String, String)>) {
+    rabbithole_adblock::set_list_overrides(lists);
+    preload();
 }
 
 /// One filter list as shown in the settings page.

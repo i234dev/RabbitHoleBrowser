@@ -81,3 +81,47 @@ fn document_cookie_neither_reads_nor_replaces_http_only_cookies() {
     let header = jar.lock().unwrap().header_for(&idp()).unwrap();
     assert_eq!(header, "SID=secret; pref=1; js=2");
 }
+
+/// A broker that counts its calls and forwards to a jar.
+#[derive(Debug)]
+struct CountingBroker {
+    inner: rabbithole_engine::net::LocalCookieBroker,
+    gets: std::sync::atomic::AtomicUsize,
+    sets: std::sync::atomic::AtomicUsize,
+}
+
+impl rabbithole_engine::net::CookieBroker for CountingBroker {
+    fn request_header(&self, url: &Url, ctx: &rabbithole_engine::net::CookieContext) -> Option<String> {
+        self.inner.request_header(url, ctx)
+    }
+    fn store_response_cookies(&self, url: &Url, ctx: &rabbithole_engine::net::CookieContext, values: &[String]) {
+        self.inner.store_response_cookies(url, ctx, values)
+    }
+    fn script_cookies(&self, url: &Url) -> String {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.script_cookies(url)
+    }
+    fn store_script_cookie(&self, url: &Url, value: &str) {
+        self.sets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.store_script_cookie(url, value)
+    }
+}
+
+#[test]
+fn document_cookie_goes_through_the_cookie_broker() {
+    use rabbithole_engine::net::{CookieBroker, LocalCookieBroker};
+    use std::sync::atomic::Ordering;
+    let mut e = engine();
+    let jar = Arc::new(Mutex::new(CookieJar::new()));
+    jar.lock().unwrap().store_from_headers(&idp(), &["SID=secret; Path=/; Secure; HttpOnly; SameSite=None".into(), "pref=1; Path=/".into()]);
+    let broker = Arc::new(CountingBroker { inner: LocalCookieBroker(jar.clone()), gets: Default::default(), sets: Default::default() });
+    let as_dyn: Arc<dyn CookieBroker> = broker.clone();
+    e.loader.fetcher.cookie_broker = Some(as_dyn);
+    // The plain jar is not set: only the broker can answer.
+    assert!(e.loader.fetcher.cookies.is_none());
+    let page = load(&mut e, "<script>var before=document.cookie;document.cookie='SID=forged; path=/';document.cookie='js=2; path=/';document.title=before+'|'+document.cookie</script>", &[]);
+    assert_eq!(page.doc.title().unwrap_or_default(), "pref=1|pref=1; js=2");
+    assert_eq!(broker.gets.load(Ordering::SeqCst), 2);
+    assert_eq!(broker.sets.load(Ordering::SeqCst), 2);
+    assert_eq!(jar.lock().unwrap().header_for(&idp()).unwrap(), "SID=secret; pref=1; js=2");
+}
