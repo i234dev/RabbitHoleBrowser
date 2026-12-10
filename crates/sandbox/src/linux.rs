@@ -66,7 +66,7 @@ fn allowlist(pid: u32) -> Vec<Entry> {
         SYS_fcntl,
         vec![Cond::Eq32(
             1,
-            [F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_DUPFD, F_DUPFD_CLOEXEC, F_ADD_SEALS, F_GET_SEALS]
+            [F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_DUPFD, F_DUPFD_CLOEXEC]
                 .iter()
                 .map(|c| *c as u32)
                 .collect(),
@@ -118,8 +118,6 @@ fn allowlist(pid: u32) -> Vec<Entry> {
         a(SYS_uname),
         a(SYS_getrlimit),
         a(SYS_restart_syscall),
-        a(SYS_memfd_create),
-        a(SYS_ftruncate),
     ]);
     v.push(when(SYS_prctl, vec![Cond::Eq32(0, vec![PR_SET_NAME as u32, PR_GET_NAME as u32])]));
     // prlimit64 only to read the limits of the calling process (pid 0, no new limit).

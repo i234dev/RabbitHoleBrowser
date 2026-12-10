@@ -844,11 +844,15 @@ widening the renderer.
    `clock_nanosleep`, `nanosleep`, `gettimeofday`); I/O on existing descriptors
    (`read`, `write`, `readv`, `writev`, `pread64`, `close`, `lseek`, `fstat`,
    `sendmsg`, `recvmsg`, `recvfrom`, `sendto` with a null address, `poll`,
-   `ppoll`, `epoll_*`, `eventfd2`, `pipe2`, `dup`, `fcntl` without `F_SETOWN`);
+   `ppoll`, `epoll_*`, `eventfd2`, `pipe2`, `dup`, `fcntl` limited to `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`, `F_DUPFD`,
+   `F_DUPFD_CLOEXEC`);
    signals (`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`,
    `tgkill` on itself); `getrandom`, `getpid`, `gettid`, `prctl(PR_SET_NAME)`,
-   `memfd_create` (frame buffers), `ftruncate`. Everything else returns
-   `EPERM`, in particular `open`, `openat`, `socket`, `connect`, `bind`,
+   `prlimit64` to read its own limits. Neither `memfd_create` nor `ftruncate`
+   is allowed (and no `F_ADD_SEALS`): the browser creates, sizes and seals every
+   shared buffer, so a renderer cannot create shared memory or resize one.
+   Everything else returns `EPERM`, in particular `open`, `openat`, `statx`,
+   `socket`, `connect`, `bind`,
    `execve`, `ptrace`, `kill` of other processes. `EPERM` rather than kill makes
    missing entries visible in logs during development; `RH_SANDBOX_STRICT=1`
    switches unknown syscalls to `SECCOMP_RET_KILL_PROCESS`.
@@ -866,7 +870,9 @@ sandboxes build on; deprecated in the headers but still supported). The
 profile: `(deny default)`, allow `process-info*` on self, `sysctl-read` of a
 few names, `mach-lookup` of nothing (or the minimum the font and time zone
 code needs after warm-up, found by testing), `file-read*` of nothing after
-warm-up, `ipc-posix-shm` for our own buffers, signals to self, and
+warm-up, no `ipc-posix-shm` (the browser creates every buffer and a received
+descriptor maps without a rule; a renderer's `shm_open(O_CREAT)` fails, checked
+by the self-check test), signals to self, and
 `dynamic-code-generation` for the JIT. No `network*`, no `file-write*`, no
 `process-exec`, no `process-fork`. For H.264 (VideoToolbox) four more rules
 are appended (the video decoder Mach service, read of `/System/Library`,

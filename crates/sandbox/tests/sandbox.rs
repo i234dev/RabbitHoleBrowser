@@ -91,9 +91,10 @@ fn recv_fd(sock: RawFd) -> RawFd {
     }
 }
 
-/// A shared-memory buffer made after entering the sandbox.
-fn shared_buffer() {
-    // SAFETY: creates, sizes, maps and unmaps a private test buffer.
+/// Tries to create shared memory: a renderer must not be able to (the browser
+/// creates every buffer and passes the descriptor). Returns the descriptor or -1.
+fn try_create_shared_memory() -> libc::c_int {
+    // SAFETY: creates a private anonymous object (or fails); the caller closes it.
     unsafe {
         #[cfg(target_os = "linux")]
         let fd = libc::memfd_create(b"rh-test\0".as_ptr() as *const libc::c_char, libc::MFD_CLOEXEC);
@@ -101,12 +102,20 @@ fn shared_buffer() {
         let fd = {
             let name = format!("/rh.t.{}\0", std::process::id());
             let fd = libc::shm_open(name.as_ptr() as *const libc::c_char, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600);
-            assert!(fd >= 0, "shm_open: {}", std::io::Error::last_os_error());
-            libc::shm_unlink(name.as_ptr() as *const libc::c_char);
+            if fd >= 0 {
+                libc::shm_unlink(name.as_ptr() as *const libc::c_char);
+            }
             fd
         };
-        assert!(fd >= 0, "shared memory create: {}", std::io::Error::last_os_error());
-        assert_eq!(libc::ftruncate(fd, 4096), 0, "ftruncate: {}", std::io::Error::last_os_error());
+        fd
+    }
+}
+
+/// A shared-memory buffer made before entering the sandbox (the browser's
+/// role) still maps and works inside it.
+fn shared_buffer(fd: libc::c_int) {
+    // SAFETY: maps and unmaps a private test buffer.
+    unsafe {
         let p = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
         assert_ne!(p, libc::MAP_FAILED, "mmap shared: {}", std::io::Error::last_os_error());
         *(p as *mut u8) = 7;
@@ -195,6 +204,10 @@ fn child_enforced() {
     let mut early_file = File::open(&file).unwrap();
     let mut seed = [0u8; 16];
     random_bytes(&mut seed).unwrap();
+    let shared = try_create_shared_memory();
+    assert!(shared >= 0, "shared memory create before the sandbox: {}", std::io::Error::last_os_error());
+    // SAFETY: sizing the object we just created.
+    assert_eq!(unsafe { libc::ftruncate(shared, 4096) }, 0);
 
     match enter_renderer_sandbox() {
         Ok(Status::Applied { layers }) => println!("layers: {layers:?}"),
@@ -228,7 +241,9 @@ fn child_enforced() {
 
     // JIT-style memory, shared memory, randomness.
     jit_memory();
-    shared_buffer();
+    shared_buffer(shared);
+    let late = try_create_shared_memory();
+    assert!(late < 0, "creating shared memory must fail inside the sandbox");
     let mut r = [0u8; 300];
     random_bytes(&mut r).unwrap();
     assert!(r.iter().any(|b| *b != 0));

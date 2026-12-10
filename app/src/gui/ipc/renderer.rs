@@ -1678,6 +1678,13 @@ mod attack {
         std::env::var("RH_TEST_SHM_ATTACK").unwrap_or_default()
     }
 
+    /// `ftruncate` is not in the Linux allowlist (nothing in a renderer needs it),
+    /// so under `RH_SANDBOX_STRICT=1` the attempt would kill the process: skip
+    /// it (the seal and the plain `EPERM` are covered by the other tests).
+    fn strict_seccomp() -> bool {
+        cfg!(target_os = "linux") && std::env::var("RH_SANDBOX_STRICT").as_deref() == Ok("1")
+    }
+
     pub(super) fn on_granted(out: &Out, tab: u64, _epoch: u64, id: u32, buf: &SharedBuffer) {
         lock(&GRANTS).push((tab, id));
         if mode() != "truncate" || REPORTED.swap(true, Ordering::SeqCst) {
@@ -1687,7 +1694,7 @@ mod attack {
         let mut lines = vec![format!("granted_len={len}")];
         for (name, size) in [("0", 0), ("4096", 4096), ("minus4", len - 4), ("same", len), ("plus", len + 4096)] {
             // SAFETY: valid descriptor of the buffer we were granted.
-            let r = unsafe { libc::ftruncate(buf.fd().as_raw_fd(), size as libc::off_t) };
+            let r = if strict_seccomp() { -1 } else { unsafe { libc::ftruncate(buf.fd().as_raw_fd(), size as libc::off_t) } };
             lines.push(if r == 0 { format!("trunc{name}=ok") } else { format!("trunc{name}=err:{}", io::Error::last_os_error().raw_os_error().unwrap_or(-1)) });
         }
         out.send(&ToBrowser::TestReport { lines });
@@ -1720,6 +1727,31 @@ mod self_check {
         }
     }
 
+    /// What the renderer used to do for its own buffers: the browser creates
+    /// them now, so the sandbox must refuse (`memfd_create` on Linux,
+    /// `shm_open` with the old `/rh.` prefix on macOS).
+    fn create_shared_memory() -> io::Result<()> {
+        // SAFETY: NUL-terminated names; a descriptor that is created is closed at once.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            let fd = libc::memfd_create(b"rh-selftest\0".as_ptr() as *const libc::c_char, libc::MFD_CLOEXEC);
+            #[cfg(not(target_os = "linux"))]
+            let fd = {
+                let name = format!("/rh.s.{}\0", std::process::id());
+                let fd = libc::shm_open(name.as_ptr() as *const libc::c_char, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600);
+                if fd >= 0 {
+                    libc::shm_unlink(name.as_ptr() as *const libc::c_char);
+                }
+                fd
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::close(fd);
+        }
+        Ok(())
+    }
+
     pub(super) fn run(out: &Out) {
         // `RH_IPC_PROBE_ADDR`: a connect through the engine's own transport,
         // which `forbid_direct_network` must refuse (a path that bypasses the
@@ -1750,6 +1782,7 @@ mod self_check {
                 outcome("tcp_connect", addr.parse().map_err(io::Error::other).and_then(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(2)))),
                 outcome("udp_bind", std::net::UdpSocket::bind("127.0.0.1:0")),
                 outcome("spawn", std::process::Command::new("/bin/sh").args(["-c", "true"]).spawn()),
+                outcome("shm_create", create_shared_memory()),
             ];
             // A system font path must not open directly either (fonts come as descriptors).
             if let Ok(font) = std::env::var("RH_RENDERER_SELFTEST_FONT") {

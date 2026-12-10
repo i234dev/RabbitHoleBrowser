@@ -1792,6 +1792,10 @@ pub(crate) mod tests {
         // Renderers sandbox themselves unless a test asks otherwise: do not
         // inherit the switches from the developer's shell.
         cmd.env_remove("RH_SANDBOX").env_remove("RH_SANDBOX_STRICT");
+        // `RH_TEST_SANDBOX_STRICT=1` runs every test renderer with the kill-on-unknown-syscall filter.
+        if std::env::var("RH_TEST_SANDBOX_STRICT").as_deref() == Ok("1") {
+            cmd.env("RH_SANDBOX_STRICT", "1");
+        }
         cmd.args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"]).env("RH_IPC_RENDERER_CHILD", "1").env("RH_IPC_PROBE_ADDR", probe_addr()).stdout(Stdio::null());
         CHILD_ENV.with(|e| {
             for (k, v) in e.borrow().iter() {
@@ -3188,7 +3192,7 @@ pub(crate) mod tests {
         } else {
             assert!(layers.iter().any(|l| l == "seccomp"), "{layers:?}");
         }
-        for attempt in ["file_open", "file_read", "file_create", "read_dir", "urandom", "tcp_connect", "udp_bind", "spawn"] {
+        for attempt in ["file_open", "file_read", "file_create", "read_dir", "urandom", "tcp_connect", "udp_bind", "spawn", "shm_create"] {
             let result = report_of(pid, attempt);
             assert!(result.starts_with("err:"), "{attempt} must fail in a sandboxed renderer, got {result}");
         }
