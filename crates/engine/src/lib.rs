@@ -2735,12 +2735,19 @@ impl Engine {
     /// coordinates) by (dx, dy). Returns false when there is none (the
     /// caller should scroll the page instead) or it is already at its limit.
     pub fn scroll_at(&self, page: &mut Page, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        self.scroll_at_view(page, (x, y), (x, y), dx, dy)
+    }
+
+    /// [`Self::scroll_at`] for a point given in document coordinates and
+    /// in viewport coordinates (the latter locates fixed boxes).
+    pub fn scroll_at_view(&self, page: &mut Page, doc: (f32, f32), view: (f32, f32), dx: f32, dy: f32) -> bool {
+        let (x, y) = doc;
         // A frame that is at its end hands the step to the containers
         // around it, then to the caller (the page).
         if self.frame_scroll_at(page, x, y, dx, dy) == Some(true) {
             return true;
         }
-        let Some(info) = page.layout.scroll_container_at(x, y) else {
+        let Some(info) = page.layout.scroll_container_at_view(doc, view) else {
             return false;
         };
         let max_x = (info.content_width - info.viewport.w).max(0.0);

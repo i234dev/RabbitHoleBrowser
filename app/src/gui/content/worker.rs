@@ -743,8 +743,8 @@ impl Worker {
         let doc = (x + self.scroll.0, y + self.scroll.1);
         let (scrolled, container) = match self.page.as_mut() {
             Some(page) => {
-                let container = page.layout.scroll_container_at(doc.0, doc.1).map(|i| i.node);
-                (self.engine.scroll_at(page, doc.0, doc.1, dx, dy), container)
+                let container = page.layout.scroll_container_at_view(doc, (x, y)).map(|i| i.node);
+                (self.engine.scroll_at_view(page, doc, (x, y), dx, dy), container)
             }
             None => (false, None),
         };
@@ -781,7 +781,8 @@ impl Worker {
             self.send(FromContent::Console(lines));
         }
         let inner_scroll_target = self.inner_scroll_target;
-        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus, has_selection: self.has_selection(), wheel_listeners, wheel_blocking, inner_scroll_target, blocked: self.blocked_here() };
+        let (scroll_lock_x, scroll_lock_y) = self.engine.viewport_scroll_lock(page);
+        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus, has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y, inner_scroll_target, blocked: self.blocked_here() };
         if state != self.sent_state {
             self.sent_state = state;
             self.send(FromContent::State(state));

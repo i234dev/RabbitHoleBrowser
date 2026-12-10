@@ -2264,7 +2264,11 @@ impl App {
                 }
             }
             FromContent::ScrollBy { dx, dy } => {
-                if active {
+                // A viewport locked with `overflow: hidden` does not scroll
+                // by the user's steps (touch chaining, wheel).
+                let st = self.tabs[idx].state;
+                let (dx, dy) = (if st.scroll_lock_x { 0.0 } else { dx }, if st.scroll_lock_y { 0.0 } else { dy });
+                if active && (dx != 0.0 || dy != 0.0) {
                     #[cfg(target_os = "android")]
                     let chained = self.chain_touch_scroll(dx, dy);
                     #[cfg(not(target_os = "android"))]

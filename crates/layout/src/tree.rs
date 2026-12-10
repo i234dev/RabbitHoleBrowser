@@ -1589,12 +1589,21 @@ impl LayoutTree {
     /// Innermost user-scrollable box containing the point (document
     /// coordinates) whose content exceeds its padding box.
     pub fn scroll_container_at(&self, x: f32, y: f32) -> Option<ScrollInfo> {
-        fn walk(b: &LayoutBox, x: f32, y: f32) -> Option<ScrollInfo> {
+        self.scroll_container_at_view((x, y), (x, y))
+    }
+
+    /// Like [`Self::scroll_container_at`], for a point given both in
+    /// document coordinates (`doc`) and in viewport coordinates (`view`):
+    /// boxes inside a fixed box are laid out in the viewport, so they are
+    /// tested against `view`, which does not move when the page scrolls.
+    pub fn scroll_container_at_view(&self, doc: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
+        fn walk(b: &LayoutBox, p: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
+            let (x, y) = if b.fixed { view } else { p };
             if !b.overflow_contains(x, y) {
                 return None;
             }
             for c in b.children.iter().rev() {
-                if let Some(s) = walk(c, x, y) {
+                if let Some(s) = walk(c, (x, y), view) {
                     return Some(s);
                 }
             }
@@ -1612,7 +1621,7 @@ impl LayoutTree {
             }
             None
         }
-        walk(&self.root, x, y)
+        walk(&self.root, doc, view)
     }
 
     /// Human readable dump for debugging (`rabbithole dump --layout`).

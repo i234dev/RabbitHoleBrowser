@@ -1082,3 +1082,59 @@ fn probe_fixed_layer_on_url() {
         }
     }
 }
+
+/// A consent-dialog pattern: a fixed full-viewport backdrop, a flex dialog
+/// and a short text list (`max-height`, `overflow-y: auto`) whose parent is
+/// `display: contents`, over a page that scripts locked with
+/// `overflow: hidden` on the body.
+const DIALOG_LIST_PAGE: &str = "<html><body style='margin:0;overflow:hidden'><div style='height:3000px'>tall</div>\
+     <div style='position:fixed;top:0;left:0;width:100%;height:100%;overflow:auto;display:flex;align-items:flex-start'>\
+     <div style='display:flex;flex-wrap:wrap;width:100%;margin-top:10px'>\
+     <div style='display:contents'><div id=l style='flex:0 0 100%;box-sizing:border-box;max-height:90px;overflow-y:auto'>\
+     <p style='height:260px;margin:0'>list</p></div></div><button style='flex:0 0 100%'>ok</button></div></div></body></html>";
+
+/// A drag over the list scrolls it, with the page at the top or already
+/// scrolled by a script (the dialog is fixed: the document offset must not
+/// shift the hit test).
+#[test]
+fn touch_scroll_over_a_fixed_dialog_list_scrolls_the_list() {
+    for page_scroll in [0.0f32, 500.0] {
+        let (sink, rx) = sink();
+        let h = spawn(1, &sink);
+        load(&h, DIALOG_LIST_PAGE);
+        wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+        if page_scroll > 0.0 {
+            h.send(ToContent::Scroll { x: 0.0, y: page_scroll });
+        }
+        h.send(ToContent::TouchScroll { x: 20.0, y: 50.0, dx: 0.0, dy: 50.0 });
+        assert_eq!(eval_number(&h, &rx, "document.getElementById('l').scrollTop"), 50.0, "page scroll {page_scroll}");
+    }
+}
+
+/// A body (or root) with `overflow: hidden` locks the viewport against
+/// user scrolling; `auto` on the root, or no overflow at all, does not.
+#[test]
+fn hidden_overflow_on_the_root_or_body_locks_the_viewport() {
+    let cases = [
+        ("<html><body style='overflow:hidden'><div style='height:3000px'>t</div></body></html>", (false, true)),
+        ("<html style='overflow:hidden'><body><div style='height:3000px'>t</div></body></html>", (false, true)),
+        ("<html style='overflow-x:clip'><body><div style='height:3000px'>t</div></body></html>", (true, false)),
+        ("<html style='overflow:auto'><body style='overflow:hidden'><div style='height:3000px'>t</div></body></html>", (false, false)),
+        ("<html><body><div style='height:3000px'>t</div></body></html>", (false, false)),
+    ];
+    for (page, want) in cases {
+        let (sink, rx) = sink();
+        let h = spawn(1, &sink);
+        load(&h, page);
+        // (The state precedes the first frame; none is sent while it is all default.)
+        let mut lock = (false, false);
+        wait_for(&rx, 1, Duration::from_secs(10), |m| {
+            if let FromContent::State(s) = m {
+                lock = (s.scroll_lock_x, s.scroll_lock_y);
+            }
+            is_frame(m)
+        })
+        .expect("frame");
+        assert_eq!(lock, want, "{page}");
+    }
+}
