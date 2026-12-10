@@ -9,7 +9,7 @@ Chromium, WebKit, Gecko or system webview. It runs as a desktop browser on
 Linux, macOS and Windows, as a command line tool, as an MCP server for LLM
 agents, and as an Android app.
 
-[Download RabbitHole 0.2.64 for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.64).
+[Download RabbitHole 0.2.65 for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.65).
 
 ![about:home rendered by RabbitHole](docs/about-home.png)
 
