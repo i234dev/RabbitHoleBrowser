@@ -199,6 +199,12 @@ pub trait HostEnv {
     fn video_layered(&mut self, _node: NodeId, _width: u32, _height: u32) -> bool {
         false
     }
+    /// The video `node` is within (or near) the area being shown, so its
+    /// pictures are worth copying into the page. Far off screen, playback
+    /// carries on but pictures are not handed over.
+    fn video_near_viewport(&mut self, _node: NodeId) -> bool {
+        true
+    }
     /// Render 2D surface `surface` (`width`×`height`) for `node`; the
     /// embedder takes its pixels when it shows them
     /// ([`ScriptHost::canvas_pixels`]). False: not supported (the caller

@@ -34,6 +34,43 @@ pub struct Image {
     /// The pixels as stored, when EXIF orientation turned them
     /// (`image-orientation: none` shows these).
     pub unoriented: Option<Arc<Image>>,
+    /// The compressed file this picture was decoded from, kept for large
+    /// stills so the pixels can be reduced to the displayed size (a
+    /// *display variant*) and decoded again at full size when needed.
+    pub source: Option<Arc<ImageSource>>,
+}
+
+/// The encoded bytes of an image plus the pixel size of its full decode.
+pub struct ImageSource {
+    pub bytes: Arc<[u8]>,
+    pub full_width: u32,
+    pub full_height: u32,
+}
+
+impl std::fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ImageSource({} bytes, {}x{})", self.bytes.len(), self.full_width, self.full_height)
+    }
+}
+
+/// Stills below this many pixels are never reduced.
+pub const MIN_VARIANT_PIXELS: u64 = 512 * 512;
+/// A variant keeps this much more resolution than the displayed size needs.
+const VARIANT_MARGIN: f32 = 1.25;
+
+/// Smallest size of the series 1, 2, 3, 4, 6, 8, 11, 16, 23, 32, ... (powers
+/// of 2^(1/2)) that is at least `n`: small layout changes land in the same
+/// bucket and do not cause another reduction.
+pub fn size_bucket(n: u32) -> u32 {
+    let n = n.max(1);
+    let mut k = 0u32;
+    loop {
+        let b = (2f64.powf(k as f64 / 2.0)).round() as u32;
+        if b >= n {
+            return b;
+        }
+        k += 1;
+    }
 }
 
 /// Renders a vector image at a concrete size of `w`×`h` CSS px into
@@ -205,7 +242,7 @@ pub fn supports_mime(mime: &str) -> bool {
 impl Image {
     /// Approximate heap bytes held by this image: (pixels, animation frames).
     pub fn heap_bytes(&self) -> (usize, usize) {
-        let mut px = self.rgba.len();
+        let mut px = self.rgba.len() + self.source.as_ref().map(|s| s.bytes.len()).unwrap_or(0);
         if let Some(u) = &self.unoriented {
             px += u.rgba.len();
         }
@@ -276,7 +313,7 @@ impl Image {
 
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Image {
         debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
-        Image { width, height, rgba, video_frame: false, natural_width: width, natural_height: height, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None }
+        Image { width, height, rgba, video_frame: false, natural_width: width, natural_height: height, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None }
     }
 
     /// Marker image for a failed load (1×1 transparent, natural size 0).
@@ -395,7 +432,7 @@ impl Image {
 
     /// Bytes held by this image's pixel buffers.
     pub fn memory_bytes(&self) -> usize {
-        self.rgba.len() + self.anim.as_ref().map(|a| a.frames.iter().map(|f| f.rgba.len()).sum()).unwrap_or(0)
+        self.rgba.len() + self.source.as_ref().map(|s| s.bytes.len()).unwrap_or(0) + self.anim.as_ref().map(|a| a.frames.iter().map(|f| f.rgba.len()).sum()).unwrap_or(0)
     }
 
     /// Downscale (box filter) so the pixel count stays under `max_pixels`;
@@ -411,6 +448,70 @@ impl Image {
         self.resized(nw, nh)
     }
 
+    /// Keep the encoded bytes this still was decoded from (large raster
+    /// images only), so display variants can be made and undone.
+    pub fn with_source(mut self, bytes: &[u8]) -> Image {
+        if self.anim.is_none() && self.vector.is_none() && !self.broken && !self.video_frame && self.width as u64 * self.height as u64 >= MIN_VARIANT_PIXELS {
+            self.source = Some(Arc::new(ImageSource { bytes: Arc::from(bytes), full_width: self.width, full_height: self.height }));
+        }
+        self
+    }
+
+    /// Is this a reduced copy of a larger decode?
+    pub fn is_variant(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| self.width < s.full_width)
+    }
+
+    /// Pixel size this image should have to be shown at `scale` device
+    /// pixels per pixel of its current buffer (the largest use on the
+    /// page), or `None` to keep it as it is. A smaller size is returned
+    /// when the buffer is more than 1.5x what the display needs and the
+    /// result has clearly fewer pixels (it has 1.25x the displayed size,
+    /// rounded up to a [`size_bucket`]); a bigger one (up to the full decode) when it
+    /// has fewer pixels than the display. The natural size is not
+    /// involved.
+    pub fn variant_plan(&self, scale: f32) -> Option<(u32, u32)> {
+        let src = self.source.as_ref()?;
+        if !(scale.is_finite() && scale > 0.0) || self.anim.is_some() || self.vector.is_some() || self.broken || self.video_frame {
+            return None;
+        }
+        let (fw, fh) = (src.full_width, src.full_height);
+        let want = ((self.width as f32 * scale * VARIANT_MARGIN).ceil() as u32).max(1);
+        let target = size_bucket(want);
+        let (tw, th) = (target.min(fw), ((fh as f64 * target.min(fw) as f64 / fw as f64).round() as u32).max(1));
+        // A reduced copy must have clearly fewer pixels than the full one.
+        let to_full = tw as u64 * th as u64 * 10 >= fw as u64 * fh as u64 * 6;
+        let (tw, th) = if to_full { (fw, fh) } else { (tw, th) };
+        if scale > 1.02 {
+            // Fewer pixels than displayed: grow, if there is more to decode.
+            return (self.width < fw && tw > self.width).then_some((tw, th));
+        }
+        // Shrink only when the buffer is more than 1.5x what the display
+        // needs (margin included).
+        (!to_full && self.width as f32 * 2.0 > want as f32 * 3.0 && (tw as u64) < self.width as u64).then_some((tw, th))
+    }
+
+    /// This image at `tw`×`th` pixels (natural size kept): reduced from the
+    /// current pixels, or, when more pixels are wanted, decoded again from
+    /// the kept bytes. `None` when decoding again fails.
+    pub fn make_variant(&self, tw: u32, th: u32) -> Option<Image> {
+        if (tw as u64) * (th as u64) < self.width as u64 * self.height as u64 {
+            return Some(self.resized(tw, th));
+        }
+        let full = self.decode_again()?;
+        Some(if (tw, th) == (full.width, full.height) { full } else { full.resized(tw, th) })
+    }
+
+    /// Decode the kept bytes again at full size (natural size kept).
+    pub fn decode_again(&self) -> Option<Image> {
+        let src = self.source.as_ref()?;
+        let mut full = Image::decode(&src.bytes)?;
+        full.natural_width = self.natural_width;
+        full.natural_height = self.natural_height;
+        full.source = self.source.clone();
+        (full.width == src.full_width && full.height == src.full_height).then_some(full)
+    }
+
     /// Box-filtered copy at `nw`×`nh` pixels (natural size preserved).
     pub fn resized(&self, nw: u32, nh: u32) -> Image {
         let rgba = resize_rgba(&self.rgba, self.width, self.height, nw, nh);
@@ -423,7 +524,7 @@ impl Image {
         Image { width: nw, height: nh, rgba, video_frame: self.video_frame, natural_width: self.natural_width, natural_height: self.natural_height, anim, broken: self.broken, no_ratio: self.no_ratio, vector: self.vector.clone(), unoriented: self.unoriented.as_ref().map(|u| {
             let swapped = u.width == self.height && u.height == self.width && self.width != self.height;
             Arc::new(if swapped { u.resized(nh, nw) } else { u.resized(nw, nh) })
-        }) }
+        }), source: self.source.clone() }
     }
 
     /// Encode the current frame as PNG.
@@ -616,6 +717,91 @@ fn decode_animated(bytes: &[u8], fmt: Format, opts: &DecodeOptions) -> Option<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn checker_png(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = image::RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+                buf.put_pixel(x, y, image::Rgba([v, v, v, 255]));
+            }
+        }
+        let mut bytes = Vec::new();
+        buf.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn size_buckets_are_powers_of_root_two() {
+        let b: Vec<u32> = (1..=12).map(size_bucket).collect();
+        assert_eq!(b, vec![1, 2, 3, 4, 6, 6, 8, 8, 11, 11, 11, 16]);
+        assert_eq!(size_bucket(1000), 1024);
+        assert_eq!(size_bucket(1025), 1448);
+        // Small layout changes stay in a bucket.
+        assert_eq!(size_bucket(1100), size_bucket(1400));
+    }
+
+    #[test]
+    fn display_variant_keeps_the_natural_size_and_the_bytes() {
+        let bytes = checker_png(1024, 768);
+        let img = Image::decode(&bytes).unwrap().with_source(&bytes);
+        assert!(img.source.is_some());
+        assert!(!img.is_variant());
+        // Shown 300 device px wide, from a 1024 px buffer.
+        let scale = 300.0 / 1024.0;
+        let (w, h) = img.variant_plan(scale).expect("reduced");
+        assert_eq!(w, size_bucket((1024.0_f32 * scale * 1.25).ceil() as u32));
+        assert_eq!(w, 512);
+        assert!(w as f32 >= 300.0 * 1.25 && (w as f32) < 1024.0 / 1.4, "{w}");
+        assert_eq!(h, (768.0 * w as f64 / 1024.0).round() as u32);
+        let v = img.make_variant(w, h).unwrap();
+        assert_eq!((v.width, v.height), (w, h));
+        assert_eq!((v.natural_width, v.natural_height), (1024, 768));
+        assert!(v.is_variant());
+        assert!(v.memory_bytes() < img.memory_bytes() / 2);
+        // Stable: asking again for the same display changes nothing.
+        assert_eq!(v.variant_plan(300.0 / w as f32), None);
+        // A little bigger use stays inside the margin.
+        assert_eq!(v.variant_plan(320.0 / w as f32), None);
+    }
+
+    #[test]
+    fn display_variant_grows_again_when_a_bigger_use_appears() {
+        let bytes = checker_png(1024, 768);
+        let img = Image::decode(&bytes).unwrap().with_source(&bytes);
+        let (w, h) = img.variant_plan(0.3).unwrap();
+        let v = img.make_variant(w, h).unwrap();
+        // Shown at the full width now (zoom): twice the variant's pixels.
+        let scale = 1024.0 / v.width as f32;
+        let (gw, gh) = v.variant_plan(scale).expect("grows");
+        assert!(gw > v.width);
+        let g = v.make_variant(gw, gh).unwrap();
+        assert!(g.width >= v.width);
+        assert_eq!((g.natural_width, g.natural_height), (1024, 768));
+        // Back at the real pixels: decoded again, not scaled up from the variant.
+        let full = v.make_variant(1024, 768).unwrap();
+        assert_eq!((full.width, full.height), (1024, 768));
+        assert_eq!(full.pixel(0, 0), [255, 255, 255, 255]);
+        assert_eq!(full.pixel(1, 0), [0, 0, 0, 255]);
+        assert_eq!(v.decode_again().unwrap().pixel(1, 0), [0, 0, 0, 255]);
+        // The reduced pixels are averaged.
+        let mid = v.pixel(v.width / 2, v.height / 2);
+        assert!(mid[0] > 20 && mid[0] < 235, "{mid:?}");
+    }
+
+    #[test]
+    fn small_animated_and_unkept_images_get_no_variant() {
+        let bytes = checker_png(100, 100);
+        let small = Image::decode(&bytes).unwrap().with_source(&bytes);
+        assert!(small.source.is_none());
+        assert_eq!(small.variant_plan(0.1), None);
+        let big = Image::decode(&checker_png(800, 800)).unwrap();
+        assert_eq!(big.variant_plan(0.1), None, "no kept bytes: nothing could undo it");
+        let bytes = checker_png(800, 800);
+        let mut animated = Image::decode(&bytes).unwrap().with_source(&bytes);
+        animated.anim = Some(Arc::new(Animation::new(vec![AnimFrame { rgba: animated.rgba.clone(), delay_ms: 10 }], 0)));
+        assert_eq!(animated.variant_plan(0.1), None);
+    }
 
     #[test]
     fn decode_png() {

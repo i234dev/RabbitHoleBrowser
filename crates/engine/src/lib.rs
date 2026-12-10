@@ -1321,6 +1321,21 @@ impl Loader {
         self.caches.lock().unwrap().images.get(url).cloned()
     }
 
+    /// A display variant `new` replaced `old` in a page: when the shared
+    /// cache holds `old` it takes the smaller `new`, so the full decode is
+    /// freed once no page uses it (`new` keeps the encoded bytes).
+    pub(crate) fn replace_cached_image(&self, old: &Arc<Image>, new: &Arc<Image>) {
+        if new.width as u64 * new.height as u64 >= old.width as u64 * old.height as u64 {
+            return;
+        }
+        let mut caches = self.caches.lock().unwrap();
+        for v in caches.images.values_mut() {
+            if v.as_ref().is_some_and(|c| Arc::ptr_eq(c, old)) {
+                *v = Some(new.clone());
+            }
+        }
+    }
+
     /// Did `url` (fetched as an image) turn out to be a document?
     pub(crate) fn is_document_resource(&self, url: &str) -> bool {
         self.caches.lock().unwrap().documents.contains(url)
@@ -1377,6 +1392,14 @@ impl Loader {
     }
 
     pub(crate) fn fetch_images_into_cache(&self, urls: &[Url]) {
+        self.fetch_images_with_hints(urls, &HashMap::new());
+    }
+
+    /// [`Loader::fetch_images_into_cache`] where the layout already knows
+    /// the size (device pixels, `hints` by URL) some of the images will be
+    /// shown at: large ones are reduced right after decoding, on the
+    /// decoding thread, so the full-size pixels never reach the cache.
+    pub(crate) fn fetch_images_with_hints(&self, urls: &[Url], hints: &HashMap<String, (f32, f32)>) {
         let mut to_fetch: Vec<Url> = Vec::new();
         {
             let mut caches = self.caches.lock().unwrap();
@@ -1419,7 +1442,10 @@ impl Loader {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((u, resp)) = jobs.get(i) else { break };
                     let td = std::time::Instant::now();
-                    let img = resp.as_ref().and_then(|r| decode_image(&r.body, &r.content_type, &u.path, u.fragment.as_deref())).map(Arc::new);
+                    let img = resp.as_ref().and_then(|r| decode_image(&r.body, &r.content_type, &u.path, u.fragment.as_deref()).map(|i| i.with_source(&r.body))).map(|i| match hints.get(&u.to_string()) {
+                        Some(&(w, h)) => images::display_hint(i, w, h),
+                        None => i,
+                    }).map(Arc::new);
                     if debug {
                         eprintln!("[decode] {:?} {} -> {}", td.elapsed(), u, img.as_ref().map(|i| format!("{}x{}{}", i.width, i.height, if i.is_animated() { " animated" } else { "" })).unwrap_or_else(|| "none".into()));
                     }
@@ -1894,6 +1920,11 @@ pub struct Link {
     pub text: String,
     pub href: Url,
 }
+
+/// Image installs run by the timer tick, and the time they took (µs); read by
+/// the app's scroll statistics.
+pub static IMAGE_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static IMAGE_INSTALL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A loaded, styled and laid out document.
 /// Pages (documents and frames) alive in the process.
@@ -2579,8 +2610,13 @@ impl Engine {
         // Script-set sources (`img.src`, `new Image()`, possibly detached) are
         // selected even when no restyle happened.
         let script_images = !page.image_state.script_nodes.is_empty();
-        if (page.incr.generation() != before || page.incr.take_dpr_change(self.device_pixel_ratio) || script_images) && self.sync_images(page) {
+        let dpr_changed = page.incr.take_dpr_change(self.device_pixel_ratio);
+        if (page.incr.generation() != before || dpr_changed || script_images) && self.sync_images(page) {
             self.relayout_only(page);
+        }
+        if page.incr.generation() != before || dpr_changed {
+            // Layout moved or resized images: their display variants follow.
+            self.schedule_image_variants(page);
         }
         self.sync_frames(page);
     }

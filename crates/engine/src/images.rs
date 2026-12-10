@@ -19,6 +19,15 @@ use std::time::{Duration, Instant};
 /// Lazy images start loading this far (CSS px) outside the viewport.
 const LAZY_MARGIN: f32 = 1250.0;
 const IMAGE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Display variants started at once (the rest wait for the next sync).
+const MAX_VARIANTS_PENDING: usize = 24;
+
+/// Display variants are on unless `RH_NO_IMAGE_VARIANTS` is set (for
+/// before/after measurements).
+pub(crate) fn image_variants_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_NO_IMAGE_VARIANTS").is_none())
+}
 
 // ============================================================ selection
 
@@ -551,6 +560,20 @@ pub(crate) fn apply_density(img: Arc<Image>, density: f32) -> Arc<Image> {
     Arc::new((*img).clone().with_natural_size(w, h))
 }
 
+/// A freshly decoded image that layout already shows `dw`×`dh` device
+/// pixels large (either may be 0 when unknown): reduced to its display
+/// variant when that is clearly smaller.
+pub(crate) fn display_hint(img: Image, dw: f32, dh: f32) -> Image {
+    if !image_variants_enabled() || !(dw > 0.0 || dh > 0.0) {
+        return img;
+    }
+    let scale = (dw / img.width as f32).max(dh / img.height as f32);
+    match img.variant_plan(scale) {
+        Some((tw, th)) if tw < img.width => img.make_variant(tw, th).unwrap_or(img),
+        _ => img,
+    }
+}
+
 /// Elements whose image is chosen by [`select_image`].
 pub(crate) fn is_image_element(doc: &Document, n: NodeId) -> bool {
     match doc.tag(n) {
@@ -624,12 +647,34 @@ pub struct ImageState {
     favicon_url: Option<String>,
     /// Decoded favicon (`<link rel=icon>` or `/favicon.ico`).
     pub favicon: Option<Arc<Image>>,
+    /// Display variants being made on a background thread, by the address
+    /// of the image they replace (see [`Engine::schedule_image_variants`]).
+    variants_pending: HashSet<usize>,
+    vtx: Sender<VariantDone>,
+    vrx: Receiver<VariantDone>,
+    /// Images a variant could not be made of (kept weakly so they are not
+    /// tried again).
+    variants_failed: Vec<std::sync::Weak<Image>>,
+    /// Elements whose script read the full pixels: they keep them.
+    variants_pinned: HashSet<NodeId>,
+}
+
+/// A finished display variant: `new` replaces `old` (None: it failed).
+struct VariantDone {
+    old: Arc<Image>,
+    new: Option<Arc<Image>>,
 }
 
 impl Default for ImageState {
     fn default() -> Self {
         let (tx, rx) = channel();
+        let (vtx, vrx) = channel();
         ImageState {
+            variants_pending: HashSet::new(),
+            vtx,
+            vrx,
+            variants_failed: Vec::new(),
+            variants_pinned: HashSet::new(),
             reqs: HashMap::new(),
             environment_reqs: HashMap::new(),
             environment: None,
@@ -824,6 +869,9 @@ impl Engine {
         let view = Rect::new(page.page_scroll.0 - LAZY_MARGIN, page.page_scroll.1 - LAZY_MARGIN, vp.width + 2.0 * LAZY_MARGIN, vp.height + 2.0 * LAZY_MARGIN);
         let mut changed = false;
         let mut to_fetch: Vec<Url> = Vec::new();
+        // Elements waiting for each URL fetched now (their boxes give the
+        // display size hints).
+        let mut fetch_nodes: Vec<(NodeId, String)> = Vec::new();
         // The page's CSP list, built when the first new request needs it.
         let mut csp: Option<Vec<rabbithole_net::csp::Policy>> = None;
         for n in nodes {
@@ -913,6 +961,9 @@ impl Engine {
                     if !page.image_state.in_flight.contains(&request.url) && !to_fetch.iter().any(|u| u.to_string() == request.url) {
                         to_fetch.push(url);
                     }
+                    if !environment_update {
+                        fetch_nodes.push((n, request.url.clone()));
+                    }
                     let requests = if environment_update { &mut page.image_state.environment_reqs } else { &mut page.image_state.reqs };
                     requests.insert(n, request);
                 }
@@ -965,12 +1016,34 @@ impl Engine {
                 page.image_state.in_flight.insert(u.to_string());
             }
             page.image_state.next_poll.get_or_insert_with(|| Instant::now() + IMAGE_POLL_INTERVAL);
+            // Sizes the boxes of the elements have now (known after the first
+            // layout; an image without dimensions has none yet).
+            let mut hints: HashMap<String, (f32, f32)> = HashMap::new();
+            if image_variants_enabled() && !page.layout.root.children.is_empty() {
+                let wanted: HashSet<NodeId> = fetch_nodes.iter().filter(|(_, k)| to_fetch.iter().any(|u| u.to_string() == *k)).map(|(n, _)| *n).collect();
+                let mut boxes = HashMap::new();
+                if !wanted.is_empty() {
+                    collect_rects(&page.layout.root, &wanted, &mut boxes);
+                }
+                let dpr = self.device_pixel_ratio.max(1.0);
+                for (n, k) in &fetch_nodes {
+                    let Some(r) = boxes.get(n).filter(|r| r.w > 0.0 || r.h > 0.0) else { continue };
+                    let e = hints.entry(k.clone()).or_insert((0.0, 0.0));
+                    *e = (e.0.max(r.w * dpr), e.1.max(r.h * dpr));
+                }
+                // One use of the URL without a size is as big as anything.
+                for (n, k) in &fetch_nodes {
+                    if !boxes.get(n).is_some_and(|r| r.w > 0.0 || r.h > 0.0) {
+                        hints.remove(k);
+                    }
+                }
+            }
             let loader = self.loader.bound_to(page);
             let tx = page.image_state.tx.clone();
             std::thread::spawn(move || {
                 // Small batches so the first images show up early.
                 for chunk in to_fetch.chunks(6) {
-                    loader.fetch_images_into_cache(chunk);
+                    loader.fetch_images_with_hints(chunk, &hints);
                     if tx.send(chunk.iter().map(|u| u.to_string()).collect()).is_err() {
                         break;
                     }
@@ -992,14 +1065,16 @@ impl Engine {
         if self.sync_images(page) {
             self.relayout_only(page);
         }
+        self.schedule_image_variants(page);
     }
 
     /// Install finished background fetches. Returns true when the page's
     /// images changed.
     pub(crate) fn poll_images(&self, page: &mut Page) -> bool {
+        let variants = self.apply_image_variants(page);
         let state = &mut page.image_state;
         if state.next_poll.is_none() {
-            return false;
+            return variants;
         }
         let mut done: HashSet<String> = HashSet::new();
         while let Ok(batch) = state.rx.try_recv() {
@@ -1008,9 +1083,9 @@ impl Engine {
                 done.insert(k);
             }
         }
-        state.next_poll = (!state.in_flight.is_empty()).then(|| Instant::now() + IMAGE_POLL_INTERVAL);
+        state.next_poll = (!state.in_flight.is_empty() || !state.variants_pending.is_empty()).then(|| Instant::now() + IMAGE_POLL_INTERVAL);
         if done.is_empty() {
-            return false;
+            return variants;
         }
         if let Some(f) = page.image_state.favicon_url.clone() {
             if done.contains(&f) {
@@ -1033,7 +1108,7 @@ impl Engine {
             .filter(|(_, r)| r.status == Status::Loading && done.contains(&r.url))
             .map(|(&node, request)| (node, request.clone()))
             .collect();
-        let mut changed = bg_changed;
+        let mut changed = bg_changed || variants;
         for (node, request) in ready {
             let document = self.loader.is_document_resource(&request.url);
             changed |= install(page, node, self.loader.cached_image(&request.url), request, document);
@@ -1095,14 +1170,15 @@ impl Engine {
         changed
     }
 
-    /// Memory/paint saver: images shown at less than a quarter of their
-    /// pixel size are replaced by a box-filtered copy at twice the
-    /// displayed resolution (natural size unchanged, so layout is too).
-    /// Returns true when the display list was rebuilt.
+    /// Memory/paint saver, called after images or layout changed: draws
+    /// inline SVGs that are shown much smaller than their raster right
+    /// away, and starts display variants (see
+    /// [`Engine::schedule_image_variants`]). Returns false (nothing is
+    /// reduced on the calling thread any more).
     pub(crate) fn shrink_oversized_images(&self, page: &mut Page) -> bool {
         use rabbithole_layout::DisplayItem as D;
         let dpr = self.device_pixel_ratio.max(1.0);
-        let scales = |page: &Page| {
+        if !page.incr.pending_svgs.is_empty() {
             let mut need: HashMap<*const Image, f32> = HashMap::new();
             for it in &page.display_list.items {
                 let (img, s) = match it {
@@ -1113,35 +1189,202 @@ impl Engine {
                 let e = need.entry(Arc::as_ptr(img)).or_insert(0.0);
                 *e = e.max(s);
             }
-            need
-        };
-        let shrinks = |img: &Image, s: Option<&f32>| !(img.anim.is_some() || img.broken || (img.width as u64 * img.height as u64) < 512 * 512) && s.is_some_and(|&s| s > 0.0 && s < 0.25);
-        let mut need = scales(page);
-        // Inline SVGs waiting for their raster are drawn now when it is to
-        // be shrunk (as when they were rasterized right away).
-        let pending: std::collections::HashSet<*const Image> = page.incr.pending_svgs.iter().filter(|p| shrinks(&p.placeholder, need.get(&Arc::as_ptr(&p.placeholder)))).map(|p| Arc::as_ptr(&p.placeholder)).collect();
-        if !pending.is_empty() {
-            self.raster_svgs(page, |p| pending.contains(&Arc::as_ptr(&p.placeholder)));
-            need = scales(page);
+            // Inline SVGs waiting for their raster are drawn now when it is
+            // to be shrunk (as when they were rasterized right away).
+            let small = |img: &Image, s: Option<&f32>| !(img.anim.is_some() || img.broken || (img.width as u64 * img.height as u64) < 512 * 512) && s.is_some_and(|&s| s > 0.0 && s < 0.25);
+            let pending: HashSet<*const Image> = page.incr.pending_svgs.iter().filter(|p| small(&p.placeholder, need.get(&Arc::as_ptr(&p.placeholder)))).map(|p| Arc::as_ptr(&p.placeholder)).collect();
+            if !pending.is_empty() {
+                self.raster_svgs(page, |p| pending.contains(&Arc::as_ptr(&p.placeholder)));
+            }
         }
-        let mut changed = false;
-        for img in page.images.values_mut() {
-            if img.anim.is_some() || img.broken || (img.width as u64 * img.height as u64) < 512 * 512 {
+        self.schedule_image_variants(page);
+        false
+    }
+
+    /// Start the *display variants* of the page's large images: a
+    /// box-filtered copy at 1.25x the size the display list shows the
+    /// image at (rounded up to a [`rabbithole_gfx::image::size_bucket`]),
+    /// made on a background thread, nearest to the viewport first, and
+    /// installed by `poll_images` (without relayout: the natural size does
+    /// not change). An image shown larger than its variant is decoded
+    /// again from the kept bytes the same way. Images used with a scale
+    /// transform, in nested lists, pixelated, animated, or read by a
+    /// script (canvas, WebGL, `createImageBitmap`) are left alone.
+    pub(crate) fn schedule_image_variants(&self, page: &mut Page) {
+        use rabbithole_layout::DisplayItem as D;
+        if !image_variants_enabled() || page.image_state.variants_pending.len() >= MAX_VARIANTS_PENDING {
+            return;
+        }
+        struct Need {
+            scale: f32,
+            blocked: bool,
+            dist: f32,
+        }
+        fn note(out: &mut HashMap<*const Image, Need>, view: (f32, f32), image: &Arc<Image>, scale: f32, blocked: bool, y0: f32, y1: f32) {
+            let dist = (view.0 - y1).max(y0 - view.1).max(0.0);
+            let e = out.entry(Arc::as_ptr(image)).or_insert(Need { scale: 0.0, blocked: false, dist: f32::MAX });
+            e.scale = e.scale.max(scale);
+            e.blocked |= blocked;
+            e.dist = e.dist.min(dist);
+        }
+        fn scan(items: &[D], dpr: f32, nested: bool, view: (f32, f32), out: &mut HashMap<*const Image, Need>) {
+            // For each open transform: does it scale?
+            let mut open: Vec<bool> = Vec::new();
+            let mut scaling = 0usize;
+            for it in items {
+                match it {
+                    D::Image { image, rect, src, pixelated, .. } => {
+                        let s = if src.w > 0.0 && src.h > 0.0 { (rect.w * dpr / src.w).max(rect.h * dpr / src.h) } else { f32::MAX };
+                        note(out, view, image, s, nested || *pixelated || scaling > 0, rect.y, rect.bottom());
+                    }
+                    D::ImageTiled { image, tile, area, pixelated, .. } => {
+                        let s = (tile.0 * dpr / image.width as f32).max(tile.1 * dpr / image.height as f32);
+                        note(out, view, image, s, nested || *pixelated || scaling > 0, area.y, area.bottom());
+                    }
+                    D::PushTransform(m) => {
+                        // Only moves and turns keep the scale known.
+                        let scales = (m[0].hypot(m[1]) - 1.0).abs() > 0.01 || (m[2].hypot(m[3]) - 1.0).abs() > 0.01;
+                        open.push(scales);
+                        scaling += scales as usize;
+                    }
+                    D::PopTransform => {
+                        if open.pop() == Some(true) {
+                            scaling -= 1;
+                        }
+                    }
+                    D::LayerMask(items) | D::Filtered { items, .. } | D::Blended { items, .. } | D::Isolated { items, .. } => scan(items, dpr, true, view, out),
+                    D::MaskComposite(layers) => layers.iter().for_each(|l| scan(&l.0, dpr, true, view, out)),
+                    D::Transform3d(g) => scan(&g.items, dpr, true, view, out),
+                    _ => {}
+                }
+            }
+        }
+        let dpr = self.device_pixel_ratio.max(1.0);
+        let view = (page.page_scroll.1, page.page_scroll.1 + page.viewport.height);
+        let mut needs: HashMap<*const Image, Need> = HashMap::new();
+        scan(&page.display_list.items, dpr, false, view, &mut needs);
+        let pinned: HashSet<*const Image> = page.image_state.variants_pinned.iter().filter_map(|n| page.images.get(n)).map(Arc::as_ptr).collect();
+        page.image_state.variants_failed.retain(|w| w.strong_count() > 0);
+        let mut seen: HashSet<*const Image> = HashSet::new();
+        let mut jobs: Vec<(f32, Arc<Image>, u32, u32)> = Vec::new();
+        for img in page.images.values().chain(page.background_images.values()) {
+            let p = Arc::as_ptr(img);
+            if !seen.insert(p) || img.source.is_none() || pinned.contains(&p) || page.image_state.variants_pending.contains(&(p as usize)) {
                 continue;
             }
-            let Some(&s) = need.get(&Arc::as_ptr(img)) else { continue };
-            if s <= 0.0 || s >= 0.25 {
+            let Some(need) = needs.get(&p) else { continue };
+            if page.image_state.variants_failed.iter().any(|w| std::ptr::eq(w.as_ptr(), p)) {
                 continue;
             }
-            let nw = ((img.width as f32 * s * 2.0).ceil() as u32).max(1);
-            let nh = ((img.height as f32 * s * 2.0).ceil() as u32).max(1);
-            *img = Arc::new(img.resized(nw, nh));
-            changed = true;
+            if need.blocked || !(need.scale > 0.0 && need.scale < 1e6) {
+                // A use whose size is not known (scaled, pixelated, in an
+                // effect group) needs the real pixels.
+                if let Some(src) = img.source.as_ref().filter(|_| img.is_variant()) {
+                    jobs.push((-1.0, img.clone(), src.full_width, src.full_height));
+                }
+                continue;
+            }
+            if let Some((tw, th)) = img.variant_plan(need.scale) {
+                // Growing (the picture is blurry now) goes first.
+                let grows = tw > img.width;
+                jobs.push((if grows { -1.0 } else { need.dist }, img.clone(), tw, th));
+            }
         }
-        if changed {
-            self.rebuild_display_list(page);
+        if jobs.is_empty() {
+            return;
         }
-        changed
+        jobs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        jobs.truncate(MAX_VARIANTS_PENDING - page.image_state.variants_pending.len());
+        for (_, img, _, _) in &jobs {
+            page.image_state.variants_pending.insert(Arc::as_ptr(img) as usize);
+        }
+        page.image_state.next_poll.get_or_insert_with(|| Instant::now() + IMAGE_POLL_INTERVAL);
+        let tx = page.image_state.vtx.clone();
+        std::thread::spawn(move || {
+            for (_, old, tw, th) in jobs {
+                let new = old.make_variant(tw, th).map(Arc::new);
+                if tx.send(VariantDone { old, new }).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Install the variants finished in the background: in `page.images`,
+    /// the layout boxes and the display list (source rectangles scaled),
+    /// and in the shared cache when the cache holds the same picture.
+    /// Returns true when something was replaced (repaint).
+    fn apply_image_variants(&self, page: &mut Page) -> bool {
+        let mut swaps: Vec<(Arc<Image>, Arc<Image>)> = Vec::new();
+        while let Ok(done) = page.image_state.vrx.try_recv() {
+            let old_ptr = Arc::as_ptr(&done.old);
+            page.image_state.variants_pending.remove(&(old_ptr as usize));
+            let Some(new) = done.new else {
+                page.image_state.variants_failed.push(Arc::downgrade(&done.old));
+                continue;
+            };
+            if self.replace_image(page, &done.old, &new, true) {
+                swaps.push((done.old, new));
+            }
+        }
+        if swaps.is_empty() {
+            return false;
+        }
+        Self::swap_variants_in_page(page, &swaps);
+        true
+    }
+
+    /// `new` replaces `old` (same natural size) in `page.images` and
+    /// `page.background_images`; false when the page does not use `old`.
+    /// `skip_pinned`: leave elements that keep their full pixels.
+    fn replace_image(&self, page: &mut Page, old: &Arc<Image>, new: &Arc<Image>, skip_pinned: bool) -> bool {
+        let old_ptr = Arc::as_ptr(old);
+        let nodes: Vec<NodeId> = page.images.iter().filter(|(n, i)| Arc::as_ptr(i) == old_ptr && !(skip_pinned && page.image_state.variants_pinned.contains(n))).map(|(n, _)| *n).collect();
+        let keys: Vec<String> = page.background_images.iter().filter(|(_, i)| Arc::as_ptr(i) == old_ptr).map(|(k, _)| k.clone()).collect();
+        if nodes.is_empty() && keys.is_empty() {
+            return false;
+        }
+        for n in nodes {
+            page.images.insert(n, new.clone());
+            page.incr.image_replaced(n, old, new);
+        }
+        for k in keys {
+            page.background_images.insert(k, new.clone());
+        }
+        page.incr.background_replaced(old, new);
+        self.loader.replace_cached_image(old, new);
+        true
+    }
+
+    fn swap_variants_in_page(page: &mut Page, swaps: &[(Arc<Image>, Arc<Image>)]) {
+        crate::present::swap_box_images(&mut page.layout.root, swaps);
+        if crate::present::contains_images(&page.display_list.items, swaps) {
+            page.incr.display_list_will_change(&page.display_list);
+            crate::present::swap_variants(&mut page.display_list.items, swaps);
+        }
+    }
+
+    /// The pixels a script reads from `node`'s image: when the page holds
+    /// only a display variant, the image is decoded again at full size
+    /// now (from the kept bytes), the element keeps it from then on, and
+    /// the repaint is requested.
+    pub(crate) fn full_image_for_script(&self, page: &mut Page, node: NodeId) -> Option<Arc<Image>> {
+        let img = page.images.get(&node)?.clone();
+        page.image_state.variants_pinned.insert(node);
+        if !img.is_variant() {
+            return Some(img);
+        }
+        let Some(full) = img.decode_again().map(Arc::new) else { return Some(img) };
+        if self.replace_image(page, &img, &full, false) {
+            Self::swap_variants_in_page(page, &[(img, full.clone())]);
+            page.incr.canvas_drawn = true;
+        }
+        Some(full)
+    }
+
+    /// Variants being made.
+    pub fn image_variants_in_flight(&self, page: &Page) -> usize {
+        page.image_state.variants_pending.len()
     }
 
     /// Fire queued `load`/`error` events on image elements.
@@ -1330,5 +1573,93 @@ mod tests {
         assert_eq!(select_image(&doc, imgs[0], narrow, 1.0, true, None).unwrap().url, "small.webp");
         assert_eq!(select_image(&doc, imgs[1], VP, 1.0, true, None).unwrap().url, "real.jpg");
         assert_eq!(select_image(&doc, imgs[2], VP, 2.0, true, None).unwrap().url, "b.jpg");
+    }
+
+    const PHONE: Viewport = Viewport { width: 412.0, height: 915.0 };
+
+    fn pick(html: &str, vp: Viewport, dpr: f32, layout_width: Option<f32>) -> ImageChoice {
+        let doc = rabbithole_html::parse(html);
+        let img = doc.descendants(Document::ROOT).find(|&n| doc.is_element(n, "img")).unwrap();
+        select_image(&doc, img, vp, dpr, true, layout_width).unwrap()
+    }
+
+    #[test]
+    fn phone_width_descriptors_pick_the_smallest_adequate_candidate() {
+        let page = r#"<img src="fallback.jpg" sizes="100vw" srcset="w400.jpg 400w, w800.jpg 800w, w1080.jpg 1080w, w1200.jpg 1200w, w1600.jpg 1600w, w2400.jpg 2400w">"#;
+        // 412 css px: 2.625x needs 1081.5 px, 3x needs 1236 px.
+        let a = pick(page, PHONE, 2.625, None);
+        assert_eq!(a.url, "w1200.jpg");
+        assert!((a.density - 1200.0 / 412.0).abs() < 1e-3);
+        assert_eq!(pick(page, PHONE, 3.0, None).url, "w1600.jpg");
+        assert_eq!(pick(page, PHONE, 1.0, None).url, "w800.jpg");
+        // Without `sizes` the default is 100vw as well.
+        let plain = r#"<img src="fallback.jpg" srcset="w400.jpg 400w, w800.jpg 800w, w1200.jpg 1200w, w1600.jpg 1600w">"#;
+        assert_eq!(pick(plain, PHONE, 2.625, None).url, "w1200.jpg");
+        // Fewer pixels than needed: the largest one.
+        let small = r#"<img src="fallback.jpg" srcset="w400.jpg 400w, w800.jpg 800w">"#;
+        assert_eq!(pick(small, PHONE, 3.0, None).url, "w800.jpg");
+    }
+
+    #[test]
+    fn phone_sizes_with_media_conditions() {
+        let page = r#"<img src="f.jpg" sizes="(max-width: 600px) 100vw, (max-width: 1000px) 50vw, 400px"
+            srcset="a300.jpg 300w, a600.jpg 600w, a900.jpg 900w, a1200.jpg 1200w, a1600.jpg 1600w">"#;
+        // Phone: 100vw = 412 css px -> 1081.5 px (2.625x) / 1236 px (3x).
+        assert_eq!(pick(page, PHONE, 2.625, None).url, "a1200.jpg");
+        assert_eq!(pick(page, PHONE, 3.0, None).url, "a1600.jpg");
+        // Tablet: 50vw of 800 = 400 css px at 2x = 800 px.
+        let tablet = Viewport { width: 800.0, height: 1200.0 };
+        assert_eq!(pick(page, tablet, 2.0, None).url, "a900.jpg");
+        // Desktop: 400 css px at 1x.
+        assert_eq!(pick(page, VP, 1.0, None).url, "a600.jpg");
+        // calc() in a length.
+        let calc = r#"<img src="f.jpg" sizes="calc(100vw - 32px)" srcset="b300.jpg 300w, b800.jpg 800w, b1200.jpg 1200w">"#;
+        assert_eq!(pick(calc, PHONE, 2.0, None).url, "b800.jpg");
+    }
+
+    #[test]
+    fn phone_density_descriptors_and_picture_sources() {
+        let x = r#"<img src="a.jpg" srcset="a.jpg 1x, b.jpg 2x, c.jpg 3x">"#;
+        assert_eq!(pick(x, PHONE, 2.625, None).url, "c.jpg");
+        assert_eq!(pick(x, PHONE, 3.0, None).url, "c.jpg");
+        assert_eq!(pick(x, PHONE, 2.0, None).url, "b.jpg");
+        let picture = r#"<picture>
+            <source media="(min-width: 700px)" srcset="wide1.jpg 1x, wide2.jpg 2x">
+            <source media="(max-width: 700px)" srcset="narrow.jpg 400w, narrow2.jpg 800w, narrow3.jpg 1200w" sizes="100vw">
+            <img src="fallback.jpg"></picture>"#;
+        let c = pick(picture, PHONE, 2.625, None);
+        assert_eq!((c.url.as_str(), (c.density * 100.0).round()), ("narrow3.jpg", (1200.0 / 412.0 * 100.0_f32).round()));
+        assert_eq!(pick(picture, Viewport { width: 900.0, height: 700.0 }, 2.0, None).url, "wide2.jpg");
+    }
+
+    #[test]
+    fn sizes_auto_uses_the_layout_width() {
+        let page = r#"<img loading="lazy" src="f.jpg" sizes="auto" srcset="c200.jpg 200w, c400.jpg 400w, c800.jpg 800w, c1200.jpg 1200w">"#;
+        // The element is 150 css px wide: at 2.625x that is 394 px.
+        assert_eq!(pick(page, PHONE, 2.625, Some(150.0)).url, "c400.jpg");
+        // Wide element: 412 css px.
+        assert_eq!(pick(page, PHONE, 2.625, Some(412.0)).url, "c1200.jpg");
+        // Layout not known yet: the viewport width.
+        assert_eq!(pick(page, PHONE, 2.625, None).url, "c1200.jpg");
+        let tagged = r#"<img src="f.jpg" sizes="auto, 100vw" srcset="c200.jpg 200w, c400.jpg 400w, c800.jpg 800w, c1200.jpg 1200w">"#;
+        assert_eq!(pick(tagged, PHONE, 2.0, Some(150.0)).url, "c400.jpg");
+    }
+
+    #[test]
+    fn display_hint_reduces_at_decode_time() {
+        let mut buf = image::RgbaImage::new(1024, 768);
+        for (i, p) in buf.pixels_mut().enumerate() {
+            *p = image::Rgba([(i % 251) as u8, (i % 13) as u8, 7, 255]);
+        }
+        let mut bytes = Vec::new();
+        buf.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        let img = || Image::decode(&bytes).unwrap().with_source(&bytes);
+        // Known width only (an image without height yet): 300 device px.
+        let small = display_hint(img(), 300.0, 0.0);
+        assert_eq!((small.width, small.height, small.natural_width, small.natural_height), (512, 384, 1024, 768));
+        assert!(small.is_variant());
+        // Shown nearly at full size, or size unknown: untouched.
+        assert_eq!(display_hint(img(), 900.0, 700.0).width, 1024);
+        assert_eq!(display_hint(img(), 0.0, 0.0).width, 1024);
     }
 }

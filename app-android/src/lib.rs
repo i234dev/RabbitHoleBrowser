@@ -68,6 +68,7 @@ fn android_main(app: AndroidApp) {
     let crash_file = data.join("last-crash.txt");
     gui::crash_native::install(&data, &LAST_PANIC);
     setup_environment(&data);
+    script_log_to_logcat();
     gui::crash_native::startup_scan(&app);
 
     gui::android::set_app(app.clone());
@@ -102,4 +103,40 @@ fn setup_environment(data: &std::path::Path) {
     std::env::set_var("HOME", data);
     std::env::set_var("TMPDIR", &tmp);
     log::info!("profile: {}", profile.display());
+}
+
+/// With `setprop debug.rabbithole.jslog 1`, page console messages and fetch
+/// diagnostics (`RH_JS_LOG`, `RH_DEBUG_FETCH`) go to logcat as `rh-js` lines:
+/// stderr is redirected into a pipe that a thread forwards to the log.
+fn script_log_to_logcat() {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::FromRawFd;
+    extern "C" {
+        fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+    }
+    let mut buf = [0 as std::ffi::c_char; 92];
+    // SAFETY: the name is NUL-terminated and `buf` is PROP_VALUE_MAX bytes.
+    let n = unsafe { __system_property_get(c"debug.rabbithole.jslog".as_ptr(), buf.as_mut_ptr()) };
+    if n != 1 || buf[0] as u8 != b'1' {
+        return;
+    }
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` has room for the two descriptors `pipe` returns.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    // SAFETY: both descriptors are valid; fd 2 is replaced by the write end.
+    unsafe {
+        libc::dup2(fds[1], 2);
+        libc::close(fds[1]);
+    }
+    std::env::set_var("RH_JS_LOG", "1");
+    std::env::set_var("RH_DEBUG_FETCH", "1");
+    // SAFETY: `fds[0]` is the read end of the pipe, owned by nothing else.
+    let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let _ = std::thread::Builder::new().name("rh-js-log".into()).spawn(move || {
+        for line in BufReader::new(read).lines().map_while(Result::ok) {
+            log::info!("rh-js {}", line.chars().take(1500).collect::<String>());
+        }
+    });
 }

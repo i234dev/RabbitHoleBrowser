@@ -617,7 +617,7 @@ fn decode_icon(r: &mut Reader) -> Result<Option<Arc<Image>>, WireError> {
             if rgba.len() as u64 != width as u64 * height as u64 * 4 { return Err(WireError::Invalid("icon pixels")); }
             Ok(Some(Arc::new(Image {
                 width, height, rgba, video_frame: false, natural_width, natural_height,
-                anim: None, broken: false, no_ratio: false, vector: None, unoriented: None,
+                anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None,
             })))
         }
         _ => Err(WireError::Invalid("option")),
@@ -974,6 +974,9 @@ impl Encode for ToContent {
             ToContent::SaveUrl(url) => { w.tag(36); url.encode(w); }
             ToContent::Shutdown => w.tag(37),
             ToContent::Crash => w.tag(38),
+            // (Test-only message: never sent between processes.)
+            #[cfg(test)]
+            ToContent::RepaintEveryScroll => w.tag(255),
         }
     }
 }
@@ -1189,6 +1192,7 @@ mod tests {
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38,
+            #[cfg(test)] T::RepaintEveryScroll => 255,
         }
     }
     const TO_COUNT: usize = 39;
@@ -1257,7 +1261,7 @@ mod tests {
     fn icon() -> Arc<Image> {
         Arc::new(Image {
             width: 2, height: 1, rgba: vec![1, 2, 3, 4, 5, 6, 7, 8], video_frame: false, natural_width: 16, natural_height: 8,
-            anim: None, broken: false, no_ratio: false, vector: None, unoriented: None,
+            anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None,
         })
     }
 

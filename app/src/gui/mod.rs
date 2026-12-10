@@ -35,6 +35,7 @@ pub mod pdf;
 mod render;
 pub mod smooth;
 pub mod memlog;
+pub mod scrollstats;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
@@ -248,6 +249,8 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
+    /// Pixels of the mobile toolbar and bottom bar, reused while nothing they show changed.
+    pub(crate) toolbar_cache: render::ToolbarCache,
     pub(crate) ui_focus: UiFocus,
     pub(crate) url_field: TextBuffer,
     /// The URL field shows user-typed text (not the page URL).
@@ -392,6 +395,7 @@ impl App {
             surface: None,
             sink,
             canvas: Canvas::new(1, 1),
+            toolbar_cache: Default::default(),
             ui_focus: UiFocus::Page,
             url_field: TextBuffer::default(),
             url_edited: false,
@@ -527,6 +531,13 @@ impl App {
     }
 
     /// Device pixels per CSS pixel for the active tab.
+    /// Device px of the viewport the last frame does not paint (scroll stats).
+    fn missing_page_px(&self) -> f32 {
+        let Some(tab) = self.tabs.get(self.active) else { return 0.0 };
+        let Some(frame) = tab.frame.as_ref() else { return 0.0 };
+        frame.missing_px(self.css_viewport().height, tab.scroll.1, self.page_scale())
+    }
+
     pub(crate) fn page_scale(&self) -> f32 {
         self.ui_scale() * self.tabs.get(self.active).map(|t| t.zoom).unwrap_or(1.0)
     }
@@ -1853,6 +1864,7 @@ impl App {
         if (nx, ny) != tab.scroll {
             tab.scroll = (nx, ny);
             tab.send(ToContent::Scroll { x: nx, y: ny });
+            self.stats.scroll.sent(ny);
             self.request_redraw();
             self.update_hover();
         }
@@ -1990,6 +2002,9 @@ impl App {
         match msg {
             FromContent::VideoReady => { if active { self.request_redraw(); } }
             FromContent::Frame(frame) => {
+                if active {
+                    self.stats.scroll.frame_arrived(frame.scroll.1);
+                }
                 self.tabs[idx].frame = Some(frame);
                 if active {
                     // The document may have shrunk under the scroll position.
@@ -2982,6 +2997,12 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let t = Instant::now();
+        // Page frames, video pictures, hover, scripts' state and scrolling, status text,
+        // network events and console lines do not change the toolbar; any other
+        // message may (titles, loading state, downloads, settings...).
+        if !matches!(&event, UserEvent::Content { msg: FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_), .. }) {
+            self.toolbar_cache.invalidate();
+        }
         match event {
             UserEvent::Content { tab_id, epoch, msg } => self.on_content(event_loop, tab_id, epoch, msg),
             UserEvent::Task(f) => f(self),
@@ -3049,6 +3070,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let t = Instant::now();
+        // Redraws and touch moves (a drag scrolling the page) leave the chrome as it was.
+        if !matches!(&event, WindowEvent::RedrawRequested | WindowEvent::Touch(winit::event::Touch { phase: winit::event::TouchPhase::Moved, .. })) {
+            self.toolbar_cache.invalidate();
+        }
         let kind = match &event {
             WindowEvent::RedrawRequested => "redraw",
             WindowEvent::KeyboardInput { .. } => "key",
@@ -3072,7 +3097,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => {
                 self.tick_scroll();
-                self.redraw()
+                self.redraw();
+                if scrollstats::on() {
+                    let missing = self.missing_page_px();
+                    self.stats.scroll.redraw(t.elapsed().as_secs_f32() * 1000.0, missing);
+                }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => {

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
-use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayoutBox};
+use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
@@ -22,9 +22,20 @@ use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
 use crate::gui::input::TextBuffer;
 use crate::gui::loader::{self, DownloadPrefs, LoadJob, LoadOutcome, LoadResult};
 use crate::gui::pages;
+use crate::gui::scrollstats::{self, C as Stat};
 
 /// Overscan above and below the viewport, in viewport heights.
 const OVERSCAN: f32 = 0.5;
+/// While scrolling, the same total overscan is split unevenly: more painted
+/// margin ahead in the scroll direction (a fling reaches it later) and less
+/// behind. `OVERSCAN_AHEAD + OVERSCAN_BEHIND` equals `2 * OVERSCAN`, so the
+/// canvas is no larger than at rest.
+const OVERSCAN_AHEAD: f32 = 0.75;
+const OVERSCAN_BEHIND: f32 = 0.25;
+/// Repaint once less than this fraction of the ahead margin is left.
+const AHEAD_REPAINT_FRACTION: f32 = 0.5;
+/// A scroll direction is trusted for this long after the last scroll.
+const SCROLL_DIR_TTL: Duration = Duration::from_millis(500);
 /// Load-time scripts run in slices of about this long; the frame is
 /// painted and input handled between slices.
 const SCRIPT_SLICE: Duration = Duration::from_millis(50);
@@ -164,6 +175,7 @@ struct PaintCache {
 
 /// A layer of the last frame, reused while its inputs paint the same pixels.
 struct CachedLayer {
+    kind: LayerKind,
     motion: LayerMotion,
     /// Raster size, scale, font generation, canvas origin and fixed origin.
     key: (u32, u32, f32, (u64, u64), (f32, f32), (f32, f32)),
@@ -178,10 +190,16 @@ pub(crate) struct PaintStats {
     pub partial: u64,
     /// Device pixels rastered by partial paints.
     pub partial_area: u64,
+    /// Time spent in `paint_frame` up to handing the frame over (ns).
+    pub nanos: u64,
 }
 
 /// Partial (incremental) paints done by all content threads.
 pub(crate) static PARTIAL_PAINTS: AtomicU64 = AtomicU64::new(0);
+
+/// Paint statistics per tab id, for tests that tell partial from full paints.
+#[cfg(test)]
+pub(crate) static TEST_PAINT_STATS: std::sync::Mutex<Vec<(u64, PaintStats)>> = std::sync::Mutex::new(Vec::new());
 
 /// What the last frame covered.
 struct Painted {
@@ -268,6 +286,12 @@ struct Worker {
     /// (the last position of a gesture must reach scroll listeners and
     /// IntersectionObservers).
     scroll_event_pending: bool,
+    /// Vertical direction of the last page scroll (-1 up, 1 down, 0 none)
+    /// and when it happened: the overscan is biased ahead of it.
+    scroll_dir: i8,
+    scroll_dir_at: Instant,
+    /// Tests: paint as before pixel reuse and directional overscan.
+    legacy_scroll: bool,
     dirty: bool,
     frame_seq: u64,
     painted: Option<Painted>,
@@ -352,6 +376,9 @@ impl Worker {
             post_navigation_due: None,
             reclaim_retry: None,
             scroll_event_pending: false,
+            scroll_dir: 0,
+            scroll_dir_at: Instant::now(),
+            legacy_scroll: false,
             dirty: false,
             frame_seq: 0,
             painted: None,
@@ -701,8 +728,13 @@ impl Worker {
         if due > now + if woken { 30.0 } else { 0.5 } {
             return;
         }
+        let st = if self.active { scrollstats::start() } else { None };
         let out = self.engine.tick(page);
         self.apply_outcome(out);
+        if st.is_some() {
+            scrollstats::count(Stat::TickN);
+        }
+        scrollstats::end(Stat::TickUs, st);
     }
 
     /// Scroll the container under viewport point (x, y) by (dx, dy); when
@@ -767,8 +799,10 @@ impl Worker {
             // "Update the rendering": observers see this frame's layout and
             // what their callbacks change is in the frame painted now.
             if let Some(page) = self.page.as_mut() {
+                let st = scrollstats::start();
                 let out = self.engine.update_rendering(page);
                 self.apply_outcome(out);
+                scrollstats::end(Stat::RenderUs, st);
             }
             if self.page.is_some() {
                 self.paint();
@@ -962,6 +996,8 @@ impl Worker {
             }
             ToContent::Shutdown => self.quit = true,
             ToContent::Crash => panic!("deliberate content thread crash"),
+            #[cfg(test)]
+            ToContent::RepaintEveryScroll => self.legacy_scroll = true,
         }
     }
 
@@ -1064,6 +1100,8 @@ impl Worker {
     /// "Print": rasterize the page into A4 pages and write a PDF.
     fn print_pdf(&mut self, path: std::path::PathBuf) {
         let Some(page) = self.page.as_mut() else { return };
+        // Everything is printed: no painted-area shortcut.
+        page.incr.present_area = None;
         self.engine.present(page);
         let t = Instant::now();
         let pages = crate::gui::pdf::paginate(&page.display_list, &page.fonts, page.viewport.width, page.content_height(), page.background, 2.0);
@@ -1512,6 +1550,10 @@ impl Worker {
         if (x, y) == self.scroll {
             return;
         }
+        if y != self.scroll.1 {
+            self.scroll_dir = if y > self.scroll.1 { 1 } else { -1 };
+            self.scroll_dir_at = Instant::now();
+        }
         self.scroll = (x, y);
         if let Some(page) = self.page.as_mut() {
             self.engine.set_page_scroll(page, x, y);
@@ -1547,7 +1589,12 @@ impl Worker {
         if self.last_scroll_dispatch.elapsed() >= SCROLL_EVENT_INTERVAL {
             self.scroll_event_pending = false;
             self.last_scroll_dispatch = Instant::now();
+            let st = if self.active { scrollstats::start() } else { None };
             self.dispatch_window("scroll");
+            if st.is_some() {
+                scrollstats::count(Stat::ScrollEvN);
+            }
+            scrollstats::end(Stat::ScrollEvUs, st);
         } else {
             self.scroll_event_pending = true;
         }
@@ -1567,14 +1614,21 @@ impl Worker {
             return true;
         }
         let vh = self.view.viewport.height;
-        let slack = vh * OVERSCAN * 0.25;
+        // Margin that must remain painted in each direction. Scrolling in a
+        // direction asks for half of the ahead margin (so the next paint
+        // starts early and is partial); nothing is asked behind.
+        let (top_slack, bottom_slack) = match self.scroll_dir {
+            1 => (0.0, vh * OVERSCAN_AHEAD * AHEAD_REPAINT_FRACTION),
+            -1 => (vh * OVERSCAN_AHEAD * AHEAD_REPAINT_FRACTION, 0.0),
+            _ => (vh * OVERSCAN * 0.25, vh * OVERSCAN * 0.25),
+        };
         let (top, bottom) = (self.scroll.1, self.scroll.1 + vh);
         let content_h = self.page.as_ref().map(|p| p.content_height()).unwrap_or(0.0);
         let c = p.covered;
         // Keep some painted margin in the scroll direction, unless the
         // frame already reaches the document's edge.
-        let top_ok = top - slack >= c.y || c.y <= 0.0;
-        let bottom_ok = bottom + slack <= c.bottom() || c.bottom() >= content_h - 0.5;
+        let top_ok = top - top_slack >= c.y || c.y <= 0.0;
+        let bottom_ok = bottom + bottom_slack <= c.bottom() || c.bottom() >= content_h - 0.5;
         let visible = top >= c.y && bottom <= c.bottom() + 0.5;
         !(top_ok && bottom_ok && visible)
     }
@@ -1618,15 +1672,20 @@ impl Worker {
 
     fn paint(&mut self) {
         let t = Instant::now();
+        let st = scrollstats::start();
         self.paint_frame();
+        scrollstats::end_paint(st);
         debug_time("paint", t);
     }
 
     fn paint_frame(&mut self) {
+        let paint_start = Instant::now();
         // Layout first: scroll anchoring may move the viewport.
+        let st = scrollstats::start();
         if let Some(page) = self.page.as_mut() {
             self.engine.flush_display_list(page);
         }
+        scrollstats::end(Stat::LayoutUs, st);
         self.adopt_anchor_scroll();
         let Some(page) = self.page.as_mut() else { return };
         let video_paint = page.video_paint_start();
@@ -1636,17 +1695,31 @@ impl Worker {
         });
         self.dirty = false;
         // Child frames are rasterized now, when a frame is shown.
+        // Frames and SVGs beyond the painted canvas (plus a viewport of slack
+        // on each side) keep their last raster until they come near.
+        let (psx, psy) = self.scroll;
+        let pvp = self.view.viewport;
+        page.incr.present_area = Some(Rect::new(psx - pvp.width, psy - pvp.height, pvp.width * 3.0, pvp.height * 3.0));
+        let present_t = scrollstats::start();
         self.engine.present(page);
+        scrollstats::end(Stat::PresentUs, present_t);
         let present_end = video_paint.map(|_| Instant::now());
         let s = self.view.scale;
         let vp = self.view.viewport;
         let (sx, sy) = self.scroll;
         let content_h = page.content_height().max(vp.height);
-        let margin = vp.height * OVERSCAN;
+        // More margin ahead of a scroll in progress than behind it.
+        let dir = if self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL && !self.legacy_scroll && !legacy_scroll_paint() { self.scroll_dir } else { 0 };
+        let (margin_top, margin_bottom) = match dir {
+            1 => (OVERSCAN_BEHIND, OVERSCAN_AHEAD),
+            -1 => (OVERSCAN_AHEAD, OVERSCAN_BEHIND),
+            _ => (OVERSCAN, OVERSCAN),
+        };
+        let (margin_top, margin_bottom) = (vp.height * margin_top, vp.height * margin_bottom);
         // The canvas origin sits on a whole device pixel, so moving it
         // shifts the old pixels exactly.
-        let oy = ((sy - margin).max(0.0) * s).floor() / s;
-        let bottom = (sy + vp.height + margin).min(content_h.max(sy + vp.height));
+        let oy = ((sy - margin_top).max(0.0) * s).floor() / s;
+        let bottom = (sy + vp.height + margin_bottom).min(content_h.max(sy + vp.height));
         let max_h = self.view.height as f32 * (1.0 + 2.0 * OVERSCAN) + 2.0;
         let h = (((bottom - oy) * s).ceil()).clamp(1.0, max_h.min(16384.0)) as u32;
         let w = self.view.width.max(1);
@@ -1657,7 +1730,9 @@ impl Worker {
         // (`RH_NO_PAGE_LAYERS` paints a single canvas, for comparisons.)
         let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()))
             && !no_page_layers();
+        let plan_t = scrollstats::start();
         let plan = if layered { page.display_list.layer_plan() } else { Err("no-fixed") };
+        scrollstats::end(Stat::PlanUs, plan_t);
         if layered {
             let reason = plan.as_ref().err().copied().unwrap_or("promoted");
             if self.fixed_trace != Some(reason) {
@@ -1668,12 +1743,27 @@ impl Worker {
             }
         } else { self.fixed_trace = None; }
         let plan = plan.ok();
+        // Can pixels of the previous frame be shifted and reused when the
+        // page scrolls? Not with fixed backgrounds (the list is rebuilt per
+        // scroll position) or fixed / sticky content outside its own layer
+        // (it would be painted for one scroll position inside the canvas).
+        let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
+        let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
+        let reusable = scroll_free && match &plan {
+            Some(plan) => layers_are_scroll_free(&page.display_list, plan),
+            None => !has_page_fixed,
+        };
+        // A layer that reads the pixels below it is a snapshot of one scroll
+        // position: it must be painted again as the page scrolls.
+        let backdrop = plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| matches!(l.0, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_))));
+        let scroll_dependent = fixed && (!reusable || backdrop);
         let fixed_split = plan.as_ref().map(|p| p.base);
         let base_end = fixed_split.unwrap_or(page.display_list.items.len());
         let fixed_origin = (sx - origin.0, sy - origin.1);
         let raster_view = Rect::new(0.0, 0.0, w as f32, h as f32);
         let background = page.background;
-        let fixed_scroll = fixed.then_some(self.scroll);
+        // Without reusable pixels the damage is relative to the viewport.
+        let fixed_scroll = (fixed && !reusable).then_some(self.scroll);
         // Damage is relative to the viewport when fixed items are present.
         let damage_origin = fixed_scroll.unwrap_or(origin);
         let video_update = page.incr.video_frame_pending;
@@ -1681,10 +1771,16 @@ impl Worker {
         // With fixed/sticky items only reuse pixels for an unmoved viewport.
         // `partial`: the cached pixels brought up to date; `spare`: a
         // canvas of the right size to repaint fully.
+        let base_t = scrollstats::start();
         let mut partial: Option<Canvas> = None;
         let mut spare: Option<Canvas> = None;
+        // How the base pixels were brought up to date: rows shifted and
+        // device rows repainted. Layers anchored to the document follow.
+        let mut update: Option<(i64, Vec<Rect>)> = None;
+        let mut old_origin = None;
         if let Some(c) = self.cache.take() {
-            let can_reuse = c.fixed_split == fixed_split && c.fixed_scroll == fixed_scroll && (!fixed || (video_update && c.origin == origin));
+            old_origin = Some(c.origin);
+            let can_reuse = c.fixed_split == fixed_split && c.fixed_scroll == fixed_scroll && (fixed_scroll.is_none() || (video_update && c.origin == origin));
             let compatible = can_reuse && s >= 1.0 && (c.scale - s).abs() < 1e-4 && c.canvas.width == w && c.canvas.height == h && c.origin.0 == origin.0;
             let shift = (origin.1 - c.origin.1) * s;
             let dy = shift.round() as i64;
@@ -1723,9 +1819,11 @@ impl Worker {
                             paint_items_region(&page.display_list.items[..base_end], &mut cv, &page.fonts, origin.0, origin.1, css, fixed_origin);
                             cv.pop_transform();
                         }
+                        scrollstats::count(Stat::Partial);
                         self.paint_stats.partial += 1;
                         self.paint_stats.partial_area += area as u64;
                         PARTIAL_PAINTS.fetch_add(1, Ordering::Relaxed);
+                        update = Some((dy, regions));
                         partial = Some(cv);
                     } else {
                         spare = Some(cv);
@@ -1752,12 +1850,33 @@ impl Worker {
                 cv.push_transform([s, 0.0, 0.0, s, 0.0, 0.0]);
                 paint_items(&page.display_list.items[..base_end], &mut cv, &page.fonts, origin.0, origin.1, raster_view, fixed_origin);
                 cv.pop_transform();
+                scrollstats::count(Stat::Full);
                 self.paint_stats.full += 1;
                 cv
             }
         };
-        let mut frame_canvas = Canvas::new(w, h);
-        frame_canvas.data.copy_from_slice(&cv.data);
+        scrollstats::end(Stat::BaseUs, base_t);
+        let copy_t = scrollstats::start();
+        // With layers, UI highlights are layers too and the frame's pixels
+        // are a plain copy of the page canvas; otherwise they are painted
+        // over a copy.
+        let mut frame_canvas = if plan.is_some() { Canvas::new(1, 1) } else { Canvas::new(w, h) };
+        let frame_pixels = match &plan {
+            Some(_) => Some(Pixels::from_slice(w, h, &cv.data)),
+            None => {
+                frame_canvas.data.copy_from_slice(&cv.data);
+                None
+            }
+        };
+        // Layers anchored to the document can follow the canvas too.
+        let layer_update = update.as_ref().filter(|_| {
+            let (Some(plan), Some(old)) = (&plan, old_origin) else { return false };
+            self.layer_cache.iter().all(|c| matches!(c.kind, LayerKind::Fixed | LayerKind::Scroll | LayerKind::Sticky(_)) && c.key.0 == w && c.key.2 == s
+                && (c.motion == LayerMotion::Fixed || c.key.4 == old))
+                && self.layer_cache.iter().map(|c| c.kind).eq(plan.layers.iter().map(|l| l.0).filter(|k| !matches!(k, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_))))
+        });
+        scrollstats::end(Stat::CopyUs, copy_t);
+        let layers_t = scrollstats::start();
         let mut layers = Vec::new();
         let mut cache = Vec::new();
         if let Some(plan) = &plan {
@@ -1765,7 +1884,8 @@ impl Worker {
             let viewport = (page.viewport.width, page.viewport.height);
             for (kind, range) in &plan.layers {
                 let items = &page.display_list.items[range.clone()];
-                if *kind == LayerKind::FixedBackdrop {
+                let kind = *kind;
+                if kind == LayerKind::FixedBackdrop {
                     // Depends on the pixels below: painted every frame.
                     let t = Instant::now();
                     let below = viewport_below(&cv, background, origin, (sx, sy), s, self.view.height, &layers);
@@ -1774,7 +1894,7 @@ impl Worker {
                     if !layer.is_empty() { layers.push(Arc::new(layer)); }
                     continue;
                 }
-                if let LayerKind::StickyBackdrop(n) = *kind {
+                if let LayerKind::StickyBackdrop(n) = kind {
                     // Depends on the pixels below: painted every frame.
                     let t = Instant::now();
                     let below = canvas_below(&cv, fixed_origin, s, (sx, sy), &layers);
@@ -1784,22 +1904,51 @@ impl Worker {
                     if !layer.is_empty() { layers.push(Arc::new(layer)); }
                     continue;
                 }
-                let (motion, key) = match *kind {
+                let (motion, key) = match kind {
                     LayerKind::Fixed | LayerKind::FixedBackdrop => (LayerMotion::Fixed, (w, self.view.height, s, fonts, (0.0, 0.0), (0.0, 0.0))),
                     LayerKind::Scroll => (LayerMotion::Scroll, (w, h, s, fonts, origin, fixed_origin)),
                     LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) => (LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll }, (w, h, s, fonts, origin, fixed_origin)),
                 };
                 let reuse = self.layer_cache.iter().position(|c| c.motion == motion && c.key == key && DisplayList::same_fixed_items(&c.items, items));
+                let moved = || -> Option<Arc<PageLayer>> {
+                    // The same run of the previous frame, shifted with the canvas.
+                    let (dy, regions) = layer_update?;
+                    if kind != LayerKind::Scroll { return None; }
+                    // (The kinds match one by one, and `cache` holds the layers so far.)
+                    let old = self.layer_cache.get(cache.len())?;
+                    if old.key.1 != h || old.key.3 != fonts { return None; }
+                    let mut rows: Vec<(u32, u32)> = regions.iter().map(|r| (r.y.max(0.0) as u32, (r.bottom().ceil().max(0.0) as u32).min(h))).filter(|r| r.0 < r.1).collect();
+                    rows.sort_unstable();
+                    let mut merged: Vec<(u32, u32)> = Vec::new();
+                    for r in rows {
+                        match merged.last_mut() {
+                            Some(m) if r.0 <= m.1 => m.1 = m.1.max(r.1),
+                            _ => merged.push(r),
+                        }
+                    }
+                    Some(Arc::new(old.layer.shifted(w, h, *dy, &merged, |canvas, a, b| {
+                        // Rows `a..b` of the canvas, painted at the top of the strip.
+                        canvas.push_transform([s, 0.0, 0.0, s, 0.0, -(a as f32)]);
+                        let view = Rect::new(0.0, a as f32 / s - 2.0, w as f32 / s, (b - a) as f32 / s + 4.0);
+                        paint_items(items, canvas, &page.fonts, origin.0, origin.1, view, fixed_origin);
+                        canvas.pop_transform();
+                    })))
+                };
                 let layer = match reuse {
-                    Some(i) => self.layer_cache.swap_remove(i).layer,
+                    Some(i) => self.layer_cache[i].layer.clone(),
                     None if motion == LayerMotion::Fixed => Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts)),
-                    None => Arc::new(PageLayer::scrolling(items, w, h, s, &page.fonts, origin, fixed_origin, motion)),
+                    None => match moved() {
+                        Some(layer) => layer,
+                        None => Arc::new(PageLayer::scrolling(items, w, h, s, &page.fonts, origin, fixed_origin, motion)),
+                    },
                 };
                 if !layer.is_empty() { layers.push(layer.clone()); }
-                cache.push(CachedLayer { motion, key, items: items.to_vec(), layer });
+                cache.push(CachedLayer { kind, motion, key, items: items.to_vec(), layer });
             }
         }
         self.layer_cache = cache;
+        scrollstats::end(Stat::LayersUs, layers_t);
+        let tail_t = scrollstats::start();
         let raster_end = video_paint.map(|_| Instant::now());
         self.engine.mark_painted(page, damage_origin);
         page.incr.video_frame_pending = false;
@@ -1849,12 +1998,17 @@ impl Worker {
             page.clear_video_layers();
             Vec::new()
         };
+        scrollstats::end(Stat::TailUs, tail_t);
+        let pixels_t = scrollstats::start();
+        let canvas = Arc::new(frame_pixels.unwrap_or_else(|| Pixels::from_canvas(&mut frame_canvas)));
+        scrollstats::end(Stat::CopyUs, pixels_t);
+        let tail2_t = scrollstats::start();
         let frame = Frame {
             layers,
             raster_timing: page.raster_video_timing(viewport),
             video,
             seq: self.frame_seq,
-            canvas: Arc::new(Pixels::from_canvas(&mut frame_canvas)),
+            canvas,
             origin,
             scale: s,
             scroll: (sx, sy),
@@ -1862,7 +2016,15 @@ impl Worker {
             background: if page.background.a > 0 { page.background } else { Color::WHITE },
             scroll_containers: Arc::new(containers),
         };
-        self.painted = Some(Painted { covered, scroll: (sx, sy), scale: s, scroll_dependent: fixed });
+        self.paint_stats.nanos += paint_start.elapsed().as_nanos() as u64;
+        #[cfg(test)]
+        {
+            let mut all = TEST_PAINT_STATS.lock().unwrap();
+            all.retain(|e| e.0 != self.tab_id);
+            all.push((self.tab_id, self.paint_stats));
+        }
+        self.painted = Some(Painted { covered, scroll: (sx, sy), scale: s, scroll_dependent });
+        scrollstats::end(Stat::TailUs, tail2_t);
         self.send(FromContent::Frame(frame));
         #[cfg(target_os = "android")]
         if let Some(at) = self.commit_at.take() {
@@ -2811,6 +2973,33 @@ enum Overlays {
     Fixed,
 }
 
+/// Does every fixed or page-sticky box of `list` have a layer of its own in
+/// `plan`, so that the base canvas and the document layers do not depend on
+/// the page scroll? (A fixed box nested in a clip, or a sticky box that is
+/// not the first item of its layer, is painted for one scroll position
+/// inside the layer it is in.)
+fn layers_are_scroll_free(list: &DisplayList, plan: &LayerPlan) -> bool {
+    let mut fixed_runs = plan.layers.iter().filter(|l| matches!(l.0, LayerKind::Fixed | LayerKind::FixedBackdrop)).map(|l| l.1.clone()).peekable();
+    // Every `PushFixed` must sit in a fixed run (the runs are in order).
+    let mut inside = |i: usize| {
+        while fixed_runs.next_if(|r| r.end <= i).is_some() {}
+        fixed_runs.peek().is_some_and(|r| r.contains(&i))
+    };
+    for (i, item) in list.items.iter().enumerate() {
+        if matches!(item, DisplayItem::PushFixed) && !inside(i) {
+            return false;
+        }
+    }
+    // Every page-scrolled sticky box starts a sticky run of its own.
+    list.sticky.iter().filter(|p| p.port.is_none()).all(|p| {
+        plan.layers.iter().any(|(kind, range)| matches!(kind, LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) if list.sticky[*n].item == p.item) && range.start == p.item)
+    }) && {
+        // ... and no fixed box hides inside a sticky run.
+        let sticky_runs = plan.layers.iter().filter(|l| matches!(l.0, LayerKind::Sticky(_) | LayerKind::StickyBackdrop(_)));
+        sticky_runs.into_iter().all(|(_, r)| !list.items[r.clone()].iter().any(|i| matches!(i, DisplayItem::PushFixed)))
+    }
+}
+
 /// Is `node` inside a viewport-fixed box (laid out in viewport
 /// coordinates)?
 fn in_fixed(page: &Page, node: NodeId) -> bool {
@@ -2862,6 +3051,13 @@ fn canvas_below(cv: &Canvas, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32
         layer.paint(&mut below, area, at);
     }
     below
+}
+
+/// `RH_LEGACY_SCROLL_PAINT` paints scrolling pages with fixed content as
+/// before pixel reuse and directional overscan (for comparisons).
+fn legacy_scroll_paint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_LEGACY_SCROLL_PAINT").is_some())
 }
 
 fn no_page_layers() -> bool {

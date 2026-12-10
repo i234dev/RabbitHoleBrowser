@@ -21,6 +21,8 @@ pub struct UiStats {
     last_report: Instant,
     /// Duration of the last redraw (ms).
     pub last_frame_ms: f32,
+    /// Scroll measurements (`debug.rabbithole.scrollstats`).
+    pub scroll: super::scrollstats::ScrollStats,
 }
 
 impl UiStats {
@@ -34,12 +36,14 @@ impl UiStats {
             period_events: 0,
             last_report: Instant::now(),
             last_frame_ms: 0.0,
+            scroll: super::scrollstats::ScrollStats::new(),
         }
     }
 
     /// One event handler ran for `d`.
     pub fn record(&mut self, kind: &'static str, d: Duration) {
         let ms = d.as_secs_f32() * 1000.0;
+        self.scroll.stall(kind, ms);
         let now = Instant::now();
         if kind == "redraw" {
             self.last_frame_ms = ms;
@@ -65,6 +69,7 @@ impl UiStats {
 
     /// Log a line per second (when enabled and something happened).
     pub fn report(&mut self) {
+        self.scroll.report();
         if !self.log || self.last_report.elapsed() < Duration::from_secs(1) || self.period_events == 0 {
             return;
         }

@@ -906,7 +906,9 @@ impl HostEnv for EngineEnv<'_> {
         Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), None))
     }
     fn image_pixels(&mut self, node: NodeId, honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
-        let img = self.page.images.get(&node).filter(|img| !img.broken)?.clone();
+        self.page.images.get(&node).filter(|img| !img.broken)?;
+        // A display variant is decoded again at full size first.
+        let img = self.engine.full_image_for_script(self.page, node)?;
         // Only images turned by their EXIF orientation look at the style.
         if let Some(raw) = img.unoriented.as_ref().filter(|_| honor_orientation) {
             if self.computed_style(node).is_some_and(|s| s.image_orientation_none) {
@@ -925,6 +927,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn video_layered(&mut self, node: NodeId, width: u32, height: u32) -> bool {
         self.page.video_layered(node, (width, height))
+    }
+    fn video_near_viewport(&mut self, node: NodeId) -> bool {
+        self.page.video_near_viewport(node)
     }
     fn trace_video_frame(&mut self, node: NodeId, timing: rabbithole_script::FrameTiming) {
         self.page.trace_video_source(node, &timing);
@@ -2136,7 +2141,9 @@ impl Engine {
         self.deliver_resource_timings(page);
         // Images first: install finished background loads, fire their
         // events and advance animations.
+        let install_start = std::time::Instant::now();
         let mut images_changed = self.poll_images(page);
+        let installed = images_changed;
         // Stylesheets and web fonts that arrived (or font block periods
         // that ended).
         if self.poll_resources(page) {
@@ -2146,6 +2153,11 @@ impl Engine {
         if images_changed {
             self.relayout_only(page);
             self.shrink_oversized_images(page);
+        }
+        if installed {
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::IMAGE_INSTALLS.fetch_add(1, Relaxed);
+            crate::IMAGE_INSTALL_US.fetch_add(install_start.elapsed().as_micros() as u64, Relaxed);
         }
         // Events queued by fetches finished now, or by sources installed
         // straight from the cache during an earlier restyle.

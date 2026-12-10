@@ -69,3 +69,20 @@ fn use_instances_hit_as_their_use_element() {
     assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(110, 60).id"), "u");
     assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(10, 10).tagName"), "svg");
 }
+
+#[test]
+fn present_leaves_far_svgs_for_later() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=near width=50 height=50><rect width=50 height=50 fill=red /></svg><div style='height:3000px'></div><svg id=far width=50 height=50><rect width=50 height=50 fill=red /></svg>"));
+    p.incr.present_area = Some(rabbithole_engine::gfx::Rect::new(0.0, 0.0, 400.0, 300.0));
+    e.present(&mut p);
+    assert_eq!(p.incr.svg_rasters, 1, "only the SVG inside the area is rasterized");
+    e.present(&mut p);
+    assert_eq!(p.incr.svg_rasters, 1);
+    p.incr.present_area = Some(rabbithole_engine::gfx::Rect::new(0.0, 2900.0, 400.0, 300.0));
+    e.present(&mut p);
+    assert_eq!(p.incr.svg_rasters, 2);
+    p.incr.present_area = None;
+    e.present(&mut p);
+    assert_eq!(p.incr.svg_rasters, 2);
+}

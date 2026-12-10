@@ -89,6 +89,14 @@ pub struct IncrementalState {
     pub(crate) svg_trees: HashMap<NodeId, crate::present::InlineSvg>,
     /// Inline `<svg>` roots rasterized when the page is presented.
     pub(crate) pending_svgs: Vec<crate::present::PendingSvg>,
+    /// Document area (CSS px) the embedder is about to paint: child
+    /// frames and inline SVGs outside it keep their last raster until
+    /// they come near. `None`: everything is rasterized when presented.
+    pub present_area: Option<rabbithole_gfx::Rect>,
+    /// Child frame rasters made (this page and below), for tests and benches.
+    pub frame_rasters: u64,
+    /// Inline SVG rasters made, for tests and benches.
+    pub svg_rasters: u64,
     /// Canvases (element, 2D surface) whose drawing is taken when the
     /// page is presented.
     pub(crate) pending_canvases: Vec<(NodeId, u32)>,
@@ -300,6 +308,21 @@ impl IncrementalState {
         let ptr = |v: &Arc<rabbithole_gfx::Image>| Arc::as_ptr(v) as *const u8 as usize;
         if let Some(seen) = self.images_seen.get_mut(&node).filter(|s| **s == ptr(old)) {
             *seen = ptr(new);
+        }
+    }
+
+    /// A background image `old` was replaced by `new` (a display variant)
+    /// in the page: layout need not look at it again.
+    pub(crate) fn background_replaced(&mut self, old: &Arc<rabbithole_gfx::Image>, new: &Arc<rabbithole_gfx::Image>) {
+        let ptr = |v: &Arc<rabbithole_gfx::Image>| Arc::as_ptr(v) as *const u8 as usize;
+        let (o, n) = (ptr(old), ptr(new));
+        let mut any = false;
+        for e in self.bg_seen.iter_mut().filter(|e| e.1 == o) {
+            e.1 = n;
+            any = true;
+        }
+        if any {
+            self.bg_seen.sort();
         }
     }
 

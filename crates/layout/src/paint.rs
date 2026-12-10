@@ -659,6 +659,45 @@ impl PageLayer {
         Self { bands: Self::bands(width, 0, &pixels), motion }
     }
 
+    /// A document-anchored layer (see [`LayerMotion::Scroll`]) after its
+    /// `w`x`h` canvas moved by `dy` device rows (rows `y + dy` of the old
+    /// canvas are now at `y`): the old pixels, shifted, with the (sorted,
+    /// disjoint) row ranges `rows` painted again by `paint(canvas, top,
+    /// bottom)`, which draws those canvas rows at the top of `canvas`. Equal
+    /// to painting the whole layer when `rows` covers everything that
+    /// changed or came into view.
+    pub fn shifted(&self, w: u32, h: u32, dy: i64, rows: &[(u32, u32)], paint: impl Fn(&mut Canvas, u32, u32)) -> Self {
+        let width = w as usize;
+        // The row ranges that keep their old pixels.
+        let mut keep: Vec<(i64, i64)> = Vec::new();
+        let mut at = 0i64;
+        for &(a, b) in rows {
+            if i64::from(a) > at { keep.push((at, i64::from(a))); }
+            at = at.max(i64::from(b));
+        }
+        if at < i64::from(h) { keep.push((at, i64::from(h))); }
+        let mut bands = Vec::new();
+        if width > 0 {
+            for (bounds, band) in &self.bands {
+                let y0 = bounds.y as i64 - dy;
+                let y1 = y0 + (band.pixels.len() / width) as i64;
+                for &(from, to) in &keep {
+                    let (a, b) = (y0.max(from), y1.min(to));
+                    if a < b {
+                        let pixels = band.pixels[(a - y0) as usize * width..(b - y0) as usize * width].to_vec();
+                        bands.push((Rect::new(0.0, a as f32, w as f32, (b - a) as f32), RasterForeground { width, pixels }));
+                    }
+                }
+            }
+        }
+        for &(a, b) in rows {
+            if a < b {
+                bands.extend(Self::from_rows(w, a, b - a, self.motion, |canvas| paint(canvas, a, b)).bands);
+            }
+        }
+        Self { bands, motion: self.motion }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.bands.is_empty()
     }

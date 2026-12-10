@@ -7,6 +7,7 @@ use rabbithole_engine::gfx::{Color, Rect};
 
 use super::chrome::{self, baseline_in, draw_button, draw_centered, draw_field, draw_progress, draw_ring, draw_scrollbar, draw_spinner, ellipsize, pal, FieldView, ToolButton, UI_FONT};
 use super::omnibox::{security_of, Security, SuggestionKind};
+use super::scrollstats::{self, C as Stat};
 use super::{App, UiFocus};
 
 impl App {
@@ -101,20 +102,30 @@ impl App {
         self.sync_view(idx);
         let chrome = self.chrome();
         let area = chrome.page_area();
-        self.canvas.clear(pal().chrome_bg);
+        let st = scrollstats::start();
+        let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.scroll, self.page_scale()))).unwrap_or(false);
+        clear_outside_page(&mut self.canvas, area, pal().chrome_bg, covered);
+        scrollstats::end(Stat::UiClearUs, st);
+        let st = scrollstats::start();
         let scale = self.page_scale();
         let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.scroll))) {
             Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
             None => { self.canvas.fill_rect(area, pal().page_bg); None }
         };
+        scrollstats::end(Stat::UiFrameUs, st);
+        let st = scrollstats::start();
         if let Some(tab) = self.tabs.get(self.active) {
             let vp = self.css_viewport();
             draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
         }
         self.draw_hang_bar();
         self.draw_crash_bar();
+        let t = scrollstats::start();
         self.draw_tab_bar();
+        scrollstats::end(Stat::UiTabBarUs, t);
+        let t = scrollstats::start();
         self.draw_toolbar();
+        scrollstats::end(Stat::UiToolbarUs, t);
         self.draw_bookmarks_bar();
         self.draw_find_bar();
         self.draw_prompt_bar();
@@ -123,6 +134,7 @@ impl App {
         self.draw_status_bar();
         self.draw_stats(area);
         self.draw_popups();
+        scrollstats::end(Stat::UiChromeUs, st);
         picture
     }
 
@@ -278,6 +290,17 @@ impl App {
         }
     }
 
+    /// Background and separator lines of the toolbar (and the bottom bar).
+    fn draw_toolbar_background(&mut self, t: Rect, bottom_bar: Option<Rect>) {
+        let p = *pal();
+        self.canvas.fill_rect(t, p.chrome_bg);
+        self.canvas.fill_rect(Rect::new(0.0, t.bottom() - 1.0, t.w, 1.0), p.separator);
+        if let Some(bb) = bottom_bar {
+            self.canvas.fill_rect(bb, p.chrome_bg);
+            self.canvas.fill_rect(Rect::new(0.0, bb.y, bb.w, 1.0), p.separator);
+        }
+    }
+
     fn draw_toolbar(&mut self) {
         let chrome = self.chrome();
         if chrome.fullscreen {
@@ -286,13 +309,28 @@ impl App {
         let p = *pal();
         let t = chrome.toolbar();
         let s = chrome.s;
-        self.canvas.fill_rect(t, p.chrome_bg);
-        self.canvas.fill_rect(Rect::new(0.0, t.bottom() - 1.0, t.w, 1.0), p.separator);
-        if chrome.mobile {
-            let bb = chrome.bottom_bar();
-            self.canvas.fill_rect(bb, p.chrome_bg);
-            self.canvas.fill_rect(Rect::new(0.0, bb.y, bb.w, 1.0), p.separator);
+        // The edge rows blend with what is beside the bars, so they are drawn
+        // every time (clipped to those rows when the saved rows are reused);
+        // the saved rows only hold what is entirely inside.
+        let key = self.toolbar_key();
+        if let Some(key) = key {
+            if self.toolbar_cache.restore(&mut self.canvas, key) {
+                scrollstats::count(Stat::UiToolbarHits);
+                let bb = chrome.mobile.then(|| chrome.bottom_bar());
+                for bar in std::iter::once(t).chain(bb) {
+                    for y in [bar.y, bar.bottom()] {
+                        let strip = Rect::new(0.0, y.floor(), bar.w.max(t.w), y.ceil() - y.floor());
+                        if !strip.is_empty() {
+                            self.canvas.push_clip(strip);
+                            self.draw_toolbar_background(t, bb);
+                            self.canvas.pop_clip();
+                        }
+                    }
+                }
+                return;
+            }
         }
+        self.draw_toolbar_background(t, chrome.mobile.then(|| chrome.bottom_bar()));
         let (back, fwd, loading) = self.tab().map(|t| (t.can_go_back(), t.can_go_forward(), t.is_loading())).unwrap_or((false, false, false));
         let bookmarked = self.is_bookmarked();
         let fonts = self.engine.fonts.clone();
@@ -362,6 +400,47 @@ impl App {
             let t_anim = self.anim_start.elapsed().as_secs_f32() / 1.4;
             draw_progress(&mut self.canvas, chrome.progress_bar(), t_anim);
         }
+        if let Some(key) = key {
+            self.toolbar_cache.store(&self.canvas, key, &[chrome.toolbar(), chrome.bottom_bar()]);
+        }
+    }
+
+    /// Hash of everything the mobile toolbar and bottom bar show, or None when
+    /// they must be drawn every time (desktop, loading animation, text caret
+    /// blinking, a bar overlapping them).
+    fn toolbar_key(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let chrome = self.chrome();
+        if !chrome.mobile || self.ui_focus == UiFocus::Url || self.hang_bar().is_some() || self.crash_bar().is_some() {
+            return None;
+        }
+        let tab = self.tab();
+        if tab.is_some_and(|t| t.is_loading()) {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for r in [chrome.toolbar(), chrome.bottom_bar(), chrome.url_field(), chrome.url_text(), chrome.star_rect(), chrome.security_icon(), chrome.consent_icon_rect()] {
+            [r.x, r.y, r.w, r.h].map(f32::to_bits).hash(&mut h);
+        }
+        chrome.s.to_bits().hash(&mut h);
+        chrome.consent_icon.hash(&mut h);
+        let p = pal();
+        [p.chrome_bg, p.text, p.text_muted, p.field_bg].map(|c| c.to_u32()).hash(&mut h);
+        (self.canvas.width, self.canvas.height).hash(&mut h);
+        tab.map(|t| (t.can_go_back(), t.can_go_forward())).hash(&mut h);
+        self.is_bookmarked().hash(&mut h);
+        self.hover_button.map(|b| ToolButton::ALL.iter().position(|x| *x == b)).hash(&mut h);
+        self.tabs.len().hash(&mut h);
+        self.downloads.overall_progress().map(f32::to_bits).hash(&mut h);
+        self.downloads.active().next().is_some().hash(&mut h);
+        self.url_field.text.hash(&mut h);
+        (self.url_field.caret, self.url_field.selection()).hash(&mut h);
+        self.url_edited.hash(&mut h);
+        tab.and_then(|t| t.current_url.as_ref()).map(|u| u.to_string()).hash(&mut h);
+        let consent = tab.and_then(|t| t.consent.as_ref()).map(|(e, _)| std::mem::discriminant(&e.outcome));
+        consent.hash(&mut h);
+        chrome.consent_icon_rect().contains(self.cursor.x as f32, self.cursor.y as f32).hash(&mut h);
+        Some(h.finish())
     }
 
     /// Lock (https), warning (http) or info (internal) at the left of the
@@ -712,5 +791,109 @@ impl App {
         if let Some(m) = &self.context_menu {
             m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
         }
+    }
+}
+
+/// Pixel rows of the bars drawn by `draw_toolbar`, kept between frames.
+#[derive(Default)]
+pub(crate) struct ToolbarCache {
+    key: Option<u64>,
+    bands: Vec<(usize, Vec<u32>)>,
+}
+
+impl ToolbarCache {
+    /// Something other than the page changed: draw the bars again.
+    pub(crate) fn invalidate(&mut self) {
+        self.key = None;
+    }
+
+    /// Copy the saved rows back when they were drawn for `key`.
+    fn restore(&self, canvas: &mut rabbithole_engine::gfx::Canvas, key: u64) -> bool {
+        let w = canvas.width as usize;
+        if self.key != Some(key) || self.bands.iter().any(|(y, rows)| (y * w + rows.len()) > canvas.data.len()) {
+            return false;
+        }
+        for (y, rows) in &self.bands {
+            canvas.data[y * w..y * w + rows.len()].copy_from_slice(rows);
+        }
+        true
+    }
+
+    /// Save the pixel rows entirely inside `rects`.
+    fn store(&mut self, canvas: &rabbithole_engine::gfx::Canvas, key: u64, rects: &[Rect]) {
+        let (w, h) = (canvas.width as usize, canvas.height as usize);
+        self.bands.clear();
+        for r in rects.iter().filter(|r| !r.is_empty()) {
+            let y0 = (r.y.ceil().max(0.0) as usize).min(h);
+            let y1 = (r.bottom().floor().max(0.0) as usize).min(h);
+            if y1 > y0 {
+                self.bands.push((y0, canvas.data[y0 * w..y1 * w].to_vec()));
+            }
+        }
+        self.key = Some(key);
+    }
+}
+
+/// Clear the canvas to `bg` except the pixels `area` reaches when the page
+/// paint is about to overwrite all of them (`covered`); otherwise clear
+/// everything.
+fn clear_outside_page(canvas: &mut rabbithole_engine::gfx::Canvas, area: Rect, bg: Color, covered: bool) {
+    if !covered || area.is_empty() {
+        canvas.clear(bg);
+        return;
+    }
+    let (w, h) = (canvas.width as usize, canvas.height as usize);
+    let v = bg.to_u32();
+    let x0 = (area.x.floor().max(0.0) as usize).min(w);
+    let y0 = (area.y.floor().max(0.0) as usize).min(h);
+    let x1 = (area.right().ceil().max(0.0) as usize).min(w).max(x0);
+    let y1 = (area.bottom().ceil().max(0.0) as usize).min(h).max(y0);
+    canvas.data[..y0 * w].fill(v);
+    for y in y0..y1 {
+        canvas.data[y * w..y * w + x0].fill(v);
+        canvas.data[y * w + x1..(y + 1) * w].fill(v);
+    }
+    canvas.data[y1 * w..h * w].fill(v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rabbithole_engine::gfx::Canvas;
+
+    #[test]
+    fn clear_keeps_only_the_covered_page_area() {
+        let bg = Color::rgb(10, 20, 30);
+        let mut c = Canvas::new(6, 8);
+        c.data.fill(0x00ff_ffff);
+        clear_outside_page(&mut c, Rect::new(1.0, 2.4, 3.0, 3.2), bg, true);
+        let at = |x: usize, y: usize| c.data[y * 6 + x];
+        // Rows 2..6 and columns 1..4 are the whole pixels the area reaches.
+        assert_eq!(at(2, 2), 0x00ff_ffff);
+        assert_eq!(at(3, 5), 0x00ff_ffff);
+        assert_eq!(at(0, 3), bg.to_u32());
+        assert_eq!(at(4, 3), bg.to_u32());
+        assert_eq!(at(2, 1), bg.to_u32());
+        assert_eq!(at(2, 6), bg.to_u32());
+        // Not covered: everything is cleared.
+        clear_outside_page(&mut c, Rect::new(1.0, 2.0, 3.0, 3.0), bg, false);
+        assert!(c.data.iter().all(|p| *p == bg.to_u32()));
+    }
+
+    #[test]
+    fn toolbar_cache_restores_inner_rows_for_the_same_key_only() {
+        let mut c = Canvas::new(4, 10);
+        let mut cache = ToolbarCache::default();
+        c.data.fill(7);
+        // Rows 2.5..6.5: rows 3, 4, 5 are entirely inside.
+        cache.store(&c, 11, &[Rect::new(0.0, 2.5, 4.0, 4.0), Rect::new(0.0, 0.0, 0.0, 0.0)]);
+        c.data.fill(1);
+        assert!(!cache.restore(&mut c, 12), "another key draws again");
+        assert!(c.data.iter().all(|p| *p == 1));
+        assert!(cache.restore(&mut c, 11));
+        let at = |c: &Canvas, y: usize| c.data[y * 4];
+        assert_eq!((at(&c, 2), at(&c, 3), at(&c, 5), at(&c, 6)), (1, 7, 7, 1));
+        cache.invalidate();
+        assert!(!cache.restore(&mut c, 11));
     }
 }
