@@ -926,6 +926,8 @@ impl Canvas {
         if b.is_empty() { return false; }
         let (sx, sy) = (src.w / dest.w, src.h / dest.h);
         if !pixelated && (sx > 4.0 || sy > 4.0) { return false; }
+        // Android only: desktop keeps the exact fractional sampling.
+        #[cfg(target_os = "android")]
         if [dest.x, dest.y, dest.w, dest.h].iter().any(|v| v.fract() != 0.0) && !pixelated {
             // Fast path: fill the nearest whole-pixel rectangle (at most half a
             // pixel off per edge) with the separable scaler instead of
