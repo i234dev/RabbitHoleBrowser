@@ -44,9 +44,26 @@ pub fn touch_route(over_popup: bool, over_container: bool) -> TouchRoute {
     }
 }
 
+/// Does a step handed back by the content thread latch the rest of the
+/// gesture to the page? Only while a drag or fling runs (on the page
+/// route a step can only be one still in flight after the latch); a popup
+/// keeps the desktop wheel path.
+pub fn chains_to_page(route: TouchRoute, gesture_active: bool) -> bool {
+    route != TouchRoute::Popup && gesture_active
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chaining_latches_active_gestures() {
+        assert!(chains_to_page(TouchRoute::Content, true));
+        assert!(!chains_to_page(TouchRoute::Content, false));
+        assert!(chains_to_page(TouchRoute::Page, true));
+        assert!(!chains_to_page(TouchRoute::Page, false));
+        assert!(!chains_to_page(TouchRoute::Popup, true));
+    }
 
     #[test]
     fn routes() {

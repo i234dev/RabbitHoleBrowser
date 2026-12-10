@@ -3113,7 +3113,7 @@ fn collect_scroll_containers(b: &LayoutBox, fixed: bool, out: &mut Vec<super::fr
     let fixed = fixed || b.fixed;
     if b.scroll_container {
         let pr = b.padding_rect();
-        let (can_x, can_y) = (b.scroll_width > pr.w + 0.5, b.scroll_height > pr.h + 0.5);
+        let (can_x, can_y) = (overflows(b.scroll_width, pr.w), overflows(b.scroll_height, pr.h));
         if can_x || can_y {
             out.push((pr, fixed, can_x, can_y));
         }
@@ -3160,10 +3160,19 @@ fn collect_frame_containers(page: &Page, origin: (f32, f32), clip: Option<Rect>,
     }
 }
 
+/// Overflow (CSS px) below which a container or frame is not offered to
+/// touch drags: embeds are often a pixel or two taller than their box, and
+/// a finger on them must scroll the page, not stall on a few pixels.
+const MIN_TOUCH_OVERFLOW: f32 = 4.0;
+
+fn overflows(content: f32, viewport: f32) -> bool {
+    content > viewport + MIN_TOUCH_OVERFLOW
+}
+
 /// Can a document of `content` size scroll in a viewport of `viewport`
 /// size along x / y.
 fn frame_can_scroll(content: (f32, f32), viewport: (f32, f32)) -> (bool, bool) {
-    (content.0 > viewport.0 + 0.5, content.1 > viewport.1 + 0.5)
+    (overflows(content.0, viewport.0), overflows(content.1, viewport.1))
 }
 
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {

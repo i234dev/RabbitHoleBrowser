@@ -2265,7 +2265,13 @@ impl App {
             }
             FromContent::ScrollBy { dx, dy } => {
                 if active {
-                    self.scroll_by_smooth(dx, dy);
+                    #[cfg(target_os = "android")]
+                    let chained = self.chain_touch_scroll(dx, dy);
+                    #[cfg(not(target_os = "android"))]
+                    let chained = false;
+                    if !chained {
+                        self.scroll_by_smooth(dx, dy);
+                    }
                 }
             }
             FromContent::History(delta) => {

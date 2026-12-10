@@ -408,6 +408,21 @@ fn touch_scroll_over_a_video_frame_scrolls_the_page() {
     }
 }
 
+/// An iframe whose document is only a few pixels taller than its box does
+/// not take touch drags (embeds often are); a clearly scrollable one does.
+#[test]
+fn barely_overflowing_frame_is_not_a_touch_scroll_container() {
+    let doc = |inner: u32| format!("<html><body style='margin:0'><iframe srcdoc=\"<body style='margin:0'><div style='height:{inner}px'>x</div></body>\" style='display:block;width:300px;height:100px;border:0'></iframe><div style='height:3000px'>tall</div></body></html>");
+    let (sk, rx) = sink();
+    let h = spawn(1, &sk);
+    load(&h, &doc(103));
+    assert!(frame_with(&rx, |f| f.scroll.1 == 0.0 && !f.scroll_container_at_axis((20.0, 20.0), (0.0, 0.0), true)), "3px overflow ignored");
+    let (sk, rx) = sink();
+    let h = spawn(1, &sk);
+    load(&h, &doc(300));
+    assert!(frame_with(&rx, |f| f.scroll_container_at_axis((20.0, 20.0), (0.0, 0.0), true)), "300px overflow offered");
+}
+
 /// The UI forgets the page state when a document commits; the worker must
 /// send the new document's state again even if it equals the old one's.
 #[test]

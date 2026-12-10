@@ -16,7 +16,7 @@ use winit::platform::android::activity::AndroidApp;
 
 use super::content::ToContent;
 use super::crash;
-use super::touch::{touch_route, TouchRoute};
+use super::touch::{self, touch_route, TouchRoute};
 use super::{App, UiFocus};
 
 static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
@@ -264,6 +264,32 @@ impl App {
         let s = self.page_scale();
         self.scroll_anim = None;
         self.send_active(ToContent::TouchScroll { x: css.0, y: css.1, dx: -dx / s, dy: -dy / s });
+    }
+
+    /// The content thread handed back the part of a touch step that an
+    /// inner container or frame could not take. During a drag or fling on
+    /// the content route the rest of the gesture latches to the page (as
+    /// scroll chaining does in other browsers): it then scrolls UI-side
+    /// without the round trip or the wheel animation. Returns whether the
+    /// step was applied here.
+    pub(crate) fn chain_touch_scroll(&mut self, dx: f32, dy: f32) -> bool {
+        let active = self.touch.finger.is_some_and(|f| f.dragging) || self.touch.fling.is_some();
+        if !touch::chains_to_page(self.touch.route, active) {
+            return false;
+        }
+        // A step still in flight after the latch continues from where the
+        // page is going, not from the (lagging) tab position.
+        let Some(scroll) = self.touch.page_pos.or(self.tab().map(|t| t.scroll)) else { return false };
+        self.scroll_anim = None;
+        self.touch.route = TouchRoute::Page;
+        let (x, y) = (scroll.0 + dx, scroll.1 + dy);
+        let vp = self.css_viewport();
+        let Some(tab) = self.tab() else { return false };
+        let next = (x.clamp(0.0, tab.max_scroll_x(vp.width).max(0.0)), y.clamp(0.0, tab.max_scroll(vp.height).max(0.0)));
+        self.touch.page_pos = Some(next);
+        self.set_scroll(next.0, next.1);
+        crash::event(format_args!("touch chained to page"));
+        true
     }
 
     /// A pixel wheel step at `at` (the desktop path: inner scrollers,
