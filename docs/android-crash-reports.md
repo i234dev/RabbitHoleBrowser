@@ -10,9 +10,11 @@ Reports live in `crashes/` of the app's private data and are listed in
   (`onStart`, or the window coming back) and removed when the activity stops
   (`onStop`: Home, screen off, another app), when the window is destroyed, or
   on a clean shutdown. Going out of view also releases memory and saves the
-  session, history, cookies and zoom; 30 s later the active tab is discarded
-  if the heap is over budget, even when the native window still exists. An
-  unclean death while in use therefore leaves the marker behind.
+  session, history, cookies and zoom; 30 s later caches are released again
+  if the heap is over budget. The active tab is kept (turning the screen off
+  and on must not reload it); it is discarded only on `TRIM_MEMORY_COMPLETE`
+  or `onLowMemory` while hidden. An unclean death while in use therefore
+  leaves the marker behind.
 * Android 11+ also keeps process exit records (`ApplicationExitInfo`). Up to
   16 records newer than `exit-seen` are read; on the very first scan only the
   newest counts.

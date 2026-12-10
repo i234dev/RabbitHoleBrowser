@@ -1115,8 +1115,12 @@ impl App {
         let budget = (150usize << 20).max(ram / 24);
         let (used, _) = memlog::heap_in_use();
         memlog::log_line(&format!("background check heap_used={} budget={}", memlog::fmt_mb(used), memlog::fmt_mb(budget)));
+        // Over budget, release what can be rebuilt but keep the active
+        // tab: turning the screen off and on must not reload the page the
+        // user was reading. Only the system's own last warning (trim
+        // COMPLETE, onLowMemory) drops it.
         if used > budget {
-            self.discard_active_in_background("heap over budget");
+            self.release_memory(true);
         }
     }
 
@@ -3129,8 +3133,10 @@ impl ApplicationHandler<UserEvent> for App {
                     if level >= 10 {
                         let no_surface = self.is_backgrounded();
                         self.release_memory(no_surface);
-                        // TRIM_MEMORY_BACKGROUND (40) and up while hidden: drop the page too.
-                        if no_surface && level >= 40 {
+                        // TRIM_MEMORY_COMPLETE (80) while hidden: the process is next
+                        // to be killed; drop the page so it may survive. Lower levels
+                        // (screen off, moved to the background) keep the active tab.
+                        if no_surface && level >= 80 {
                             self.discard_active_in_background("trim level");
                         }
                     }
