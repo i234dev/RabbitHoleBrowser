@@ -1104,6 +1104,15 @@ pub fn revision() -> &'static str {
     option_env!("RABBITHOLE_GIT_REV").unwrap_or("")
 }
 
+/// The version with the revision when the build names one, e.g.
+/// "0.2.65 (4635a20d)".
+pub fn version_label() -> String {
+    match revision() {
+        "" => VERSION.to_string(),
+        rev => format!("{VERSION} ({rev})"),
+    }
+}
+
 static DEVICE: OnceLock<String> = OnceLock::new();
 
 /// The device description (Android release, model...), set at start-up.

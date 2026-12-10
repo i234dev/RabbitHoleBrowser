@@ -46,7 +46,7 @@ pub const HOME_HTML: &str = concat!(
   <h1>RabbitHole</h1>
   <p>A web browser written from scratch. No Chromium, no WebKit, no Gecko, no webview.</p>
   <span class="tag" id="build-version">v"#,
-    env!("CARGO_PKG_VERSION"),
+    include_str!(concat!(env!("OUT_DIR"), "/home-version.txt")),
     r#" &middot; own HTML, CSS, JavaScript and rendering engines</span>
 </div>
 <main>

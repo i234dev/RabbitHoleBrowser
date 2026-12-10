@@ -648,7 +648,7 @@ pub fn media_page(text: &str) -> String {
 pub fn version_page(font_faces: usize, profile: &Profile, cookies: usize) -> String {
     let body = format!(
         "<table><tr><td>RabbitHole</td><td>{}</td></tr><tr><td>Engine</td><td>rabbithole-engine {}</td></tr><tr><td>Platform</td><td>{} {}</td></tr><tr><td>Font faces</td><td>{}</td></tr><tr><td>Cookies</td><td>{}</td></tr><tr><td>Profile</td><td>{}</td></tr></table><p class=\"muted\">A web browser written from scratch: own HTML, CSS, layout, rasterizer and JavaScript engine.</p><h2>Internal pages</h2><ul><li><a href=\"about:settings\">about:settings</a></li><li><a href=\"about:history\">about:history</a></li><li><a href=\"about:bookmarks\">about:bookmarks</a></li><li><a href=\"about:downloads\">about:downloads</a></li><li><a href=\"about:crashes\">about:crashes</a></li><li><a href=\"about:media\">about:media</a></li><li><a href=\"about:home\">about:home</a></li></ul>",
-        env!("CARGO_PKG_VERSION"),
+        escape(&crate::gui::crash::version_label()),
         rabbithole_engine::VERSION,
         std::env::consts::OS,
         std::env::consts::ARCH,

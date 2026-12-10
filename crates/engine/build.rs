@@ -156,4 +156,11 @@ fn main() {
     let output = env::var_os("OUT_DIR").unwrap();
     fs::write(Path::new(&output).join("home-metrics.html"), html)
         .expect("cannot write home metrics");
+    // The badge: the Cargo version, and the git revision when the build
+    // names one (`RABBITHOLE_GIT_REV`), e.g. "0.2.65 (4635a20d)".
+    println!("cargo:rerun-if-env-changed=RABBITHOLE_GIT_REV");
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let rev: String = env::var("RABBITHOLE_GIT_REV").unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')).collect();
+    let label = if rev.is_empty() { version } else { format!("{version} ({rev})") };
+    fs::write(Path::new(&output).join("home-version.txt"), label).expect("cannot write home version");
 }
