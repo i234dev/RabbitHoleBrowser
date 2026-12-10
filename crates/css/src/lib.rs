@@ -317,6 +317,9 @@ impl MediaAlternative {
                 ("hover" | "any-hover", "none") => cfg!(target_os = "android"),
                 ("pointer" | "any-pointer", "fine") => !cfg!(target_os = "android"),
                 ("pointer" | "any-pointer", "coarse") => cfg!(target_os = "android"),
+                // Boolean forms: true unless the value would be `none`.
+                ("hover" | "any-hover", "") => !cfg!(target_os = "android"),
+                ("pointer" | "any-pointer", "") => true,
                 ("scripting", "enabled") => env.scripting,
                 ("scripting", "none") => !env.scripting,
                 ("scripting", "initial-only") => false,
@@ -1520,6 +1523,21 @@ mod tests {
         assert_eq!(rules.len(), 2);
         let names: Vec<&str> = rules[0].declarations.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["color", "background"]);
+    }
+
+    #[test]
+    fn hover_and_pointer_boolean_forms_match_their_values() {
+        let env = MediaEnv { width: 800., height: 600., screen: true, scripting: true };
+        let q = |s: &str| parse_media_tokens(&Tokenizer::tokenize(s)).evaluate(&env);
+        for name in ["hover", "any-hover"] {
+            assert_eq!(q(&format!("({name})")), q(&format!("({name}: hover)")), "{name}");
+            assert_eq!(q(&format!("({name})")), !q(&format!("({name}: none)")), "{name}");
+        }
+        for name in ["pointer", "any-pointer"] {
+            assert!(q(&format!("({name})")), "{name}");
+            assert!(q(&format!("({name}: coarse)")) || q(&format!("({name}: fine)")), "{name}");
+            assert!(!q(&format!("({name}: none)")), "{name}");
+        }
     }
 
     #[test]
