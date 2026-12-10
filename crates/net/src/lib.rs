@@ -10,6 +10,7 @@
 
 pub mod url;
 mod idna_table;
+pub mod psl;
 pub mod fetch;
 pub mod coding;
 pub mod charset;

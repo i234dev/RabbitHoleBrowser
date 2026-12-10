@@ -113,10 +113,15 @@ service-worker realms, media decoding, WebGL (software).
 - `file:` URLs: one `file://` key (all local files share a renderer).
 - IP addresses and `localhost`: the host itself.
 
-`site_of` approximates eTLD+1 without the full public suffix list (it knows
-two-label suffixes such as `co.uk`). Hosting domains with many owners
-(`*.github.io`, `*.blogspot.com`) are therefore one site today. This is a known
-isolation gap; the fix is a compiled-in public suffix list.
+`site_of` uses the Public Suffix List (ICANN and private sections), embedded
+from `crates/net/data/public_suffix_list.dat` and parsed once on first use
+(`crates/net/src/psl.rs`). Hosting domains such as `*.github.io` are therefore
+separate sites, and the cookie jar rejects `Domain=` attributes that are public
+suffixes. The data file is a snapshot: refresh it with
+`python3 -B scripts/update-public-suffix-list.py` (downloads the list, converts
+Unicode rules to punycode and records source and date in the file header). A
+browser built from an old snapshot knows no newer suffixes; nothing updates the
+list at runtime.
 
 **Per-tab fallback.** `RH_PROCESS_MODEL=per-tab` gives every tab its own
 renderer regardless of site, without cross-site navigation swaps. It is the
