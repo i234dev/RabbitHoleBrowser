@@ -790,7 +790,7 @@ pub fn decode_frame_with(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Op
         }
         canvas
     };
-    Ok(Frame { seq, video: None, layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers) })
+    Ok(Frame { seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers) })
 }
 
 // ------------------------------------------------------------------- video
@@ -1275,7 +1275,7 @@ mod tests {
         };
         Frame {
             seq: 42,
-            video: None,
+            video: Vec::new(),
             layers: vec![
                 Arc::new(layer(LayerMotion::Fixed)),
                 Arc::new(layer(LayerMotion::Sticky { patch, viewport: (800.0, 600.0), at: (0.0, 12.0) })),
@@ -1351,7 +1351,7 @@ mod tests {
                 assert_eq!(fx.parts(), fy.parts());
             }
         }
-        assert!(b.video.is_none() && b.raster_timing.is_none());
+        assert!(b.video.is_empty() && b.raster_timing.is_none());
     }
 
     fn assert_same(a: &FromContent, b: &FromContent) {

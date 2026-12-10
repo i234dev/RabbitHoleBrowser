@@ -1124,7 +1124,8 @@ struct ContentConfigParts {
 fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     // The browser composites the video: it gets the plane with the frame and
     // the pictures through the video pump.
-    let video = frame.video.take().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
+    // One layer at most (see `run`); the engine paints any other video.
+    let video = std::mem::take(&mut frame.video).into_iter().next().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
     frame.raster_timing = None;
     let (w, h) = (frame.canvas.width as usize, frame.canvas.height as usize);
     let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { lock(&ctx.pool).put(&frame.canvas.data) } else { None };
@@ -1228,6 +1229,10 @@ pub fn run() -> i32 {
     // Renderers keep no disk cache (the browser owns it, and runs every request):
     // set before any Fetcher exists, while this is the only thread.
     std::env::set_var("RH_DISK_CACHE", "0");
+    // The renderer protocol carries one video layer per frame: without the
+    // video fast path only a lone video becomes a layer and the others are
+    // painted into the page, as before every video had its own layer.
+    std::env::set_var("RH_MEDIA_FAST", "0");
     let channel = match channel_from_inherited_fd() {
         Ok(c) => Arc::new(c),
         Err(e) => {

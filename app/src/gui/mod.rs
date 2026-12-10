@@ -810,7 +810,7 @@ impl App {
         let tab = &mut self.tabs[idx];
         // The old handle is dropped here, after the new one exists.
         tab.content = Some(handle);
-        if let Some(frame) = &mut tab.frame { frame.video = None; }
+        if let Some(frame) = &mut tab.frame { frame.video.clear(); }
         tab.view = Some(view);
         tab.load_phase = None;
         tab.hang_dismissed = None;

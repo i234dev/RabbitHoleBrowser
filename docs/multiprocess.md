@@ -385,6 +385,10 @@ only a renderer sets it, so thread mode is unchanged.
   picture is dropped when the three buffers of a stream are all on screen.
 - A frame that has to be sent inline (no free frame buffer) has no video
   layer for that frame; the next frame has it again.
+- A frame carries one video layer. In thread mode every video of a page
+  can be a layer (the video fast path); renderer processes turn that path off
+  (`RH_MEDIA_FAST=0`), so only a lone video is a layer there and the others
+  are painted into the page raster, as before.
 - The worker still paints frames while a video plays (the H.264 smoke run
   received 395 frames in 8 s with renderer processes and 401 in thread mode);
   this change did not touch that.

@@ -859,7 +859,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             // On any failure the lease is dropped, which releases the buffer.
             if let (Ok(mut frame), Ok(video)) = (frame, video) {
                 if reader.is_empty() && sane(&frame) {
-                    frame.video = video.map(|info| VideoLayer::remote(info.plane, info.size, entry.videos.get_or_create(info.stream).remote.clone()));
+                    frame.video = video.into_iter().map(|info| VideoLayer::remote(info.plane, info.size, entry.videos.get_or_create(info.stream).remote.clone())).collect();
                     (entry.sink)(tab, epoch, FromContent::Frame(frame));
                 }
             }
@@ -2041,7 +2041,7 @@ pub(crate) mod tests {
     fn frames_with_unusable_numbers_are_dropped() {
         let mut frame = Frame {
             seq: 1,
-            video: None,
+            video: Vec::new(),
             layers: Vec::new(),
             raster_timing: None,
             canvas: Arc::new(Pixels::default()),
@@ -3025,7 +3025,7 @@ pub(crate) mod tests {
         while Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(FromContent::Frame(f)) => {
-                    if f.video.is_some() {
+                    if !f.video.is_empty() {
                         with_video = Some(f);
                     }
                 }
@@ -3160,7 +3160,7 @@ pub(crate) mod tests {
         let outcome = loop {
             assert!(Instant::now() < deadline, "neither played nor failed in 60 s (video layer: {}, last pixel {last_pixel:?})", with_video.is_some());
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(FromContent::Frame(f)) if f.video.is_some() => with_video = Some(f),
+                Ok(FromContent::Frame(f)) if !f.video.is_empty() => with_video = Some(f),
                 Ok(FromContent::Crashed(why)) => panic!("the renderer crashed: {why}"),
                 _ => {}
             }
