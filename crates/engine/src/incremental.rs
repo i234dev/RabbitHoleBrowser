@@ -89,6 +89,14 @@ pub struct IncrementalState {
     pub(crate) svg_trees: HashMap<NodeId, crate::present::InlineSvg>,
     /// Inline `<svg>` roots rasterized when the page is presented.
     pub(crate) pending_svgs: Vec<crate::present::PendingSvg>,
+    /// Document area (CSS px) the embedder is about to paint: child
+    /// frames and inline SVGs outside it keep their last raster until
+    /// they come near. `None`: everything is rasterized when presented.
+    pub present_area: Option<rabbithole_gfx::Rect>,
+    /// Child frame rasters made (this page and below), for tests and benches.
+    pub frame_rasters: u64,
+    /// Inline SVG rasters made, for tests and benches.
+    pub svg_rasters: u64,
     /// Canvases (element, 2D surface) whose drawing is taken when the
     /// page is presented.
     pub(crate) pending_canvases: Vec<(NodeId, u32)>,

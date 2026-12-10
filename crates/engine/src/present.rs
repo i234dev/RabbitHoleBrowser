@@ -197,6 +197,20 @@ impl Page {
         }
     }
 
+    /// Is the video `node` within a viewport of the visible area (or
+    /// without a picture yet: layout needs the first one's size)? Pictures
+    /// of videos farther away are not copied into the page.
+    pub fn video_near_viewport(&self, node: NodeId) -> bool {
+        if self.frame_depth != 0 || !self.images.get(&node).is_some_and(|i| i.video_frame) {
+            return true;
+        }
+        if self.rect_of(node).is_none() {
+            return true;
+        }
+        let viewport = Rect::new(self.page_scroll.0, self.page_scroll.1, self.viewport.width, self.viewport.height);
+        self.layout.near_scrollports(&self.doc, node, viewport, self.viewport.height)
+    }
+
     /// Does the embedder composite pictures of this size for `node` itself?
     /// Then a new picture needs neither a copy into the page nor a repaint.
     pub fn video_layered(&self, node: NodeId, size: (u32, u32)) -> bool {
@@ -278,7 +292,15 @@ impl Engine {
     pub fn present(&self, page: &mut Page) {
         self.flush_display_list(page);
         if !page.incr.pending_svgs.is_empty() {
-            self.raster_svgs(page, |_| true);
+            match page.incr.present_area {
+                None => self.raster_svgs(page, |_| true),
+                Some(area) => {
+                    // Placeholders outside the painted area stay pending.
+                    let near: std::collections::HashSet<NodeId> = page.incr.pending_svgs.iter()
+                        .filter(|p| page.layout.near_scrollports(&page.doc, p.node, area, 0.0)).map(|p| p.node).collect();
+                    self.raster_svgs(page, |p| near.contains(&p.node));
+                }
+            }
         }
         if !page.incr.pending_canvases.is_empty() {
             self.take_canvases(page);
@@ -307,6 +329,7 @@ impl Engine {
                 svg.tree = Some(tree.clone());
             }
             let img = Arc::new(p.raster(&tree, &page.fonts));
+            page.incr.svg_rasters += 1;
             page.images.insert(p.node, img.clone());
             page.incr.image_replaced(p.node, &p.placeholder, &img);
             swaps.push((p.placeholder, img));

@@ -1556,8 +1556,16 @@ impl Engine {
             if !changed || (only_new && c.image.is_some()) {
                 continue;
             }
+            // Far from the area being painted: keep the last raster (the
+            // frame stays unpainted and is rasterized once it comes near).
+            if let (Some(area), true) = (page.incr.present_area, c.image.is_some()) {
+                if !page.layout.near_scrollports(&page.doc, c.node, area, 0.0) {
+                    continue;
+                }
+            }
             let Some(child) = c.page.as_mut() else { continue };
             c.unpainted = false;
+            page.incr.frame_rasters += 1;
             let natural = attr_size(&page.doc, c.node);
             let natural = (natural.0.round() as u32, natural.1.round() as u32);
             let raster = if self.device_pixel_ratio.max(1.0) == 1.0 {

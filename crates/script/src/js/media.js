@@ -129,15 +129,19 @@
     pollTimer = 0;
     let again = false, fast = false;
     for (const el of active) {
+      let off = false;
       const s = st(el);
       if (!s.id) { active.delete(el); continue; }
       try {
         update(el, s);
         syncUi(el, s);
-        if (el.localName === 'video' && s.status && s.status.hasVideo && N.mediaFrame(s.id, el)) s.frames = (s.frames || 0) + 1;
+        if (el.localName === 'video' && s.status && s.status.hasVideo) {
+          const r = N.mediaFrame(s.id, el);
+          if (r === 2) off = true; else if (r) s.frames = (s.frames || 0) + 1;
+        }
       } catch (e) { console.error(e); }
       if (needsPolling(el, s)) again = true;
-      if (el.localName === 'video' && s.status && s.status.hasVideo && !s.paused) fast = true;
+      if (el.localName === 'video' && s.status && s.status.hasVideo && !s.paused && !off) fast = true;
     }
     if (again) pollTimer = setTimeout(poll, fast ? 16 : 50);
   }

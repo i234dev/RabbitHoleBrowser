@@ -928,6 +928,9 @@ impl HostEnv for EngineEnv<'_> {
     fn video_layered(&mut self, node: NodeId, width: u32, height: u32) -> bool {
         self.page.video_layered(node, (width, height))
     }
+    fn video_near_viewport(&mut self, node: NodeId) -> bool {
+        self.page.video_near_viewport(node)
+    }
     fn trace_video_frame(&mut self, node: NodeId, timing: rabbithole_script::FrameTiming) {
         self.page.trace_video_source(node, &timing);
         self.page.incr.video_timings.retain(|(n, _)| *n != node);

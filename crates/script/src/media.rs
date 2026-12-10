@@ -118,10 +118,16 @@ fn media_set_ui(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
 }
 
 /// `mediaFrame(id, el)`: paint the player's current video picture into
-/// the element when it changed. Returns whether it did.
+/// the element when it changed. Returns whether it did (2: the video is
+/// far off screen and nothing was taken).
 fn media_frame(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let id = id_arg(realm, args, 0)?;
     let Some(n) = node_of(realm, &arg(args, 1)) else { return Ok(Value::Bool(false)) };
+    // Far off screen: no picture is taken (the next one is taken when the
+    // video comes near); 2 tells the poll loop it need not run fast.
+    if n.doc == 0 && !with_env(|env| env.video_near_viewport(n.node)) {
+        return Ok(Value::Number(2.0));
+    }
     let f = with_media(|m| {
         let last = m.frame_serials.get(&id).copied().unwrap_or(0);
         let p = m.players.get(&id)?;

@@ -1100,6 +1100,8 @@ impl Worker {
     /// "Print": rasterize the page into A4 pages and write a PDF.
     fn print_pdf(&mut self, path: std::path::PathBuf) {
         let Some(page) = self.page.as_mut() else { return };
+        // Everything is printed: no painted-area shortcut.
+        page.incr.present_area = None;
         self.engine.present(page);
         let t = Instant::now();
         let pages = crate::gui::pdf::paginate(&page.display_list, &page.fonts, page.viewport.width, page.content_height(), page.background, 2.0);
@@ -1693,6 +1695,11 @@ impl Worker {
         });
         self.dirty = false;
         // Child frames are rasterized now, when a frame is shown.
+        // Frames and SVGs beyond the painted canvas (plus a viewport of slack
+        // on each side) keep their last raster until they come near.
+        let (psx, psy) = self.scroll;
+        let pvp = self.view.viewport;
+        page.incr.present_area = Some(Rect::new(psx - pvp.width, psy - pvp.height, pvp.width * 3.0, pvp.height * 3.0));
         let present_t = scrollstats::start();
         self.engine.present(page);
         scrollstats::end(Stat::PresentUs, present_t);

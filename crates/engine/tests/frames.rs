@@ -2459,3 +2459,60 @@ fn clipboard_shortcuts_share_memory_only_with_pages_of_the_same_engine() {
     other.key_input(&mut blank, "v", "KeyV", true, ctrl);
     assert_eq!(other.eval_in_page(&mut blank, "t.value"), "''");
 }
+
+/// A page of `n` 200px-high iframes stacked in a 600px viewport.
+fn stacked_frames(e: &mut Engine, n: usize) -> Page {
+    let mut html = String::from(r#"<!doctype html><body style="margin:0">"#);
+    for i in 0..n {
+        let inner = format!("<body style='margin:0'><p id=p>frame {i}</p></body>");
+        html.push_str(&format!(r#"<iframe id=f{i} style="display:block;border:0;width:300px;height:200px" srcdoc="{}"></iframe>"#, escape_attr(&inner)));
+    }
+    load(e, &html)
+}
+
+#[test]
+fn present_rasters_only_the_frames_that_changed() {
+    let mut e = engine();
+    let mut page = stacked_frames(&mut e, 10);
+    e.present(&mut page);
+    let base = page.incr.frame_rasters;
+    // Nothing changed: nothing is rasterized again.
+    e.present(&mut page);
+    assert_eq!(page.incr.frame_rasters, base);
+    // A change in the parent leaves the frames alone.
+    eval(&e, &mut page, "document.body.style.background = 'red'");
+    settle(&e, &mut page);
+    e.present(&mut page);
+    assert_eq!(page.incr.frame_rasters, base, "unrelated change re-rasterized frames");
+    // A change inside one frame rasterizes that one only.
+    eval(&e, &mut page, "document.getElementById('f3').contentDocument.getElementById('p').textContent = 'changed'");
+    settle(&e, &mut page);
+    e.present(&mut page);
+    assert_eq!(page.incr.frame_rasters, base + 1, "only the changed frame is rasterized");
+}
+
+#[test]
+fn present_skips_changed_frames_far_from_the_painted_area() {
+    let mut e = engine();
+    let mut page = stacked_frames(&mut e, 10);
+    e.present(&mut page);
+    let base = page.incr.frame_rasters;
+    eval(&e, &mut page, "document.getElementById('f0').contentDocument.getElementById('p').textContent = 'near'");
+    eval(&e, &mut page, "document.getElementById('f9').contentDocument.getElementById('p').textContent = 'far'");
+    settle(&e, &mut page);
+    // Painting the top 600px: frame 0 is raster, frame 9 (y 1800) waits.
+    page.incr.present_area = Some(rabbithole_engine::gfx::Rect::new(0.0, 0.0, 800.0, 600.0));
+    e.present(&mut page);
+    assert_eq!(page.incr.frame_rasters, base + 1);
+    // Presenting again changes nothing.
+    e.present(&mut page);
+    assert_eq!(page.incr.frame_rasters, base + 1);
+    // Once the area reaches it, the far frame is rasterized.
+    page.incr.present_area = Some(rabbithole_engine::gfx::Rect::new(0.0, 1500.0, 800.0, 600.0));
+    e.present(&mut page);
+    assert_eq!(page.incr.frame_rasters, base + 2);
+    // Without an area everything is brought up to date.
+    page.incr.present_area = None;
+    e.present(&mut page);
+    assert_eq!(page.incr.frame_rasters, base + 2);
+}
