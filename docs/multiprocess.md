@@ -1,10 +1,12 @@
 # Multiprocess architecture and sandboxing
 
-Status: design, with milestone 1 in progress (see [Milestones](#milestones) and
-[Process model: implemented now and planned](#process-model-implemented-now-and-planned)).
-This is ROADMAP phase 4. Until the milestones below ship and are on by
-default, everything still runs in one process, as the README security notice
-says.
+Status (2026-12-10, branch `security-065`): milestones 1 and 2 are implemented
+for Linux and macOS behind `RH_MULTIPROCESS=1`, which is off by default. With
+the variable unset everything still runs in one process, as the README security
+notice says. Android and Windows have no renderer processes yet. See
+[Milestones](#milestones) for what each step contains and
+[Process model: implemented now and planned](#process-model-implemented-now-and-planned)
+for the current behaviour.
 
 This document describes where RabbitHole is going, what each step changes in
 the code, and what each step does not protect against. File paths are relative
@@ -663,11 +665,13 @@ Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
   silent one. A browser that cannot open a device answers `AudioOpen` with an
   error and the renderer's mixer plays silently, as it does when no device opens.
 - H.264 on macOS decodes through VideoToolbox, which needs system services
-  Seatbelt denies: in a sandboxed renderer the session cannot be created, the
-  codec is reported unsupported and a `<video>` with H.264 fails with
-  `MEDIA_ERR_SRC_NOT_SUPPORTED` (checked on the Apple M5 Mac; no crash; a test
-  covers it). VP9 and AV1 (pure Rust decoders) play in the sandbox. What
-  VideoToolbox needs is added to the profile and described below.
+  that a plain `(deny default)` profile refuses. The profile therefore has four
+  extra rules for it (see "H.264 and the Seatbelt profile" below). With
+  `RH_SANDBOX_VIDEOTOOLBOX=0` they are left out: the decoder session cannot be
+  created, the codec is reported unsupported and a `<video>` with H.264 fails
+  with `MEDIA_ERR_SRC_NOT_SUPPORTED` (no crash; a test covers it). Linux has no
+  H.264 decoder in any mode. VP9 and AV1 (pure Rust decoders) play in the
+  sandbox on both platforms.
 - WebRTC (UDP) and any other direct socket: refused; not brokered yet.
 - `/proc` readers (JIT's RWX self-check, memory diagnostics) return no data.
 - Fonts beyond the preload budget, as above.
@@ -775,13 +779,17 @@ renderer gets its own 128 keys.
    off), Linux and macOS. Renderer mode in the same binary, the codec, socket
    framing, frame shared memory, remote `ContentHandle`, remote `WindowHost`,
    downloads in the browser, cookie broker, crash → crash page, per-tab
-   processes then site-keyed reuse with swaps. Network in the renderer.
+   processes then site-keyed reuse with swaps. *Done (2026-12-10).*
 2. **Sandbox and brokers**, Linux and macOS: seccomp-bpf + Landlock,
-   Seatbelt; network, storage and downloads through the browser; tests that
-   a sandboxed renderer cannot open a file or a socket.
+   Seatbelt; network, cookies, storage, files and downloads through the
+   browser with the strict site policy; video pictures and audio carried to the
+   browser; tests that a sandboxed renderer cannot open a file or a socket.
+   *Done (2026-12-10); Linux validated in GitHub CI only (ubuntu-24.04
+   runners), macOS on an Apple M5.*
 3. **Android**: isolated-process renderer services, memory policy.
 4. **Windows**: named pipes, restricted token, job object, AppContainer.
-5. **Out-of-process iframes.**
+5. **Out-of-process iframes** (removes the credential and storage loss of
+   cross-site iframes described in the strict policy).
 6. **Default on**, after measurements on all platforms, then drop the README
    security notice to what is still true.
 
