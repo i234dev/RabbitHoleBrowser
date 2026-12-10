@@ -445,8 +445,18 @@ mod tests {
     fn dead_peer_gives_error_not_signal() {
         let (a, b) = Channel::pair().unwrap();
         drop(b);
-        let r = (0..10).map(|_| a.send(1, b"hello", &[])).find(|r| r.is_err());
-        assert!(r.is_some());
+        // A process forked by a parallel test can briefly hold a copy of the
+        // peer's descriptor (until its exec closes it), so the peer is not
+        // gone at once: keep sending until the error shows.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut failed = false;
+        while !failed && std::time::Instant::now() < deadline {
+            failed = a.send(1, b"hello", &[]).is_err();
+            if !failed {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(failed);
     }
 
     #[test]
