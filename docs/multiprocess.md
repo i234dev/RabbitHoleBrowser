@@ -347,16 +347,43 @@ viewport above and below, `OVERSCAN` in `worker.rs`): about 7.7 MB at
 1200×800, 30 MB at 2560×1440 ×2. Copying that through a socket at 60 Hz is not
 acceptable, so pixels go through shared memory:
 
-- The renderer allocates frame buffers as anonymous shared memory
-  (`memfd_create` on Linux; `shm_open` + immediate `shm_unlink` on macOS;
-  `ashmem`/`ASharedMemory` on Android; a pagefile-backed section on Windows),
-  sends the descriptor once per buffer with `SCM_RIGHTS`, and from then on only
-  a buffer id with each frame.
-- The browser maps each buffer read-only. The `Frame` the UI gets has its
-  canvas backed by the mapping (zero copy). When the UI drops the frame, the
-  browser sends `Release(buffer)` and the renderer may paint into it again.
-  The renderer keeps a small pool per tab (normally 2, at most 3 buffers;
-  resized buffers are replaced).
+- The BROWSER creates every buffer it reads (anonymous shared memory:
+  `memfd_create` on Linux; `shm_open` + immediate `shm_unlink` on macOS;
+  `ashmem`/`ASharedMemory` on Android; a pagefile-backed section on Windows).
+  The renderer asks with `AllocBuffer { kind, len }` (one round trip, answered
+  on the browser's reader thread) and the browser answers `Granted` with the
+  descriptor (`SCM_RIGHTS`) and a buffer id; the renderer maps it read-write
+  and from then on sends only the id with each frame. The browser keeps its own
+  read-only mapping.
+- Why the browser creates them: an object the renderer sized could be shrunk
+  by the renderer after the browser checked it, and the browser's next read of
+  its mapping would raise SIGBUS and kill the whole browser. The browser sizes
+  the object before sending it. Linux: it also seals it (`F_SEAL_SHRINK |
+  F_SEAL_GROW | F_SEAL_SEAL`), so the renderer's `ftruncate` fails with EPERM.
+  macOS has no seals, but a POSIX shm object can be sized only once: every
+  later `ftruncate` (smaller, larger or equal, on any duplicate of the
+  descriptor) fails with EINVAL (measured on macOS 27.2.1, Apple M5; the test
+  `the_peer_cannot_resize_a_granted_buffer` repeats it, and
+  `a_renderer_that_tries_to_resize_its_buffers_fails_and_the_browser_keeps_compositing`
+  does it from a real sandboxed renderer). The macOS defense therefore rests on
+  that kernel behavior, not on a documented guarantee.
+- A `Frame` names a buffer by id. The browser accepts only an id it granted to
+  that very tab (ids are unique across the browser) and a length within the
+  buffer; an unknown, freed or other tab's id, a longer length, a descriptor
+  on the message, a request with a bad size or kind, or more than four frame
+  buffers for a tab is a protocol violation (the process is dropped). Bounds:
+  a frame buffer is at most 256 MiB, all frame buffers of one process together
+  at most 768 MiB (above that the request is refused and the renderer paints
+  that frame inline), video as below.
+- The `Frame` the UI gets has its canvas backed by the browser's mapping (zero
+  copy). When the UI drops the frame, the browser sends `Release(buffer)` and
+  the renderer may paint into it again. The renderer keeps a small pool per tab
+  (normally 2, at most 3 buffers; a frame of another size replaces the free
+  buffers and tells the browser with `FreeBuffer`). A pool that already holds
+  fitting buffers needs no round trip: the steady state is unchanged; a first
+  frame, a resize or a third buffer costs one round trip (see the measurements
+  below). With no buffer free, refused or unanswered (5 s) the renderer paints
+  the frame inline as before.
 - Layer bands (`PageLayer`, `crates/layout/src/paint.rs`) are usually small
   and go inline in milestone 1; they move to the same pool if measurements
   show it matters.
@@ -385,18 +412,22 @@ unchanged) or `Remote` (the latest picture of a stream a renderer sent).
 - The renderer keeps the layer of the last frame of each tab alive (that
   keeps the decoder's wake-up registered) and a pump thread per tab: on every
   new decoded picture it copies `pic.rgba` into a shared buffer of a pool of
-  at most three per stream and sends `VideoPicture { tab, epoch, stream,
-  buffer, buffer_len, width, height, seq }` (the descriptor is attached the
-  first time a buffer is used). No free buffer means the picture is skipped;
+  at most three per stream (created by the browser on request, like frame
+  buffers: `AllocBuffer` with kind video) and sends `VideoPicture { tab, epoch,
+  stream, buffer, buffer_len, width, height, seq }`. No free buffer means the
+  picture is skipped;
   a `VideoRelease` nudges the pump to send the latest one. All video buffers
   of a renderer together stay under 192 MiB.
-- The browser maps each buffer read-only, keeps the latest picture of the
-  stream (zero copy; the compositor reads the mapping) and sends
+- The browser keeps its read-only mapping of each buffer it granted and the
+  latest picture of the stream (zero copy; the compositor reads the mapping) and sends
   `VideoRelease { tab, epoch, stream, buffer }` when the picture is replaced
   and no frame is compositing it. A `VideoPicture` triggers the same redraw
   (`VideoReady`) that thread mode uses, coalesced until the UI presents. Bounds
-  in the browser: at most 4 streams per tab, 6 mapped buffers per stream and
-  384 MiB mapped per renderer process; more is a protocol violation.
+  in the browser: at most 4 streams per tab, 6 buffers per stream, a buffer of
+  at most 128 MiB and 384 MiB per renderer process (above that a request is
+  refused and the picture skipped); a picture in a buffer the stream was not
+  granted, longer than its buffer, or a request beyond the first bounds is a
+  protocol violation.
 - `Frame.raster_timing` is still dropped across processes.
 
 **Audio.** The mixer thread of a process is the one that talks to the device
@@ -501,7 +532,7 @@ The browser never blocks on a renderer.
 | WebSocket, EventSource | renderer | browser, brokered as streams |
 | WebRTC (UDP) | renderer | not available in a sandboxed renderer until brokered |
 | Audio output | renderer (own mixer) | the renderer's mixer sends PCM to the browser, which owns the device (one output per renderer) |
-| Fonts | renderer scans system fonts at start | scanned and files opened before entering the sandbox; data read on demand through the open descriptors |
+| Fonts | renderer scans system fonts at start | the browser scans once and sends the catalog (faces and file indices, no paths) after `Hello`; a face's file arrives as a read-only descriptor the first time it is needed (`FontOpen`) |
 | Time zone data, `/dev/urandom` | lazily on use | preloaded before entering the sandbox (`getrandom` syscall afterwards) |
 
 ### Network broker (milestone 2)
@@ -720,19 +751,25 @@ Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
 
 **Warm-up** (everything that later needs the file system, done before entering):
 
-- System fonts: `rabbithole_gfx::preload_system_fonts()` scans the font
-  directories (headers only, as before) and opens the font files, keeping the
-  descriptors; a descriptor opened before the sandbox keeps working inside it
-  (`pread`), so face data is still read on demand, only for the faces pages
-  use, and every tab's `load_system_fonts` uses the scan and these files and
-  never opens a path. Files of the generic and script-fallback families come
-  first; at most `RH_FONT_PRELOAD_FILES` (default 96) files are kept, because
-  descriptors are limited (256 by default on macOS). Faces of other files are
-  unavailable in a sandboxed renderer and pages fall back to the bundled
-  fonts. Without the preload (thread mode) fonts load lazily from disk as
-  before. (A first version read the font data into memory instead: renderer
-  RSS rose from about 80 MB to 334 MB and the first frame took 2-3 times
-  longer, so it was dropped.)
+- System fonts: the browser scans the font directories once (headers only,
+  `fonts.rs`) and sends each renderer the catalog right after `Hello`
+  (`FontCatalog`: family, face name, weight, style, face index and the index
+  of the file; no path). The renderer scans nothing. When a face's data is
+  first needed the font loader's thread (a tab's content thread) asks the
+  browser `FontOpen { file }` and blocks for the answer (a call like the
+  others; the browser answers on its reader thread and never waits for a
+  renderer). The browser looks the index up in its own catalog (anything
+  outside it gets no descriptor: the renderer never names a path), opens the
+  file read-only (`O_RDONLY | O_CLOEXEC`; regular files up to 512 MiB only) and
+  sends the descriptor with `SCM_RIGHTS`. The renderer reads the face with
+  `pread` and keeps at most 64 files open (least recently used closed,
+  reopened on demand). Every file in the catalog is available, replacing the
+  old budget of 96 preloaded files (`RH_FONT_PRELOAD_FILES` is gone); the
+  generic families are not preloaded, so the first paint of a page costs one
+  round trip per font file it uses. Without the catalog (the browser's first
+  tab had system fonts off) a sandboxed renderer has no system fonts and pages
+  use the bundled ones. Thread mode (no `RH_MULTIPROCESS`) scans and reads
+  lazily from disk as before.
 - Time zones: `rabbithole_js::builtins::intl::preload_time_zones()` loads the
   local zone (`TZ`, `/etc/localtime`) and the zone name table. A zone looked up
   by name later (`timeZone: "Asia/Tokyo"`) reads its zoneinfo file on demand and
@@ -741,9 +778,9 @@ Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
 - Randomness: `scripting::fill_random` uses `rabbithole_sandbox::random_bytes`
   (`getrandom` / `getentropy`) and only falls back to `/dev/urandom` when that
   fails.
-- The IPC socket, the frame shared-memory buffers (created after the sandbox
-  with `memfd_create` / `shm_open`, both allowed) and the broker channels need
-  nothing else.
+- The IPC socket, the shared-memory buffers (created by the browser and mapped
+  from descriptors it sends; the renderer no longer creates shared memory) and
+  the broker channels need nothing else.
 
 **Fails gracefully inside the sandbox** (no crash, feature unavailable):
 
@@ -761,7 +798,7 @@ Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
   sandbox on both platforms.
 - WebRTC (UDP) and any other direct socket: refused; not brokered yet.
 - `/proc` readers (JIT's RWX self-check, memory diagnostics) return no data.
-- Fonts beyond the preload budget, as above.
+- Without a font catalog (system fonts off in the first tab of the process), system fonts, as above.
 
 **H.264 and the Seatbelt profile (macOS, measured 2026-12-10).** Decoding H.264
 through VideoToolbox in a sandboxed renderer needs, on top of the profile

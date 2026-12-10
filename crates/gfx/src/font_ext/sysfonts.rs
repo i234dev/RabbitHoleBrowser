@@ -49,10 +49,23 @@ pub fn font_directories() -> Vec<PathBuf> {
     dirs
 }
 
+/// A catalog installed by a process that cannot scan (see
+/// [`crate::install_system_font_catalog`]); it replaces the scan.
+static INSTALLED: std::sync::OnceLock<Vec<SystemFace>> = std::sync::OnceLock::new();
+
+/// Make `faces` the result of [`scan_system_fonts`] from now on. False when a
+/// catalog is already installed.
+pub fn install_catalog(faces: Vec<SystemFace>) -> bool {
+    INSTALLED.set(faces).is_ok()
+}
+
 /// Scan all platform directories. The result is cached for the process
 /// (every thread with its own font context, e.g. one per browser tab,
 /// reuses the first scan).
 pub fn scan_system_fonts() -> Vec<SystemFace> {
+    if let Some(installed) = INSTALLED.get() {
+        return installed.clone();
+    }
     static SCAN: std::sync::OnceLock<Vec<SystemFace>> = std::sync::OnceLock::new();
     SCAN.get_or_init(|| {
         let mut out = Vec::new();

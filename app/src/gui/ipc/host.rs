@@ -44,7 +44,8 @@ use super::codec::{decode_frame_with, video_size_ok, VideoInfo, MAX_VIDEO_BYTES}
 use super::media::{open_audio, AudioStream, VideoStreams};
 use super::policy::{self, Scope};
 use super::sites;
-use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK, NET_WINDOW};
+use super::fonts;
+use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, BUFFER_FRAME, BUFFER_VIDEO, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK, NET_WINDOW};
 use super::shm::SharedBuffer;
 use super::transport::{Channel, Message};
 use super::wire::{from_bytes, to_bytes, Decode, Reader, WireError};
@@ -56,8 +57,26 @@ mod nav;
 
 /// After this long a renderer that has not exited is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
-/// Mapped frame buffers kept per tab (the renderer rotates at most three).
-const MAX_MAPPED: usize = 8;
+/// Frame buffers granted to one tab at once (the renderer rotates at most
+/// three; a fourth is a protocol violation).
+const MAX_MAPPED: usize = 4;
+/// Largest frame buffer granted (256 MiB: 8192 x 8192 pixels).
+const MAX_FRAME_BUFFER: usize = 256 * 1024 * 1024;
+/// Frame buffers granted to one renderer process, all tabs together; more is
+/// refused (the renderer sends the frame inline).
+const MAX_FRAME_PROCESS_BYTES: usize = 768 * 1024 * 1024;
+/// Buffer ids are unique across the whole browser, so an id the renderer was
+/// not given never names a buffer of another tab by accident.
+static NEXT_BUFFER_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn next_buffer_id() -> u32 {
+    loop {
+        let id = NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 /// Requests, WebSockets and file reads running at once for one renderer.
 const MAX_STREAMS: usize = 128;
 /// Media URLs remembered per process for ORB (later ranges of an allowed first one).
@@ -197,7 +216,8 @@ struct TabEntry {
     next_download_id: Arc<AtomicU64>,
     settings: Mutex<ContentSettings>,
     busy: Arc<AtomicU64>,
-    /// Mapped buffers by id, most recently used last.
+    /// Frame buffers the browser created for this tab (read-only mappings),
+    /// by id, until the renderer frees them.
     buffers: Mutex<Vec<(u32, Arc<SharedBuffer>)>>,
     /// The video streams the renderer sends pictures for.
     videos: VideoStreams,
@@ -710,6 +730,10 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         filter_lists: host.and_then(|h| h.lists_dir.as_deref()).map(rabbithole_engine::net::blocker::user_list_overrides).unwrap_or_default(),
         private: host.is_some_and(|h| h.private),
     });
+    // The font catalog (one scan in the browser, shared by every renderer).
+    if config.system_fonts {
+        let _ = process.out.send(Some(fonts::catalog_message()));
+    }
     let spawn = |name: String, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name).spawn(f).map(|_| ());
     let started = (|| {
         spawn(format!("rabbithole-ipc-write-{pid}"), Box::new(move || writer_loop(channel, out_rx)))?;
@@ -885,7 +909,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
         return false;
     }
     let Ok(decoded) = from_bytes::<ToBrowser>(&message.payload) else { return false };
-    let mut fds = message.fds;
+    let fds = message.fds;
     match decoded {
         ToBrowser::FromTab { tab, epoch, msg } => {
             if !fds.is_empty() {
@@ -913,33 +937,20 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             }
         }
         ToBrowser::Frame { tab, epoch, buffer, buffer_len, meta } => {
-            if fds.len() > 1 {
+            if !fds.is_empty() {
                 return false;
             }
             let Some(entry) = process.entry(tab, epoch) else { return true };
             let Ok(len) = usize::try_from(buffer_len) else { return false };
-            let mapped = match fds.pop() {
-                Some(fd) => match SharedBuffer::map_readonly(fd, len) {
-                    Ok(buf) => {
-                        let buf = Arc::new(buf);
-                        let mut buffers = lock(&entry.buffers);
-                        buffers.retain(|(id, _)| *id != buffer);
-                        buffers.push((buffer, buf.clone()));
-                        if buffers.len() > MAX_MAPPED {
-                            buffers.remove(0);
-                        }
-                        buf
-                    }
-                    Err(_) => return false,
-                },
-                None => {
-                    let mut buffers = lock(&entry.buffers);
-                    let Some(at) = buffers.iter().position(|(id, _)| *id == buffer) else { return true };
-                    let item = buffers.remove(at);
-                    buffers.push(item.clone());
-                    item.1
-                }
+            // Only a buffer the browser granted to this very tab: another
+            // tab's id, a freed one and an invented one are all violations.
+            let mapped = match lock(&entry.buffers).iter().find(|(id, _)| *id == buffer) {
+                Some((_, buf)) => buf.clone(),
+                None => return false,
             };
+            if len > mapped.len() {
+                return false;
+            }
             let out = process.out.clone();
             let lease = Arc::new(Lease {
                 buf: mapped,
@@ -967,7 +978,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             }
         }
         ToBrowser::VideoPicture { tab, epoch, stream, buffer, buffer_len, width, height, seq: _ } => {
-            if fds.len() > 1 {
+            if !fds.is_empty() {
                 return false;
             }
             let Some(entry) = process.entry(tab, epoch) else { return true };
@@ -980,11 +991,37 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             let release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = out.send(Some(to_bytes(&ToRenderer::VideoRelease { tab, epoch, stream, buffer })));
             });
-            match rx.receive(&process.video_bytes, fds.pop(), buffer, len, (width, height), release) {
+            match rx.receive(buffer, len, (width, height), release) {
                 Ok(true) => (entry.sink)(tab, epoch, FromContent::VideoReady),
                 Ok(false) => {}
                 Err(()) => return false,
             }
+        }
+        ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len } => {
+            if !fds.is_empty() {
+                return false;
+            }
+            let Ok(len) = usize::try_from(len) else { return false };
+            return grant_buffer(process, id, tab, epoch, kind, stream, len);
+        }
+        ToBrowser::FreeBuffer { tab, epoch, kind, stream, buffer } => {
+            if !fds.is_empty() {
+                return false;
+            }
+            let Some(entry) = process.entry(tab, epoch) else { return true };
+            match kind {
+                BUFFER_FRAME => lock(&entry.buffers).retain(|(id, _)| *id != buffer),
+                BUFFER_VIDEO => entry.videos.free(stream, buffer),
+                _ => return false,
+            }
+        }
+        ToBrowser::FontOpen { id, file } => {
+            if !fds.is_empty() {
+                return false;
+            }
+            // `file` indexes the catalog the browser sent; anything else gets
+            // no descriptor. The renderer never names a path.
+            send_granted(process, id, 0, fonts::open(file));
         }
         ToBrowser::AudioData { stream, samples } => {
             let current = lock(&process.audio).clone();
@@ -1100,6 +1137,70 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
         }
     }
     true
+}
+
+/// Answers `AllocBuffer` / `FontOpen` `id`: the descriptor is attached when
+/// granted. Sent from the reader thread (not through the writer queue, which
+/// carries no descriptors); the channel serializes concurrent senders.
+fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<std::os::fd::OwnedFd>) {
+    use std::os::fd::AsFd;
+    let payload = to_bytes(&ToRenderer::Granted { id, buffer: if fd.is_some() { buffer } else { 0 } });
+    let fds: Vec<_> = fd.iter().map(|fd| fd.as_fd()).collect();
+    // A dead renderer is noticed by the reader.
+    let _ = process.channel.send(KIND_TO_RENDERER, &payload, &fds);
+}
+
+/// `AllocBuffer`: create the buffer here (the browser sizes and seals it),
+/// keep a read-only mapping and hand the renderer the descriptor. False: a
+/// protocol violation (bad kind or size, more buffers than the renderer's
+/// pools hold); an exhausted byte quota or a vanished tab is a refusal (the
+/// renderer paints inline).
+fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> bool {
+    let Some(entry) = process.entry(tab, epoch) else {
+        send_granted(process, id, 0, None);
+        return true;
+    };
+    match kind {
+        BUFFER_FRAME => {
+            if len == 0 || len % 4 != 0 || len > MAX_FRAME_BUFFER {
+                return false;
+            }
+            if lock(&entry.buffers).len() >= MAX_MAPPED {
+                return false;
+            }
+            let entries: Vec<_> = lock(&process.tabs).values().cloned().collect();
+            let held: usize = entries.iter().map(|e| lock(&e.buffers).iter().map(|(_, b)| b.len()).sum::<usize>()).sum();
+            if held.saturating_add(len) > MAX_FRAME_PROCESS_BYTES {
+                send_granted(process, id, 0, None);
+                return true;
+            }
+            let granted = SharedBuffer::create_for_peer(len).ok().and_then(|buf| {
+                let fd = buf.fd().try_clone_to_owned().ok()?;
+                Some((buf, fd))
+            });
+            match granted {
+                Some((buf, fd)) => {
+                    let buffer = next_buffer_id();
+                    lock(&entry.buffers).push((buffer, Arc::new(buf)));
+                    send_granted(process, id, buffer, Some(fd));
+                }
+                None => send_granted(process, id, 0, None),
+            }
+            true
+        }
+        BUFFER_VIDEO => match entry.videos.get_or_create(stream).grant(&process.video_bytes, len) {
+            Ok(Some((buffer, fd))) => {
+                send_granted(process, id, buffer, Some(fd));
+                true
+            }
+            Ok(None) => {
+                send_granted(process, id, 0, None);
+                true
+            }
+            Err(()) => false,
+        },
+        _ => false,
+    }
 }
 
 /// Is every number of the frame usable? (The renderer is not trusted.)
@@ -3111,6 +3212,359 @@ pub(crate) mod tests {
         assert_eq!(report_of(pid_of(&handle), "file_open"), "ok", "the control: without the sandbox the file opens");
         assert_eq!(report_of(pid_of(&handle), "read_dir"), "ok");
         exercise_page(&handle, &rx, rig.port, &local, &jar);
+    }
+
+    // ----------------------------------------- shared memory and system fonts
+
+    /// A tab entry in a rig's process, as `start` would make it.
+    fn add_tab(process: &Arc<Process>, tab: u64, epoch: u64) -> Arc<TabEntry> {
+        let (sink, _rx) = sink();
+        let entry = Arc::new(TabEntry {
+            sink,
+            binding: None,
+            host: None,
+            loader: Mutex::new(Loader::new()),
+            next_download_id: Arc::new(AtomicU64::new(1)),
+            settings: Mutex::new(ContentSettings::new(true, true, false)),
+            busy: Arc::new(AtomicU64::new(0)),
+            buffers: Mutex::new(Vec::new()),
+            videos: VideoStreams::default(),
+            crashed: AtomicBool::new(false),
+            nav: Mutex::default(),
+            top: Mutex::new(None),
+            blocked: Arc::new(AtomicU64::new(0)),
+            blocked_base: AtomicU64::new(0),
+            last_state: Mutex::new(PageState::default()),
+        });
+        lock(&process.tabs).insert((tab, epoch), entry.clone());
+        entry
+    }
+
+    /// The renderer end of a rig, which also reads descriptors.
+    struct Peer {
+        end: Arc<Channel>,
+    }
+
+    impl Peer {
+        fn send(&self, msg: &ToBrowser) {
+            self.end.send(KIND_TO_BROWSER, &to_bytes(msg), &[]).unwrap();
+        }
+
+        fn recv(&self) -> Option<(ToRenderer, Vec<std::os::fd::OwnedFd>)> {
+            let m = self.end.recv().ok()??;
+            Some((decode(&m.payload).ok()?, m.fds))
+        }
+
+        /// `AllocBuffer`; None when refused or the browser dropped the process.
+        fn alloc(&self, id: u64, tab: u64, kind: u8, stream: u32, len: u64) -> Option<(u32, std::os::fd::OwnedFd)> {
+            self.send(&ToBrowser::AllocBuffer { id, tab, epoch: 1, kind, stream, len });
+            let (msg, mut fds) = self.recv()?;
+            match msg {
+                ToRenderer::Granted { id: got, buffer } if got == id => fds.pop().map(|fd| (buffer, fd)),
+                _ => None,
+            }
+        }
+    }
+
+    /// Did the browser drop the process (a protocol violation)?
+    fn dropped(process: &Process) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if process.closing.load(Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn frame_message(tab: u64, buffer: u32, len: u64) -> ToBrowser {
+        ToBrowser::Frame { tab, epoch: 1, buffer, buffer_len: len, meta: Vec::new() }
+    }
+
+    fn rig_with_tabs(tabs: &[u64]) -> (Arc<Process>, Peer, Vec<Arc<TabEntry>>) {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["https://a.test"], false, &cfg);
+        let entries = tabs.iter().map(|t| add_tab(&process, *t, 1)).collect();
+        (process, Peer { end }, entries)
+    }
+
+    #[test]
+    fn the_browser_creates_the_buffers_and_the_renderer_cannot_resize_them() {
+        let (process, peer, entries) = rig_with_tabs(&[1]);
+        let len = 4 * 4096;
+        let (id, fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, len as u64).expect("granted");
+        assert_ne!(id, 0);
+        let mut buf = SharedBuffer::map_readwrite(fd, len).unwrap();
+        // (A resize to the same size is a no-op that Linux accepts.)
+        for size in [0, 4096, len - 4, len + 4096] {
+            // SAFETY: valid descriptor of the granted buffer.
+            let r = unsafe { libc::ftruncate(std::os::fd::AsRawFd::as_raw_fd(&buf.fd()), size as libc::off_t) };
+            assert_ne!(r, 0, "resizing to {size} must fail");
+        }
+        // The browser's read-only mapping is intact and sees the renderer's writes.
+        buf.as_mut_slice_u32()[len / 4 - 1] = 7;
+        let mapped = lock(&entries[0].buffers)[0].1.clone();
+        assert_eq!((mapped.len(), mapped.is_writable(), mapped.as_slice_u32()[len / 4 - 1]), (len, false, 7));
+        // Freeing drops the browser's reference.
+        peer.send(&ToBrowser::FreeBuffer { tab: 1, epoch: 1, kind: BUFFER_FRAME, stream: 0, buffer: id });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&entries[0].buffers).is_empty() {
+            assert!(Instant::now() < deadline, "the buffer was freed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process.closing.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn buffer_requests_are_bounded_and_a_vanished_tab_is_a_refusal() {
+        // A gone tab: refused, not a violation.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        assert!(peer.alloc(1, 99, BUFFER_FRAME, 0, 4096).is_none());
+        assert!(peer.alloc(2, 1, BUFFER_FRAME, 0, 4096).is_some(), "the process lives on");
+        assert!(!process.closing.load(Ordering::SeqCst));
+        // MAX_MAPPED buffers are granted to a tab (one already was), the next is a violation.
+        for i in 1..MAX_MAPPED {
+            assert!(peer.alloc(10 + i as u64, 1, BUFFER_FRAME, 0, 4096).is_some());
+        }
+        let _ = peer.alloc(4, 1, BUFFER_FRAME, 0, 4096);
+        assert!(dropped(&process), "more buffers than a renderer's pool holds");
+        let cases: [(&str, u8, u64); 6] = [
+            ("empty", BUFFER_FRAME, 0),
+            ("not whole pixels", BUFFER_FRAME, 6),
+            ("above the frame limit", BUFFER_FRAME, (MAX_FRAME_BUFFER + 4) as u64),
+            ("unknown kind", 7, 4096),
+            ("video above the picture limit", BUFFER_VIDEO, (MAX_VIDEO_BYTES + 4) as u64),
+            ("video not whole pixels", BUFFER_VIDEO, 6),
+        ];
+        for (name, kind, len) in cases {
+            let (process, peer, _e) = rig_with_tabs(&[1]);
+            let _ = peer.alloc(1, 1, kind, 1, len);
+            assert!(dropped(&process), "{name}");
+        }
+        // A stream holds at most six picture buffers.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        for i in 0..6 {
+            assert!(peer.alloc(i + 1, 1, BUFFER_VIDEO, 1, 4096).is_some());
+        }
+        let _ = peer.alloc(9, 1, BUFFER_VIDEO, 1, 4096);
+        assert!(dropped(&process));
+    }
+
+    #[test]
+    fn frames_may_only_use_buffers_granted_to_their_tab() {
+        // Control: a granted buffer within its length is accepted (a frame
+        // that does not decode is dropped and its buffer given back).
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 8192).unwrap();
+        peer.send(&frame_message(1, id, 8192));
+        match peer.recv() {
+            Some((ToRenderer::Release { tab: 1, buffer, .. }, _)) => assert_eq!(buffer, id),
+            other => panic!("expected the buffer back, got {other:?}"),
+        }
+        assert!(!process.closing.load(Ordering::SeqCst));
+
+        // A buffer id the renderer was never given.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        peer.send(&frame_message(1, 777, 16));
+        assert!(dropped(&process), "unknown id");
+        // A length beyond the buffer.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 4096).unwrap();
+        peer.send(&frame_message(1, id, 8192));
+        assert!(dropped(&process), "length above the buffer");
+        // A buffer granted to another tab.
+        let (process, peer, _e) = rig_with_tabs(&[1, 2]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 4096).unwrap();
+        peer.send(&frame_message(2, id, 4096));
+        assert!(dropped(&process), "another tab's buffer");
+        // A buffer the renderer freed.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 4096).unwrap();
+        peer.send(&ToBrowser::FreeBuffer { tab: 1, epoch: 1, kind: BUFFER_FRAME, stream: 0, buffer: id });
+        peer.send(&frame_message(1, id, 4096));
+        assert!(dropped(&process), "freed id");
+        // A descriptor on a frame (they are never sent that way any more).
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 4096).unwrap();
+        peer.end.send(KIND_TO_BROWSER, &to_bytes(&frame_message(1, id, 4096)), &[std::os::fd::AsFd::as_fd(&fd)]).unwrap();
+        assert!(dropped(&process), "descriptor attached");
+    }
+
+    #[test]
+    fn video_pictures_may_only_use_buffers_granted_to_their_stream() {
+        let picture = |stream: u32, buffer: u32, len: u64| ToBrowser::VideoPicture { tab: 1, epoch: 1, stream, buffer, buffer_len: len, width: 32, height: 32, seq: 1 };
+        let (process, peer, entries) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_VIDEO, 5, 4096).unwrap();
+        peer.send(&picture(5, id, 4096));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entries[0].videos.pictures() == 0 {
+            assert!(Instant::now() < deadline, "the picture was accepted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process.closing.load(Ordering::SeqCst));
+        // Another stream's buffer.
+        peer.send(&picture(6, id, 4096));
+        assert!(dropped(&process), "buffer of another stream");
+        // An invented id, and a length beyond the buffer.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        peer.send(&picture(5, 1234, 4096));
+        assert!(dropped(&process), "unknown id");
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_VIDEO, 5, 4096).unwrap();
+        peer.send(&picture(5, id, 8192));
+        assert!(dropped(&process), "length above the buffer");
+        // A buffer too small for the announced picture.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_VIDEO, 5, 1024).unwrap();
+        peer.send(&picture(5, id, 1024));
+        assert!(dropped(&process), "picture larger than its buffer");
+    }
+
+    #[test]
+    fn font_open_answers_only_for_catalog_files_with_a_read_only_descriptor() {
+        let (process, peer, _e) = rig_with_tabs(&[]);
+        peer.send(&ToBrowser::FontOpen { id: 1, file: u32::MAX });
+        match peer.recv() {
+            Some((ToRenderer::Granted { id: 1, buffer: 0 }, fds)) => assert!(fds.is_empty(), "no descriptor for an index outside the catalog"),
+            other => panic!("{other:?}"),
+        }
+        let count = fonts::file_count();
+        peer.send(&ToBrowser::FontOpen { id: 2, file: count as u32 });
+        assert!(matches!(peer.recv(), Some((ToRenderer::Granted { id: 2, buffer: 0 }, fds)) if fds.is_empty()));
+        if count > 0 {
+            peer.send(&ToBrowser::FontOpen { id: 3, file: 0 });
+            let Some((ToRenderer::Granted { id: 3, .. }, mut fds)) = peer.recv() else { panic!("no answer") };
+            let mut file = std::fs::File::from(fds.pop().expect("a descriptor"));
+            let mut head = [0u8; 4];
+            file.read_exact(&mut head).expect("readable");
+            assert!(file.write_all(b"x").is_err(), "the descriptor is read-only");
+        }
+        assert!(!process.closing.load(Ordering::SeqCst));
+        // A descriptor sent with the request is a violation.
+        let (process, peer, _e) = rig_with_tabs(&[]);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.end.send(KIND_TO_BROWSER, &to_bytes(&ToBrowser::FontOpen { id: 1, file: 0 }), &[std::os::fd::AsFd::as_fd(&a)]).unwrap();
+        assert!(dropped(&process));
+    }
+
+    /// A tab whose renderer misbehaves as `mode` says (see `renderer::attack`).
+    fn hostile_tab(t: &TestHost, mode: &str, tab: u64, site: &str) -> (ContentHandle, Received) {
+        let _env = ChildEnv::set(&[("RH_TEST_SHM_ATTACK", mode)]);
+        t.spawn(tab, 1, Some(site))
+    }
+
+    const BLUE_PAGE: &str = "<!doctype html><body style=\"margin:0;background:#0000ff\">x</body>";
+
+    fn is_blue(m: &FromContent) -> bool {
+        let blue = Color::rgb(0, 0, 255).to_u32();
+        matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&blue))
+    }
+
+    #[test]
+    fn a_renderer_that_tries_to_resize_its_buffers_fails_and_the_browser_keeps_compositing() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = hostile_tab(&t, "truncate", 1, A);
+        load(&handle, BLUE_PAGE);
+        assert!(until(&rx, 30, is_blue).is_some(), "the frame was composited from the shared buffer");
+        let pid = pid_of(&handle);
+        let granted: usize = report_of(pid, "granted_len").parse().unwrap();
+        assert!(granted >= 320 * 240 * 4);
+        // ("same" is a no-op that Linux accepts.)
+        for size in ["0", "4096", "minus4", "plus"] {
+            let result = report_of(pid, &format!("trunc{size}"));
+            assert!(result.starts_with("err:"), "ftruncate({size}) must fail in the renderer, got {result}");
+        }
+        // The tab keeps working: more frames, from the same (or new) buffers.
+        let green = Color::rgb(0, 255, 0).to_u32();
+        load(&handle, "<!doctype html><body style=\"margin:0;background:#00ff00\">y</body>");
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&green))).is_some());
+        assert_eq!(eval(&handle, &rx, "1+1"), "2");
+    }
+
+    /// The renderer announces a bad buffer: its process is dropped (its tab
+    /// shows the crash page), another site's process is untouched.
+    fn hostile_frame_drops_the_process(mode: &str) {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = hostile_tab(&t, mode, 1, A);
+        let (other, other_rx) = t.spawn(2, 1, Some(B));
+        load(&handle, BLUE_PAGE);
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Crashed(_))).is_some(), "{mode}: the tab crashed");
+        assert!(gone(pid_of(&handle), 10), "{mode}: the process is gone");
+        load(&other, BLUE_PAGE);
+        assert!(until(&other_rx, 30, is_blue).is_some(), "{mode}: the other process still renders");
+    }
+
+    #[test]
+    fn a_frame_in_an_unknown_buffer_drops_the_renderer() {
+        hostile_frame_drops_the_process("unknown_id");
+    }
+
+    #[test]
+    fn a_frame_longer_than_its_buffer_drops_the_renderer() {
+        hostile_frame_drops_the_process("huge_len");
+    }
+
+    #[test]
+    fn a_frame_in_another_tabs_buffer_drops_the_renderer() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (first, rx1) = hostile_tab(&t, "other_tab", 1, A);
+        load(&first, BLUE_PAGE);
+        assert!(until(&rx1, 30, is_blue).is_some(), "the first tab paints from its own buffer");
+        let (second, rx2) = t.spawn(2, 1, Some(A));
+        assert_eq!(pid_of(&first), pid_of(&second), "same site, same process");
+        load(&second, BLUE_PAGE);
+        assert!(until(&rx2, 30, |m| matches!(m, FromContent::Crashed(_))).is_some(), "the tab that used another's buffer crashed");
+        assert!(until(&rx1, 30, |m| matches!(m, FromContent::Crashed(_))).is_some(), "so did the process's other tab");
+        assert!(gone(pid_of(&first), 10));
+        let (third, rx3) = t.spawn(3, 1, Some(B));
+        load(&third, BLUE_PAGE);
+        assert!(until(&rx3, 30, is_blue).is_some(), "the browser is fine");
+    }
+
+    #[test]
+    fn a_sandboxed_renderer_loads_system_fonts_through_descriptors() {
+        let count = fonts::file_count();
+        if count == 0 {
+            eprintln!("no system fonts on this machine: nothing to load");
+            return;
+        }
+        let rig = SelfCheckRig::new("fonts");
+        let font = fonts::path_of(0).unwrap().display().to_string();
+        let mut env = rig.env();
+        env.push(("RH_RENDERER_FONTTEST", "1".into()));
+        env.push(("RH_RENDERER_SELFTEST_FONT", font));
+        // The base profile: without the VideoToolbox rules, which let a macOS
+        // renderer read /System/Library (where the system fonts live).
+        env.push(("RH_SANDBOX_VIDEOTOOLBOX", "0".into()));
+        let _env = ChildEnv::set(&env.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let mut cfg = config(view());
+        cfg.system_fonts = true;
+        let started = Instant::now();
+        let (handle, rx) = t.spawn_with(1, 1, Some(A), cfg);
+        let pid = pid_of(&handle);
+        assert!(!layers_of(&handle).is_empty(), "sandboxed");
+        let direct = report_of(pid, "font_open");
+        assert!(direct.starts_with("err:"), "a font path must not open directly in the sandbox, got {direct}");
+        let tried: usize = report_of(pid, "fonts_tried").parse().unwrap();
+        let failed: usize = report_of(pid, "fonts_failed").parse().unwrap();
+        let failed_names = report_of(pid, "fonts_failed_names");
+        let requests: usize = report_of(pid, "font_requests").parse().unwrap();
+        let max_open: usize = report_of(pid, "font_max_open").parse().unwrap();
+        eprintln!("FONTS catalog files={count}; renderer loaded a face of {}/{tried} families asking the browser for {requests} files (at most {max_open} open at once) in {:?}; not loaded: [{failed_names}]", tried - failed, started.elapsed());
+        // Control: what loads without the sandbox, straight from disk. A face
+        // the font code itself cannot parse fails there too.
+        let (control_tried, control_failed) = renderer::load_families();
+        assert_eq!(tried, control_tried);
+        for name in failed_names.split('|').filter(|n| !n.is_empty()) {
+            assert!(control_failed.iter().any(|c| c == name), "{name} loads without the sandbox but not through the descriptors");
+        }
+        assert!(tried > 0 && failed <= control_failed.len());
+        assert!(requests > 0 && max_open <= 64, "{requests} requests, {max_open} open");
+        // And pages still paint with the catalog installed.
+        load(&handle, BLUE_PAGE);
+        assert!(until(&rx, 30, is_blue).is_some());
     }
 
     // ------------------------------------------------------- video and audio
