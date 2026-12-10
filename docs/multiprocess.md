@@ -336,8 +336,9 @@ running, so two tabs in one renderer cannot deadlock each other):
   existing `RendererWindowHost` checks for the (tab, epoch) the connection
   owns. A renderer can only act for tabs the browser placed in it.
 - `document.cookie` get and set (milestone 1 cookie broker, below).
-- localStorage get/set/keys/estimate, IndexedDB and Cache Storage operations
-  (milestone 2).
+- localStorage load/set/clear and IndexedDB load/save/delete, per origin (see
+  [Brokers and the strict site policy](#brokers-and-the-strict-site-policy-implemented-rh_multiprocess1)).
+  Cache Storage stays in the renderer.
 - Sync XHR: in milestone 2 it is a normal brokered fetch whose caller waits.
 
 The browser never blocks on a renderer.
@@ -367,7 +368,8 @@ The browser never blocks on a renderer.
 | DOM, style, layout, paint, JS, wasm, JITs | renderer | renderer (sandboxed) |
 | Navigation and subresource fetches | renderer (own `Fetcher`, memory HTTP cache) | browser, brokered |
 | Cookies | browser, brokered (`CookieStore` trait in `crates/net`) | browser |
-| localStorage, IndexedDB, Cache Storage | renderer, in memory, seeded read-only from the profile; not persisted | browser, brokered per origin |
+| localStorage, IndexedDB | renderer, in memory, seeded read-only from the profile; not persisted (replaced by the broker below) | browser, brokered per origin (implemented, `RH_MULTIPROCESS=1`) |
+| Cache Storage | renderer, in memory | renderer, in memory (not brokered) |
 | HTTP disk cache | browser only (renderers use memory caches) | browser |
 | Ad blocker | renderer (loads the bundled and profile lists at start) | browser (network side); cosmetic filtering stays in the renderer |
 | Downloads, "Save as", Print to PDF | browser (renderer sends the request or the bytes) | browser |
@@ -403,6 +405,115 @@ itself) and EventSource are brokered the same way as streams. `file:` URLs
 are read by the browser and only for top-level `file:` documents the user
 opened. WebRTC data channels stay disabled in sandboxed renderers until UDP is
 brokered.
+
+### Brokers and the strict site policy (implemented, `RH_MULTIPROCESS=1`)
+
+In multiprocess mode the renderer does no network, cookie, file or storage-file
+access of its own. After `Hello` it calls `transport::forbid_direct_network()`,
+so a code path that bypasses the broker fails (a test connects from a real
+renderer and checks it is refused). Everything goes to the browser over the
+existing channel; the browser applies `app/src/gui/ipc/policy.rs` (pure
+functions, unit tested) to every request before running it.
+
+**Protocol** (`protocol.rs`, bounded decoding as everywhere):
+
+- Requests: `NetStart { id, req, cancellable, has_redirect_check }` (renderer),
+  then `NetHead { id, result }`, `NetData { id, chunk }` (at most 64 KiB), `NetEnd
+  { id, error }` (browser). Flow control: the browser keeps at most
+  `NET_WINDOW` (512 KiB) unacknowledged per stream and the renderer sends
+  `NetAck { id, bytes }` as its reader consumes, so the renderer's reader
+  thread never blocks and a stalled page stalls only its own stream.
+  `NetCancel { id }` (a dropped body or an abort) aborts the transfer.
+  Redirect checks (CSP): the browser sends `RedirectCheck { id, url }` before
+  each hop and waits at most 10 s for `RedirectCheckReply { id, allow }`; no
+  answer blocks the redirect. The renderer evaluates its own closure on its
+  reader thread.
+- Each `NetStart` runs on its own browser thread (never the reader thread),
+  with at most 128 streams, WebSockets and file reads at once per process;
+  the excess gets an error. The fetcher is the App's loader fetcher (cookie
+  jar, disk cache, blocker, `NetContext`) with the tracker setting and
+  `Accept-Language` of the tab's last `Settings`. Network events are
+  reported once, by the renderer.
+- WebSocket: `WsConnect { id, url, protocols, initiator }`, `WsOpen`, then raw
+  frame bytes both ways as `WsData` and `WsClose` (the renderer keeps the frame
+  protocol; reads are flow controlled with `NetAck`, writes go through a
+  bounded queue on a writer thread so the browser's reader never blocks on a
+  slow server).
+- `ReadFile { url }` (an RPC answered from a thread): `file:` only.
+- `localStorage` and IndexedDB: `LocalLoad`, `LocalSet`, `LocalClear`,
+  `IdbLoad`, `IdbSave`, `IdbDelete` against `FileStorageBroker::shared` over
+  the App's own `LocalStorage` and `IndexedDbRegistry` (private windows have
+  their own). `LocalSet`/`LocalClear` are not waited for; the channel keeps them
+  in order with later calls. The browser writes `localStorage` to the profile
+  500 ms after a change (no browser tab saves it any more). The renderer keeps
+  Cache Storage in memory.
+- Cookies: `document.cookie` get and set only. `CookieRequestHeader` and
+  `CookieStoreResponse` are not served (the network broker attaches and stores
+  cookies in the browser, and serving them would hand out `HttpOnly` cookies).
+- `Hello` carries no paths: only the newer user copies of the filter lists
+  (for cosmetic filtering, built on top of the bundled lists) and the private
+  flag.
+
+**Site policy.** A renderer process has a set of site keys (its own, plus those
+that joined because of `RH_RENDERER_LIMIT`). With the `site` process model:
+
+- Network (`NetStart`): `http:`/`https:` only (`file:`, `about:`, `data:`,
+  `rabbithole:` are refused). A navigation (`Document`, `Frame`, `IFrame`) to a
+  site of the process runs as asked, whatever the initiator (SameSite is
+  decided by the browser). Otherwise the initiator (or, without one, the
+  referer) decides: a site of the process runs as asked; a foreign site runs
+  *without credentials* (no cookie sent or stored, `cache: no-store`, a
+  script request's credentials mode becomes `omit`; the initiator stays, so
+  CORS and `Sec-Fetch-Site` evaluate it as the foreign site); no initiator (or
+  `about:blank`) is attributed to the process's first web site; a process
+  without a web site (`internal:`, `file://`, opaque) sends no credentials.
+- WebSocket: the same rule (a foreign initiator keeps its `Origin`, no cookies).
+- `document.cookie`: only for URLs of the process's sites; otherwise get returns
+  `""` and set is ignored. Cookie strings are capped at 16 KiB.
+- Storage: only origins whose site is the process's; otherwise loads are
+  empty and writes are ignored (the 5 MiB `localStorage` quota is checked again
+  in the browser; keys, values, IndexedDB names and snapshots are bounded).
+  An opaque origin has no storage.
+- `file:` reads: only in a `file://` process, files up to 32 MiB.
+- `document_changed` (a window's origin): refused unless the origin is opaque or
+  of the process's sites.
+- Bounds: URL 64 KiB, 128 headers (name 256 B, value 64 KiB, 256 KiB in total),
+  request body 32 MiB (one channel message), method 32 B, WebSocket message 1
+  MiB and 8 MiB queued, 32 subprotocols.
+- The first refusal of each kind in a process is logged with the renderer pid.
+- `RH_PROCESS_MODEL=per-tab` (a debugging mode) keeps the scheme checks and
+  the size bounds but has no site checks: a tab there may navigate anywhere.
+
+**What this does not give.**
+
+- Cross-site iframes (no OOPIF yet) render in their parent's process, so in
+  multiprocess mode they lose credentials and storage: their own subresource
+  requests have a foreign initiator (no cookies), their `document.cookie` is
+  empty and their `localStorage`/IndexedDB are empty and not saved. Embedded
+  logins and widgets that depend on third-party cookies or storage do not work
+  there until out-of-process iframes. The iframe *document* request itself
+  carries the parent as initiator, so it follows the normal SameSite rules.
+- In a process shared because of the process limit the sites are not isolated
+  from each other (one key set).
+- A compromised renderer can still read whatever its own site's documents,
+  cross-site iframes' pixels and DOM and anything an own-site request returns,
+  and can make requests as its own sites. It can spoof the initiator of a
+  navigation to one of its own sites (it can already read that site's
+  non-`HttpOnly` cookies).
+- A `file://` process can read any file the user can, up to 32 MiB: all local
+  files are one site. The sandbox, not the broker, is what limits other
+  processes' access to the disk.
+- `localStorage` writes by a hostile renderer are bounded per call and by the
+  per-origin quota, but there is no cap on the number of origins of its sites
+  or on the rate of calls. IndexedDB is bounded by the existing per-origin
+  limit.
+- Not carried over: the per-site "allow trackers" exception (the tracker
+  setting is the tab's global one; it applies to the page the request comes
+  from, from the browser's settings), the per-tab blocked-request counter in the
+  menu, WebRTC (UDP is not brokered), and `Fetcher::download` (still the
+  browser's own path). A `localStorage` change by one process is not
+  pushed to another process that already read that origin.
+- Requests are not rate limited beyond the stream cap.
 
 ## JIT policy per process
 

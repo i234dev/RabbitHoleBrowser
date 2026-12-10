@@ -31,6 +31,7 @@ use rabbithole_engine::net::{
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
     Request, RequestHeaderValue, RequestMode, Url,
 };
+use rabbithole_engine::net::{FetchError, Response, ResponseType};
 use rabbithole_engine::net::CookieContext;
 use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest};
 use rabbithole_engine::style::{Edges, Length};
@@ -103,6 +104,9 @@ tagged!(CacheMode, "CacheMode", {
 });
 tagged!(Priority, "Priority", {
     Priority::Lowest = 0, Priority::Low = 1, Priority::Medium = 2, Priority::High = 3, Priority::Highest = 4,
+});
+tagged!(ResponseType, "ResponseType", {
+    ResponseType::Basic = 0, ResponseType::Cors = 1, ResponseType::Default = 2, ResponseType::Opaque = 3, ResponseType::OpaqueRedirect = 4,
 });
 tagged!(ConsentMode, "ConsentMode", { ConsentMode::Off = 0, ConsentMode::Accept = 1, ConsentMode::Reject = 2 });
 tagged!(SiteRule, "SiteRule", { SiteRule::Accept = 0, SiteRule::Reject = 1, SiteRule::Never = 2 });
@@ -279,6 +283,63 @@ impl Decode for NetEvent {
             size: Option::<u64>::decode(r)?,
             duration: std::time::Duration::decode(r)?,
             error: Option::<String>::decode(r)?,
+        })
+    }
+}
+
+impl Encode for FetchError {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            FetchError::Blocked(s) => { w.tag(0); s.encode(w); }
+            FetchError::UnsupportedScheme(s) => { w.tag(1); s.encode(w); }
+            FetchError::Io(s) => { w.tag(2); s.encode(w); }
+            FetchError::Http(code) => { w.tag(3); code.encode(w); }
+            FetchError::Timeout => w.tag(4),
+            FetchError::TooLarge => w.tag(5),
+            FetchError::Cors(s) => { w.tag(6); s.encode(w); }
+            FetchError::Robots(s) => { w.tag(7); s.encode(w); }
+            FetchError::Other(s) => { w.tag(8); s.encode(w); }
+        }
+    }
+}
+impl Decode for FetchError {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.tag()? {
+            0 => FetchError::Blocked(String::decode(r)?),
+            1 => FetchError::UnsupportedScheme(String::decode(r)?),
+            2 => FetchError::Io(String::decode(r)?),
+            3 => FetchError::Http(u16::decode(r)?),
+            4 => FetchError::Timeout,
+            5 => FetchError::TooLarge,
+            6 => FetchError::Cors(String::decode(r)?),
+            7 => FetchError::Robots(String::decode(r)?),
+            8 => FetchError::Other(String::decode(r)?),
+            t => return Err(WireError::Tag("FetchError", t)),
+        })
+    }
+}
+
+impl Encode for Response {
+    fn encode(&self, w: &mut Writer) {
+        self.url.encode(w);
+        self.status.encode(w);
+        self.content_type.encode(w);
+        self.charset.encode(w);
+        w.byte_vec(&self.body);
+        self.headers.encode(w);
+        self.status_text.encode(w);
+    }
+}
+impl Decode for Response {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(Response {
+            url: Url::decode(r)?,
+            status: u16::decode(r)?,
+            content_type: String::decode(r)?,
+            charset: Option::<String>::decode(r)?,
+            body: r.byte_vec()?,
+            headers: Vec::<(String, String)>::decode(r)?,
+            status_text: Option::<String>::decode(r)?,
         })
     }
 }

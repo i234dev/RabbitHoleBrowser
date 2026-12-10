@@ -4,6 +4,7 @@
 //!
 //! - [`wire`]: the binary codec contract (`Encode` / `Decode`) and primitives.
 //! - [`codec`]: `Encode` / `Decode` for the message types.
+//! - [`policy`]: the browser's per-site rules for what a renderer may ask for.
 //!
 //! Everything decoded here may come from a compromised renderer: decoding
 //! checks every length and never panics on bad input.
@@ -22,6 +23,8 @@ pub mod transport;
 pub mod shm;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod child;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod policy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod host;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

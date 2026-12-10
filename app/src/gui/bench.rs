@@ -66,7 +66,9 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<()
         system_fonts: true,
         console_to_stderr: std::env::var_os("RH_BENCH_CONSOLE").is_some(),
         download: None,
-        site: None,
+        // The process key the page's site gets with RH_MULTIPROCESS=1 (the
+        // browser's site policy applies to it); unused in thread mode.
+        site: Some(super::ipc::sites::key_for_url(&url)),
     };
     let start = Instant::now();
     let handle = ContentHandle::spawn(1, 1, config, sink);

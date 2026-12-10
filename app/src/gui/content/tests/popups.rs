@@ -107,8 +107,8 @@ fn gui_popup_renderer_replacement_preserves_proxy_identity_and_revokes_old_owner
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn gui_popup_messages_and_close_cross_renderer_processes(){
-    // Every tab runs in a renderer process of its own; the registry stays in this process.
-    crate::gui::ipc::host::tests::use_test_renderer();let _processes=crate::gui::ipc::host::Multiprocess::on();
+    // Every tab runs in a renderer process of its own (no site policy in this model); the registry stays in this process.
+    crate::gui::ipc::host::tests::use_test_renderer();let _processes=crate::gui::ipc::host::tests::TestHost::new(crate::gui::ipc::host::ProcessModel::PerTab,12);
     let server=Server::new();let mut ui=Ui::new();let parent=ui.parent(&server.origin);
     assert_eq!(ui.eval(parent,"var bad=false,good=false;var p=open('','messages');onmessage=e=>{if(e.data.bad)bad=true;if(e.data.good)good=e.isTrusted&&e.source===p&&e.origin===location.origin&&e.data.items[1]===2;};p!==null"),"true");
     ui.opened_count(1);let(context,child)=ui.opened[0];

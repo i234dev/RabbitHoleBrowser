@@ -6,24 +6,34 @@
 //! thread drains an mpsc queue into the channel (workers never block on the
 //! socket); a sampler thread reports busy transitions; each tab has its
 //! worker thread, exactly as in the single-process browser. Calls that need
-//! an answer from the browser (window operations, cookies) block only the
-//! calling thread.
+//! an answer from the browser (window operations, cookies, storage, `file:`
+//! reads) block only the calling thread.
+//!
+//! The renderer touches no network, cookie jar, profile file or storage file
+//! of its own: its fetchers carry a [`RemoteNetworkBroker`] (requests,
+//! redirects, WebSockets and `file:` reads run in the browser, bodies stream
+//! back in flow-controlled chunks), cookies and storage are calls to the
+//! browser, and `forbid_direct_network` makes any path that bypasses the
+//! broker fail. The main (reader) thread dispatches the stream messages and
+//! never blocks on them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read};
 use std::os::fd::{AsFd, OwnedFd};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use rabbithole_engine::net::{CookieBroker, CookieContext, Fetcher, Request, Url};
-use rabbithole_engine::script::{WindowHost, WindowInfo, WindowOpenRequest};
-use rabbithole_engine::{Loader, LocalStorage};
+use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CookieBroker, CookieContext, FetchError, NetworkBroker, RedirectCheck, Request, Response, SocketWriter, Url};
+use rabbithole_engine::script::{IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
+use rabbithole_engine::{Loader, LocalStorage, StorageBroker};
 
 use super::child::channel_from_inherited_fd;
 use super::codec::encode_frame;
-use super::protocol::{RpcCall, RpcReply, ToBrowser, ToRenderer, KIND_TO_BROWSER, KIND_TO_RENDERER};
+use super::policy;
+use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK};
 use super::shm::SharedBuffer;
 use super::transport::Channel;
 use super::wire::{from_bytes, to_bytes, Writer};
@@ -47,7 +57,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Queue of messages to the browser.
 #[derive(Clone)]
-struct Out(Sender<Outbound>);
+pub(super) struct Out(Sender<Outbound>);
 
 impl Out {
     fn send(&self, msg: &ToBrowser) {
@@ -58,7 +68,7 @@ impl Out {
 // ------------------------------------------------------------------- calls
 
 /// Calls to the browser: blocking (with an answer) or not.
-struct Rpc {
+pub(super) struct Rpc {
     out: Out,
     next: AtomicU64,
     waiting: Mutex<HashMap<u64, SyncSender<RpcReply>>>,
@@ -90,19 +100,17 @@ impl Rpc {
     }
 }
 
-/// `document.cookie` and request cookies live in the browser.
+/// `document.cookie` lives in the browser. Request cookies never reach the
+/// renderer: the network broker attaches and stores them in the browser, so
+/// the request-header and response calls do nothing here (the browser would
+/// refuse them anyway: they would hand out HttpOnly cookies).
 struct RemoteCookieBroker(Arc<Rpc>);
 
 impl CookieBroker for RemoteCookieBroker {
-    fn request_header(&self, url: &Url, ctx: &CookieContext) -> Option<String> {
-        match self.0.call(0, 0, RpcCall::CookieRequestHeader { url: url.clone(), ctx: ctx.clone() }) {
-            RpcReply::Text(text) => text,
-            _ => None,
-        }
+    fn request_header(&self, _url: &Url, _ctx: &CookieContext) -> Option<String> {
+        None
     }
-    fn store_response_cookies(&self, url: &Url, ctx: &CookieContext, set_cookie_values: &[String]) {
-        self.0.notify(0, 0, RpcCall::CookieStoreResponse { url: url.clone(), ctx: ctx.clone(), values: set_cookie_values.to_vec() });
-    }
+    fn store_response_cookies(&self, _url: &Url, _ctx: &CookieContext, _set_cookie_values: &[String]) {}
     fn script_cookies(&self, url: &Url) -> String {
         match self.0.call(0, 0, RpcCall::CookieScript { url: url.clone() }) {
             RpcReply::Text(Some(text)) => text,
@@ -111,6 +119,430 @@ impl CookieBroker for RemoteCookieBroker {
     }
     fn store_script_cookie(&self, url: &Url, value: &str) {
         self.0.notify(0, 0, RpcCall::CookieStoreScript { url: url.clone(), value: value.to_string() });
+    }
+}
+
+/// Make `fetcher` reach the network, `file:` URLs and cookies only through the browser.
+fn use_browser(fetcher: &mut rabbithole_engine::net::Fetcher, net: &Arc<Net>, rpc: &Arc<Rpc>) {
+    fetcher.cookies = None;
+    fetcher.cookie_broker = Some(Arc::new(RemoteCookieBroker(rpc.clone())));
+    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: net.clone(), rpc: rpc.clone() }));
+}
+
+/// `localStorage` and IndexedDB live in the browser, per origin. Writes of
+/// `localStorage` do not wait for an answer; the channel keeps them in order
+/// with the calls that follow.
+struct RemoteStorageBroker(Arc<Rpc>);
+
+impl StorageBroker for RemoteStorageBroker {
+    fn local_load(&self, origin: &str) -> Vec<(String, String)> {
+        match self.0.call(0, 0, RpcCall::LocalLoad { origin: origin.to_string() }) {
+            RpcReply::Entries(entries) => entries,
+            _ => Vec::new(),
+        }
+    }
+    fn local_set(&self, origin: &str, key: &str, value: Option<&str>) {
+        self.0.notify(0, 0, RpcCall::LocalSet { origin: origin.to_string(), key: key.to_string(), value: value.map(str::to_string) });
+    }
+    fn local_clear(&self, origin: &str) {
+        self.0.notify(0, 0, RpcCall::LocalClear { origin: origin.to_string() });
+    }
+    fn idb_load(&self, origin: &str) -> Vec<(String, Vec<u8>)> {
+        match self.0.call(0, 0, RpcCall::IdbLoad { origin: origin.to_string() }) {
+            RpcReply::Snapshots(snapshots) => snapshots,
+            _ => Vec::new(),
+        }
+    }
+    fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> io::Result<()> {
+        done(self.0.call(0, 0, RpcCall::IdbSave { origin: origin.to_string(), name: name.to_string(), snapshot }))
+    }
+    fn idb_delete(&self, origin: &str, name: &str) -> io::Result<()> {
+        done(self.0.call(0, 0, RpcCall::IdbDelete { origin: origin.to_string(), name: name.to_string() }))
+    }
+}
+
+fn done(reply: RpcReply) -> io::Result<()> {
+    match reply {
+        RpcReply::Done(Ok(())) => Ok(()),
+        RpcReply::Done(Err(e)) => Err(io::Error::other(e)),
+        _ => Err(io::Error::other("the browser did not answer")),
+    }
+}
+
+// ----------------------------------------------------------------- network
+
+/// How long a request waits for the head of its response.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a WebSocket waits for its handshake.
+const WS_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bytes read from a stream before the browser is told (`NetAck`).
+const ACK_BATCH: usize = 32 * 1024;
+
+#[derive(Default)]
+struct StreamState {
+    head: Option<Result<NetHeadData, FetchError>>,
+    queue: VecDeque<Vec<u8>>,
+    /// `Some(None)`: the body is complete; `Some(Some(error))`: it failed.
+    ended: Option<Option<String>>,
+    aborted: bool,
+}
+
+/// One request in flight. The reader thread fills it; the thread that made
+/// the request reads it.
+struct Stream {
+    state: Mutex<StreamState>,
+    cv: Condvar,
+    /// The request's redirect check, run by the reader thread when the
+    /// browser asks.
+    check: Option<RedirectCheck>,
+}
+
+#[derive(Default)]
+struct SocketState {
+    open: Option<Result<WsInfo, String>>,
+    queue: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+struct Socket {
+    state: Mutex<SocketState>,
+    cv: Condvar,
+}
+
+/// The renderer's streams to the browser (requests and WebSockets).
+pub(super) struct Net {
+    out: Out,
+    next: AtomicU64,
+    streams: Mutex<HashMap<u64, Arc<Stream>>>,
+    sockets: Mutex<HashMap<u64, Arc<Socket>>>,
+}
+
+impl Net {
+    fn new(out: Out) -> Net {
+        Net { out, next: AtomicU64::new(0), streams: Mutex::new(HashMap::new()), sockets: Mutex::new(HashMap::new()) }
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn ack(&self, id: u64, bytes: usize) {
+        if bytes > 0 {
+            self.out.send(&ToBrowser::NetAck { id, bytes: bytes.min(u32::MAX as usize) as u32 });
+        }
+    }
+
+    // What the reader thread does with the browser's messages: lock, store,
+    // notify, never wait.
+
+    fn on_head(&self, id: u64, result: Result<NetHeadData, FetchError>) {
+        let stream = lock(&self.streams).get(&id).cloned();
+        let Some(stream) = stream else { return };
+        if result.is_err() {
+            lock(&self.streams).remove(&id);
+        }
+        lock(&stream.state).head = Some(result);
+        stream.cv.notify_all();
+    }
+
+    fn on_data(&self, id: u64, chunk: Vec<u8>) {
+        let stream = lock(&self.streams).get(&id).cloned();
+        if let Some(stream) = stream {
+            let mut state = lock(&stream.state);
+            if !state.aborted && !chunk.is_empty() {
+                state.queue.push_back(chunk);
+            }
+            drop(state);
+            stream.cv.notify_all();
+        }
+    }
+
+    fn on_end(&self, id: u64, error: Option<String>) {
+        let stream = lock(&self.streams).remove(&id);
+        if let Some(stream) = stream {
+            lock(&stream.state).ended = Some(error);
+            stream.cv.notify_all();
+        }
+    }
+
+    /// Evaluate the request's redirect check for `url` and answer the browser.
+    fn on_redirect_check(&self, id: u64, url: Url) {
+        let check = lock(&self.streams).get(&id).and_then(|s| s.check.clone());
+        // A check that panics blocks the redirect.
+        let allow = check.is_some_and(|c| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| !(c.0)(&url))).unwrap_or(false));
+        self.out.send(&ToBrowser::RedirectCheckReply { id, allow });
+    }
+
+    fn on_ws_open(&self, id: u64, result: Result<WsInfo, String>) {
+        let socket = lock(&self.sockets).get(&id).cloned();
+        let Some(socket) = socket else { return };
+        if result.is_err() {
+            lock(&self.sockets).remove(&id);
+        }
+        lock(&socket.state).open = Some(result);
+        socket.cv.notify_all();
+    }
+
+    fn on_ws_data(&self, id: u64, bytes: Vec<u8>) {
+        let socket = lock(&self.sockets).get(&id).cloned();
+        if let Some(socket) = socket {
+            let mut state = lock(&socket.state);
+            if !state.closed && !bytes.is_empty() {
+                state.queue.push_back(bytes);
+            }
+            drop(state);
+            socket.cv.notify_all();
+        }
+    }
+
+    fn on_ws_close(&self, id: u64) {
+        let socket = lock(&self.sockets).remove(&id);
+        if let Some(socket) = socket {
+            lock(&socket.state).closed = true;
+            socket.cv.notify_all();
+        }
+    }
+}
+
+/// Network and `file:` access through the browser.
+struct RemoteNetworkBroker {
+    net: Arc<Net>,
+    rpc: Arc<Rpc>,
+}
+
+impl NetworkBroker for RemoteNetworkBroker {
+    fn run(&self, req: &Request, cancellable: bool, redirect_check: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
+        if req.body.as_ref().is_some_and(|b| b.data.len() > policy::MAX_BODY) {
+            return Err(FetchError::TooLarge);
+        }
+        let id = self.net.next_id();
+        let stream = Arc::new(Stream { state: Mutex::new(StreamState::default()), cv: Condvar::new(), check: redirect_check.cloned() });
+        lock(&self.net.streams).insert(id, stream.clone());
+        self.net.out.send(&ToBrowser::NetStart { id, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() });
+        let head = {
+            let deadline = std::time::Instant::now() + HEAD_TIMEOUT;
+            let mut state = lock(&stream.state);
+            loop {
+                if let Some(head) = state.head.take() {
+                    break Some(head);
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break None;
+                }
+                state = stream.cv.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        };
+        let head = match head {
+            Some(Ok(head)) => head,
+            Some(Err(e)) => return Err(e),
+            None => {
+                lock(&self.net.streams).remove(&id);
+                self.net.out.send(&ToBrowser::NetCancel { id });
+                return Err(FetchError::Timeout);
+            }
+        };
+        let abort: Option<rabbithole_engine::net::AbortHandle> = cancellable.then(|| {
+            let (net, stream) = (self.net.clone(), stream.clone());
+            Box::new(move || {
+                net.out.send(&ToBrowser::NetCancel { id });
+                let mut state = lock(&stream.state);
+                state.aborted = true;
+                state.queue.clear();
+                drop(state);
+                stream.cv.notify_all();
+            }) as rabbithole_engine::net::AbortHandle
+        });
+        Ok(BrokeredResponse {
+            url: head.url,
+            status: head.status,
+            reason: head.reason,
+            headers: head.headers,
+            content_length: head.content_length,
+            kind: head.kind,
+            url_list: head.url_list,
+            body: Box::new(RemoteBody { net: self.net.clone(), id, stream, current: Vec::new(), pos: 0, unacked: 0 }),
+            abort,
+        })
+    }
+
+    fn read_file(&self, url: &Url) -> Result<Response, FetchError> {
+        match self.rpc.call(0, 0, RpcCall::ReadFile { url: url.clone() }) {
+            RpcReply::File(result) => result,
+            _ => Err(FetchError::Other("the browser did not answer a file read".into())),
+        }
+    }
+
+    fn websocket_connect(&self, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<BrokeredSocket, String> {
+        let id = self.net.next_id();
+        let socket = Arc::new(Socket { state: Mutex::new(SocketState::default()), cv: Condvar::new() });
+        lock(&self.net.sockets).insert(id, socket.clone());
+        self.net.out.send(&ToBrowser::WsConnect { id, url: url.clone(), protocols: protocols.to_vec(), initiator: initiator.cloned() });
+        let opened = {
+            let deadline = std::time::Instant::now() + WS_OPEN_TIMEOUT;
+            let mut state = lock(&socket.state);
+            loop {
+                if let Some(open) = state.open.take() {
+                    break Some(open);
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break None;
+                }
+                state = socket.cv.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        };
+        let info = match opened {
+            Some(Ok(info)) => info,
+            Some(Err(e)) => return Err(e),
+            None => {
+                lock(&self.net.sockets).remove(&id);
+                self.net.out.send(&ToBrowser::WsClose { id });
+                return Err("WebSocket opening handshake timed out".into());
+            }
+        };
+        let handle = Arc::new(SocketHandle { net: self.net.clone(), id, socket });
+        Ok(BrokeredSocket {
+            reader: Box::new(SocketReader { handle: handle.clone(), current: Vec::new(), pos: 0, unacked: 0 }),
+            writer: handle,
+            protocol: info.protocol,
+            extensions: info.extensions,
+            deflate: info.deflate,
+        })
+    }
+}
+
+/// The body of a brokered response: reads what the browser streamed, and
+/// tells it how much was consumed so it keeps sending.
+struct RemoteBody {
+    net: Arc<Net>,
+    id: u64,
+    stream: Arc<Stream>,
+    current: Vec<u8>,
+    pos: usize,
+    unacked: usize,
+}
+
+impl Read for RemoteBody {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos < self.current.len() {
+                let n = buf.len().min(self.current.len() - self.pos);
+                buf[..n].copy_from_slice(&self.current[self.pos..self.pos + n]);
+                self.pos += n;
+                self.unacked += n;
+                if self.unacked >= ACK_BATCH || self.pos == self.current.len() {
+                    self.net.ack(self.id, std::mem::take(&mut self.unacked));
+                }
+                return Ok(n);
+            }
+            let mut state = lock(&self.stream.state);
+            loop {
+                if state.aborted {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the transfer was aborted"));
+                }
+                if let Some(chunk) = state.queue.pop_front() {
+                    self.current = chunk;
+                    self.pos = 0;
+                    break;
+                }
+                match &state.ended {
+                    Some(None) => return Ok(0),
+                    Some(Some(error)) => return Err(io::Error::other(error.clone())),
+                    None => state = self.stream.cv.wait(state).unwrap_or_else(|e| e.into_inner()),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RemoteBody {
+    fn drop(&mut self) {
+        let finished = lock(&self.stream.state).ended.is_some();
+        if !finished {
+            self.net.out.send(&ToBrowser::NetCancel { id: self.id });
+        }
+        lock(&self.net.streams).remove(&self.id);
+    }
+}
+
+/// A brokered WebSocket: closes when the reader and the writer are gone.
+struct SocketHandle {
+    net: Arc<Net>,
+    id: u64,
+    socket: Arc<Socket>,
+}
+
+impl SocketWriter for SocketHandle {
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        if lock(&self.socket.state).closed {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the WebSocket is closed"));
+        }
+        for chunk in data.chunks(NET_CHUNK) {
+            self.net.out.send(&ToBrowser::WsData { id: self.id, bytes: chunk.to_vec() });
+        }
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        let mut state = lock(&self.socket.state);
+        if !state.closed {
+            state.closed = true;
+            state.queue.clear();
+            drop(state);
+            self.net.out.send(&ToBrowser::WsClose { id: self.id });
+            self.socket.cv.notify_all();
+        }
+        lock(&self.net.sockets).remove(&self.id);
+    }
+}
+
+impl Drop for SocketHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct SocketReader {
+    handle: Arc<SocketHandle>,
+    current: Vec<u8>,
+    pos: usize,
+    unacked: usize,
+}
+
+impl Read for SocketReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos < self.current.len() {
+                let n = buf.len().min(self.current.len() - self.pos);
+                buf[..n].copy_from_slice(&self.current[self.pos..self.pos + n]);
+                self.pos += n;
+                self.unacked += n;
+                if self.unacked >= ACK_BATCH || self.pos == self.current.len() {
+                    self.handle.net.ack(self.handle.id, std::mem::take(&mut self.unacked));
+                }
+                return Ok(n);
+            }
+            let socket = &self.handle.socket;
+            let mut state = lock(&socket.state);
+            loop {
+                if let Some(chunk) = state.queue.pop_front() {
+                    self.current = chunk;
+                    self.pos = 0;
+                    break;
+                }
+                if state.closed {
+                    return Ok(0);
+                }
+                state = socket.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
     }
 }
 
@@ -270,35 +702,31 @@ struct Base {
 struct Proc {
     out: Out,
     rpc: Arc<Rpc>,
+    net: Arc<Net>,
     tabs: Mutex<HashMap<(u64, u64), Arc<TabCtx>>>,
     base: OnceLock<Base>,
 }
 
 impl Proc {
-    fn hello(&self, profile_dir: Option<std::path::PathBuf>, lists_dir: Option<std::path::PathBuf>, private: bool) {
-        if let Some(dir) = &lists_dir {
-            rabbithole_engine::net::blocker::init(dir);
-        }
+    fn hello(&self, filter_lists: Vec<(String, String)>, _private: bool) {
+        // Cosmetic filtering needs the filter engine here: the bundled lists
+        // plus the browser's newer copies (no profile file is read).
+        rabbithole_engine::net::blocker::set_list_overrides(filter_lists);
         let mut loader = Loader::new();
-        if private {
-            loader.fetcher = Fetcher::isolated();
-        }
-        loader.fetcher.cookies = None;
-        loader.fetcher.cookie_broker = Some(Arc::new(RemoteCookieBroker(self.rpc.clone())));
-        // localStorage is seeded from the profile and never written back:
-        // the renderer's changes are not persisted in milestone 1.
-        let local_storage = match (&profile_dir, private) {
-            (Some(dir), false) => LocalStorage::load_read_only(&crate::profile::Profile { dir: dir.clone() }.local_storage_path()),
-            _ => LocalStorage::default(),
-        };
+        // Network, cookies, the HTTP cache and the blocker are the browser's.
+        use_browser(&mut loader.fetcher, &self.net, &self.rpc);
+        // localStorage and IndexedDB data are the browser's, per origin.
+        let storage: Arc<dyn StorageBroker> = Arc::new(RemoteStorageBroker(self.rpc.clone()));
         let base = Base {
             loader,
-            local_storage: Arc::new(Mutex::new(local_storage)),
-            indexed_db: Default::default(),
+            local_storage: Arc::new(Mutex::new(LocalStorage::with_broker(storage.clone()))),
+            indexed_db: IndexedDbRegistry::with_broker(storage),
             cache_storage: Default::default(),
             next_download_id: Arc::new(AtomicU64::new(1)),
         };
         let _ = self.base.set(base);
+        // From here on any code path that bypasses the broker fails loudly.
+        rabbithole_engine::net::transport::forbid_direct_network();
     }
 
     fn start_tab(self: &Arc<Self>, tab: u64, epoch: u64, mut config: ContentConfigParts) {
@@ -431,8 +859,8 @@ pub fn main() -> ExitCode {
 
 /// Runs the renderer until the browser closes the channel; the exit code.
 pub fn run() -> i32 {
-    // Renderers keep their HTTP cache in memory (the browser owns the disk
-    // cache): set before any Fetcher exists, while this is the only thread.
+    // Renderers keep no disk cache (the browser owns it, and runs every request):
+    // set before any Fetcher exists, while this is the only thread.
     std::env::set_var("RH_DISK_CACHE", "0");
     let channel = match channel_from_inherited_fd() {
         Ok(c) => Arc::new(c),
@@ -446,6 +874,7 @@ pub fn run() -> i32 {
     let proc = Arc::new(Proc {
         out: out.clone(),
         rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) }),
+        net: Arc::new(Net::new(out.clone())),
         tabs: Mutex::new(HashMap::new()),
         base: OnceLock::new(),
     });
@@ -480,7 +909,7 @@ pub fn run() -> i32 {
             }
         };
         match decoded {
-            ToRenderer::Hello { profile_dir, lists_dir, private } => proc.hello(profile_dir, lists_dir, private),
+            ToRenderer::Hello { filter_lists, private } => proc.hello(filter_lists, private),
             ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window } => {
                 proc.start_tab(tab, epoch, ContentConfigParts { settings, view, system_fonts, console_to_stderr, window });
             }
@@ -490,9 +919,67 @@ pub fn run() -> i32 {
                     lock(&ctx.pool).release(buffer);
                 }
             }
-            ToRenderer::Reply { id, payload } => proc.rpc.reply(id, payload),
+            other => deliver(&proc.rpc, &proc.net, other),
         }
     }
+}
+
+/// Hand the browser's answers (to calls and to network streams) to whoever
+/// waits for them. Never blocks: this runs on the reader thread.
+fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
+    match msg {
+        ToRenderer::Reply { id, payload } => rpc.reply(id, payload),
+        ToRenderer::NetHead { id, result } => net.on_head(id, result),
+        ToRenderer::NetData { id, chunk } => net.on_data(id, chunk),
+        ToRenderer::NetEnd { id, error } => net.on_end(id, error),
+        ToRenderer::RedirectCheck { id, url } => net.on_redirect_check(id, url),
+        ToRenderer::WsOpen { id, result } => net.on_ws_open(id, result),
+        ToRenderer::WsData { id, bytes } => net.on_ws_data(id, bytes),
+        ToRenderer::WsClose { id } => net.on_ws_close(id),
+        // Tab messages are not for this function.
+        ToRenderer::Hello { .. } | ToRenderer::StartTab { .. } | ToRenderer::ToTab { .. } | ToRenderer::Release { .. } => {}
+    }
+}
+
+/// The renderer half of a connection, for tests that run the real renderer
+/// network code against a browser-side process in this process: its
+/// writer and reader threads, and the shared call and stream state.
+#[cfg(test)]
+pub(super) fn connect_for_tests(channel: Arc<Channel>) -> (Arc<Net>, Arc<Rpc>) {
+    let (tx, rx) = queue();
+    let out = Out(tx);
+    let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) });
+    let net = Arc::new(Net::new(out));
+    {
+        let channel = channel.clone();
+        std::thread::spawn(move || writer_loop(channel, rx));
+    }
+    {
+        let (rpc, net) = (rpc.clone(), net.clone());
+        std::thread::spawn(move || {
+            while let Ok(Some(message)) = channel.recv() {
+                if let Ok(msg) = from_bytes::<ToRenderer>(&message.payload) {
+                    deliver(&rpc, &net, msg);
+                }
+            }
+        });
+    }
+    (net, rpc)
+}
+
+/// A fetcher that, like a renderer's, reaches the outside only through the browser.
+#[cfg(test)]
+pub(super) fn browser_fetcher_for_tests(net: &Arc<Net>, rpc: &Arc<Rpc>) -> rabbithole_engine::net::Fetcher {
+    let mut fetcher = rabbithole_engine::net::Fetcher::isolated();
+    fetcher.timeout = Duration::from_secs(10);
+    use_browser(&mut fetcher, net, rpc);
+    fetcher
+}
+
+/// The renderer's storage broker over `rpc`, for tests.
+#[cfg(test)]
+pub(super) fn storage_for_tests(rpc: &Arc<Rpc>) -> Arc<dyn StorageBroker> {
+    Arc::new(RemoteStorageBroker(rpc.clone()))
 }
 
 fn queue() -> (Sender<Outbound>, Receiver<Outbound>) {

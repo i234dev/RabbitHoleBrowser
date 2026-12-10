@@ -8,9 +8,7 @@
 //! memory buffer (its descriptor is attached to the channel message the
 //! first time the buffer is used) and carries the frame without pixels.
 
-use std::path::PathBuf;
-
-use rabbithole_engine::net::{CookieContext, Request, Url};
+use rabbithole_engine::net::{CookieContext, FetchError, Request, Response, ResponseType, Url};
 use rabbithole_engine::script::{WindowInfo, WindowOpenRequest};
 
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
@@ -25,12 +23,13 @@ pub const KIND_TO_BROWSER: u8 = 2;
 /// Browser to renderer.
 #[derive(Debug)]
 pub enum ToRenderer {
-    /// First message: what the process needs from the profile.
+    /// First message: what the process needs from the browser. No paths: the
+    /// renderer reads no profile file (storage and the network go through the
+    /// browser).
     Hello {
-        /// The profile directory (read-only localStorage seed); None in a private window.
-        profile_dir: Option<PathBuf>,
-        /// Where the filter lists live (None: bundled lists only).
-        lists_dir: Option<PathBuf>,
+        /// Newer user copies of filter lists as `(name, text)` (for cosmetic
+        /// filtering in the renderer; the bundled lists are the base).
+        filter_lists: Vec<(String, String)>,
         private: bool,
     },
     /// Start a content worker for a tab.
@@ -49,6 +48,48 @@ pub enum ToRenderer {
     Release { tab: u64, epoch: u64, buffer: u32 },
     /// Answer to a [`ToBrowser::Call`].
     Reply { id: u64, payload: RpcReply },
+    /// Head of the response of network stream `id` (or why it failed).
+    NetHead { id: u64, result: Result<NetHeadData, FetchError> },
+    /// A chunk of the body of stream `id`. At most [`NET_WINDOW`] bytes are
+    /// outstanding (sent and not yet acknowledged with `NetAck`).
+    NetData { id: u64, chunk: Vec<u8> },
+    /// Stream `id` ended: `None` complete, else the error.
+    NetEnd { id: u64, error: Option<String> },
+    /// Stream `id` follows a redirect to `url`: the renderer answers with
+    /// `RedirectCheckReply`.
+    RedirectCheck { id: u64, url: Url },
+    /// The WebSocket handshake of `id` finished.
+    WsOpen { id: u64, result: Result<WsInfo, String> },
+    /// Raw frame bytes the server sent on WebSocket `id` (flow control: `NetAck`).
+    WsData { id: u64, bytes: Vec<u8> },
+    /// WebSocket `id` closed (the server closed it or the connection failed).
+    WsClose { id: u64 },
+}
+
+/// Bytes of a stream's body the browser sends before it waits for `NetAck`s.
+pub const NET_WINDOW: usize = 8 * 64 * 1024;
+/// Largest body or WebSocket chunk the browser sends in one message.
+pub const NET_CHUNK: usize = 64 * 1024;
+
+/// The head of a brokered response (`BrokeredResponse` without its body).
+#[derive(Debug, Clone)]
+pub struct NetHeadData {
+    pub url: Url,
+    pub status: u16,
+    pub reason: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub content_length: Option<u64>,
+    pub kind: ResponseType,
+    pub url_list: Vec<Url>,
+}
+
+/// What a brokered WebSocket negotiated.
+#[derive(Debug, Clone)]
+pub struct WsInfo {
+    pub protocol: String,
+    pub extensions: String,
+    /// `Some(server_no_context_takeover)` when permessage-deflate was negotiated.
+    pub deflate: Option<bool>,
 }
 
 /// Renderer to browser.
@@ -68,6 +109,19 @@ pub enum ToBrowser {
     Call { id: u64, tab: u64, epoch: u64, call: RpcCall },
     /// Download this (navigations that turned into downloads, save link as).
     Download { tab: u64, epoch: u64, request: Request },
+    /// Run a request through the browser (cookies, cache, blocker, CORS, redirects).
+    /// The answer is `NetHead`, `NetData`s and `NetEnd`. `has_redirect_check`:
+    /// the browser asks `RedirectCheck` before each redirect hop.
+    NetStart { id: u64, req: Request, cancellable: bool, has_redirect_check: bool },
+    /// The renderer consumed `bytes` of the body of stream `id`.
+    NetAck { id: u64, bytes: u32 },
+    /// The renderer dropped or aborted stream `id`.
+    NetCancel { id: u64 },
+    RedirectCheckReply { id: u64, allow: bool },
+    /// Open a WebSocket. The answer is `WsOpen`, then `WsData`/`WsClose` both ways.
+    WsConnect { id: u64, url: Url, protocols: Vec<String>, initiator: Option<Url> },
+    WsData { id: u64, bytes: Vec<u8> },
+    WsClose { id: u64 },
 }
 
 /// Operations the renderer asks the browser to run.
@@ -93,6 +147,15 @@ pub enum RpcCall {
     CookieStoreResponse { url: Url, ctx: CookieContext, values: Vec<String> },
     CookieScript { url: Url },
     CookieStoreScript { url: Url, value: String },
+    // `NetworkBroker::read_file`
+    ReadFile { url: Url },
+    // `StorageBroker`
+    LocalLoad { origin: String },
+    LocalSet { origin: String, key: String, value: Option<String> },
+    LocalClear { origin: String },
+    IdbLoad { origin: String },
+    IdbSave { origin: String, name: String, snapshot: Vec<u8> },
+    IdbDelete { origin: String, name: String },
 }
 
 /// Answers to calls that expect one.
@@ -104,6 +167,14 @@ pub enum RpcReply {
     Id(Option<u64>),
     Info(Option<WindowInfo>),
     Text(Option<String>),
+    /// A `file:` read.
+    File(Result<Response, FetchError>),
+    /// `localStorage` entries of an origin.
+    Entries(Vec<(String, String)>),
+    /// IndexedDB snapshots of an origin: `(name, bytes)`.
+    Snapshots(Vec<(String, Vec<u8>)>),
+    /// The result of a storage write.
+    Done(Result<(), String>),
 }
 
 // ---------------------------------------------------------------- codecs
@@ -111,7 +182,7 @@ pub enum RpcReply {
 impl Encode for ToRenderer {
     fn encode(&self, w: &mut Writer) {
         match self {
-            ToRenderer::Hello { profile_dir, lists_dir, private } => { w.tag(0); profile_dir.encode(w); lists_dir.encode(w); private.encode(w); }
+            ToRenderer::Hello { filter_lists, private } => { w.tag(0); filter_lists.encode(w); private.encode(w); }
             ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window } => {
                 w.tag(1);
                 tab.encode(w);
@@ -125,6 +196,13 @@ impl Encode for ToRenderer {
             ToRenderer::ToTab { tab, epoch, msg } => { w.tag(2); tab.encode(w); epoch.encode(w); msg.encode(w); }
             ToRenderer::Release { tab, epoch, buffer } => { w.tag(3); tab.encode(w); epoch.encode(w); buffer.encode(w); }
             ToRenderer::Reply { id, payload } => { w.tag(4); id.encode(w); payload.encode(w); }
+            ToRenderer::NetHead { id, result } => { w.tag(5); id.encode(w); encode_result(result, w); }
+            ToRenderer::NetData { id, chunk } => { w.tag(6); id.encode(w); w.byte_vec(chunk); }
+            ToRenderer::NetEnd { id, error } => { w.tag(7); id.encode(w); error.encode(w); }
+            ToRenderer::RedirectCheck { id, url } => { w.tag(8); id.encode(w); url.encode(w); }
+            ToRenderer::WsOpen { id, result } => { w.tag(9); id.encode(w); encode_result(result, w); }
+            ToRenderer::WsData { id, bytes } => { w.tag(10); id.encode(w); w.byte_vec(bytes); }
+            ToRenderer::WsClose { id } => { w.tag(11); id.encode(w); }
         }
     }
 }
@@ -132,7 +210,7 @@ impl Encode for ToRenderer {
 impl Decode for ToRenderer {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         Ok(match r.tag()? {
-            0 => ToRenderer::Hello { profile_dir: Option::<PathBuf>::decode(r)?, lists_dir: Option::<PathBuf>::decode(r)?, private: bool::decode(r)? },
+            0 => ToRenderer::Hello { filter_lists: Vec::<(String, String)>::decode(r)?, private: bool::decode(r)? },
             1 => ToRenderer::StartTab {
                 tab: u64::decode(r)?,
                 epoch: u64::decode(r)?,
@@ -145,6 +223,13 @@ impl Decode for ToRenderer {
             2 => ToRenderer::ToTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: ToContent::decode(r)? },
             3 => ToRenderer::Release { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)? },
             4 => ToRenderer::Reply { id: u64::decode(r)?, payload: RpcReply::decode(r)? },
+            5 => ToRenderer::NetHead { id: u64::decode(r)?, result: decode_result(r)? },
+            6 => ToRenderer::NetData { id: u64::decode(r)?, chunk: r.byte_vec()? },
+            7 => ToRenderer::NetEnd { id: u64::decode(r)?, error: Option::<String>::decode(r)? },
+            8 => ToRenderer::RedirectCheck { id: u64::decode(r)?, url: Url::decode(r)? },
+            9 => ToRenderer::WsOpen { id: u64::decode(r)?, result: decode_result(r)? },
+            10 => ToRenderer::WsData { id: u64::decode(r)?, bytes: r.byte_vec()? },
+            11 => ToRenderer::WsClose { id: u64::decode(r)? },
             t => return Err(WireError::Tag("ToRenderer", t)),
         })
     }
@@ -165,6 +250,19 @@ impl Encode for ToBrowser {
             ToBrowser::Busy { tab, epoch, since_ms_ago } => { w.tag(2); tab.encode(w); epoch.encode(w); since_ms_ago.encode(w); }
             ToBrowser::Call { id, tab, epoch, call } => { w.tag(3); id.encode(w); tab.encode(w); epoch.encode(w); call.encode(w); }
             ToBrowser::Download { tab, epoch, request } => { w.tag(4); tab.encode(w); epoch.encode(w); request.encode(w); }
+            ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => {
+                w.tag(5);
+                id.encode(w);
+                req.encode(w);
+                cancellable.encode(w);
+                has_redirect_check.encode(w);
+            }
+            ToBrowser::NetAck { id, bytes } => { w.tag(6); id.encode(w); bytes.encode(w); }
+            ToBrowser::NetCancel { id } => { w.tag(7); id.encode(w); }
+            ToBrowser::RedirectCheckReply { id, allow } => { w.tag(8); id.encode(w); allow.encode(w); }
+            ToBrowser::WsConnect { id, url, protocols, initiator } => { w.tag(9); id.encode(w); url.encode(w); protocols.encode(w); initiator.encode(w); }
+            ToBrowser::WsData { id, bytes } => { w.tag(10); id.encode(w); w.byte_vec(bytes); }
+            ToBrowser::WsClose { id } => { w.tag(11); id.encode(w); }
         }
     }
 }
@@ -177,6 +275,13 @@ impl Decode for ToBrowser {
             2 => ToBrowser::Busy { tab: u64::decode(r)?, epoch: u64::decode(r)?, since_ms_ago: Option::<u64>::decode(r)? },
             3 => ToBrowser::Call { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, call: RpcCall::decode(r)? },
             4 => ToBrowser::Download { tab: u64::decode(r)?, epoch: u64::decode(r)?, request: Request::decode(r)? },
+            5 => ToBrowser::NetStart { id: u64::decode(r)?, req: Request::decode(r)?, cancellable: bool::decode(r)?, has_redirect_check: bool::decode(r)? },
+            6 => ToBrowser::NetAck { id: u64::decode(r)?, bytes: u32::decode(r)? },
+            7 => ToBrowser::NetCancel { id: u64::decode(r)? },
+            8 => ToBrowser::RedirectCheckReply { id: u64::decode(r)?, allow: bool::decode(r)? },
+            9 => ToBrowser::WsConnect { id: u64::decode(r)?, url: Url::decode(r)?, protocols: Vec::<String>::decode(r)?, initiator: Option::<Url>::decode(r)? },
+            10 => ToBrowser::WsData { id: u64::decode(r)?, bytes: r.byte_vec()? },
+            11 => ToBrowser::WsClose { id: u64::decode(r)? },
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
     }
@@ -208,6 +313,13 @@ impl Encode for RpcCall {
             RpcCall::CookieStoreResponse { url, ctx, values } => { w.tag(14); url.encode(w); ctx.encode(w); values.encode(w); }
             RpcCall::CookieScript { url } => { w.tag(15); url.encode(w); }
             RpcCall::CookieStoreScript { url, value } => { w.tag(16); url.encode(w); value.encode(w); }
+            RpcCall::ReadFile { url } => { w.tag(17); url.encode(w); }
+            RpcCall::LocalLoad { origin } => { w.tag(18); origin.encode(w); }
+            RpcCall::LocalSet { origin, key, value } => { w.tag(19); origin.encode(w); key.encode(w); value.encode(w); }
+            RpcCall::LocalClear { origin } => { w.tag(20); origin.encode(w); }
+            RpcCall::IdbLoad { origin } => { w.tag(21); origin.encode(w); }
+            RpcCall::IdbSave { origin, name, snapshot } => { w.tag(22); origin.encode(w); name.encode(w); w.byte_vec(snapshot); }
+            RpcCall::IdbDelete { origin, name } => { w.tag(23); origin.encode(w); name.encode(w); }
         }
     }
 }
@@ -237,6 +349,13 @@ impl Decode for RpcCall {
             14 => RpcCall::CookieStoreResponse { url: Url::decode(r)?, ctx: CookieContext::decode(r)?, values: Vec::<String>::decode(r)? },
             15 => RpcCall::CookieScript { url: Url::decode(r)? },
             16 => RpcCall::CookieStoreScript { url: Url::decode(r)?, value: String::decode(r)? },
+            17 => RpcCall::ReadFile { url: Url::decode(r)? },
+            18 => RpcCall::LocalLoad { origin: String::decode(r)? },
+            19 => RpcCall::LocalSet { origin: String::decode(r)?, key: String::decode(r)?, value: Option::<String>::decode(r)? },
+            20 => RpcCall::LocalClear { origin: String::decode(r)? },
+            21 => RpcCall::IdbLoad { origin: String::decode(r)? },
+            22 => RpcCall::IdbSave { origin: String::decode(r)?, name: String::decode(r)?, snapshot: r.byte_vec()? },
+            23 => RpcCall::IdbDelete { origin: String::decode(r)?, name: String::decode(r)? },
             t => return Err(WireError::Tag("RpcCall", t)),
         })
     }
@@ -250,6 +369,17 @@ impl Encode for RpcReply {
             RpcReply::Id(id) => { w.tag(2); id.encode(w); }
             RpcReply::Info(info) => { w.tag(3); info.encode(w); }
             RpcReply::Text(text) => { w.tag(4); text.encode(w); }
+            RpcReply::File(result) => { w.tag(5); encode_result(result, w); }
+            RpcReply::Entries(entries) => { w.tag(6); entries.encode(w); }
+            RpcReply::Snapshots(snapshots) => {
+                w.tag(7);
+                w.len(snapshots.len());
+                for (name, bytes) in snapshots {
+                    name.encode(w);
+                    w.byte_vec(bytes);
+                }
+            }
+            RpcReply::Done(result) => { w.tag(8); encode_result(result, w); }
         }
     }
 }
@@ -262,8 +392,76 @@ impl Decode for RpcReply {
             2 => RpcReply::Id(Option::<u64>::decode(r)?),
             3 => RpcReply::Info(Option::<WindowInfo>::decode(r)?),
             4 => RpcReply::Text(Option::<String>::decode(r)?),
+            5 => RpcReply::File(decode_result(r)?),
+            6 => RpcReply::Entries(Vec::<(String, String)>::decode(r)?),
+            7 => {
+                // Each entry takes at least the two length prefixes.
+                let n = r.len(16)?;
+                let mut snapshots = Vec::with_capacity(n.min(64));
+                for _ in 0..n {
+                    snapshots.push((String::decode(r)?, r.byte_vec()?));
+                }
+                RpcReply::Snapshots(snapshots)
+            }
+            8 => RpcReply::Done(decode_result(r)?),
             t => return Err(WireError::Tag("RpcReply", t)),
         })
+    }
+}
+
+fn encode_result<T: Encode, E: Encode>(result: &Result<T, E>, w: &mut Writer) {
+    match result {
+        Ok(v) => { w.tag(0); v.encode(w); }
+        Err(e) => { w.tag(1); e.encode(w); }
+    }
+}
+
+fn decode_result<T: Decode, E: Decode>(r: &mut Reader) -> Result<Result<T, E>, WireError> {
+    match r.tag()? {
+        0 => Ok(Ok(T::decode(r)?)),
+        1 => Ok(Err(E::decode(r)?)),
+        t => Err(WireError::Tag("Result", t)),
+    }
+}
+
+impl Encode for () {
+    fn encode(&self, _w: &mut Writer) {}
+}
+impl Decode for () {
+    fn decode(_r: &mut Reader) -> Result<Self, WireError> { Ok(()) }
+}
+
+impl Encode for NetHeadData {
+    fn encode(&self, w: &mut Writer) {
+        self.url.encode(w);
+        self.status.encode(w);
+        self.reason.encode(w);
+        self.headers.encode(w);
+        self.content_length.encode(w);
+        self.kind.encode(w);
+        self.url_list.encode(w);
+    }
+}
+impl Decode for NetHeadData {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(NetHeadData {
+            url: Url::decode(r)?,
+            status: u16::decode(r)?,
+            reason: Option::<String>::decode(r)?,
+            headers: Vec::<(String, String)>::decode(r)?,
+            content_length: Option::<u64>::decode(r)?,
+            kind: ResponseType::decode(r)?,
+            url_list: Vec::<Url>::decode(r)?,
+        })
+    }
+}
+
+impl Encode for WsInfo {
+    fn encode(&self, w: &mut Writer) { self.protocol.encode(w); self.extensions.encode(w); self.deflate.encode(w); }
+}
+impl Decode for WsInfo {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(WsInfo { protocol: String::decode(r)?, extensions: String::decode(r)?, deflate: Option::<bool>::decode(r)? })
     }
 }
 
@@ -311,7 +509,7 @@ mod tests {
 
     #[test]
     fn envelopes_round_trip_and_reject_unknown_tags() {
-        let hello = ToRenderer::Hello { profile_dir: Some("/p".into()), lists_dir: None, private: true };
+        let hello = ToRenderer::Hello { filter_lists: vec![("easylist".into(), "! Version: 1\n".into())], private: true };
         assert_eq!(format!("{:?}", from_bytes::<ToRenderer>(&to_bytes(&hello)).unwrap()), format!("{hello:?}"));
         let busy = ToBrowser::Busy { tab: 1, epoch: 2, since_ms_ago: Some(30) };
         assert_eq!(format!("{:?}", from_bytes::<ToBrowser>(&to_bytes(&busy)).unwrap()), format!("{busy:?}"));
@@ -320,6 +518,105 @@ mod tests {
         assert!(from_bytes::<ToBrowser>(&w.buf).is_err());
         assert!(from_bytes::<ToRenderer>(&w.buf).is_err());
         assert!(from_bytes::<RpcCall>(&w.buf).is_err());
+    }
+
+    fn same<T: Encode + Decode + std::fmt::Debug>(v: &T) {
+        let bytes = to_bytes(v);
+        assert_eq!(format!("{:?}", from_bytes::<T>(&bytes).unwrap()), format!("{v:?}"));
+        for n in 0..bytes.len() {
+            assert!(from_bytes::<T>(&bytes[..n]).is_err(), "truncated at {n}");
+        }
+    }
+
+    #[test]
+    fn network_storage_and_websocket_messages_round_trip() {
+        let head = NetHeadData {
+            url: url("https://a.example.test/x"),
+            status: 200,
+            reason: Some("OK".into()),
+            headers: vec![("content-type".into(), "text/plain".into())],
+            content_length: Some(5),
+            kind: ResponseType::Cors,
+            url_list: vec![url("https://a.example.test/"), url("https://a.example.test/x")],
+        };
+        for m in [
+            ToRenderer::NetHead { id: 1, result: Ok(head.clone()) },
+            ToRenderer::NetHead { id: 2, result: Err(FetchError::Cors("no".into())) },
+            ToRenderer::NetHead { id: 2, result: Err(FetchError::Http(404)) },
+            ToRenderer::NetHead { id: 2, result: Err(FetchError::Timeout) },
+            ToRenderer::NetData { id: 3, chunk: vec![1, 2, 3] },
+            ToRenderer::NetEnd { id: 3, error: Some("reset".into()) },
+            ToRenderer::NetEnd { id: 3, error: None },
+            ToRenderer::RedirectCheck { id: 4, url: url("https://b.example.test/") },
+            ToRenderer::WsOpen { id: 5, result: Ok(WsInfo { protocol: "chat".into(), extensions: String::new(), deflate: Some(false) }) },
+            ToRenderer::WsOpen { id: 5, result: Err("refused".into()) },
+            ToRenderer::WsData { id: 5, bytes: vec![0x81, 0x00] },
+            ToRenderer::WsClose { id: 5 },
+            ToRenderer::Reply { id: 9, payload: RpcReply::Entries(vec![("k".into(), "v".into())]) },
+            ToRenderer::Reply { id: 9, payload: RpcReply::Snapshots(vec![("db".into(), vec![1, 2]), ("db2".into(), Vec::new())]) },
+            ToRenderer::Reply { id: 9, payload: RpcReply::Done(Err("full".into())) },
+            ToRenderer::Reply { id: 9, payload: RpcReply::Done(Ok(())) },
+            ToRenderer::Reply {
+                id: 9,
+                payload: RpcReply::File(Ok(Response {
+                    url: url("file:///tmp/a.txt"),
+                    status: 200,
+                    content_type: "text/plain".into(),
+                    charset: None,
+                    body: b"hi".to_vec(),
+                    headers: Vec::new(),
+                    status_text: None,
+                })),
+            },
+            ToRenderer::Reply { id: 9, payload: RpcReply::File(Err(FetchError::Io("x".into()))) },
+        ] {
+            same(&m);
+        }
+        let req = Request::get(url("https://a.example.test/")).with_header("x", "y");
+        for m in [
+            ToBrowser::NetStart { id: 1, req, cancellable: true, has_redirect_check: true },
+            ToBrowser::NetAck { id: 1, bytes: 65536 },
+            ToBrowser::NetCancel { id: 1 },
+            ToBrowser::RedirectCheckReply { id: 1, allow: false },
+            ToBrowser::WsConnect { id: 2, url: url("wss://a.example.test/s"), protocols: vec!["a".into(), "b".into()], initiator: Some(url("https://a.example.test/")) },
+            ToBrowser::WsData { id: 2, bytes: vec![9; 10] },
+            ToBrowser::WsClose { id: 2 },
+        ] {
+            same(&m);
+        }
+        for c in [
+            RpcCall::ReadFile { url: url("file:///tmp/x") },
+            RpcCall::LocalLoad { origin: "https://a.example.test".into() },
+            RpcCall::LocalSet { origin: "o".into(), key: "k".into(), value: Some("v".into()) },
+            RpcCall::LocalSet { origin: "o".into(), key: "k".into(), value: None },
+            RpcCall::LocalClear { origin: "o".into() },
+            RpcCall::IdbLoad { origin: "o".into() },
+            RpcCall::IdbSave { origin: "o".into(), name: "\"db\"".into(), snapshot: vec![1, 2, 3] },
+            RpcCall::IdbDelete { origin: "o".into(), name: "n".into() },
+        ] {
+            same(&c);
+        }
+    }
+
+    #[test]
+    fn hostile_stream_messages_do_not_allocate_or_panic() {
+        // A huge announced chunk or snapshot count in a tiny message.
+        for tag in [6u32, 10] {
+            let mut w = Writer::new();
+            w.tag(tag);
+            w.u64(1);
+            w.u64(u64::MAX);
+            assert!(from_bytes::<ToRenderer>(&w.buf).is_err());
+        }
+        let mut w = Writer::new();
+        w.tag(7);
+        w.u64(u64::MAX);
+        assert!(from_bytes::<RpcReply>(&w.buf).is_err());
+        let mut w = Writer::new();
+        w.tag(5);
+        w.u64(1);
+        w.tag(9);
+        assert!(from_bytes::<ToRenderer>(&w.buf).is_err(), "unknown Result tag");
     }
 
     #[test]
