@@ -9,7 +9,32 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Byte budget per SourceBuffer before coded frame eviction (as Chrome:
 /// 12 MB audio, 150 MB video).
 const AUDIO_QUOTA: usize = 12 << 20;
-const VIDEO_QUOTA: usize = 150 << 20;
+const DEFAULT_VIDEO_QUOTA: usize = 150 << 20;
+static VIDEO_QUOTA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_VIDEO_QUOTA);
+
+/// Set the byte budget of a video SourceBuffer (devices with little memory
+/// use less than Chrome's 150 MB; the page then gets QuotaExceededError
+/// sooner and drops what it played, as it does in other browsers).
+pub fn set_video_quota(bytes: usize) {
+    VIDEO_QUOTA.store(bytes.max(AUDIO_QUOTA), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Coded frame bytes held by every SourceBuffer of the process (diagnostics).
+static BUFFERED_BYTES: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn buffered_bytes() -> usize {
+    BUFFERED_BYTES.load(std::sync::atomic::Ordering::Relaxed).max(0) as usize
+}
+
+fn account(delta: isize) {
+    BUFFERED_BYTES.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl Drop for TrackBuffer {
+    fn drop(&mut self) {
+        account(-(self.bytes as isize));
+    }
+}
 
 /// Coded frames of one track, in decode order.
 pub struct TrackBuffer {
@@ -80,6 +105,7 @@ impl TrackBuffer {
                 }
                 if g.pts >= rs - tol && g.pts < re - tol {
                     self.bytes -= g.data.len();
+                    account(-(g.data.len() as isize));
                     self.frames.remove(i);
                     removed_any = true;
                     continue;
@@ -94,6 +120,7 @@ impl TrackBuffer {
             let j = at;
             while j < self.frames.len() && !self.frames[j].key {
                 self.bytes -= self.frames[j].data.len();
+                account(-(self.frames[j].data.len() as isize));
                 self.frames.remove(j);
             }
         }
@@ -109,6 +136,7 @@ impl TrackBuffer {
             }
         }
         self.bytes += f.data.len();
+        account(f.data.len() as isize);
         self.last_dts = Some(f.dts);
         self.highest_end = Some(self.highest_end.map_or(end, |h: f64| h.max(end)));
         self.frames.insert(at, f);
@@ -123,6 +151,7 @@ impl TrackBuffer {
             let f = &self.frames[i];
             if f.pts >= start && f.pts < end {
                 self.bytes -= f.data.len();
+                account(-(f.data.len() as isize));
                 self.frames.remove(i);
                 removed_key_run = self.info.kind == TrackKind::Video;
                 continue;
@@ -132,6 +161,7 @@ impl TrackBuffer {
                     removed_key_run = false;
                 } else {
                     self.bytes -= f.data.len();
+                    account(-(f.data.len() as isize));
                     self.frames.remove(i);
                     continue;
                 }
@@ -378,7 +408,7 @@ impl SourceBufferState {
     /// the playback position. Returns false when nothing more can be
     /// evicted (QuotaExceededError).
     pub fn evict(&mut self, incoming: usize, now: f64) -> bool {
-        let quota = if self.tracks.iter().any(|t| t.info.kind == TrackKind::Video) { VIDEO_QUOTA } else { AUDIO_QUOTA };
+        let quota = if self.tracks.iter().any(|t| t.info.kind == TrackKind::Video) { VIDEO_QUOTA.load(std::sync::atomic::Ordering::Relaxed) } else { AUDIO_QUOTA };
         if self.bytes() + incoming <= quota {
             return true;
         }

@@ -110,13 +110,14 @@ fn mb(bytes: usize) -> String {
 pub fn process_line(label: &str) -> String {
     let (used, free) = heap_in_use();
     format!(
-        "{label} proc rss={} heap_used={} heap_free={} threads={} live_pages={} live_realms={}",
+        "{label} proc rss={} heap_used={} heap_free={} threads={} live_pages={} live_realms={} mse={}",
         mb(rss_kb().unwrap_or(0) as usize * 1024),
         mb(used),
         mb(free),
         threads().unwrap_or(0),
         rabbithole_engine::LIVE_PAGES.load(std::sync::atomic::Ordering::Relaxed),
-        rabbithole_engine::LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed)
+        rabbithole_engine::LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed),
+        mb(rabbithole_engine::script::media_mse::buffered_bytes())
     )
 }
 
@@ -150,6 +151,10 @@ pub(crate) fn system_property(name: &str) -> String {
     buf[..n as usize].iter().map(|&c| c as u8 as char).collect()
 }
 
+/// Android: most objects a script heap allocates between two collections.
+#[cfg(target_os = "android")]
+const GC_MAX_OBJECTS: usize = 150_000;
+
 /// Android: script threads use the size-class allocator unless
 /// `debug.rabbithole.jspool` is 0 (system allocator, for comparison).
 #[cfg(target_os = "android")]
@@ -161,5 +166,21 @@ pub fn choose_allocator() {
     }
     // Collect script garbage sooner than on desktop.
     rabbithole_js::realm::set_gc_growth_divisor(4);
-    log_line(&format!("allocator: {} gc_growth=1/4", if system { "system (debug.rabbithole.jspool=0)" } else { "size classes" }));
+    // Bound the garbage a busy page can pile up between cycles: the object
+    // table (96 bytes a slot) keeps its size after a collection.
+    rabbithole_js::realm::set_gc_max_objects(GC_MAX_OBJECTS);
+    // Media Source video buffers: `debug.rabbithole.mse_mb` overrides the
+    // budget (default: the engine's 150 MB).
+    if let Ok(mb) = system_property("debug.rabbithole.mse_mb").parse::<usize>() {
+        rabbithole_engine::script::media_mse::set_video_quota(mb << 20);
+    }
+    if system_property("debug.rabbithole.gctrace") == "1" {
+        rabbithole_js::realm::set_gc_log(|line| log_line(line));
+        // A process line every 3 s while tracing, to see what grows when.
+        let _ = std::thread::Builder::new().name("memsample".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            log_line(&process_line("sample"));
+        });
+    }
+    log_line(&format!("allocator: {} gc_growth=1/4 gc_max_objects={GC_MAX_OBJECTS}", if system { "system (debug.rabbithole.jspool=0)" } else { "size classes" }));
 }

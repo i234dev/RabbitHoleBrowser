@@ -132,6 +132,10 @@ pub enum UserEvent {
     Intent,
     /// Android: `onTrimMemory` (see `android::take_pending_trim`).
     Trim,
+    /// Android: the activity became visible or hidden (`android::take_pending_visible`).
+    Visibility,
+    /// Android: the Back gesture or key reached the activity.
+    Back,
     /// A background job finished; the closure runs on the UI thread.
     Task(Box<dyn FnOnce(&mut App) + Send>),
 }
@@ -160,9 +164,21 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         let app = android::app().ok_or("no Android activity")?.clone();
         builder.with_android_app(app);
     }
-    let event_loop = builder
-        .build()
-        .map_err(|e| format!("could not create event loop: {e}"))?;
+    let event_loop = match builder.build() {
+        Ok(l) => l,
+        Err(e) => {
+            // winit builds one event loop per process. A recreated
+            // activity in the same process cannot get another: end the
+            // process (cleanly, status 0) after scheduling a relaunch.
+            #[cfg(target_os = "android")]
+            if matches!(e, winit::error::EventLoopError::RecreationAttempt) {
+                crash::event(format_args!("event loop cannot be recreated: restarting the process"));
+                crash_native::persist_events(true);
+                android::restart_process();
+            }
+            return Err(format!("could not create event loop: {e}"));
+        }
+    };
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "android")]
@@ -270,6 +286,11 @@ pub struct App {
     pub(crate) launch_url: Option<String>,
     /// Android: when the app went to the background (see `check_background_memory`).
     pub(crate) suspended_at: Option<Instant>,
+    /// Android: the activity is stopped (not visible) even if the native
+    /// window still exists (screen off, some window modes).
+    pub(crate) hidden: bool,
+    /// Android: the background work ran and the foreground work is pending.
+    pub(crate) in_background: bool,
     pub(crate) hover_tab: Option<usize>,
     pub(crate) hover_tab_close: bool,
     pub(crate) hover_plus: bool,
@@ -409,6 +430,8 @@ impl App {
             force_mobile: false,
             launch_url: None,
             suspended_at: None,
+            hidden: false,
+            in_background: false,
             hover_tab: None,
             hover_tab_close: false,
             hover_plus: false,
@@ -972,11 +995,102 @@ impl App {
         memlog::purge_later();
     }
 
+    /// Android: the app is out of view: no native window or the activity is stopped.
+    pub(crate) fn is_backgrounded(&self) -> bool {
+        self.surface.is_none() || self.hidden
+    }
+
+    /// The app went out of view (window destroyed or activity stopped;
+    /// both may report it, in any order): release memory, save state and
+    /// stop counting the session as in use. Idempotent until
+    /// `enter_foreground` runs.
+    #[cfg(target_os = "android")]
+    fn enter_background(&mut self, what: &str) {
+        if self.in_background {
+            return;
+        }
+        self.in_background = true;
+        crash::event(format_args!("{what}"));
+        // "suspended" is a label the IPC codec knows (MemReport).
+        self.log_memory("suspended");
+        self.send_active(ToContent::SetActive(false));
+        self.release_memory(true);
+        self.suspended_at = Some(Instant::now());
+        self.save_session();
+        if !self.options.private {
+            self.history.flush(&self.profile.history_path());
+            if let Ok(mut ls) = self.engine.local_storage.lock() {
+                let _ = ls.save();
+            }
+        }
+        self.save_zoom();
+        self.save_cookies();
+        // The last memory figures go to disk, then the session no longer
+        // counts as in use (a later kill is a background kill).
+        crash_native::persist_events(true);
+        crash::mark_running(false);
+        if self.is_main_window() && !self.options.private {
+            let _ = std::fs::write(self.profile.running_marker(), "background");
+        }
+    }
+
+    /// Back in view with a window: the counterpart of `enter_background`.
+    /// Waits until both the window and the activity are back.
+    #[cfg(target_os = "android")]
+    fn enter_foreground(&mut self) {
+        if !self.in_background || self.hidden || self.surface.is_none() {
+            return;
+        }
+        self.in_background = false;
+        self.suspended_at = None;
+        // A discarded active tab reloads; otherwise it repaints (its
+        // caches were dropped when the app went away). The canvas is
+        // rebuilt by the next redraw.
+        let a = self.active;
+        if self.tabs.get(a).is_some_and(|t| t.discarded) {
+            self.wake_tab(a, true);
+        }
+        self.send_active(ToContent::SetActive(true));
+        crash::mark_running(true);
+        if self.is_main_window() && !self.options.private {
+            let _ = std::fs::write(self.profile.running_marker(), std::process::id().to_string());
+        }
+        self.request_redraw();
+    }
+
+    /// Back key or gesture: close the open popup or overlay, else go back
+    /// in history, else (Android) send the app to the background.
+    pub(crate) fn back_action(&mut self) {
+        if self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some() {
+            self.close_popups();
+            self.request_redraw();
+            return;
+        }
+        if self.save_prompt.is_some() {
+            return self.answer_save_prompt(false);
+        }
+        if self.ui_focus == UiFocus::Find {
+            return self.close_find();
+        }
+        if self.ui_focus != UiFocus::Page {
+            self.ui_focus = UiFocus::Page;
+            self.close_popups();
+            self.sync_url_field();
+            self.request_redraw();
+            return;
+        }
+        if self.tab().is_some_and(|t| t.index > 0) {
+            return self.go_history(-1);
+        }
+        #[cfg(target_os = "android")]
+        android::move_task_to_back();
+    }
+
     /// In the background the active tab is discarded as well (it reloads
     /// and scrolls back when the app returns).
     pub(crate) fn discard_active_in_background(&mut self, why: &str) {
         let a = self.active;
-        if self.surface.is_some() || self.tabs.get(a).is_none_or(|t| t.discarded) {
+        if !self.is_backgrounded() || self.tabs.get(a).is_none_or(|t| t.discarded) {
             return;
         }
         crash::event(format_args!("discard active tab: {why}"));
@@ -989,6 +1103,10 @@ impl App {
     /// process still holds a lot (Android).
     fn check_background_memory(&mut self) {
         let Some(t) = self.suspended_at else { return };
+        if !self.is_backgrounded() {
+            self.suspended_at = None;
+            return;
+        }
         if t.elapsed() < Duration::from_secs(30) {
             return;
         }
@@ -2892,18 +3010,7 @@ impl ApplicationHandler<UserEvent> for App {
                 Ok(s) => self.surface = Some(s),
                 Err(e) => log_error(&format!("could not recreate the surface: {e}")),
             }
-            self.suspended_at = None;
-            // A discarded active tab reloads; otherwise it repaints (its
-            // caches were dropped when the app went away).
-            let a = self.active;
-            if self.tabs.get(a).is_some_and(|t| t.discarded) {
-                self.wake_tab(a, true);
-            }
-            self.send_active(ToContent::SetActive(true));
-            crash::mark_running(true);
-            if self.is_main_window() && !self.options.private {
-                let _ = std::fs::write(self.profile.running_marker(), std::process::id().to_string());
-            }
+            self.enter_foreground();
             self.request_redraw();
             return;
         }
@@ -2958,28 +3065,8 @@ impl ApplicationHandler<UserEvent> for App {
     /// the surface and save state, since the process may be killed.
     #[cfg(target_os = "android")]
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        crash::event(format_args!("app suspended, surface lost"));
         self.surface = None;
-        self.log_memory("suspended");
-        self.send_active(ToContent::SetActive(false));
-        self.release_memory(true);
-        self.suspended_at = Some(Instant::now());
-        self.save_session();
-        if !self.options.private {
-            self.history.flush(&self.profile.history_path());
-            if let Ok(mut ls) = self.engine.local_storage.lock() {
-                let _ = ls.save();
-            }
-        }
-        self.save_zoom();
-        self.save_cookies();
-        // The last memory figures go to disk, then the session no longer
-        // counts as in use (a later kill is a background kill).
-        crash_native::persist_events(true);
-        crash::mark_running(false);
-        if self.is_main_window() && !self.options.private {
-            let _ = std::fs::write(self.profile.running_marker(), "background");
-        }
+        self.enter_background("app suspended, surface lost");
     }
 
     /// Android `onLowMemory`: free what can be rebuilt.
@@ -2988,7 +3075,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.log_memory("low memory");
         #[cfg(target_os = "android")]
         crash_native::persist_events(true);
-        let no_surface = self.surface.is_none();
+        let no_surface = self.is_backgrounded();
         self.release_memory(no_surface);
         if no_surface {
             self.discard_active_in_background("memory warning");
@@ -3014,6 +3101,23 @@ impl ApplicationHandler<UserEvent> for App {
                     self.new_tab(Some(&target), false);
                 }
             }
+            UserEvent::Visibility => {
+                #[cfg(target_os = "android")]
+                if let Some(visible) = android::take_pending_visible() {
+                    self.hidden = !visible;
+                    if visible {
+                        self.enter_foreground();
+                    } else {
+                        self.enter_background("app hidden");
+                    }
+                }
+            }
+            UserEvent::Back => {
+                #[cfg(target_os = "android")]
+                if android::take_pending_back() {
+                    self.back_action();
+                }
+            }
             UserEvent::Trim => {
                 #[cfg(target_os = "android")]
                 if let Some(level) = android::take_pending_trim() {
@@ -3023,7 +3127,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // TRIM_MEMORY_UI_HIDDEN (20) and up: the app is not visible.
                     // RUNNING_LOW (10) and up: the system is short of memory.
                     if level >= 10 {
-                        let no_surface = self.surface.is_none();
+                        let no_surface = self.is_backgrounded();
                         self.release_memory(no_surface);
                         // TRIM_MEMORY_BACKGROUND (40) and up while hidden: drop the page too.
                         if no_surface && level >= 40 {

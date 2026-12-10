@@ -309,6 +309,23 @@ impl FontContext {
         (faces, data, cache.len(), glyph_bytes)
     }
 
+    /// Memory trim: drop what can be rebuilt from the font files (the
+    /// parsed system faces with their SFNT bytes, the bytes and shaper
+    /// faces kept for shaping, shaped runs, glyph bitmaps, hinting data).
+    /// Bundled and web fonts stay: their bytes exist nowhere else. Faces
+    /// are parsed again on first use.
+    pub fn trim_memory(&self) {
+        self.cache.borrow_mut().clear();
+        self.color_cache.borrow_mut().clear();
+        self.hint_faces.borrow_mut().clear();
+        self.shaping.trim();
+        for slot in self.faces.borrow().iter() {
+            if matches!(slot.source, FaceSource::Path(..)) {
+                *slot.font.borrow_mut() = None;
+            }
+        }
+    }
+
     /// Load the bundled fonts (no system font scan; see
     /// [`FontContext::load_system_fonts`] / [`FontContext::with_system_fonts`]).
     pub fn new() -> FontContext {
@@ -1240,6 +1257,35 @@ fn shift_coverage(b: &GlyphBitmap, frac: f32) -> GlyphBitmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_memory_drops_system_face_data_and_measures_the_same_afterwards() {
+        let path = std::env::temp_dir().join(format!("rh-trim-test-{}.ttf", std::process::id()));
+        std::fs::write(&path, include_bytes!("../../../assets/fonts/DejaVuSerif.ttf")).unwrap();
+        let fc = FontContext::new();
+        let id = fc.register(FaceSlot {
+            name: "Trim Test".into(),
+            family: "Trim Test".into(),
+            family_lower: "trim test".into(),
+            weight: 400,
+            italic: false,
+            stretch: (100, 100),
+            generic: None,
+            unicode_range: None,
+            metric_overrides: Default::default(),
+            source: FaceSource::Path(path.clone(), 0),
+            font: RefCell::new(None),
+            failed: Cell::new(false),
+        });
+        let before = fc.measure(id, 16.0, "Hello, world");
+        assert!(before > 0.0);
+        assert!(fc.faces.borrow()[id.0].font.borrow().is_some());
+        fc.trim_memory();
+        assert!(fc.faces.borrow()[id.0].font.borrow().is_none(), "system face dropped");
+        assert_eq!(fc.memory_report().2, 0, "glyph bitmaps dropped");
+        assert_eq!(fc.measure(id, 16.0, "Hello, world"), before, "the face is parsed again on demand");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn layout_and_outline_raster_leave_fallback_geometry_unloaded() {
