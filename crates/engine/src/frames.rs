@@ -2803,7 +2803,9 @@ impl Page {
             };
             // Drawn at its size, whole, with nothing cropped.
             let (src, dest) = (owner.src, owner.dest);
-            if (src.w - image.width as f32).abs() > 0.01 || (src.h - image.height as f32).abs() > 0.01 || src.x.abs() > 0.01 || src.y.abs() > 0.01
+            // (the last row or column of a fractional size is left out: the raster has ceil(size) pixels)
+            let short = |s: f32, full: u32| s <= full as f32 + 0.01 && s >= full as f32 - 1.01;
+            if !short(src.w, image.width) || !short(src.h, image.height) || src.x.abs() > 0.01 || src.y.abs() > 0.01
                 || (dest.w * scale - src.w).abs() > 0.01 || (dest.h * scale - src.h).abs() > 0.01 {
                 reject("frame-scaled");
                 continue;

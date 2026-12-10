@@ -157,15 +157,20 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                 let Some(a) = origin else { fallback!("transformed-video", index) };
                 // A scaled video is placed by the transform, unsnapped.
                 let dest = if a.0 == 1.0 && a.1 == 1.0 { image_rect(map_rect(a, *rect)) } else { map_rect(a, *rect) };
-                // A child frame's raster drawn 1:1 lands on whole device pixels (see paint).
+                // A child frame's raster drawn 1:1 lands on whole device pixels (see paint),
+                // cropped to the device extent of the box.
+                let mut frame_src = None;
                 let dest = match (image.frame_raster, a.0 == 1.0 && a.1 == 1.0) {
                     (true, true) => {
                         let r = map_rect(a, *rect);
-                        let (w, h) = (image.width as f32, image.height as f32);
-                        if (r.w * scale - w).abs() <= 0.01 && (r.h * scale - h).abs() <= 0.01 {
-                            let (x, y) = (((r.x - viewport.x) * scale).round(), ((r.y - raster_y) * scale).round());
-                            Rect::new(viewport.x + x / scale, raster_y + y / scale, w / scale, h / scale)
-                        } else { dest }
+                        let origin = ((r.x - viewport.x) * scale, (r.y - raster_y) * scale);
+                        match frame_extent(origin, (r.w * scale, r.h * scale), image) {
+                            Some((x, y, w, h)) => {
+                                if w < image.width as f32 || h < image.height as f32 { frame_src = Some(Rect::new(0.0, 0.0, w, h)); }
+                                Rect::new(viewport.x + x / scale, raster_y + y / scale, w / scale, h / scale)
+                            }
+                            None => dest,
+                        }
                     }
                     _ => dest,
                 };
@@ -183,7 +188,7 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                 let visible = Rect::new(viewport.x + left / scale, raster_y + top / scale,
                     device_clip.w / scale, device_clip.h / scale);
                 // The normal image painter treats near-full crops as full.
-                let src = if src.x <= 0.0 && src.y <= 0.0 && (src.w - image.width as f32).abs() < 0.5 &&
+                let src = if let Some(cropped) = frame_src { cropped } else if src.x <= 0.0 && src.y <= 0.0 && (src.w - image.width as f32).abs() < 0.5 &&
                     (src.h - image.height as f32).abs() < 0.5 {
                     Rect::new(0.0, 0.0, image.width as f32, image.height as f32)
                 } else { *src };
@@ -995,17 +1000,32 @@ fn snap(r: Rect, canvas: &Canvas) -> Rect {
     snap_edges(r)
 }
 
+/// Whole device pixels `(x, y, w, h)` that the raster of a child frame covers
+/// when it is drawn 1:1: its box's device extent, `round(origin)` to
+/// `round(origin + size)`. The raster has `ceil(size)` pixels, so the last
+/// row or column of a fractional size is left out. `origin` and `size` are in
+/// device pixels. None when the raster is not drawn 1:1.
+pub(crate) fn frame_extent(origin: (f32, f32), size: (f32, f32), image: &rabbithole_gfx::Image) -> Option<(f32, f32, f32, f32)> {
+    let fits = |d: f32, s: u32| (d - s as f32).abs() <= 0.01 || (s as f32 - d.ceil()).abs() <= 0.01;
+    if !fits(size.0, image.width) || !fits(size.1, image.height) { return None; }
+    let (x, y) = (origin.0.round(), origin.1.round());
+    let w = ((origin.0 + size.0).round() - x).clamp(1.0, image.width as f32);
+    let h = ((origin.1 + size.1).round() - y).clamp(1.0, image.height as f32);
+    Some((x, y, w, h))
+}
+
 /// Where the raster of a child frame goes when it is drawn 1:1 under an
-/// axis-aligned scale and translation: its device origin rounded to a whole
-/// pixel (so the picture is copied, not resampled), in local coordinates.
-/// None when it is not drawn 1:1.
-fn frame_raster_rect(r: Rect, image: &rabbithole_gfx::Image, canvas: &Canvas) -> Option<Rect> {
+/// axis-aligned scale and translation (see [`frame_extent`]), in local
+/// coordinates, with the part of the raster to draw when the box is a pixel
+/// smaller than the raster. None when it is not drawn 1:1 (or the crop needs
+/// the extended painter and `ext` is off).
+fn frame_raster_rect(r: Rect, image: &rabbithole_gfx::Image, canvas: &Canvas, ext: bool) -> Option<(Rect, Option<Rect>)> {
     let m = canvas.transform();
     if m[1] != 0.0 || m[2] != 0.0 || !(m[0] > 0.0 && m[3] > 0.0) { return None; }
-    let (w, h) = (image.width as f32, image.height as f32);
-    if (r.w * m[0] - w).abs() > 0.01 || (r.h * m[3] - h).abs() > 0.01 { return None; }
-    let (x, y) = ((r.x * m[0] + m[4]).round(), (r.y * m[3] + m[5]).round());
-    Some(Rect::new((x - m[4]) / m[0], (y - m[5]) / m[3], w / m[0], h / m[3]))
+    let (x, y, w, h) = frame_extent((r.x * m[0] + m[4], r.y * m[3] + m[5]), (r.w * m[0], r.h * m[3]), image)?;
+    let crop = (w < image.width as f32 || h < image.height as f32).then(|| Rect::new(0.0, 0.0, w, h));
+    if crop.is_some() && !ext { return None; }
+    Some((Rect::new((x - m[4]) / m[0], (y - m[5]) / m[3], w / m[0], h / m[3]), crop))
 }
 
 fn snap_edges(r: Rect) -> Rect {
@@ -1910,8 +1930,12 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
             }
         }
         DisplayItem::Image { rect, src, image, opacity, pixelated } => {
-            let r = if image.frame_raster { frame_raster_rect(rect.translate(dx, dy), image, canvas) } else { None };
-            let r = r.unwrap_or_else(|| snap(rect.translate(dx, dy), canvas));
+            let placed = if image.frame_raster { frame_raster_rect(rect.translate(dx, dy), image, canvas, st.ext) } else { None };
+            let (r, crop) = match placed {
+                Some((r, crop)) => (r, crop),
+                None => (snap(rect.translate(dx, dy), canvas), None),
+            };
+            let src = crop.as_ref().unwrap_or(src);
             if r.intersect(&view).is_empty() {
                 return;
             }
@@ -2384,6 +2408,48 @@ mod video_plane_tests {
                 // The filter really changes the picture under the bar.
                 let unfiltered = paint_scene(&backdrop_scene(next.clone(), bar, Vec::new()), &fonts, scale);
                 assert_ne!(unfiltered.data, actual.data);
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_raster_with_a_fractional_size_is_cropped_to_its_box() {
+        let fonts = FontContext::new();
+        // 220 CSS px at 2.625 is 577.5 device px: the raster has 578 rows.
+        let (scale, width, height) = (2.625f32, 40.0f32, 30.0f32);
+        let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
+        assert_ne!(height * scale, h as f32);
+        let mut image = Image::new(w, h, (0..w * h).flat_map(|i| [(i % 251) as u8, (i % 241) as u8, 9, 255]).collect());
+        image.frame_raster = true;
+        let image = Arc::new(image);
+        let (ox, oy) = (3.3f32, 4.04f32); // 10.6 device px down: the box ends a row before the raster does
+        let mut list = DisplayList::default();
+        list.items.push(DisplayItem::Image { rect: Rect::new(ox, oy, width, height), src: Rect::new(0.0, 0.0, w as f32, h as f32), image: image.clone(), opacity: 1.0, pixelated: false });
+        let viewport = Rect::new(0.0, 0.0, 60.0, 50.0);
+        let plane = video_plane_checked(&list, &image, viewport, scale, &fonts, Color::WHITE, 0.0).expect("a fractional frame is placed 1:1");
+        let (x0, y0) = ((ox * scale).round(), (oy * scale).round());
+        let (x1, y1) = (((ox + width) * scale).round(), ((oy + height) * scale).round());
+        assert_eq!((plane.dest.w * scale, plane.dest.h * scale), (x1 - x0, y1 - y0));
+        assert_eq!((plane.src.w, plane.src.h), (x1 - x0, y1 - y0));
+        assert!(plane.src.h < h as f32 || plane.src.w < w as f32, "cropped to the box");
+        // Painted: exactly the box's device pixels carry the raster, nothing else changes.
+        let mut c = Canvas::new((60.0 * scale) as u32, (50.0 * scale) as u32);
+        c.clear(Color::WHITE);
+        c.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        paint_with_fixed_origin(&list, &mut c, &fonts, 0.0, 0.0, (0.0, 0.0));
+        c.pop_transform();
+        for y in 0..c.height {
+            for x in 0..c.width {
+                let inside = (x as f32) >= x0 && (x as f32) < x1 && (y as f32) >= y0 && (y as f32) < y1;
+                let got = c.data[(y * c.width + x) as usize] & 0xffffff;
+                if inside {
+                    let (sx, sy) = (x - x0 as u32, y - y0 as u32);
+                    let i = sy * w + sx;
+                    let want = ((i % 251) << 16) | ((i % 241) << 8) | 9;
+                    assert_eq!(got, want, "pixel {x},{y} is the raster's {sx},{sy}");
+                } else {
+                    assert_eq!(got, 0xffffff, "pixel {x},{y} outside the box is untouched");
+                }
             }
         }
     }

@@ -726,6 +726,17 @@ mod video_tests {
         <video id=v></video><div class=bar><button></button></div>";
 
     #[test]
+    fn a_frame_with_a_fractional_device_size_keeps_the_layer() {
+        // 220 px at 2.625 is 577.5 device px, 947 px at 2.75 is 2604.25: the raster has one row more.
+        for (scale, height) in [(2.625f32, 220), (2.75, 947), (2.6, 83)] {
+            let html = page_with_frame(&format!("margin:8px 0 0 14px;width:120px;height:{height}px"), CHILD, "", "");
+            assert_frame_layer(&html, scale, 1, NOTHING, 3);
+            let sandboxed = html.replace("<iframe ", "<iframe sandbox ");
+            assert_frame_layer(&sandboxed, scale, 1, NOTHING, 3);
+        }
+    }
+
+    #[test]
     fn a_frame_at_a_fractional_device_offset_is_copied_at_whole_pixels() {
         // 14 CSS px at 2.75 is device pixel 38.5; 8 px is 22.
         let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "", "");
