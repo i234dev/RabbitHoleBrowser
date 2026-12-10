@@ -859,6 +859,7 @@ impl App {
             .collect();
         items.push(MenuItem::new("New tab", Action::NewTab).sep());
         items.push(MenuItem::new("Close tab", Action::CloseTabAt(self.active)));
+        items.push(MenuItem::new("Close other tabs", Action::CloseOtherTabs(self.active)).disabled(self.tabs.len() < 2));
         let mut m = self.show_menu_at(items, r.x, r.y);
         m.rect.y = (chrome.bottom_bar().y - m.rect.h).max(0.0);
         self.menu = Some(m);
