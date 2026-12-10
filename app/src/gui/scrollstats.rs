@@ -19,6 +19,11 @@
 //! image installs (count/ms, included in `tick`). The rest of `paint`:
 //! `present` (child frames), `plan` (fixed/sticky layer planning), `tail`
 //! (overlays, scroll containers, video planes and the frame struct).
+//!
+//! UI redraw split (`ui ...`, ms per redraw): `clear` canvas clear, `frame`
+//! page composition (base blit, layers, video), `chrome` scrollbar, bars and
+//! popups, `tabs`/`tool` of which tab bar and toolbar (`toolhit` redraws that reused the saved bars), `lock`/`copy`/`post` the window-buffer lock, pixel copy and
+//! unlock-and-post (queue wait shows up in `lock`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -81,8 +86,17 @@ pub enum C {
     PresentUs,
     PlanUs,
     TailUs,
+    UiClearUs,
+    UiFrameUs,
+    UiChromeUs,
+    UiLockUs,
+    UiCopyUs,
+    UiPostUs,
+    UiTabBarUs,
+    UiToolbarUs,
+    UiToolbarHits,
 }
-const NC: usize = 16;
+const NC: usize = 25;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static VALUES: [AtomicU64; NC] = [ZERO; NC];
@@ -266,6 +280,9 @@ impl ScrollStats {
             ms(C::PlanUs),
             ms(C::TailUs),
         );
+        let n = self.frames.len().max(1) as f32;
+        let per = |c: C| take(c) as f32 / 1000.0 / n;
+        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiChromeUs), per(C::UiLockUs), per(C::UiCopyUs), per(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits));
         log_line(&line);
         self.reset();
     }
@@ -279,7 +296,7 @@ impl ScrollStats {
         self.lat.clear();
         self.unanswered = 0;
         self.stall = (0.0, "");
-        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs] {
+        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits] {
             take(c);
         }
         rabbithole_engine::IMAGE_INSTALLS.store(0, Relaxed);

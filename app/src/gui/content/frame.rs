@@ -251,15 +251,31 @@ impl Frame {
         Rect::new(self.origin.0, self.origin.1, self.canvas.width as f32 / self.scale, self.canvas.height as f32 / self.scale)
     }
 
-    /// Paint the part of the frame visible at `scroll` into `area` of
-    /// `dst` (device px): the frame shifted by the scroll difference, the
-    /// page background where it has no pixels.
-    pub fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
-        dst.fill_rect(area, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
+    /// Scale the frame is shown at and where its canvas' top-left corner
+    /// lands in the window (device px).
+    fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> (f32, f32, f32) {
         // A zoom change is shown at the old scale until the repaint.
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let x = area.x + ((self.origin.0 - scroll.0) * s).round();
         let y = area.y + ((self.origin.1 - scroll.1) * s).round();
+        (s, x, y)
+    }
+
+    /// Will `present` overwrite every pixel of `area` with frame pixels in a
+    /// `width` x `height` window (so nothing needs to be cleared under it)?
+    pub fn covers_area(&self, width: u32, height: u32, area: Rect, scroll: (f32, f32), scale: f32) -> bool {
+        let (_, x, y) = self.placement(area, scroll, scale);
+        covers(width, height, &self.canvas, x as i32, y as i32, area)
+    }
+
+    /// Paint the part of the frame visible at `scroll` into `area` of
+    /// `dst` (device px): the frame shifted by the scroll difference, the
+    /// page background where it has no pixels.
+    pub fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
+        let (s, x, y) = self.placement(area, scroll, scale);
+        if !covers(dst.width, dst.height, &self.canvas, x as i32, y as i32, area) {
+            dst.fill_rect(area, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
+        }
         blit_clipped(dst, &self.canvas, x as i32, y as i32, area);
         if !self.layers.is_empty() {
             let canvas = ((x as i32) as f32, (y as i32) as f32);
@@ -316,6 +332,19 @@ fn container_at(list: &[ScrollContainer], css: (f32, f32), scroll: (f32, f32), a
             Some(false) => *can_x,
         }
     })
+}
+
+/// Does [`blit_clipped`] overwrite every pixel `fill_rect(clip)` would touch
+/// (both cover the whole pixels the rect reaches) in a `dw` x `dh` canvas?
+fn covers(dw: u32, dh: u32, src: &Pixels, x: i32, y: i32, clip: Rect) -> bool {
+    if clip.is_empty() {
+        return false;
+    }
+    let cx0 = (clip.x.floor() as i32).max(0);
+    let cy0 = (clip.y.floor() as i32).max(0);
+    let cx1 = (clip.right().ceil() as i32).min(dw as i32);
+    let cy1 = (clip.bottom().ceil() as i32).min(dh as i32);
+    x <= cx0 && y <= cy0 && x + src.width as i32 >= cx1 && y + src.height as i32 >= cy1
 }
 
 /// Copy `src` to `dst` at (x, y), only inside `clip` (device px).
@@ -407,5 +436,36 @@ mod tests {
         f.present(&mut dst, Rect::new(0.0, 0.0, 2.0, 20.0), (0.0, 140.0), 1.0);
         assert_eq!(dst.data[0], 90);
         assert_eq!(dst.data[19 * 2], Color::WHITE.to_u32());
+    }
+
+    #[test]
+    fn covering_frame_skips_the_background_fill() {
+        let frame = |origin_y: f32| Frame {
+            seq: 1,
+            canvas: Arc::new(Pixels { width: 2, height: 100, data: vec![0x00aa_bbcc; 200].into() }),
+            origin: (0.0, origin_y),
+            scale: 1.0,
+            scroll: (0.0, 0.0),
+            content: (2.0, 1000.0),
+            background: Color::rgb(1, 2, 3),
+            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+        };
+        // A fractional area whose whole pixels the frame covers: stale pixels
+        // inside are overwritten without the (slow) background fill.
+        let area = Rect::new(0.0, 2.5, 2.0, 15.3);
+        let f = frame(0.0);
+        assert!(f.covers_area(2, 40, area, (0.0, 0.0), 1.0));
+        let mut dst = Canvas::new(2, 40);
+        dst.clear(Color::rgb(9, 9, 9));
+        f.present(&mut dst, area, (0.0, 0.0), 1.0);
+        let want = 0x00aa_bbcc;
+        assert_eq!(dst.data[2 * 2], want, "row 2 is reached by the fractional edge");
+        assert_eq!(dst.data[17 * 2], want);
+        assert_eq!(dst.data[18 * 2], Color::rgb(9, 9, 9).to_u32(), "outside the area untouched");
+        // Scrolled so that the frame starts below the top of the area: not covered.
+        let f = frame(5.0);
+        assert!(!f.covers_area(2, 40, area, (0.0, 0.0), 1.0));
+        f.present(&mut dst, area, (0.0, 0.0), 1.0);
+        assert_eq!(dst.data[4 * 2], Color::rgb(1, 2, 3).to_u32(), "background where the frame has no pixels");
     }
 }

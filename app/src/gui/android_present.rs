@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
+use super::scrollstats::{self, C as Stat};
 
 /// `ANativeWindow_Buffer`.
 #[repr(C)]
@@ -33,7 +34,7 @@ const FORMAT_RGBX_8888: i32 = 2;
 /// `0x00RRGGBB` canvas pixel to the buffer's R, G, B, X byte order.
 #[inline]
 fn swizzle(p: u32) -> u32 {
-    (p & 0x0000_ff00) | ((p & 0xff) << 16) | ((p >> 16) & 0xff) | 0xff00_0000
+    (p.swap_bytes() >> 8) | 0xff00_0000
 }
 
 /// Copy the `cw x ch` canvas to (`origin`) of the `full`-sized window surface,
@@ -44,11 +45,15 @@ pub fn present(window: &Window, canvas: &[u32], cw: usize, ch: usize, full: (usi
     let RawWindowHandle::AndroidNdk(h) = handle.as_raw() else { return false };
     let native = h.a_native_window.as_ptr();
     let mut buf = NativeBuffer { width: 0, height: 0, stride: 0, format: 0, bits: std::ptr::null_mut(), reserved: [0; 6] };
+    let st = scrollstats::start();
     // SAFETY: `native` is the live window of this app (the handle borrow
     // outlives the call); `buf` is a valid out structure.
-    if unsafe { ANativeWindow_lock(native, &mut buf, std::ptr::null_mut()) } != 0 {
+    let locked = unsafe { ANativeWindow_lock(native, &mut buf, std::ptr::null_mut()) };
+    scrollstats::end(Stat::UiLockUs, st);
+    if locked != 0 {
         return false;
     }
+    let st = scrollstats::start();
     let ok = buf.bits as usize % 4 == 0
         && matches!(buf.format, FORMAT_RGBA_8888 | FORMAT_RGBX_8888)
         && buf.width as usize >= full.0
@@ -75,8 +80,11 @@ pub fn present(window: &Window, canvas: &[u32], cw: usize, ch: usize, full: (usi
             }
         }
     }
+    scrollstats::end(Stat::UiCopyUs, st);
+    let st = scrollstats::start();
     // SAFETY: the window was locked above.
     unsafe { ANativeWindow_unlockAndPost(native) };
+    scrollstats::end(Stat::UiPostUs, st);
     ok
 }
 

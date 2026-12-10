@@ -249,6 +249,8 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
+    /// Pixels of the mobile toolbar and bottom bar, reused while nothing they show changed.
+    pub(crate) toolbar_cache: render::ToolbarCache,
     pub(crate) ui_focus: UiFocus,
     pub(crate) url_field: TextBuffer,
     /// The URL field shows user-typed text (not the page URL).
@@ -393,6 +395,7 @@ impl App {
             surface: None,
             sink,
             canvas: Canvas::new(1, 1),
+            toolbar_cache: Default::default(),
             ui_focus: UiFocus::Page,
             url_field: TextBuffer::default(),
             url_edited: false,
@@ -2994,6 +2997,12 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let t = Instant::now();
+        // Page frames, video pictures, hover, scripts' state and scrolling, status text,
+        // network events and console lines do not change the toolbar; any other
+        // message may (titles, loading state, downloads, settings...).
+        if !matches!(&event, UserEvent::Content { msg: FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_), .. }) {
+            self.toolbar_cache.invalidate();
+        }
         match event {
             UserEvent::Content { tab_id, epoch, msg } => self.on_content(event_loop, tab_id, epoch, msg),
             UserEvent::Task(f) => f(self),
@@ -3061,6 +3070,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let t = Instant::now();
+        // Redraws and touch moves (a drag scrolling the page) leave the chrome as it was.
+        if !matches!(&event, WindowEvent::RedrawRequested | WindowEvent::Touch(winit::event::Touch { phase: winit::event::TouchPhase::Moved, .. })) {
+            self.toolbar_cache.invalidate();
+        }
         let kind = match &event {
             WindowEvent::RedrawRequested => "redraw",
             WindowEvent::KeyboardInput { .. } => "key",
