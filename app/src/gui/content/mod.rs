@@ -442,9 +442,13 @@ impl ContentHandle {
     /// The OS sandbox layers this tab's renderer reported entering (empty: it
     /// runs without a sandbox; None: not reported yet, or no renderer process).
     #[allow(dead_code)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn sandbox_layers(&self) -> Option<Vec<String>> {
         self.renderer_pid.and_then(super::ipc::host::process_sandbox)
     }
+    #[allow(dead_code)]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn sandbox_layers(&self) -> Option<Vec<String>> { None }
 
     /// The site key this tab's renderer was started for (site process model).
     pub fn site(&self) -> Option<&str> { self.site.as_deref() }
