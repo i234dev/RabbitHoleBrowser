@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use rabbithole_js::{JsResult, Realm, Value, V};
 
 mod changes;
+mod store_update;
 
 use changes::{persist_changes, persist_schema, stale_transaction, storage_error, store_authoritative};
 use crate::{IdbChange, IdbChangeReply};
@@ -836,6 +837,24 @@ mod tests {
             let error = write_snapshot(&mut out, &key, &data).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::WriteZero);
         }
+    }
+
+    #[test]
+    fn indexeddb_bounded_broker_can_reopen_every_acknowledged_commit() {
+        let registry = IndexedDbRegistry::default();
+        let key = ("origin".to_owned(), "database".to_owned());
+        let initial = Committed { version: 1, stores: Stores::from([("store".into(), Arc::from("first"))]) };
+        let snapshot = encode_snapshot(&key, &initial);
+        let limit = snapshot.len();
+        let send = |revision, change, cap| registry.apply_change_with_snapshot_limit(&key.0, &key.1, revision, change, cap);
+        let IdbChangeReply::Applied { revision, .. } = send(0, IdbChange::Replace(snapshot.clone()), limit).unwrap()
+            else { panic!("initial commit was not accepted"); };
+        let change = IdbChange::Stores(vec![("store".into(), crate::IdbStoreUpdate::Replace("longer".into()))]);
+        assert_eq!(send(revision, change, limit).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(send(0, IdbChange::Check, limit - 1).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(matches!(send(0, IdbChange::Check, limit).unwrap(), IdbChangeReply::Stale {
+            revision: actual, snapshot: bytes, ..
+        } if actual == revision && bytes == snapshot));
     }
 
     #[test]

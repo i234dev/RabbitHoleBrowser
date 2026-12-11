@@ -358,10 +358,10 @@ fn indexed_db_stale_writer_cannot_replace_a_recreated_database() {
     let mut a = page(&mut first, A);
     let mut b = page(&mut second, A);
     let setup = r#"
-        var db, outcome, closed = false;
+        var db, outcome, connectionClosed = false;
         const open = indexedDB.open('recreated', 1);
         open.onupgradeneeded = () => open.result.createObjectStore('values').put('original', 1);
-        open.onsuccess = () => { db = open.result; db.onclose = () => { closed = true; }; };
+        open.onsuccess = () => { db = open.result; db.onclose = () => { connectionClosed = true; }; };
     "#;
     first.eval_in_page(&mut a, setup);
     wait(&first, &mut a, "!!db");
@@ -381,7 +381,8 @@ fn indexed_db_stale_writer_cannot_replace_a_recreated_database() {
         };
     "#);
     wait(&second, &mut b, "rebuilt");
-    wait(&first, &mut a, "closed && outcome === 'AbortError'");
+    wait(&first, &mut a, "outcome === 'AbortError'");
+    wait(&first, &mut a, "connectionClosed");
     second.eval_in_page(&mut b, r#"
         const check = indexedDB.open('recreated', 1);
         check.onsuccess = () => {

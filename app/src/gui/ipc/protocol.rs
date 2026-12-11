@@ -9,11 +9,16 @@
 //! first time the buffer is used) and carries the frame without pixels.
 
 use rabbithole_engine::net::{CookieContext, FetchError, Request, Response, ResponseType, Url};
-use rabbithole_engine::script::{IdbChange, IdbChangeReply, WindowInfo, WindowOpenRequest};
+use rabbithole_engine::script::{IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest};
 
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::gui::browsing_context::BlankOrigin;
 use crate::gui::content::{ContentSettings, FromContent, ToContent, ViewSize};
+
+/// Maximum snapshot in a stale-state reply. The encoded envelope adds the
+/// ToRenderer tag, call ID, RpcReply and Result tags, IdbChangeReply tag,
+/// generation, revision and byte vector length. Its size is tested below.
+pub const IDB_SNAPSHOT_REPLY_LIMIT: usize = super::transport::MAX_PAYLOAD - (4 + 8 + 4 + 4 + 4 + 8 + 8 + 8);
 
 /// Channel kind byte of [`ToRenderer`] messages.
 pub const KIND_TO_RENDERER: u8 = 1;
@@ -515,6 +520,25 @@ impl Decode for RpcReply {
     }
 }
 
+impl Encode for IdbStoreUpdate {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::Replace(value) => { w.tag(0); value.encode(w); }
+            Self::Splice { start, end, value } => { w.tag(1); w.u64(*start); w.u64(*end); value.encode(w); }
+        }
+    }
+}
+
+impl Decode for IdbStoreUpdate {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.tag()? {
+            0 => Self::Replace(String::decode(r)?),
+            1 => Self::Splice { start: r.u64()?, end: r.u64()?, value: String::decode(r)? },
+            tag => return Err(WireError::Tag("IdbStoreUpdate", tag)),
+        })
+    }
+}
+
 impl Encode for IdbChange {
     fn encode(&self, w: &mut Writer) {
         match self {
@@ -532,9 +556,9 @@ impl Decode for IdbChange {
             0 => Self::Check,
             1 => Self::Replace(r.byte_vec()?),
             2 => {
-                let count = r.len(16)?;
+                let count = r.len(17)?;
                 let mut stores = Vec::with_capacity(count.min(64));
-                for _ in 0..count { stores.push((String::decode(r)?, String::decode(r)?)); }
+                for _ in 0..count { stores.push((String::decode(r)?, IdbStoreUpdate::decode(r)?)); }
                 Self::Stores(stores)
             }
             3 => Self::Delete,
@@ -672,6 +696,32 @@ mod tests {
     }
 
     #[test]
+    fn indexed_db_store_range_has_bounded_wire_size() {
+        let origin = "http://synthetic.example.test".to_owned();
+        let name = r#""synthetic""#.to_owned();
+        let call_bytes = |call| to_bytes(&ToBrowser::Call { id: 1, tab: 1, epoch: 1, call }).len();
+        let conditional = |change| call_bytes(RpcCall::IdbChange {
+            origin: origin.clone(), name: name.clone(), revision: 1, change,
+        });
+        let whole = call_bytes(RpcCall::IdbSave {
+            origin: origin.clone(), name: name.clone(), snapshot: vec![0; 275_919],
+        });
+        let edit = conditional(IdbChange::Stores(vec![(
+            r#""store0""#.into(), IdbStoreUpdate::Splice { start: 1200, end: 2224, value: "p".repeat(1024) },
+        )]));
+        let check = conditional(IdbChange::Check);
+        let receipt = to_bytes(&ToRenderer::Reply { id: 1, payload: RpcReply::IdbChange(Ok(
+            IdbChangeReply::Applied { generation: 1, revision: 2 },
+        )) }).len();
+        let stale_overhead = to_bytes(&ToRenderer::Reply { id: 1, payload: RpcReply::IdbChange(Ok(
+            IdbChangeReply::Stale { generation: 1, revision: 2, snapshot: Vec::new() },
+        )) }).len();
+        assert_eq!(IDB_SNAPSHOT_REPLY_LIMIT + stale_overhead, super::super::transport::MAX_PAYLOAD);
+        assert!(edit < 1_200 && check < 128 && receipt < 64);
+        eprintln!("idb wire envelope bytes: whole={whole} edit={edit} check={check} receipt={receipt}");
+    }
+
+    #[test]
     fn envelopes_round_trip_and_reject_unknown_tags() {
         let hello = ToRenderer::Hello { filter_lists: vec![("easylist".into(), "! Version: 1\n".into())], private: true };
         assert_eq!(format!("{:?}", from_bytes::<ToRenderer>(&to_bytes(&hello)).unwrap()), format!("{hello:?}"));
@@ -776,7 +826,10 @@ mod tests {
             RpcCall::IdbLoad { origin: "o".into() },
             RpcCall::IdbSave { origin: "o".into(), name: "\"db\"".into(), snapshot: vec![1, 2, 3] },
             RpcCall::IdbChange { origin: "o".into(), name: "db".into(), revision: 12, change: IdbChange::Check },
-            RpcCall::IdbChange { origin: "o".into(), name: "db".into(), revision: 12, change: IdbChange::Stores(vec![("a".into(), "data".into())]) },
+            RpcCall::IdbChange { origin: "o".into(), name: "db".into(), revision: 12, change: IdbChange::Stores(vec![
+                ("a".into(), IdbStoreUpdate::Replace("data".into())),
+                ("b".into(), IdbStoreUpdate::Splice { start: 5, end: 9, value: "猫".into() }),
+            ]) },
             RpcCall::IdbChange { origin: "o".into(), name: "db".into(), revision: 12, change: IdbChange::Replace(vec![3, 5]) },
             RpcCall::IdbChange { origin: "o".into(), name: "db".into(), revision: 12, change: IdbChange::Delete },
             RpcCall::IdbDelete { origin: "o".into(), name: "n".into() },

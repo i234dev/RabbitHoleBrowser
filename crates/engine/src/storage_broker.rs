@@ -47,6 +47,12 @@ impl FileStorageBroker {
         Ok(Self::shared(Arc::new(Mutex::new(LocalStorage::load(local_storage_file))), IndexedDbRegistry::open(indexed_db_dir)?))
     }
 
+    /// Commit only states the renderer can receive again on a revision mismatch.
+    pub fn idb_change_with_snapshot_limit(&self, origin: &str, name: &str, revision: u64,
+        change: IdbChange, limit: usize) -> io::Result<IdbChangeReply> {
+        self.indexed_db.apply_change_with_snapshot_limit(origin, name, revision, change, limit)
+    }
+
     /// Write any `localStorage` change that is not on disk yet.
     pub fn flush(&self) -> io::Result<()> {
         self.local.lock().unwrap().save()
