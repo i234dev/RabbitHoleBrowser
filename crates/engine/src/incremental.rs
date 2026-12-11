@@ -921,7 +921,12 @@ impl Engine {
     }
 
     fn flush_layout_once(&self, page: &mut Page) {
+        let style_t = std::time::Instant::now();
         self.flush_style(page);
+        let style_ms = style_t.elapsed().as_secs_f64() * 1000.0;
+        if style_ms >= 100.0 {
+            rabbithole_script::slowlog::push(format!("flush_style {style_ms:.0}ms"));
+        }
         page.incr.has_containers |= rabbithole_style::take_containers_seen();
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, incr, .. } = page;
@@ -1025,7 +1030,11 @@ impl Engine {
         }
         let prev = std::mem::replace(layout, rabbithole_layout::LayoutTree::empty());
         let t = std::time::Instant::now();
+        let (diag_full, diag_dirty) = (damage.full, damage.dirty.len());
         *layout = rabbithole_layout::layout_incremental(prev, &ctx, &damage);
+        if t.elapsed().as_millis() >= 100 {
+            rabbithole_script::slowlog::push(format!("layout {:.0}ms full={diag_full} dirty={diag_dirty}", t.elapsed().as_secs_f64() * 1000.0));
+        }
         if debug_enabled() {
             let (h, m, n) = rabbithole_layout::take_cache_stats();
             eprintln!("[incr] layout {:?}: cache hits {h}, misses {m}, fresh {n}", t.elapsed());

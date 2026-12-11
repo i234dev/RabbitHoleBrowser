@@ -112,6 +112,45 @@ mod tests_webgl_color_types;
 pub use env::{FormSubmissionValue, HostEnv};
 pub use host::{NodeRef, SessionChange, TargetKey};
 pub use rabbithole_js::exclude_from_watchdog;
+
+/// Diagnostics for long content-thread tasks (`rh-slow` lines in logcat).
+macro_rules! timed {
+    ($name:expr, $e:expr) => {{
+        let t = std::time::Instant::now();
+        let r = $e;
+        if t.elapsed().as_millis() >= 100 {
+            slowlog::push(format!("{} {:.0}ms", $name, t.elapsed().as_secs_f64() * 1000.0));
+        }
+        r
+    }};
+}
+
+pub mod slowlog {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::Mutex;
+    /// Forced style+layout runs inside script (count, microseconds).
+    pub static FORCED_N: AtomicU64 = AtomicU64::new(0);
+    pub static FORCED_US: AtomicU64 = AtomicU64::new(0);
+    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Record a line (bounded).
+    pub fn push(line: String) {
+        if let Ok(mut l) = LINES.lock() {
+            if l.len() < 64 {
+                l.push(line);
+            }
+        }
+    }
+    /// Take the recorded lines.
+    pub fn take() -> Vec<String> {
+        let mut v = rabbithole_js::watchdog_trace::take();
+        v.extend(LINES.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default());
+        v
+    }
+    /// (count, microseconds) of forced layouts so far.
+    pub fn forced() -> (u64, u64) {
+        (FORCED_N.load(Relaxed), FORCED_US.load(Relaxed))
+    }
+}
 pub use rabbithole_js as js;
 
 use env::{with_env, EnvGuard};
@@ -1148,8 +1187,16 @@ impl ScriptHost {
             let slice_end = realm.wall_deadline().map(|deadline| deadline.min(slice_end)).unwrap_or(slice_end);
             state().borrow_mut().last_tick = now_ms;
             realm.begin_task();
+            let sf_t = std::time::Instant::now();
             let mut ran = node::run_ready_script_fetches(realm);
+            if sf_t.elapsed().as_millis() >= 100 {
+                slowlog::push(format!("run_ready_script_fetches {:.0}ms", sf_t.elapsed().as_secs_f64() * 1000.0));
+            }
+            let f_t = std::time::Instant::now();
             ran |= fetch::run_ready_fetches(realm);
+            if f_t.elapsed().as_millis() >= 100 {
+                slowlog::push(format!("run_ready_fetches {:.0}ms", f_t.elapsed().as_secs_f64() * 1000.0));
+            }
             ran |= indexed_db::deliver_notices(realm);
             // Timers due, in order of due time then id.
             loop {
@@ -1196,14 +1243,18 @@ impl ScriptHost {
                 realm.begin_task();
                 host::call_logged(realm, &cb, Value::Undefined, &args, "timer");
                 realm.begin_task();
-                shadow::flush(realm);
+                timed!("shadow_flush(timer)", shadow::flush(realm));
                 if interval.is_none() {
                     host::unroot_value(realm, &cb);
                     for a in &args {
                         host::unroot_value(realm, a);
                     }
                 }
+                let jobs_t = std::time::Instant::now();
                 realm.run_jobs();
+                if jobs_t.elapsed().as_millis() >= 100 {
+                    slowlog::push(format!("run_jobs after timer {:.0}ms", jobs_t.elapsed().as_secs_f64() * 1000.0));
+                }
                 frames::checkpoint();
             }
             // Animation frames (~60 Hz).
@@ -1222,7 +1273,7 @@ impl ScriptHost {
                 let origin = state().borrow().time_origin;
                 // Update animations and send their events, then the
                 // animation frame callbacks (HTML "update the rendering").
-                if webanim::frame(realm, now_ms - origin) {
+                if timed!("webanim_frame", webanim::frame(realm, now_ms - origin)) {
                     ran = true;
                     realm.begin_task();
                     shadow::flush(realm);
@@ -1234,15 +1285,15 @@ impl ScriptHost {
                     host::call_logged(realm, &r.callback, Value::Undefined, &[Value::Number(now_ms - origin)], "requestAnimationFrame");
                     realm.begin_task();
                     host::unroot_value(realm, &r.callback);
-                    shadow::flush(realm);
+                    timed!("shadow_flush(raf)", shadow::flush(realm));
                 }
                 realm.begin_task();
-                realm.run_jobs();
+                timed!("run_jobs(raf)", realm.run_jobs());
                 frames::checkpoint();
             }
             // Network connections (WebSocket / EventSource).
             realm.begin_task();
-            if sockets::has_connections() && sockets::poll(realm) {
+            if sockets::has_connections() && timed!("sockets_poll", sockets::poll(realm)) {
                 ran = true;
                 realm.begin_task();
                 shadow::flush(realm);
@@ -1252,17 +1303,17 @@ impl ScriptHost {
             let origin = state().borrow().time_origin;
             realm.begin_task();
             env::with_env(|e| e.record_remembered_sizes());
-            if natives::update_rendering(realm, now_ms - origin, false) {
+            if timed!("update_rendering_hook", natives::update_rendering(realm, now_ms - origin, false)) {
                 ran = true;
                 realm.begin_task();
-                shadow::flush(realm);
-                realm.run_jobs();
+                timed!("shadow_flush(ur)", shadow::flush(realm));
+                timed!("run_jobs(ur)", realm.run_jobs());
             }
             ran
         });
         let workers = !self.workers.is_empty() || !self.pending_workers.is_empty() || self.has_worker_work();
-        let ran_workers = workers && self.pump_workers(env, now_ms);
-        let ran_service_workers = self.pump_service_workers(env, now_ms);
+        let ran_workers = workers && timed!("pump_workers", self.pump_workers(env, now_ms));
+        let ran_service_workers = timed!("pump_service_workers", self.pump_service_workers(env, now_ms));
         own | ran_workers | ran_service_workers
     }
 

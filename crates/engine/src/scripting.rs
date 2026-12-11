@@ -699,6 +699,8 @@ impl HostEnv for EngineEnv<'_> {
             }
             // The browser's own work does not count against the script.
             rabbithole_script::exclude_from_watchdog(t.elapsed());
+            rabbithole_script::slowlog::FORCED_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            rabbithole_script::slowlog::FORCED_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
                 eprintln!("[layout] forced restyle+layout {:?}", t.elapsed());
             }
@@ -2139,6 +2141,16 @@ impl Engine {
 
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
         self.deliver_resource_timings(page);
+        let phase_start = std::time::Instant::now();
+        let mut phase_at = phase_start;
+        let mut phases = String::new();
+        let mut mark = |name: &str, phases: &mut String| {
+            let ms = phase_at.elapsed().as_secs_f64() * 1000.0;
+            if ms >= 20.0 {
+                phases.push_str(&format!(" {name}={ms:.0}"));
+            }
+            phase_at = std::time::Instant::now();
+        };
         // Images first: install finished background loads, fire their
         // events and advance animations.
         let install_start = std::time::Instant::now();
@@ -2149,11 +2161,13 @@ impl Engine {
         if self.poll_resources(page) {
             images_changed = true;
         }
+        mark("poll", &mut phases);
         let mut img_out = ScriptOutcome::default();
         if images_changed {
             self.relayout_only(page);
             self.shrink_oversized_images(page);
         }
+        mark("relayout", &mut phases);
         if installed {
             use std::sync::atomic::Ordering::Relaxed;
             crate::IMAGE_INSTALLS.fetch_add(1, Relaxed);
@@ -2185,6 +2199,7 @@ impl Engine {
         if scrollend_document.is_some_and(|document| document.is_for(&page.doc)) {
             scroll_out.merge(self.dispatch_event(page, Document::ROOT, "scrollend", plain_init(false)));
         }
+        mark("anim_events", &mut phases);
         let mut out = self.flush_focus_fixup(page);
         let (result, script_out) = if let Some(deadline) = console_deadline {
             let now = self.start.elapsed().as_secs_f64() * 1000.0;
@@ -2194,6 +2209,7 @@ impl Engine {
             (result, self.settle(page, false))
         } else { (Ok(()), self.tick_scripts(page)) };
         out.merge(script_out);
+        mark("scripts", &mut phases);
         // Script animations updated by this frame.
         if page.anim.script.is_some() && self.sync_script_animations(page) {
             images_changed = true;
@@ -2216,6 +2232,11 @@ impl Engine {
                 out.merge(self.finish_window_load(page));
                 page.script.frame_load_pending = page.frame_depth > 0;
             }
+        }
+        mark("rest", &mut phases);
+        let total = phase_start.elapsed().as_secs_f64() * 1000.0;
+        if total >= 150.0 {
+            rabbithole_script::slowlog::push(format!("tick {total:.0}ms:{phases}"));
         }
         out.relayout |= images_changed || img_out.relayout;
         if out.navigation.is_none() {

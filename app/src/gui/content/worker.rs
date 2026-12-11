@@ -733,6 +733,9 @@ impl Worker {
         let st = if self.active { scrollstats::start() } else { None };
         let out = self.engine.tick(page);
         self.apply_outcome(out);
+        for line in rabbithole_engine::script::slowlog::take() {
+            crate::gui::memlog::log_line(&format!("rh-slow {line}"));
+        }
         if st.is_some() {
             scrollstats::count(Stat::TickN);
         }
@@ -814,6 +817,9 @@ impl Worker {
                 let out = self.engine.update_rendering(page);
                 self.apply_outcome(out);
                 scrollstats::end(Stat::RenderUs, st);
+                for line in rabbithole_engine::script::slowlog::take() {
+                    crate::gui::memlog::log_line(&format!("rh-slow {line}"));
+                }
             }
             if self.page.is_some() {
                 self.paint();

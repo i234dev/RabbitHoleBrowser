@@ -1683,7 +1683,10 @@ impl Realm {
             return Err(self.out_of_memory());
         }
         if self.wall_deadline().is_some_and(|d| std::time::Instant::now() >= d) {
-            if !self.terminating { self.watchdog_aborts = self.watchdog_aborts.saturating_add(1); }
+            if !self.terminating {
+                self.watchdog_aborts = self.watchdog_aborts.saturating_add(1);
+                self.trace_watchdog("wall");
+            }
             self.terminating = true;
             return Err(self.new_error("RangeError", "Script execution timed out"));
         }
@@ -1694,12 +1697,26 @@ impl Realm {
                 }
                 if !self.terminating {
                     self.watchdog_aborts = self.watchdog_aborts.saturating_add(1);
+                    self.trace_watchdog("task");
                 }
                 self.terminating = true;
                 return Err(self.new_error("RangeError", "Script execution timed out"));
             }
         }
         Ok(())
+    }
+
+    /// Diagnostics: the innermost frames when the watchdog stops a script.
+    #[cold]
+    fn trace_watchdog(&self, kind: &str) {
+        let frames: Vec<String> = self
+            .frames
+            .iter()
+            .rev()
+            .take(10)
+            .map(|f| format!("{}@{}:{}", f.code().name, f.code().filename, f.code().positions.first().map(|p| p.line).unwrap_or(0)))
+            .collect();
+        crate::watchdog_trace::push(format!("watchdog({kind}) stopped script; frames: {}", frames.join(" < ")));
     }
 
     /// Stop the running script: the heap is over [`Realm::heap_limit`] or

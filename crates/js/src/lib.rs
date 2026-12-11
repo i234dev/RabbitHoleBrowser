@@ -52,6 +52,22 @@ pub mod regex;
 pub mod stack;
 pub mod regs;
 pub mod sampler;
+
+/// Where the watchdog stopped scripts (diagnostics, taken by the embedder).
+pub mod watchdog_trace {
+    use std::sync::Mutex;
+    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    pub fn push(line: String) {
+        if let Ok(mut l) = LINES.lock() {
+            if l.len() < 32 {
+                l.push(line);
+            }
+        }
+    }
+    pub fn take() -> Vec<String> {
+        LINES.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
+    }
+}
 pub mod shape;
 pub mod value;
 pub mod vm;
