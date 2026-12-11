@@ -2559,15 +2559,18 @@ pub(crate) mod tests {
         let secret = std::env::temp_dir().join(format!("rh-ipc-secret-{}", std::process::id()));
         std::fs::write(&secret, "private").unwrap();
         let file = file_url(&secret).to_string();
-        for url in [file.as_str(), "about:home", "rabbithole://settings", "ws://127.0.0.1/", "data:text/plain,x"] {
-            let result = raw.fetch(10, Request::get(u(url)));
+        // One id per request: the browser frees a stream's id only after its
+        // thread ends, a moment after the answer, and refuses a reused id.
+        for (n, url) in [file.as_str(), "about:home", "rabbithole://settings", "ws://127.0.0.1/", "data:text/plain,x"].into_iter().enumerate() {
+            let result = raw.fetch(10 + n as u64, Request::get(u(url)));
             assert!(matches!(&result, Err(FetchError::Other(m)) if m.contains("refused")), "{url}: {result:?}");
         }
         let mut huge = Request::post(u("http://127.0.0.1:9/"), rabbithole_engine::net::Body { content_type: "x".into(), data: vec![0; policy::MAX_BODY + 1] });
         huge.initiator = Some(u("http://127.0.0.1/"));
-        assert!(raw.fetch(11, huge).is_err());
+        let big = raw.fetch(20, huge);
+        assert!(big.is_err(), "{big:?}");
         // The refusals were logged once per kind and the process lives on.
-        assert!(lock(&process.refused).contains("network"));
+        assert!(lock(&process.refused).contains("network"), "{:?}", lock(&process.refused));
         assert!(matches!(raw.call(12, RpcCall::CookieScript { url: u("http://127.0.0.1/") }), RpcReply::Text(Some(_))));
         let _ = std::fs::remove_file(secret);
     }
@@ -3824,6 +3827,7 @@ pub(crate) mod tests {
         method: String,
         path: String,
         body: String,
+        fetch_dest: Option<String>,
     }
 
     /// Serve `respond(request, port)` (a whole HTTP response) on 127.0.0.1 and
@@ -3860,6 +3864,7 @@ pub(crate) mod tests {
                         method: head.split_whitespace().next().unwrap_or("").to_string(),
                         path: path_of(&head),
                         body: String::from_utf8_lossy(&body).to_string(),
+                        fetch_dest: header_of(&head, "sec-fetch-dest"),
                     };
                     log.lock().unwrap().push(request.clone());
                     let _ = stream.write_all(&respond(&request, port));
@@ -3881,6 +3886,24 @@ pub(crate) mod tests {
 
     fn count(seen: &Arc<Mutex<Vec<Seen>>>, host: &str, method: &str, path: &str) -> usize {
         seen.lock().unwrap().iter().filter(|s| s.host == host && s.method == method && s.path == path).count()
+    }
+
+    fn assert_redirect_requests(seen: &Mutex<Vec<Seen>>, final_host: &str, expected: &[(&str, &str, &str, &str)]) {
+        let seen = seen.lock().unwrap();
+        // The final page may queue a favicon on a background thread. Only
+        // its bodyless image GET is optional, even at the same path.
+        let (favicons, requests): (Vec<_>, Vec<_>) = seen.iter().partition(|request| {
+            request.host == final_host
+                && request.method == "GET"
+                && request.path == "/favicon.ico"
+                && request.body.is_empty()
+                && request.fetch_dest.as_deref() == Some("image")
+        });
+        let requests: Vec<_> = requests.iter().map(|request| {
+            (request.host.as_str(), request.method.as_str(), request.path.as_str(), request.body.as_str())
+        }).collect();
+        assert_eq!(requests.as_slice(), expected, "all requests: {seen:?}");
+        assert!(favicons.len() <= 1, "all requests: {seen:?}");
     }
 
     /// A server whose `/start` on 127.0.0.1 answers `status` towards
@@ -3930,9 +3953,7 @@ pub(crate) mod tests {
         assert_ne!(old_pid, new_pid);
         assert!(push, "the redirect keeps the history behaviour of the navigation");
         assert_eq!(next.method, "GET");
-        assert_eq!(count(&seen, "127.0.0.1", "GET", "/start"), 1, "the origin was requested once");
-        assert_eq!(count(&seen, "localhost", "GET", "/landing"), 1, "the target was requested once");
-        assert_eq!(seen.lock().unwrap().len(), 2, "nothing else was requested");
+        assert_redirect_requests(&seen, "localhost", &[("127.0.0.1", "GET", "/start", ""), ("localhost", "GET", "/landing", "")]);
         assert!(gone(old_pid, 10));
     }
 
@@ -3943,10 +3964,7 @@ pub(crate) mod tests {
         assert_eq!(url.path, "/landing");
         assert_eq!(next.method, "POST");
         assert_eq!(next.body.as_ref().map(|b| b.data.clone()), Some(FORM.as_bytes().to_vec()));
-        assert_eq!(count(&seen, "127.0.0.1", "POST", "/start"), 1);
-        assert_eq!(count(&seen, "localhost", "POST", "/landing"), 1);
-        assert_eq!(seen.lock().unwrap().iter().find(|s| s.host == "localhost").unwrap().body, FORM, "with the body");
-        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_redirect_requests(&seen, "localhost", &[("127.0.0.1", "POST", "/start", FORM), ("localhost", "POST", "/landing", FORM)]);
     }
 
     #[test]
@@ -3954,8 +3972,7 @@ pub(crate) mod tests {
         let (port, seen) = cross_site_server(308);
         let (next, ..) = follow_cross_site(Request::post(u(&format!("http://127.0.0.1:{port}/start")), form()), true);
         assert_eq!(next.method, "POST");
-        assert_eq!(count(&seen, "localhost", "POST", "/landing"), 1);
-        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_redirect_requests(&seen, "localhost", &[("127.0.0.1", "POST", "/start", FORM), ("localhost", "POST", "/landing", FORM)]);
     }
 
     #[test]
@@ -3964,10 +3981,7 @@ pub(crate) mod tests {
         let (next, _push, _old, _new, url) = follow_cross_site(Request::post(u(&format!("http://127.0.0.1:{port}/start")), form()), true);
         assert_eq!(url.path, "/landing");
         assert_eq!((next.method.as_str(), next.body.is_none()), ("GET", true));
-        assert_eq!(count(&seen, "127.0.0.1", "POST", "/start"), 1, "the origin received one POST");
-        assert_eq!(count(&seen, "localhost", "GET", "/landing"), 1, "the target received one GET");
-        assert_eq!(seen.lock().unwrap().iter().find(|s| s.host == "localhost").unwrap().body, "");
-        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_redirect_requests(&seen, "localhost", &[("127.0.0.1", "POST", "/start", FORM), ("localhost", "GET", "/landing", "")]);
     }
 
     #[test]
@@ -3988,9 +4002,7 @@ pub(crate) mod tests {
         let Some(FromContent::Committed { url, .. }) = committed else { panic!("no commit") };
         assert_eq!(url.path, "/next");
         assert!(!moved, "no process move");
-        assert_eq!(count(&seen, "127.0.0.1", "GET", "/start"), 1);
-        assert_eq!(count(&seen, "127.0.0.1", "GET", "/next"), 1);
-        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_redirect_requests(&seen, "127.0.0.1", &[("127.0.0.1", "GET", "/start", ""), ("127.0.0.1", "GET", "/next", "")]);
     }
 
     #[test]
@@ -4010,19 +4022,27 @@ pub(crate) mod tests {
         let (h, rx) = t.spawn_with(1, 1, Some("http://127.0.0.1"), cfg);
         h.send(ToContent::Navigate { request: Request::post(u(&format!("http://127.0.0.1:{port}/export")), form()), push_history: true });
         let mut committed = false;
-        let mut status = None;
+        let mut downloading = false;
         let done = until(&rx, 30, |m| {
             committed |= matches!(m, FromContent::Committed { .. });
-            if let FromContent::Status(text) = m {
-                status = Some(text.clone());
-            }
+            downloading |= matches!(m, FromContent::Status(text) if text.starts_with("Downloading"));
             matches!(m, FromContent::Download(crate::gui::loader::DownloadEvent::Done { .. }))
         });
         let Some(FromContent::Download(crate::gui::loader::DownloadEvent::Done { error, .. })) = done else { panic!("no download") };
         assert_eq!(error, None);
         assert_eq!(std::fs::read(dir.join("export.bin")).unwrap(), payload, "the file has every byte");
+        // The download thread and the renderer's load are independent: the
+        // renderer reports "Downloading ..." when its fetch ends with the
+        // marker, which can be after the save finished. Wait for it.
+        if !downloading {
+            until(&rx, 10, |m| {
+                committed |= matches!(m, FromContent::Committed { .. });
+                downloading |= matches!(m, FromContent::Status(text) if text.starts_with("Downloading"));
+                downloading
+            });
+        }
         assert!(!committed, "the renderer showed no page: it received no body");
-        assert!(status.is_some_and(|s| s.starts_with("Downloading")), "the load ended as a download");
+        assert!(downloading, "the load ended as a download");
         // Give a second request time to show up.
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(count(&seen, "127.0.0.1", "POST", "/export"), 1, "the server saw one POST");
