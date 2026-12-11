@@ -1222,16 +1222,42 @@ fn compositor_does_not_repaint_fixed_pages_while_scrolling() {
     let (_, FromContent::Frame(first)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap() else { unreachable!() };
     assert!(motions(&first).contains(&"sticky") && motions(&first).contains(&"fixed"), "{:?}", motions(&first));
     settle(&rx, Duration::from_millis(600));
-    for y in [5.0, 12.0, 30.0, 47.5, 80.0] {
+    // (Scrolling down asks for a repaint once the painted margin ahead drops
+    // under `OVERSCAN_AHEAD * AHEAD_REPAINT_FRACTION` of the viewport: past
+    // scroll 75 here, so stay inside it.)
+    for y in [5.0, 12.0, 30.0, 47.5, 70.0] {
         h.send(ToContent::Scroll { x: 0.0, y });
         assert_eq!(eval_number(&h, &rx, "window.scrollY"), y);
         assert!(wait_for(&rx, 1, Duration::from_millis(300), is_frame).is_none(), "a frame was painted for scroll {y}");
     }
 }
 
-/// With the compositor off the same page is repainted at every step.
+/// The same page with a backdrop-filter header: it reads the pixels below
+/// it, so it depends on the scroll position in software.
+const FIXED_BACKDROP: &str = "<style>*{margin:0}header{position:fixed;top:0;left:0;width:100%;height:30px;background:rgba(120,23,83,.5);backdrop-filter:blur(4px)}\
+    section{height:900px;background:linear-gradient(#123,#9ab)}</style>\
+    <section></section><section></section><section></section><header></header>";
+
+/// Without the compositor, a page that depends on the scroll position is
+/// repainted at every step. (Plain fixed and sticky layers are reused
+/// inside the overscan: see `layers_are_scroll_free`.)
 #[test]
-fn fixed_pages_are_repainted_while_scrolling_without_the_compositor() {
+fn scroll_dependent_pages_are_repainted_while_scrolling_without_the_compositor() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, FIXED_BACKDROP);
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap();
+    settle(&rx, Duration::from_millis(600));
+    for y in [5.0, 12.0, 30.0] {
+        h.send(ToContent::Scroll { x: 0.0, y });
+        frame_at(&rx, y);
+    }
+}
+
+/// Without the compositor, fixed and sticky layers are reused inside the
+/// overscan: no frame per scroll step.
+#[test]
+fn scroll_free_fixed_pages_are_not_repainted_without_the_compositor() {
     let (sink, rx) = sink();
     let h = spawn(1, &sink);
     load(&h, FIXED_AND_STICKY);
@@ -1239,7 +1265,8 @@ fn fixed_pages_are_repainted_while_scrolling_without_the_compositor() {
     settle(&rx, Duration::from_millis(600));
     for y in [5.0, 12.0, 30.0] {
         h.send(ToContent::Scroll { x: 0.0, y });
-        frame_at(&rx, y);
+        assert_eq!(eval_number(&h, &rx, "window.scrollY"), y);
+        assert!(wait_for(&rx, 1, Duration::from_millis(300), is_frame).is_none(), "a frame was painted for scroll {y}");
     }
 }
 
