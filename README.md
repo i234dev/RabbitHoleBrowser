@@ -141,7 +141,7 @@ their own threads.
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
 | 1. Engines and web compatibility | HTML, CSS, layout, JS, Wasm, web APIs | Mostly done | Conformance suites at the levels below and the smoke-site list usable; remaining work is long-tail |
-| 2. Usability | Android app and mobile UI, memory use, media, ad blocking | In progress for 0.2.65 | Daily browsing of the smoke sites on both test phones without crashes or memory kills; ad blocking on by default |
+| 2. Usability | Android app and mobile UI, memory use, media, optional ad blocking | In progress for 0.2.65 | Daily browsing of the smoke sites on both test phones without crashes or memory kills |
 | 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
 | 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Experimental on Linux and macOS, off by default (`RH_MULTIPROCESS=1`); Windows and Android not started | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
 | 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Not started | Measured Speedometer speedups over the baseline JIT, plus hardening |

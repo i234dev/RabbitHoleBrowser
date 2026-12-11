@@ -457,6 +457,11 @@ pub fn filters_dir(profile_dir: &Path) -> PathBuf {
     profile_dir.join("filters")
 }
 
+/// Register the profile directory before building the engine.
+pub fn configure_profile(profile_dir: &Path) {
+    *PROFILE_DIR.lock().unwrap() = Some(profile_dir.to_path_buf());
+}
+
 /// A newer, valid user copy of list `name` in `dir`, if there is one.
 fn user_text(name: &str, dir: &Path) -> Option<String> {
     let user = std::fs::read_to_string(dir.join(format!("{name}.txt"))).ok()?;
@@ -505,12 +510,17 @@ fn build_default() -> Arc<Engine> {
     Arc::new(b.finish())
 }
 
+/// The process-wide engine if it is built.
+pub fn loaded_engine() -> Option<Arc<Engine>> {
+    GLOBAL.read().unwrap().clone()
+}
+
 /// The process-wide engine if it is built. The first call starts building
 /// it on a background thread and returns `None` until it is done (parsing
 /// the bundled lists takes a few hundred milliseconds in a release build).
 pub fn engine() -> Option<Arc<Engine>> {
-    if let Some(e) = GLOBAL.read().unwrap().as_ref() {
-        return Some(e.clone());
+    if let Some(e) = loaded_engine() {
+        return Some(e);
     }
     start_background_load();
     None
@@ -555,7 +565,7 @@ pub fn update_from_text(lists: &[&str]) -> Arc<Engine> {
 /// remembers the directory for later (lazy) builds. Returns the versions of
 /// the user lists in use as `(name, version)`.
 pub fn load_user_lists(profile_dir: &Path) -> Vec<(String, String)> {
-    *PROFILE_DIR.lock().unwrap() = Some(profile_dir.to_path_buf());
+    configure_profile(profile_dir);
     let dir = filters_dir(profile_dir);
     let mut used = Vec::new();
     for (name, _) in LISTS {
@@ -576,20 +586,25 @@ pub fn load_user_lists(profile_dir: &Path) -> Vec<(String, String)> {
 }
 
 /// Validate downloaded list text, save it as `<profile_dir>/filters/<name>.txt`
-/// (atomically) and swap the process-wide engine for one built from the
-/// downloaded lists plus the bundled ones that were not downloaded.
+/// (atomically). If the engine is already loaded, rebuild it with the newer
+/// saved lists and the corresponding bundled fallbacks.
 /// The network part (fetching [`LISTS`] URLs) lives in `rabbithole_net::blocker`.
 pub fn install_downloaded(profile_dir: &Path, name: &str, text: &str) -> Result<String, String> {
     if !LISTS.iter().any(|(n, _)| *n == name) {
         return Err(format!("unknown list {name}"));
     }
     let version = validate_list(text).map_err(str::to_string)?;
+    let _build = BUILD.lock().unwrap();
     let dir = filters_dir(profile_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("{name}.txt.tmp"));
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, dir.join(format!("{name}.txt"))).map_err(|e| e.to_string())?;
-    load_user_lists(profile_dir);
+    configure_profile(profile_dir);
+    if loaded_engine().is_some() {
+        let engine = build_default();
+        *GLOBAL.write().unwrap() = Some(engine);
+    }
     Ok(version)
 }
 
@@ -796,7 +811,8 @@ mod tests {
         );
         assert!(install_downloaded(&dir, "bogus", &text).is_err());
         assert!(install_downloaded(&dir, "easylist", "not a list").is_err());
-        let e = engine().unwrap_or_else(ensure_ready);
+        assert!(loaded_engine().is_none());
+        let e = ensure_ready();
         assert!(
             e.check(&req(
                 "https://only-in-user-list.test/x",
@@ -811,6 +827,25 @@ mod tests {
             load_user_lists(&dir),
             vec![("easylist".to_string(), "999912312359".to_string())]
         );
+        let text = text.replace("999912312359", "999912312360")
+            .replace("||only-in-user-list.test^", "page.test##.updated-rule");
+        assert_eq!(
+            install_downloaded(&dir, "easylist", &text).as_deref(),
+            Ok("999912312360")
+        );
+        let e = loaded_engine().expect("the installed list refreshes the loaded engine");
+        assert!(
+            !e.check(&req(
+                "https://only-in-user-list.test/x",
+                "only-in-user-list.test",
+                "p.test",
+                RequestType::Script,
+                true
+            ))
+            .blocked
+        );
+        let keys = DocKeys { classes: [String::from("updated-rule")].into(), ..DocKeys::default() };
+        assert_eq!(e.hidden_selectors("page.test", &keys), vec![".updated-rule"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

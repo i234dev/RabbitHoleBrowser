@@ -1155,7 +1155,7 @@ impl Worker {
         let blocking = crate::profile::blocking_for(s.block_trackers, &s.adblock_allowed, url);
         // Images fetched under other rules (the other blocking state, or the
         // start-up fallback list) must not be reused by this page.
-        let ready = rabbithole_engine::net::blocker::engine_ready();
+        let ready = blocking && rabbithole_engine::net::blocker::engine_ready();
         if self.engine.loader.fetcher.block_trackers != blocking || self.blocker_ready != ready {
             self.engine.loader.clear_image_cache();
         }

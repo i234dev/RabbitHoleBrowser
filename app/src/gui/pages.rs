@@ -381,16 +381,19 @@ pub struct AdblockSection {
     pub private: bool,
 }
 
-fn adblock_section_html(a: &AdblockSection) -> String {
+fn adblock_section_html(a: &AdblockSection, blocking: bool) -> String {
     let mut out = String::from("<h2>Filter lists</h2><div class=\"card\"><table>");
     for l in &a.lists {
-        let rules = l.rules.map(|n| format!("{n} rules")).unwrap_or_else(|| "rules loading…".into());
+        let rules = match (blocking, l.rules) {
+            (false, _) => String::new(),
+            (true, Some(n)) => format!(" &middot; {n} rules"),
+            (true, None) => " &middot; rules loading…".into(),
+        };
         out.push_str(&format!(
-            "<tr><td class=\"k\">{}</td><td>version {} &middot; {} &middot; {}</td></tr>",
+            "<tr><td class=\"k\">{}</td><td>version {} &middot; {}{rules}</td></tr>",
             escape(l.name),
             escape(&l.version),
-            escape(&l.source),
-            escape(&rules)
+            escape(&l.source)
         ));
     }
     let button = if a.private {
@@ -404,7 +407,12 @@ fn adblock_section_html(a: &AdblockSection) -> String {
     out.push_str("</table></div>");
     out.push_str("<h2>Sites where ads and trackers are allowed</h2>");
     if a.sites.is_empty() {
-        out.push_str("<div class=\"empty\">None. Use the main menu entry “Ads &amp; trackers” on a page to allow one.</div>");
+        let hint = if blocking {
+            "None. Use the main menu entry “Ads &amp; trackers” on a page to allow one."
+        } else {
+            "None."
+        };
+        out.push_str(&format!("<div class=\"empty\">{hint}</div>"));
     } else {
         out.push_str("<ul>");
         for site in &a.sites {
@@ -456,14 +464,14 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     body.push_str("</table></div>");
 
     body.push_str("<h2>Privacy</h2><div class=\"card\"><table>");
-    body.push_str(&toggle_row("Block ads and trackers", "Requests to known tracking domains are not made", "block_trackers", s.block_trackers));
+    body.push_str(&toggle_row("Block ads and trackers", "Off by default. Reload open web pages to apply a change.", "block_trackers", s.block_trackers));
     body.push_str(&toggle_row("Block third-party cookies", "Cross-site subresources get no cookies and cannot set any", "block_third_party_cookies", s.block_third_party_cookies));
     body.push_str(&select_row("Cookie dialogs<br><span class=\"muted\" style=\"font-size:12px\">Answer European cookie-consent banners automatically</span>", "cookie_consent", &[("off", "Off (ask me)"), ("reject", "Auto-reject"), ("accept", "Auto-accept")], s.cookie_consent.id()));
     body.push_str("<tr><td class=\"k\">Handled cookie dialogs</td><td><a class=\"toggle\" href=\"about:autocookies\">Log and per-site rules</a></td></tr>");
     body.push_str("<tr><td class=\"k\">Clear browsing data</td><td><a class=\"toggle\" href=\"rabbithole://data/clear-history\">History</a><a class=\"toggle\" href=\"rabbithole://data/clear-cookies\">All cookies and site data</a><a class=\"toggle\" href=\"rabbithole://data/clear-cache\">Cache</a></td></tr>");
     body.push_str("</table></div>");
 
-    body.push_str(&adblock_section_html(adblock));
+    body.push_str(&adblock_section_html(adblock, s.block_trackers));
 
     body.push_str("<h2>Downloads</h2><div class=\"card\"><table>");
     let dir_help = format!("Empty: {}", escape(default_download_dir));
@@ -898,8 +906,14 @@ mod tests {
         let page = settings_page(&s, &sites, "/home/u/Downloads", None, false, &ad);
         assert!(page.contains("rabbithole://adblock/update"));
         assert!(page.contains("rabbithole://adblock/remove?example.com"));
-        assert!(page.contains("202612090942") && page.contains("bundled") && page.contains("1234"));
+        assert!(page.contains("202612090942") && page.contains("bundled"));
+        assert!(!page.contains("rules loading…"));
         assert!(page.contains("rabbithole://settings/set?key=javascript&amp;value=0"));
+        assert!(page.contains("rabbithole://settings/set?key=block_trackers&amp;value=1"));
+        let enabled = Settings { block_trackers: true, ..s };
+        let enabled_page = settings_page(&enabled, &[], "/home/u/Downloads", None, false, &ad);
+        assert!(enabled_page.contains("rabbithole://settings/set?key=block_trackers&amp;value=0"));
+        assert!(enabled_page.contains("1234 rules"));
         assert!(page.contains("<option value=\"duckduckgo\" selected>"));
         assert!(page.contains("rabbithole://data/clear-site?example.com"));
         assert!(page.contains("2 cookies, zoom 150%"));

@@ -15,8 +15,8 @@ fn main() {
     let w: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1200);
     let h: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(900);
     let mut engine = Engine::new();
-    // The ad blocker (network + cosmetic filters) is on as in the browser;
-    // RH_NO_ADBLOCK=1 turns it off. When on, wait for the filter engine so
+    // The screenshot helper enables network and cosmetic filters by default.
+    // RH_NO_ADBLOCK=1 turns them off. When on, wait for the filter engine so
     // the page is not loaded with the small fallback list.
     engine.loader.fetcher.block_trackers = std::env::var("RH_NO_ADBLOCK").is_err();
     if engine.loader.fetcher.block_trackers {

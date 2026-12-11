@@ -72,7 +72,7 @@ impl App {
                 if self.adblock_sites.sites.remove(&site) {
                     self.save_adblock_sites();
                     self.broadcast_settings();
-                    Some(format!("Ads and trackers are blocked again on {site} (reload its tabs to apply)"))
+                    Some(format!("Removed the blocking exception for {site} (reload its tabs to apply)"))
                 } else {
                     None
                 }

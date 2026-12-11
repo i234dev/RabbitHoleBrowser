@@ -203,11 +203,10 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     } else {
         Profile::locate()
     };
-    // Filter lists: newer downloaded copies are preferred; built on a
-    // background thread so the first navigation never waits. A private
-    // window reads the real profile's lists but never writes them.
+    // Prefer newer downloaded filter lists, even in a private window
+    // (which can't update them).
     let lists_dir = if options.private { Profile::locate().dir } else { profile.dir.clone() };
-    rabbithole_engine::net::blocker::init(&lists_dir);
+    rabbithole_engine::net::blocker::configure_profile(&lists_dir);
     // What renderer processes (RH_MULTIPROCESS=1) read from the profile.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ipc::host::configure(if options.private { None } else { Some(profile.dir.clone()) }, Some(lists_dir.clone()), options.private);
@@ -703,6 +702,9 @@ impl App {
         self.engine.loader.load_scripts = self.settings.javascript;
         self.engine.loader.load_images = self.settings.images;
         self.engine.loader.fetcher.block_trackers = self.settings.block_trackers;
+        if self.settings.block_trackers {
+            rabbithole_engine::net::blocker::preload();
+        }
         self.engine.loader.fetcher.accept_language = self.settings.accept_language.clone();
         if let Ok(mut jar) = self.cookies.lock() {
             jar.block_third_party = self.settings.block_third_party_cookies;
@@ -2831,7 +2833,7 @@ impl App {
     pub(crate) fn toggle_tracker_blocking(&mut self) {
         let v = if self.settings.block_trackers { "0" } else { "1" };
         self.change_setting("block_trackers", v);
-        self.set_status(if self.settings.block_trackers { "Ad and tracker blocking on" } else { "Ad and tracker blocking off" });
+        self.set_status(if self.settings.block_trackers { "Ad and tracker blocking on (reload to apply)" } else { "Ad and tracker blocking off (reload to apply)" });
     }
 
     pub(crate) fn toggle_bookmarks_bar(&mut self) {

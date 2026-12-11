@@ -120,7 +120,7 @@ impl Default for Settings {
         Settings {
             javascript: true,
             images: true,
-            block_trackers: true,
+            block_trackers: false,
             block_third_party_cookies: false,
             homepage: "about:home".into(),
             search_engine: SearchEngine::DuckDuckGo,
@@ -237,7 +237,7 @@ mod tests {
         let s = Settings {
             javascript: false,
             images: true,
-            block_trackers: false,
+            block_trackers: true,
             block_third_party_cookies: true,
             homepage: "https://example.org/".into(),
             search_engine: SearchEngine::Google,
@@ -254,10 +254,15 @@ mod tests {
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse(""), Settings::default());
         let p = Settings::parse("javascript=0\nimages=0\nbogus=1");
-        assert!(!p.javascript && !p.images && p.block_trackers);
+        assert!(!p.javascript && !p.images);
         let dir = std::env::temp_dir().join(format!("rh-settings-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("settings.txt");
+        assert!(!Settings::load(&path).block_trackers);
+        std::fs::write(&path, "javascript=0\n").unwrap();
+        assert!(!Settings::load(&path).block_trackers);
+        std::fs::write(&path, "block_trackers=0\n").unwrap();
+        assert!(!Settings::load(&path).block_trackers);
         s.save(&path);
         assert_eq!(Settings::load(&path), s);
         let _ = std::fs::remove_dir_all(&dir);
