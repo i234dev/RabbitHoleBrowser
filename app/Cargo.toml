@@ -45,3 +45,15 @@ libc = "0.2"
 objc2 = "0.5"
 objc2-foundation = { version = "0.2", default-features = false, features = ["NSData"] }
 objc2-app-kit = { version = "0.2", default-features = false, features = ["NSApplication", "NSImage", "NSResponder"] }
+
+# GPU compositing (experimental, behind RH_GPU_COMPOSITE=1). CGL on macOS
+# needs no feature; EGL covers Android and Linux, WGL/EGL Windows.
+[target.'cfg(target_os = "macos")'.dependencies.glutin]
+version = "0.32"
+default-features = false
+
+[target.'cfg(not(any(target_os = "macos", target_os = "android")))'.dependencies.glutin]
+version = "0.32"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+glow = "0.16"

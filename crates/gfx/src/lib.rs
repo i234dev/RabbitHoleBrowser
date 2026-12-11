@@ -44,6 +44,14 @@ pub fn video_fast() -> bool {
     VIDEO_FAST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Destination used by the Android separable video scaler. It overwrites
+/// every pixel in the clipped rectangle, including for fractional sizes.
+pub fn snapped_video_destination(src: Rect, dest: Rect) -> Option<Rect> {
+    let (x, y) = (dest.x.round(), dest.y.round());
+    let snapped = Rect::new(x, y, dest.right().round() - x, dest.bottom().round() - y);
+    (!snapped.is_empty() && src.w / snapped.w <= 4.0 && src.h / snapped.h <= 4.0).then_some(snapped)
+}
+
 pub fn set_video_fast(on: bool) {
     VIDEO_FAST.store(on, std::sync::atomic::Ordering::Relaxed);
 }

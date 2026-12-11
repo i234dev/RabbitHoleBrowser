@@ -932,12 +932,12 @@ impl Canvas {
             // Fast path: fill the nearest whole-pixel rectangle (at most half a
             // pixel off per edge) with the separable scaler instead of
             // sampling every pixel with fractional edge coverage.
-            let (x0, y0, x1, y1) = (dest.x.round(), dest.y.round(), dest.right().round(), dest.bottom().round());
-            let snapped = Rect::new(x0, y0, x1 - x0, y1 - y0);
-            let b = self.bounds(&snapped.intersect(&clip));
-            if crate::video_fast() && !snapped.is_empty() && !b.is_empty() && (src.w / snapped.w <= 4.0) && (src.h / snapped.h <= 4.0) {
-                crate::video_scale::paint(self, pixels, w, h, src, snapped, b);
-                return true;
+            if let Some(snapped) = crate::snapped_video_destination(src, dest).filter(|_| crate::video_fast()) {
+                let b = self.bounds(&snapped.intersect(&clip));
+                if !b.is_empty() {
+                    crate::video_scale::paint(self, pixels, w, h, src, snapped, b);
+                    return true;
+                }
             }
         }
         if [dest.x, dest.y, dest.w, dest.h].iter().any(|v| v.fract() != 0.0) {
