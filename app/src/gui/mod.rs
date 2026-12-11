@@ -1079,7 +1079,7 @@ impl App {
             self.tab().is_some_and(|t| t.index > 0),
             self.fullscreen_exit_sent.is_some_and(|t| t.elapsed() < FULLSCREEN_BACK_GRACE),
         );
-        crash::event(format_args!("back_action {step:?} index={:?} history={:?}", self.tab().map(|t| t.index), self.tab().map(|t| t.history.len())));
+        nav_event(format_args!("back_action {step:?} index={:?} history={:?}", self.tab().map(|t| t.index), self.tab().map(|t| t.history.len())));
         match step {
             // Back leaves a page's fullscreen first (the page sees
             // `fullscreenchange`, as with `document.exitFullscreen()`); the
@@ -1896,7 +1896,7 @@ impl App {
     pub(crate) fn go_history_tab(&mut self, idx: usize, delta: isize) {
         let Some(tab) = self.tabs.get(idx) else { return };
         let target = tab.index as isize + delta;
-        crash::event(format_args!("go_history_tab idx={idx} delta={delta} index={} len={}", tab.index, tab.history.len()));
+        nav_event(format_args!("go_history_tab idx={idx} delta={delta} index={} len={}", tab.index, tab.history.len()));
         if target < 0 || target as usize >= tab.history.len() {
             return;
         }
@@ -3310,7 +3310,7 @@ impl App {
             return;
         }
         let changed = on != self.page_fullscreen;
-        crash::event(format_args!("sync_page_fullscreen on={on} orientation={orientation:?}"));
+        nav_event(format_args!("sync_page_fullscreen on={on} orientation={orientation:?}"));
         self.page_fullscreen = on;
         self.page_orientation = orientation;
         #[cfg(target_os = "android")]
@@ -3423,4 +3423,12 @@ mod back_step_tests {
         // Still fullscreen (the page has not answered yet): the exit is sent again.
         assert_eq!(back_step(true, false, false, UiFocus::Page, true, true), BackStep::ExitFullscreen);
     }
+}
+
+/// A Back, history or fullscreen step: kept in the crash event ring (and
+/// in logcat on Android).
+fn nav_event(args: std::fmt::Arguments<'_>) {
+    #[cfg(target_os = "android")]
+    log::info!("{args}");
+    crash::event(args);
 }
