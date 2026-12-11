@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeSet, io, sync::Arc};
 use rabbithole_js::{Realm, Value};
-use crate::{IdbChange, IdbChangeReply};
+use crate::{IdbChange, IdbChangeReply, IdbStoreUpdate};
 use super::{
     Backend, Committed, IndexedDbRegistry, Notice, Registry, Stores, MAX_ORIGIN_BYTES,
     encode_snapshot, invalid_snapshot, validated_snapshot,
@@ -91,11 +91,11 @@ impl IndexedDbRegistry {
                 let mut committed = db.committed.clone();
                 let mut payload_bytes = 0usize;
                 for (name, value) in stores {
-                    payload_bytes = payload_bytes.saturating_add(name.len()).saturating_add(value.len());
+                    payload_bytes = payload_bytes.saturating_add(name.len()).saturating_add(value.payload_len());
                     if payload_bytes > MAX_ORIGIN_BYTES { return Err(invalid_snapshot()); }
                     if !seen.insert(name.clone()) { return Err(invalid_snapshot()); }
                     let slot = committed.stores.get_mut(&name).ok_or_else(invalid_snapshot)?;
-                    *slot = Arc::from(value);
+                    *slot = value.apply(slot)?;
                 }
                 store_authoritative(&mut registry, &key, committed, false)?
             }
@@ -181,7 +181,9 @@ pub(super) fn persist_changes(registry: &mut Registry, key: &(String, String), p
             return store_authoritative(registry, key, committed, false).map(|_| ());
         };
         validate_quota(registry, key, &committed)?;
-        let stores = changes.iter().map(|(name, data)| (name.clone(), data.to_string())).collect();
+        let stores = changes.iter().map(|(name, data)| {
+            (name.clone(), IdbStoreUpdate::between(&pinned[name], data))
+        }).collect();
         match broker.idb_change(&key.0, &key.1, db.revision, IdbChange::Stores(stores))? {
             IdbChangeReply::Applied { generation, revision } => {
                 let db = registry.databases.get_mut(key).unwrap();

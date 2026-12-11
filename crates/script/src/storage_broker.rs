@@ -12,12 +12,20 @@
 
 use std::io;
 
+/// One change to a serialized object store at an agreed database revision.
+/// Offsets are UTF-8 byte boundaries in the previously committed payload.
+#[derive(Clone, Debug)]
+pub enum IdbStoreUpdate {
+    Replace(String),
+    Splice { start: u64, end: u64, value: String },
+}
+
 /// A conditional operation on one database in the browser's live registry.
 #[derive(Clone, Debug)]
 pub enum IdbChange {
     Check,
     Replace(Vec<u8>),
-    Stores(Vec<(String, String)>),
+    Stores(Vec<(String, IdbStoreUpdate)>),
     Delete,
 }
 

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use rabbithole_js::{JsResult, Realm, Value, V};
 
 mod changes;
+mod store_update;
 
 use changes::{persist_changes, persist_schema, stale_transaction, storage_error, store_authoritative};
 use crate::{IdbChange, IdbChangeReply};
