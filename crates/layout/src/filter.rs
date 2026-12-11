@@ -2,7 +2,7 @@
 //! to premultiplied RGBA pixel buffers (components in 0..=1): shared with
 //! the SVG renderer, which also evaluates `url()` filters.
 
-pub(crate) use rabbithole_svg::filter::css::{apply, from_black_white, from_opaque, spread, to_rgba, Pixels};
+pub(crate) use rabbithole_svg::filter::css::{apply, blur_reduction, enlarged, from_black_white, from_opaque, spread, to_rgba, Pixels};
 use rabbithole_gfx::Rect;
 use rabbithole_style::FilterOp;
 use rabbithole_svg::filter::{FilterDef, FilterItem};

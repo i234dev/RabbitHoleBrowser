@@ -56,9 +56,82 @@ fn box_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizont
     }
 }
 
+/// Reduction factor for a wide blur: a gaussian with a large sigma is
+/// smooth enough to be computed on a copy reduced `f` times (sigma / f stays
+/// at 4 px or more) and enlarged again, which costs about 1 / f² as much.
+pub fn blur_reduction(sigma: f32) -> usize {
+    let mut f = 1;
+    while f < 8 && sigma / (f as f32 * 2.0) >= 4.0 {
+        f *= 2;
+    }
+    f
+}
+
+/// Average `f`×`f` blocks (the area outside the buffer counts as transparent).
+fn reduce(p: &Pixels, f: usize) -> Pixels {
+    let (w, h) = (p.w.div_ceil(f), p.h.div_ceil(f));
+    let mut out = Pixels::new(w, h);
+    let norm = 1.0 / (f * f) as f32;
+    for y in 0..p.h {
+        let row = &p.px[y * p.w..(y + 1) * p.w];
+        let o = &mut out.px[(y / f) * w..(y / f + 1) * w];
+        for (x, c) in row.iter().enumerate() {
+            let d = &mut o[x / f];
+            for k in 0..4 {
+                d[k] += c[k] * norm;
+            }
+        }
+    }
+    out
+}
+
+/// `small` (rendered at 1 / `f` of the size) enlarged to `w`×`h`.
+pub fn enlarged(small: &Pixels, f: usize, w: usize, h: usize) -> Pixels {
+    let mut p = Pixels::new(w, h);
+    enlarge(small, f, &mut p);
+    p
+}
+
+/// Bilinear enlargement of `small` (reduced `f` times) into `p`.
+fn enlarge(small: &Pixels, f: usize, p: &mut Pixels) {
+    let inv = 1.0 / f as f32;
+    let (sw, sh) = (small.w, small.h);
+    let xs: Vec<(usize, usize, f32)> = (0..p.w).map(|x| {
+        let sx = ((x as f32 + 0.5) * inv - 0.5).max(0.0);
+        let x0 = (sx as usize).min(sw - 1);
+        (x0, (x0 + 1).min(sw - 1), sx - x0 as f32)
+    }).collect();
+    for y in 0..p.h {
+        let sy = ((y as f32 + 0.5) * inv - 0.5).max(0.0);
+        let y0 = (sy as usize).min(sh - 1);
+        let (y1, ty) = ((y0 + 1).min(sh - 1), sy - y0 as f32);
+        let (r0, r1) = (&small.px[y0 * sw..(y0 + 1) * sw], &small.px[y1 * sw..(y1 + 1) * sw]);
+        for (x, &(x0, x1, tx)) in xs.iter().enumerate() {
+            let mut c = [0.0f32; 4];
+            for k in 0..4 {
+                let top = r0[x0][k] + (r0[x1][k] - r0[x0][k]) * tx;
+                let bot = r1[x0][k] + (r1[x1][k] - r1[x0][k]) * tx;
+                c[k] = top + (bot - top) * ty;
+            }
+            p.px[y * p.w + x] = c;
+        }
+    }
+}
+
 /// Gaussian blur (three box blurs) with standard deviation `sigma` px.
 pub fn blur(p: &mut Pixels, sigma: f32) {
     if sigma <= 0.0 || p.w == 0 || p.h == 0 {
+        return;
+    }
+    blur_reduced(p, sigma, blur_reduction(sigma));
+}
+
+/// [`blur`] computed on a copy reduced `f` times (`f` = 1: at full size).
+fn blur_reduced(p: &mut Pixels, sigma: f32, f: usize) {
+    if f > 1 {
+        let mut small = reduce(p, f);
+        blur(&mut small, sigma / f as f32);
+        enlarge(&small, f, p);
         return;
     }
     // Box size for three passes (SVG 1.1 feGaussianBlur).
@@ -229,5 +302,35 @@ mod tests {
         let p = from_black_white(&[0x7f0000], &[0xff7f7f], 1, 1);
         assert!((p.px[0][3] - 0.5).abs() < 0.01);
         assert!((p.px[0][0] - 0.5).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod blur_tests {
+    use super::*;
+
+    /// A wide blur computed on a reduced copy stays close to the exact one
+    /// and keeps the total amount of light.
+    #[test]
+    fn reduced_blur_matches_exact() {
+        let (w, h) = (320, 240);
+        let mut p = Pixels::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let on = (x / 40 + y / 30) % 2 == 0;
+                p.px[y * w + x] = if on { [0.8, 0.4, 0.2, 1.0] } else { [0.0, 0.0, 0.0, 1.0] };
+            }
+        }
+        let sigma = 40.0;
+        assert!(blur_reduction(sigma) >= 4);
+        let (mut exact, mut fast) = (p.clone(), p.clone());
+        blur_reduced(&mut exact, sigma, 1);
+        blur(&mut fast, sigma);
+        let worst = exact.px.iter().zip(&fast.px).flat_map(|(a, b)| (0..4).map(move |k| (a[k] - b[k]).abs())).fold(0.0f32, f32::max);
+        assert!(worst < 0.06, "worst difference {worst}");
+        let sum = |q: &Pixels| q.px.iter().map(|c| c[0]).sum::<f32>();
+        assert!((sum(&exact) - sum(&fast)).abs() / sum(&exact) < 0.02);
+        // Small blurs are not reduced.
+        assert_eq!(blur_reduction(6.0), 1);
     }
 }

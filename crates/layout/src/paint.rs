@@ -1191,6 +1191,52 @@ pub fn paint_items_region(items: &[DisplayItem], canvas: &mut Canvas, fonts: &Fo
     canvas.pop_clip();
 }
 
+thread_local! {
+    static ITEM_PROFILE: std::cell::RefCell<Option<ItemProfile>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Per-variant paint cost collected by [`start_item_profile`].
+#[derive(Default)]
+pub struct ItemProfile {
+    /// Variant name -> (items, microseconds).
+    pub by_kind: std::collections::HashMap<String, (u32, u64)>,
+    /// The slowest single items: (microseconds, variant, short debug text).
+    pub slowest: Vec<(u64, String, String)>,
+}
+
+/// Start collecting what each display item costs to paint on this thread
+/// (diagnostics: scroll statistics on Android).
+pub fn start_item_profile() {
+    ITEM_PROFILE.with(|p| *p.borrow_mut() = Some(ItemProfile::default()));
+}
+
+/// Stop collecting and return the profile.
+pub fn take_item_profile() -> Option<ItemProfile> {
+    ITEM_PROFILE.with(|p| p.borrow_mut().take())
+}
+
+fn item_profile_on() -> bool {
+    ITEM_PROFILE.with(|p| p.borrow().is_some())
+}
+
+fn record_item(item: &DisplayItem, d: std::time::Duration) {
+    let us = d.as_micros() as u64;
+    ITEM_PROFILE.with(|p| {
+        let mut p = p.borrow_mut();
+        let Some(p) = p.as_mut() else { return };
+        let dbg = format!("{item:?}");
+        let name: String = dbg.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let e = p.by_kind.entry(name.clone()).or_default();
+        e.0 += 1;
+        e.1 += us;
+        if us >= 20_000 {
+            p.slowest.push((us, name, dbg.chars().take(200).collect()));
+            p.slowest.sort_by(|a, b| b.0.cmp(&a.0));
+            p.slowest.truncate(6);
+        }
+    });
+}
+
 /// Paint a balanced range of display items using the same origin and culling as a full paint.
 pub fn paint_items(items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontContext, scroll_x: f32, scroll_y: f32, view: Rect, fixed_origin: (f32, f32)) {
     let mut st = State {
@@ -1206,8 +1252,16 @@ pub fn paint_items(items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontConte
         ext: gfx_ext_available(),
         views: Vec::new(),
     };
-    for item in items {
-        paint_item(item, canvas, fonts, &mut st, view);
+    if item_profile_on() {
+        for item in items {
+            let t = std::time::Instant::now();
+            paint_item(item, canvas, fonts, &mut st, view);
+            record_item(item, t.elapsed());
+        }
+    } else {
+        for item in items {
+            paint_item(item, canvas, fonts, &mut st, view);
+        }
     }
     // Balance anything left open.
     while let Some(c) = st.clips.pop() {
@@ -1313,6 +1367,14 @@ fn mask_renders(items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext, st:
 /// Device pixel bounds of a local rect under the canvas transform, within
 /// the canvas.
 fn device_bounds(canvas: &Canvas, r: Rect) -> Option<(i32, i32, usize, usize)> {
+    device_bounds_padded(canvas, r, 0.0)
+}
+
+/// [`device_bounds`] extended by `pad` device px beyond the canvas edges
+/// (never beyond `r`): a filter that spreads content then sees what lies just
+/// outside the canvas, so pixels near its edge do not depend on where the
+/// canvas happens to end (reused rows stay equal to a fresh paint).
+fn device_bounds_padded(canvas: &Canvas, r: Rect, pad: f32) -> Option<(i32, i32, usize, usize)> {
     let d = rabbithole_gfx::path::transform_rect_bounds(&canvas.transform(), r);
     let x0 = d.x.floor().max(0.0) as i32;
     let y0 = d.y.floor().max(0.0) as i32;
@@ -1322,7 +1384,16 @@ fn device_bounds(canvas: &Canvas, r: Rect) -> Option<(i32, i32, usize, usize)> {
     // The group's output cannot affect any pixel outside these bounds.
     // Keep all input pixels when it overlaps: blur can sample past the clip.
     let output = Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
-    (!output.intersect(&canvas.clip()).is_empty()).then(|| (x0, y0, (x1 - x0) as usize, (y1 - y0) as usize))
+    if output.intersect(&canvas.clip()).is_empty() { return None; }
+    if pad <= 0.0 {
+        return Some((x0, y0, (x1 - x0) as usize, (y1 - y0) as usize));
+    }
+    let pad = pad.ceil().min(4096.0);
+    let px0 = (d.x.floor() as f32).max(x0 as f32 - pad) as i32;
+    let py0 = (d.y.floor() as f32).max(y0 as f32 - pad) as i32;
+    let px1 = ((d.x + d.w).ceil() as f32).min(x1 as f32 + pad) as i32;
+    let py1 = ((d.y + d.h).ceil() as f32).min(y1 as f32 + pad) as i32;
+    Some((px0, py0, (px1 - px0) as usize, (py1 - py0) as usize))
 }
 
 /// Draw straight RGBA pixels at device position (x0, y0), clipped by the
@@ -1359,7 +1430,8 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
         }
         return;
     }
-    let Some((x0, y0, w, h)) = device_bounds(canvas, local) else { return };
+    let pad = if svg.is_some() { 0.0 } else { crate::filter::spread(filters) * device_scale(&canvas.transform()) };
+    let Some((x0, y0, w, h)) = device_bounds_padded(canvas, local, pad) else { return };
     let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
     // Without a canvas transform the offset goes into the painter's own
     // translation, so boxes snap to pixels exactly as on the page.
@@ -1379,6 +1451,33 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
         }
         c.data
     };
+    // A lone wide blur only needs a reduced copy of the group: render it
+    // at 1 / f of the size, blur it and enlarge it (about f² times cheaper).
+    if let (None, [rabbithole_style::FilterOp::Blur(sigma)]) = (svg, filters) {
+        let scale = device_scale(&canvas.transform());
+        let f = crate::filter::blur_reduction(sigma * scale);
+        if f > 1 {
+            let (rw, rh) = ((w as usize).div_ceil(f), (h as usize).div_ceil(f));
+            let mr = rabbithole_style::multiply_matrix([1.0 / f as f32, 0.0, 0.0, 1.0 / f as f32, 0.0, 0.0], m);
+            let render_small = |bg: Color| {
+                let mut c = Canvas::new(rw as u32, rh as u32);
+                c.clear(bg);
+                c.push_transform(mr);
+                let mut s = State { dx: st.dx, dy: st.dy, frames: Vec::new(), clips: Vec::new(), layers: Vec::new(), fixed_saved: None, fixed_origin: st.fixed_origin, ext: st.ext, mask: None, blend: 0, views: Vec::new() };
+                let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
+                for it in items {
+                    paint_item(it, &mut c, fonts, &mut s, all);
+                }
+                c.data
+            };
+            let (black, white) = (render_small(Color::BLACK), render_small(Color::WHITE));
+            let mut small = crate::filter::from_black_white(&black, &white, rw, rh);
+            crate::filter::apply(&mut small, filters, scale / f as f32);
+            let px = crate::filter::enlarged(&small, f, w as usize, h as usize);
+            draw_device_pixels(canvas, crate::filter::to_rgba(&px), x0, y0, w, h);
+            return;
+        }
+    }
     let black = render(Color::BLACK);
     let white = render(Color::WHITE);
     let mut px = crate::filter::from_black_white(&black, &white, w, h);

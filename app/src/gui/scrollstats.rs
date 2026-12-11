@@ -67,6 +67,13 @@ fn log_line(line: &str) {
     eprintln!("rh-scroll {line}");
 }
 
+/// A free-form diagnostic line (only when on).
+pub fn trace(line: &str) {
+    if on() {
+        log_line(line);
+    }
+}
+
 /// Content-side counters.
 #[derive(Clone, Copy)]
 pub enum C {

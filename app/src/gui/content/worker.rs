@@ -1756,6 +1756,13 @@ impl Worker {
                 self.fixed_trace = Some(reason);
             }
         } else { self.fixed_trace = None; }
+        if layered && scrollstats::on() {
+            match &plan {
+                Ok(p) => scrollstats::trace(&format!("plan layers={} base={} items={} sticky={} fixed_groups={} kinds={:?}", p.layers.len(), p.base, page.display_list.items.len(), page.display_list.sticky.len(), page.display_list.fixed_bounds.len(),
+                    p.layers.iter().map(|l| format!("{:?}:{}", l.0, l.1.len())).take(20).collect::<Vec<_>>())),
+                Err(why) => scrollstats::trace(&format!("plan fallback={why} items={} sticky={} fixed_groups={}", page.display_list.items.len(), page.display_list.sticky.len(), page.display_list.fixed_bounds.len())),
+            }
+        }
         let plan = plan.ok();
         // Can pixels of the previous frame be shifted and reused when the
         // page scrolls? Not with fixed backgrounds (the list is rebuilt per
@@ -1801,6 +1808,14 @@ impl Worker {
             let exact = (shift - dy as f32).abs() < 0.01 && dy.unsigned_abs() < h as u64;
             let old_damage_origin = c.fixed_scroll.unwrap_or(c.origin);
             let damage = if compatible && exact { self.engine.paint_damage_since(page, old_damage_origin) } else { None };
+            if scrollstats::on() {
+                scrollstats::trace(&format!("reuse depends_on_scroll={} layers_free={} scroll_free={scroll_free} reusable={reusable} backdrop={backdrop} fixed_scroll={} split_same={} can_reuse={can_reuse} compatible={compatible} exact={exact} dy={dy} canvas={}x{} want={w}x{h} scale_same={} origin_x_same={} damage={}",
+                    page.layout.depends_on_page_scroll(), plan.as_ref().map_or(false, |p| layers_are_scroll_free(&page.display_list, p)),
+                    fixed_scroll.is_some(), c.fixed_split == fixed_split, c.canvas.width, c.canvas.height, (c.scale - s).abs() < 1e-4, c.origin.0 == origin.0, damage.as_ref().map_or("none".to_string(), |d| format!("{}r/{:.0}css2", d.len(), d.iter().map(|r| r.w * r.h).sum::<f32>()))));
+            }
+            if scrollstats::on() && damage.is_none() && compatible && exact {
+                scrollstats::trace(&format!("damage-none {}", self.engine.paint_damage_diag(page, old_damage_origin)));
+            }
             let mut cv = c.canvas;
             match damage {
                 Some(damage) => {
@@ -1887,6 +1902,9 @@ impl Worker {
                 && self.layer_cache.iter().map(|c| c.kind).eq(plan.layers.iter().map(|l| l.0).filter(|k| !matches!(k, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_))))
         });
         scrollstats::end(Stat::CopyUs, copy_t);
+        if scrollstats::on() {
+            scrollstats::trace(&format!("layer_update={} base_update={} cache_kinds_ok={}", layer_update.is_some(), update.is_some(), self.layer_cache.len()));
+        }
         let layers_t = scrollstats::start();
         let mut layers = Vec::new();
         let mut cache = Vec::new();
@@ -1945,14 +1963,20 @@ impl Worker {
                         canvas.pop_transform();
                     })))
                 };
+                let trace_t = scrollstats::start();
+                if trace_t.is_some() { rabbithole_engine::layout::paint::start_item_profile(); }
+                let mut how = "reuse";
                 let layer = match reuse {
                     Some(i) => self.layer_cache[i].layer.clone(),
-                    None if motion == LayerMotion::Fixed => Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts)),
+                    None if motion == LayerMotion::Fixed => { how = "fixed"; Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts)) }
                     None => match moved() {
-                        Some(layer) => layer,
-                        None => Arc::new(PageLayer::scrolling(items, w, h, s, &page.fonts, origin, fixed_origin, motion)),
+                        Some(layer) => { how = "moved"; layer }
+                        None => { how = "raster"; Arc::new(PageLayer::scrolling(items, w, h, s, &page.fonts, origin, fixed_origin, motion)) }
                     },
                 };
+                if let Some(t) = trace_t {
+                    trace_layer(kind, how, items.len(), t.elapsed(), rabbithole_engine::layout::paint::take_item_profile());
+                }
                 if !layer.is_empty() { layers.push(layer.clone()); }
                 cache.push(CachedLayer { kind, motion, key, items: items.to_vec(), layer });
             }
@@ -3087,6 +3111,24 @@ fn legacy_scroll_paint() -> bool {
 fn no_page_layers() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("RH_NO_PAGE_LAYERS").is_some())
+}
+
+/// `rh-scroll layer ...` diagnostics: how a layer of the plan was produced,
+/// and for rasters the per-variant paint cost and the slowest items.
+fn trace_layer(kind: LayerKind, how: &str, items: usize, took: Duration, profile: Option<rabbithole_engine::layout::paint::ItemProfile>) {
+    if how == "reuse" && took.as_millis() < 5 { return; }
+    let mut line = format!("layer kind={kind:?} how={how} items={items} ms={:.1}", took.as_secs_f64() * 1000.0);
+    if let Some(p) = profile.filter(|p| !p.by_kind.is_empty()) {
+        let mut v: Vec<_> = p.by_kind.iter().collect();
+        v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+        for (name, (n, us)) in v.into_iter().take(5) {
+            line += &format!(" | {name} n={n} ms={:.1}", *us as f64 / 1000.0);
+        }
+        for (us, name, dbg) in &p.slowest {
+            line += &format!(" || slow {name} ms={:.1} {dbg}", *us as f64 / 1000.0);
+        }
+    }
+    scrollstats::trace(&line);
 }
 
 fn debug_time(what: &str, since: Instant) {
