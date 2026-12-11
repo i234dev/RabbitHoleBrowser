@@ -553,6 +553,13 @@ fn exceptions_and_finally() {
     eq("try { undefinedFn(); } catch (e) { e.constructor === ReferenceError }", "true");
     eq("try { JSON.parse('{bad'); } catch (e) { e instanceof SyntaxError }", "true");
     eq("try { eval('var ='); } catch (e) { e.name }", "SyntaxError");
+    // V8's messages for an unterminated string and comment (fingerprinting
+    // scripts compare them), with no position suffix, from direct and
+    // indirect eval alike.
+    eq("try { eval(\"x='\"); } catch (e) { e.message }", "Invalid or unexpected token");
+    eq("try { (0, eval)(\"x='\"); } catch (e) { e.message }", "Invalid or unexpected token");
+    eq("try { eval('/* open'); } catch (e) { e.message }", "Invalid or unexpected token");
+    eq("try { eval('/open'); } catch (e) { e.message }", "Invalid regular expression: missing /");
     eq("var f = () => { throw 'arrow'; }; try { f(); } catch (e) { e }", "arrow");
     eq("function* g() { try { yield 1; } finally { globalThis.gf = 'ran'; } } var it = g(); it.next(); it.next(); gf", "ran");
     eq("var r = []; function f() { for (const x of [1, 2]) { try { if (x == 1) continue; return 'ret'; } finally { r.push('f' + x); } } } f() + r.join()", "retf1,f2");

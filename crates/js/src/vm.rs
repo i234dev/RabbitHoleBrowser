@@ -5237,7 +5237,8 @@ impl Realm {
                 p
             }
             Err(e) => {
-                let msg = format!("{} (eval:{}:{})", e.message, e.line, e.column);
+                // (V8 reports no position in the message of an eval SyntaxError.)
+                let msg = e.message.clone();
                 return Err(self.new_error("SyntaxError", &msg));
             }
         };
