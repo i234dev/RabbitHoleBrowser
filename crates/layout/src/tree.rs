@@ -1557,6 +1557,7 @@ impl LayoutTree {
     /// Fixed boxes are tested at their layout position (scroll 0).
     pub fn node_at(&self, x: f32, y: f32) -> Option<NodeId> {
         let mut h = Hit {
+            skip_hidden: false,
             page_scroll: (0.0, 0.0),
             skip_fixed: false,
             viewport: self.viewport,
@@ -1568,11 +1569,16 @@ impl LayoutTree {
     /// tested first (they do not scroll), then the document at
     /// `(x + scroll_x, y + scroll_y)`.
     pub fn node_at_with_scroll(&self, x: f32, y: f32, page_scroll: (f32, f32)) -> Option<NodeId> {
+        self.node_at_with_scroll_opts(x, y, page_scroll, false)
+    }
+
+    fn node_at_with_scroll_opts(&self, x: f32, y: f32, page_scroll: (f32, f32), skip_hidden: bool) -> Option<NodeId> {
         let mut fixed = Vec::new();
         collect_fixed(&self.root, &mut fixed);
         // Later fixed boxes / higher z-index are on top.
         fixed.sort_by_key(|b| b.style.z_index.unwrap_or(0));
         let mut h = Hit {
+            skip_hidden,
             page_scroll,
             skip_fixed: false,
             viewport: self.viewport,
@@ -1589,12 +1595,21 @@ impl LayoutTree {
     /// Innermost user-scrollable box containing the point (document
     /// coordinates) whose content exceeds its padding box.
     pub fn scroll_container_at(&self, x: f32, y: f32) -> Option<ScrollInfo> {
-        fn walk(b: &LayoutBox, x: f32, y: f32) -> Option<ScrollInfo> {
+        self.scroll_container_at_view((x, y), (x, y))
+    }
+
+    /// Like [`Self::scroll_container_at`], for a point given both in
+    /// document coordinates (`doc`) and in viewport coordinates (`view`):
+    /// boxes inside a fixed box are laid out in the viewport, so they are
+    /// tested against `view`, which does not move when the page scrolls.
+    pub fn scroll_container_at_view(&self, doc: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
+        fn walk(b: &LayoutBox, p: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
+            let (x, y) = if b.fixed { view } else { p };
             if !b.overflow_contains(x, y) {
                 return None;
             }
             for c in b.children.iter().rev() {
-                if let Some(s) = walk(c, x, y) {
+                if let Some(s) = walk(c, (x, y), view) {
                     return Some(s);
                 }
             }
@@ -1612,7 +1627,37 @@ impl LayoutTree {
             }
             None
         }
-        walk(&self.root, x, y)
+        walk(&self.root, doc, view)
+    }
+
+    /// The scroll container a touch at `view` (viewport coordinates; `doc`
+    /// is the same point in document coordinates) scrolls: the nearest
+    /// scrollable ancestor of the topmost element under the point, as a
+    /// browser finds it. Unlike [`Self::scroll_container_at_view`] this
+    /// respects stacking (z-index of fixed boxes, `pointer-events`), so a
+    /// container painted under another box is not picked.
+    pub fn scroll_container_under(&self, document: &rabbithole_dom::Document, doc: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
+        let page_scroll = (doc.0 - view.0, doc.1 - view.1);
+        let Some(mut node) = self.node_at_with_scroll_opts(view.0, view.1, page_scroll, true) else {
+            return self.scroll_container_at_view(doc, view);
+        };
+        loop {
+            if let Some(b) = self.box_of(document, node) {
+                if b.user_scrollable() {
+                    let pr = b.padding_rect();
+                    if b.scroll_height > pr.h + 0.5 || b.scroll_width > pr.w + 0.5 {
+                        return Some(ScrollInfo {
+                            node,
+                            viewport: pr,
+                            content_width: b.scroll_width.max(pr.w),
+                            content_height: b.scroll_height.max(pr.h),
+                            offset: b.scroll_offset,
+                        });
+                    }
+                }
+            }
+            node = document.parent(node)?;
+        }
     }
 
     /// Human readable dump for debugging (`rabbithole dump --layout`).
@@ -1656,6 +1701,8 @@ pub fn map_point(m: Matrix, x: f32, y: f32) -> (f32, f32) {
 }
 
 struct Hit {
+    /// Boxes with `visibility: hidden` are not hit (touch scrolling).
+    skip_hidden: bool,
     page_scroll: (f32, f32),
     skip_fixed: bool,
     viewport: (f32, f32),
@@ -1688,7 +1735,7 @@ impl Hit {
         } else {
             (x, y)
         };
-        let transparent = b.style.pointer_events == PointerEvents::None;
+        let transparent = b.style.pointer_events == PointerEvents::None || (self.skip_hidden && b.style.visibility == rabbithole_style::Visibility::Hidden);
         // Absolutely positioned descendants are painted last → tested first.
         let mut found = None;
         b.for_each_abs_child(&mut |abs| {

@@ -1083,3 +1083,120 @@ fn probe_fixed_layer_on_url() {
         }
     }
 }
+
+/// A consent-dialog pattern: a fixed full-viewport backdrop, a flex dialog
+/// and a short text list (`max-height`, `overflow-y: auto`) whose parent is
+/// `display: contents`, over a page that scripts locked with
+/// `overflow: hidden` on the body.
+const DIALOG_LIST_PAGE: &str = "<html><body style='margin:0;overflow:hidden'><div style='height:3000px'>tall</div>\
+     <div style='position:fixed;top:0;left:0;width:100%;height:100%;overflow:auto;display:flex;align-items:flex-start'>\
+     <div style='display:flex;flex-wrap:wrap;width:100%;margin-top:10px'>\
+     <div style='display:contents'><div id=l style='flex:0 0 100%;box-sizing:border-box;max-height:90px;overflow-y:auto'>\
+     <p style='height:260px;margin:0'>list</p></div></div><button style='flex:0 0 100%'>ok</button></div></div></body></html>";
+
+/// A drag over the list scrolls it, with the page at the top or already
+/// scrolled by a script (the dialog is fixed: the document offset must not
+/// shift the hit test).
+#[test]
+fn touch_scroll_over_a_fixed_dialog_list_scrolls_the_list() {
+    for page_scroll in [0.0f32, 500.0] {
+        let (sink, rx) = sink();
+        let h = spawn(1, &sink);
+        load(&h, DIALOG_LIST_PAGE);
+        wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+        if page_scroll > 0.0 {
+            h.send(ToContent::Scroll { x: 0.0, y: page_scroll });
+        }
+        h.send(ToContent::TouchScroll { x: 20.0, y: 50.0, dx: 0.0, dy: 50.0 });
+        assert_eq!(eval_number(&h, &rx, "document.getElementById('l').scrollTop"), 50.0, "page scroll {page_scroll}");
+    }
+}
+
+/// The next frame after a touch scroll over the dialog list shows the list
+/// content moved: the fixed layer is repainted, not reused.
+#[test]
+fn touch_scroll_over_a_fixed_dialog_list_repaints_the_fixed_layer() {
+    let page = "<html><body style='margin:0;overflow:hidden'><div style='height:3000px'>tall</div>\
+         <div style='position:fixed;top:0;left:0;width:100%;height:100%;overflow:auto;display:flex;align-items:flex-start;background:rgba(0,0,0,.5)'>\
+         <div style='display:flex;flex-wrap:wrap;width:100%;margin-top:10px'>\
+         <div style='display:contents'><div id=l style='flex:0 0 100%;box-sizing:border-box;max-height:90px;overflow-y:auto;background:#fff'>\
+         <p style='height:40px;margin:0;background:#f00'></p><p style='height:40px;margin:0;background:#0f0'></p><p style='height:40px;margin:0;background:#00f'></p><p style='height:140px;margin:0;background:#ff0'></p></div></div>\
+         <button style='flex:0 0 100%'>ok</button></div></div></body></html>";
+    let (sink, rx) = sink();
+    let h = ContentHandle::spawn(1, 1, config(ViewSize::new(400, 300, 1.0)), sink.clone());
+    h.send(ToContent::SetActive(true));
+    load(&h, page);
+    let (_, FromContent::Frame(first)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap() else { unreachable!() };
+    let before = shown(&first, 0.0, 400, 300, 1.0);
+    h.send(ToContent::TouchScroll { x: 20.0, y: 50.0, dx: 0.0, dy: 50.0 });
+    let (_, FromContent::Frame(next)) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if shown(f, 0.0, 400, 300, 1.0) != before)).expect("a repainted frame") else { unreachable!() };
+    assert_eq!(next.scroll.1, 0.0, "the locked page did not move");
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('l').scrollTop"), 50.0);
+}
+
+/// A fixed dialog that itself scrolls (overflow:auto, content taller than
+/// the box) repaints when a touch drag scrolls it.
+#[test]
+fn touch_scroll_over_a_scrolling_fixed_dialog_repaints() {
+    let page = "<html><body style='margin:0;overflow:hidden'><div style='height:3000px'>tall</div>\
+         <div style='position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.5)'>\
+         <aside style='position:fixed;left:0;right:0;bottom:0;max-height:200px;overflow-y:auto;background:#fff;border-radius:8px 8px 0 0'>\
+         <div style='padding:8px'><div style='height:60px;background:#f00'></div><div style='height:60px;background:#0f0'></div>\
+         <div style='height:60px;background:#00f'></div><div style='height:200px;background:#ff0'></div></div></aside></div></body></html>";
+    let (sink, rx) = sink();
+    let h = ContentHandle::spawn(1, 1, config(ViewSize::new(400, 300, 1.0)), sink.clone());
+    h.send(ToContent::SetActive(true));
+    load(&h, page);
+    let (_, FromContent::Frame(first)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap() else { unreachable!() };
+    let before = shown(&first, 0.0, 400, 300, 1.0);
+    h.send(ToContent::TouchScroll { x: 100.0, y: 250.0, dx: 0.0, dy: 40.0 });
+    let (_, FromContent::Frame(_next)) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if shown(f, 0.0, 400, 300, 1.0) != before)).expect("a repainted frame") else { unreachable!() };
+}
+
+/// The touch hits the topmost box, not the last scroller in document
+/// order: a hidden or lower scrollable fixed box later in the document
+/// does not take the drag from the dialog list above it.
+#[test]
+fn touch_scroll_ignores_hidden_or_covered_scrollers_under_the_dialog() {
+    for cover in ["visibility:hidden;z-index:2", "z-index:0"] {
+        let page = format!("<html><body style='margin:0;overflow:hidden'><div style='height:3000px'>tall</div>\
+             <div style='position:fixed;top:0;left:0;width:100%;height:100%;z-index:1'><div id=l style='margin-top:10px;max-height:90px;overflow-y:auto'>\
+             <p style='height:260px;margin:0'>list</p></div></div>\
+             <aside id=a style='position:fixed;top:0;left:0;width:100%;height:200px;overflow-y:auto;{cover}'><div style='height:600px'>x</div></aside></body></html>");
+        let (sink, rx) = sink();
+        let h = spawn(1, &sink);
+        load(&h, &page);
+        wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+        h.send(ToContent::TouchScroll { x: 20.0, y: 50.0, dx: 0.0, dy: 50.0 });
+        assert_eq!(eval_number(&h, &rx, "document.getElementById('l').scrollTop"), 50.0, "{cover}");
+        assert_eq!(eval_number(&h, &rx, "document.getElementById('a').scrollTop"), 0.0, "{cover}");
+    }
+}
+
+/// A body (or root) with `overflow: hidden` locks the viewport against
+/// user scrolling; `auto` on the root, or no overflow at all, does not.
+#[test]
+fn hidden_overflow_on_the_root_or_body_locks_the_viewport() {
+    let cases = [
+        ("<html><body style='overflow:hidden'><div style='height:3000px'>t</div></body></html>", (true, true)),
+        ("<html style='overflow:hidden'><body><div style='height:3000px'>t</div></body></html>", (true, true)),
+        ("<html style='overflow-x:clip'><body><div style='height:3000px'>t</div></body></html>", (true, false)),
+        ("<html style='overflow:auto'><body style='overflow:hidden'><div style='height:3000px'>t</div></body></html>", (false, false)),
+        ("<html><body><div style='height:3000px'>t</div></body></html>", (false, false)),
+    ];
+    for (page, want) in cases {
+        let (sink, rx) = sink();
+        let h = spawn(1, &sink);
+        load(&h, page);
+        // (The state precedes the first frame; none is sent while it is all default.)
+        let mut lock = (false, false);
+        wait_for(&rx, 1, Duration::from_secs(10), |m| {
+            if let FromContent::State(s) = m {
+                lock = (s.scroll_lock_x, s.scroll_lock_y);
+            }
+            is_frame(m)
+        })
+        .expect("frame");
+        assert_eq!(lock, want, "{page}");
+    }
+}

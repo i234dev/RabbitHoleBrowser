@@ -521,6 +521,8 @@ impl Encode for PageState {
         self.focused.encode(w);
         self.wheel_listeners.encode(w);
         self.wheel_blocking.encode(w);
+        self.scroll_lock_x.encode(w);
+        self.scroll_lock_y.encode(w);
         self.has_selection.encode(w);
         self.inner_scroll_target.encode(w);
         self.blocked.encode(w);
@@ -534,6 +536,8 @@ impl Decode for PageState {
             focused: bool::decode(r)?,
             wheel_listeners: bool::decode(r)?,
             wheel_blocking: bool::decode(r)?,
+            scroll_lock_x: bool::decode(r)?,
+            scroll_lock_y: bool::decode(r)?,
             has_selection: bool::decode(r)?,
             inner_scroll_target: bool::decode(r)?,
             blocked: u64::decode(r)?,
@@ -1354,7 +1358,7 @@ mod tests {
             F::HistoryTraversed { delta: 1, url: url("https://example.test/b") },
             F::Favicon(Some(icon())),
             F::Hover { cursor: "pointer", link: Some(url("https://example.test/l")) },
-            F::State(PageState { editing: true, key_listeners: false, focused: true, wheel_listeners: true, wheel_blocking: false, has_selection: true, inner_scroll_target: true, blocked: 99 }),
+            F::State(PageState { editing: true, key_listeners: false, focused: true, wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false, has_selection: true, inner_scroll_target: true, blocked: 99 }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
             F::Navigate { request: request(), push_history: true },

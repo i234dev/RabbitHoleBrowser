@@ -251,7 +251,9 @@ impl App {
         let vp = self.css_viewport();
         let Some(tab) = self.tab() else { return };
         let (mx, my) = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
-        let next = ((x - dx / s).clamp(0.0, mx.max(0.0)), (y - dy / s).clamp(0.0, my.max(0.0)));
+        // A viewport locked with `overflow: hidden` does not follow the finger.
+        let (lx, ly) = (tab.state.scroll_lock_x, tab.state.scroll_lock_y);
+        let next = (if lx { x } else { (x - dx / s).clamp(0.0, mx.max(0.0)) }, if ly { y } else { (y - dy / s).clamp(0.0, my.max(0.0)) });
         self.touch.page_pos = Some(next);
         self.set_scroll(next.0, next.1);
     }

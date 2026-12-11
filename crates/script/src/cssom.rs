@@ -2166,14 +2166,21 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "right" => length_css(&s.inset.right, cb.w),
         "bottom" => length_css(&s.inset.bottom, cb.h),
         "z-index" => s.z_index.map(|z| z.to_string()).unwrap_or_else(|| "auto".into()),
-        "overflow" | "overflow-x" | "overflow-y" => match s.overflow_x {
-            rabbithole_style::Overflow::Visible => "visible",
-            rabbithole_style::Overflow::Hidden => "hidden",
-            rabbithole_style::Overflow::Scroll => "scroll",
-            rabbithole_style::Overflow::Auto => "auto",
-            rabbithole_style::Overflow::Clip => "clip",
+        "overflow" | "overflow-x" | "overflow-y" => {
+            let word = |o: rabbithole_style::Overflow| match o {
+                rabbithole_style::Overflow::Visible => "visible",
+                rabbithole_style::Overflow::Hidden => "hidden",
+                rabbithole_style::Overflow::Scroll => "scroll",
+                rabbithole_style::Overflow::Auto => "auto",
+                rabbithole_style::Overflow::Clip => "clip",
+            };
+            match prop {
+                "overflow-y" => word(s.overflow_y).to_string(),
+                "overflow-x" => word(s.overflow_x).to_string(),
+                _ if s.overflow_x == s.overflow_y => word(s.overflow_x).to_string(),
+                _ => format!("{} {}", word(s.overflow_x), word(s.overflow_y)),
+            }
         }
-        .to_string(),
         "list-style-type" => {
             use rabbithole_style::ListStyleType::*;
             match s.list_style_type {
