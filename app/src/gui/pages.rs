@@ -655,7 +655,28 @@ pub fn media_page(text: &str) -> String {
 /// `about:version`
 pub fn version_page(font_faces: usize, profile: &Profile, cookies: usize) -> String {
     let body = format!(
-        "<table><tr><td>RabbitHole</td><td>{}</td></tr><tr><td>Engine</td><td>rabbithole-engine {}</td></tr><tr><td>Platform</td><td>{} {}</td></tr><tr><td>Renderer processes</td><td>{}</td></tr><tr><td>Font faces</td><td>{}</td></tr><tr><td>Cookies</td><td>{}</td></tr><tr><td>Profile</td><td>{}</td></tr></table><p class=\"muted\">A web browser written from scratch: own HTML, CSS, layout, rasterizer and JavaScript engine.</p><h2>Internal pages</h2><ul><li><a href=\"about:settings\">about:settings</a></li><li><a href=\"about:history\">about:history</a></li><li><a href=\"about:bookmarks\">about:bookmarks</a></li><li><a href=\"about:downloads\">about:downloads</a></li><li><a href=\"about:crashes\">about:crashes</a></li><li><a href=\"about:media\">about:media</a></li><li><a href=\"about:home\">about:home</a></li></ul>",
+        r#"<table>
+<tr><td>RabbitHole</td><td>{}</td></tr>
+<tr><td>Engine</td><td>rabbithole-engine {}</td></tr>
+<tr><td>Platform</td><td>{} {}</td></tr>
+<tr><td>Renderer processes</td><td>{}</td></tr>
+<tr><td>Font faces</td><td>{}</td></tr>
+<tr><td>Cookies</td><td>{}</td></tr>
+<tr><td>Profile</td><td>{}</td></tr>
+<tr><td>License</td><td><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache License 2.0</a></td></tr>
+</table>
+<p class="muted">A web browser written from scratch with its own HTML, CSS, layout, rasterizer and JavaScript engine.</p>
+<p><a href="https://rabbitholebrowser.org/">RabbitHole website</a> &middot; <a href="https://rhengine.com/">RHEngine website</a></p>
+<h2>Internal pages</h2>
+<ul>
+<li><a href="about:settings">about:settings</a></li>
+<li><a href="about:history">about:history</a></li>
+<li><a href="about:bookmarks">about:bookmarks</a></li>
+<li><a href="about:downloads">about:downloads</a></li>
+<li><a href="about:crashes">about:crashes</a></li>
+<li><a href="about:media">about:media</a></li>
+<li><a href="about:home">about:home</a></li>
+</ul>"#,
         escape(&crate::gui::crash::version_label()),
         rabbithole_engine::VERSION,
         std::env::consts::OS,

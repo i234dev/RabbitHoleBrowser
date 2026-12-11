@@ -50,6 +50,7 @@ pub const HOME_HTML: &str = concat!(
     r#" &middot; own HTML, CSS, JavaScript and rendering engines</span>
 </div>
 <main>
+  <p><a href="https://rabbitholebrowser.org/">RabbitHole website</a> &middot; <a href="https://rhengine.com/">RHEngine website</a></p>
   <h2>Compatibility and performance</h2>
   <p class="measurement-note">The latest recorded results included in this build. Percentages apply to the listed test corpora; they do not guarantee that every site works. Dates identify measurements, not the browser build date.</p>
 "#,
@@ -84,7 +85,7 @@ pub const HOME_HTML: &str = concat!(
   </table>
 
   <p>There is also a command line: <code>rabbithole text &lt;url&gt;</code>, <code>rabbithole screenshot &lt;url&gt;</code>, and an MCP server with <code>rabbithole mcp</code>.</p>
-  <p class="footer">RabbitHole is free software (MIT). This page is rendered by RabbitHole's own browser engines.</p>
+  <p class="footer">RabbitHole is licensed under the <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache License 2.0</a>. This page is rendered by RabbitHole's own browser engines.</p>
 </main>
 </body>
 </html>
