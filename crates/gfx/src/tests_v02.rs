@@ -521,6 +521,45 @@ fn text_ext_small_caps_and_oblique() {
 }
 
 #[test]
+fn scaled_image_matches_independent_clipped_rows() {
+    let rgba = (0..43 * 37).flat_map(|i| [
+        (i * 43) as u8, (i * 7) as u8, (i * 19) as u8,
+        [0, 7, 111, 254, 255][i % 5],
+    ]).collect();
+    let image = crate::image::Image::new(43, 37, rgba);
+    let source = Rect::new(0.375, 0.125, 40.25, 34.75);
+    for dest in [
+        Rect::new(-1.25, 1.375, 19.75, 15.375),
+        Rect::new(2.75, -0.75, 33.25, 45.25),
+        Rect::new(-1.625, 0.25, 65.5, 58.75),
+        Rect::new(1.0, 0.0, 8.0, 8.0),
+    ] {
+        for smooth in [true, false] {
+            let paint = |by_row| {
+                let mut canvas = Canvas::new(45, 50);
+                canvas.data.fill(0x519237);
+                canvas.image_smoothing = smooth;
+                canvas.push_clip_rounded(Rect::new(0.25, 1.25, 39.75, 46.5), [(4.25, 5.75); 4]);
+                if by_row {
+                    // A one-row draw always uses the scalar reference sampler.
+                    for row in 0..50 {
+                        canvas.push_clip(Rect::new(0.0, row as f32, 45.0, 1.0));
+                        canvas.draw_image_region(&image, source, dest, 0.83);
+                        canvas.pop_clip();
+                    }
+                } else {
+                    canvas.draw_image_region(&image, source, dest, 0.83);
+                }
+                canvas.data
+            };
+            let full = paint(false);
+            assert!(full.iter().any(|pixel| *pixel != 0x519237));
+            assert_eq!(full, paint(true), "destination {dest:?}, smoothing {smooth}");
+        }
+    }
+}
+
+#[test]
 fn tiled_images() {
     let img = crate::image::Image::new(2, 2, vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]);
     let mut c = Canvas::new(40, 40);

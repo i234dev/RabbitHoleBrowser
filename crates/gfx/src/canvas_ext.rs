@@ -873,17 +873,34 @@ impl Canvas {
         b: Bounds, smooth: bool, op: f32, mask: Option<&Mask>) {
         let (sx, sy) = (src.w / d.w, src.h / d.h);
         let downscale = sx > 1.0 || sy > 1.0;
+        // A column has the same source footprint on every row. Cache only the
+        // clipped span of this draw, and leave tiny or wide-filter jobs alone.
+        let columns = if smooth && downscale && sx <= 3.0 && sy <= 3.0 && b.y1 - b.y0 >= 4 {
+            (b.x0..b.x1).map(|px| {
+                let u0 = src.x + (px as f32 - d.x) * sx;
+                let u1 = src.x + (px as f32 + 1.0 - d.x) * sx;
+                crate::canvas::BoxTaps::new(u0.max(src.x), u1.min(src.right()), image.width)
+            }).collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
         let w = self.width as usize;
         for py in b.y0..b.y1 {
             let drow = py as usize * w;
             let v0 = src.y + (py as f32 - d.y) * sy;
             let v1 = src.y + (py as f32 + 1.0 - d.y) * sy;
             let cy = span_coverage(py as f32, d.y, d.bottom());
+            let prepared = columns.as_ref().and_then(|columns| {
+                let row = crate::canvas::BoxTaps::new(v0.max(src.y), v1.min(src.bottom()), image.height)?;
+                Some((columns, row))
+            });
             for px in b.x0..b.x1 {
                 let u0 = src.x + (px as f32 - d.x) * sx;
                 let u1 = src.x + (px as f32 + 1.0 - d.x) * sx;
                 let [r, g, bl, a] = if !smooth {
                     crate::canvas::sample_nearest(image, (u0 + u1) * 0.5, (v0 + v1) * 0.5)
+                } else if let Some((columns, row)) = &prepared {
+                    crate::canvas::sample_prepared_box(image, &columns[(px - b.x0) as usize], row)
                 } else if downscale {
                     crate::canvas::sample_box(image, u0.max(src.x), v0.max(src.y), u1.min(src.right()), v1.min(src.bottom()))
                 } else {
