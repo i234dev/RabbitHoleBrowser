@@ -12,6 +12,15 @@ pub trait SurfaceOps {
     fn resize(&mut self, width: u32, height: u32);
     /// Swap buffers.
     fn swap(&mut self) -> Result<(), String>;
+    /// Make the context current again (it must be before GL objects are
+    /// deleted). Fails when the context or surface is gone.
+    fn make_current(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Make the context not current and destroy the window surface, so the
+    /// native window can go away (Android) or the software surface can take
+    /// it over. Safe to call twice.
+    fn release(&mut self) {}
 }
 
 /// Offscreen contexts have nothing to swap.
@@ -89,6 +98,8 @@ pub struct GlBackend {
     offscreen: Option<Offscreen>,
     offscreen_wanted: Option<(u32, u32)>,
     error_logged: bool,
+    /// The context or surface is gone: do not touch GL any more.
+    lost: bool,
     /// `GL_VERSION` / `GL_RENDERER`, for logs.
     pub description: String,
 }
@@ -159,6 +170,7 @@ impl GlBackend {
                 offscreen: None,
                 offscreen_wanted: offscreen,
                 error_logged: false,
+                lost: false,
                 description,
             })
         }
@@ -363,6 +375,16 @@ impl Backend for GlBackend {
     }
 
     fn present(&mut self) -> Result<(), String> {
+        // Debug hook (`RH_GPU_FAIL` / `debug.rabbithole.gpu_fail`).
+        match super::fail_kind() {
+            Some(super::FailKind::Swap) => return Err("forced swap failure".to_string()),
+            Some(super::FailKind::Ctx) => {
+                self.lost = true;
+                self.surface.release();
+                return Err("forced context loss (GL error 0x507)".to_string());
+            }
+            _ => {}
+        }
         unsafe {
             for _ in 0..8 {
                 let e = self.gl.get_error();
@@ -372,6 +394,7 @@ impl Backend for GlBackend {
                 // OUT_OF_MEMORY and CONTEXT_LOST end the presenter; other
                 // errors are logged once.
                 if e == glow::OUT_OF_MEMORY || e == 0x507 {
+                    self.lost = true;
                     return Err(format!("GL error 0x{e:x}"));
                 }
                 if !self.error_logged {
@@ -388,17 +411,23 @@ impl Backend for GlBackend {
 }
 
 impl Drop for GlBackend {
+    /// GL objects are deleted with the context current; then the context is
+    /// made not current and the window surface destroyed, before the native
+    /// window can go away. A lost context is not touched.
     fn drop(&mut self) {
-        unsafe {
-            for t in self.textures.drain(..).flatten() {
-                self.gl.delete_texture(t.raw);
+        if !self.lost && self.surface.make_current().is_ok() {
+            unsafe {
+                for t in self.textures.drain(..).flatten() {
+                    self.gl.delete_texture(t.raw);
+                }
+                if let Some(o) = self.offscreen.take() {
+                    self.gl.delete_framebuffer(o.fbo);
+                    self.gl.delete_texture(o.tex);
+                }
+                self.gl.delete_vertex_array(self.vao);
+                self.gl.delete_program(self.program);
             }
-            if let Some(o) = self.offscreen.take() {
-                self.gl.delete_framebuffer(o.fbo);
-                self.gl.delete_texture(o.tex);
-            }
-            self.gl.delete_vertex_array(self.vao);
-            self.gl.delete_program(self.program);
         }
+        self.surface.release();
     }
 }

@@ -267,6 +267,8 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     /// The GPU presenter (`RH_GPU_COMPOSITE=1`); replaces `surface` while it works.
     pub(crate) gpu: Option<gpu::Presenter>,
+    /// GPU failures of this session (retries at `resumed` are limited).
+    pub(crate) gpu_retry: gpu::Retry,
     /// The window chrome changed since the GPU path last painted it.
     pub(crate) chrome_dirty: std::cell::Cell<bool>,
     /// What the last GPU chrome pass found (overlay ink in the page area, canvas size).
@@ -430,6 +432,7 @@ impl App {
             window: None,
             surface: None,
             gpu: None,
+            gpu_retry: gpu::Retry::default(),
             chrome_dirty: std::cell::Cell::new(true),
             gpu_chrome: (false, (0, 0)),
             sink,
@@ -843,7 +846,7 @@ impl App {
     /// Start the GPU presenter for `window` when it was asked for. On
     /// success every tab's content thread is told the compositor is on.
     fn start_gpu(&mut self, window: &Rc<Window>) -> bool {
-        if !gpu::requested() {
+        if !gpu::requested() || !self.gpu_retry.allowed() {
             return false;
         }
         let size = window.inner_size();
@@ -851,6 +854,9 @@ impl App {
             Ok(p) => {
                 gpu::log(&format!("presenter active ({})", p.description));
                 self.gpu = Some(p);
+                // A new presenter has empty caches: repaint the chrome in full.
+                self.chrome_dirty.set(true);
+                self.gpu_chrome = (false, (0, 0));
                 for tab in &self.tabs {
                     tab.send(ToContent::Compositor(true));
                 }
@@ -858,6 +864,7 @@ impl App {
             }
             Err(e) => {
                 gpu::log(&format!("unavailable, using the software presenter: {e}"));
+                gpu::presenter_failed(&mut self.gpu_retry, std::iter::empty::<&Tab>());
                 false
             }
         }
@@ -867,10 +874,9 @@ impl App {
     /// compositing in the content threads.
     pub(crate) fn drop_gpu(&mut self, why: &str) {
         gpu::log(&format!("presenter dropped: {why}"));
+        // Dropping the presenter releases the EGL surface first.
         self.gpu = None;
-        for tab in &self.tabs {
-            tab.send(ToContent::Compositor(false));
-        }
+        gpu::presenter_failed(&mut self.gpu_retry, self.tabs.iter());
         if let Some(window) = self.window.clone() {
             match softbuffer::Context::new(window.clone()).and_then(|c| softbuffer::Surface::new(&c, window.clone())) {
                 Ok(s) => self.surface = Some(s),
@@ -3125,6 +3131,12 @@ impl App {
         } else {
             None
         }
+    }
+}
+
+impl gpu::CompositorSink for &Tab {
+    fn set_compositor(&self, on: bool) {
+        self.send(ToContent::Compositor(on));
     }
 }
 

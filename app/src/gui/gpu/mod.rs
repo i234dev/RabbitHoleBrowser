@@ -94,6 +94,74 @@ pub fn log(msg: &str) {
     log::info!("rh_gpu {msg}");
 }
 
+/// What the debug hook forces to fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailKind {
+    /// Presenter creation fails.
+    Init,
+    /// The buffer swap fails.
+    Swap,
+    /// The context is lost at present (context released).
+    Ctx,
+}
+
+/// Parse `RH_GPU_FAIL` / `debug.rabbithole.gpu_fail`.
+pub fn parse_fail(value: &str) -> Option<FailKind> {
+    match value.trim() {
+        "init" => Some(FailKind::Init),
+        "swap" => Some(FailKind::Swap),
+        "ctx" => Some(FailKind::Ctx),
+        _ => None,
+    }
+}
+
+/// The failure to force right now, read at every call (so it can be set
+/// while the app runs): env `RH_GPU_FAIL`, on Android the property
+/// `debug.rabbithole.gpu_fail`, values `init`, `swap`, `ctx`.
+pub fn fail_kind() -> Option<FailKind> {
+    let env = std::env::var("RH_GPU_FAIL").ok();
+    env.as_deref().and_then(parse_fail).or_else(|| android_property("debug.rabbithole.gpu_fail").as_deref().and_then(parse_fail))
+}
+
+/// How many times the GPU may be started again after it failed (at the
+/// next `resumed`); then the session stays on software.
+pub const MAX_RETRIES: u32 = 2;
+
+/// Counts GPU failures of a session.
+#[derive(Debug, Default, Clone)]
+pub struct Retry {
+    failures: u32,
+}
+
+impl Retry {
+    /// May the GPU be started (first time, or one of the retries)?
+    pub fn allowed(&self) -> bool {
+        self.failures <= MAX_RETRIES
+    }
+    pub fn failed(&mut self) {
+        self.failures += 1;
+    }
+}
+
+/// Something that tells a tab's content whether the UI composites on the
+/// GPU (`ToContent::Compositor`; it reaches renderer processes through the
+/// IPC codec like any message).
+pub trait CompositorSink {
+    fn set_compositor(&self, on: bool);
+}
+
+/// The presenter went away (failed or lost): count it and tell every
+/// content thread to paint in software again.
+pub fn presenter_failed<S: CompositorSink>(retry: &mut Retry, sinks: impl IntoIterator<Item = S>) {
+    retry.failed();
+    for s in sinks {
+        s.set_compositor(false);
+    }
+    if !retry.allowed() {
+        log("giving up on the GPU for this session");
+    }
+}
+
 /// The window's GPU presenter.
 pub struct Presenter {
     pub comp: Compositor<GlBackend>,
@@ -107,6 +175,9 @@ pub struct Presenter {
 impl Presenter {
     /// Create the GL context and surface for `window` (`size` physical px).
     pub fn new(window: &Window, size: (u32, u32)) -> Result<Presenter, String> {
+        if fail_kind() == Some(FailKind::Init) {
+            return Err("forced init failure".to_string());
+        }
         let backend = context::create_for_window(window, size)?;
         let description = backend.description.clone();
         Ok(Presenter { comp: Compositor::new(backend), white: Canvas::new(1, 1), surface_size: size, description })

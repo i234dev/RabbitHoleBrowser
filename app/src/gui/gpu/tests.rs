@@ -22,6 +22,7 @@ struct Mock {
     quads: Vec<Quad>,
     fills: Vec<IRect>,
     presents: u32,
+    fail_present: bool,
 }
 
 impl Backend for Mock {
@@ -59,6 +60,9 @@ impl Backend for Mock {
     }
     fn finish(&mut self) {}
     fn present(&mut self) -> Result<(), String> {
+        if self.fail_present {
+            return Err("context lost".to_string());
+        }
         self.presents += 1;
         Ok(())
     }
@@ -202,4 +206,66 @@ fn gl_composite_matches_the_software_path() {
         Err(e) if e.starts_with("no GL context") => eprintln!("skipping the GL readback test: {e}"),
         Err(e) => panic!("{e}"),
     }
+}
+
+#[test]
+fn a_failed_present_is_an_error_and_the_caches_are_forgotten() {
+    let chrome = vec![0u32; (WIN.0 * WIN.1) as usize];
+    let layer = solid_layer(100, 20, LayerMotion::Fixed, Color::rgb(255, 0, 0));
+    let f = frame(canvas(400, 600), vec![layer], Vec::new());
+    let mut c = mock(4096);
+    c.render(&scene(&chrome, Some(&f), 0.0)).unwrap();
+    let first = c.stats;
+    c.backend.fail_present = true;
+    let err = c.render(&scene(&chrome, Some(&f), 0.0)).unwrap_err();
+    assert!(err.contains("lost"), "{err}");
+    assert_eq!(c.cached_layers(), 0, "layer textures forgotten with the context");
+    // A context that works again gets everything uploaded once more.
+    c.backend.fail_present = false;
+    c.render(&scene(&chrome, Some(&f), 0.0)).unwrap();
+    assert_eq!(c.stats.tile_uploads, first.tile_uploads * 2);
+    assert_eq!(c.stats.layer_uploads, first.layer_uploads * 2);
+    assert_eq!(c.stats.chrome_rows, first.chrome_rows * 2);
+}
+
+#[test]
+fn the_gpu_is_retried_a_limited_number_of_times() {
+    use super::{Retry, MAX_RETRIES};
+    let mut r = Retry::default();
+    assert!(r.allowed(), "first start");
+    for _ in 0..MAX_RETRIES {
+        r.failed();
+        assert!(r.allowed(), "retry at the next resume");
+    }
+    r.failed();
+    assert!(!r.allowed(), "software for the rest of the session");
+}
+
+#[derive(Default)]
+struct Sink(std::cell::RefCell<Vec<bool>>);
+
+impl super::CompositorSink for &Sink {
+    fn set_compositor(&self, on: bool) {
+        self.0.borrow_mut().push(on);
+    }
+}
+
+#[test]
+fn a_failed_presenter_tells_every_content_thread_to_paint_in_software() {
+    let (a, b) = (Sink::default(), Sink::default());
+    let mut r = super::Retry::default();
+    super::presenter_failed(&mut r, [&a, &b]);
+    assert_eq!(*a.0.borrow(), vec![false]);
+    assert_eq!(*b.0.borrow(), vec![false]);
+    assert!(r.allowed(), "one failure leaves retries");
+}
+
+#[test]
+fn the_failure_hook_parses_its_values() {
+    use super::{parse_fail, FailKind};
+    assert_eq!(parse_fail("swap"), Some(FailKind::Swap));
+    assert_eq!(parse_fail("ctx\n"), Some(FailKind::Ctx));
+    assert_eq!(parse_fail("init"), Some(FailKind::Init));
+    assert_eq!(parse_fail(""), None);
+    assert_eq!(parse_fail("nope"), None);
 }

@@ -116,22 +116,57 @@ scissor rectangle.
 - Flag off: the GL code is never initialised; `softbuffer` is used exactly
   as before.
 - Flag on and GL initialisation fails: log once, use `softbuffer`.
-- Context lost or a GL error at present: drop the GPU presenter, recreate
-  the `softbuffer` surface, tell the content threads that the compositor
-  is gone (they go back to painting animations and scroll-dependent pages
-  in software).
+- Context lost or a GL error at present (`GL_CONTEXT_LOST`,
+  `GL_OUT_OF_MEMORY`, a failed swap or make-current): drop the GPU
+  presenter, recreate the `softbuffer` surface, tell the content threads
+  that the compositor is gone (`ToContent::Compositor(false)`; they go back
+  to painting animations and scroll-dependent pages in software). A new
+  presenter starts with empty caches (tiles, layers, chrome are uploaded
+  again); `Compositor::invalidate` also forgets every cached texture when a
+  present fails.
+- Retries: every failure (init or runtime) counts. The GPU is tried again
+  at the next `resumed` (Android) at most twice (`gpu::MAX_RETRIES`); after
+  that the session stays on software.
+- Teardown order (`GlBackend::drop`): make the context current, delete the
+  GL objects, make it not current, destroy the EGL window surface, then the
+  context. glutin 0.32 only calls `eglDestroyContext` / `eglDestroySurface`
+  when its handles drop, and EGL defers both while the context is still
+  current, so without an explicit release the window surface stayed
+  attached to the native window. A lost context is not touched.
+- Debug hook: `RH_GPU_FAIL` (desktop) or the property
+  `debug.rabbithole.gpu_fail` (Android), read at every present and at
+  presenter creation: `init` (creation fails), `swap` (the swap fails),
+  `ctx` (the context is released and the present fails, as a lost
+  context).
 - Frames the compositor does not handle yet (a video plane in milestone 1)
   are composited by `Frame::present` on the CPU for the page area, and that
   area is uploaded as one texture.
+- Multiprocess: `Compositor(bool)` is an ordinary `ToContent` message
+  (codec tag 40): it is forwarded to renderer processes like the others,
+  and every new content (new tab, restarted renderer) gets `Compositor(true)`
+  from `spawn_content` while a presenter is active.
 
 ### Android
 
 GLES 3.0 through EGL (`glutin`). The EGL surface follows the native window
-lifecycle (`resumed` / `suspended`), like the `softbuffer` surface today.
-The status bar and keyboard insets are a viewport offset. Since an APK
-cannot read an environment variable set by the user, Android reads the
-system property `debug.rabbithole.gpu_composite` (settable with
-`adb shell setprop`) as well.
+lifecycle: `suspended` drops the presenter (surface released before the
+window goes), `resumed` creates a new context and surface and uploads
+everything again, unless the retry limit was reached. The status bar and
+keyboard insets are a viewport offset; the viewport follows the window size
+at every frame. Since an APK cannot read an environment variable set by the
+user, Android reads the system properties
+`debug.rabbithole.gpu_composite` and `debug.rabbithole.gpu_fail` (settable
+with `adb shell setprop`). A destroyed native window reports a negative error code as its size
+(`-19` as `u32` right after the screen comes back); `redraw` ignores sizes
+above 32768 px, because the software surface refused them but the GPU path
+painted canvases of that size and panicked.
+
+Checked on a Samsung S8 (Android 9, Mali-G71, 2026-12-11) with local test
+pages: screen off/on x3, Home and return x3, app switcher, rotation
+portrait/landscape/portrait, soft keyboard in the URL bar, Back with the
+menu open, and each forced failure (`init`, `swap`, `ctx`): same process
+throughout, pages drawn correctly, three failures end the GPU for the
+session. Not covered: a real (not forced) context loss, other devices.
 
 ## Milestones
 
