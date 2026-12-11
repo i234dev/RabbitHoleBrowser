@@ -18,13 +18,13 @@ sheets.
 <https://easylist.to/pages/licence.html> the EasyList repository (EasyList and
 EasyPrivacy included) is dual licensed under GPLv3-or-later and
 CC BY-SA 3.0-or-later; attribution is "The EasyList authors
-(https://easylist.to/)". RabbitHole itself is MIT; the list files are
-separately licensed data files, used under CC BY-SA 3.0, and any modified
-copy of them must be shared under the same terms. See also `NOTICE`.
+(https://easylist.to/)". RabbitHole's source is Apache-2.0. The list files
+are separately licensed data files used under CC BY-SA 3.0. Modified copies
+must be shared under the same terms. See [third-party notices](../THIRD_PARTY_NOTICES).
 
 To refresh the bundled copies: download both files into a new empty
 directory, `gzip -9 -n` them into `crates/adblock/lists/`, and update the
-table above and `NOTICE`.
+table above and `THIRD_PARTY_NOTICES`.
 
 ## What is supported
 
