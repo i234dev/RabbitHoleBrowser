@@ -117,7 +117,21 @@ SYMBOLS="${OUT%.apk}-symbols.so"
 cp "$SO" "$SYMBOLS"
 "$TC/llvm-strip" "$WORK/apk/lib/arm64-v8a/librabbithole.so"
 cp "$WORK/apk-classes.dex" "$WORK/apk/classes.dex"
-(cd "$WORK/apk" && zip -q -r "$WORK/base.apk" lib classes.dex)
+license_files=(
+    LICENSE
+    NOTICE
+    THIRD_PARTY_NOTICES
+    assets/fonts/LICENSE-DejaVu.txt
+    crates/js/data/locale-info-unicode.LICENSE
+    tools/unicode/LICENSE-UNICODE.txt
+    vendor/sctp-proto/LICENSE-APACHE
+    vendor/sctp-proto/LICENSE-MIT
+)
+mkdir -p "$WORK/apk/assets/licenses"
+for path in "${license_files[@]}"; do
+    cp "$ROOT/$path" "$WORK/apk/assets/licenses/${path##*/}"
+done
+(cd "$WORK/apk" && zip -q -r "$WORK/base.apk" lib classes.dex assets/licenses)
 # 16 KiB alignment for uncompressed shared libraries (Android 15+ devices).
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$WORK/base.apk" "$WORK/aligned.apk"
 
@@ -130,6 +144,12 @@ fi
 "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass "pass:$KS_PASS" --ks-key-alias rabbithole \
     --out "$OUT" "$WORK/aligned.apk"
 "$BUILD_TOOLS/apksigner" verify "$OUT"
+for path in "${license_files[@]}"; do
+    if ! unzip -p "$OUT" "assets/licenses/${path##*/}" | cmp -s "$ROOT/$path" -; then
+        echo "APK license file missing or changed: $path" >&2
+        exit 1
+    fi
+done
 rm -f "$OUT.idsig"
 echo "APK: $OUT"
 echo "Symbols: $SYMBOLS"

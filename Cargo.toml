@@ -5,7 +5,7 @@ members = ["crates/*", "app", "app-android"]
 [workspace.package]
 version = "0.2.66"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/i234dev/RabbitHoleBrowser"
 authors = ["i234dev"]
 

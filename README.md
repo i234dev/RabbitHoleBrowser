@@ -1,7 +1,7 @@
 # RabbitHole Browser
 
 [![CI](https://github.com/i234dev/RabbitHoleBrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/i234dev/RabbitHoleBrowser/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
 **A web browser written from scratch in Rust.** Its own HTML, CSS, layout,
 JavaScript and WebAssembly engines and its own software rasterizer. No
@@ -249,7 +249,7 @@ Third-party code is limited to libraries; no code from other browser engines is
 used. The one ported algorithm is the HTML editing reference implementation
 from web-platform-tests (BSD-3-Clause) in
 `crates/script/src/js/editing_spec.js`. An embedded IANA tz database (public
-domain) backs time zones. See [NOTICE](NOTICE).
+domain) backs time zones. See [third-party notices](THIRD_PARTY_NOTICES).
 
 ## Roadmap, contributing and licence
 
@@ -260,5 +260,7 @@ Issues and bug reports are the most useful contribution, especially with a URL
 and a screenshot. Pull requests are welcome, but the project is directed by one
 person, so please open an issue first for anything large.
 
-MIT licence, see [LICENSE](LICENSE). The bundled DejaVu fonts are under
-`assets/fonts/LICENSE-DejaVu.txt`; third-party notices are in [NOTICE](NOTICE).
+RabbitHole is licensed under the [Apache License, Version 2.0](LICENSE).
+See [NOTICE](NOTICE) for project attribution and
+[third-party notices](THIRD_PARTY_NOTICES) for bundled components. The
+bundled DejaVu fonts have their [own license](assets/fonts/LICENSE-DejaVu.txt).

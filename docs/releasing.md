@@ -57,6 +57,10 @@ artifact manifest. Update measured compatibility and performance records with
 their date, corpus and conditions. Publishing a new version does not constitute
 a fresh run of a historical benchmark.
 
+Include `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES` and the referenced bundled
+license texts in distribution archives. The Android packager includes these
+texts under `assets/licenses/` and verifies them after signing.
+
 Review and commit the prepared changes, push, and publish the corresponding
 artifacts. Retain the previous artifacts until the new downloads and checksums
 have been verified. Do not reuse an earlier executable for the new version.
