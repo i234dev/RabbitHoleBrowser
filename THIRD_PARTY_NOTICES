@@ -112,3 +112,13 @@ version). RabbitHole uses them under the Creative Commons
 Attribution-ShareAlike 3.0 Unported licence
 (https://creativecommons.org/licenses/by-sa/3.0/); "The EasyList authors
 (https://easylist.to/)" are attributed as the source. See docs/adblock.md.
+
+------------------------------------------------------------------------------
+Public Suffix List (crates/net/data/public_suffix_list.dat)
+
+This normalized copy of the Public Suffix List is distributed under the
+Mozilla Public License, version 2.0. The file retains its original license
+notice and identifies the upstream revision. The normalization script merges
+the ICANN and PRIVATE sections, converts rules to ASCII and sorts them.
+Upstream source: https://publicsuffix.org/list/public_suffix_list.dat
+License: https://mozilla.org/MPL/2.0/

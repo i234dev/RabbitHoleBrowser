@@ -1598,19 +1598,13 @@ impl fmt::Display for Url {
     }
 }
 
-/// Registrable domain (an approximation of eTLD+1 without the full
-/// public suffix list): `www.bbc.co.uk` -> `bbc.co.uk`.
+/// Registrable domain (eTLD+1) from the embedded Public Suffix List
+/// ([`crate::psl`]): `www.bbc.co.uk` -> `bbc.co.uk`, `a.b.github.io` ->
+/// `b.github.io`. The host is lower-cased and its trailing dot dropped. A
+/// host with no registrable domain (a public suffix itself, a single label,
+/// an IP address, `localhost`) is returned as it is.
 pub fn site_of(host: &str) -> String {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() <= 2 || host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
-        return host;
-    }
-    let n = labels.len();
-    // Two-part public suffixes like co.uk, com.es, com.au.
-    let second = labels[n - 2];
-    let take = if matches!(second, "co" | "com" | "org" | "net" | "gov" | "edu" | "ac" | "gob" | "nom") && labels[n - 1].len() == 2 { 3 } else { 2 };
-    labels[n - take.min(n)..].join(".")
+    crate::psl::registrable_domain(host).unwrap_or_else(|| host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase())
 }
 
 /// The key a document is assigned to for site isolation: `scheme://site`
@@ -1619,8 +1613,8 @@ pub fn site_of(host: &str) -> String {
 /// (`about:`, `data:`, `javascript:`, `blob:`, unknown schemes, hostless
 /// URLs). The caller decides what `opaque:` means: `about:blank` popups stay
 /// with their opener, other opaque documents get a process of their own.
-/// The site part is [`site_of`], an approximation of eTLD+1 without the
-/// public suffix list, so unusual suffixes may merge or split sites.
+/// The site part is [`site_of`], the registrable domain by the Public
+/// Suffix List (ICANN and private sections).
 pub fn site_key(url: &Url) -> String {
     match url.scheme.as_str() {
         "http" | "https" if url.has_host && !url.host.trim_end_matches('.').is_empty() => format!("{}://{}", url.scheme, site_of(&url.host)),

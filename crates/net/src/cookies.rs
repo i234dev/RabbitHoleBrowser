@@ -389,14 +389,22 @@ impl Cookie {
                 if !domain_matches(&d, &host) {
                     return None;
                 }
-                // A Domain shorter than the registrable domain is (part
-                // of) a public suffix (RFC 6265bis §5.7, step 9).
-                let site = crate::url::site_of(&host);
-                if d.len() < site.len() {
-                    return None;
+                // A Domain that is a public suffix is rejected, unless it is
+                // the request host itself, which then gets a host-only cookie
+                // (RFC 6265bis §5.7, step 9).
+                if crate::psl::is_public_suffix(&d) {
+                    if d != host {
+                        return None;
+                    }
+                } else {
+                    // Defence in depth: never shorter than the registrable domain.
+                    let site = crate::url::site_of(&host);
+                    if d.len() < site.len() {
+                        return None;
+                    }
+                    c.host_only = false;
+                    c.domain = d;
                 }
-                c.host_only = false;
-                c.domain = d;
             }
         }
         let secure_origin = is_secure_url(url);
