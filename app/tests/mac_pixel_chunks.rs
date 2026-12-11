@@ -57,3 +57,23 @@ fn interleaved_frame_and_video_remain_charged_until_the_last_reader() {
     drop(second_reader);
     assert_eq!(budget.used(), 0);
 }
+
+#[test]
+fn closing_a_tab_while_its_frame_is_arriving_releases_the_grant() {
+    let budget = ChunkBudget::new(32);
+    let mut closing_tab = ChunkGrant::<u32>::new(&budget, 32).unwrap();
+    let first_pixel = 0x00297ca5u32;
+    assert!(closing_tab.push(32, 0, &first_pixel.to_ne_bytes()));
+    assert_eq!(budget.used(), 32);
+    drop(closing_tab);
+    assert_eq!(budget.used(), 0);
+
+    let mut next_tab = ChunkGrant::<u32>::new(&budget, 32).unwrap();
+    let next_pixels = [0x005417bcu32; 8];
+    let bytes: Vec<u8> = next_pixels.iter().flat_map(|p| p.to_ne_bytes()).collect();
+    assert!(next_tab.push(bytes.len(), 0, &bytes));
+    let frame = next_tab.finish(bytes.len()).unwrap();
+    assert_eq!(frame.as_slice(), next_pixels);
+    drop((next_tab, frame));
+    assert_eq!(budget.used(), 0);
+}
