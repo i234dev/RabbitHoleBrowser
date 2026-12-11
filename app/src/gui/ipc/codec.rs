@@ -798,7 +798,7 @@ pub fn decode_frame_with(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Op
         }
         canvas
     };
-    Ok(Frame { seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers) })
+    Ok(Frame { seq, video: Vec::new(), layers, layer_props: Vec::new(), raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers) })
 }
 
 // ------------------------------------------------------------------- video
@@ -1030,6 +1030,7 @@ impl Encode for ToContent {
             ToContent::TraverseSameDocument(url) => { w.tag(4); url.encode(w); }
             ToContent::Stop => w.tag(5),
             ToContent::ExitFullscreen => w.tag(39),
+            ToContent::Compositor(on) => { w.tag(40); on.encode(w); }
             ToContent::TrimMemory => w.tag(6),
             ToContent::Settle => w.tag(7),
             ToContent::MemReport(label) => { w.tag(8); label.encode(w); }
@@ -1163,6 +1164,7 @@ impl Decode for ToContent {
             37 => ToContent::Shutdown,
             38 => ToContent::Crash,
             39 => ToContent::ExitFullscreen,
+            40 => ToContent::Compositor(bool::decode(r)?),
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1209,6 +1211,15 @@ impl Encode for FromContent {
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
+            FromContent::LayerProps { seq, props } => {
+                w.tag(35);
+                seq.encode(w);
+                w.len(props.len());
+                for p in props {
+                    for v in p.transform { v.encode(w); }
+                    p.opacity.encode(w);
+                }
+            }
         }
     }
 }
@@ -1251,6 +1262,17 @@ impl Decode for FromContent {
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
+            35 => {
+                let seq = u64::decode(r)?;
+                let n = r.len(28)?;
+                let mut props = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let mut transform = [0.0f32; 6];
+                    for v in &mut transform { *v = f32::decode(r)?; }
+                    props.push(rabbithole_engine::layout::paint::LayerProps { transform, opacity: f32::decode(r)? });
+                }
+                FromContent::LayerProps { seq, props }
+            }
             t => return Err(WireError::Tag("FromContent", t)),
         })
     }
@@ -1306,11 +1328,12 @@ mod tests {
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
+            T::Compositor(_) => 40,
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = 40;
+    const TO_COUNT: usize = 41;
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1324,10 +1347,10 @@ mod tests {
             F::ContextMenu { .. } => 22, F::SelectDropdown { .. } => 23, F::Clipboard(_) => 24, F::Status(_) => 25,
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
-            F::ShortcutLinks(_) => 34,
+            F::ShortcutLinks(_) => 34, F::LayerProps { .. } => 35,
         }
     }
-    const FROM_COUNT: usize = 35;
+    const FROM_COUNT: usize = 36;
 
     fn to_samples() -> Vec<ToContent> {
         use ToContent as T;
@@ -1369,7 +1392,7 @@ mod tests {
             T::InspectNode(Some(5)),
             T::InspectAt { x: 10.0, y: 20.0 },
             T::SaveUrl(url("https://example.test/file.bin")),
-            T::Shutdown, T::Crash, T::ExitFullscreen,
+            T::Shutdown, T::Crash, T::ExitFullscreen, T::Compositor(true),
         ]
     }
 
@@ -1395,6 +1418,7 @@ mod tests {
         Frame {
             seq: 42,
             video: Vec::new(),
+            layer_props: Vec::new(),
             layers: vec![
                 Arc::new(layer(LayerMotion::Fixed)),
                 Arc::new(layer(LayerMotion::Sticky { patch, viewport: (800.0, 600.0), at: (0.0, 12.0) })),
@@ -1453,6 +1477,7 @@ mod tests {
                 page: url("https://example.test/"), title: "t".into(), manifest: Some(url("https://example.test/m.json")),
                 icons: vec![IconCandidate { url: url("https://example.test/i.png"), size: Some(192) }, IconCandidate { url: url("https://example.test/j.png"), size: None }],
             }),
+            F::LayerProps { seq: 9, props: vec![rabbithole_engine::layout::paint::LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }] },
         ]
     }
 

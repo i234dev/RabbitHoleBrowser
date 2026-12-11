@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use rabbithole_engine::layout::paint::{PageLayer, VideoPlane};
+use rabbithole_engine::layout::paint::{LayerProps, PageLayer, VideoPlane};
 use rabbithole_engine::script::{perf::{self, Counter}, FrameTiming, VideoReader};
 
 /// Where a video layer's pictures come from.
@@ -211,6 +211,9 @@ pub struct Frame {
     /// Fixed and sticky content, and what is painted above it, composited
     /// over the canvas in order (each moves its own way while scrolling).
     pub layers: Vec<Arc<PageLayer>>,
+    /// Compositor properties of `layers` (same order; empty or shorter
+    /// means the identity). Updated by `FromContent::LayerProps`.
+    pub layer_props: Vec<LayerProps>,
     pub raster_timing: Option<FrameTiming>,
     /// Pixels (device px).
     pub canvas: Arc<Pixels>,
@@ -251,39 +254,42 @@ impl Frame {
         Rect::new(self.origin.0, self.origin.1, self.canvas.width as f32 / self.scale, self.canvas.height as f32 / self.scale)
     }
 
-    /// Scale the frame is shown at and where its canvas' top-left corner
-    /// lands in the window (device px).
-    fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> (f32, f32, f32) {
+    /// Where the canvas and the layers go when the frame is shown at
+    /// `scroll` in `area` (device px). Shared by `present` and the GPU
+    /// compositor so that both land on the same pixels.
+    pub fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> Placement {
         // A zoom change is shown at the old scale until the repaint.
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let x = area.x + ((self.origin.0 - scroll.0) * s).round();
         let y = area.y + ((self.origin.1 - scroll.1) * s).round();
-        (s, x, y)
+        let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
+        Placement {
+            scale: s,
+            x,
+            y,
+            canvas: ((x as i32) as f32, (y as i32) as f32),
+            painted: ((painted.0 as i32) as f32, (painted.1 as i32) as f32),
+        }
     }
 
     /// Will `present` overwrite every pixel of `area` with frame pixels in a
     /// `width` x `height` window (so nothing needs to be cleared under it)?
     pub fn covers_area(&self, width: u32, height: u32, area: Rect, scroll: (f32, f32), scale: f32) -> bool {
-        let (_, x, y) = self.placement(area, scroll, scale);
-        covers(width, height, &self.canvas, x as i32, y as i32, area)
+        let place = self.placement(area, scroll, scale);
+        covers(width, height, &self.canvas, place.x as i32, place.y as i32, area)
     }
 
     /// Paint the part of the frame visible at `scroll` into `area` of
     /// `dst` (device px): the frame shifted by the scroll difference, the
     /// page background where it has no pixels.
     pub fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
-        let (s, x, y) = self.placement(area, scroll, scale);
-        if !covers(dst.width, dst.height, &self.canvas, x as i32, y as i32, area) {
+        let place = self.placement(area, scroll, scale);
+        if !covers(dst.width, dst.height, &self.canvas, place.x as i32, place.y as i32, area) {
             dst.fill_rect(area, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
         }
-        blit_clipped(dst, &self.canvas, x as i32, y as i32, area);
-        if !self.layers.is_empty() {
-            let canvas = ((x as i32) as f32, (y as i32) as f32);
-            let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
-            let painted = ((painted.0 as i32) as f32, (painted.1 as i32) as f32);
-            for layer in &self.layers {
-                layer.paint(dst, area, layer.position(area, canvas, painted, scroll, s));
-            }
+        blit_clipped(dst, &self.canvas, place.x as i32, place.y as i32, area);
+        for layer in &self.layers {
+            layer.paint(dst, area, layer.position(area, place.canvas, place.painted, scroll, place.scale));
         }
         if scroll == self.scroll && scale == self.scale {
             let mut timing = None;
@@ -318,6 +324,20 @@ impl Frame {
     pub fn scroll_container_at_axis(&self, css: (f32, f32), scroll: (f32, f32), vertical: bool) -> bool {
         container_at(&self.scroll_containers, css, scroll, Some(vertical))
     }
+}
+
+/// Where a frame's canvas and layers are drawn (see [`Frame::placement`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    /// Scale the frame is shown at.
+    pub scale: f32,
+    /// Canvas top-left corner (whole device px).
+    pub x: f32,
+    pub y: f32,
+    /// The same, truncated to integers (what layers are placed from).
+    pub canvas: (f32, f32),
+    /// Where the canvas went at the frame's own scroll.
+    pub painted: (f32, f32),
 }
 
 /// (document rect, fixed, can scroll x, can scroll y).
@@ -425,7 +445,7 @@ mod tests {
             scroll: (0.0, 60.0),
             content: (2.0, 1000.0),
             background: Color::WHITE,
-            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+            layers: Vec::new(), layer_props: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         let mut dst = Canvas::new(2, 20);
         // Scrolled to 70: the frame row 20 (doc y=70) is at the top.
@@ -448,7 +468,7 @@ mod tests {
             scroll: (0.0, 0.0),
             content: (2.0, 1000.0),
             background: Color::rgb(1, 2, 3),
-            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+            layers: Vec::new(), layer_props: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         // A fractional area whose whole pixels the frame covers: stale pixels
         // inside are overwritten without the (slow) background fill.
