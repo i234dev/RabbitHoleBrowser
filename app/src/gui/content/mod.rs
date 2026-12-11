@@ -390,6 +390,9 @@ pub type DownloadHook = Arc<dyn Fn(Request) + Send + Sync>;
 pub(crate) enum Inbox {
     Ui(ToContent),
     Load { generation: u64, result: LoadResult },
+    /// Acknowledge after this turn's regular update and paint.
+    #[cfg(test)]
+    AfterFlush(Sender<()>),
 }
 
 /// Monotonic clock shared by the busy indicators.

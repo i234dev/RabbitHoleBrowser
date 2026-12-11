@@ -90,6 +90,13 @@ fn is_frame(m: &FromContent) -> bool {
     matches!(m, FromContent::Frame(_))
 }
 
+/// Wait for the worker to process preceding input and finish its normal paint.
+fn wait_for_flush(h: &ContentHandle) {
+    let (reply, flushed) = std::sync::mpsc::channel();
+    h.tx.send(Inbox::AfterFlush(reply)).expect("content worker");
+    flushed.recv_timeout(Duration::from_secs(20)).expect("content worker flush");
+}
+
 const TALL: &str = "<html><body style='margin:0'><div style='height:5000px;background:linear-gradient(red,blue)'>tall</div></body></html>";
 
 /// A Rust panic on a content thread is reported as `Crashed` (instead of

@@ -20,12 +20,14 @@ fn settle(rx: &Received, quiet: Duration, limit: Duration) -> Option<Frame> {
 fn play(h: &ContentHandle, rx: &Received, in_frame: bool) -> Frame {
     for phase in [1u8, 2, 3] {
         h.send(ToContent::TestVideoFrame { id: "v".into(), in_frame, phase });
-        std::thread::sleep(Duration::from_millis(150));
+        wait_for_flush(h);
     }
-    match settle(rx, Duration::from_millis(600), Duration::from_secs(10)) {
-        Some(f) if !f.video.is_empty() => f,
-        _ => panic!("the video never became a layer"),
-    }
+    let frame = rx.try_iter().filter_map(|(_, _, msg)| match msg {
+        FromContent::Frame(frame) => Some(frame),
+        _ => None,
+    }).last().expect("frame after video pictures");
+    assert!(!frame.video.is_empty(), "the video never became a layer");
+    frame
 }
 
 fn started(html: &str, in_frame: bool) -> (ContentHandle, Received, Frame) {
@@ -33,8 +35,22 @@ fn started(html: &str, in_frame: bool) -> (ContentHandle, Received, Frame) {
     let h = spawn(1, &sink);
     load(&h, html);
     wait_for(&rx, 1, Duration::from_secs(20), is_frame).expect("first frame");
-    // The frame's document must exist before it can be given a picture.
-    std::thread::sleep(Duration::from_millis(500));
+    // A paint of the outer document can precede the iframe's DOM.
+    if in_frame {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            h.send(ToContent::Eval("!!document.querySelector('iframe')?.contentDocument?.getElementById('v')".into()));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some((_, FromContent::EvalResult(result))) = wait_for(&rx, 1, remaining, |msg| matches!(msg, FromContent::EvalResult(_))) else {
+                panic!("iframe video readiness check timed out");
+            };
+            if result == "true" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "iframe video was not ready: {result}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     let first = play(&h, &rx, in_frame);
     (h, rx, first)
 }

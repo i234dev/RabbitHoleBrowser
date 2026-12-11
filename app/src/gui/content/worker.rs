@@ -471,6 +471,8 @@ impl Worker {
                     messages_start = Instant::now();
                 }
             }
+            #[cfg(test)]
+            let mut flush_waiters = Vec::new();
             for m in coalesce(batch) {
                 match m {
                     Inbox::Ui(msg) => {
@@ -480,6 +482,8 @@ impl Worker {
                         self.handle(msg)
                     }
                     Inbox::Load { generation, result } => self.on_load(generation, result),
+                    #[cfg(test)]
+                    Inbox::AfterFlush(waiter) => flush_waiters.push(waiter),
                 }
                 if self.quit {
                     return;
@@ -504,6 +508,10 @@ impl Worker {
             self.send_session_changes();
             let t3 = Instant::now();
             self.flush();
+            #[cfg(test)]
+            for waiter in flush_waiters {
+                let _ = waiter.send(());
+            }
             if self.teardown_more {
                 // A teardown older than this takes bigger slices.
                 let old = self.post_navigation_due.is_some_and(|t| t.elapsed() > TEARDOWN_ESCALATE_AFTER);

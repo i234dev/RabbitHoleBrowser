@@ -79,6 +79,17 @@ fn settle(rx: &Received, tab: u64, first: Duration, quiet: Duration) -> Option<F
     last
 }
 
+/// A forced jump must paint at the requested position before the next jump.
+fn scroll_frame(h: &ContentHandle, rx: &Received, tab: u64, y: f32, after: u64) -> Frame {
+    h.send(ToContent::Scroll { x: 0.0, y });
+    match wait_for(rx, tab, Duration::from_secs(20), |msg| {
+        matches!(msg, FromContent::Frame(frame) if frame.seq > after && frame.scroll == (0.0, y))
+    }) {
+        Some((_, FromContent::Frame(frame))) => frame,
+        _ => panic!("tab {tab} did not paint at scroll {y} after frame {after}"),
+    }
+}
+
 fn present(f: &Frame, scroll: (f32, f32)) -> Vec<u32> {
     let mut dst = Canvas::new(VIEW.0, VIEW.1);
     let area = rabbithole_engine::gfx::Rect::new(0.0, 0.0, VIEW.0 as f32, VIEW.1 as f32);
@@ -102,8 +113,10 @@ fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
     let (rsink, rrx) = self::sink();
     let reference = spawn(tab + 1000, &rsink);
     load(&reference, &html);
-    wait_for(&rrx, tab + 1000, Duration::from_secs(30), is_frame).expect("reference frame");
-    settle(&rrx, tab + 1000, Duration::from_millis(500), Duration::from_millis(300));
+    let Some((_, FromContent::Frame(first_reference))) = wait_for(&rrx, tab + 1000, Duration::from_secs(30), is_frame) else {
+        panic!("initial reference frame");
+    };
+    let mut reference_seq = first_reference.seq;
     let doc_h = frame.content.1;
     assert!(doc_h > 6000.0, "{kind}: tall page ({doc_h})");
 
@@ -117,12 +130,25 @@ fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
         let (top, bottom) = (target - frame.origin.1, frame.origin.1 + frame.canvas.height as f32 - (target + VIEW.1 as f32));
         let ahead = if target >= y { bottom } else { top };
         let inside = top >= 0.0 && bottom >= 0.0 && ahead >= VIEW.1 as f32 * 0.4;
+        let previous_seq = frame.seq;
         h.send(ToContent::Scroll { x: 0.0, y: target });
-        if let Some(f) = settle(&rx, tab, Duration::from_millis(400), Duration::from_millis(200)) { frame = f; }
+        // An overscan hit may send no frame. Wait for the input to finish
+        // before reading the counters and reuse the covered pixels in that case.
+        wait_for_flush(&h);
+        for (_, _, msg) in rx.try_iter() {
+            if let FromContent::Frame(updated) = msg {
+                if updated.scroll == (0.0, target) {
+                    frame = updated;
+                }
+            }
+        }
         let after = stats(tab);
         eprintln!("{kind}: {y} -> {target}: frame origin {} h {} stats {:?}", frame.origin.1, frame.canvas.height, after);
         if n == 1 { after_warmup = Some(after); }
         let painted = after.full + after.partial - before.full - before.partial;
+        if painted > 0 {
+            assert!(frame.seq > previous_seq, "{kind}: missing frame at scroll {target}");
+        }
         // Moving the canvas by less than 60% of its rows (the worker repaints
         // fully beyond that) at an unchanged size is painted incrementally.
         let moved = (frame.origin.1 - old_origin).abs();
@@ -135,11 +161,9 @@ fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
         }
         // A fresh paint: jump far away first, so nothing is reused.
         let away = if target > doc_h / 2.0 { 0.0 } else { doc_h - VIEW.1 as f32 };
-        reference.send(ToContent::Scroll { x: 0.0, y: away });
-        settle(&rrx, tab + 1000, Duration::from_millis(400), Duration::from_millis(200));
-        reference.send(ToContent::Scroll { x: 0.0, y: target });
-        let fresh = settle(&rrx, tab + 1000, Duration::from_millis(400), Duration::from_millis(200)).expect("reference frame at the target");
-        assert_eq!(fresh.scroll.1, target);
+        let distant = scroll_frame(&reference, &rrx, tab + 1000, away, reference_seq);
+        let fresh = scroll_frame(&reference, &rrx, tab + 1000, target, distant.seq);
+        reference_seq = fresh.seq;
         let (got, want) = (present(&frame, (0.0, target)), present(&fresh, (0.0, target)));
         let bad = mismatches(&got, &want);
         assert_eq!(bad, 0, "{kind}: scroll {y} -> {target}: {bad} of {} pixels differ from a fresh paint", want.len());
