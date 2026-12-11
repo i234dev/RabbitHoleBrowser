@@ -111,6 +111,7 @@
   }
   function rejectPlay(el, s, name, msg) {
     const p = takePending(s);
+    if (p.length) debug(`pending play() rejected: ${name}`);
     if (p.length) queue(el, () => p.forEach((x) => x.reject(domError(msg, name))));
   }
   // "Notify about playing": fire playing and resolve pending promises.
@@ -557,7 +558,9 @@
   method(ME, 'play', function () {
     const el = this;
     const s = st(el);
+    debug(`play() id=${s.id} paused=${s.paused} ready=${s.readyState} net=${s.networkState} muted=${isMuted(el, s)} active=${!!(g.navigator.userActivation && g.navigator.userActivation.hasBeenActive)}`);
     if (!allowedToPlay(el, s)) {
+      debug('play() rejected: NotAllowedError');
       return Promise.reject(domError("play() failed because the user didn't interact with the document first.", 'NotAllowedError'));
     }
     if (s.error && s.error.code === MEDIA_ERR_SRC_NOT_SUPPORTED) {
@@ -863,6 +866,7 @@
       const m = b.ms[MSS];
       if (m.readyState === 'ended') { m.readyState = 'open'; N.msSet(m.id, 'ended', 0); queueTask(() => b.ms.dispatchEvent(new Event('sourceopen'))); }
       const r = N.sbAppend(m.id, b.idx, data);
+      debug(`appendBuffer sb=${b.idx} bytes=${data.byteLength} err=${r.error || ''} quota=${!!r.quota} inits=${r.inits ? r.inits.length : 0}`);
       if (r.quota) throw domError("Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.", 'QuotaExceededError');
       b.updating = true;
       queueTask(() => {
@@ -1036,9 +1040,15 @@
     const h = audio ? Math.min(r.height, 54) : Math.min(40, r.height);
     const toggle = () => { if (el.paused || el.ended) el.play().catch(() => {}); else el.pause(); };
     if (y < r.height - h) { if (!audio) toggle(); return; }
-    const tlx = 124, tle = r.width - 44;
+    // Videos: a fullscreen button at the right end, then the volume.
+    const fsw = audio ? 0 : 36;
+    const tlx = 124, tle = r.width - 44 - fsw;
     if (x < 40) toggle();
-    else if (x >= r.width - 36) el.muted = !el.muted;
+    else if (!audio && x >= r.width - 36) {
+      const d = el.ownerDocument;
+      if (d.fullscreenElement === el) d.exitFullscreen().catch(() => {}); else el.requestFullscreen().catch(() => {});
+    }
+    else if (x >= r.width - 36 - fsw) el.muted = !el.muted;
     else if (x >= tlx - 6 && x <= tle + 6 && tle > tlx) { const d = el.duration; if (Number.isFinite(d)) el.currentTime = Math.max(0, Math.min(1, (x - tlx) / (tle - tlx))) * d; }
   }, true);
 

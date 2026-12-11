@@ -41,7 +41,22 @@ pub struct VideoPlane {
     raster_offset_y: f32,
     // `backdrop-filter` boxes over the video, in painting order.
     backdrops: std::sync::Arc<[VideoBackdrop]>,
+    // A pixel-wise `filter` on a group that contains the video.
+    group: Option<std::sync::Arc<VideoGroupFilter>>,
 }
+
+/// A `filter` on an element that contains the video: the content of the
+/// group painted over the video (`inner`) is composited, then `filters`
+/// (pixel-wise functions only) are applied to the result inside the video's
+/// rectangle, before the rest of the page's foreground.
+#[derive(Debug)]
+pub struct VideoGroupFilter {
+    pub filters: Vec<rabbithole_style::FilterOp>,
+    pub inner: Option<std::sync::Arc<RasterForeground>>,
+}
+
+/// Most filter functions a group filter carries.
+pub const MAX_GROUP_FILTERS: usize = 16;
 
 /// Most `backdrop-filter` boxes a plane carries.
 pub const MAX_VIDEO_BACKDROPS: usize = 8;
@@ -112,6 +127,28 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
     let mut target_index = 0;
     let mut masked = false;
     let mut foreground_items = Vec::new();
+    // Items of the group (inside the filtered element) painted over the video.
+    let mut inner_items = Vec::new();
+    // The video's own `filter` group is walked inline: indices in `items`.
+    let mut items: Vec<&DisplayItem> = Vec::with_capacity(list.items.len());
+    let mut split: Option<(usize, usize, &[rabbithole_style::FilterOp])> = None;
+    for item in &list.items {
+        if let D::Filtered { filters, items: inner, svg, .. } = item {
+            if inner.iter().any(|i| matches!(i, D::Image { image, .. } if std::sync::Arc::ptr_eq(image, target))) {
+                use rabbithole_style::FilterOp;
+                if split.is_some() { fallback!("video-filter-nested", items.len()) }
+                if svg.is_some() || filters.iter().any(|f| matches!(f, FilterOp::Url(_))) { fallback!("video-filter-url", items.len()) }
+                if filters.iter().any(|f| matches!(f, FilterOp::Blur(v) if *v != 0.0) || matches!(f, FilterOp::DropShadow { .. })) { fallback!("video-filter-spatial", items.len()) }
+                if filters.iter().any(|f| matches!(f, FilterOp::Opacity(v) if *v != 1.0)) { fallback!("video-filter-opacity", items.len()) }
+                if filters.len() > MAX_GROUP_FILTERS { fallback!("video-filter-many", items.len()) }
+                let start = items.len();
+                items.extend(inner.iter());
+                split = Some((start, items.len(), filters.as_slice()));
+                continue;
+            }
+        }
+        items.push(item);
+    }
     // The content image and rectangular clip both use snap() at unit
     // scale. At other scales they retain the original CSS coordinates.
     let image_rect = |rect: Rect| {
@@ -121,7 +158,7 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
             rect
         }
     };
-    for (index, item) in list.items.iter().enumerate() {
+    for (index, &item) in items.iter().enumerate() {
         let (clip, irregular) = *clips.last().ok_or("unbalanced-clips")?;
         match item {
             D::PushTransform(m) => {
@@ -195,10 +232,11 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                 if !*pixelated && (src.w > 4.0 * dest.w * scale || src.h > 4.0 * dest.h * scale) { fallback!("heavy-downscale", index); }
                 target_index = index;
                 video_depth = own_irregular.len();
-                plane = Some(VideoPlane { dest, src, clip: visible, pixelated: *pixelated, foreground: None, edges: Default::default(), clipped: Default::default(), device_clip, raster_offset_y: raster_y - viewport.y, backdrops: Default::default() });
+                plane = Some(VideoPlane { dest, src, clip: visible, pixelated: *pixelated, foreground: None, edges: Default::default(), clipped: Default::default(), device_clip, raster_offset_y: raster_y - viewport.y, backdrops: Default::default(), group: None });
             }
             _ => {
                 let Some(v) = &plane else { continue };
+                let in_group = split.is_some_and(|(a, b, _)| index >= a && index < b);
                 if matches!(item, D::LayerBlend(_) | D::LayerMask(_)) {
                     if layers.last().is_some_and(|r| r.intersect(&v.clip).is_empty()) { continue; }
                     fallback!("mask-or-blend", index);
@@ -223,6 +261,7 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                     if r.intersect(&v.clip).is_empty() { continue; }
                     if svg.is_some() || filters.iter().any(|f| matches!(f, FilterOp::Url(_) | FilterOp::DropShadow { .. })) { fallback!("backdrop-svg", index); }
                     if !layers.is_empty() { fallback!("backdrop-in-layer", index); }
+                    if in_group { fallback!("video-filter-backdrop", index); }
                     // Only the video's rectangle is recomputed (the compositor
                     // clips the filter to it); the page raster already holds
                     // the filtered box everywhere else. A pixel-wise filter
@@ -249,29 +288,71 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                     continue;
                 }
                 match item {
-                    D::Filtered { .. } => fallback!("filter", index),
+                    // A `filter` group reads nothing of the page below it: it is
+                    // rendered alone and composited source-over, like any
+                    // other foreground. Only what the offscreen raster over
+                    // the video's rectangle cannot reproduce is refused.
+                    D::Filtered { bounds, filters, svg, .. } => {
+                        use rabbithole_style::FilterOp;
+                        if svg.is_some() || filters.iter().any(|f| matches!(f, FilterOp::Url(_))) { fallback!("filter-url", index) }
+                        let spatial = filters.iter().any(|f| matches!(f, FilterOp::Blur(v) if *v != 0.0) || matches!(f, FilterOp::DropShadow { .. }));
+                        if spatial {
+                            // Blur and shadows read their neighbours: the raster
+                            // covers the video only, so everything the group
+                            // paints must lie inside it (the spread may leave it).
+                            let Some(a) = origin else { fallback!("filter-transform", index) };
+                            if a.0 != 1.0 || a.1 != 1.0 { fallback!("filter-scaled", index) }
+                            let e = crate::filter::spread(filters);
+                            let source = map_rect(a, Rect::new(bounds.x + e, bounds.y + e, (bounds.w - 2.0 * e).max(0.0), (bounds.h - 2.0 * e).max(0.0)));
+                            let c = v.clip;
+                            if source.x < c.x - 1e-3 || source.y < c.y - 1e-3 || source.right() > c.right() + 1e-3 || source.bottom() > c.bottom() + 1e-3 { fallback!("filter-spatial-beyond-video", index) }
+                        }
+                    }
                     D::Blended { .. } => fallback!("mix-blend-mode", index),
                     D::Isolated { .. } => fallback!("isolated-blend-group", index),
                     D::Transform3d(_) => fallback!("3d-group", index),
                     _ => {}
                 }
-                foreground_items.push(index);
+                if in_group { inner_items.push(index); } else { foreground_items.push(index); }
                 // Clips, transforms and fixed scopes paint nothing themselves.
                 if matches!(item, D::PushClip(_) | D::PushClipRounded(..) | D::PushClipPath { .. } | D::PopClip | D::PushTransform(_) | D::PopTransform | D::PushFixed | D::PopFixed) { continue; }
                 foreground_bounds.push(origin.and_then(|a| crate::damage::item_bounds(item).map(|b| map_rect(a, b))));
             }
         }
     }
-    let Some(mut plane) = plane else { fallback!("no-top-level-image", list.items.len()) };
+    let Some(mut plane) = plane else {
+        fn holds(items: &[DisplayItem], target: &std::sync::Arc<rabbithole_gfx::Image>) -> bool {
+            items.iter().any(|i| match i {
+                DisplayItem::Image { image, .. } => std::sync::Arc::ptr_eq(image, target),
+                DisplayItem::Filtered { items, .. } | DisplayItem::Blended { items, .. } | DisplayItem::Isolated { items, .. } => holds(items, target),
+                _ => false,
+            })
+        }
+        if list.items.iter().any(|i| matches!(i, D::Filtered { items, .. } | D::Blended { items, .. } | D::Isolated { items, .. } if holds(items, target))) {
+            fallback!("video-in-group", list.items.len())
+        }
+        fallback!("no-top-level-image", list.items.len())
+    };
     if !foreground_items.is_empty() {
-        plane.foreground = RasterForeground::raster(list, target_index, &foreground_items, plane.clip, viewport, scale, fonts).ok_or("foreground-unrenderable")?;
+        plane.foreground = RasterForeground::raster(&items, target_index, &foreground_items, plane.clip, viewport, scale, fonts).ok_or("foreground-unrenderable")?;
+    }
+    if let Some((_, _, filters)) = split {
+        // The filter is applied to the composited rectangle: a pixel the
+        // video covers only partly mixes in the group's own content below
+        // it and the page, which a filter on the group handles differently.
+        if masked { fallback!("video-filter-clip", target_index) }
+        let inner = if inner_items.is_empty() { None } else {
+            RasterForeground::raster(&items, target_index, &inner_items, plane.clip, viewport, scale, fonts).ok_or("foreground-unrenderable")?
+        };
+        plane.group = Some(std::sync::Arc::new(VideoGroupFilter { filters: filters.to_vec(), inner }));
     }
     let device_dest = Rect::new((plane.dest.x - viewport.x) * scale, (plane.dest.y - raster_y) * scale,
         plane.dest.w * scale, plane.dest.h * scale);
     if [device_dest.x, device_dest.y, device_dest.right(), device_dest.bottom()].iter().any(|v| v.fract() != 0.0) {
-        plane.capture_edges(list, target_index, viewport, scale, fonts, background, device_dest);
+        if split.is_some() { fallback!("video-filter-edges", target_index) }
+        plane.capture_edges(&items, target_index, viewport, scale, fonts, background, device_dest);
     }
-    if masked { plane.capture_clip_mask(list, target_index, viewport, scale, fonts, background); }
+    if masked { plane.capture_clip_mask(&items, target_index, viewport, scale, fonts, background); }
     // A box over a pixel the clip leaves partly uncovered would filter the
     // restored mix instead of the page.
     for b in &backdrops {
@@ -298,7 +379,7 @@ impl VideoPlane {
     /// Record the pixels of the video rectangle that the enclosing rounded or
     /// path clips do not fully cover, with the page colour under them, so that
     /// `composite` can restore them after painting the rectangular picture.
-    fn capture_clip_mask(&mut self, list: &DisplayList, target: usize, viewport: Rect, scale: f32,
+    fn capture_clip_mask(&mut self, list: &[&DisplayItem], target: usize, viewport: Rect, scale: f32,
         fonts: &FontContext, background: Color) {
         use DisplayItem as D;
         let clip = self.device_clip;
@@ -314,7 +395,7 @@ impl VideoPlane {
         let mut cover = Canvas::new(w, h);
         cover.clear(Color::BLACK);
         let mut state = setup(&mut cover);
-        for item in list.items[..target].iter() {
+        for item in list[..target].iter().copied() {
             if matches!(item, D::PushClip(_) | D::PushClipRounded(..) | D::PushClipPath { .. } | D::PopClip |
                 D::PushFixed | D::PopFixed | D::PushTransform(_) | D::PopTransform) {
                 paint_item(item, &mut cover, fonts, &mut state, view);
@@ -327,7 +408,7 @@ impl VideoPlane {
         page.clear(Color::WHITE);
         if background.a != 0 { page.fill_rect(Rect::new(0.0, 0.0, clip.w, clip.h), background); }
         let mut state = setup(&mut page);
-        for item in &list.items[..target] { paint_item(item, &mut page, fonts, &mut state, view); }
+        for item in list[..target].iter().copied() { paint_item(item, &mut page, fonts, &mut state, view); }
         let mut out = Vec::new();
         for y in 0..h {
             for x in 0..w {
@@ -372,6 +453,8 @@ impl VideoPlane {
         if self.clipped.iter().any(|&(x, y, _, _)| !Rect::new(ox + x as f32, oy + y as f32, 1.0, 1.0).intersect(&region).is_empty()) {
             return Some("frame-rounded");
         }
+        // A group filter would read the frame's picture instead of the video.
+        if self.group.is_some() && !self.device_clip.intersect(&region).is_empty() { return Some("frame-filter"); }
         // Filters would read the frame's picture instead of the video.
         let scale = if self.clip.w > 0.0 { self.device_clip.w / self.clip.w } else { 1.0 };
         if self.backdrops.iter().any(|b| !Rect::new(ox + b.rect.x * scale, oy + b.rect.y * scale, b.rect.w * scale, b.rect.h * scale).intersect(&region).is_empty()) {
@@ -393,6 +476,9 @@ impl VideoPlane {
         None
     }
 
+    /// The `filter` of a group that contains the video, if any.
+    pub fn group_filter(&self) -> Option<&VideoGroupFilter> { self.group.as_deref() }
+
     /// The `backdrop-filter` boxes over the video, in painting order.
     pub fn backdrops(&self) -> &[VideoBackdrop] { &self.backdrops }
 
@@ -406,11 +492,11 @@ impl VideoPlane {
     /// validated them. Compositing checks every number it uses.
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(dest: Rect, src: Rect, clip: Rect, pixelated: bool, foreground: Option<std::sync::Arc<RasterForeground>>,
-        edges: Vec<(u32, u32, u32)>, clipped: Vec<ClippedPixel>, device_clip: Rect, raster_offset_y: f32, backdrops: Vec<VideoBackdrop>) -> VideoPlane {
-        VideoPlane { dest, src, clip, pixelated, foreground, edges: edges.into(), clipped: clipped.into(), device_clip, raster_offset_y, backdrops: backdrops.into() }
+        edges: Vec<(u32, u32, u32)>, clipped: Vec<ClippedPixel>, device_clip: Rect, raster_offset_y: f32, backdrops: Vec<VideoBackdrop>, group: Option<VideoGroupFilter>) -> VideoPlane {
+        VideoPlane { dest, src, clip, pixelated, foreground, edges: edges.into(), clipped: clipped.into(), device_clip, raster_offset_y, backdrops: backdrops.into(), group: group.map(std::sync::Arc::new) }
     }
 
-    fn capture_edges(&mut self, list: &DisplayList, target: usize, viewport: Rect, scale: f32,
+    fn capture_edges(&mut self, list: &[&DisplayItem], target: usize, viewport: Rect, scale: f32,
         fonts: &FontContext, background: Color, dest: Rect) {
         let clip = self.device_clip;
         let (w, h) = (clip.w as u32, clip.h as u32);
@@ -435,7 +521,7 @@ impl VideoPlane {
         let fixed = (viewport.x - self.clip.x, viewport.y - self.clip.y);
         let mut state = State::nested(-self.clip.x, -self.clip.y, fixed, gfx_ext_available());
         let view = Rect::new(-1e7, -1e7, 2e7, 2e7);
-        for item in &list.items[..target] { paint_item(item, &mut canvas, fonts, &mut state, view); }
+        for item in list[..target].iter().copied() { paint_item(item, &mut canvas, fonts, &mut state, view); }
         self.edges = coords.into_iter().map(|(x, y)| (x, y, canvas.data[(y * w + x) as usize])).collect();
     }
 
@@ -459,6 +545,10 @@ impl VideoPlane {
             });
         if drawn {
             self.restore_clipped(canvas, clip, visible);
+            if let Some(g) = &self.group {
+                if let Some(inner) = &g.inner { inner.paint(canvas, clip, area); }
+                filter_region(canvas, visible, &g.filters);
+            }
             self.filter_backdrops(canvas, clip, visible, scale);
             if let Some(foreground) = &self.foreground { foreground.paint(canvas, clip, area); }
         }
@@ -495,6 +585,26 @@ impl VideoPlane {
     }
 }
 
+/// Apply pixel-wise filter functions to the opaque pixels of `region`.
+fn filter_region(canvas: &mut Canvas, region: Rect, filters: &[rabbithole_style::FilterOp]) {
+    if !gfx_ext_available() { return; }
+    let r = region.intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
+    if r.is_empty() { return; }
+    let (x0, y0, x1, y1) = (r.x as usize, r.y as usize, r.right() as usize, r.bottom() as usize);
+    let (w, h) = (x1 - x0, y1 - y0);
+    let cw = canvas.width as usize;
+    let mut data = Vec::with_capacity(w * h);
+    for y in y0..y1 { data.extend_from_slice(&canvas.data[y * cw + x0..y * cw + x1]); }
+    let mut px = crate::filter::from_opaque(&data, w, h);
+    crate::filter::apply(&mut px, filters, 1.0);
+    for (y, row) in px.px.chunks(w).enumerate() {
+        for (x, c) in row.iter().enumerate() {
+            let ch = |k: usize| (c[k].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            canvas.data[(y0 + y) * cw + x0 + x] = (ch(0) << 16) | (ch(1) << 8) | ch(2);
+        }
+    }
+}
+
 /// Premultiplied ARGB8 in device pixels, cropped to the visible video.
 #[derive(Debug)]
 pub struct RasterForeground {
@@ -519,7 +629,7 @@ impl RasterForeground {
         Some(Self { width, pixels })
     }
 
-    fn raster(list: &DisplayList, target: usize, foreground: &[usize], clip: Rect, viewport: Rect, scale: f32, fonts: &FontContext) -> Option<Option<std::sync::Arc<Self>>> {
+    fn raster(list: &[&DisplayItem], target: usize, foreground: &[usize], clip: Rect, viewport: Rect, scale: f32, fonts: &FontContext) -> Option<Option<std::sync::Arc<Self>>> {
         use DisplayItem as D;
         let (w, h) = ((clip.w * scale).round() as u32, (clip.h * scale).round() as u32);
         if w == 0 || h == 0 { return None; }
@@ -533,7 +643,7 @@ impl RasterForeground {
             // clips pixels; glyph ink may overhang its layout bounds.
             let view = Rect::new(-1e7, -1e7, 2e7, 2e7);
             let mut draws = foreground.iter().copied().peekable();
-            for (i, item) in list.items.iter().enumerate() {
+            for (i, &item) in list.iter().enumerate() {
                 let geometry = matches!(item, D::PushClip(_) | D::PushClipRounded(..) |
                     D::PushClipPath { .. } | D::PopClip | D::PushFixed | D::PopFixed |
                     D::PushTransform(_) | D::PopTransform);
@@ -2403,7 +2513,7 @@ mod video_plane_tests {
                 }
             }
         }
-        list.items.push(DisplayItem::Filtered { bounds: rect, filters: Vec::new(), svg: None, items: Vec::new() });
+        list.items.push(DisplayItem::Filtered { bounds: rect, filters: vec![rabbithole_style::FilterOp::Url("#f".into())], svg: None, items: Vec::new() });
         assert!(video_plane(&list, &image, viewport, 1.0, &fonts).is_none());
     }
 
@@ -2616,6 +2726,164 @@ mod video_plane_tests {
                 }
             }
         }
+    }
+
+    fn plane_scene(image: Arc<Image>, rect: Rect, body: impl FnOnce(&mut DisplayList, DisplayItem)) -> DisplayList {
+        let mut list = DisplayList::default();
+        list.items.push(DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 120.0, 90.0), color: Color::rgb(27, 53, 91), radius: 0.0 });
+        let video = DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 72.0, 48.0), image, opacity: 1.0, pixelated: false };
+        body(&mut list, video);
+        list
+    }
+
+    fn grow(r: Rect, e: f32) -> Rect { Rect::new(r.x - e, r.y - e, r.w + 2.0 * e, r.h + 2.0 * e) }
+
+    /// Composite a new picture over a plane built for the old one and compare
+    /// with painting the page again.
+    fn assert_same_as_repaint(build: &dyn Fn(Arc<Image>) -> DisplayList, scales: &[f32], what: &str) {
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 120.0, 90.0);
+        let (old, next) = (pattern(0), pattern(219));
+        for &scale in scales {
+            let first = build(old.clone());
+            let mut actual = paint_scene(&first, &fonts, scale);
+            let plane = video_plane_checked(&first, &old, viewport, scale, &fonts, Color::WHITE, 0.0)
+                .unwrap_or_else(|e| panic!("{what} at {scale}: rejected with {e}"));
+            let area = Rect::new(0.0, 0.0, actual.width as f32, actual.height as f32);
+            for image in [&next, &old, &next] {
+                let expected = paint_scene(&build(image.clone()), &fonts, scale);
+                assert!(plane.composite(&mut actual, image.pixels(), (72, 48), area, (0.0, 0.0), scale));
+                let mut worst = 0;
+                for (a, b) in actual.data.iter().zip(&expected.data) {
+                    for shift in [0, 8, 16] { worst = worst.max(((a >> shift) & 255u32).abs_diff((b >> shift) & 255)); }
+                }
+                assert!(worst <= 3, "{what} at {scale}: pixels differ by {worst}");
+            }
+        }
+    }
+
+    const SCALES: [f32; 4] = [1.0, 1.5, 2.0, 2.75];
+
+    #[test]
+    fn filtered_groups_over_the_video_keep_the_layer() {
+        use rabbithole_style::FilterOp;
+        let video = Rect::new(10.0, 8.0, 100.0, 70.0);
+        // An icon with a drop shadow (the shadow is part of the group's own ink).
+        let shadow = vec![FilterOp::DropShadow { x: 1.0, y: 2.0, blur: 4.0, color: Color::rgba(0, 0, 0, 200), current: false }];
+        let icon = Rect::new(60.0, 30.0, 18.0, 18.0);
+        let e = crate::filter::spread(&shadow);
+        let with_icon = |filters: Vec<FilterOp>| move |image: Arc<Image>| plane_scene(image, video, |list, v| {
+            list.items.push(v);
+            list.items.push(DisplayItem::Filtered { bounds: grow(icon, e), filters: filters.clone(), svg: None, items: vec![
+                DisplayItem::Rect { rect: icon, color: Color::rgb(240, 240, 240), radius: 5.0 },
+                DisplayItem::Rect { rect: Rect::new(64.0, 36.0, 8.0, 6.0), color: Color::rgba(200, 30, 30, 170), radius: 0.0 },
+            ] });
+        });
+        assert_same_as_repaint(&with_icon(shadow.clone()), &SCALES, "drop-shadow icon");
+        assert_same_as_repaint(&with_icon(vec![FilterOp::Blur(1.5)]), &SCALES, "blurred icon");
+        assert_same_as_repaint(&with_icon(vec![FilterOp::Opacity(0.6), FilterOp::Brightness(1.3)]), &SCALES, "faded icon");
+        // A brightness overlay wider than the video (pixel-wise: nothing to spread).
+        let overlay = |image: Arc<Image>| plane_scene(image, video, |list, v| {
+            list.items.push(v);
+            list.items.push(DisplayItem::Filtered { bounds: Rect::new(0.0, 40.0, 120.0, 50.0), filters: vec![FilterOp::Brightness(1.6), FilterOp::Saturate(1.4)], svg: None, items: vec![
+                DisplayItem::Rect { rect: Rect::new(0.0, 40.0, 120.0, 50.0), color: Color::rgba(90, 40, 20, 140), radius: 0.0 },
+            ] });
+        });
+        assert_same_as_repaint(&overlay, &SCALES, "brightness overlay");
+    }
+
+    #[test]
+    fn filtered_groups_that_read_beyond_the_video_name_the_reason() {
+        use rabbithole_style::FilterOp;
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 120.0, 90.0);
+        let image = pattern(0);
+        let video = Rect::new(10.0, 8.0, 100.0, 70.0);
+        let reason = |filters: Vec<FilterOp>, bounds: Rect| {
+            let list = plane_scene(image.clone(), video, |list, v| {
+                list.items.push(v);
+                list.items.push(DisplayItem::Filtered { bounds, filters, svg: None, items: vec![DisplayItem::Rect { rect: bounds, color: Color::rgba(9, 9, 9, 99), radius: 0.0 }] });
+            });
+            video_plane_checked(&list, &image, viewport, 1.0, &fonts, Color::WHITE, 0.0).err()
+        };
+        let inside = Rect::new(30.0, 20.0, 20.0, 20.0);
+        assert_eq!(reason(vec![FilterOp::Brightness(0.5)], inside), None);
+        assert_eq!(reason(vec![FilterOp::Blur(2.0)], grow(inside, 6.0)), None);
+        // A blur whose source reaches past the picture.
+        assert_eq!(reason(vec![FilterOp::Blur(2.0)], Rect::new(0.0, 40.0, 120.0, 50.0)), Some("filter-spatial-beyond-video"));
+        assert_eq!(reason(vec![FilterOp::Url("#f".into())], inside), Some("filter-url"));
+    }
+
+    #[test]
+    fn a_pixel_wise_filter_on_a_group_with_the_video_is_applied_to_each_picture() {
+        use rabbithole_style::FilterOp;
+        // Whole device pixels at every scale: 104 x 72 at 2.75 is 286 x 198.
+        let video = Rect::new(8.0, 8.0, 104.0, 72.0);
+        for filters in [vec![FilterOp::Brightness(0.7)], vec![FilterOp::Grayscale(0.8), FilterOp::Contrast(1.3)],
+            vec![FilterOp::Sepia(0.5), FilterOp::HueRotate(1.0), FilterOp::Invert(0.2), FilterOp::Saturate(1.5)]] {
+            // The filter is on the <video> itself, with a label over it.
+            let on_video = |image: Arc<Image>| plane_scene(image, video, |list, v| {
+                list.items.push(DisplayItem::Filtered { bounds: video, filters: filters.clone(), svg: None, items: vec![v] });
+                list.items.push(DisplayItem::Rect { rect: Rect::new(20.0, 50.0, 40.0, 10.0), color: Color::rgba(255, 255, 255, 180), radius: 0.0 });
+            });
+            assert_same_as_repaint(&on_video, &[1.0, 2.75], "filter on the video");
+            // The filter is on an ancestor with siblings under and over the video.
+            let on_ancestor = |image: Arc<Image>| plane_scene(image, video, |list, v| {
+                list.items.push(DisplayItem::Filtered { bounds: Rect::new(0.0, 0.0, 120.0, 90.0), filters: filters.clone(), svg: None, items: vec![
+                    DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 120.0, 90.0), color: Color::rgb(200, 120, 40), radius: 0.0 },
+                    v,
+                    DisplayItem::Rect { rect: Rect::new(14.0, 12.0, 50.0, 14.0), color: Color::rgba(20, 20, 220, 150), radius: 3.0 },
+                    DisplayItem::Rect { rect: Rect::new(0.0, 82.0, 120.0, 8.0), color: Color::rgb(10, 140, 60), radius: 0.0 },
+                ] });
+                // Unfiltered content over everything, and over the video.
+                list.items.push(DisplayItem::Rect { rect: Rect::new(70.0, 20.0, 30.0, 30.0), color: Color::rgba(255, 0, 0, 120), radius: 0.0 });
+            });
+            assert_same_as_repaint(&on_ancestor, &[1.0, 2.75], "filter on an ancestor");
+        }
+    }
+
+    /// Cost of the composite-time group filter on a phone-sized video
+    /// (`cargo test --release -p rabbithole-layout group_filter_cost -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn group_filter_cost() {
+        use rabbithole_style::FilterOp;
+        let mut canvas = Canvas::new(1080, 608);
+        canvas.clear(Color::rgb(90, 140, 200));
+        let area = Rect::new(0.0, 0.0, 1080.0, 608.0);
+        for filters in [vec![FilterOp::Brightness(0.8)], vec![FilterOp::Grayscale(0.5), FilterOp::Brightness(0.8), FilterOp::Contrast(1.1)]] {
+            let t = std::time::Instant::now();
+            for _ in 0..20 { filter_region(&mut canvas, area, &filters); }
+            eprintln!("group filter {} functions over 1080x608: {:?} per picture", filters.len(), t.elapsed() / 20);
+        }
+    }
+
+    #[test]
+    fn a_filter_that_cannot_follow_the_picture_names_the_reason() {
+        use rabbithole_style::FilterOp;
+        let fonts = FontContext::new();
+        let viewport = Rect::new(0.0, 0.0, 120.0, 90.0);
+        let image = pattern(0);
+        let video = Rect::new(8.0, 8.0, 104.0, 72.0);
+        let reason = |filters: Vec<FilterOp>, rect: Rect, scale: f32| {
+            let list = plane_scene(image.clone(), rect, |list, v| {
+                list.items.push(DisplayItem::Filtered { bounds: grow(rect, 6.0), filters, svg: None, items: vec![v] });
+            });
+            video_plane_checked(&list, &image, viewport, scale, &fonts, Color::WHITE, 0.0).err()
+        };
+        assert_eq!(reason(vec![FilterOp::Brightness(0.7)], video, 2.75), None);
+        assert_eq!(reason(vec![FilterOp::Blur(3.0)], video, 1.0), Some("video-filter-spatial"));
+        assert_eq!(reason(vec![FilterOp::DropShadow { x: 1.0, y: 1.0, blur: 1.0, color: Color::BLACK, current: false }], video, 1.0), Some("video-filter-spatial"));
+        assert_eq!(reason(vec![FilterOp::Opacity(0.5)], video, 1.0), Some("video-filter-opacity"));
+        assert_eq!(reason(vec![FilterOp::Url("#f".into())], video, 1.0), Some("video-filter-url"));
+        // A picture covering partly a device pixel mixes with what is under the group.
+        assert_eq!(reason(vec![FilterOp::Brightness(0.7)], Rect::new(10.0, 8.0, 100.0, 70.0), 2.75), Some("video-filter-edges"));
+        // A group inside a group.
+        let list = plane_scene(image.clone(), video, |list, v| {
+            let inner = DisplayItem::Filtered { bounds: video, filters: vec![FilterOp::Brightness(0.9)], svg: None, items: vec![v] };
+            list.items.push(DisplayItem::Filtered { bounds: video, filters: vec![FilterOp::Brightness(0.8)], svg: None, items: vec![inner] });
+        });
+        assert_eq!(video_plane_checked(&list, &image, viewport, 1.0, &fonts, Color::WHITE, 0.0).err(), Some("video-in-group"));
     }
 
     #[test]

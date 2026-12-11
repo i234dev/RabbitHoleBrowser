@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::gfx::{Color, Image, Rect};
-use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoPlane, MAX_VIDEO_BACKDROPS};
+use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
 use rabbithole_engine::layout::StickyPatch;
 use rabbithole_engine::net::{
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
@@ -526,6 +526,8 @@ impl Encode for PageState {
         self.has_selection.encode(w);
         self.inner_scroll_target.encode(w);
         self.blocked.encode(w);
+        self.fullscreen.encode(w);
+        self.orientation.code().encode(w);
     }
 }
 impl Decode for PageState {
@@ -541,6 +543,8 @@ impl Decode for PageState {
             has_selection: bool::decode(r)?,
             inner_scroll_target: bool::decode(r)?,
             blocked: u64::decode(r)?,
+            fullscreen: bool::decode(r)?,
+            orientation: crate::gui::content::OrientationLock::from_code(u8::decode(r)?),
         })
     }
 }
@@ -873,6 +877,33 @@ impl Encode for VideoInfo {
                 v.encode(w);
             }
         }
+        // A group filter holds pixel-wise functions only (no blur, shadow or url).
+        match p.group_filter() {
+            Some(g) => {
+                w.u8(1);
+                w.len(g.filters.len());
+                for f in &g.filters {
+                    let (tag, v) = match f {
+                        FilterOp::Brightness(v) => (1u8, *v), FilterOp::Contrast(v) => (2, *v),
+                        FilterOp::Grayscale(v) => (3, *v), FilterOp::Sepia(v) => (4, *v), FilterOp::Saturate(v) => (5, *v),
+                        FilterOp::HueRotate(v) => (6, *v), FilterOp::Invert(v) => (7, *v), FilterOp::Opacity(v) => (8, *v),
+                        FilterOp::Blur(_) | FilterOp::DropShadow { .. } | FilterOp::Url(_) => (255, 0.0),
+                    };
+                    w.u8(tag);
+                    v.encode(w);
+                }
+                match &g.inner {
+                    Some(f) => {
+                        w.u8(1);
+                        let (width, pixels) = f.parts();
+                        w.len(width);
+                        w.u32_vec(pixels);
+                    }
+                    None => w.u8(0),
+                }
+            }
+            None => w.u8(0),
+        }
     }
 }
 
@@ -945,7 +976,37 @@ impl Decode for VideoInfo {
         if n > MAX_VIDEO_BACKDROPS { return Err(WireError::Length(n as u64)); }
         let mut backdrops = Vec::with_capacity(n);
         for _ in 0..n { backdrops.push(decode_backdrop(r)?); }
-        Ok(VideoInfo { stream, size, plane: VideoPlane::from_parts(dest, src, clip, pixelated, foreground, edges, clipped, device_clip, offset, backdrops) })
+        let group = match r.u8()? {
+            0 => None,
+            1 => {
+                let n = r.len(5)?;
+                if n > MAX_GROUP_FILTERS { return Err(WireError::Length(n as u64)); }
+                let mut filters = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let tag = r.u8()?;
+                    let v = f32::decode(r)?;
+                    if !v.is_finite() || v.abs() > 1e4 { return Err(WireError::Invalid("group filter")); }
+                    filters.push(match tag {
+                        1 => FilterOp::Brightness(v), 2 => FilterOp::Contrast(v), 3 => FilterOp::Grayscale(v),
+                        4 => FilterOp::Sepia(v), 5 => FilterOp::Saturate(v), 6 => FilterOp::HueRotate(v), 7 => FilterOp::Invert(v),
+                        8 => FilterOp::Opacity(v), _ => return Err(WireError::Invalid("group filter tag")),
+                    });
+                }
+                let inner = match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let width = r.len(0)?;
+                        let pixels = r.u32_vec()?;
+                        if width > MAX_DIMENSION as usize || pixels.len() > MAX_VIDEO_FOREGROUND { return Err(WireError::Invalid("group foreground")); }
+                        Some(Arc::new(RasterForeground::from_parts(width, pixels).ok_or(WireError::Invalid("group foreground"))?))
+                    }
+                    _ => return Err(WireError::Invalid("group foreground tag")),
+                };
+                Some(VideoGroupFilter { filters, inner })
+            }
+            _ => return Err(WireError::Invalid("group filter flag")),
+        };
+        Ok(VideoInfo { stream, size, plane: VideoPlane::from_parts(dest, src, clip, pixelated, foreground, edges, clipped, device_clip, offset, backdrops, group) })
     }
 }
 
@@ -968,6 +1029,7 @@ impl Encode for ToContent {
             ToContent::LoadHtml { html, url, push_history } => { w.tag(3); html.encode(w); url.encode(w); push_history.encode(w); }
             ToContent::TraverseSameDocument(url) => { w.tag(4); url.encode(w); }
             ToContent::Stop => w.tag(5),
+            ToContent::ExitFullscreen => w.tag(39),
             ToContent::TrimMemory => w.tag(6),
             ToContent::Settle => w.tag(7),
             ToContent::MemReport(label) => { w.tag(8); label.encode(w); }
@@ -1100,6 +1162,7 @@ impl Decode for ToContent {
             36 => ToContent::SaveUrl(Url::decode(r)?),
             37 => ToContent::Shutdown,
             38 => ToContent::Crash,
+            39 => ToContent::ExitFullscreen,
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1242,12 +1305,12 @@ mod tests {
             T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::Eval(_) => 25,
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
-            T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38,
+            T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = 39;
+    const TO_COUNT: usize = 40;
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1306,7 +1369,7 @@ mod tests {
             T::InspectNode(Some(5)),
             T::InspectAt { x: 10.0, y: 20.0 },
             T::SaveUrl(url("https://example.test/file.bin")),
-            T::Shutdown, T::Crash,
+            T::Shutdown, T::Crash, T::ExitFullscreen,
         ]
     }
 
@@ -1358,7 +1421,7 @@ mod tests {
             F::HistoryTraversed { delta: 1, url: url("https://example.test/b") },
             F::Favicon(Some(icon())),
             F::Hover { cursor: "pointer", link: Some(url("https://example.test/l")) },
-            F::State(PageState { editing: true, key_listeners: false, focused: true, wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false, has_selection: true, inner_scroll_target: true, blocked: 99 }),
+            F::State(PageState { editing: true, key_listeners: false, focused: true, wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false, has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, orientation: crate::gui::content::OrientationLock::Landscape }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
             F::Navigate { request: request(), push_history: true },
@@ -1669,6 +1732,8 @@ mod tests {
                 Some(Arc::new(foreground)), vec![(0, 0, 0x00ff_ffff), (5, 1, 0x0000_ff00)], vec![(1, 2, 0x0012_3456, 100), (3, 0, 0x00ab_cdef, 0)],
                 Rect::new(8.0, 16.0, 128.0, 96.0), 12.5,
                 vec![VideoBackdrop { rect: Rect::new(0.0, 60.0, 128.0, 36.0), radii: [(4.0, 4.0), (0.0, 0.0), (0.0, 0.0), (4.0, 4.0)], filters: vec![FilterOp::Blur(8.0), FilterOp::Saturate(1.5)] }],
+                Some(VideoGroupFilter { filters: vec![FilterOp::Brightness(0.5), FilterOp::Grayscale(1.0)],
+                    inner: Some(Arc::new(RasterForeground::from_parts(2, vec![0xff00_0001, 2]).unwrap())) }),
             ),
         }
     }
@@ -1683,6 +1748,9 @@ mod tests {
         assert_eq!(back.plane.edges(), info.plane.edges());
         assert_eq!(back.plane.clipped(), info.plane.clipped());
         assert_eq!(back.plane.backdrops(), info.plane.backdrops());
+        let (a, b) = (back.plane.group_filter().expect("group"), info.plane.group_filter().unwrap());
+        assert_eq!(a.filters, b.filters);
+        assert_eq!(a.inner.as_ref().map(|f| f.parts().1.to_vec()), b.inner.as_ref().map(|f| f.parts().1.to_vec()));
         assert_eq!(back.plane.backdrops().len(), 1);
         assert_eq!((back.plane.device_clip(), back.plane.raster_offset_y()), (info.plane.device_clip(), 12.5));
         assert_eq!(back.plane.foreground.as_ref().unwrap().parts(), info.plane.foreground.as_ref().unwrap().parts());
@@ -1725,6 +1793,7 @@ mod tests {
             info.plane.foreground.clone(), Vec::new(), vec![(u32::MAX, u32::MAX, 0, 1), (63, 47, 0, 254), (1 << 30, 0, 0, 0)],
             Rect::new(0.0, 0.0, 64.0, 48.0), 0.0,
             vec![VideoBackdrop { rect: Rect::new(-1e6, -1e6, 2e6, 2e6), radii: [(1e6, 1e6); 4], filters: vec![FilterOp::Blur(1e4)] }],
+            Some(VideoGroupFilter { filters: vec![FilterOp::Brightness(1e4), FilterOp::HueRotate(1e4)], inner: None }),
         );
         let mut dst = Canvas::new(64, 48);
         let rgba = vec![200u8; 64 * 48 * 4];

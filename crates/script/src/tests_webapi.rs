@@ -5176,3 +5176,32 @@ fn fullscreen_requires_activation_and_tracks_the_fullscreen_element() {
     run(&mut env, &mut host, "log=[]; d.requestFullscreen().catch(e=>log.push('dialog '+e.name)); document.exitFullscreen().then(()=>log.push('exited'))");
     assert_eq!(run(&mut env, &mut host, "console.log(log.join(), document.fullscreenElement, a.matches(':fullscreen'))"), vec!["dialog TypeError,exited null false"]);
 }
+
+#[test]
+fn video_fullscreen_and_the_orientation_lock() {
+    let (mut env, mut host) = setup("<video id=v controls></video><button>Go</button>");
+    let button = env.doc.find_element("button").unwrap();
+    // Not fullscreen yet: the lock is refused; unsupported devices say so.
+    run(&mut env, &mut host, "globalThis.log=[]; screen.orientation.lock('landscape').catch(e=>log.push(e.name)); screen.orientation.lock('sideways').catch(e=>log.push(e.name))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), vec!["SecurityError,TypeError"]);
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, "log=[]; v.webkitEnterFullscreen(); log.push(typeof v.webkitSupportsFullscreen, v.webkitDisplayingFullscreen)");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join(), document.fullscreenElement===v, v.matches(':fullscreen'), v.webkitDisplayingFullscreen)"), vec!["boolean,false true true true"]);
+    run(&mut env, &mut host, "log=[]; screen.orientation.lock('landscape').catch(e=>log.push(e.name))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), vec!["NotSupportedError"]);
+    assert_eq!(crate::orientation_lock(), None);
+    // On a device that can rotate the lock is recorded until unlock.
+    crate::set_orientation_supported(true);
+    run(&mut env, &mut host, "log=[]; screen.orientation.lock('landscape').then(()=>log.push('locked'))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), vec!["locked"]);
+    assert_eq!(crate::orientation_lock().as_deref(), Some("landscape"));
+    run(&mut env, &mut host, "screen.orientation.unlock()");
+    assert_eq!(crate::orientation_lock(), None);
+    run(&mut env, &mut host, "screen.orientation.lock('portrait-primary')");
+    assert_eq!(crate::orientation_lock().as_deref(), Some("portrait-primary"));
+    assert!(crate::clear_orientation_lock());
+    // Leaving fullscreen with the video's own method.
+    run(&mut env, &mut host, "v.webkitExitFullscreen()");
+    assert_eq!(run(&mut env, &mut host, "console.log(document.fullscreenElement, v.webkitDisplayingFullscreen)"), vec!["null false"]);
+    crate::set_orientation_supported(false);
+}

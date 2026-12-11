@@ -1140,15 +1140,47 @@ fn take_network_body_reader(realm: &mut Realm, owner: ObjectId) -> Option<rabbit
     body.reader.take()
 }
 
+/// Resolve the body reads whose data has arrived. A page that reads a body
+/// in a loop issues its next read from the continuation of the previous one.
+/// The network thread answers a read within microseconds when the data is
+/// already buffered, but those reads were only looked at on the next turn of
+/// the event loop, and a turn can take a long time on a busy page: a body of
+/// many small parts took that many turns to arrive. After a read has been
+/// served, the reads its continuation issued are given a moment to answer
+/// and served in the same turn, within a small time budget.
 fn run_fetch_read_jobs(realm: &mut Realm) -> bool {
-    use std::sync::mpsc::TryRecvError;
+    let start = std::time::Instant::now();
+    let mut any = false;
+    let mut patience = std::time::Duration::ZERO;
+    while run_fetch_read_jobs_once(realm, patience) {
+        any = true;
+        patience = std::time::Duration::from_millis(1);
+        if start.elapsed() > std::time::Duration::from_millis(8) {
+            break;
+        }
+    }
+    any
+}
+
+/// One pass over the pending reads. With `patience`, the first read that has
+/// not answered yet is waited for that long.
+fn run_fetch_read_jobs_once(realm: &mut Realm, mut patience: std::time::Duration) -> bool {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     let ready = {
         let st = state();
         let mut st = st.borrow_mut();
         let mut ready = Vec::new();
         let mut i = 0;
         while i < st.pending_fetch_reads.len() {
-            let result = match st.pending_fetch_reads[i].result.try_recv() {
+            let mut received = st.pending_fetch_reads[i].result.try_recv();
+            if matches!(received, Err(TryRecvError::Empty)) && !patience.is_zero() {
+                received = match st.pending_fetch_reads[i].result.recv_timeout(std::mem::take(&mut patience)) {
+                    Ok(result) => Ok(result),
+                    Err(RecvTimeoutError::Timeout) => Err(TryRecvError::Empty),
+                    Err(RecvTimeoutError::Disconnected) => Err(TryRecvError::Disconnected),
+                };
+            }
+            let result = match received {
                 Ok(result) => result.map_err(|error| error.to_string()),
                 Err(TryRecvError::Disconnected) => Err("Connection closed while reading Fetch body".into()),
                 Err(TryRecvError::Empty) => { i += 1; continue; }

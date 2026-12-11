@@ -240,6 +240,31 @@ impl Page {
 
     /// Use the backing canvas origin when an overscanned page is blitted at a rounded offset.
     /// Marks the returned videos as layered: the caller delivers them with the frame.
+    /// Does this document (or one of its frames) have a fullscreen element?
+    /// A frame's container is fullscreen in the parent as well, so the
+    /// top-level document is enough to know about the window.
+    pub fn fullscreen_active(&self) -> bool {
+        !self.doc.fullscreen.is_empty()
+    }
+
+    /// The host leaves fullscreen (Back, a system gesture): every element
+    /// of this document and of the frames inside it loses its fullscreen
+    /// flag. The scripts notice at their next animation frame and fire
+    /// `fullscreenchange`. Returns whether anything was fullscreen.
+    pub fn exit_fullscreen_all(&mut self) -> bool {
+        let mut any = false;
+        for node in self.doc.fullscreen.clone() {
+            self.doc.set_fullscreen(node, false);
+            any = true;
+        }
+        for child in self.frames.children.iter_mut() {
+            if let Some(page) = child.page.as_mut() {
+                any |= page.exit_fullscreen_all();
+            }
+        }
+        any
+    }
+
     /// Videos inside child frames (nested ones too) come with planes
     /// placed in this page's coordinates when the frame's picture is drawn
     /// unscaled and unobstructed (see `frames.rs`).

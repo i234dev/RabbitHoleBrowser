@@ -17,7 +17,7 @@ use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, Scrip
 
 use super::frame::{Frame, Pixels, VideoLayer};
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
-use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, PageState, Sink, ToContent, ViewSize};
+use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, ViewSize};
 use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
 use crate::gui::input::TextBuffer;
 use crate::gui::loader::{self, DownloadPrefs, LoadJob, LoadOutcome, LoadResult};
@@ -218,6 +218,8 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
     let crash_sink = sink.clone();
     let crash_busy = busy.clone();
     let r = rabbithole_js::panics::catch(move || {
+        // Phones can rotate: a fullscreen page may lock the orientation.
+        rabbithole_engine::script::set_orientation_supported(cfg!(target_os = "android"));
         let mut w = Worker::new(tab_id, epoch, config, sink, tx, busy);
         w.main_loop(rx);
     });
@@ -779,11 +781,18 @@ impl Worker {
             self.inner_scroll_key = Some(key);
             self.inner_scroll_target = page.keyboard_scroll_target_is_inner();
         }
-        if !lines.is_empty() {
-            self.send(FromContent::Console(lines));
-        }
         let inner_scroll_target = self.inner_scroll_target;
-        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus, has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y, inner_scroll_target, blocked: self.blocked_here() };
+        // The orientation lock lives while the page is fullscreen.
+        let fullscreen = page.fullscreen_active();
+        if !fullscreen {
+            rabbithole_engine::script::clear_orientation_lock();
+        }
+        let orientation = if fullscreen { OrientationLock::parse(rabbithole_engine::script::orientation_lock().as_deref()) } else { OrientationLock::None };
+        let console_lines = lines;
+        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus, has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y, inner_scroll_target, blocked: self.blocked_here(), fullscreen, orientation };
+        if !console_lines.is_empty() {
+            self.send(FromContent::Console(console_lines));
+        }
         if state != self.sent_state {
             self.sent_state = state;
             self.send(FromContent::State(state));
@@ -909,6 +918,12 @@ impl Worker {
                 self.refresh_find(true);
             }
             ToContent::FindStep(delta) => self.find_step(delta),
+            ToContent::ExitFullscreen => {
+                if self.page.as_mut().is_some_and(|p| p.exit_fullscreen_all()) {
+                    self.dirty = true;
+                    self.after_script_activity();
+                }
+            }
             ToContent::FindClose => {
                 self.find = Find::default();
                 self.dirty = true;

@@ -139,6 +139,9 @@ pub enum ToContent {
     TraverseSameDocument(Url),
     /// Cancel the load in progress.
     Stop,
+    /// The UI leaves fullscreen (Back, system gesture): the page's
+    /// fullscreen elements are unfullscreened and `fullscreenchange` fires.
+    ExitFullscreen,
     /// The system is short of memory (or the app went to the background):
     /// drop paint caches and unreferenced shared images, collect script
     /// garbage. The next paint rebuilds what was dropped.
@@ -239,6 +242,53 @@ pub struct PageState {
     pub inner_scroll_target: bool,
     /// Requests the blocker refused in this tab since its last navigation.
     pub blocked: u64,
+    /// An element of the page (or of a frame in it) is fullscreen: the UI
+    /// hides its toolbars and the system bars.
+    pub fullscreen: bool,
+    /// The screen orientation the fullscreen page locked.
+    pub orientation: OrientationLock,
+}
+
+/// `screen.orientation.lock()` keywords.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OrientationLock {
+    #[default]
+    None,
+    Any,
+    Natural,
+    Landscape,
+    LandscapePrimary,
+    LandscapeSecondary,
+    Portrait,
+    PortraitPrimary,
+    PortraitSecondary,
+}
+
+impl OrientationLock {
+    const ALL: [OrientationLock; 9] = [Self::None, Self::Any, Self::Natural, Self::Landscape, Self::LandscapePrimary, Self::LandscapeSecondary, Self::Portrait, Self::PortraitPrimary, Self::PortraitSecondary];
+
+    /// Wire code (position in `ALL`).
+    pub fn code(self) -> u8 {
+        Self::ALL.iter().position(|&o| o == self).unwrap_or(0) as u8
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        Self::ALL.get(code as usize).copied().unwrap_or_default()
+    }
+
+    pub fn parse(keyword: Option<&str>) -> Self {
+        match keyword {
+            Some("any") => Self::Any,
+            Some("natural") => Self::Natural,
+            Some("landscape") => Self::Landscape,
+            Some("landscape-primary") => Self::LandscapePrimary,
+            Some("landscape-secondary") => Self::LandscapeSecondary,
+            Some("portrait") => Self::Portrait,
+            Some("portrait-primary") => Self::PortraitPrimary,
+            Some("portrait-secondary") => Self::PortraitSecondary,
+            _ => Self::None,
+        }
+    }
 }
 
 /// Messages from a content thread to the UI thread.

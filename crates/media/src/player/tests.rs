@@ -219,3 +219,35 @@ fn every_decoded_picture_is_accounted_for() {
     assert!(total(Counter::Decoded) >= shown + dropped, "decoded {} shown {shown} dropped {dropped}", total(Counter::Decoded));
     assert!(total(Counter::Shown) >= shown);
 }
+
+/// A page that cannot take the pictures (its copy path is slower than the
+/// video) does not turn them into dropped frames: pictures put up for the
+/// page count as shown whether or not the page read them, and only pictures
+/// the player itself skipped as late are dropped.
+#[test]
+fn pictures_the_page_never_reads_are_not_dropped_frames() {
+    null_env();
+    if !crate::video::can_decode_video("h264") {
+        return;
+    }
+    let read = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let h = MseHandle::new();
+    let mut sb = SourceBufferState::new("video/mp4; codecs=\"avc1.42c00a\"").unwrap();
+    sb.append(&read("green-h264-frag.mp4")).unwrap();
+    {
+        let mut m = h.lock();
+        m.duration = sb.buffered().last().unwrap().1;
+        m.ended = true;
+        m.buffers.push(sb);
+    }
+    let p = Player::new(PlayerSource::Mse(h.clone()));
+    p.play();
+    let t0 = Instant::now();
+    // (Nothing reads `video_frame`.)
+    while p.video_stats().0 < 3 {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", p.status());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (shown, dropped) = p.video_stats();
+    assert!(dropped < shown, "shown {shown} dropped {dropped}");
+}

@@ -4829,6 +4829,39 @@ pub(crate) fn fullscreen_elements(realm: &mut Realm, _: Value, args: &[Value]) -
     Ok(realm.new_array_value(values))
 }
 
+thread_local! {
+    /// Screen orientation the page asked for while it is fullscreen
+    /// (`screen.orientation.lock`), as the API's keyword; read by the
+    /// embedder (Android turns it into the activity's orientation).
+    static ORIENTATION_LOCK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The embedder can rotate the screen (Android).
+    static ORIENTATION_SUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The orientation a fullscreen page locked on this thread, if any.
+pub fn orientation_lock() -> Option<String> {
+    ORIENTATION_LOCK.with(|l| l.borrow().clone())
+}
+
+/// Forget the locked orientation (fullscreen ended); true when one was set.
+pub fn clear_orientation_lock() -> bool {
+    ORIENTATION_LOCK.with(|l| l.borrow_mut().take().is_some())
+}
+
+/// Tell the scripts whether `screen.orientation.lock` can work here.
+pub fn set_orientation_supported(on: bool) {
+    ORIENTATION_SUPPORTED.with(|s| s.set(on));
+}
+
+/// `N.orientationLock([keyword])`: lock (or, without a keyword, unlock)
+/// the orientation; false when the embedder cannot rotate the screen.
+pub(crate) fn orientation_lock_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    if !ORIENTATION_SUPPORTED.with(|s| s.get()) { return Ok(Value::Bool(false)); }
+    let value = arg_str_opt(realm, args, 0)?;
+    ORIENTATION_LOCK.with(|l| *l.borrow_mut() = value);
+    Ok(Value::Bool(true))
+}
+
 /// `N.fullscreenAllowed()`: the "fullscreen" permissions-policy feature
 /// is enabled in this document.
 pub(crate) fn fullscreen_allowed(_realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {

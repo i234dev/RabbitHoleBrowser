@@ -24,6 +24,7 @@ fn main() {
         rabbithole_engine::net::blocker::wait_until_ready();
         eprintln!("[adblock] engine ready in {:?}", t.elapsed());
     }
+    if let Ok(ua) = std::env::var("RH_UA") { engine.loader.fetcher.user_agent = ua; }
     let t0 = std::time::Instant::now();
     engine.loader.load_fonts = std::env::var("RH_NO_FONTS").is_err();
     engine.loader.load_images = std::env::var("RH_NO_IMAGES").is_err();
@@ -256,6 +257,19 @@ fn main() {
     rabbithole_engine::script::js::gcstats::report();
     for (level, msg) in page.take_console() {
         eprintln!("[console.{level}] {msg}");
+    }
+    if std::env::var("RH_DUMP_GROUPS").is_ok() {
+        use rabbithole_engine::layout::DisplayItem as D;
+        for (i, it) in page.display_list.items.iter().enumerate() {
+            match it {
+                D::Filtered { bounds, filters, items, svg } => eprintln!("[groups] {i}: Filtered {bounds:?} {filters:?} svg={} n={}", svg.is_some(), items.len()),
+                D::Blended { bounds, mode, .. } => eprintln!("[groups] {i}: Blended {bounds:?} mode={mode}"),
+                D::Isolated { bounds, .. } => eprintln!("[groups] {i}: Isolated {bounds:?}"),
+                D::BackdropFilter { rect, filters, .. } => eprintln!("[groups] {i}: Backdrop {rect:?} {filters:?}"),
+                D::Image { rect, image, .. } if image.width > 64 && image.height > 64 => eprintln!("[groups] {i}: Image {rect:?} {}x{}", image.width, image.height),
+                _ => {}
+            }
+        }
     }
     let mut canvas = Canvas::new(w, h);
     if std::env::var("RH_PROFILE").is_ok() {

@@ -569,6 +569,29 @@ fn with_activity<T>(f: impl for<'a> FnOnce(&mut jni::Env<'a>, &JObject<'a>) -> R
     }
 }
 
+/// Hide (or show again) the system bars: a fullscreen page uses the
+/// whole screen.
+pub fn set_immersive(on: bool) {
+    with_activity(|env, a| env.call_method(a, jni_str!("setImmersive"), jni_sig!("(Z)V"), &[JValue::Bool(on)]).map(|_| ()));
+}
+
+/// Lock the screen orientation a fullscreen page asked for (None: the
+/// sensor decides again).
+pub fn set_orientation(lock: super::content::OrientationLock) {
+    use super::content::OrientationLock as L;
+    // ActivityInfo.SCREEN_ORIENTATION_* values.
+    let code: i32 = match lock {
+        L::None | L::Any => -1,
+        L::Natural | L::PortraitPrimary => 1,
+        L::LandscapePrimary => 0,
+        L::LandscapeSecondary => 8,
+        L::Landscape => 6,
+        L::Portrait => 7,
+        L::PortraitSecondary => 9,
+    };
+    with_activity(|env, a| env.call_method(a, jni_str!("setOrientation"), jni_sig!("(I)V"), &[JValue::Int(code)]).map(|_| ()));
+}
+
 /// Send the task to the background instead of finishing the activity.
 pub fn move_task_to_back() {
     with_activity(|env, a| env.call_method(a, jni_str!("sendToBackground"), jni_sig!("()V"), &[]).map(|_| ()));
