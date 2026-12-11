@@ -21,6 +21,8 @@ pub mod sites;
 pub mod transport;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod shm;
+#[cfg(target_os = "macos")]
+mod pixel_chunks;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod child;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
