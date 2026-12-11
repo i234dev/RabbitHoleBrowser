@@ -1,0 +1,91 @@
+name: Renderer mode and navigation regressions
+
+on:
+  push:
+    branches: [ci/s2-067-platforms-20261211]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE: ae1a225e098d04880c8597145800e4ee114091d6
+
+jobs:
+  platform:
+    name: Renderer mode on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Identify the tested revision
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          rustc --version --verbose
+      - name: Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
+      - name: Select the standalone Windows C runtime
+        if: runner.os == 'Windows'
+        run: echo 'RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
+      - name: Build the browser
+        run: cargo build --locked --profile ci -p rabbithole --bin rabbithole
+      - name: Run selected navigation, page and mode tests
+        run: |
+          set -euo pipefail
+          tests=(gui::pages::tests::pages_contain_links
+                 gui::ipc::sites::tests::keys_follow_site_key_and_internal_pages
+                 gui::session::tests::js_strings_are_escaped)
+          if [[ $RUNNER_OS != Windows ]]; then
+            tests+=(gui::ipc::transport::tests::dead_peer_gives_error_not_signal)
+            for name in renderer_process_override renderer_processes_in_tests_require_opt_in model_and_limit_settings a_cross_site_redirect_ends_in_the_target_sites_process_without_a_second_request a_post_redirected_across_sites_with_307_reaches_the_target_once_as_a_post a_post_redirected_across_sites_with_308_keeps_method_and_body a_post_redirected_across_sites_with_303_becomes_one_get a_same_site_redirect_stays_in_the_process a_post_navigation_that_is_a_download_is_requested_once_and_saved_by_the_browser; do
+              tests+=("gui::ipc::host::tests::$name")
+            done
+          fi
+          cargo test --locked --profile ci -p rabbithole --bin rabbithole -- --exact "${tests[@]}" | tee selected-tests.log
+          grep -F "test result: ok. ${#tests[@]} passed;" selected-tests.log
+      - name: Read the renderer mode from the real about page
+        run: |
+          set -euo pipefail
+          binary=./target/ci/rabbithole
+          modes=(default thread per-tab)
+          if [[ $RUNNER_OS = Windows ]]; then
+            binary+=.exe
+            modes=(default thread explicit-on)
+          fi
+          for mode in "${modes[@]}"; do
+            unset RH_MULTIPROCESS RH_PROCESS_MODEL
+            case "$mode" in
+              default) expected='On (grouped by site)' ;;
+              per-tab) export RH_PROCESS_MODEL=per-tab; expected='On (one per tab)' ;;
+              thread) export RH_MULTIPROCESS=0; expected='Off (tabs run on threads in the browser process)' ;;
+              explicit-on) export RH_MULTIPROCESS=1 ;;
+            esac
+            if [[ $RUNNER_OS = Windows ]]; then expected='Off (this platform uses content threads)'; fi
+            cat > mode.script <<EOF
+          open about:version
+          wait-load 20
+          expect-url about:version
+          expect-eval document.body.textContent.indexOf('Renderer processes')>=0 true
+          expect-eval document.body.textContent.indexOf('$expected')>=0 true
+          tabs
+          EOF
+            "$binary" ui-session mode.script | tee "session-$mode.log"
+            grep -F "mode: renderer processes: $expected" "session-$mode.log"
+            if [[ $expected = On* ]]; then
+              grep -E '^renderer processes started: [1-9][0-9]* ' "session-$mode.log"
+            else
+              grep -F 'renderer processes started: 0 ' "session-$mode.log"
+            fi
+          done
