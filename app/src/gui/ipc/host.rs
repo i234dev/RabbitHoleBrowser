@@ -1695,6 +1695,21 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
             }
             RpcReply::Done(process.storage.idb_save(&origin, &name, snapshot).map_err(|e| e.to_string()))
         }
+        RpcCall::IdbChange { origin, name, revision, change } => {
+            if !policy::allow_storage_origin(&origin, &scope) || name.len() > policy::MAX_IDB_NAME {
+                process.refuse("storage", "an origin of another site");
+                return RpcReply::IdbChange(Err((0, "refused by the browser".into())));
+            }
+            RpcReply::IdbChange(process.storage.idb_change_with_snapshot_limit(&origin, &name, revision, change,
+                super::protocol::IDB_SNAPSHOT_REPLY_LIMIT).map_err(|error| {
+                let kind = match error.kind() {
+                    std::io::ErrorKind::StorageFull => 1,
+                    std::io::ErrorKind::WouldBlock => 2,
+                    _ => 0,
+                };
+                (kind, error.to_string())
+            }))
+        }
         RpcCall::IdbDelete { origin, name } => {
             if !policy::allow_storage_origin(&origin, &scope) || name.len() > policy::MAX_IDB_NAME {
                 process.refuse("storage", "an origin of another site");

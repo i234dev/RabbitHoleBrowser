@@ -128,16 +128,23 @@
   }
 
   // ------------------------------------------------------------ data model
-  // dbs: name -> { name, version, stores: Map(name -> store) }
+  // Connection metadata contains only store and index definitions.
+  // Normal transactions decode their own records on demand.
   // store: { name, keyPath, autoIncrement, gen, records: [{key, value}], indexes: Map }
   // index: { name, keyPath, unique, multiEntry, records: [{key, primaryKey}] }
-  const dbs = new Map();
   const connections = new Map();
-  function decodeDatabase(name, version, records) {
-    return { name, version, stores: new Map(records.map(([key, data]) => [parse(key), cloneCodec.deserialize(data)])) };
+  const copyKeyPath = (path) => Array.isArray(path) ? path.slice() : path;
+  function storeSchema({ name, keyPath, autoIncrement, indexes }) {
+    return {
+      name, keyPath: copyKeyPath(keyPath), autoIncrement,
+      indexes: new Map(Array.from(indexes, ([key, index]) => [key, {
+        name: index.name, keyPath: copyKeyPath(index.keyPath),
+        unique: index.unique, multiEntry: index.multiEntry,
+      }])),
+    };
   }
-  function encodeStores(data) {
-    return Array.from(data.stores, ([name, store]) => [stringify(name), cloneCodec.serialize(store)]);
+  function encodeStores(stores, names = stores.keys()) {
+    return Array.from(names, (name) => [stringify(name), cloneCodec.serialize(stores.get(name))]);
   }
   N.listenIdb((connection, oldVersion, newVersion) => {
     const db = connections.get(connection);
@@ -146,8 +153,8 @@
       const st = db[S];
       st.closed = true;
       st.forcedClose = true;
-      dbs.delete(st.name);
       for (const tx of st.txs) abortTx(tx, err('AbortError', 'The origin’s IndexedDB data was cleared.'));
+      st.metadata.clear();
       closeConnectionIfIdle(db);
     } else if (!db[S].closed) {
       db.dispatchEvent(new g.IDBVersionChangeEvent('versionchange', { oldVersion, newVersion }));
@@ -219,12 +226,12 @@
     const st = req[S];
     st.readyState = 'done'; st.result = undefined; st.error = e;
     const tx = st.transaction;
-    if (tx) tx[S].active = true;
+    if (tx && !tx[S].finished) tx[S].active = true;
     const ev = new Event('error', { bubbles: true, cancelable: true });
     listenerThrew();
     let notPrevented = true, threw = false;
     try { notPrevented = dispatchRequest(req, ev); } catch (x) { threw = true; }
-    if (tx) {
+    if (tx && !tx[S].finished) {
       if (listenerThrew() || threw) { tx[S].active = false; abortTx(tx, err('AbortError', 'An exception was thrown in an event handler.')); return; }
       if (notPrevented) { tx[S].active = false; abortTx(tx, e); } else deactivateAfterCheckpoint(tx);
     }
@@ -244,8 +251,8 @@
       if (st.finished) throw err('InvalidStateError', "Failed to execute 'objectStore' on 'IDBTransaction': The transaction has finished.");
       if (!st.scope.includes(name)) throw err('NotFoundError', "Failed to execute 'objectStore' on 'IDBTransaction': The specified object store was not found.");
       if (!st.storeObjs.has(name)) {
-        const data = st.data ?? dbs.get(st.db[S].name);
-        const state = { name, tx: this, db: st.db, record: data.stores.get(name), deleted: false, indexes: new Map() };
+        const stores = st.upgrade ? st.stores : st.db[S].metadata;
+        const state = { name, tx: this, db: st.db, record: stores.get(name), deleted: false, indexes: new Map() };
         const store = make(IDBObjectStore, state);
         st.storeObjs.set(name, store);
         st.upgrade?.stores.add(store);
@@ -260,7 +267,7 @@
   function newTx(db, scope, mode, durability) {
     const tx = make(IDBTransaction, { db, scope, mode, durability: durability || 'default', active: true,
       started: false, finished: false, committing: false, runningRequest: false, queue: [],
-      storeObjs: new Map(), error: null, data: null, commitRequested: false });
+      storeObjs: new Map(), stores: new Map(), dirtyStores: new Set(), error: null, commitRequested: false });
     db[S].txs.add(tx);
     const st = tx[S];
     st.ticket = N.idb('queueTx', stringify(db[S].name), db[S].connection,
@@ -277,18 +284,13 @@
     const st = tx[S];
     if (st.finished) return;
     const db = st.db[S];
-    const records = N.idb('startTx', stringify(db.name), st.ticket);
-    if (records === undefined) {
+    const started = N.idb('startTx', stringify(db.name), st.ticket);
+    if (started === undefined) {
       abortTx(tx, err('AbortError', 'The IndexedDB transaction was cancelled.'));
       return;
     }
-    if (records === null) {
+    if (started === null) {
       setTimeout(() => startTransaction(tx), 4);
-      return;
-    }
-    try { st.data = decodeDatabase(db.name, db.version, records); }
-    catch (error) {
-      abortTx(tx, err('UnknownError', 'The IndexedDB snapshot could not be decoded.'));
       return;
     }
     st.started = true;
@@ -327,16 +329,15 @@
       const name = st.db[S].name;
       try {
         if (st.mode === 'versionchange') {
-          if (!N.idb('upgrade', stringify(name), st.openTicket, st.data.version, encodeStores(st.data))) {
+          const metadata = new Map(Array.from(st.stores, ([key, store]) => [key, storeSchema(store)]));
+          if (!N.idb('upgrade', stringify(name), st.openTicket, st.db[S].version, encodeStores(st.stores))) {
             throw err('UnknownError', 'The IndexedDB upgrade could not be committed.');
           }
-          dbs.set(name, st.data);
+          st.db[S].metadata = metadata;
         } else if (st.mode === 'readwrite') {
-          if (!N.idb('commitTx', stringify(name), st.ticket, encodeStores(st.data))) {
+          if (!N.idb('commitTx', stringify(name), st.ticket, encodeStores(st.stores, st.dirtyStores))) {
             throw err('UnknownError', 'The IndexedDB transaction could not be committed.');
           }
-          const stores = dbs.get(name).stores;
-          for (const [key, value] of st.data.stores) stores.set(key, value);
         }
       } catch (error) {
         st.committing = false;
@@ -370,9 +371,9 @@
   }
 
   function restoreUpgradeMetadata(st) {
-    const { database, originals, stores, indexes } = st.upgrade;
-    st.db[S].version = database.version;
-    st.scope = Array.from(database.stores.keys());
+    const { oldVersion, originals, stores, indexes } = st.upgrade;
+    st.db[S].version = oldVersion;
+    st.scope = Array.from(st.db[S].metadata.keys());
     for (const handle of [...stores, ...indexes]) {
       const state = handle[S];
       const before = originals.get(state.record);
@@ -386,7 +387,11 @@
   function releaseTransaction(tx) {
     const st = tx[S], db = st.db[S];
     db.txs.delete(tx);
-    if (st.ticket !== undefined) N.idb('finishTx', stringify(db.name), st.ticket);
+    if (st.ticket !== undefined) {
+      st.stores.clear();
+      st.dirtyStores.clear();
+      N.idb('finishTx', stringify(db.name), st.ticket);
+    }
     closeConnectionIfIdle(st.db);
   }
 
@@ -398,8 +403,8 @@
     get objectStoreNames() {
       const st = this[S];
       const upgrade = st.upgradeTx?.[S];
-      const data = upgrade && !upgrade.finished ? upgrade.data : dbs.get(st.name);
-      return g.__rhDOMStringList(data ? Array.from(data.stores.keys()).sort() : []);
+      const stores = upgrade && !upgrade.finished ? upgrade.stores : st.metadata;
+      return g.__rhDOMStringList(Array.from(stores.keys()).sort());
     }
     transaction(names, mode = 'readonly', options = {}) {
       const st = this[S];
@@ -408,27 +413,25 @@
       const list = typeof names === 'string' ? [names] : Array.from(names);
       if (!list.length) throw err('InvalidAccessError', "Failed to execute 'transaction' on 'IDBDatabase': The storeNames parameter was empty.");
       if (mode !== 'readonly' && mode !== 'readwrite') throw new TypeError(`Failed to execute 'transaction' on 'IDBDatabase': The provided value '${mode}' is not a valid enum value of type IDBTransactionMode.`);
-      const data = dbs.get(st.name);
-      for (const n of list) if (!data.stores.has(n)) throw err('NotFoundError', "Failed to execute 'transaction' on 'IDBDatabase': One of the specified object stores was not found.");
+      for (const n of list) if (!st.metadata.has(n)) throw err('NotFoundError', "Failed to execute 'transaction' on 'IDBDatabase': One of the specified object stores was not found.");
       return newTx(this, Array.from(new Set(list)), mode, options.durability);
     }
     createObjectStore(name, options = {}) {
       const tx = versionTx(this, 'createObjectStore');
       name = String(name);
-      const data = tx[S].data;
-      if (data.stores.has(name)) throw err('ConstraintError', "Failed to execute 'createObjectStore' on 'IDBDatabase': An object store with the specified name already exists.");
+      const stores = tx[S].stores;
+      if (stores.has(name)) throw err('ConstraintError', "Failed to execute 'createObjectStore' on 'IDBDatabase': An object store with the specified name already exists.");
       const keyPath = options.keyPath === undefined || options.keyPath === null ? null : options.keyPath;
       if (keyPath !== null && !validPath(keyPath)) throw err('SyntaxError', "Failed to execute 'createObjectStore' on 'IDBDatabase': The keyPath option is not a valid key path.");
       if (options.autoIncrement && (keyPath === '' || Array.isArray(keyPath))) throw err('InvalidAccessError', "Failed to execute 'createObjectStore' on 'IDBDatabase': The autoIncrement option was set but the keyPath option was empty or an array.");
-      data.stores.set(name, { name, keyPath, autoIncrement: !!options.autoIncrement, gen: 1, records: [], indexes: new Map() });
+      stores.set(name, { name, keyPath, autoIncrement: !!options.autoIncrement, gen: 1, records: [], indexes: new Map() });
       tx[S].scope.push(name);
       return tx.objectStore(name);
     }
     deleteObjectStore(name) {
       const tx = versionTx(this, 'deleteObjectStore');
-      const data = tx[S].data;
       name = String(name);
-      if (!data.stores.delete(name)) throw err('NotFoundError', "Failed to execute 'deleteObjectStore' on 'IDBDatabase': The specified object store was not found.");
+      if (!tx[S].stores.delete(name)) throw err('NotFoundError', "Failed to execute 'deleteObjectStore' on 'IDBDatabase': The specified object store was not found.");
       tx[S].scope = tx[S].scope.filter((n) => n !== name);
       const handle = tx[S].storeObjs.get(name);
       if (handle) handle[S].deleted = true;
@@ -509,7 +512,6 @@
         fail(req, err('AbortError', 'The IndexedDB request was cancelled.'));
         return;
       case 'deleted':
-        dbs.delete(name);
         req[S].readyState = 'done';
         req[S].result = undefined;
         req.dispatchEvent(new g.IDBVersionChangeEvent('success', { oldVersion: reply[1], newVersion: null }));
@@ -519,34 +521,37 @@
     const newVersion = status === 'upgrade' ? requestedVersion : oldVersion;
     const db = make(IDBDatabase, { name, connection, version: newVersion, closed: false, txs: new Set(), upgradeTx: null });
     connections.set(connection, db);
-    let committed, upgradeData;
+    let upgradeStores;
     try {
-      committed = decodeDatabase(name, oldVersion, records);
-      if (status === 'upgrade') upgradeData = decodeDatabase(name, newVersion, records);
+      if (status === 'upgrade') {
+        upgradeStores = new Map(records.map(([key, data]) => [parse(key), cloneCodec.deserialize(data)]));
+        db[S].metadata = new Map(Array.from(upgradeStores, ([key, store]) => [key, storeSchema(store)]));
+      } else {
+        db[S].metadata = new Map(records.map(([key, data]) => [parse(key), storeSchema(cloneCodec.deserialize(data))]));
+      }
     } catch (error) {
       db.close();
       if (status === 'upgrade') N.idb('finishOpen', key, ticket);
       fail(req, err('UnknownError', 'The IndexedDB snapshot could not be decoded.'));
       return;
     }
-    if (oldVersion) dbs.set(name, committed);
     if (status === 'opened') {
       succeed(req, db);
       return;
     }
-    const scope = Array.from(committed.stores.keys());
+    const scope = Array.from(db[S].metadata.keys());
     const originals = new WeakMap();
-    for (const [name, working] of upgradeData.stores) {
-      const original = committed.stores.get(name);
+    for (const [name, working] of upgradeStores) {
+      const original = db[S].metadata.get(name);
       originals.set(working, original);
       for (const [key, index] of working.indexes) originals.set(index, original.indexes.get(key));
     }
     // This connection has exclusive access until the upgrade transaction
-    // completes. The serialized committed copy stays intact on abort.
+    // completes. The original schema stays intact on abort.
     const tx = make(IDBTransaction, { db, scope, mode: 'versionchange', durability: 'default', active: true,
       started: true, finished: false, committing: false, runningRequest: false, queue: [], storeObjs: new Map(),
-      error: null, data: upgradeData, openTicket: ticket, commitRequested: false,
-      upgrade: { database: committed, originals, stores: new Set(), indexes: new Set() } });
+      error: null, stores: upgradeStores, openTicket: ticket, commitRequested: false,
+      upgrade: { oldVersion, originals, stores: new Set(), indexes: new Set() } });
     db[S].upgradeTx = tx;
     db[S].txs.add(tx);
     req[S].transaction = tx;
@@ -573,15 +578,37 @@
   }
 
   // ------------------------------------------------------- object stores
-  function storeData(store) {
+  function storeMetadata(store) {
     const st = store[S];
     if (st.deleted) throw err('InvalidStateError', 'The object store has been deleted.');
-    const tx = st.tx[S];
-    if (tx.finished) throw err('TransactionInactiveError', 'The transaction has finished.');
-    const data = tx.data ?? dbs.get(st.db[S].name);
-    const s = data && data.stores.get(st.name);
-    if (!s) throw err('InvalidStateError', 'The object store has been deleted.');
-    return s;
+    if (st.tx[S].finished) throw err('TransactionInactiveError', 'The transaction has finished.');
+    return st.record;
+  }
+  function storeData(store) {
+    const record = storeMetadata(store);
+    const { name, tx, db } = store[S];
+    const st = tx[S];
+    if (st.upgrade) return record;
+    if (st.stores.has(name)) return st.stores.get(name);
+    let error;
+    try {
+      const serialized = N.idb('readStore', stringify(db[S].name), st.ticket, stringify(name));
+      if (serialized !== undefined) {
+        const data = cloneCodec.deserialize(serialized);
+        st.stores.set(name, data);
+        return data;
+      }
+      error = err('AbortError', 'The IndexedDB transaction was cancelled.');
+    } catch {
+      error = err('UnknownError', 'The IndexedDB object store could not be loaded.');
+    }
+    // A missing snapshot invalidates the transaction even if its request error is canceled.
+    abortTx(tx, error);
+    throw error;
+  }
+  function markStoreDirty(store) {
+    const { name, tx } = store[S];
+    if (tx[S].mode === 'readwrite') tx[S].dirtyStores.add(name);
   }
 
   function storeIndex(store, name, record) {
@@ -629,93 +656,103 @@
     }
     return out;
   }
-  function putRecord(s, value, key, noOverwrite) {
+  function putRecord(store, value, key, noOverwrite) {
+    const s = storeData(store);
     value = deepCopy(value);
+    let generator = s.gen;
     if (s.keyPath !== null) {
       if (key !== undefined) throw err('DataError', 'The object store uses in-line keys and the key parameter was provided.');
       let k = evalPath(value, s.keyPath);
       if (k === undefined) {
         if (!s.autoIncrement) throw err('DataError', 'Evaluating the object store\'s key path did not yield a value.');
-        k = s.gen++;
+        k = generator++;
         injectKey(value, s.keyPath, k);
-      } else { k = toKey(k); if (s.autoIncrement && typeof k === 'number' && k >= s.gen) s.gen = Math.floor(k) + 1; }
+      } else k = toKey(k);
       key = k;
     } else if (key === undefined) {
       if (!s.autoIncrement) throw err('DataError', 'The object store uses out-of-line keys and has no key generator and the key parameter was not provided.');
-      key = s.gen++;
-    } else { key = toKey(key); if (s.autoIncrement && typeof key === 'number' && key >= s.gen) s.gen = Math.floor(key) + 1; }
+      key = generator++;
+    } else key = toKey(key);
+    if (s.autoIncrement && typeof key === 'number' && key >= generator) generator = Math.floor(key) + 1;
     const i = lowerBoundIdx(s.records, key);
     const exists = i < s.records.length && cmp(s.records[i].key, key) === 0;
     if (exists && noOverwrite) throw err('ConstraintError', 'Key already exists in the object store.');
     // Unique index constraints.
-    for (const idx of s.indexes.values()) {
+    const indexes = Array.from(s.indexes.values(), (idx) => [idx, indexEntries(idx, value, key)]);
+    for (const [idx, entries] of indexes) {
       if (!idx.unique) continue;
-      for (const e of indexEntries(idx, value, key)) {
+      for (const e of entries) {
         const j = lowerBoundIdx(idx.records, e.key);
         if (j < idx.records.length && cmp(idx.records[j].key, e.key) === 0 && cmp(idx.records[j].primaryKey, key) !== 0) throw err('ConstraintError', `Unable to add key to index '${idx.name}': at least one key does not satisfy the uniqueness requirements.`);
       }
     }
     if (exists) { s.records[i] = { key, value }; for (const idx of s.indexes.values()) indexRemovePrimary(idx, key); }
     else s.records.splice(i, 0, { key, value });
-    for (const idx of s.indexes.values()) indexInsert(idx, indexEntries(idx, value, key));
+    for (const [idx, entries] of indexes) indexInsert(idx, entries);
+    s.gen = generator;
+    markStoreDirty(store);
     return key;
   }
   class IDBObjectStore {
     constructor() { ILLEGAL(); }
     get name() { return this[S].name; }
     set name(v) {
-      storeData(this);
+      storeMetadata(this);
       const tx = versionTx(this[S].db, 'name');
-      const data = tx[S].data;
+      const stores = tx[S].stores;
       v = String(v);
       if (v === this[S].name) return;
-      if (data.stores.has(v)) throw err('ConstraintError', 'An object store with the specified name already exists.');
-      const s = data.stores.get(this[S].name);
-      data.stores.delete(this[S].name); s.name = v; data.stores.set(v, s);
+      if (stores.has(v)) throw err('ConstraintError', 'An object store with the specified name already exists.');
+      const s = stores.get(this[S].name);
+      stores.delete(this[S].name); s.name = v; stores.set(v, s);
       tx[S].scope = tx[S].scope.map((n) => (n === this[S].name ? v : n));
       tx[S].storeObjs.delete(this[S].name);
       tx[S].storeObjs.set(v, this);
       this[S].name = v;
     }
-    get keyPath() { const k = this[S].record.keyPath; return Array.isArray(k) ? k.slice() : k; }
+    get keyPath() { return copyKeyPath(this[S].record.keyPath); }
     get indexNames() { return g.__rhDOMStringList(this[S].deleted ? [] : Array.from(this[S].record.indexes.keys()).sort()); }
     get transaction() { return this[S].tx; }
     get autoIncrement() { return this[S].record.autoIncrement; }
     put(value, key) { return this._write('put', value, key, false); }
     add(value, key) { return this._write('add', value, key, true); }
     _write(what, value, key, noOverwrite) {
-      const s = storeData(this);
+      const s = storeMetadata(this);
       const tx = this[S].tx; checkActive(tx, what); checkWritable(tx, what);
       if (s.keyPath !== null && key !== undefined) throw err('DataError', `Failed to execute '${what}' on 'IDBObjectStore': The object store uses in-line keys and the key parameter was provided.`);
       if (key !== undefined) key = toKey(key);
       const copy = deepCopy(value);
       const req = newRequest(IDBRequest, this, tx);
-      schedule(tx, req, () => putRecord(storeData(this), copy, key, noOverwrite));
+      schedule(tx, req, () => putRecord(this, copy, key, noOverwrite));
       return req;
     }
     delete(query) {
-      storeData(this);
+      storeMetadata(this);
       const tx = this[S].tx; checkActive(tx, 'delete'); checkWritable(tx, 'delete');
       const r = toRange(query);
       if (!r) throw err('DataError', 'No key or key range specified.');
       const req = newRequest(IDBRequest, this, tx);
       schedule(tx, req, () => {
         const s = storeData(this);
-        for (const rec of recordsIn(s.records, r)) {
+        const matches = recordsIn(s.records, r);
+        for (const rec of matches) {
           s.records.splice(s.records.indexOf(rec), 1);
           for (const idx of s.indexes.values()) indexRemovePrimary(idx, rec.key);
         }
+        if (matches.length) markStoreDirty(this);
       });
       return req;
     }
     clear() {
-      storeData(this);
+      storeMetadata(this);
       const tx = this[S].tx; checkActive(tx, 'clear'); checkWritable(tx, 'clear');
       const req = newRequest(IDBRequest, this, tx);
       schedule(tx, req, () => {
         const s = storeData(this);
+        if (!s.records.length) return;
         s.records = [];
         for (const idx of s.indexes.values()) idx.records = [];
+        markStoreDirty(this);
       });
       return req;
     }
@@ -726,7 +763,7 @@
     getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, r) => limit(ordered(recordsIn(s.records, r), a.direction), a.count).map((x) => make(IDBRecord, { key: x.key, primaryKey: x.key, value: deepCopy(x.value) }))); }
     count(query) { return this._read('count', query, (s, r) => recordsIn(s.records, r).length); }
     _read(what, query, fn, needKey) {
-      storeData(this);
+      storeMetadata(this);
       const tx = this[S].tx; checkActive(tx, what);
       const r = toRange(query);
       if (needKey && !r) throw err('DataError', `Failed to execute '${what}' on 'IDBObjectStore': No key or key range specified.`);
@@ -739,7 +776,7 @@
     index(name) {
       name = String(name);
       if (this[S].tx[S].finished) throw err('InvalidStateError', 'The transaction has finished.');
-      const record = storeData(this).indexes.get(name);
+      const record = storeMetadata(this).indexes.get(name);
       if (!record) throw err('NotFoundError', "Failed to execute 'index' on 'IDBObjectStore': The specified index was not found.");
       return storeIndex(this, name, record);
     }
@@ -776,7 +813,7 @@
     get name() { return this[S].name; }
     set name(v) {
       const state = this[S];
-      const idx = idxData(this);
+      const idx = indexRecord(this);
       versionTx(state.store[S].db, 'name');
       const s = storeData(state.store);
       v = String(v);
@@ -791,7 +828,7 @@
       state.name = v;
     }
     get objectStore() { return this[S].store; }
-    get keyPath() { const k = this[S].record.keyPath; return Array.isArray(k) ? k.slice() : k; }
+    get keyPath() { return copyKeyPath(this[S].record.keyPath); }
     get multiEntry() { return this[S].record.multiEntry; }
     get unique() { return this[S].record.unique; }
     get(query) { return this._read('get', query, (s, idx, r) => { const e = recordsIn(idx.records, r)[0]; if (!e) return undefined; const rec = s.records[lowerBoundIdx(s.records, e.primaryKey)]; return deepCopy(rec.value); }, true); }
@@ -802,22 +839,25 @@
     count(query) { return this._read('count', query, (s, idx, r) => recordsIn(idx.records, r).length); }
     _read(what, query, fn, needKey) {
       const store = this[S].store, tx = store[S].tx;
-      idxData(this);
+      indexRecord(this);
       checkActive(tx, what);
       const r = toRange(query);
       if (needKey && !r) throw err('DataError', `Failed to execute '${what}' on 'IDBIndex': No key or key range specified.`);
       const req = newRequest(IDBRequest, this, tx);
-      schedule(tx, req, () => fn(storeData(store), idxData(this), r));
+      schedule(tx, req, () => {
+        const s = storeData(store);
+        return fn(s, indexRecord(this, s), r);
+      });
       return req;
     }
     openCursor(query, direction = 'next') { return openCursor(this, query, direction, false); }
     openKeyCursor(query, direction = 'next') { return openCursor(this, query, direction, true); }
   }
   tag(IDBIndex, 'IDBIndex');
-  function idxData(index) {
+  function indexRecord(index, storeRecord) {
     const st = index[S];
     if (st.deleted) throw err('InvalidStateError', 'The index has been deleted.');
-    const idx = storeData(st.store).indexes.get(st.name);
+    const idx = (storeRecord ?? storeMetadata(st.store)).indexes.get(st.name);
     if (!idx) throw err('InvalidStateError', 'The index has been deleted.');
     return idx;
   }
@@ -855,11 +895,12 @@
       checkActive(st.tx, 'update'); checkWritable(st.tx, 'update');
       if (st.keyOnly || !st.gotValue) throw err('InvalidStateError', "Failed to execute 'update' on 'IDBCursor': The cursor is a key cursor or is being iterated.");
       const store = st.source instanceof IDBIndex ? st.source[S].store : st.source;
-      const s = storeData(store);
+      const s = storeMetadata(store);
       const copy = deepCopy(value);
       if (s.keyPath !== null && cmp(toKey(evalPath(copy, s.keyPath)), st.primaryKey) !== 0) throw err('DataError', 'The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor\'s effective key.');
+      const key = s.keyPath === null ? toKey(st.primaryKey) : undefined;
       const req = newRequest(IDBRequest, this, st.tx);
-      schedule(st.tx, req, () => putRecord(s, copy, s.keyPath === null ? st.primaryKey : undefined, false));
+      schedule(st.tx, req, () => putRecord(store, copy, key, false));
       return req;
     }
     delete() {
@@ -878,7 +919,7 @@
     const store = source instanceof IDBIndex ? source[S].store : source;
     const tx = store[S].tx;
     checkActive(tx, 'openCursor');
-    storeData(store);
+    storeMetadata(store);
     const r = toRange(query);
     const req = newRequest(IDBRequest, source, tx);
     const cur = make(keyOnly ? IDBCursor : IDBCursorWithValue, { source, direction, range: r, keyOnly, tx, request: req, key: undefined, primaryKey: undefined, value: undefined, gotValue: false, position: undefined, objectPosition: undefined });
@@ -890,7 +931,7 @@
     const isIndex = st.source instanceof IDBIndex;
     const store = isIndex ? st.source[S].store : st.source;
     const s = storeData(store);
-    const list = isIndex ? recordsIn(idxData(st.source).records, st.range).map((e) => ({ key: e.key, primaryKey: e.primaryKey })) : recordsIn(s.records, st.range).map((e) => ({ key: e.key, primaryKey: e.key }));
+    const list = isIndex ? recordsIn(indexRecord(st.source, s).records, st.range).map((e) => ({ key: e.key, primaryKey: e.primaryKey })) : recordsIn(s.records, st.range).map((e) => ({ key: e.key, primaryKey: e.key }));
     const forward = st.direction.startsWith('next');
     const unique = st.direction.endsWith('unique');
     const ordered = forward ? list : list.slice().reverse();

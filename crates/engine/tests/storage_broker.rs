@@ -217,6 +217,7 @@ impl StorageBroker for MemoryBroker {
         self.idb.lock().unwrap().iter().filter(|((o, _), _)| o == origin).map(|((_, n), b)| (n.clone(), b.clone())).collect()
     }
     fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> std::io::Result<()> {
+        self.calls.lock().unwrap().push(format!("idb_save {origin}"));
         self.idb.lock().unwrap().insert((origin.into(), name.into()), snapshot);
         Ok(())
     }
@@ -242,6 +243,200 @@ fn renderer_side_needs_no_files_and_loads_each_origin_once() {
     let calls = memory.calls.lock().unwrap();
     assert_eq!(calls.iter().filter(|call| call.starts_with("local_load")).count(), 1);
     assert_eq!(calls.iter().filter(|call| call.starts_with("idb_load")).count(), 1);
+}
+
+#[test]
+fn indexed_db_only_persists_transactions_that_write_and_preserves_untouched_stores() {
+    let memory = Arc::new(MemoryBroker::default());
+    let broker: Arc<dyn StorageBroker> = memory.clone();
+    {
+        let mut engine = brokered(&broker);
+        let mut page = page(&mut engine, A);
+        engine.eval_in_page(&mut page, r#"
+          var done = false;
+          const open = indexedDB.open('partial', 1);
+          open.onupgradeneeded = () => {
+            open.result.createObjectStore('cold').put('keep', 1);
+            open.result.createObjectStore('hot');
+          };
+          open.onsuccess = () => {
+            const db = open.result;
+            const scope = ['hot', 'cold'];
+            const readOnlyWork = db.transaction(scope, 'readwrite');
+            readOnlyWork.objectStore('cold').get(1);
+            const write = db.transaction(scope, 'readwrite');
+            write.objectStore('hot').put('committed', 1);
+            const rollback = db.transaction(scope, 'readwrite');
+            rollback.objectStore('hot').put('rolled back', 1).onsuccess = () => rollback.abort();
+            rollback.onabort = () => { db.close(); done = true; };
+          };
+        "#);
+        wait(&engine, &mut page, "done === true");
+    }
+    assert_eq!(memory.calls.lock().unwrap().iter().filter(|call| call.starts_with("idb_save ")).count(), 2);
+
+    let mut restarted = brokered(&broker);
+    let mut page = page(&mut restarted, A);
+    restarted.eval_in_page(&mut page, r#"
+      var values;
+      const open = indexedDB.open('partial');
+      open.onsuccess = () => {
+        const tx = open.result.transaction(['cold', 'hot']);
+        const cold = tx.objectStore('cold').get(1);
+        const hot = tx.objectStore('hot').get(1);
+        tx.oncomplete = () => { values = [cold.result, hot.result].join(); open.result.close(); };
+      };
+    "#);
+    wait(&restarted, &mut page, "values === 'keep,committed'");
+}
+
+#[test]
+fn indexed_db_broker_rebases_disjoint_writers_and_aborts_a_changed_read_scope() {
+    let scratch = Scratch::new();
+    let broker: Arc<dyn StorageBroker> = file_broker(&scratch.0);
+    let mut first = brokered(&broker);
+    let mut second = brokered(&broker);
+    let mut a = page(&mut first, A);
+    let mut b = page(&mut second, A);
+    let setup = r#"
+        var db, result;
+        const open = indexedDB.open('concurrent', 1);
+        open.onupgradeneeded = () => {
+          open.result.createObjectStore('left').put('initial', 1);
+          open.result.createObjectStore('right').put('initial', 1);
+        };
+        open.onsuccess = () => { db = open.result; };
+        function write(scope, store, value) {
+          result = 'pending';
+          const tx = db.transaction(scope, 'readwrite');
+          for (const name of scope) tx.objectStore(name).get(1);
+          tx.objectStore(store).put(value, 1);
+          tx.oncomplete = () => { result = 'complete'; };
+          tx.onabort = () => { result = tx.error.name; };
+        }
+    "#;
+    first.eval_in_page(&mut a, setup);
+    wait(&first, &mut a, "!!db");
+    second.eval_in_page(&mut b, setup);
+    wait(&second, &mut b, "!!db");
+
+    // Start both before ticking either renderer. Each has pinned the same
+    // browser revision, and the first commit changes only its own scope.
+    first.eval_in_page(&mut a, "write(['left'], 'left', 'one')");
+    second.eval_in_page(&mut b, "write(['right'], 'right', 'two')");
+    wait(&first, &mut a, "result === 'complete'");
+    wait(&second, &mut b, "result === 'complete'");
+
+    first.eval_in_page(&mut a, "write(['left'], 'left', 'three')");
+    second.eval_in_page(&mut b, "write(['left','right'], 'right', 'discard')");
+    wait(&first, &mut a, "result === 'complete'");
+    wait(&second, &mut b, "result === 'AbortError'");
+    // A fresh transaction on the previously stale connection can commit.
+    second.eval_in_page(&mut b, "write(['right'], 'right', 'four')");
+    wait(&second, &mut b, "result === 'complete'");
+    drop((a, b, first, second, broker));
+
+    let reopened: Arc<dyn StorageBroker> = file_broker(&scratch.0);
+    let mut reader = brokered(&reopened);
+    let mut p = page(&mut reader, A);
+    reader.eval_in_page(&mut p, setup);
+    wait(&reader, &mut p, "!!db");
+    reader.eval_in_page(&mut p, r#"
+        const tx = db.transaction(['left', 'right']);
+        const l = tx.objectStore('left').get(1), r = tx.objectStore('right').get(1);
+        tx.oncomplete = () => { result = [l.result, r.result].join(); };
+    "#);
+    wait(&reader, &mut p, "result === 'three,four'");
+}
+
+#[test]
+fn indexed_db_stale_writer_cannot_replace_a_recreated_database() {
+    let scratch = Scratch::new();
+    let broker: Arc<dyn StorageBroker> = file_broker(&scratch.0);
+    let mut first = brokered(&broker);
+    let mut second = brokered(&broker);
+    let mut a = page(&mut first, A);
+    let mut b = page(&mut second, A);
+    let setup = r#"
+        var db, outcome, connectionClosed = false;
+        const open = indexedDB.open('recreated', 1);
+        open.onupgradeneeded = () => open.result.createObjectStore('values').put('original', 1);
+        open.onsuccess = () => { db = open.result; db.onclose = () => { connectionClosed = true; }; };
+    "#;
+    first.eval_in_page(&mut a, setup);
+    wait(&first, &mut a, "!!db");
+    first.eval_in_page(&mut a, r#"
+        const tx = db.transaction('values', 'readwrite');
+        tx.objectStore('values').put('from the retired connection', 1);
+        tx.onabort = () => { outcome = tx.error && tx.error.name; };
+    "#);
+
+    second.eval_in_page(&mut b, r#"
+        var rebuilt = false, verified;
+        const remove = indexedDB.deleteDatabase('recreated');
+        remove.onsuccess = () => {
+          const open = indexedDB.open('recreated', 1);
+          open.onupgradeneeded = () => open.result.createObjectStore('values').put('original', 1);
+          open.onsuccess = () => { open.result.close(); rebuilt = true; };
+        };
+    "#);
+    wait(&second, &mut b, "rebuilt");
+    wait(&first, &mut a, "outcome === 'AbortError'");
+    wait(&first, &mut a, "connectionClosed");
+    second.eval_in_page(&mut b, r#"
+        const check = indexedDB.open('recreated', 1);
+        check.onsuccess = () => {
+          const get = check.result.transaction('values').objectStore('values').get(1);
+          get.onsuccess = () => { verified = get.result; check.result.close(); };
+        };
+    "#);
+    wait(&second, &mut b, "verified === 'original'");
+}
+
+#[test]
+fn indexed_db_failed_delta_keeps_the_file_and_revision_retryable() {
+    use rabbithole_engine::{IdbChange, IdbChangeReply};
+    let shared = shared();
+    let mut remote = brokered(&shared.broker);
+    let mut p = page(&mut remote, A);
+    remote.eval_in_page(&mut p, IDB_WRITE);
+    wait(&remote, &mut p, "finished === true");
+    let name = r#""notes""#;
+    let IdbChangeReply::Stale { revision, snapshot: original, .. } =
+        shared.broker.idb_change(ORIGIN_A, name, 0, IdbChange::Check).unwrap()
+    else { panic!("expected a snapshot"); };
+
+    let dir = shared.dir.join("indexed-db");
+    let filename = idb_files(&dir).into_keys().next().unwrap();
+    let file = dir.join(filename);
+    let backup = dir.join("original.backup");
+    std::fs::rename(&file, &backup).unwrap();
+    std::fs::create_dir(&file).unwrap(); // Refuse the atomic replacement at rename.
+    remote.eval_in_page(&mut p, r#"
+        var db, outcome;
+        const reopen = indexedDB.open('notes');
+        reopen.onsuccess = () => { db = reopen.result; };
+        function write() {
+          outcome = '';
+          const tx = db.transaction('records', 'readwrite');
+          tx.objectStore('records').put({id: 1, name: 'changed'});
+          tx.oncomplete = () => { outcome = 'complete'; };
+          tx.onabort = () => { outcome = tx.error.name; };
+        }
+    "#);
+    wait(&remote, &mut p, "!!db");
+    remote.eval_in_page(&mut p, "write()");
+    wait(&remote, &mut p, "outcome === 'UnknownError'");
+    assert_eq!(shared.registry.snapshots(ORIGIN_A)[0].1, original);
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    assert!(matches!(shared.broker.idb_change(ORIGIN_A, name, revision, IdbChange::Check).unwrap(),
+        IdbChangeReply::Applied { revision: current, .. } if current == revision));
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(backup, &file).unwrap();
+    remote.eval_in_page(&mut p, "write()");
+    wait(&remote, &mut p, "outcome === 'complete'");
+    assert_ne!(std::fs::read(file).unwrap(), original);
 }
 
 const ORIGIN_A: &str = "http://a.example.test";

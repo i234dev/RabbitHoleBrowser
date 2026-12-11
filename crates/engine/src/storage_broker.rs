@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rabbithole_script::{IndexedDbRegistry, StorageBroker};
+use rabbithole_script::{IdbChange, IdbChangeReply, IndexedDbRegistry, StorageBroker};
 
 use crate::LocalStorage;
 
@@ -47,6 +47,12 @@ impl FileStorageBroker {
         Ok(Self::shared(Arc::new(Mutex::new(LocalStorage::load(local_storage_file))), IndexedDbRegistry::open(indexed_db_dir)?))
     }
 
+    /// Commit only states the renderer can receive again on a revision mismatch.
+    pub fn idb_change_with_snapshot_limit(&self, origin: &str, name: &str, revision: u64,
+        change: IdbChange, limit: usize) -> io::Result<IdbChangeReply> {
+        self.indexed_db.apply_change_with_snapshot_limit(origin, name, revision, change, limit)
+    }
+
     /// Write any `localStorage` change that is not on disk yet.
     pub fn flush(&self) -> io::Result<()> {
         self.local.lock().unwrap().save()
@@ -72,6 +78,12 @@ impl StorageBroker for FileStorageBroker {
 
     fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> io::Result<()> {
         self.indexed_db.store_snapshot(origin, name, &snapshot)
+    }
+
+    fn supports_idb_changes(&self) -> bool { true }
+
+    fn idb_change(&self, origin: &str, name: &str, revision: u64, change: IdbChange) -> io::Result<IdbChangeReply> {
+        self.indexed_db.apply_change(origin, name, revision, change)
     }
 
     fn idb_delete(&self, origin: &str, name: &str) -> io::Result<()> {

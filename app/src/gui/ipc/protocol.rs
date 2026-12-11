@@ -9,11 +9,16 @@
 //! first time the buffer is used) and carries the frame without pixels.
 
 use rabbithole_engine::net::{CookieContext, FetchError, Request, Response, ResponseType, Url};
-use rabbithole_engine::script::{WindowInfo, WindowOpenRequest};
+use rabbithole_engine::script::{IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest};
 
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::gui::browsing_context::BlankOrigin;
 use crate::gui::content::{ContentSettings, FromContent, ToContent, ViewSize};
+
+/// Maximum snapshot in a stale-state reply. The encoded envelope adds the
+/// ToRenderer tag, call ID, RpcReply and Result tags, IdbChangeReply tag,
+/// generation, revision and byte vector length. Its size is tested below.
+pub const IDB_SNAPSHOT_REPLY_LIMIT: usize = super::transport::MAX_PAYLOAD - (4 + 8 + 4 + 4 + 4 + 8 + 8 + 8);
 
 /// Channel kind byte of [`ToRenderer`] messages.
 pub const KIND_TO_RENDERER: u8 = 1;
@@ -251,6 +256,7 @@ pub enum RpcCall {
     IdbLoad { origin: String },
     IdbSave { origin: String, name: String, snapshot: Vec<u8> },
     IdbDelete { origin: String, name: String },
+    IdbChange { origin: String, name: String, revision: u64, change: IdbChange },
     /// Open the browser's audio output for this renderer (replacing any it
     /// had). The answer is `RpcReply::Audio`.
     AudioOpen,
@@ -275,6 +281,7 @@ pub enum RpcReply {
     Snapshots(Vec<(String, Vec<u8>)>),
     /// The result of a storage write.
     Done(Result<(), String>),
+    IdbChange(Result<IdbChangeReply, (u8, String)>),
     /// The result of `AudioOpen`.
     Audio(Result<AudioFormat, String>),
 }
@@ -519,6 +526,9 @@ impl Encode for RpcCall {
             RpcCall::IdbLoad { origin } => { w.tag(21); origin.encode(w); }
             RpcCall::IdbSave { origin, name, snapshot } => { w.tag(22); origin.encode(w); name.encode(w); w.byte_vec(snapshot); }
             RpcCall::IdbDelete { origin, name } => { w.tag(23); origin.encode(w); name.encode(w); }
+            RpcCall::IdbChange { origin, name, revision, change } => {
+                w.tag(26); origin.encode(w); name.encode(w); revision.encode(w); change.encode(w);
+            }
             RpcCall::AudioOpen => w.tag(24),
             RpcCall::AudioClose { stream } => { w.tag(25); stream.encode(w); }
         }
@@ -559,6 +569,8 @@ impl Decode for RpcCall {
             23 => RpcCall::IdbDelete { origin: String::decode(r)?, name: String::decode(r)? },
             24 => RpcCall::AudioOpen,
             25 => RpcCall::AudioClose { stream: u32::decode(r)? },
+            26 => RpcCall::IdbChange { origin: String::decode(r)?, name: String::decode(r)?,
+                revision: u64::decode(r)?, change: IdbChange::decode(r)? },
             t => return Err(WireError::Tag("RpcCall", t)),
         })
     }
@@ -584,6 +596,7 @@ impl Encode for RpcReply {
             }
             RpcReply::Done(result) => { w.tag(8); encode_result(result, w); }
             RpcReply::Audio(result) => { w.tag(9); encode_result(result, w); }
+            RpcReply::IdbChange(result) => { w.tag(10); encode_result(result, w); }
         }
     }
 }
@@ -609,7 +622,76 @@ impl Decode for RpcReply {
             }
             8 => RpcReply::Done(decode_result(r)?),
             9 => RpcReply::Audio(decode_result(r)?),
+            10 => RpcReply::IdbChange(decode_result(r)?),
             t => return Err(WireError::Tag("RpcReply", t)),
+        })
+    }
+}
+
+impl Encode for IdbStoreUpdate {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::Replace(value) => { w.tag(0); value.encode(w); }
+            Self::Splice { start, end, value } => { w.tag(1); w.u64(*start); w.u64(*end); value.encode(w); }
+        }
+    }
+}
+
+impl Decode for IdbStoreUpdate {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.tag()? {
+            0 => Self::Replace(String::decode(r)?),
+            1 => Self::Splice { start: r.u64()?, end: r.u64()?, value: String::decode(r)? },
+            tag => return Err(WireError::Tag("IdbStoreUpdate", tag)),
+        })
+    }
+}
+
+impl Encode for IdbChange {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::Check => w.tag(0),
+            Self::Replace(bytes) => { w.tag(1); w.byte_vec(bytes); }
+            Self::Stores(stores) => { w.tag(2); stores.encode(w); }
+            Self::Delete => w.tag(3),
+        }
+    }
+}
+
+impl Decode for IdbChange {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.tag()? {
+            0 => Self::Check,
+            1 => Self::Replace(r.byte_vec()?),
+            2 => {
+                let count = r.len(17)?;
+                let mut stores = Vec::with_capacity(count.min(64));
+                for _ in 0..count { stores.push((String::decode(r)?, IdbStoreUpdate::decode(r)?)); }
+                Self::Stores(stores)
+            }
+            3 => Self::Delete,
+            tag => return Err(WireError::Tag("IdbChange", tag)),
+        })
+    }
+}
+
+impl Encode for IdbChangeReply {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::Applied { generation, revision } => { w.tag(0); w.u64(*generation); w.u64(*revision); }
+            Self::Stale { generation, revision, snapshot } => {
+                w.tag(1); w.u64(*generation); w.u64(*revision); w.byte_vec(snapshot);
+            }
+        }
+    }
+}
+
+impl Decode for IdbChangeReply {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.tag()? {
+            0 => Self::Applied { generation: r.u64()?, revision: r.u64()? },
+            1 => Self::Stale { generation: r.u64()?, revision: r.u64()?, snapshot: r.byte_vec()? },
+            tag => return Err(WireError::Tag("IdbChangeReply", tag)),
         })
     }
 }
@@ -722,6 +804,32 @@ mod tests {
     }
 
     #[test]
+    fn indexed_db_store_range_has_bounded_wire_size() {
+        let origin = "http://synthetic.example.test".to_owned();
+        let name = r#""synthetic""#.to_owned();
+        let call_bytes = |call| to_bytes(&ToBrowser::Call { id: 1, tab: 1, epoch: 1, call }).len();
+        let conditional = |change| call_bytes(RpcCall::IdbChange {
+            origin: origin.clone(), name: name.clone(), revision: 1, change,
+        });
+        let whole = call_bytes(RpcCall::IdbSave {
+            origin: origin.clone(), name: name.clone(), snapshot: vec![0; 275_919],
+        });
+        let edit = conditional(IdbChange::Stores(vec![(
+            r#""store0""#.into(), IdbStoreUpdate::Splice { start: 1200, end: 2224, value: "p".repeat(1024) },
+        )]));
+        let check = conditional(IdbChange::Check);
+        let receipt = to_bytes(&ToRenderer::Reply { id: 1, payload: RpcReply::IdbChange(Ok(
+            IdbChangeReply::Applied { generation: 1, revision: 2 },
+        )) }).len();
+        let stale_overhead = to_bytes(&ToRenderer::Reply { id: 1, payload: RpcReply::IdbChange(Ok(
+            IdbChangeReply::Stale { generation: 1, revision: 2, snapshot: Vec::new() },
+        )) }).len();
+        assert_eq!(IDB_SNAPSHOT_REPLY_LIMIT + stale_overhead, super::super::transport::MAX_PAYLOAD);
+        assert!(edit < 1_200 && check < 128 && receipt < 64);
+        eprintln!("idb wire envelope bytes: whole={whole} edit={edit} check={check} receipt={receipt}");
+    }
+
+    #[test]
     fn envelopes_round_trip_and_reject_unknown_tags() {
         let hello = ToRenderer::Hello { filter_lists: vec![("easylist".into(), "! Version: 1\n".into())], private: true };
         assert_eq!(format!("{:?}", from_bytes::<ToRenderer>(&to_bytes(&hello)).unwrap()), format!("{hello:?}"));
@@ -820,6 +928,9 @@ mod tests {
         ] {
             same(&m);
         }
+        same(&RpcReply::IdbChange(Ok(IdbChangeReply::Applied { generation: 1, revision: 3 })));
+        same(&RpcReply::IdbChange(Ok(IdbChangeReply::Stale { generation: 2, revision: 4, snapshot: vec![3, 5] })));
+        same(&RpcReply::IdbChange(Err((2, "stale".into()))));
         same(&RpcCall::AudioOpen);
         same(&RpcCall::AudioClose { stream: 7 });
         for c in [
@@ -830,6 +941,13 @@ mod tests {
             RpcCall::LocalClear { origin: "o".into() },
             RpcCall::IdbLoad { origin: "o".into() },
             RpcCall::IdbSave { origin: "o".into(), name: "\"db\"".into(), snapshot: vec![1, 2, 3] },
+            RpcCall::IdbChange { origin: "o".into(), name: "db".into(), revision: 12, change: IdbChange::Check },
+            RpcCall::IdbChange { origin: "o".into(), name: "db".into(), revision: 12, change: IdbChange::Stores(vec![
+                ("a".into(), IdbStoreUpdate::Replace("data".into())),
+                ("b".into(), IdbStoreUpdate::Splice { start: 5, end: 9, value: "猫".into() }),
+            ]) },
+            RpcCall::IdbChange { origin: "o".into(), name: "db".into(), revision: 12, change: IdbChange::Replace(vec![3, 5]) },
+            RpcCall::IdbChange { origin: "o".into(), name: "db".into(), revision: 12, change: IdbChange::Delete },
             RpcCall::IdbDelete { origin: "o".into(), name: "n".into() },
         ] {
             same(&c);

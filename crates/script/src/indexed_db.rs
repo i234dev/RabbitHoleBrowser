@@ -5,12 +5,17 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rabbithole_js::{JsResult, Realm, Value, V};
 
+mod changes;
+mod store_update;
+
+use changes::{persist_changes, persist_schema, stale_transaction, storage_error, store_authoritative};
+use crate::{IdbChange, IdbChangeReply};
 use crate::env::with_env;
 use crate::host::{arg, arg_str, call_logged, root_value, state, unroot_value};
 
@@ -129,29 +134,38 @@ impl Disk {
     }
 
     fn save(&self, key: &(String, String), data: &Committed) -> io::Result<()> {
-        let bytes = encode_snapshot(key, data);
-        rabbithole_net::storage_io::atomic_write(&self.path(key), |file| file.write_all(&bytes))
+        rabbithole_net::storage_io::atomic_write(&self.path(key), |file| {
+            let mut out = BufWriter::with_capacity(8 * 1024, file);
+            write_snapshot(&mut out, key, data)?;
+            out.flush()
+        })
     }
 }
 
-/// The `.idb` bytes of one database, shared by the file and broker paths.
+/// A contiguous snapshot for callers that send snapshots as byte vectors.
 fn encode_snapshot(key: &(String, String), data: &Committed) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(STORAGE_HEADER);
-    write_string(&mut out, &key.0);
-    write_string(&mut out, &key.1);
-    out.extend_from_slice(&data.version.to_le_bytes());
-    out.extend_from_slice(&(data.stores.len() as u64).to_le_bytes());
-    for (name, value) in &data.stores {
-        write_string(&mut out, name);
-        write_string(&mut out, value);
-    }
+    write_snapshot(&mut out, key, data).expect("writing to Vec<u8> cannot fail");
     out
 }
 
-fn write_string(out: &mut Vec<u8>, value: &str) {
-    out.extend_from_slice(&(value.len() as u64).to_le_bytes());
-    out.extend_from_slice(value.as_bytes());
+/// The `.idb` bytes of one database, shared by the file and broker paths.
+fn write_snapshot(out: &mut impl Write, key: &(String, String), data: &Committed) -> io::Result<()> {
+    out.write_all(STORAGE_HEADER)?;
+    write_string(out, &key.0)?;
+    write_string(out, &key.1)?;
+    out.write_all(&data.version.to_le_bytes())?;
+    out.write_all(&(data.stores.len() as u64).to_le_bytes())?;
+    for (name, value) in &data.stores {
+        write_string(out, name)?;
+        write_string(out, value)?;
+    }
+    Ok(())
+}
+
+fn write_string(out: &mut impl Write, value: &str) -> io::Result<()> {
+    out.write_all(&(value.len() as u64).to_le_bytes())?;
+    out.write_all(value.as_bytes())
 }
 
 fn invalid_snapshot() -> io::Error {
@@ -188,8 +202,17 @@ fn read_snapshot(bytes: &[u8]) -> io::Result<((String, String), Committed)> {
     Ok((key, Committed { version, stores }))
 }
 
+fn validated_snapshot(key: &(String, String), bytes: &[u8]) -> io::Result<Committed> {
+    if bytes.len() > MAX_ORIGIN_BYTES { return Err(invalid_snapshot()); }
+    let (decoded, data) = read_snapshot(bytes)?;
+    if &decoded != key || data.version == 0 { return Err(invalid_snapshot()); }
+    Ok(data)
+}
+
 #[derive(Debug, Default)]
 struct Database {
+    generation: u64,
+    revision: u64,
     committed: Committed,
     connections: BTreeMap<Ticket, Ticket>,
     opens: VecDeque<OpenRequest>,
@@ -202,7 +225,9 @@ struct Transaction {
     owner: Ticket,
     scope: BTreeSet<String>,
     write: bool,
-    started: bool,
+    generation: u64,
+    /// Once started, the transaction reads these immutable scoped payloads.
+    pinned: Option<Stores>,
 }
 
 #[derive(Debug)]
@@ -211,6 +236,7 @@ struct OpenRequest {
     owner: Ticket,
     version: Option<u64>,
     deleting: bool,
+    refreshed: bool,
     awaiting: Option<BTreeSet<Ticket>>,
     blocked: bool,
     upgrade_connection: Option<Ticket>,
@@ -240,10 +266,14 @@ impl Registry {
     fn ensure_origin(&mut self, origin: &str) {
         let Some(Backend::Broker(broker)) = &self.backend else { return };
         if !self.loaded.insert(origin.to_string()) { return; }
+        let revision_aware = broker.0.supports_idb_changes();
         for (name, bytes) in broker.0.idb_load(origin) {
             let Ok((key, committed)) = read_snapshot(&bytes) else { continue };
             if key.0 != origin || key.1 != name || committed.version == 0 { continue; }
-            self.databases.entry(key).or_insert_with(|| Database { committed, ..Database::default() });
+            if self.databases.contains_key(&key) { continue; }
+            // Revision-aware catalog entries get their authoritative tokens at open.
+            let generation = if revision_aware { 0 } else { self.ticket() };
+            self.databases.insert(key, Database { generation, revision: generation, committed, ..Database::default() });
         }
     }
 
@@ -259,8 +289,13 @@ impl IndexedDbRegistry {
     /// cannot write a stale copy of the same profile while this registry is live.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
         let disk = Disk::open(dir)?;
-        let databases = disk.load()?;
-        let registry = Registry { backend: Some(Backend::Disk(disk)), databases, ..Registry::default() };
+        let mut databases = disk.load()?;
+        let mut registry = Registry { backend: Some(Backend::Disk(disk)), ..Registry::default() };
+        for db in databases.values_mut() {
+            db.generation = registry.ticket();
+            db.revision = db.generation;
+        }
+        registry.databases = databases;
         Ok(Self(Arc::new(Mutex::new(registry))))
     }
 
@@ -298,21 +333,11 @@ impl IndexedDbRegistry {
     /// so non-brokered tabs of this registry see the change immediately.
     /// Cross-process version-change coordination is not done here.
     pub fn store_snapshot(&self, origin: &str, name: &str, snapshot: &[u8]) -> io::Result<()> {
-        if snapshot.len() > MAX_ORIGIN_BYTES { return Err(invalid_snapshot()); }
-        let (key, committed) = read_snapshot(snapshot)?;
-        if key.0 != origin || key.1 != name || committed.version == 0 { return Err(invalid_snapshot()); }
+        let key = (origin.to_string(), name.to_string());
+        let committed = validated_snapshot(&key, snapshot)?;
         let mut registry = self.0.lock().unwrap();
         registry.ensure_origin(origin);
-        let existing = registry.databases.get(&key).map_or(0, |db| db.committed.bytes(origin, name));
-        let usage = registry.usage(origin);
-        let proposed = usage.saturating_sub(existing).saturating_add(committed.bytes(origin, name));
-        if proposed > MAX_ORIGIN_BYTES && proposed > usage {
-            return Err(io::Error::new(io::ErrorKind::StorageFull, "IndexedDB origin storage limit exceeded"));
-        }
-        if let Some(backend) = &registry.backend {
-            backend.save(&key, &committed)?;
-        }
-        registry.databases.entry(key).or_default().committed = committed;
+        store_authoritative(&mut registry, &key, committed, true)?;
         Ok(())
     }
 
@@ -326,6 +351,8 @@ impl IndexedDbRegistry {
         }
         if let Some(db) = registry.databases.get_mut(&key) {
             db.committed = Committed::default();
+            db.generation = 0;
+            db.revision = 0;
         }
         Ok(())
     }
@@ -519,6 +546,16 @@ enum ConnectionState {
 }
 
 fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticket, id: Ticket) -> ConnectionState {
+    let needs_refresh = registry.databases.get(key).and_then(|db| db.opens.front())
+        .is_some_and(|op| op.id == id && op.owner == owner && !op.refreshed);
+    if needs_refresh {
+        if let Err(error) = registry.refresh(key) {
+            registry.databases.get_mut(key).unwrap().opens.pop_front();
+            return ConnectionState::StorageError(error);
+        }
+        if let Some(op) = registry.databases.get_mut(key).and_then(|db| db.opens.front_mut()) { op.refreshed = true; }
+    }
+    let change_broker = registry.change_broker();
     let connection = registry.ticket();
     let Some(db) = registry.databases.get_mut(key) else { return ConnectionState::Cancelled; };
     if !db.opens.front().is_some_and(|op| op.owner == owner && op.id == id) {
@@ -556,12 +593,20 @@ fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticke
     }
     if op.deleting {
         let empty = Committed::default();
-        if let Some(backend) = &registry.backend {
-            if let Err(error) = backend.erase(key) {
-                db.opens.pop_front();
-                return ConnectionState::StorageError(error);
-            }
+        let removed = if let Some(broker) = change_broker {
+            broker.idb_change(&key.0, &key.1, db.revision, IdbChange::Delete).and_then(|reply| match reply {
+                IdbChangeReply::Applied { .. } => Ok(()),
+                IdbChangeReply::Stale { .. } => Err(stale_transaction()),
+            })
+        } else {
+            registry.backend.as_ref().map_or(Ok(()), |backend| backend.erase(key))
+        };
+        if let Err(error) = removed {
+            db.opens.pop_front();
+            return ConnectionState::StorageError(error);
         }
+        db.generation = 0;
+        db.revision = 0;
         db.committed = empty;
         db.opens.pop_front();
         return ConnectionState::Deleted(old);
@@ -594,16 +639,31 @@ fn connection_reply(realm: &mut Realm, reply: ConnectionState) -> Value {
     }
 }
 
-fn start_transaction(db: &mut Database, owner: Ticket, ticket: Ticket) -> Option<Committed> {
-    let index = db.transactions.iter().position(|tx| tx.id == ticket && tx.owner == owner)?;
+#[derive(Debug, PartialEq, Eq)]
+enum TransactionStart {
+    Started,
+    Queued,
+    Cancelled,
+}
+
+fn start_transaction(db: &mut Database, owner: Ticket, ticket: Ticket) -> TransactionStart {
+    let Some(index) = db.transactions.iter().position(|tx| tx.id == ticket && tx.owner == owner)
+    else { return TransactionStart::Cancelled; };
     let tx = &db.transactions[index];
+    if tx.pinned.is_some() { return TransactionStart::Started; }
     let earlier_conflicts = db.transactions.iter().take(index)
         .any(|earlier| (tx.write || earlier.write) && !tx.scope.is_disjoint(&earlier.scope));
-    if earlier_conflicts { return None; }
+    if earlier_conflicts { return TransactionStart::Queued; }
     let records = tx.scope.iter().filter_map(|name| db.committed.stores.get(name)
-        .map(|data| (name.clone(), data.clone()))).collect();
-    db.transactions[index].started = true;
-    Some(Committed { version: db.committed.version, stores: records })
+        .map(|data| (name.clone(), Arc::clone(data)))).collect();
+    db.transactions[index].generation = db.generation;
+    db.transactions[index].pinned = Some(records);
+    TransactionStart::Started
+}
+
+fn read_transaction_store(db: &Database, owner: Ticket, ticket: Ticket, name: &str) -> Option<Arc<str>> {
+    let tx = db.transactions.iter().find(|tx| tx.id == ticket && tx.owner == owner)?;
+    tx.pinned.as_ref()?.get(name).cloned()
 }
 
 pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -616,7 +676,11 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
         (binding.registry.clone(), (binding.origin.clone(), name), binding.owner)
     };
     let mut state = registry.0.lock().unwrap();
-    state.ensure_origin(&key.0);
+    // A revision-aware broker supplies one database at open. The catalog
+    // and older brokers still need the initial origin-wide list.
+    if op == "catalog" || state.change_broker().is_none() {
+        state.ensure_origin(&key.0);
+    }
     let ticket = match arg(args, 2).v() { V::Number(number) => number as Ticket, _ => 0 };
     match op.as_str() {
         "catalog" => {
@@ -630,7 +694,7 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
             let version = (ticket != 0).then_some(ticket);
             let deleting = matches!(arg(args, 3).v(), V::Bool(true));
             state.databases.entry(key).or_default().opens.push_back(OpenRequest {
-                id, owner, version, deleting, awaiting: None, blocked: false, upgrade_connection: None,
+                id, owner, version, deleting, refreshed: false, awaiting: None, blocked: false, upgrade_connection: None,
             });
             Ok(number(id))
         }
@@ -643,7 +707,7 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
                 .is_some_and(|op| op.id == ticket && op.owner == owner && op.upgrade_connection.is_some())
             {
                 let committed = Committed { version, stores: records };
-                persist(realm, &mut state, &key, committed)?;
+                persist_schema(&mut state, &key, committed).map_err(|error| storage_error(realm, error))?;
                 return Ok(Value::Bool(true));
             }
             Ok(Value::Bool(false))
@@ -673,7 +737,7 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
             let id = state.ticket();
             if let Some(db) = state.databases.get_mut(&key) {
                 if db.connections.get(&ticket) == Some(&owner) {
-                    db.transactions.push_back(Transaction { id, owner, scope: tx_scope, write, started: false });
+                    db.transactions.push_back(Transaction { id, owner, scope: tx_scope, write, generation: 0, pinned: None });
                     return Ok(number(id));
                 }
             }
@@ -681,24 +745,43 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
         }
         "startTx" => {
             let Some(db) = state.databases.get_mut(&key) else { return Ok(Value::Undefined); };
-            if !db.transactions.iter().any(|tx| tx.id == ticket && tx.owner == owner) { return Ok(Value::Undefined); }
-            let Some(committed) = start_transaction(db, owner, ticket)
-                else { return Ok(Value::Null); };
-            Ok(snapshot(realm, &committed))
+            let previously_started = db.transactions.iter().any(|tx| tx.owner == owner && tx.id == ticket && tx.pinned.is_some());
+            let mut start = start_transaction(db, owner, ticket);
+            if start == TransactionStart::Started && !previously_started && state.change_broker().is_some() {
+                let revision = state.databases[&key].revision;
+                if state.refresh(&key).is_err() { return Ok(Value::Undefined); }
+                let db = state.databases.get_mut(&key).unwrap();
+                if db.revision != revision {
+                    if let Some(tx) = db.transactions.iter_mut().find(|tx| tx.owner == owner && tx.id == ticket) { tx.pinned = None; }
+                    start = start_transaction(db, owner, ticket);
+                }
+            }
+            Ok(match start {
+                TransactionStart::Started => Value::Bool(true),
+                TransactionStart::Queued => Value::Null,
+                TransactionStart::Cancelled => Value::Undefined,
+            })
+        }
+        "readStore" => {
+            let name = string(realm, &arg(args, 3))?;
+            let data = state.databases.get(&key)
+                .and_then(|db| read_transaction_store(db, owner, ticket, &name));
+            drop(state);
+            Ok(data.as_deref().map(Value::str).unwrap_or(Value::Undefined))
         }
         "commitTx" => {
             let records = stores(realm, &arg(args, 3))?;
-            if let Some(db) = state.databases.get(&key) {
-                if let Some(tx) = db.transactions.iter().find(|tx| tx.id == ticket && tx.owner == owner && tx.started && tx.write) {
-                    if records.keys().eq(tx.scope.iter()) {
-                        let mut committed = db.committed.clone();
-                        committed.stores.extend(records);
-                        persist(realm, &mut state, &key, committed)?;
-                        return Ok(Value::Bool(true));
-                    }
-                }
+            let Some(db) = state.databases.get(&key) else { return Ok(Value::Bool(false)); };
+            let Some(tx) = db.transactions.iter().find(|tx| tx.id == ticket && tx.owner == owner && tx.write)
+                else { return Ok(Value::Bool(false)); };
+            let Some(pinned) = &tx.pinned else { return Ok(Value::Bool(false)); };
+            if tx.generation != db.generation { return Err(storage_error(realm, stale_transaction())); }
+            if !records.keys().all(|name| pinned.contains_key(name)) { return Ok(Value::Bool(false)); }
+            if !records.is_empty() {
+                let pinned = pinned.clone();
+                persist_changes(&mut state, &key, &pinned, &records).map_err(|error| storage_error(realm, error))?;
             }
-            Ok(Value::Bool(false))
+            Ok(Value::Bool(true))
         }
         "finishTx" => {
             if let Some(db) = state.databases.get_mut(&key) {
@@ -710,16 +793,109 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
     }
 }
 
-fn persist(realm: &mut Realm, registry: &mut Registry, key: &(String, String), data: Committed) -> JsResult<()> {
-    let existing = registry.databases.get(key).expect("validated database ticket").committed.bytes(&key.0, &key.1);
-    let usage = registry.usage(&key.0);
-    let proposed = usage.saturating_sub(existing).saturating_add(data.bytes(&key.0, &key.1));
-    if proposed > MAX_ORIGIN_BYTES && proposed > usage {
-        return Err(crate::misc::dom_exception(realm, "QuotaExceededError", "IndexedDB origin storage limit exceeded"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexeddb_snapshot_writer_preserves_v1_bytes_and_reports_write_failure() {
+        const PREFIX: &str = concat!(
+            "RHIDB\0\x01",
+            "\x10\0\0\0\0\0\0\0https://idb.test",
+            "\x03\0\0\0\0\0\0\0dβ",
+        );
+        const POPULATED: &str = concat!(
+            "\x02\0\0\0\0\0\0\0",
+            "\x01\0\0\0\0\0\0\0a\0\0\0\0\0\0\0\0",
+            "\x03\0\0\0\0\0\0\0猫\x04\0\0\0\0\0\0\0💡",
+        );
+        const EMPTY: &str = "\0\0\0\0\0\0\0\0";
+        let key = ("https://idb.test".into(), "dβ".into());
+        let populated = Committed {
+            version: 7,
+            stores: Stores::from([
+                ("猫".into(), Arc::from("💡")),
+                ("a".into(), Arc::from("")),
+            ]),
+        };
+        let cases = [
+            (populated, POPULATED),
+            (Committed { version: 7, stores: Stores::new() }, EMPTY),
+            (Committed::default(), EMPTY),
+        ];
+        for (data, suffix) in cases {
+            let expected = [PREFIX.as_bytes(), &data.version.to_le_bytes(), suffix.as_bytes()].concat();
+            assert_eq!(encode_snapshot(&key, &data), expected);
+
+            let mut out = BufWriter::with_capacity(16, Vec::new());
+            write_snapshot(&mut out, &key, &data).unwrap();
+            out.flush().unwrap();
+            assert_eq!(out.get_ref(), &expected);
+
+            let mut limited = vec![0; expected.len() - 1];
+            let mut out = io::Cursor::new(limited.as_mut_slice());
+            let error = write_snapshot(&mut out, &key, &data).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        }
     }
-    if let Some(backend) = &registry.backend {
-        backend.save(key, &data).map_err(|error| crate::misc::dom_exception(realm, "UnknownError", &error.to_string()))?;
+
+    #[test]
+    fn indexeddb_bounded_broker_can_reopen_every_acknowledged_commit() {
+        let registry = IndexedDbRegistry::default();
+        let key = ("origin".to_owned(), "database".to_owned());
+        let initial = Committed { version: 1, stores: Stores::from([("store".into(), Arc::from("first"))]) };
+        let snapshot = encode_snapshot(&key, &initial);
+        let limit = snapshot.len();
+        let send = |revision, change, cap| registry.apply_change_with_snapshot_limit(&key.0, &key.1, revision, change, cap);
+        let IdbChangeReply::Applied { revision, .. } = send(0, IdbChange::Replace(snapshot.clone()), limit).unwrap()
+            else { panic!("initial commit was not accepted"); };
+        let change = IdbChange::Stores(vec![("store".into(), crate::IdbStoreUpdate::Replace("longer".into()))]);
+        assert_eq!(send(revision, change, limit).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(send(0, IdbChange::Check, limit - 1).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(matches!(send(0, IdbChange::Check, limit).unwrap(), IdbChangeReply::Stale {
+            revision: actual, snapshot: bytes, ..
+        } if actual == revision && bytes == snapshot));
     }
-    registry.databases.get_mut(key).expect("validated database ticket").committed = data;
-    Ok(())
+
+    #[test]
+    fn indexeddb_pins_an_owned_transaction_scope_at_first_start() {
+        let original: Arc<str> = Arc::from("original");
+        let updated: Arc<str> = Arc::from("updated");
+        let mut db = Database {
+            committed: Committed {
+                version: 1,
+                stores: Stores::from([
+                    ("in scope".into(), Arc::clone(&original)),
+                    ("out of scope".into(), Arc::from("unrelated")),
+                ]),
+            },
+            ..Database::default()
+        };
+        let scope = BTreeSet::from(["in scope".to_owned()]);
+        db.transactions.push_back(Transaction {
+            id: 3, owner: 1, scope: scope.clone(), write: true, generation: 0, pinned: None,
+        });
+        db.transactions.push_back(Transaction {
+            id: 4, owner: 2, scope, write: false, generation: 0, pinned: None,
+        });
+
+        assert_eq!(start_transaction(&mut db, 1, 3), TransactionStart::Started);
+        assert_eq!(start_transaction(&mut db, 2, 4), TransactionStart::Queued);
+        assert_eq!(start_transaction(&mut db, 2, 3), TransactionStart::Cancelled);
+        assert!(read_transaction_store(&db, 2, 4, "in scope").is_none());
+        assert!(read_transaction_store(&db, 2, 3, "in scope").is_none());
+        assert!(read_transaction_store(&db, 1, 3, "out of scope").is_none());
+
+        db.committed.stores.insert("in scope".into(), Arc::clone(&updated));
+        assert_eq!(start_transaction(&mut db, 1, 3), TransactionStart::Started);
+        let pinned = read_transaction_store(&db, 1, 3, "in scope").unwrap();
+        assert!(Arc::ptr_eq(&pinned, &original));
+
+        db.transactions.pop_front();
+        assert_eq!(start_transaction(&mut db, 1, 3), TransactionStart::Cancelled);
+        assert!(read_transaction_store(&db, 1, 3, "in scope").is_none());
+        assert_eq!(start_transaction(&mut db, 2, 4), TransactionStart::Started);
+        let pinned = read_transaction_store(&db, 2, 4, "in scope").unwrap();
+        assert!(Arc::ptr_eq(&pinned, &updated));
+    }
 }
