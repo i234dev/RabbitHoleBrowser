@@ -14,7 +14,7 @@ fn engine() -> Engine {
     e
 }
 
-fn load(engine: &Engine, html: &str) -> Page {
+fn load(engine: &mut Engine, html: &str) -> Page {
     let url = Url::parse("https://example.test/").unwrap();
     engine.load_html(html, url, Viewport { width: 800.0, height: 600.0 })
 }
@@ -30,7 +30,7 @@ fn escape_attr(src: &str) -> String {
 /// A sandboxed (opaque origin) frame busy-waits 3 s in an interval timer.
 #[test]
 fn a_hogging_cross_origin_frame_does_not_starve_the_parent() {
-    let engine = engine();
+    let mut engine = engine();
     let grandchild = escape_attr(r#"<script>setInterval(() => top.postMessage("beat", "*"), 40);</script>"#);
     let child = escape_attr(&format!(
         r#"<iframe srcdoc="{grandchild}"></iframe>
@@ -45,7 +45,7 @@ fn a_hogging_cross_origin_frame_does_not_starve_the_parent() {
         addEventListener("message", event => {{ if (event.data === "beat") window.grandchildBeats++; }});
         </script>"#
     );
-    let mut page = load(&engine, &html);
+    let mut page = load(&mut engine, &html);
     let start = Instant::now();
     let mut late_worst = Duration::ZERO;
     let mut worst = Duration::ZERO;
