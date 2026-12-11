@@ -2035,6 +2035,12 @@ fn build_request(url: &str, method: &str, headers: Vec<(String, RequestHeaderVal
     Ok(request.with_referer(referer).with_referrer_policy(policy).with_dest(rabbithole_net::Destination::Empty).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin))
 }
 
+/// `RH_DEBUG_FETCH`: log script `fetch()` requests and their outcome.
+fn debug_fetch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_DEBUG_FETCH").is_some())
+}
+
 /// Deliver finished background requests (called from the timer loop).
 /// Returns whether any completed.
 pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
@@ -2067,7 +2073,19 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
     let any = !ready.is_empty();
     for (sink, r, timed_out, keepalive) in ready {
         match sink {
-            FetchSink::Promise(resolve, reject, _url) => {
+            FetchSink::Promise(resolve, reject, url) => {
+                if debug_fetch() {
+                    match &r {
+                        Ok(resp) => {
+                            let r = &resp.response;
+                            eprintln!("[fetch-js] < {} -> {} {} {}B", url.chars().take(160).collect::<String>(), r.status, r.content_type, r.body.len());
+                            if r.status >= 400 && !r.body.is_empty() {
+                                eprintln!("[fetch-js]   error body: {}", String::from_utf8_lossy(&r.body[..r.body.len().min(400)]).replace('\n', " "));
+                            }
+                        }
+                        Err(e) => eprintln!("[fetch-js] < {} -> ERROR {e}", url.chars().take(160).collect::<String>()),
+                    }
+                }
                 match r {
                     Ok(resp) => {
                         let resp_obj = reply_object(realm, resp, keepalive);
@@ -2250,6 +2268,9 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let (resolve, reject) = (Value::Object(resolve), Value::Object(reject));
             crate::host::root_value(realm, &resolve);
             crate::host::root_value(realm, &reject);
+            if debug_fetch() {
+                eprintln!("[fetch-js] > {} {} body={}B headers=[{}]", request.method, url.chars().take(160).collect::<String>(), request.body.as_ref().map_or(0, |b| b.data.len()), request.headers.iter().map(|(n, v)| if n.eq_ignore_ascii_case("content-encoding") || n.eq_ignore_ascii_case("content-type") { format!("{n}={}", String::from_utf8_lossy(v.as_bytes())) } else { n.clone() }).collect::<Vec<_>>().join(","));
+            }
             state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive });
             return Ok(Value::Object(p));
         }

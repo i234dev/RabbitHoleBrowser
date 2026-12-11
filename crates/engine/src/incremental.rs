@@ -1228,6 +1228,17 @@ impl Engine {
         }
     }
 
+    /// Diagnostics (scroll statistics): why [`Engine::paint_damage_since`]
+    /// may answer `None` for `origin`.
+    pub fn paint_damage_diag(&self, page: &Page, origin: (f32, f32)) -> String {
+        match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
+            (CanvasSync::Unknown, _) => "sync=unknown".to_string(),
+            (CanvasSync::Current(s), _) => format!("sync=current origin_match={}", s == origin),
+            (CanvasSync::Stale(s), None) => format!("sync=stale-no-list origin_match={}", s == origin),
+            (CanvasSync::Stale(s), Some(prev)) => format!("sync=stale origin_match={} video={} {}", s == origin, page.incr.video_frame_pending, rabbithole_layout::display_list_damage_diag(prev, &page.display_list, origin)),
+        }
+    }
+
     /// The embedder's canvas now shows the current display list painted
     /// with its top-left corner at document point `origin`.
     pub fn mark_painted(&self, page: &mut Page, origin: (f32, f32)) {

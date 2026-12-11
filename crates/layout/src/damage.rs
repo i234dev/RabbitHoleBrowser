@@ -47,8 +47,41 @@ pub(crate) fn item_eq(a: &DisplayItem, b: &DisplayItem) -> bool {
         (D::PushTransform(a), D::PushTransform(b)) => a == b,
         (D::PushLayer(a), D::PushLayer(b)) => a == b,
         (D::PopLayer(a), D::PopLayer(b)) => a == b,
+        (D::LayerBlend(a), D::LayerBlend(b)) => a == b,
+        (D::LayerMask(a), D::LayerMask(b)) => nested_eq(a, b),
+        (D::MaskComposite(a), D::MaskComposite(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|((i1, o1, l1), (i2, o2, l2))| o1 == o2 && l1 == l2 && nested_eq(i1, i2))
+        }
+        (D::Filtered { bounds: r1, filters: f1, items: i1, svg: s1 }, D::Filtered { bounds: r2, filters: f2, items: i2, svg: s2 }) => {
+            r1 == r2 && f1 == f2 && same_svg(s1, s2) && nested_eq(i1, i2)
+        }
+        (D::BackdropFilter { rect: r1, radii: q1, filters: f1, svg: s1 }, D::BackdropFilter { rect: r2, radii: q2, filters: f2, svg: s2 }) => {
+            r1 == r2 && q1 == q2 && f1 == f2 && same_svg(s1, s2)
+        }
+        (D::Blended { bounds: r1, mode: m1, opacity: o1, items: i1 }, D::Blended { bounds: r2, mode: m2, opacity: o2, items: i2 }) => {
+            r1 == r2 && m1 == m2 && o1 == o2 && nested_eq(i1, i2)
+        }
+        (D::Isolated { bounds: r1, items: i1 }, D::Isolated { bounds: r2, items: i2 }) => r1 == r2 && nested_eq(i1, i2),
         _ => false,
     }
+}
+
+/// `url()` filter definitions are the same object (or both absent).
+fn same_svg<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// Two item lists nested in a group (filter, blend, mask) paint the same
+/// pixels. Animated images can change behind an unchanged `Arc`: never equal.
+fn nested_eq(a: &[DisplayItem], b: &[DisplayItem]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| match y {
+        DisplayItem::Image { image, .. } | DisplayItem::ImageTiled { image, .. } if image.is_animated() => false,
+        _ => item_eq(x, y),
+    })
 }
 
 /// Painted bounds of a drawing item in its local coordinates.
@@ -90,9 +123,8 @@ pub(crate) fn item_bounds(item: &DisplayItem) -> Option<Rect> {
 /// Paint-state at a position in a list.
 #[derive(Clone, Default)]
 struct State {
-    /// Accumulated translation per pushed transform (None = not a pure
-    /// translation).
-    transforms: Vec<Option<(f32, f32)>>,
+    /// The pushed transforms, outermost first.
+    transforms: Vec<rabbithole_gfx::Matrix>,
     fixed: bool,
     layers: Vec<Rect>,
 }
@@ -101,10 +133,7 @@ impl State {
     fn step(&mut self, item: &DisplayItem) {
         use DisplayItem as D;
         match item {
-            D::PushTransform(m) => {
-                let pure = (m[0] - 1.0).abs() < 1e-6 && m[1].abs() < 1e-6 && m[2].abs() < 1e-6 && (m[3] - 1.0).abs() < 1e-6;
-                self.transforms.push(pure.then_some((m[4], m[5])));
-            }
+            D::PushTransform(m) => self.transforms.push(*m),
             D::PopTransform => {
                 self.transforms.pop();
             }
@@ -118,20 +147,20 @@ impl State {
         }
     }
 
-    /// Map local bounds to device space; None when a non-translation
-    /// transform is active.
+    /// Map local bounds to device space (the bounding box under any 2D
+    /// transforms; None only for a transform that cannot be applied).
     fn to_device(&self, r: Rect, scroll: (f32, f32)) -> Option<Rect> {
-        let (mut dx, mut dy) = (0.0, 0.0);
+        let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         for t in &self.transforms {
-            let (x, y) = (*t)?;
-            dx += x;
-            dy += y;
+            m = rabbithole_style::multiply_matrix(m, *t);
         }
         if !self.fixed {
-            dx -= scroll.0;
-            dy -= scroll.1;
+            m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -scroll.0, -scroll.1], m);
         }
-        Some(r.translate(dx, dy))
+        if m.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        Some(rabbithole_gfx::path::transform_rect_bounds(&m, r))
     }
 }
 
@@ -192,12 +221,6 @@ fn range_damage(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, f32
         if let DisplayItem::Transform3d(_) = it {
             return false;
         }
-        if let DisplayItem::PushTransform(m) = it {
-            let pure = (m[0] - 1.0).abs() < 1e-6 && m[1].abs() < 1e-6 && m[2].abs() < 1e-6 && (m[3] - 1.0).abs() < 1e-6;
-            if !pure {
-                return false;
-            }
-        }
         st.step(it);
         if let Some(b) = item_bounds(it) {
             match st.to_device(b, scroll) {
@@ -213,6 +236,25 @@ fn range_damage(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, f32
 /// `new` at the same scroll position, or `None` for "repaint everything".
 pub fn damage(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) -> Option<Vec<Rect>> {
     damage_by(old, new, scroll, item_eq)
+}
+
+/// Diagnostics: where two lists differ and why [`damage`] gives up.
+pub fn diagnose(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) -> String {
+    let (a, b) = (&old.items, &new.items);
+    let n = a.len().min(b.len());
+    let mut pre = 0;
+    while pre < n && item_eq(&a[pre], &b[pre]) {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < n - pre && item_eq(&a[a.len() - 1 - suf], &b[b.len() - 1 - suf]) {
+        suf += 1;
+    }
+    let name = |i: Option<&DisplayItem>| i.map_or(String::new(), |i| format!("{i:?}").chars().take_while(|c| c.is_alphanumeric()).collect());
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    let ok_a = balanced(a, pre, a.len() - suf).is_some_and(|(f, t)| range_damage(a, f, t, scroll, &mut x));
+    let ok_b = balanced(b, pre, b.len() - suf).is_some_and(|(f, t)| range_damage(b, f, t, scroll, &mut y));
+    format!("old={} new={} pre={pre} suf={suf} first_old={} first_new={} bounded_old={ok_a} bounded_new={ok_b}", a.len(), b.len(), name(a.get(pre)), name(b.get(pre)))
 }
 
 /// A static filtered subtree around a sibling of a video need not expand
@@ -253,13 +295,95 @@ fn damage_by(old: &DisplayList, new: &DisplayList, scroll: (f32, f32), equal: im
             return Some(area.map(|r| merge_rects(vec![Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)])).unwrap_or_default());
         }
     }
+    // Lists of one length whose scopes all match differ in single items
+    // (images arriving, text updates): damage is just those items, not
+    // everything between the first and the last.
+    if a.len() == b.len() {
+        if let Some(rects) = pairwise_damage(a, b, scroll, &equal) {
+            let rects: Vec<Rect> = rects.into_iter().map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)).collect();
+            return Some(merge_rects(rects));
+        }
+    }
     let mut out = Vec::new();
-    if !range_damage(a, pre, a.len() - suf, scroll, &mut out) || !range_damage(b, pre, b.len() - suf, scroll, &mut out) {
+    // A changed run that opens or closes a scope (clip, transform, layer)
+    // outside it grows to the whole enclosing scope.
+    let (Some((af, at)), Some((bf, bt))) = (balanced(a, pre, a.len() - suf), balanced(b, pre, b.len() - suf)) else { return None };
+    if !range_damage(a, af, at, scroll, &mut out) || !range_damage(b, bf, bt, scroll, &mut out) {
         return None;
     }
     // Anti-aliasing margin, then merge into a few rectangles.
     let rects: Vec<Rect> = out.into_iter().map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)).collect();
     Some(merge_rects(rects))
+}
+
+/// Bounds of the items that differ between two equally long lists whose
+/// scope structure is the same (None: a scope item or a group differs).
+fn pairwise_damage(a: &[DisplayItem], b: &[DisplayItem], scroll: (f32, f32), equal: &impl Fn(&DisplayItem, &DisplayItem) -> bool) -> Option<Vec<Rect>> {
+    use DisplayItem as D;
+    let mut st = State::default();
+    let mut out = Vec::new();
+    for (x, y) in a.iter().zip(b) {
+        if equal(x, y) {
+            st.step(x);
+            continue;
+        }
+        let leaf = |i: &DisplayItem| !opens(i) && !closes(i) && !matches!(i, D::Transform3d(_) | D::LayerMask(_) | D::MaskComposite(_) | D::LayerBlend(_));
+        if !leaf(x) || !leaf(y) {
+            return None;
+        }
+        let (bx, by) = (item_bounds(x)?, item_bounds(y)?);
+        for l in &st.layers {
+            out.push(st.to_device(*l, scroll)?);
+        }
+        out.push(st.to_device(bx, scroll)?);
+        out.push(st.to_device(by, scroll)?);
+    }
+    Some(out)
+}
+
+fn opens(i: &DisplayItem) -> bool {
+    use DisplayItem as D;
+    matches!(i, D::PushTransform(_) | D::PushClip(_) | D::PushClipRounded(..) | D::PushClipPath { .. } | D::PushLayer(_) | D::PushFixed)
+}
+
+fn closes(i: &DisplayItem) -> bool {
+    use DisplayItem as D;
+    matches!(i, D::PopTransform | D::PopClip | D::PopLayer(_) | D::PopFixed)
+}
+
+/// `items[from..to]` widened to a run whose scopes are all opened and
+/// closed inside it (None: cannot be balanced).
+fn balanced(items: &[DisplayItem], from: usize, to: usize) -> Option<(usize, usize)> {
+    let (mut depth, mut unmatched_closes) = (0i64, 0usize);
+    for it in &items[from..to] {
+        if opens(it) {
+            depth += 1;
+        } else if closes(it) {
+            if depth == 0 { unmatched_closes += 1 } else { depth -= 1 }
+        }
+    }
+    let mut unmatched_opens = depth as usize;
+    let (mut f, mut t) = (from, to);
+    let mut nest = 0usize;
+    while unmatched_closes > 0 {
+        f = f.checked_sub(1)?;
+        if closes(&items[f]) {
+            nest += 1;
+        } else if opens(&items[f]) {
+            if nest > 0 { nest -= 1 } else { unmatched_closes -= 1 }
+        }
+    }
+    nest = 0;
+    while unmatched_opens > 0 {
+        let it = items.get(t)?;
+        t += 1;
+        if opens(it) {
+            nest += 1;
+        } else if closes(it) {
+            if nest > 0 { nest -= 1 } else { unmatched_opens -= 1 }
+        }
+    }
+    Some((f, t))
 }
 
 /// Merge damage rectangles into a few (every pass over the display list
@@ -378,5 +502,91 @@ mod picture_tests {
         assert!(r.w < 25.0 && r.h < 17.0, "tighter than the whole picture: {r:?}");
         // Identical pixels in a new image: nothing to repaint.
         assert_eq!(damage(&old, &list(picture(None)), (0.0, 0.0)).unwrap(), Vec::<Rect>::new());
+    }
+}
+
+#[cfg(test)]
+mod filtered_tests {
+    use super::*;
+    use rabbithole_gfx::Color;
+    use rabbithole_style::FilterOp;
+
+    fn rect(y: f32) -> DisplayItem {
+        DisplayItem::Rect { rect: Rect::new(0.0, y, 100.0, 50.0), color: Color::WHITE, radius: 0.0 }
+    }
+
+    fn list(tail_y: f32) -> DisplayList {
+        let mut l = DisplayList::default();
+        l.items.push(rect(0.0));
+        l.items.push(DisplayItem::Filtered { bounds: Rect::new(0.0, 100.0, 100.0, 400.0), filters: vec![FilterOp::Blur(24.0)], items: vec![rect(100.0)], svg: None });
+        l.items.push(rect(600.0));
+        l.items.push(DisplayItem::Isolated { bounds: Rect::new(0.0, 700.0, 100.0, 50.0), items: vec![rect(700.0)] });
+        l.items.push(rect(tail_y));
+        l
+    }
+
+    /// Unchanged filtered / isolated groups are not damage: only the item
+    /// that moved is repainted.
+    #[test]
+    fn unchanged_filtered_items_are_not_damage() {
+        assert_eq!(damage(&list(900.0), &list(900.0), (0.0, 0.0)).unwrap(), Vec::<Rect>::new());
+        let d = damage(&list(900.0), &list(950.0), (0.0, 0.0)).unwrap();
+        assert!(d.iter().all(|r| r.y >= 890.0), "{d:?}");
+        // A changed filter is damage over its bounds.
+        let mut other = list(900.0);
+        if let DisplayItem::Filtered { filters, .. } = &mut other.items[1] {
+            *filters = vec![FilterOp::Blur(10.0)];
+        }
+        let d = damage(&list(900.0), &other, (0.0, 0.0)).unwrap();
+        assert!(d.iter().any(|r| r.y <= 100.0 && r.bottom() >= 500.0), "{d:?}");
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use rabbithole_gfx::Color;
+
+    fn rect(y: f32) -> DisplayItem {
+        DisplayItem::Rect { rect: Rect::new(0.0, y, 100.0, 50.0), color: Color::WHITE, radius: 0.0 }
+    }
+
+    fn list(clip_h: f32) -> DisplayList {
+        let mut l = DisplayList::default();
+        l.items.push(rect(0.0));
+        l.items.push(DisplayItem::PushClip(Rect::new(0.0, 100.0, 100.0, clip_h)));
+        l.items.push(rect(100.0));
+        l.items.push(DisplayItem::PopClip);
+        l.items.push(rect(900.0));
+        l
+    }
+
+    /// A changed scope opener (its closer is unchanged) damages the whole
+    /// scope instead of giving up.
+    #[test]
+    fn a_changed_clip_damages_its_scope() {
+        let d = damage(&list(200.0), &list(150.0), (0.0, 0.0)).expect("bounded");
+        assert!(d.iter().any(|r| r.y <= 100.0 && r.bottom() >= 300.0), "{d:?}");
+        assert!(d.iter().all(|r| r.bottom() < 500.0), "{d:?}");
+    }
+
+    fn scaled(color: Color) -> DisplayList {
+        let mut l = DisplayList::default();
+        l.items.push(rect(0.0));
+        l.items.push(DisplayItem::PushTransform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]));
+        l.items.push(DisplayItem::Rect { rect: Rect::new(0.0, 100.0, 100.0, 50.0), color, radius: 0.0 });
+        l.items.push(rect(300.0));
+        l.items.push(DisplayItem::PopTransform);
+        l.items.push(rect(2000.0));
+        l
+    }
+
+    /// A changed item under a scaling transform is bounded in device space,
+    /// and the unchanged items around it are left alone.
+    #[test]
+    fn a_changed_item_under_a_scale_is_bounded() {
+        let d = damage(&scaled(Color::WHITE), &scaled(Color::BLACK), (0.0, 0.0)).expect("bounded");
+        assert!(d.iter().any(|r| r.y <= 200.0 && r.bottom() >= 300.0 && r.right() >= 200.0), "{d:?}");
+        assert!(d.iter().all(|r| r.bottom() < 400.0), "{d:?}");
     }
 }
