@@ -1,0 +1,2941 @@
+//! Resource fetching: the request pipeline (redirects, cookies,
+//! referrer policy, Sec-Fetch-*, CORS for scripts) on top of the HTTP
+//! cache (`cache`) and the connection layer (`client`: HTTP/2 + HTTP/1.1).
+
+use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
+use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
+use crate::broker::{BrokeredResponse, NetworkBroker};
+use crate::cookies::{CookieBroker, CookieContext, CookieJar};
+use crate::cors::{self, CredentialsMode, PreflightCache, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
+use crate::RequestHeaderValue;
+use crate::h1::Framing;
+use crate::headers::{native_response_headers, native_response_value};
+use crate::url::{percent_decode, percent_encode_component, site_of, Url};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct Response {
+    /// Final URL after redirects.
+    pub url: Url,
+    pub status: u16,
+    /// Lower-cased MIME type without parameters, e.g. `text/html`.
+    pub content_type: String,
+    /// Charset parameter from Content-Type, lower-cased.
+    pub charset: Option<String>,
+    pub body: Vec<u8>,
+    /// All response headers (lower-cased names) of the final response.
+    pub headers: Vec<(String, String)>,
+    /// The HTTP/1 reason phrase ("" over HTTP/2); `None` when there is
+    /// none to report (cached or non-HTTP responses).
+    pub status_text: Option<String>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let name = name.to_ascii_lowercase();
+        self.headers.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str())
+    }
+
+    /// File name suggested by `Content-Disposition`, if any.
+    pub fn suggested_filename(&self) -> Option<String> {
+        let cd = self.header("content-disposition")?;
+        for part in cd.split(';') {
+            let part = part.trim();
+            if let Some(v) = part.strip_prefix("filename*=") {
+                // RFC 5987: charset'lang'value
+                let v = v.rsplit('\'').next().unwrap_or(v);
+                return Some(crate::url::percent_decode(v));
+            }
+            if let Some(v) = part.strip_prefix("filename=") {
+                return Some(v.trim_matches('"').to_string());
+            }
+        }
+        None
+    }
+}
+
+/// A response whose body is still being read.
+pub struct StreamedResponse {
+    pub url: Url,
+    pub status: u16,
+    pub content_type: String,
+    pub charset: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub content_length: Option<u64>,
+    pub reader: Box<dyn Read + Send>,
+    /// See [`Response::status_text`].
+    pub status_text: Option<String>,
+}
+
+impl StreamedResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let name = name.to_ascii_lowercase();
+        self.headers.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str())
+    }
+
+    /// Read the whole body (up to `limit` bytes) into a `Response`.
+    pub fn into_response(mut self, limit: usize) -> Result<Response, FetchError> {
+        let body = read_limited(&mut self.reader, limit)?;
+        Ok(Response { url: self.url, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
+    }
+
+    /// Stream the body to `dest`, reporting progress; returns false from
+    /// `progress` to cancel (the partial file is removed).
+    pub fn save_to(mut self, dest: &std::path::Path, mut progress: impl FnMut(u64, Option<u64>) -> bool) -> Result<u64, FetchError> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(dest).map_err(|e| FetchError::Io(e.to_string()))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut done: u64 = 0;
+        loop {
+            let n = self.reader.read(&mut buf).map_err(|e| FetchError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| FetchError::Io(e.to_string()))?;
+            done += n as u64;
+            if !progress(done, self.content_length) {
+                drop(file);
+                let _ = std::fs::remove_file(dest);
+                return Err(FetchError::Other("cancelled".into()));
+            }
+        }
+        Ok(done)
+    }
+
+    /// File name suggested by `Content-Disposition` or the URL path.
+    pub fn suggested_filename(&self) -> String {
+        if let Some(cd) = self.header("content-disposition") {
+            for part in cd.split(';') {
+                let part = part.trim();
+                if let Some(v) = part.strip_prefix("filename*=") {
+                    let v = v.rsplit('\'').next().unwrap_or(v);
+                    let name = crate::url::percent_decode(v);
+                    if !name.trim().is_empty() {
+                        return sanitize_filename(&name);
+                    }
+                }
+                if let Some(v) = part.strip_prefix("filename=") {
+                    let name = v.trim_matches('"');
+                    if !name.trim().is_empty() {
+                        return sanitize_filename(name);
+                    }
+                }
+            }
+        }
+        let last = self.url.path.rsplit('/').next().unwrap_or("");
+        let name = crate::url::percent_decode(last);
+        if name.trim().is_empty() {
+            let ext = match self.content_type.as_str() {
+                "application/pdf" => ".pdf",
+                "application/zip" => ".zip",
+                "image/png" => ".png",
+                "image/jpeg" => ".jpg",
+                _ => "",
+            };
+            format!("download{ext}")
+        } else {
+            sanitize_filename(&name)
+        }
+    }
+}
+
+/// Strip path separators and control characters from a file name.
+pub fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c.is_control() { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').to_string();
+    if trimmed.is_empty() { "download".into() } else { trimmed }
+}
+
+/// HTTP request body for POST/PUT.
+#[derive(Debug, Clone)]
+pub struct Body {
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+/// An entry in the ordered list encoded by multipart/form-data.
+pub enum MultipartValue<'a> {
+    Text(&'a str),
+    File { filename: &'a str, mime: &'a str, bytes: &'a [u8] },
+}
+
+/// Normalize line breaks for HTML form submission.
+pub fn form_line_endings(value: &str) -> String {
+    if !value.contains(['\r', '\n']) {
+        return value.to_owned();
+    }
+    value.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n")
+}
+
+fn escape_form_parameter(value: &str) -> String {
+    value.replace('\r', "%0D").replace('\n', "%0A").replace('"', "%22")
+}
+
+impl Body {
+    /// `application/x-www-form-urlencoded` body from (name, value) pairs.
+    pub fn form(fields: &[(String, String)]) -> Body {
+        let data = fields
+            .iter()
+            .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        Body { content_type: "application/x-www-form-urlencoded".into(), data: data.into_bytes() }
+    }
+
+    /// `multipart/form-data` body; `files` are (field name, file name, mime, bytes).
+    pub fn multipart(fields: &[(String, String)], files: &[(String, String, String, Vec<u8>)]) -> Body {
+        let text = fields.iter().map(|(key, value)| (key.as_str(), MultipartValue::Text(value)));
+        let files = files.iter().map(|(key, filename, mime, bytes)| (key.as_str(), MultipartValue::File { filename, mime, bytes }));
+        Self::multipart_entries(text.chain(files))
+    }
+
+    pub fn multipart_entries<'a>(entries: impl IntoIterator<Item = (&'a str, MultipartValue<'a>)>) -> Body {
+        let boundary = format!("----RabbitHoleBoundary{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let mut data = Vec::new();
+        for (name, value) in entries {
+            let name = escape_form_parameter(&form_line_endings(name));
+            data.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"").as_bytes());
+            match value {
+                MultipartValue::Text(text) => {
+                    data.extend_from_slice(b"\r\n\r\n");
+                    data.extend_from_slice(form_line_endings(text).as_bytes());
+                }
+                MultipartValue::File { filename, mime, bytes } => {
+                    let filename = escape_form_parameter(filename);
+                    let mime = if mime.is_empty() || !mime.bytes().all(|c| (0x20..=0x7e).contains(&c)) { "application/octet-stream" } else { mime };
+                    data.extend_from_slice(format!("; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
+                    data.extend_from_slice(bytes);
+                }
+            }
+            data.extend_from_slice(b"\r\n");
+        }
+        data.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        Body { content_type: format!("multipart/form-data; boundary={boundary}"), data }
+    }
+
+    pub fn text(content_type: &str, text: &str) -> Body {
+        Body { content_type: content_type.into(), data: text.as_bytes().to_vec() }
+    }
+}
+
+/// `application/x-www-form-urlencoded` encoding of one component
+/// (spaces become `+`).
+pub fn form_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// What a request is for (Fetch `destination`): selects the browser-like
+/// `Accept` and `Sec-Fetch-*` headers and the default priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    /// Top-level navigation (typed URL, link, form).
+    Document,
+    Frame,
+    IFrame,
+    Image,
+    Style,
+    Script,
+    Worker,
+    SharedWorker,
+    /// Worklet module scripts (`Worklet.addModule()`).
+    AudioWorklet,
+    PaintWorklet,
+    Font,
+    Audio,
+    Video,
+    /// `fetch()` / `XMLHttpRequest`.
+    Empty,
+}
+
+impl Destination {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Frame => "frame",
+            Self::IFrame => "iframe",
+            Self::Image => "image",
+            Self::Style => "style",
+            Self::Script => "script",
+            Self::Worker => "worker",
+            Self::SharedWorker => "sharedworker",
+            Self::AudioWorklet => "audioworklet",
+            Self::PaintWorklet => "paintworklet",
+            Self::Font => "font",
+            Self::Audio => "audio",
+            Self::Video => "video",
+            Self::Empty => "",
+        }
+    }
+
+    pub fn is_navigation(self) -> bool {
+        matches!(self, Self::Document | Self::Frame | Self::IFrame)
+    }
+
+    /// Default network priority, as in Chrome: document > CSS > (sync)
+    /// scripts > fonts > fetch/XHR > images.
+    pub fn priority(self) -> Priority {
+        match self {
+            Destination::Document | Destination::Frame | Destination::IFrame => Priority::Highest,
+            Destination::Style => Priority::Highest,
+            Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet => Priority::High,
+            Destination::Font => Priority::High,
+            Destination::Empty => Priority::Medium,
+            Destination::Image | Destination::Audio | Destination::Video => Priority::Low,
+        }
+    }
+
+    /// Sort key for scheduling within one priority class.
+    fn rank(self) -> u8 {
+        match self {
+            Destination::Document | Destination::Frame | Destination::IFrame => 0,
+            Destination::Style => 1,
+            Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet => 2,
+            Destination::Font => 3,
+            Destination::Empty => 4,
+            Destination::Image | Destination::Audio | Destination::Video => 5,
+        }
+    }
+}
+
+/// Monotonic redirect metadata, without retaining historical source URLs.
+#[derive(Debug, Clone)]
+pub struct NavigationRedirectContext {
+    site: &'static str,
+    same_site_chain: bool,
+}
+
+impl NavigationRedirectContext {
+    /// The worst `Sec-Fetch-Site` value seen along the chain (`none`,
+    /// `same-origin`, `same-site` or `cross-site`). For serialization.
+    pub fn site(&self) -> &'static str { self.site }
+
+    /// Whether every hop so far stayed same-site. For serialization.
+    pub fn same_site_chain(&self) -> bool { self.same_site_chain }
+
+    /// Rebuild a context received from another process. `site` is mapped
+    /// onto the known values; anything else becomes `cross-site`, the most
+    /// restrictive one.
+    pub fn from_parts(site: &str, same_site_chain: bool) -> NavigationRedirectContext {
+        let site = match site {
+            "none" => "none",
+            "same-origin" => "same-origin",
+            "same-site" => "same-site",
+            _ => "cross-site",
+        };
+        NavigationRedirectContext { site, same_site_chain }
+    }
+}
+
+/// A check of each redirect target before it is fetched (Fetch "main
+/// fetch" runs Content Security Policy's "should request be blocked" for
+/// every redirect): `true` blocks the request with a network error.
+#[derive(Clone)]
+pub struct RedirectCheck(pub std::sync::Arc<dyn Fn(&Url) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for RedirectCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedirectCheck")
+    }
+}
+
+/// A request: method, URL, optional body, extra headers and referer.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub method: String,
+    pub url: Url,
+    pub body: Option<Body>,
+    pub headers: Vec<(String, RequestHeaderValue)>,
+    /// Referrer source, filtered by `referrer_policy` for the wire. Legacy
+    /// callers also derive the initiator from this when `initiator` is absent.
+    /// Before service-worker dispatch this contains only the allowed referrer.
+    pub referer: Option<Url>,
+    /// Optional origin-only initiator after referrer privacy has been applied.
+    /// No userinfo, path beyond '/', query or fragment may be stored here.
+    /// Legacy callers derive the initiator from `referer` when this is absent.
+    pub initiator: Option<Url>,
+    /// Prior manual navigation hops; None preserves legacy fetch behavior.
+    pub navigation_redirect: Option<NavigationRedirectContext>,
+    /// Follow redirects (default true). `false` returns 3xx responses as
+    /// they are (same as `redirect = Manual`).
+    pub follow_redirects: bool,
+    pub dest: Destination,
+    /// Fetch-standard mode. `None` = a browser-internal load (no CORS
+    /// enforcement, full response); `Some(..)` = script semantics (see
+    /// `Fetcher::fetch_api`).
+    pub mode: Option<RequestMode>,
+    pub credentials: CredentialsMode,
+    pub redirect: RedirectMode,
+    pub referrer_policy: ReferrerPolicy,
+    pub cache: CacheMode,
+    /// Override the destination's default priority.
+    pub priority: Option<Priority>,
+    /// Checked for every redirect target (`None`: nothing to check).
+    pub redirect_check: Option<RedirectCheck>,
+}
+
+impl Request {
+    pub fn new(method: &str, url: Url) -> Request {
+        Request {
+            method: method.to_string(),
+            url,
+            body: None,
+            headers: Vec::new(),
+            referer: None,
+            initiator: None,
+            navigation_redirect: None,
+            follow_redirects: true,
+            dest: Destination::Document,
+            mode: None,
+            credentials: CredentialsMode::Include,
+            redirect: RedirectMode::Follow,
+            referrer_policy: ReferrerPolicy::default(),
+            cache: CacheMode::Default,
+            priority: None,
+            redirect_check: None,
+        }
+    }
+    /// Continue a manually followed GET navigation with the same privacy,
+    /// Fetch Metadata and SameSite state as a normal network redirect chain.
+    pub fn follow_navigation_redirect(&mut self, target: &Url, response: &Response) {
+        let initiator = self.initiator.as_ref().or(self.referer.as_ref());
+        let site = self.navigation_redirect.as_ref().map(|c| c.site).unwrap_or_else(|| fetch_site(initiator, &self.url));
+        let context = CookieContext::new(initiator, &self.url, true, "GET");
+        let same_site_chain = self.navigation_redirect.as_ref().is_none_or(|c| c.same_site_chain) && context.same_site_chain && context.is_same_site(target);
+        self.navigation_redirect = Some(NavigationRedirectContext { site: worse_site(site, fetch_site(initiator, target)), same_site_chain });
+        if let Some(policy) = ReferrerPolicy::from_headers(&response.headers) { self.referrer_policy = policy; }
+        self.url = target.clone();
+    }
+
+    pub fn get(url: Url) -> Request {
+        Request::new("GET", url)
+    }
+    pub fn post(url: Url, body: Body) -> Request {
+        let mut r = Request::new("POST", url);
+        r.body = Some(body);
+        r
+    }
+    pub fn with_dest(mut self, d: Destination) -> Request {
+        self.dest = d;
+        self
+    }
+    pub fn with_referer(mut self, r: Url) -> Request {
+        self.referer = Some(r);
+        self.initiator = None;
+        self.navigation_redirect = None;
+        self
+    }
+    pub fn with_header(mut self, k: &str, v: &str) -> Request {
+        self.headers.push((k.into(), v.into()));
+        self
+    }
+    pub fn with_header_bytes(mut self, name: &str, value: Vec<u8>) -> Request {
+        self.headers.push((name.into(), RequestHeaderValue::from_bytes(value)));
+        self
+    }
+    /// Script (Fetch API) semantics with this mode and credentials.
+    pub fn with_mode(mut self, mode: RequestMode, credentials: CredentialsMode) -> Request {
+        self.mode = Some(mode);
+        self.credentials = credentials;
+        self
+    }
+    pub fn with_redirect(mut self, r: RedirectMode) -> Request {
+        self.redirect = r;
+        self
+    }
+    pub fn with_redirect_check(mut self, check: Option<RedirectCheck>) -> Request {
+        self.redirect_check = check;
+        self
+    }
+    pub fn with_referrer_policy(mut self, p: ReferrerPolicy) -> Request {
+        self.referrer_policy = p;
+        self
+    }
+    pub fn with_cache_mode(mut self, c: CacheMode) -> Request {
+        self.cache = c;
+        self
+    }
+    pub fn with_priority(mut self, p: Priority) -> Request {
+        self.priority = Some(p);
+        self
+    }
+    /// Effective priority.
+    pub fn effective_priority(&self) -> Priority {
+        self.priority.unwrap_or_else(|| self.dest.priority())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum FetchError {
+    /// Blocked by the built-in ad/tracker blocker.
+    Blocked(String),
+    UnsupportedScheme(String),
+    Io(String),
+    Http(u16),
+    Timeout,
+    TooLarge,
+    /// Blocked by the CORS / same-origin rules (a network error to
+    /// scripts).
+    Cors(String),
+    /// The site's robots.txt disallows the URL for our bot user agent.
+    Robots(String),
+    Other(String),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchError::Blocked(h) => write!(f, "blocked ad/tracker host: {h}"),
+            FetchError::UnsupportedScheme(s) => write!(f, "unsupported URL scheme: {s}"),
+            FetchError::Io(e) => write!(f, "I/O error: {e}"),
+            FetchError::Http(code) => write!(f, "HTTP error {code}"),
+            FetchError::Timeout => write!(f, "request timed out"),
+            FetchError::TooLarge => write!(f, "response body too large"),
+            FetchError::Cors(e) => write!(f, "CORS error: {e}"),
+            FetchError::Robots(u) => write!(f, "blocked by robots.txt: {u} is disallowed for RabbitHoleBot (pass browser headers / disable robots to override)"),
+            FetchError::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+impl From<ClientError> for FetchError {
+    fn from(e: ClientError) -> Self {
+        match e {
+            ClientError::Timeout => FetchError::Timeout,
+            ClientError::Io(m) => FetchError::Io(m),
+        }
+    }
+}
+
+/// A response to a Fetch-API request, with its type and redirect info.
+#[derive(Debug, Clone)]
+pub struct ApiResponse {
+    /// Filtered per `kind`: opaque responses have status 0, no headers
+    /// and no body; cors responses only expose safelisted/exposed
+    /// headers.
+    pub response: Response,
+    pub kind: ResponseType,
+    /// More than one URL was involved.
+    pub redirected: bool,
+    pub url_list: Vec<Url>,
+}
+
+const FETCH_BODY_CHUNK_BYTES: usize = 32 * 1024;
+type BodyChunk = Result<Vec<u8>, FetchError>;
+type BodyReply = mpsc::Sender<BodyChunk>;
+
+/// A bounded HTTP/1 buffer lets short responses release their connections
+/// even if script only uses the headers. Pending reads bypass the buffer.
+#[derive(Default)]
+struct BufferedBody {
+    available: Vec<u8>,
+    waiting: VecDeque<BodyReply>,
+    end: Option<Result<(), FetchError>>,
+    reader_closed: bool,
+}
+
+impl BufferedBody {
+    fn enqueue(&mut self, data: &[u8]) {
+        if let Some(reply) = self.waiting.pop_front() {
+            let _ = reply.send(Ok(data.to_vec()));
+        } else {
+            self.available.extend_from_slice(data);
+        }
+    }
+
+    fn read(&mut self, reply: BodyReply) {
+        if !self.available.is_empty() {
+            let _ = reply.send(Ok(std::mem::take(&mut self.available)));
+        } else if let Some(end) = &self.end {
+            let _ = reply.send(end.clone().map(|()| Vec::new()));
+        } else {
+            self.waiting.push_back(reply);
+        }
+    }
+
+    fn finish(&mut self, end: Result<(), FetchError>) {
+        for reply in self.waiting.drain(..) {
+            let _ = reply.send(end.clone().map(|()| Vec::new()));
+        }
+        self.end = Some(end);
+    }
+}
+
+#[derive(Default)]
+struct BufferedBodyState {
+    body: Mutex<BufferedBody>,
+    space_ready: Condvar,
+}
+
+struct BufferedBodyReader {
+    state: Arc<BufferedBodyState>,
+    abort: Option<BodyAbort>,
+}
+
+impl BufferedBodyReader {
+    fn read(&self, reply: BodyReply) {
+        self.state.body.lock().unwrap().read(reply);
+        self.state.space_ready.notify_one();
+    }
+}
+
+impl Drop for BufferedBodyReader {
+    fn drop(&mut self) {
+        let reader_idle = {
+            let mut body = self.state.body.lock().unwrap();
+            body.reader_closed = true;
+            body.end.is_none() && body.waiting.is_empty()
+        };
+        self.state.space_ready.notify_one();
+        if reader_idle {
+            // A speculative read may be blocked on a slow server.
+            abort_body(self.abort.take());
+        }
+    }
+}
+
+fn pump_buffered_body(
+    mut body: Box<dyn Read + Send>,
+    state: Arc<BufferedBodyState>,
+    capacity: usize,
+    mut remaining: usize,
+) {
+    let mut chunk = vec![0; capacity];
+    let end = loop {
+        let want = {
+            let buffer = state.body.lock().unwrap();
+            let buffer = state.space_ready.wait_while(buffer, |buffer| {
+                buffer.available.len() == capacity && remaining != 0 && !buffer.reader_closed
+            }).unwrap();
+            if buffer.reader_closed && buffer.waiting.is_empty() {
+                return;
+            }
+            if remaining == 0 {
+                // Check EOF without putting a byte past the body limit in the queue.
+                1
+            } else {
+                (capacity - buffer.available.len()).min(remaining.saturating_add(1))
+            }
+        };
+        match body.read(&mut chunk[..want]) {
+            Ok(0) => break Ok(()),
+            Ok(n) if n <= remaining => {
+                remaining -= n;
+                state.body.lock().unwrap().enqueue(&chunk[..n]);
+            }
+            Ok(_) => break Err(FetchError::TooLarge),
+            Err(error) => break Err(FetchError::Io(error.to_string())),
+        }
+    };
+    drop(body);
+    state.body.lock().unwrap().finish(end);
+}
+
+fn abort_body(abort: Option<BodyAbort>) {
+    if let Some(abort) = abort {
+        std::thread::spawn(move || abort.cancel());
+    }
+}
+
+enum ApiBodySource {
+    Demand { commands: mpsc::Sender<BodyReply>, abort: Option<BodyAbort> },
+    Buffered(BufferedBodyReader),
+}
+
+/// Handle to the response body. Eligible HTTP/1 bodies can read ahead up to
+/// one chunk. Other bodies read on demand.
+pub struct ApiBodyStream {
+    source: ApiBodySource,
+}
+
+impl ApiBodyStream {
+    pub fn read(&self) -> mpsc::Receiver<BodyChunk> {
+        let (reply, result) = mpsc::channel();
+        match &self.source {
+            ApiBodySource::Demand { commands, .. } => { let _ = commands.send(reply); }
+            ApiBodySource::Buffered(reader) => reader.read(reply),
+        }
+        result
+    }
+
+    pub fn cancel(self) {
+        match self.source {
+            ApiBodySource::Demand { commands, abort } => {
+                drop(commands);
+                abort_body(abort);
+            }
+            ApiBodySource::Buffered(mut reader) => abort_body(reader.abort.take()),
+        }
+    }
+}
+
+/// Fetch metadata and a body that may still be arriving.
+pub struct ApiStreamResponse {
+    pub head: ApiResponse,
+    pub body: Option<ApiBodyStream>,
+    /// Cancellation and completion for a filtered response. Reads signal
+    /// completion with EOF and carry no response bytes.
+    pub opaque_transport: Option<ApiBodyStream>,
+}
+
+/// Shared network state: connection pools, HTTP cache, CORS preflight
+/// cache. One per browser profile; `Fetcher`s clone the `Arc`.
+pub struct NetContext {
+    pub client: Arc<Client>,
+    pub cache: Option<Arc<HttpCache>>,
+    pub preflight: PreflightCache,
+    /// Parsed robots.txt per origin (bot profile).
+    pub robots: crate::robots::RobotsCache,
+    revalidating: Mutex<HashSet<String>>,
+}
+
+impl std::fmt::Debug for NetContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NetContext({:?})", self.cache)
+    }
+}
+
+impl NetContext {
+    /// A fresh context with the given cache.
+    pub fn new(cache: Option<Arc<HttpCache>>) -> NetContext {
+        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()) }
+    }
+
+    /// The process-wide default context: memory cache (64 MB) backed by
+    /// the platform cache directory (256 MB), unless `RH_DISK_CACHE=0`
+    /// (memory only) or `RH_HTTP_CACHE=0` (no cache).
+    pub fn shared() -> Arc<NetContext> {
+        static CTX: OnceLock<Arc<NetContext>> = OnceLock::new();
+        CTX.get_or_init(|| {
+            let off = |n: &str| std::env::var(n).map(|v| v == "0" || v.eq_ignore_ascii_case("off")).unwrap_or(false);
+            let cache = if off("RH_HTTP_CACHE") {
+                None
+            } else if off("RH_DISK_CACHE") {
+                Some(Arc::new(HttpCache::memory(64 << 20)))
+            } else {
+                match platform_cache_dir() {
+                    Some(dir) => {
+                        // Cached responses may vary on the User-Agent without
+                        // saying so: key the disk cache to its family (the
+                        // version token is dropped so releases keep it).
+                        let ua = default_user_agent();
+                        let identity = ua.rsplit_once(" RabbitHole/").map_or(ua, |(base, _)| base);
+                        Some(Arc::new(HttpCache::with_disk_identity(64 << 20, &dir, 256 << 20, identity)))
+                    }
+                    None => Some(Arc::new(HttpCache::memory(64 << 20))),
+                }
+            };
+            Arc::new(NetContext::new(cache))
+        })
+        .clone()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Fetcher {
+    pub user_agent: String,
+    pub timeout: Duration,
+    pub max_body: usize,
+    /// Extra request headers (name, value).
+    pub headers: Vec<(String, String)>,
+    /// Shared cookie jar (None = cookies disabled).
+    pub cookies: Option<Arc<Mutex<CookieJar>>>,
+    /// Cookie store reached through a broker (another process). When set it
+    /// is used instead of `cookies`.
+    pub cookie_broker: Option<Arc<dyn CookieBroker>>,
+    /// Network and `file:` access performed by another process (a sandboxed
+    /// renderer). When set, `run`, `file:` reads and WebSocket connections
+    /// go through it and this fetcher never uses its own cookies, cache,
+    /// connection pool, blocker or files. See [`crate::broker`].
+    pub network_broker: Option<Arc<dyn NetworkBroker>>,
+    /// `Accept-Language` value.
+    pub accept_language: String,
+    /// Block requests to known ad/tracker domains (subresources only).
+    pub block_trackers: bool,
+    /// Requests refused by the blocker so far (shared by clones).
+    pub blocked_requests: Arc<AtomicU64>,
+    /// Connection pools and caches (shared by clones).
+    pub net: Arc<NetContext>,
+    /// Which identity the request headers present (see [`HeaderProfile`]).
+    pub header_profile: HeaderProfile,
+    /// Check robots.txt before top-level navigations (bot mode).
+    pub respect_robots: bool,
+    /// Optional request log (agent interface: network listing, waits).
+    pub log: Option<Arc<crate::netlog::NetLog>>,
+    /// Called after every HTTP request (devtools network view).
+    pub observer: Option<NetObserver>,
+    /// Receives a [`TimingEvent`] per HTTP request (Resource Timing).
+    pub timing: Option<TimingObserver>,
+}
+
+/// One finished HTTP request, for a network log.
+#[derive(Debug, Clone)]
+pub struct NetEvent {
+    pub method: String,
+    pub url: Url,
+    pub dest: Destination,
+    /// None when the request failed.
+    pub status: Option<u16>,
+    pub content_type: String,
+    /// Announced body length (Content-Length), when known.
+    pub size: Option<u64>,
+    /// Time to the response headers.
+    pub duration: Duration,
+    pub error: Option<String>,
+}
+
+/// Callback receiving [`NetEvent`]s (shared by fetcher clones).
+#[derive(Clone)]
+pub struct NetObserver(pub Arc<dyn Fn(&NetEvent) + Send + Sync>);
+
+impl std::fmt::Debug for NetObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NetObserver")
+    }
+}
+
+
+/// One HTTP request for Resource Timing: when it started and when its
+/// final response's headers arrived, with what a timing entry exposes.
+#[derive(Debug, Clone)]
+pub struct TimingEvent {
+    /// The request's URL before redirects (the entry's name).
+    pub request_url: Url,
+    /// The final URL.
+    pub url: Url,
+    pub dest: Destination,
+    /// The requesting client's origin or document URL (`initiator`, else
+    /// `referer`).
+    pub client: Option<Url>,
+    pub started: std::time::Instant,
+    pub response_at: std::time::Instant,
+    /// 0 for a network error.
+    pub status: u16,
+    /// `basic`, `cors`, `opaque`, `opaqueredirect`, or `error`.
+    pub response_type: &'static str,
+    pub redirected: bool,
+    /// A redirect left the request URL's origin.
+    pub cross_origin_redirect: bool,
+    /// MIME type essence of the response.
+    pub content_type: String,
+    pub content_encoding: String,
+    pub content_length: Option<u64>,
+    pub timing_allow_origin: Option<String>,
+}
+
+/// Callback receiving [`TimingEvent`]s (shared by fetcher clones). It runs
+/// on the fetching thread and should only queue the event.
+#[derive(Clone)]
+pub struct TimingObserver(pub Arc<dyn Fn(TimingEvent) + Send + Sync>);
+
+impl std::fmt::Debug for TimingObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TimingObserver")
+    }
+}
+
+/// The identity a [`Fetcher`] presents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeaderProfile {
+    /// Chrome-like headers (User-Agent, `sec-ch-ua*` client hints): the GUI.
+    #[default]
+    Browser,
+    /// An honest bot identity: [`bot_user_agent`] and no client hints
+    /// (MCP server, CLI, programmatic use).
+    Bot,
+}
+
+/// The User-Agent sent in [`HeaderProfile::Bot`] mode.
+pub fn bot_user_agent() -> String {
+    let v = env!("CARGO_PKG_VERSION");
+    format!("Mozilla/5.0 (compatible; RabbitHoleBot/{v}; +https://github.com/i234dev/RabbitHoleBrowser) RabbitHole/{v}")
+}
+
+impl Fetcher {
+    /// The `Cookie` header for a request, from the broker if set, else the jar.
+    pub fn cookie_header(&self, url: &Url, ctx: &CookieContext) -> Option<String> {
+        if let Some(b) = &self.cookie_broker {
+            return b.request_header(url, ctx);
+        }
+        self.cookies.as_ref().and_then(|jar| jar.lock().unwrap().header_for_context(url, ctx))
+    }
+
+    /// Store the `Set-Cookie` values of a response, in the broker if set, else the jar.
+    pub fn store_cookies(&self, url: &Url, ctx: &CookieContext, set_cookie_values: &[String]) {
+        if let Some(b) = &self.cookie_broker {
+            b.store_response_cookies(url, ctx, set_cookie_values);
+        } else if let Some(jar) = &self.cookies {
+            jar.lock().unwrap().store_from_response(url, set_cookie_values, ctx);
+        }
+    }
+
+    /// `document.cookie` getter (broker first, then the jar; empty without either).
+    pub fn script_cookies(&self, url: &Url) -> String {
+        if let Some(b) = &self.cookie_broker {
+            return b.script_cookies(url);
+        }
+        match &self.cookies {
+            Some(jar) => jar.lock().unwrap().script_cookies(url),
+            None => String::new(),
+        }
+    }
+
+    /// `document.cookie = value` setter (broker first, then the jar).
+    pub fn store_script_cookie(&self, url: &Url, value: &str) {
+        if let Some(b) = &self.cookie_broker {
+            b.store_script_cookie(url, value);
+        } else if let Some(jar) = &self.cookies {
+            jar.lock().unwrap().store_from_script(url, value);
+        }
+    }
+}
+
+impl Default for Fetcher {
+    fn default() -> Self {
+        Fetcher {
+            user_agent: default_user_agent().into(),
+            timeout: Duration::from_secs(15),
+            max_body: 32 * 1024 * 1024,
+            headers: Vec::new(),
+            cookies: None,
+            cookie_broker: None,
+            network_broker: None,
+            accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
+            block_trackers: true,
+            blocked_requests: Arc::new(AtomicU64::new(0)),
+            net: NetContext::shared(),
+            header_profile: HeaderProfile::Browser,
+            respect_robots: false,
+            log: None,
+            observer: None,
+            timing: None,
+        }
+    }
+}
+
+impl Fetcher {
+    /// A fetcher with its own connection pool and a memory-only cache
+    /// (tests, private windows).
+    pub fn isolated() -> Fetcher {
+        Fetcher { net: Arc::new(NetContext::new(Some(Arc::new(HttpCache::memory(32 << 20))))), ..Fetcher::default() }
+    }
+
+    /// Replace the network context (e.g. a custom cache directory).
+    pub fn with_context(mut self, net: Arc<NetContext>) -> Fetcher {
+        self.net = net;
+        self
+    }
+
+    /// Switch identity: [`HeaderProfile::Bot`] also sets the bot
+    /// User-Agent and turns robots.txt checks on; `Browser` restores the
+    /// Chrome-like User-Agent and turns them off.
+    pub fn set_header_profile(&mut self, profile: HeaderProfile) {
+        self.header_profile = profile;
+        match profile {
+            HeaderProfile::Bot => {
+                self.user_agent = bot_user_agent();
+                self.respect_robots = true;
+            }
+            HeaderProfile::Browser => {
+                self.user_agent = default_user_agent().into();
+                self.respect_robots = false;
+            }
+        }
+    }
+
+    /// Fail top-level navigations that the origin's robots.txt disallows
+    /// for `RabbitHoleBot` (fetched once per origin and cached).
+    fn check_robots(&self, req: &Request) -> Result<(), FetchError> {
+        let top_level = req.dest == Destination::Document && req.mode.is_none_or(|m| m == RequestMode::Navigate);
+        if !self.respect_robots || !top_level || !req.url.is_http() || req.url.path == "/robots.txt" {
+            return Ok(());
+        }
+        let origin = req.url.origin();
+        let robots = match self.net.robots.get(&origin) {
+            Some(r) => r,
+            None => {
+                let mut f = self.clone();
+                f.respect_robots = false;
+                f.log = None;
+                f.timeout = self.timeout.min(Duration::from_secs(8));
+                let parsed = Url::parse_absolute(&format!("{origin}/robots.txt"))
+                    .and_then(|u| f.request(&Request::get(u).with_dest(Destination::Empty)).ok())
+                    .filter(|r| r.status == 200)
+                    .map(|r| crate::robots::Robots::parse(&crate::charset::decode_text(&r.body, r.charset.as_deref()), crate::robots::BOT_TOKEN))
+                    .unwrap_or_default();
+                self.net.robots.put(&origin, parsed.clone());
+                parsed
+            }
+        };
+        let path = match &req.url.query {
+            Some(q) => format!("{}?{}", req.url.path, q),
+            None => req.url.path.clone(),
+        };
+        if robots.allows(&path) {
+            Ok(())
+        } else {
+            Err(FetchError::Robots(req.url.to_string()))
+        }
+    }
+
+    /// Counters (protocols, connections, cache hits).
+    pub fn stats(&self) -> String {
+        self.net.client.stats.snapshot()
+    }
+
+    /// Speak HTTP/2 with prior knowledge to a plain-http origin
+    /// (`http://host:port`). For tests against local h2c servers.
+    pub fn set_h2_prior_knowledge(&self, origin: &str) {
+        let u = Url::parse_absolute(origin).expect("origin URL");
+        let key = format!("{}://{}:{}", u.scheme, u.host.to_ascii_lowercase(), u.port.or(u.default_port()).unwrap_or(80));
+        self.net.client.h2c.lock().unwrap().insert(key);
+    }
+
+    /// Drop pooled connections (the cache is kept).
+    pub fn close_connections(&self) {
+        self.net.client.clear();
+    }
+}
+
+
+/// Split a Content-Type header into (lower-cased mime, lower-cased charset).
+pub fn parse_content_type(header: &str) -> (String, Option<String>) {
+    let mut parts = header.split(';');
+    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    // The charset parameter as the MIME Sniffing parser reads it (quoted
+    // strings, invalid parameters dropped, first occurrence wins).
+    let charset = crate::mime::charset(header).map(|v| v.trim_matches(['\t', '\n', '\x0c', '\r', ' ']).to_ascii_lowercase());
+    (mime, charset)
+}
+
+/// MIME type guessed from a file extension.
+pub fn mime_for_extension(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "html" | "htm" | "xhtml" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "txt" | "md" | "markdown" | "rs" | "toml" | "log" => "text/plain",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Lenient base64 decoder (standard and URL-safe alphabets, optional
+/// padding, whitespace ignored). Returns None on an invalid character.
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for c in input.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            c if c.is_ascii_whitespace() => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn read_limited<R: Read>(mut reader: R, max: usize) -> Result<Vec<u8>, FetchError> {
+    let mut body = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock {
+                FetchError::Timeout
+            } else {
+                FetchError::Io(e.to_string())
+            }
+        })?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
+        if body.len() > max {
+            return Err(FetchError::TooLarge);
+        }
+    }
+    Ok(body)
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+pub use crate::coding::decode_content;
+
+/// Copies the body into the HTTP cache once it was read completely.
+struct CacheTee {
+    inner: Box<dyn Read + Send>,
+    buf: Option<Vec<u8>>,
+    cache: Arc<HttpCache>,
+    key: String,
+    status: u16,
+    req_headers: Vec<(String, RequestHeaderValue)>,
+    resp_headers: Vec<(String, String)>,
+    times: (u64, u64),
+}
+
+impl Read for CacheTee {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(out) {
+            Ok(0) => {
+                if let Some(body) = self.buf.take() {
+                    self.cache.store_request(&self.key, "GET", self.status, &self.req_headers, &self.resp_headers, body, self.times.0, self.times.1);
+                }
+                Ok(0)
+            }
+            Ok(n) => {
+                if let Some(b) = &mut self.buf {
+                    if b.len() + n > self.cache.max_entry {
+                        self.buf = None;
+                    } else {
+                        b.extend_from_slice(&out[..n]);
+                    }
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                self.buf = None;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// One HTTP exchange (after cache handling).
+struct Hop {
+    status: u16,
+    /// Reason phrase (`None` for cached responses).
+    reason: Option<String>,
+    headers: Vec<(String, String)>,
+    body: Box<dyn Read + Send>,
+    content_length: Option<u64>,
+    h1_framing: Option<Framing>,
+    body_abort: Option<BodyAbort>,
+}
+
+/// Outcome of the redirect loop.
+struct Outcome {
+    url: Url,
+    status: u16,
+    reason: Option<String>,
+    headers: Vec<(String, String)>,
+    body: Box<dyn Read + Send>,
+    content_length: Option<u64>,
+    h1_framing: Option<Framing>,
+    kind: ResponseType,
+    url_list: Vec<Url>,
+    body_abort: Option<BodyAbort>,
+}
+
+#[derive(Default)]
+struct RedirectHeaders {
+    strip_authorization: bool,
+    strip_body: bool,
+}
+
+impl RedirectHeaders {
+    fn keeps(&self, name: &str) -> bool {
+        !(self.strip_authorization && name.eq_ignore_ascii_case("authorization")
+            || self.strip_body && ["content-encoding", "content-language", "content-location", "content-type"]
+                .iter().any(|field| name.eq_ignore_ascii_case(field)))
+    }
+}
+
+fn has_header<T>(h: &[(String, T)], name: &str) -> bool {
+    h.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+/// Combine Sec-Fetch-Site values along a redirect chain (worst wins).
+fn worse_site(a: &'static str, b: &'static str) -> &'static str {
+    let rank = |s: &str| match s {
+        "none" => 0,
+        "same-origin" => 1,
+        "same-site" => 2,
+        _ => 3,
+    };
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn cors_disabled() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("RH_NO_CORS").map(|v| v != "0").unwrap_or(false))
+}
+
+fn debug_net() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_DEBUG_NET").is_some())
+}
+
+impl Fetcher {
+    /// Run a request, reporting it to the observer.
+    fn run_observed(&self, req: &Request) -> Result<Outcome, FetchError> {
+        self.run_observed_with_cancel(req, false)
+    }
+
+    fn run_observed_with_cancel(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
+        if self.observer.is_none() && self.timing.is_none() {
+            return self.run(req, cancellable);
+        }
+        let start = std::time::Instant::now();
+        let out = self.run(req, cancellable);
+        if let Some(timing) = &self.timing {
+            (timing.0)(self.timing_event(req, &out, start));
+        }
+        let Some(obs) = &self.observer else { return out };
+        let ev = match &out {
+            Ok(o) => NetEvent {
+                method: req.method.to_ascii_uppercase(),
+                url: o.url.clone(),
+                dest: req.dest,
+                status: Some(o.status),
+                content_type: o.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default(),
+                size: o.content_length,
+                duration: start.elapsed(),
+                error: None,
+            },
+            Err(e) => NetEvent {
+                method: req.method.to_ascii_uppercase(),
+                url: req.url.clone(),
+                dest: req.dest,
+                status: None,
+                content_type: String::new(),
+                size: None,
+                duration: start.elapsed(),
+                error: Some(e.to_string()),
+            },
+        };
+        (obs.0)(&ev);
+        out
+    }
+
+    fn timing_event(&self, req: &Request, out: &Result<Outcome, FetchError>, started: std::time::Instant) -> TimingEvent {
+        let header = |o: &Outcome, name: &str| o.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        let mut event = TimingEvent {
+            request_url: req.url.clone(),
+            url: req.url.clone(),
+            dest: req.dest,
+            client: req.initiator.clone().or_else(|| req.referer.clone()),
+            started,
+            response_at: std::time::Instant::now(),
+            status: 0,
+            response_type: "error",
+            redirected: false,
+            cross_origin_redirect: false,
+            content_type: String::new(),
+            content_encoding: String::new(),
+            content_length: None,
+            timing_allow_origin: None,
+        };
+        if let Ok(o) = out {
+            let mime = crate::mime::from_content_type_headers(o.headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
+            event.url = o.url.clone();
+            event.status = o.status;
+            event.response_type = match o.kind {
+                // Legacy (mode-less) subresource fetches: a response that
+                // allows CORS stands for a CORS-mode one.
+                ResponseType::Default if header(o, "access-control-allow-origin").is_some() => "cors",
+                ResponseType::Basic | ResponseType::Default => "basic",
+                ResponseType::Cors => "cors",
+                ResponseType::Opaque => "opaque",
+                ResponseType::OpaqueRedirect => "opaqueredirect",
+            };
+            event.redirected = o.url_list.len() > 1 || o.url != req.url;
+            let origin = req.url.origin();
+            event.cross_origin_redirect = o.url_list.iter().chain(std::iter::once(&o.url)).any(|u| u.origin() != origin);
+            event.content_type = mime.split(';').next().unwrap_or("").to_string();
+            event.content_encoding = header(o, "content-encoding").unwrap_or_default();
+            event.content_length = header(o, "content-length").and_then(|v| v.trim().parse().ok());
+            let tao: Vec<&str> = o.headers.iter().filter(|(k, _)| k == "timing-allow-origin").map(|(_, v)| v.as_str()).collect();
+            event.timing_allow_origin = (!tao.is_empty()).then(|| tao.join(", "));
+        }
+        event
+    }
+
+    /// Fetch any supported URL: http/https (redirects followed, content
+    /// codings decoded, HTTP cache), file, data (base64 or
+    /// percent-encoded), about.
+    pub fn fetch(&self, url: &Url) -> Result<Response, FetchError> {
+        match url.scheme.as_str() {
+            "http" | "https" => self.request(&Request::get(url.clone())),
+            "file" => match &self.network_broker {
+                Some(broker) => broker.read_file(url),
+                None => self.fetch_file(url),
+            },
+            "data" => fetch_data(url),
+            "about" => {
+                if url.path == "blank" || url.path.is_empty() {
+                    Ok(Response {
+                        url: url.clone(),
+                        status: 200,
+                        content_type: "text/html".into(),
+                        charset: Some("utf-8".into()),
+                        body: Vec::new(),
+                        headers: Vec::new(),
+                        status_text: None,
+                    })
+                } else {
+                    Err(FetchError::UnsupportedScheme(url.to_string()))
+                }
+            }
+            other => Err(FetchError::UnsupportedScheme(other.to_string())),
+        }
+    }
+
+    /// Perform an arbitrary request (GET/POST/...): redirects (303 and
+    /// 301/302 on POST become GET, as in browsers), cookies (SameSite
+    /// aware), referrer policy, HTTP cache, HTTP/2 when available.
+    pub fn request(&self, req: &Request) -> Result<Response, FetchError> {
+        if !req.url.is_http() {
+            return self.fetch(&req.url);
+        }
+        self.check_robots(req)?;
+        let Some(log) = self.log.clone() else { return self.request_inner(req) };
+        let id = log.begin(req);
+        let r = self.request_inner(req);
+        match &r {
+            Ok(resp) => log.finish(id, resp.status, &resp.content_type, Some(resp.body.len() as u64), Some(&resp.body)),
+            Err(e) => log.fail(id, &e.to_string()),
+        }
+        r
+    }
+
+    fn request_inner(&self, req: &Request) -> Result<Response, FetchError> {
+        let out = self.run_observed(req)?;
+        if req.mode.is_none() && req.dest == Destination::Image && orb_blocks_image(req, &out.url, &out.headers) {
+            return Err(FetchError::Other("Blocked by Opaque Response Blocking".into()));
+        }
+        let api = req.mode.is_some();
+        let (content_type, charset) = wire_content_type(&out.headers);
+        let body = if out.kind == ResponseType::Opaque || out.kind == ResponseType::OpaqueRedirect {
+            Vec::new()
+        } else {
+            read_limited(out.body, self.max_body)?
+        };
+        if !api && out.status >= 400 && body.is_empty() {
+            return Err(FetchError::Http(out.status));
+        }
+        // XHR and synchronous Fetch use this path; native navigation and
+        // downloads retain their historical text interpretation.
+        let headers = if api && req.mode != Some(RequestMode::Navigate) {
+            out.headers
+        } else {
+            native_response_headers(out.headers)
+        };
+        Ok(Response { url: out.url, status: out.status, content_type, charset, body, headers, status_text: out.reason })
+    }
+
+    /// Fetch-API request (`fetch()` / `XMLHttpRequest`): `req.mode`
+    /// (default `cors`) and `req.credentials` apply; cross-origin
+    /// requests need CORS approval (with a preflight for non-simple
+    /// requests), `no-cors` cross-origin responses are opaque, redirect
+    /// modes are honoured. Errors are network errors for scripts.
+    pub fn fetch_api(&self, req: &Request) -> Result<ApiResponse, FetchError> {
+        let mut req = req.clone();
+        if req.mode.is_none() {
+            req.mode = Some(RequestMode::Cors);
+            req.credentials = CredentialsMode::SameOrigin;
+        }
+        if !req.url.is_http() {
+            if req.url.scheme == "data" || req.url.scheme == "about" || req.url.scheme == "file" {
+                let r = self.fetch(&req.url)?;
+                return Ok(ApiResponse { url_list: vec![r.url.clone()], response: r, kind: ResponseType::Basic, redirected: false });
+            }
+            return Err(FetchError::UnsupportedScheme(req.url.scheme.clone()));
+        }
+        let Some(log) = self.log.clone() else { return self.fetch_api_inner(&req) };
+        let id = log.begin(&req);
+        let r = self.fetch_api_inner(&req);
+        match &r {
+            Ok(a) => log.finish(id, a.response.status, &a.response.content_type, Some(a.response.body.len() as u64), Some(&a.response.body)),
+            Err(e) => log.fail(id, &e.to_string()),
+        }
+        r
+    }
+
+    fn fetch_api_inner(&self, req: &Request) -> Result<ApiResponse, FetchError> {
+        let out = self.run_observed(req)?;
+        let (content_type, charset) = wire_content_type(&out.headers);
+        let opaque = matches!(out.kind, ResponseType::Opaque | ResponseType::OpaqueRedirect);
+        let body = if opaque { Vec::new() } else { read_limited(out.body, self.max_body)? };
+        let redirected = out.url_list.len() > 1;
+        Ok(ApiResponse {
+            response: Response { url: out.url, status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason },
+            kind: out.kind,
+            redirected,
+            url_list: out.url_list,
+        })
+    }
+
+    /// Start a request and return the response headers plus a streaming
+    /// body reader (for downloads of arbitrary size). Redirects, cookies
+    /// and the cache are handled like `request`.
+    pub fn request_stream(&self, req: &Request) -> Result<StreamedResponse, FetchError> {
+        if !req.url.is_http() {
+            let r = self.fetch(&req.url)?;
+            let len = r.body.len() as u64;
+            return Ok(StreamedResponse {
+                url: r.url,
+                status: r.status,
+                content_type: r.content_type,
+                charset: r.charset,
+                headers: r.headers,
+                content_length: Some(len),
+                reader: Box::new(std::io::Cursor::new(r.body)),
+                status_text: r.status_text,
+            });
+        }
+        self.check_robots(req)?;
+        let id = self.log.as_ref().map(|l| l.begin(req));
+        let out = match self.run_observed(req) {
+            Ok(o) => o,
+            Err(e) => {
+                if let (Some(l), Some(id)) = (&self.log, id) {
+                    l.fail(id, &e.to_string());
+                }
+                return Err(e);
+            }
+        };
+        let (content_type, charset) = wire_content_type(&out.headers);
+        if let (Some(l), Some(id)) = (&self.log, id) {
+            l.finish(id, out.status, &content_type, out.content_length, None);
+        }
+        Ok(StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason })
+    }
+
+    /// Stream a URL to a file, reporting progress as (bytes so far, total
+    /// if known). Returns the final response metadata (headers, no body).
+    /// Returns Err(FetchError::Other("cancelled")) when `progress` returns false.
+    pub fn download(&self, req: &Request, dest: &std::path::Path, mut progress: impl FnMut(u64, Option<u64>) -> bool) -> Result<Response, FetchError> {
+        if self.network_broker.is_some() {
+            return Err(FetchError::Other("downloads are performed by the browser process".into()));
+        }
+        if !req.url.is_http() {
+            let resp = self.fetch(&req.url)?;
+            std::fs::write(dest, &resp.body).map_err(|e| FetchError::Io(e.to_string()))?;
+            progress(resp.body.len() as u64, Some(resp.body.len() as u64));
+            return Ok(Response { body: Vec::new(), ..resp });
+        }
+        let mut req = req.clone();
+        req.cache = CacheMode::NoStore;
+        let stream = self.request_stream(&req)?;
+        if stream.status >= 400 {
+            return Err(FetchError::Http(stream.status));
+        }
+        let meta = Response {
+            url: stream.url.clone(),
+            status: stream.status,
+            content_type: stream.content_type.clone(),
+            charset: stream.charset.clone(),
+            body: Vec::new(),
+            headers: stream.headers.clone(),
+            status_text: stream.status_text.clone(),
+        };
+        stream.save_to(dest, &mut progress)?;
+        Ok(meta)
+    }
+
+    /// Build the request headers in Chrome's order. `origin_header` is the
+    /// `Origin` value to send, if any.
+    #[allow(clippy::too_many_arguments)]
+    fn build_headers(&self, req: &Request, redirect: &RedirectHeaders, site: Option<&'static str>, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>) -> Vec<(String, RequestHeaderValue)> {
+        let mut h: Vec<(String, RequestHeaderValue)> = Vec::with_capacity(20);
+        let mode = req.mode.map(|m| m.as_str()).unwrap_or(default_mode(req.dest));
+        if self.header_profile == HeaderProfile::Browser {
+            let brand = format!("\"Chromium\";v=\"{CHROME_MAJOR}\", \"RabbitHole\";v=\"{CHROME_MAJOR}\", \"Not_A Brand\";v=\"99\"");
+            h.push(("sec-ch-ua".into(), brand.into()));
+            h.push(("sec-ch-ua-mobile".into(), mobile_hint().into()));
+            h.push(("sec-ch-ua-platform".into(), platform_name().into()));
+        }
+        if req.dest.is_navigation() {
+            h.push(("Upgrade-Insecure-Requests".into(), "1".into()));
+        }
+        if let Some(o) = origin_header {
+            h.push(("Origin".into(), o.into()));
+        }
+        if let Some(body) = body {
+            let content_type = req.headers.iter().find(|(name, value)| {
+                name.eq_ignore_ascii_case("content-type") && crate::headers::valid_wire_header(name, value.as_bytes())
+            })
+                .map(|(_, value)| value.clone()).or_else(|| (!body.content_type.is_empty()).then(|| body.content_type.clone().into()));
+            if let Some(content_type) = content_type {
+                h.push(("Content-Type".into(), content_type));
+            }
+        }
+        h.push(("User-Agent".into(), self.user_agent.clone().into()));
+        h.push(("Accept".into(), default_accept(req.dest).into()));
+        // Fetch Metadata goes only to potentially trustworthy URLs.
+        if let Some(site) = site {
+            h.push(("Sec-Fetch-Site".into(), site.into()));
+            h.push(("Sec-Fetch-Mode".into(), mode.into()));
+            if req.dest == Destination::Document && mode == "navigate" {
+                h.push(("Sec-Fetch-User".into(), "?1".into()));
+            }
+            h.push(("Sec-Fetch-Dest".into(), dest_name(req.dest).into()));
+        }
+        if let Some(r) = referer {
+            h.push(("Referer".into(), r.into()));
+        }
+        h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
+        h.push(("Accept-Language".into(), self.accept_language.clone().into()));
+        if let Some(c) = cookie {
+            h.push(("Cookie".into(), c.into()));
+        }
+        // Fetcher-level then request-level headers override defaults.
+        let defaults = self.headers.iter().map(|(name, value)| (name, value.as_bytes()));
+        let supplied = req.headers.iter().map(|(name, value)| (name, value.as_bytes()));
+        for (k, v) in defaults.chain(supplied) {
+            if !redirect.keeps(k) {
+                continue;
+            }
+            if req.mode.is_some() && cors::is_forbidden_request_header(k) {
+                continue;
+            }
+            if !crate::headers::valid_wire_header(k, v) {
+                continue;
+            }
+            let value = RequestHeaderValue::from_bytes(v.to_vec());
+            match h.iter_mut().find(|(hk, _)| hk.eq_ignore_ascii_case(k)) {
+                Some(slot) => slot.1 = value,
+                None => h.push((k.clone(), value)),
+            }
+        }
+        h
+    }
+
+    /// One exchange with the HTTP cache in front of the network.
+    #[allow(clippy::too_many_arguments)]
+    fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool) -> Result<Hop, FetchError> {
+        let key = url.without_fragment().to_string();
+        let conditional = ["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range"].iter().any(|name| has_header(headers, name));
+        let mode = if fetch_cache_headers && mode == CacheMode::Default && conditional { CacheMode::NoStore } else { mode };
+        let cache = self.net.cache.clone().filter(|_| method == "GET" && !conditional && !has_header(headers, "range") && mode != CacheMode::NoStore);
+        let mut send_headers = headers.to_vec();
+        let mut stale: Option<Arc<CacheEntry>> = None;
+        if let Some(c) = &cache {
+            match c.lookup_request(&key, headers, mode) {
+                Lookup::Fresh(e) => {
+                    self.net.client.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    if debug_net() {
+                        eprintln!("[net] cache hit {key}");
+                    }
+                    return Ok(hop_from_entry(&e));
+                }
+                Lookup::StaleWhileRevalidate(e) if allow_swr => {
+                    self.net.client.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    self.revalidate_in_background(url, headers, priority);
+                    return Ok(hop_from_entry(&e));
+                }
+                Lookup::StaleWhileRevalidate(e) => {
+                    send_headers.extend(wire_validators(e.validators()));
+                    stale = Some(e);
+                }
+                Lookup::Revalidate(e, validators) => {
+                    send_headers.extend(wire_validators(validators));
+                    stale = Some(e);
+                }
+                Lookup::Miss => {
+                    if mode == CacheMode::OnlyIfCached {
+                        return Err(FetchError::Other("only-if-cached: not in cache".into()));
+                    }
+                    self.net.client.stats.cache_misses.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if fetch_cache_headers {
+            match mode {
+                CacheMode::NoCache if !has_header(&send_headers, "cache-control") => {
+                    send_headers.push(("cache-control".into(), "max-age=0".into()));
+                }
+                CacheMode::NoStore | CacheMode::Reload => {
+                    for name in ["pragma", "cache-control"] {
+                        if !has_header(&send_headers, name) {
+                            send_headers.push((name.into(), "no-cache".into()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let t_req = cache::now_secs();
+        let wire = WireRequest { method, url, headers: &send_headers, body: body.map(|b| b.data.as_slice()), priority, incremental };
+        let t0 = std::time::Instant::now();
+        let resp = if cancellable {
+            self.net.client.send_cancellable(&wire, self.timeout)?
+        } else {
+            self.net.client.send(&wire, self.timeout)?
+        };
+        let t_resp = cache::now_secs();
+        if debug_net() {
+            eprintln!("[net] {} {} {} -> {} in {:?}", resp.protocol, method, url, resp.status, t0.elapsed());
+        }
+        if let (Some(c), Some(entry), 304) = (&cache, &stale, resp.status) {
+            self.net.client.stats.cache_revalidated.fetch_add(1, Ordering::Relaxed);
+            let mut b = resp.body;
+            let _ = std::io::copy(&mut b, &mut std::io::sink());
+            let fresh = c.freshen_request(entry, &resp.headers, t_req, t_resp);
+            // The stored response never keeps Set-Cookie, but the 304
+            // itself may set cookies: they apply like any response's.
+            let mut hop = hop_from_entry(&fresh);
+            hop.headers.retain(|(k, _)| k != "set-cookie");
+            hop.headers.extend(resp.headers.iter().filter(|(k, _)| k == "set-cookie").cloned());
+            return Ok(hop);
+        }
+        // Unsafe methods invalidate stored responses for the URL.
+        if !matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE") && resp.status < 400 {
+            if let Some(c) = &self.net.cache {
+                c.invalidate(&key);
+                for h in ["location", "content-location"] {
+                    if let Some(u) = resp.headers.iter().find(|(k, _)| k == h).and_then(|(_, v)| url.join(native_response_value(v).trim())) {
+                        if u.origin() == url.origin() {
+                            c.invalidate(&u.without_fragment().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let encoded = !crate::coding::content_codings(&resp.headers).is_empty();
+        let content_length = if encoded { None } else { resp.headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.trim_matches([' ', '\t']).parse::<u64>().ok()) };
+        let h1_framing = resp.h1_framing.filter(|_| !encoded);
+        let decoded = if method == "HEAD" { resp.body } else { decode_content(&resp.headers, resp.body) };
+        let body: Box<dyn Read + Send> = match &cache {
+            Some(c) if cache::storable_request(method, resp.status, headers, &resp.headers) => Box::new(CacheTee {
+                inner: decoded,
+                buf: Some(Vec::new()),
+                cache: c.clone(),
+                key,
+                status: resp.status,
+                req_headers: headers.to_vec(),
+                resp_headers: resp.headers.clone(),
+                times: (t_req, t_resp),
+            }),
+            _ => decoded,
+        };
+        Ok(Hop { status: resp.status, reason: Some(resp.reason), headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort })
+    }
+
+    fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority) {
+        let key = url.without_fragment().to_string();
+        if !self.net.revalidating.lock().unwrap().insert(key.clone()) {
+            return;
+        }
+        let me = self.clone();
+        let url = url.clone();
+        let headers = headers.to_vec();
+        std::thread::spawn(move || {
+            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false, false, false) {
+                let _ = std::io::copy(&mut h.body, &mut std::io::sink());
+            }
+            me.net.revalidating.lock().unwrap().remove(&key);
+        });
+    }
+
+    /// CORS preflight for a non-simple cross-origin request.
+    fn preflight(
+        &self,
+        req: &Request,
+        method: &str,
+        url: &Url,
+        origin: &str,
+        unsafe_headers: &[String],
+        referer: Option<&str>,
+    ) -> Result<(), FetchError> {
+        let include_creds = req.credentials == CredentialsMode::Include;
+        if let Some(p) = self.net.preflight.get(origin, url, include_creds) {
+            if p.allows(method, unsafe_headers, include_creds).is_ok() {
+                return Ok(());
+            }
+        }
+        let mut h: Vec<(String, RequestHeaderValue)> = vec![
+            ("Accept".into(), "*/*".into()),
+            ("Access-Control-Request-Method".into(), method.into()),
+        ];
+        if !unsafe_headers.is_empty() {
+            h.push(("Access-Control-Request-Headers".into(), unsafe_headers.join(",").into()));
+        }
+        h.push(("Origin".into(), origin.into()));
+        h.push(("User-Agent".into(), self.user_agent.clone().into()));
+        if sends_fetch_metadata(url) {
+            h.push(("Sec-Fetch-Mode".into(), "cors".into()));
+            h.push(("Sec-Fetch-Site".into(), worse_site(req.navigation_redirect.as_ref().map(|context| context.site).unwrap_or("none"), fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), url)).into()));
+            h.push(("Sec-Fetch-Dest".into(), "empty".into()));
+        }
+        // Preflight shares the current hop's already-filtered referrer. Never
+        // reconstruct it from the original request after an earlier redirect.
+        if let Some(r) = referer {
+            h.push(("Referer".into(), r.into()));
+        }
+        h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
+        h.push(("Accept-Language".into(), self.accept_language.clone().into()));
+        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, false, false)?;
+        let _ = std::io::copy(&mut hop.body, &mut std::io::sink());
+        let r = cors::check_preflight(hop.status, &hop.headers, origin, include_creds, method, unsafe_headers).map_err(FetchError::Cors)?;
+        self.net.preflight.put(origin, url, include_creds, r);
+        Ok(())
+    }
+
+    /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
+    /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules.
+    fn run(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
+        if let Some(broker) = &self.network_broker {
+            let r = broker.run(req, cancellable, req.redirect_check.as_ref())?;
+            return Ok(Outcome {
+                url: r.url,
+                status: r.status,
+                reason: r.reason,
+                headers: r.headers,
+                body: r.body,
+                content_length: r.content_length,
+                h1_framing: None,
+                kind: r.kind,
+                url_list: r.url_list,
+                body_abort: if cancellable { r.abort.map(BodyAbort::new) } else { None },
+            });
+        }
+        if self.block_trackers && crate::blocker::should_block(req) {
+            self.blocked_requests.fetch_add(1, Ordering::Relaxed);
+            return Err(FetchError::Blocked(req.url.host.clone()));
+        }
+        let api = req.mode.is_some_and(|m| m != RequestMode::Navigate) && !cors_disabled();
+        let mode = req.mode.unwrap_or(RequestMode::Navigate);
+        let client_origin: Option<Url> = req.initiator.as_ref().or(req.referer.as_ref()).cloned().filter(|r| r.is_http());
+        let origin_str = client_origin.as_ref().map(|o| o.origin());
+        let priority = req.effective_priority();
+        let incremental = req.dest == Destination::Image || req.dest.is_navigation();
+        let mut method = if api { req.method.clone() } else { req.method.to_ascii_uppercase() };
+        let mut url = req.url.without_fragment();
+        let mut body = req.body.clone();
+        let mut policy = req.referrer_policy;
+        // Referrer state is destructive across redirects. Keep it separate
+        // from the original initiator used for Origin, Fetch Metadata and cookies.
+        let mut referrer_source = req.referer.clone();
+        let mut url_list = vec![url.clone()];
+        let mut tainting = ResponseType::Basic;
+        let mut tainted_origin = false;
+        let mut site = fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), &url);
+        if let Some(context) = &req.navigation_redirect { site = worse_site(context.site, site); }
+        let top_level = req.dest == Destination::Document && req.mode.is_none_or(|m| m == RequestMode::Navigate);
+        let mut cookie_ctx = CookieContext::new(req.initiator.as_ref().or(req.referer.as_ref()), &url, top_level, &method);
+        if let Some(context) = &req.navigation_redirect { cookie_ctx.same_site_chain &= context.same_site_chain; }
+        let mut author_headers: Vec<_> = req.headers.iter().filter(|(name, value)| {
+            crate::headers::valid_wire_header(name, value.as_bytes())
+                && !(req.mode.is_some() && cors::is_forbidden_request_header(name))
+        }).cloned().collect();
+        let mut redirect_headers = RedirectHeaders::default();
+        let secure_client = req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(|c| matches!(c.scheme.as_str(), "https" | "wss"));
+        for _hop in 0..20 {
+            if url.port.is_some_and(crate::url::is_bad_port) {
+                return Err(FetchError::Other("Restricted network port".into()));
+            }
+            if secure_client && req.dest != Destination::Document && !crate::cookies::is_secure_url(&url) {
+                mixed_content(&mut url, req.dest)?;
+                if let Some(last) = url_list.last_mut() {
+                    *last = url.clone();
+                }
+            }
+            let referer = referrer_source.as_ref().and_then(|r| cors::referrer_for(r, &url, policy));
+            referrer_source = referer.as_deref().and_then(Url::parse_absolute);
+            let same_origin = origin_str.as_ref().map(|o| *o == url.origin()).unwrap_or(true);
+            if api {
+                if tainting == ResponseType::Basic && same_origin && !tainted_origin {
+                    // basic
+                } else {
+                    match mode {
+                        RequestMode::SameOrigin => return Err(FetchError::Cors(format!("{url} is cross-origin and the request mode is same-origin"))),
+                        RequestMode::NoCors => {
+                            if req.redirect != RedirectMode::Follow {
+                                return Err(FetchError::Cors("no-cors requests must follow redirects".into()));
+                            }
+                            if !cors::is_simple_method(&method) {
+                                return Err(FetchError::Cors(format!("method {method} is not allowed in no-cors mode")));
+                            }
+                            tainting = ResponseType::Opaque;
+                        }
+                        _ => tainting = ResponseType::Cors,
+                    }
+                }
+            }
+            let include_creds = match (api, req.credentials) {
+                (false, _) => true,
+                (true, CredentialsMode::Include) => true,
+                (true, CredentialsMode::SameOrigin) => tainting == ResponseType::Basic,
+                (true, CredentialsMode::Omit) => false,
+            };
+            let origin_value = if tainted_origin { "null".to_string() } else { origin_str.clone().unwrap_or_else(|| "null".into()) };
+            if tainting == ResponseType::Cors {
+                let mut probe = author_headers.clone();
+                if let Some(b) = body.as_ref().filter(|b| !b.content_type.is_empty()) {
+                    probe.push(("content-type".into(), b.content_type.clone().into()));
+                }
+                let unsafe_headers = cors::unsafe_header_names(probe.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
+                if !cors::is_simple_method(&method) || !unsafe_headers.is_empty() {
+                    self.preflight(req, &method, &url, &origin_value, &unsafe_headers, referer.as_deref())?;
+                }
+            }
+            // Origin header: CORS requests, and unsafe methods.
+            let origin_header = if client_origin.is_none() {
+                None
+            } else if tainting == ResponseType::Cors {
+                Some(origin_value.clone())
+            } else if !matches!(method.as_str(), "GET" | "HEAD") && (api || req.dest.is_navigation() || req.dest == Destination::Empty) {
+                Some(if tainted_origin { "null".into() } else { cors::origin_for_unsafe_request(client_origin.as_ref().unwrap(), &url, policy) })
+            } else if !api && req.dest == Destination::Font && !same_origin {
+                // Fonts are CORS requests in browsers.
+                Some(origin_value.clone())
+            } else {
+                None
+            };
+            let cookie = if include_creds {
+                self.cookie_header(&url, &cookie_ctx)
+            } else {
+                None
+            };
+            let metadata_site = sends_fetch_metadata(&url).then_some(site);
+            let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie);
+            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some())?;
+            if include_creds {
+                if self.cookie_broker.is_some() || self.cookies.is_some() {
+                    let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| native_response_value(v).into_owned()).collect();
+                    if !set.is_empty() {
+                        self.store_cookies(&url, &cookie_ctx, &set);
+                    }
+                }
+            }
+            if tainting == ResponseType::Cors {
+                cors::cors_check(&hop.headers, &origin_value, req.credentials == CredentialsMode::Include).map_err(FetchError::Cors)?;
+            }
+            let is_redirect = matches!(hop.status, 301 | 302 | 303 | 307 | 308);
+            let location = hop.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| native_response_value(v).trim().to_string());
+            if let (true, Some(loc)) = (is_redirect, location) {
+                let redirect_mode = if !req.follow_redirects { RedirectMode::Manual } else { req.redirect };
+                match redirect_mode {
+                    RedirectMode::Error => return Err(FetchError::Other(format!("redirect to {loc} with redirect mode 'error'"))),
+                    RedirectMode::Manual => {
+                        let kind = if api { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
+                        let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
+                        let reason = if kind == ResponseType::OpaqueRedirect { Some(String::new()) } else { hop.reason };
+                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
+                    }
+                    RedirectMode::Follow => {}
+                }
+                if let Some(next) = url.join(&loc) {
+                    if next.is_http() {
+                        let cross_origin = next.origin() != url.origin();
+                        if api && (!next.username.is_empty() || !next.password.is_empty())
+                            && (tainting == ResponseType::Cors || mode == RequestMode::Cors && cross_origin)
+                        {
+                            return Err(FetchError::Cors("Redirect URL contains credentials".into()));
+                        }
+                        // Drain the redirect body so the connection is reused.
+                        let _ = read_limited(&mut hop.body, 256 * 1024);
+                        if hop.status == 303 && method != "GET" && method != "HEAD" || ((hop.status == 301 || hop.status == 302) && method == "POST") {
+                            method = "GET".into();
+                            body = None;
+                            redirect_headers.strip_body = true;
+                        }
+                        redirect_headers.strip_authorization |= cross_origin;
+                        if redirect_headers.strip_authorization || redirect_headers.strip_body {
+                            author_headers.retain(|(name, _)| redirect_headers.keeps(name));
+                        }
+                        if let Some(p) = ReferrerPolicy::from_headers(&hop.headers) {
+                            policy = p;
+                        }
+                        let next = next.without_fragment();
+                        if req.redirect_check.as_ref().is_some_and(|check| (check.0)(&next)) {
+                            return Err(FetchError::Other(format!("redirect to {next} blocked by Content Security Policy")));
+                        }
+                        // Fetch §4.4 (HTTP-redirect fetch): any request
+                        // redirected away from a cross-origin URL has a
+                        // tainted origin (`Origin: null` from then on).
+                        if cross_origin && !same_origin {
+                            tainted_origin = true;
+                        }
+                        site = worse_site(site, fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), &next));
+                        cookie_ctx.same_site_chain = cookie_ctx.same_site_chain && cookie_ctx.is_same_site(&next);
+                        cookie_ctx.safe_method = matches!(method.as_str(), "GET" | "HEAD");
+                        url = next;
+                        url_list.push(url.clone());
+                        continue;
+                    }
+                }
+                if api {
+                    return Err(FetchError::Other("Invalid HTTP redirect URL".into()));
+                }
+            }
+            // Fetch §4.1 (main fetch): script-like destinations refuse
+            // audio/*, image/*, video/* and text/csv responses.
+            if matches!(req.dest, Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet) && script_mime_blocked(&hop.headers) {
+                return Err(FetchError::Other(format!("{url}: MIME type not allowed for scripts")));
+            }
+            let (status, headers, body, kind) = match tainting {
+                ResponseType::Opaque => {
+                    let body: Box<dyn Read + Send> = if cancellable && hop.body_abort.is_some() {
+                        hop.body
+                    } else {
+                        Box::new(std::io::empty())
+                    };
+                    (0, Vec::new(), body, ResponseType::Opaque)
+                }
+                ResponseType::Cors => (hop.status, cors::filter_cors_headers(&hop.headers, req.credentials == CredentialsMode::Include), hop.body, ResponseType::Cors),
+                _ if api => (hop.status, cors::filter_basic_headers(&hop.headers), hop.body, ResponseType::Basic),
+                _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
+            };
+            let reason = if kind == ResponseType::Opaque { Some(String::new()) } else { hop.reason };
+            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
+        }
+        Err(FetchError::Other("too many redirects".into()))
+    }
+
+    /// Like `fetch_many`, for subresources of a page: browser headers for
+    /// `dest`, with `initiator` as referer/initiator.
+    /// The same URL listed several times (a font shared by several
+    /// `@font-face` rules, an image used twice…) is fetched once.
+    pub fn fetch_many_for(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>) -> Vec<Result<Response, FetchError>> {
+        self.fetch_many_with_policy(urls, parallelism, dest, initiator, &|_| ReferrerPolicy::default())
+    }
+
+    /// [`Fetcher::fetch_many_for`] with the referrer policy of each URL's
+    /// request (the document's, or its element's `referrerpolicy`).
+    pub fn fetch_many_with_policy(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>, policy: &dyn Fn(&Url) -> ReferrerPolicy) -> Vec<Result<Response, FetchError>> {
+        let mut unique: Vec<&Url> = Vec::with_capacity(urls.len());
+        let mut index: Vec<usize> = Vec::with_capacity(urls.len());
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for u in urls {
+            let i = *seen.entry(u.to_string()).or_insert_with(|| {
+                unique.push(u);
+                unique.len() - 1
+            });
+            index.push(i);
+        }
+        let reqs: Vec<Request> = unique
+            .iter()
+            .map(|u| {
+                let mut r = Request::get((*u).clone()).with_dest(dest).with_referrer_policy(policy(u));
+                r.referer = initiator.cloned();
+                r
+            })
+            .collect();
+        let results = self.request_many(&reqs, parallelism);
+        if unique.len() == urls.len() {
+            return results;
+        }
+        index.into_iter().map(|i| results[i].clone()).collect()
+    }
+
+    /// Perform several requests concurrently, preserving result order.
+    /// Requests are started by priority (document > CSS > scripts >
+    /// fonts > fetch > images); per-host connection limits and HTTP/2
+    /// multiplexing are handled by the connection pool, so `parallelism`
+    /// is only a lower bound on the number of workers.
+    pub fn request_many(&self, reqs: &[Request], parallelism: usize) -> Vec<Result<Response, FetchError>> {
+        if reqs.is_empty() {
+            return Vec::new();
+        }
+        let mut order: Vec<usize> = (0..reqs.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(reqs[i].effective_priority()), reqs[i].dest.rank()));
+        let workers = parallelism.max(1).max(reqs.len().min(24)).min(reqs.len());
+        let results: Mutex<Vec<Option<Result<Response, FetchError>>>> = Mutex::new((0..reqs.len()).map(|_| None).collect());
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let k = next.fetch_add(1, Ordering::SeqCst);
+                    if k >= order.len() {
+                        break;
+                    }
+                    let i = order[k];
+                    let r = self.request(&reqs[i]);
+                    results.lock().unwrap()[i] = Some(r);
+                });
+            }
+        });
+        results
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(FetchError::Other("not fetched".into()))))
+            .collect()
+    }
+
+    /// Start a request on a background thread; the result arrives on the
+    /// returned channel.
+    pub fn request_async(&self, req: Request) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(me.request(&req));
+        });
+        rx
+    }
+
+    /// Fetch-API request on a background thread.
+    pub fn fetch_api_async(&self, req: Request) -> std::sync::mpsc::Receiver<Result<ApiResponse, FetchError>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(me.fetch_api(&req));
+        });
+        rx
+    }
+
+    /// Expose HTTP(S) headers without waiting for the whole body.
+    pub fn fetch_api_stream_async(&self, mut req: Request) -> std::sync::mpsc::Receiver<Result<ApiStreamResponse, FetchError>> {
+        let (heads, result) = std::sync::mpsc::channel();
+        let fetcher = self.clone();
+        std::thread::spawn(move || {
+            if req.mode.is_none() {
+                req = req.with_mode(RequestMode::Cors, CredentialsMode::SameOrigin);
+            }
+            let log_id = fetcher.log.as_ref().map(|log| log.begin(&req));
+            let outcome = match fetcher.run_observed_with_cancel(&req, true) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
+                        log.fail(id, &error.to_string());
+                    }
+                    let _ = heads.send(Err(error));
+                    return;
+                }
+            };
+            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason } = outcome;
+            let (content_type, charset) = wire_content_type(&headers);
+            if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
+                log.finish(id, status, &content_type, content_length, None);
+            }
+            let has_body = req.method != "HEAD" && !matches!(status, 0 | 101 | 103 | 204 | 205 | 304);
+            let head = ApiResponse {
+                response: Response { url, status, content_type, charset, body: Vec::new(), headers, status_text: reason },
+                kind,
+                redirected: url_list.len() > 1,
+                url_list,
+            };
+            if kind == ResponseType::Opaque {
+                let state = Arc::new(BufferedBodyState::default());
+                let opaque_transport = body_abort.map(|abort| ApiBodyStream {
+                    source: ApiBodySource::Buffered(BufferedBodyReader { state: state.clone(), abort: Some(abort) }),
+                });
+                let draining = opaque_transport.is_some();
+                if heads.send(Ok(ApiStreamResponse { head, body: None, opaque_transport })).is_ok() && draining {
+                    // Finish the network transfer under the normal size and
+                    // socket limits without exposing its bytes or errors.
+                    let limit = (fetcher.max_body as u64).saturating_add(1);
+                    let _ = std::io::copy(&mut body.take(limit), &mut std::io::sink());
+                    state.body.lock().unwrap().finish(Ok(()));
+                }
+                return;
+            }
+            if has_body && content_length.is_none_or(|length| length <= crate::netlog::MAX_KEPT_BODY as u64) {
+                if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
+                    body = log.retain_stream(id, body);
+                }
+            }
+            let lookahead = match (has_body, h1_framing) {
+                (true, Some(Framing::Length(length))) => usize::try_from(length).ok()
+                    .filter(|&length| (1..=FETCH_BODY_CHUNK_BYTES.min(fetcher.max_body)).contains(&length))
+                    .map(|length| (length, length)),
+                (true, Some(Framing::Close)) => {
+                    let capacity = FETCH_BODY_CHUNK_BYTES.min(fetcher.max_body.saturating_add(1));
+                    Some((capacity, fetcher.max_body))
+                }
+                _ => None,
+            };
+            if let Some((capacity, limit)) = lookahead {
+                let state = Arc::new(BufferedBodyState::default());
+                let reader = BufferedBodyReader { state: state.clone(), abort: body_abort };
+                let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader) };
+                if heads.send(Ok(ApiStreamResponse { head, body: Some(stream), opaque_transport: None })).is_ok() {
+                    pump_buffered_body(body, state, capacity, limit);
+                }
+                return;
+            }
+            let (commands, reads) = mpsc::channel::<BodyReply>();
+            let source = ApiBodySource::Demand { commands, abort: body_abort };
+            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { source }), opaque_transport: None })).is_err() || !has_body {
+                return;
+            }
+            let mut remaining = fetcher.max_body;
+            while let Ok(reply) = reads.recv() {
+                let mut chunk = vec![0; remaining.saturating_add(1).min(FETCH_BODY_CHUNK_BYTES)];
+                let data = match body.read(&mut chunk) {
+                    Ok(len) if len <= remaining => {
+                        remaining -= len;
+                        chunk.truncate(len);
+                        Ok(chunk)
+                    }
+                    Ok(_) => Err(FetchError::TooLarge),
+                    Err(error) => Err(FetchError::Io(error.to_string())),
+                };
+                let end = data.as_ref().map_or(true, Vec::is_empty);
+                if reply.send(data).is_err() || end {
+                    break;
+                }
+            }
+        });
+        result
+    }
+
+    pub fn fetch_many(&self, urls: &[Url], parallelism: usize) -> Vec<Result<Response, FetchError>> {
+        let parallelism = parallelism.max(1).min(urls.len().max(1));
+        let results: Mutex<Vec<Option<Result<Response, FetchError>>>> = Mutex::new((0..urls.len()).map(|_| None).collect());
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..parallelism {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= urls.len() {
+                        break;
+                    }
+                    let r = self.fetch(&urls[i]);
+                    results.lock().unwrap()[i] = Some(r);
+                });
+            }
+        });
+        results
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(FetchError::Other("not fetched".into()))))
+            .collect()
+    }
+}
+
+/// Opaque Response Blocking for cross-origin no-cors images: MIME types
+/// that are never sniffed, and HTML, JSON or (non-SVG) XML with
+/// `X-Content-Type-Options: nosniff`, are never image data.
+fn orb_blocks_image(req: &Request, url: &Url, headers: &[(String, String)]) -> bool {
+    let Some(client) = req.initiator.as_ref().or(req.referer.as_ref()) else { return false };
+    if client.origin() == url.origin() {
+        return false;
+    }
+    let mime = crate::mime::from_content_type_headers(headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
+    let essence = mime.split(';').next().unwrap_or("");
+    const NEVER_SNIFFED: &[&str] = &["application/dash+xml", "application/gzip", "application/msexcel", "application/mspowerpoint", "application/msword",
+        "application/msword-template", "application/pdf", "application/vnd.apple.mpegurl", "application/vnd.ces-quickpoint", "application/vnd.ces-quicksheet",
+        "application/vnd.ces-quickword", "application/vnd.ms-excel", "application/vnd.ms-excel.sheet.macroenabled.12", "application/vnd.ms-powerpoint",
+        "application/vnd.ms-powerpoint.presentation.macroenabled.12", "application/vnd.ms-word", "application/vnd.ms-word.document.12",
+        "application/vnd.ms-word.document.macroenabled.12", "application/vnd.msword",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation", "application/vnd.openxmlformats-officedocument.presentationml.template",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        "application/vnd.presentation-openxml", "application/vnd.presentation-openxmlm", "application/vnd.spreadsheet-openxml",
+        "application/vnd.wordprocessing-openxml", "application/x-gzip", "application/x-protobuf", "application/x-protobuffer", "application/zip",
+        "audio/mpegurl", "multipart/byteranges", "multipart/signed", "text/event-stream", "text/csv", "text/vtt"];
+    if NEVER_SNIFFED.contains(&essence) {
+        return true;
+    }
+    let nosniff = headers.iter().find(|(k, _)| k == "x-content-type-options")
+        .is_some_and(|(_, v)| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("nosniff"));
+    let html_json_xml = essence == "text/html" || essence == "application/json" || essence == "text/json" || essence.ends_with("+json")
+        || ((essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml")) && essence != "image/svg+xml");
+    nosniff && html_json_xml
+}
+
+fn wire_content_type(headers: &[(String, String)]) -> (String, Option<String>) {
+    let mut values = headers.iter().filter(|(name, _)| name == "content-type").map(|(_, value)| value.as_str()).peekable();
+    let Some(&first) = values.peek() else { return parse_content_type("") };
+    // Fetch's "extract a MIME type" over every Content-Type value (the
+    // last valid type wins; a charset carries over within one essence).
+    // Without a valid type, the first value is read leniently as before.
+    let extracted = crate::mime::from_content_type_headers(values);
+    if extracted.is_empty() {
+        return parse_content_type(&native_response_value(first));
+    }
+    parse_content_type(&native_response_value(&extracted))
+}
+
+fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (String, RequestHeaderValue)> {
+    headers.into_iter().filter_map(|(name, value)| {
+        RequestHeaderValue::from_byte_string(&value).map(|value| (name, value))
+    })
+}
+
+fn hop_from_entry(e: &CacheEntry) -> Hop {
+    let len = e.body.len() as u64;
+    Hop { status: e.status, reason: None, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None }
+}
+
+/// `AsRef<[u8]>` over shared bytes (cache bodies are not copied).
+struct ArcBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for ArcBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn default_mode(dest: Destination) -> &'static str {
+    match dest {
+        Destination::Document | Destination::Frame | Destination::IFrame => "navigate",
+        Destination::Image | Destination::Style | Destination::Script | Destination::Audio | Destination::Video => "no-cors",
+        Destination::Worker | Destination::SharedWorker => "same-origin",
+        Destination::Font | Destination::Empty | Destination::AudioWorklet | Destination::PaintWorklet => "cors",
+    }
+}
+
+fn default_accept(dest: Destination) -> &'static str {
+    match dest {
+        Destination::Document | Destination::Frame | Destination::IFrame => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        Destination::Style => "text/css,*/*;q=0.1",
+        Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet | Destination::Font | Destination::Empty => "*/*",
+        Destination::Audio | Destination::Video => "*/*",
+    }
+}
+
+fn dest_name(dest: Destination) -> &'static str {
+    if dest == Destination::Empty { "empty" } else { dest.as_str() }
+}
+
+
+impl Fetcher {
+    /// The browser side of [`NetworkBroker::run`]: the real redirect loop,
+    /// with the outcome as plain data.
+    pub(crate) fn run_for_broker(&self, req: &Request, cancellable: bool) -> Result<BrokeredResponse, FetchError> {
+        let o = self.run(req, cancellable)?;
+        Ok(BrokeredResponse {
+            url: o.url,
+            status: o.status,
+            reason: o.reason,
+            headers: o.headers,
+            content_length: o.content_length,
+            kind: o.kind,
+            url_list: o.url_list,
+            body: o.body,
+            abort: o.body_abort.map(|a| Box::new(move || a.cancel()) as crate::broker::AbortHandle),
+        })
+    }
+
+    /// The browser side of [`NetworkBroker::read_file`].
+    pub(crate) fn read_file_local(&self, url: &Url) -> Result<Response, FetchError> {
+        self.fetch_file(url)
+    }
+
+    fn fetch_file(&self, url: &Url) -> Result<Response, FetchError> {
+        let path = url.file_path().ok_or_else(|| FetchError::Other("invalid file URL".into()))?;
+        let meta = std::fs::metadata(&path).map_err(|e| FetchError::Io(format!("{}: {e}", path.display())))?;
+        if meta.is_dir() {
+            let mut entries: Vec<(String, bool)> = std::fs::read_dir(&path)
+                .map_err(|e| FetchError::Io(e.to_string()))?
+                .filter_map(|e| e.ok())
+                .map(|e| {
+                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    (e.file_name().to_string_lossy().into_owned(), is_dir)
+                })
+                .collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+            let base = if url.path.ends_with('/') { url.path.clone() } else { format!("{}/", url.path) };
+            let mut html = format!(
+                "<!doctype html><html><head><meta charset=utf-8><title>Index of {0}</title></head><body><h1>Index of {0}</h1><ul>",
+                html_escape(&percent_decode(&url.path))
+            );
+            if path.parent().is_some() && url.path != "/" {
+                html.push_str("<li><a href=\"../\">../</a></li>");
+            }
+            for (name, is_dir) in entries {
+                let suffix = if is_dir { "/" } else { "" };
+                let href = format!("{}{}{}", base, percent_encode_component(&name), suffix);
+                html.push_str(&format!(
+                    "<li><a href=\"{}\">{}{}</a></li>",
+                    html_escape(&href),
+                    html_escape(&name),
+                    suffix
+                ));
+            }
+            html.push_str("</ul></body></html>");
+            return Ok(Response {
+                url: url.clone(),
+                status: 200,
+                content_type: "text/html".into(),
+                charset: Some("utf-8".into()),
+                body: html.into_bytes(),
+                headers: Vec::new(),
+                status_text: None,
+            });
+        }
+        if meta.len() as usize > self.max_body {
+            return Err(FetchError::TooLarge);
+        }
+        let body = std::fs::read(&path).map_err(|e| FetchError::Io(format!("{}: {e}", path.display())))?;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        Ok(Response {
+            url: url.clone(),
+            status: 200,
+            content_type: mime_for_extension(ext).into(),
+            charset: None,
+            body,
+            headers: Vec::new(),
+            status_text: None,
+        })
+    }
+}
+
+/// Fallback ad and tracker domains, used only while the filter-list engine
+/// (`rabbithole_adblock`, see `blocker`) is still being built on its
+/// background thread at startup.
+const TRACKER_DOMAINS: &[&str] = &[
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com", "googletagmanager.com",
+    "googletagservices.com", "adservice.google.com", "pagead2.googlesyndication.com", "amazon-adsystem.com", "adsrvr.org",
+    "criteo.com", "criteo.net", "taboola.com", "outbrain.com", "scorecardresearch.com", "quantserve.com", "quantcount.com",
+    "hotjar.com", "hotjar.io", "facebook.net", "connect.facebook.net", "fuseplatform.net", "publift.com", "adnxs.com",
+    "rubiconproject.com", "pubmatic.com", "openx.net", "casalemedia.com", "indexww.com", "smartadserver.com", "teads.tv",
+    "yieldmo.com", "sharethrough.com", "33across.com", "moatads.com", "adsafeprotected.com", "doubleverify.com",
+    "chartbeat.com", "chartbeat.net", "newrelic.com", "nr-data.net", "segment.io", "segment.com", "mixpanel.com",
+    "cloudflareinsights.com", "clarity.ms", "bat.bing.com", "ads-twitter.com", "analytics.tiktok.com", "snap.licdn.com",
+    "adform.net", "bidswitch.net", "media.net", "imasdk.googleapis.com", "securepubads.g.doubleclick.net", "seedtag.com",
+    "richaudience.com", "permutive.com", "permutive.app", "lijit.com", "sovrn.com", "gumgum.com", "id5-sync.com",
+];
+
+/// Is `host` a known ad/tracker domain (or a subdomain of one)?
+pub fn is_tracker_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    TRACKER_DOMAINS.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// Chrome major version we present as.
+pub const CHROME_MAJOR: u32 = 142;
+
+/// RabbitHole's User-Agent: Chrome's for the current OS (the reduced form
+/// Chrome sends, with `Mobile` on Android) followed by a `RabbitHole/`
+/// token, as Chromium-based browsers such as Edge add their own.
+pub fn default_user_agent() -> &'static str {
+    if cfg!(target_os = "android") {
+        concat!("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Mobile Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
+    } else if cfg!(target_os = "windows") {
+        concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
+    } else if cfg!(target_os = "macos") {
+        concat!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
+    } else {
+        concat!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
+    }
+}
+
+/// `Sec-CH-UA-Mobile`.
+fn mobile_hint() -> &'static str {
+    if cfg!(target_os = "android") { "?1" } else { "?0" }
+}
+
+fn platform_name() -> &'static str {
+    if cfg!(target_os = "android") {
+        "\"Android\""
+    } else if cfg!(target_os = "windows") {
+        "\"Windows\""
+    } else if cfg!(target_os = "macos") {
+        "\"macOS\""
+    } else {
+        "\"Linux\""
+    }
+}
+
+/// Mixed Content §4: a request from a secure context to an insecure URL is
+/// upgraded to `https` for images, audio and video ("upgradeable"
+/// content) and blocked otherwise. Top-level navigations are not mixed
+/// content.
+fn mixed_content(url: &mut Url, dest: Destination) -> Result<(), FetchError> {
+    if url.scheme == "http" && matches!(dest, Destination::Image | Destination::Audio | Destination::Video) {
+        url.scheme = "https".into();
+        if url.port == Some(80) {
+            url.port = None;
+        }
+        return Ok(());
+    }
+    Err(FetchError::Other(format!("Mixed Content: insecure request to {url} blocked")))
+}
+
+/// Should a response with `headers` be blocked for a script-like
+/// destination because of its MIME type (Fetch §2.10)?
+fn script_mime_blocked(headers: &[(String, String)]) -> bool {
+    let mime = crate::mime::from_content_type_headers(headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str()));
+    let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    essence.starts_with("audio/") || essence.starts_with("image/") || essence.starts_with("video/") || essence == "text/csv"
+}
+
+/// Fetch Metadata headers are sent only to potentially trustworthy URLs
+/// (Fetch Metadata §5.1: `https`, `wss`, loopback hosts).
+fn sends_fetch_metadata(url: &Url) -> bool {
+    crate::cookies::is_secure_url(url)
+}
+
+/// `Sec-Fetch-Site` for a request to `url` initiated from `initiator`.
+pub(crate) fn fetch_site(initiator: Option<&Url>, url: &Url) -> &'static str {
+    match initiator {
+        None => "none",
+        Some(i) if !i.is_http() => "none",
+        Some(i) if i.origin() == url.origin() => "same-origin",
+        Some(i) if i.scheme == url.scheme && site_of(&i.host) == site_of(&url.host) => "same-site",
+        Some(_) => "cross-site",
+    }
+}
+
+/// The headers Chrome sends for a request of `dest` to `url`.
+pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Option<&Url>, accept_language: &str) -> Vec<(String, String)> {
+    let mut h: Vec<(String, String)> = Vec::with_capacity(12);
+    let mut push = |k: &str, v: &str| h.push((k.to_string(), v.to_string()));
+    let brand = format!("\"Chromium\";v=\"{CHROME_MAJOR}\", \"RabbitHole\";v=\"{CHROME_MAJOR}\", \"Not_A Brand\";v=\"99\"");
+    push("sec-ch-ua", &brand);
+    push("sec-ch-ua-mobile", mobile_hint());
+    push("sec-ch-ua-platform", platform_name());
+    let accept = default_accept(dest);
+    let mode = default_mode(dest);
+    if dest.is_navigation() {
+        push("Upgrade-Insecure-Requests", "1");
+    }
+    push("Accept", accept);
+    let site = fetch_site(initiator, url);
+    if sends_fetch_metadata(url) {
+        push("Sec-Fetch-Site", site);
+        push("Sec-Fetch-Mode", mode);
+        if dest == Destination::Document {
+            push("Sec-Fetch-User", "?1");
+        }
+        push("Sec-Fetch-Dest", dest_name(dest));
+    }
+    if mode == "cors" && (site != "same-origin" || method != "GET") {
+        if let Some(i) = initiator.filter(|i| i.is_http()) {
+            push("Origin", &i.origin());
+        }
+    }
+    push("Accept-Encoding", "gzip, deflate, br, zstd");
+    push("Accept-Language", accept_language);
+    h
+}
+
+fn fetch_data(url: &Url) -> Result<Response, FetchError> {
+    // Fetch §4.2.1, the data: URL processor, on the URL without its fragment.
+    let mut input = url.path.clone();
+    if let Some(q) = &url.query {
+        input.push('?');
+        input.push_str(q);
+    }
+    let (mime, data) = input.split_once(',').ok_or_else(|| FetchError::Other("malformed data: URL".into()))?;
+    let mut mime = mime.trim_matches(|c: char| c.is_ascii_whitespace()).to_string();
+    let mut body = percent_decode_bytes(data);
+    if let Some(rest) = strip_base64_suffix(&mime) {
+        let text: String = body.iter().map(|&b| b as char).collect();
+        body = forgiving_base64_decode(&text).ok_or_else(|| FetchError::Other("invalid base64 in data: URL".into()))?;
+        mime = rest.to_string();
+    }
+    if mime.starts_with(';') {
+        mime.insert_str(0, "text/plain");
+    }
+    let header = crate::mime::parse_and_serialize(&mime).unwrap_or_else(|| "text/plain;charset=US-ASCII".into());
+    let essence = header.split(';').next().unwrap_or("").to_string();
+    let charset = crate::mime::charset(&header);
+    Ok(Response { url: url.clone(), status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None })
+}
+
+/// `mime` without a final `;` + spaces + `base64` (ASCII case-insensitive),
+/// when it has one.
+fn strip_base64_suffix(mime: &str) -> Option<&str> {
+    let n = mime.len();
+    if n < 6 || !mime.is_char_boundary(n - 6) || !mime[n - 6..].eq_ignore_ascii_case("base64") {
+        return None;
+    }
+    mime[..n - 6].trim_end_matches(' ').strip_suffix(';')
+}
+
+/// Forgiving-base64 decode (Infra §4.6): ASCII whitespace is ignored, up
+/// to two `=` of padding when the length is a multiple of four, and any
+/// other character or a length of 1 modulo 4 is a failure.
+pub fn forgiving_base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut data: Vec<u8> = input.bytes().filter(|b| !matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')).collect();
+    if data.len() % 4 == 0 {
+        for _ in 0..2 {
+            if data.last() == Some(&b'=') {
+                data.pop();
+            }
+        }
+    }
+    if data.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in data {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Percent-decode to raw bytes (no UTF-8 validation).
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn fetch(url: &Url) -> Result<Response, FetchError> {
+    Fetcher::default().fetch(url)
+}
+
+pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, FetchError>> {
+    Fetcher::default().fetch_many(urls, parallelism)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_body_lookahead_waits_for_buffer_space() {
+        struct ObservedBody {
+            source: std::io::Cursor<&'static [u8]>,
+            reads: mpsc::Sender<usize>,
+        }
+
+        impl Read for ObservedBody {
+            fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.source.read(data)?;
+                let _ = self.reads.send(count);
+                Ok(count)
+            }
+        }
+
+        let (reads, observed) = mpsc::channel();
+        let body = ObservedBody { source: std::io::Cursor::new(b"abcdefgh"), reads };
+        let state = Arc::new(BufferedBodyState::default());
+        let reader = BufferedBodyReader { state: state.clone(), abort: None };
+        let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader) };
+        let pump = std::thread::spawn(move || pump_buffered_body(Box::new(body), state, 4, 16));
+        let deadline = Duration::from_secs(2);
+
+        for expected in [b"abcd", b"efgh"] {
+            assert_eq!(observed.recv_timeout(deadline).unwrap(), expected.len());
+            assert_eq!(observed.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout));
+            let actual = stream.read().recv_timeout(deadline).unwrap().unwrap();
+            assert_eq!(actual, expected.as_slice());
+        }
+        assert_eq!(observed.recv_timeout(deadline).unwrap(), 0);
+        assert!(stream.read().recv_timeout(deadline).unwrap().unwrap().is_empty());
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn response_header_octets_survive_http1_and_cached_api_views() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse_absolute(&format!("http://{}/response-headers", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            loop {
+                let mut line = Vec::new();
+                assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+                if line.as_slice() == b"\r\n" {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: max-age=600\r\nConnection: close\r\nX-Raw: x\x80x\r\nX-Utf8: x\xc3\xa9x\r\n\r\n").unwrap();
+        });
+        let fetcher = Fetcher::isolated();
+        let request = Request::get(url);
+        let native = fetcher.request(&request).unwrap();
+        server.join().unwrap();
+        assert_eq!(native.header("x-raw"), Some("x\u{fffd}x"));
+        assert_eq!(native.header("x-utf8"), Some("xéx"));
+
+        let xhr = fetcher.request(&request.clone().with_mode(RequestMode::Cors, CredentialsMode::SameOrigin)).unwrap();
+        let fetch = fetcher.fetch_api(&request).unwrap();
+        let streamed = fetcher.fetch_api_stream_async(request).recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        for response in [&xhr, &fetch.response, &streamed.head.response] {
+            assert_eq!(response.header("x-raw"), Some("x\u{80}x"));
+            assert_eq!(response.header("x-utf8"), Some("x\u{c3}\u{a9}x"));
+        }
+    }
+
+    #[test]
+    fn request_header_octets_survive_http1_serialization() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse_absolute(&format!("http://{}/headers", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut lines = Vec::new();
+            loop {
+                let mut line = Vec::new();
+                assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+                if line.as_slice() == b"\r\n" {
+                    break;
+                }
+                lines.push(line);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            lines
+        });
+        let value = RequestHeaderValue::from_byte_string("caf\u{c3}\u{a9}").unwrap();
+        let request = Request::get(url).with_header("X-Native", "café")
+            .with_header_bytes("Last-Event-ID", value.as_bytes().to_vec())
+            .with_header_bytes("X-Raw", vec![0xe9])
+            .with_header_bytes("X-Invalid", vec![b'a', 0, b'b']);
+        Fetcher::default().request(&request).unwrap();
+        let lines = server.join().unwrap();
+        assert!(lines.iter().any(|line| line.as_slice() == b"X-Native: caf\xc3\xa9\r\n"));
+        assert!(lines.iter().any(|line| line.as_slice() == b"Last-Event-ID: caf\xc3\xa9\r\n"));
+        assert!(lines.iter().any(|line| line.as_slice() == b"X-Raw: \xe9\r\n"));
+        assert!(!lines.iter().any(|line| line.starts_with(b"X-Invalid:")));
+    }
+
+    #[test]
+    fn bodyless_http_headers_are_retained_until_a_redirect_rewrites_the_method() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut observed = Vec::new();
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 303 See Other\r\nLocation: /after\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let (request, length) = {
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut request = String::new();
+                    let mut length: usize = 0;
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        let line = line.to_ascii_lowercase();
+                        if let Some(value) = line.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
+                        request.push_str(&line);
+                    }
+                    reader.read_exact(&mut vec![0; length]).unwrap();
+                    (request, length)
+                };
+                observed.push((request, length));
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+            observed
+        });
+        let client = Fetcher::default();
+        let url = |path| Url::parse_absolute(&format!("{origin}{path}")).unwrap();
+        let get = Request::get(url("/bodyless")).with_header("content-type", "text/plain");
+        client.fetch_api(&get).unwrap();
+        let post = Request::post(url("/redirect"), Body { content_type: "text/plain".into(), data: b"one".to_vec() })
+            .with_header("content-language", "en");
+        let reply = client.fetch_api(&post).unwrap();
+        assert!(reply.redirected);
+        assert_eq!(reply.response.url.path, "/after");
+
+        let requests = server.join().unwrap();
+        assert!(requests[0].0.starts_with("get /bodyless "));
+        assert!(requests[0].0.contains("content-type: text/plain\r\n"));
+        assert!(requests[1].0.starts_with("post /redirect "));
+        assert!(requests[1].0.contains("content-language: en\r\n"));
+        assert_eq!(requests[1].1, 3);
+        assert!(requests[2].0.starts_with("get /after "));
+        assert!(!requests[2].0.contains("content-type:"));
+        assert!(!requests[2].0.contains("content-language:"));
+    }
+
+    #[test]
+    fn api_fetch_stream_delivers_headers_and_chunks_before_eof() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc::channel;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (allow_chunk, wait_for_chunk) = channel();
+        let deadline = Duration::from_secs(5);
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(deadline)).unwrap();
+            {
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\n").unwrap();
+            wait_for_chunk.recv_timeout(deadline).unwrap();
+            socket.write_all(b"abcd").unwrap();
+            // The client must release the transport upon cancel, while the
+            // server is still holding the second half of the response.
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        });
+        let url = Url::parse_absolute(&format!("http://{addr}/body")).unwrap();
+        let started = Fetcher::default().fetch_api_stream_async(Request::get(url));
+        let stream = started.recv_timeout(deadline).unwrap().unwrap();
+        assert_eq!(stream.head.response.status, 200);
+        let body = stream.body.unwrap();
+        let chunk = body.read();
+        assert!(matches!(chunk.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        allow_chunk.send(()).unwrap();
+        assert_eq!(chunk.recv_timeout(deadline).unwrap().unwrap(), b"abcd");
+        let pending = body.read();
+        body.cancel();
+        assert!(pending.recv_timeout(deadline).unwrap().is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn multipart_preserves_entry_order_and_file_bytes() {
+        let body = Body::multipart_entries([
+            ("a\nb", MultipartValue::Text("first\rline\n")),
+            ("upload", MultipartValue::File { filename: "x\n\"y", mime: "", bytes: b"\x00\n\xff" }),
+            ("a\nb", MultipartValue::Text("last")),
+        ]);
+        let boundary = body.content_type.split_once("boundary=").unwrap().1;
+        let mut expected = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"a%0D%0Ab\"\r\n\r\nfirst\r\nline\r\n\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"x%0A%22y\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
+        expected.extend_from_slice(b"\x00\n\xff");
+        expected.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"a%0D%0Ab\"\r\n\r\nlast\r\n--{boundary}--\r\n").as_bytes());
+        assert_eq!(body.data, expected);
+    }
+
+
+    #[test]
+    fn base64() {
+        assert_eq!(base64_decode("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(base64_decode("SGVsbG8").unwrap(), b"Hello");
+        assert_eq!(base64_decode("SGVs\nbG8gd29y bGQ=").unwrap(), b"Hello world");
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert_eq!(base64_decode("_-8").unwrap(), base64_decode("/+8").unwrap());
+        assert!(base64_decode("SGV*").is_none());
+    }
+
+    #[test]
+    fn content_type_parsing() {
+        assert_eq!(
+            parse_content_type("Text/HTML; Charset=\"UTF-8\""),
+            ("text/html".to_string(), Some("utf-8".to_string()))
+        );
+        assert_eq!(parse_content_type("image/png"), ("image/png".to_string(), None));
+        assert_eq!(parse_content_type(""), (String::new(), None));
+        // MIME Sniffing parameter parsing: quoted strings and invalid names.
+        assert_eq!(parse_content_type("text/html;charset='gbk'").1.as_deref(), Some("'gbk'"));
+        assert_eq!(parse_content_type("text/html;charset=\"\\g\\b\\k\"").1.as_deref(), Some("gbk"));
+        assert_eq!(parse_content_type("text/html;charset=\"gbk\"x").1.as_deref(), Some("gbk"));
+        assert_eq!(parse_content_type("text/html;\x0bcharset=gbk").1, None);
+        assert_eq!(parse_content_type("text/html;charset= \"\x7f;charset=GBK").1.as_deref(), Some("gbk"));
+    }
+
+    #[test]
+    fn orb_blocks_cross_origin_non_image_types() {
+        let page = Url::parse_absolute("http://a.test/page").unwrap();
+        let other = Url::parse_absolute("http://b.test/img").unwrap();
+        let req = Request::get(other.clone()).with_dest(Destination::Image).with_referer(page.clone());
+        let h = |ct: &str, nosniff: bool| {
+            let mut h = vec![("content-type".to_string(), ct.to_string())];
+            if nosniff { h.push(("x-content-type-options".into(), "nosniff".into())); }
+            h
+        };
+        assert!(orb_blocks_image(&req, &other, &h("application/pdf", false)));
+        assert!(orb_blocks_image(&req, &other, &h("text/html", true)));
+        assert!(!orb_blocks_image(&req, &other, &h("text/html", false)), "sniffed");
+        assert!(!orb_blocks_image(&req, &other, &h("image/svg+xml", true)));
+        assert!(!orb_blocks_image(&req, &page, &h("application/pdf", true)), "same origin");
+    }
+
+    #[test]
+    fn data_urls() {
+        let u = Url::parse_absolute("data:text/html;charset=utf-8;base64,PGI+aGk8L2I+").unwrap();
+        let r = fetch(&u).unwrap();
+        assert_eq!(r.content_type, "text/html");
+        assert_eq!(r.charset.as_deref(), Some("utf-8"));
+        assert_eq!(r.body, b"<b>hi</b>");
+        assert_eq!(r.headers, vec![("content-type".to_string(), "text/html;charset=utf-8".to_string())]);
+
+        let u = Url::parse_absolute("data:,Hello%2C%20World%21").unwrap();
+        let r = fetch(&u).unwrap();
+        assert_eq!(r.content_type, "text/plain");
+        assert_eq!(r.charset.as_deref(), Some("US-ASCII"));
+        assert_eq!(r.body, b"Hello, World!");
+        assert_eq!(r.headers[0].1, "text/plain;charset=US-ASCII");
+
+        // Invalid types fall back to text/plain;charset=US-ASCII; the
+        // base64 marker may be followed by spaces only before it.
+        let r = fetch(&Url::parse_absolute("data:/,x").unwrap()).unwrap();
+        assert_eq!(r.headers[0].1, "text/plain;charset=US-ASCII");
+        let r = fetch(&Url::parse_absolute("data:text/plain;  BASE64,WA").unwrap()).unwrap();
+        assert_eq!((r.body.as_slice(), r.headers[0].1.as_str()), (b"X".as_slice(), "text/plain"));
+        let r = fetch(&Url::parse_absolute("data:;charset=x;base64,WA==").unwrap()).unwrap();
+        assert_eq!((r.body.as_slice(), r.headers[0].1.as_str()), (b"X".as_slice(), "text/plain;charset=x"));
+        assert!(fetch(&Url::parse_absolute("data:;base64,WA=").unwrap()).is_err());
+        assert!(fetch(&Url::parse_absolute("data:;base64,W-==").unwrap()).is_err());
+        assert_eq!(fetch(&Url::parse_absolute("data:,a?b").unwrap()).unwrap().body, b"a?b");
+
+        let u = Url::parse_absolute("data:text/plain,a b").unwrap();
+        assert_eq!(fetch(&u).unwrap().body, b"a b");
+
+        let u = Url::parse_absolute("data:nocomma").unwrap();
+        assert!(fetch(&u).is_err());
+    }
+
+    #[test]
+    fn about_and_unsupported() {
+        let r = fetch(&Url::parse_absolute("about:blank").unwrap()).unwrap();
+        assert_eq!(r.content_type, "text/html");
+        assert!(r.body.is_empty());
+        assert!(matches!(
+            fetch(&Url::parse_absolute("about:home").unwrap()),
+            Err(FetchError::UnsupportedScheme(_))
+        ));
+        assert!(matches!(
+            fetch(&Url::parse_absolute("gopher://x/").unwrap()),
+            Err(FetchError::UnsupportedScheme(_))
+        ));
+    }
+
+    #[test]
+    fn file_urls() {
+        let dir = std::env::temp_dir().join(format!("rabbithole-net-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pa ge.html");
+        std::fs::write(&file, "<p>hi</p>").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+        let u = Url::parse_absolute(&format!("file://{}/pa%20ge.html", dir.display())).unwrap();
+        let r = fetch(&u).unwrap();
+        assert_eq!(r.content_type, "text/html");
+        assert_eq!(r.body, b"<p>hi</p>");
+
+        let u = Url::parse_absolute(&format!("file://{}", dir.display())).unwrap();
+        let r = fetch(&u).unwrap();
+        assert_eq!(r.content_type, "text/html");
+        let listing = String::from_utf8(r.body).unwrap();
+        assert!(listing.contains("pa ge.html"), "{listing}");
+        assert!(listing.contains("href=\"../\""), "{listing}");
+        assert!(listing.contains("sub/"), "{listing}");
+        assert!(listing.find("sub/").unwrap() < listing.find("pa ge.html").unwrap());
+
+        let u = Url::parse_absolute(&format!("file://{}/missing.html", dir.display())).unwrap();
+        assert!(matches!(fetch(&u), Err(FetchError::Io(_))));
+
+        let many = fetch_many(
+            &[
+                Url::parse_absolute(&format!("file://{}/pa%20ge.html", dir.display())).unwrap(),
+                Url::parse_absolute("data:,x").unwrap(),
+                Url::parse_absolute("about:blank").unwrap(),
+            ],
+            2,
+        );
+        assert_eq!(many.len(), 3);
+        assert_eq!(many[0].as_ref().unwrap().body, b"<p>hi</p>");
+        assert_eq!(many[1].as_ref().unwrap().body, b"x");
+        assert!(many[2].as_ref().unwrap().body.is_empty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mime_guess() {
+        assert_eq!(mime_for_extension("HTM"), "text/html");
+        assert_eq!(mime_for_extension("svg"), "image/svg+xml");
+        assert_eq!(mime_for_extension("bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn restricted_ports_fail_before_cache_or_transport() {
+        let fetcher = Fetcher::default();
+        for url in ["http://127.0.0.1:0/", "https://127.0.0.1:4190/"] {
+            let req = Request::get(Url::parse_absolute(url).unwrap());
+            assert!(matches!(fetcher.fetch_api(&req),
+                Err(FetchError::Other(message)) if message == "Restricted network port"));
+        }
+        assert!(!crate::url::is_bad_port(443));
+        assert!(!crate::url::is_bad_port(8443));
+    }
+
+    #[test]
+    fn tracker_blocking() {
+        assert!(super::is_tracker_host("www.googletagmanager.com"));
+        assert!(super::is_tracker_host("cdn.fuseplatform.net"));
+        assert!(!super::is_tracker_host("www.wikipedia.org"));
+        assert!(!super::is_tracker_host("notdoubleclick.net"));
+        let f = Fetcher::default();
+        // A cross-site subresource of an http(s) page: blocked (by the
+        // filter lists, or the fallback list while they are being built).
+        let mut req = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);
+        req.initiator = Some(Url::parse_absolute("https://news.example/").unwrap());
+        assert!(matches!(f.request(&req), Err(FetchError::Blocked(_))));
+        // Without an http(s) initiator (internal pages): not checked.
+        let internal = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);
+        assert!(!crate::blocker::should_block(&internal));
+    }
+}

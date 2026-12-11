@@ -1,0 +1,1055 @@
+//! Homogeneous clipping, perspective interpolation and triangle rasterization.
+use super::*;
+/// Guard against runaway draws; large scenes are slow in software but must still draw.
+const MAX_WORK: usize = 2 * 1024 * 1024 * 1024;
+// A terminal grid draws one instance per cell: thousands per call.
+const MAX_INSTANCES: u32 = 1 << 20;
+const MAX_INSTANCE_VERTICES: usize = 4_194_304;
+const MAX_PREPARED_BYTES: usize = 64 * 1024 * 1024;
+#[derive(Clone)]
+struct Vertex {
+    position: [f64; 4],
+    varyings: Vec<f64>,
+    point_size: f64,
+}
+impl Vertex {
+    fn lerp(&self, b: &Self, t: f64) -> Self {
+        let mut position = [0.; 4];
+        for (i, p) in position.iter_mut().enumerate() {
+            *p = self.position[i] + (b.position[i] - self.position[i]) * t;
+        }
+        Self {
+            position,
+            point_size: self.point_size,
+            varyings: self
+                .varyings
+                .iter()
+                .zip(&b.varyings)
+                .map(|(a, b)| a + (b - a) * t)
+                .collect(),
+        }
+    }
+}
+struct Screen {
+    position: [f64; 3],
+    inverse_w: f64,
+    varyings: Vec<f64>,
+}
+struct Triangle {
+    vertices: [Screen; 3],
+    bounds: [i64; 4],
+    area: f64,
+    front_facing: bool,
+}
+fn edge(a: &Screen, b: &Screen, x: f64, y: f64) -> f64 {
+    (b.position[0] - a.position[0]) * (y - a.position[1])
+        - (b.position[1] - a.position[1]) * (x - a.position[0])
+}
+fn inclusive(a: &Screen, b: &Screen) -> bool {
+    let (dx, dy) = (b.position[0] - a.position[0], b.position[1] - a.position[1]);
+    dy < 0. || (dy == 0. && dx < 0.)
+}
+fn distance(v: &Vertex, plane: usize) -> f64 {
+    let axis = plane / 2;
+    v.position[3]
+        + if plane % 2 == 0 {
+            v.position[axis]
+        } else {
+            -v.position[axis]
+        }
+}
+fn clip(vertices: [Vertex; 3]) -> Vec<Vertex> {
+    let mut polygon = vertices.to_vec();
+    for plane in 0..6 {
+        if polygon.is_empty() {
+            break;
+        }
+        let mut out = Vec::new();
+        let mut a = polygon.last().unwrap();
+        let mut da = distance(a, plane);
+        for b in &polygon {
+            let db = distance(b, plane);
+            if (da >= 0.) != (db >= 0.) {
+                let t = da / (da - db);
+                out.push(a.lerp(b, t));
+            }
+            if db >= 0. {
+                out.push(b.clone());
+            }
+            a = b;
+            da = db;
+        }
+        polygon = out;
+    }
+    polygon
+}
+impl Context {
+    pub(super) fn draw(&mut self, mode: u32, indices: &[u32]) -> Result<()> {
+        self.draw_instances(mode, indices, 1)
+    }
+    pub(super) fn draw_instances(
+        &mut self,
+        mode: u32,
+        indices: &[u32],
+        instances: u32,
+    ) -> Result<()> {
+        // Framebuffer completeness is checked first, then the WebGL stencil rule.
+        self.with_draw_framebuffer(|ctx| {
+            ctx.validate_stencil_faces()?;
+            ctx.validate_output_types()?;
+            ctx.draw_instances_current(mode, indices, instances)
+        })
+    }
+    /// ES 3.0 §4.2.1: an output must have the base type of the draw buffer it writes.
+    fn validate_output_types(&self) -> Result<()> {
+        let Some(e) = self.programs.get(&self.current_program).and_then(|p| p.executable.as_ref()) else { return Ok(()) };
+        use framebuffer::BufferKind::*;
+        use glsl::types::Scalar;
+        // WebGL 2 §5.x: an active draw buffer without a matching output is an error
+        // unless nothing can be written (rasterizer discard or a fully closed color mask).
+        let writes = !self.rasterizer_discard && self.color_mask.iter().any(|m| *m);
+        for (kind, output) in self.draw_buffer_kinds().iter().zip(e.output_kinds) {
+            if kind.is_some() && output.is_none() && writes && self.webgl2() && self.draw_framebuffer != 0 {
+                return Err(Error::InvalidOperation);
+            }
+            if let (Some(kind), Some(output)) = (kind, output) {
+                let ok = matches!((kind, output), (Normalized | Float, Scalar::Float) | (Int, Scalar::Int) | (Uint, Scalar::Uint));
+                if !ok {
+                    return Err(Error::InvalidOperation);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// WebGL 1.0 §6.11: with a stencil buffer and the stencil test on, front and back
+    /// must agree on the reference value (clamped) and on both masks within its bits.
+    fn validate_stencil_faces(&self) -> Result<()> {
+        if !self.stencil_test {
+            return Ok(());
+        }
+        if !self.draw_has_stencil() {
+            return Ok(());
+        }
+        let [front, back] = self.stencil_ops;
+        let reference = |r: u32| (r as i32).clamp(0, 255);
+        if reference(front[1]) != reference(back[1]) || front[2] & 0xFF != back[2] & 0xFF || front[6] & 0xFF != back[6] & 0xFF {
+            return Err(Error::InvalidOperation);
+        }
+        Ok(())
+    }
+    fn draw_instances_current(&mut self, mode: u32, indices: &[u32], instances: u32) -> Result<()> {
+        let executable = self
+            .programs
+            .get(&self.current_program)
+            .and_then(|p| p.executable.as_ref())
+            .ok_or(Error::InvalidOperation)?
+            .clone();
+        self.validate_arrays_for_instances(indices.iter().copied().max(), instances)?;
+        self.validate_samplers(&executable)?;
+        let lines = matches!(mode, gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP);
+        let minimum = if mode == gl::POINTS { 1 } else if lines { 2 } else { 3 };
+        if indices.len() < minimum || instances == 0 {
+            return Ok(());
+        }
+        let mut points: Vec<Vertex> = Vec::new();
+        // Transform feedback: per-instance captured vertex outputs.
+        let capture = {
+            let f = &self.feedbacks[&self.current_feedback];
+            f.active && !f.paused && !executable.feedback.is_empty()
+        };
+        if capture {
+            let f = &self.feedbacks[&self.current_feedback];
+            let ok = match f.mode {
+                gl::POINTS => mode == gl::POINTS,
+                gl::LINES => lines,
+                _ => matches!(mode, gl::TRIANGLES | gl::TRIANGLE_STRIP | gl::TRIANGLE_FAN),
+            };
+            if !ok {
+                return Err(Error::InvalidOperation);
+            }
+        }
+        let mut captured: Vec<Vec<u32>> = Vec::new();
+        let mut segments: Vec<[Vertex; 2]> = Vec::new();
+        let mut vmem = executable.vs_mem.clone();
+        let mut fmem = executable.fs_mem.clone();
+        // Uniform blocks read their bound buffer ranges; a missing or short one is an error.
+        for b in &executable.blocks {
+            for i in 0..b.instances {
+                match self.uniform_range(b.binding + i) {
+                    Some(bytes) if bytes.len() as u32 >= b.data_size => {}
+                    _ => return Err(Error::InvalidOperation),
+                }
+            }
+        }
+        executable.load_blocks(&mut vmem, &mut fmem, &|binding| self.uniform_range(binding));
+        let vertex_work = indices
+            .len()
+            .checked_mul(instances as usize)
+            .ok_or(Error::OutOfMemory)?;
+        let mut work = vertex_work
+            .checked_mul(executable.vertex.program.code.len().max(1))
+            .ok_or(Error::OutOfMemory)?;
+        if instances > MAX_INSTANCES || vertex_work > MAX_INSTANCE_VERTICES || work > MAX_WORK {
+            return Err(Error::OutOfMemory);
+        }
+        let rect = self.clip_rect(true);
+        if rect[0] >= rect[2] || rect[1] >= rect[3] {
+            return Ok(());
+        }
+        let mut triangles = Vec::new();
+        let mut prepared_bytes = 0usize;
+        for instance in 0..instances {
+            let mut vertices = Vec::new();
+            vertices
+                .try_reserve_exact(indices.len())
+                .map_err(|_| Error::OutOfMemory)?;
+            for &index in indices {
+                for a in &executable.attributes {
+                    self.write_attribute(a, index, instance, &mut vmem);
+                }
+                if let Some(at) = executable.vertex_id {
+                    vmem[at as usize] = index;
+                }
+                if let Some(at) = executable.instance_id {
+                    vmem[at as usize] = instance;
+                }
+                if executable.vertex.run(&mut vmem, &TexAccess(self, None)) == glsl::Outcome::Aborted {
+                    return Err(Error::OutOfMemory);
+                }
+                let p = executable.position as usize;
+                let position = std::array::from_fn(|i| f32::from_bits(vmem[p + i]) as f64);
+                let mut varyings = Vec::new();
+                for v in &executable.varyings {
+                    let cells = &vmem[v.vs as usize..(v.vs + v.cells) as usize];
+                    if v.float {
+                        varyings.extend(cells.iter().map(|c| f32::from_bits(*c) as f64));
+                    } else {
+                        varyings.extend(cells.iter().map(|c| *c as f64));
+                    }
+                }
+                let point_size = executable.point_size.map_or(1.0, |a| f32::from_bits(vmem[a as usize]) as f64);
+                vertices.push(Vertex { position, varyings, point_size });
+                if capture {
+                    let mut out = Vec::new();
+                    for v in &executable.feedback {
+                        out.extend_from_slice(&vmem[v.addr as usize..(v.addr + v.cells) as usize]);
+                    }
+                    captured.push(out);
+                }
+            }
+            if mode == gl::POINTS {
+                points.extend(vertices);
+                continue;
+            }
+            if lines {
+                let n = vertices.len();
+                let pairs: Vec<(usize, usize)> = match mode {
+                    gl::LINES => (0..n / 2).map(|i| (2 * i, 2 * i + 1)).collect(),
+                    gl::LINE_STRIP => (0..n - 1).map(|i| (i, i + 1)).collect(),
+                    _ => (0..n).map(|i| (i, (i + 1) % n)).collect(),
+                };
+                for (a, b) in pairs {
+                    segments.push([vertices[a].clone(), vertices[b].clone()]);
+                }
+                continue;
+            }
+            let count = if mode == gl::TRIANGLES {
+                vertices.len() / 3
+            } else {
+                vertices.len() - 2
+            };
+            for i in 0..count {
+                let ix = match mode {
+                    gl::TRIANGLES => [i * 3, i * 3 + 1, i * 3 + 2],
+                    gl::TRIANGLE_FAN => [0, i + 1, i + 2],
+                    _ => {
+                        if i % 2 == 0 {
+                            [i, i + 1, i + 2]
+                        } else {
+                            [i + 1, i, i + 2]
+                        }
+                    }
+                };
+                let input = ix.map(|i| vertices[i].clone());
+                if input
+                    .iter()
+                    .any(|v| v.position.iter().any(|v| !v.is_finite()))
+                {
+                    continue;
+                }
+                let polygon = clip(input);
+                for i in 1..polygon.len().saturating_sub(1) {
+                    let p = [&polygon[0], &polygon[i], &polygon[i + 1]];
+                    if p.iter().any(|v| v.position[3] <= 0.) {
+                        continue;
+                    }
+                    let mut v = p.map(|v| {
+                        let iw = 1. / v.position[3];
+                        Screen {
+                            position: [
+                                self.viewport[0] as f64
+                                    + (v.position[0] * iw + 1.) * 0.5 * self.viewport[2] as f64,
+                                self.viewport[1] as f64
+                                    + (v.position[1] * iw + 1.) * 0.5 * self.viewport[3] as f64,
+                                v.position[2] * iw,
+                            ],
+                            inverse_w: iw,
+                            varyings: v.varyings.clone(),
+                        }
+                    });
+                    let mut area = edge(&v[0], &v[1], v[2].position[0], v[2].position[1]);
+                    if area == 0. || !area.is_finite() {
+                        continue;
+                    }
+                    // Preserve the projected polygon's original orientation.
+                    // The swap below only canonicalizes coverage edge tests.
+                    let front_facing = (area > 0.) == (self.front_face == gl::CCW);
+                    if self.cull && (self.cull_mode == gl::FRONT_AND_BACK || (self.cull_mode == gl::FRONT) == front_facing) {
+                        continue;
+                    }
+                    if area < 0. {
+                        v.swap(1, 2);
+                        area = -area;
+                    }
+                    let minx = v
+                        .iter()
+                        .map(|v| v.position[0])
+                        .fold(f64::INFINITY, f64::min)
+                        .floor() as i64;
+                    let miny = v
+                        .iter()
+                        .map(|v| v.position[1])
+                        .fold(f64::INFINITY, f64::min)
+                        .floor() as i64;
+                    let maxx = v
+                        .iter()
+                        .map(|v| v.position[0])
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .ceil() as i64;
+                    let maxy = v
+                        .iter()
+                        .map(|v| v.position[1])
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .ceil() as i64;
+                    let bounds = [
+                        minx.max(rect[0]),
+                        miny.max(rect[1]),
+                        maxx.min(rect[2]),
+                        maxy.min(rect[3]),
+                    ];
+                    if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
+                        continue;
+                    }
+                    let samples =
+                        (bounds[2] - bounds[0]) as usize * (bounds[3] - bounds[1]) as usize;
+                    work = work
+                        .checked_add(
+                            samples
+                                .saturating_mul(executable.fragment.program.code.len() / 4 + v[0].varyings.len() + 1),
+                        )
+                        .ok_or(Error::OutOfMemory)?;
+                    if work > MAX_WORK {
+                        return Err(Error::OutOfMemory);
+                    }
+                    let bytes = std::mem::size_of::<Triangle>()
+                        + v.iter()
+                            .map(|v| v.varyings.len() * std::mem::size_of::<f64>())
+                            .sum::<usize>();
+                    prepared_bytes = prepared_bytes
+                        .checked_add(bytes)
+                        .ok_or(Error::OutOfMemory)?;
+                    if prepared_bytes > MAX_PREPARED_BYTES {
+                        return Err(Error::OutOfMemory);
+                    }
+                    triangles.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+                    triangles.push(Triangle {
+                        vertices: v,
+                        bounds,
+                        area,
+                        front_facing,
+                    });
+                }
+            }
+        } // Prepare every instance before the first framebuffer write.
+          // All array ranges, indices and resource budgets were checked
+          // before the first pixel changes. Error draws leave the buffer intact.
+        if capture {
+            self.write_feedback(&executable, mode, indices.len(), instances, &captured)?;
+        }
+        if self.rasterizer_discard {
+            return Ok(());
+        }
+        self.rasterize_triangles(&triangles, &executable, &mut fmem, work);
+        for p in &points {
+            self.rasterize_point(p, &executable, &mut fmem);
+        }
+        for s in &segments {
+            self.rasterize_line(s, &executable, &mut fmem);
+        }
+        Ok(())
+    }
+    /// Rasterizes the prepared triangles of a draw in order. Large draws split
+    /// the framebuffer into bands of rows shaded on several threads; each band
+    /// still sees every triangle in draw order, so depth, stencil and blending
+    /// results match a serial pass.
+    fn rasterize_triangles(&mut self, triangles: &[Triangle], e: &Executable, fmem: &mut [u32], work: usize) {
+        if triangles.is_empty() {
+            return;
+        }
+        let (w, h) = (self.width as usize, self.height as usize);
+        let parallel = work >= PARALLEL_WORK && h > BAND_ROWS;
+        let rows = if parallel { BAND_ROWS } else { h.max(1) };
+        let mut rgba = std::mem::take(&mut self.rgba);
+        let mut depth = std::mem::take(&mut self.depth);
+        let mut stencil = std::mem::take(&mut self.stencil);
+        let mut wide = std::mem::take(&mut self.wide_colors);
+        let mut extra = std::mem::take(&mut self.extra_colors);
+        // A panic while the images are taken out (WebGL calls catch them and
+        // the page keeps running) must still put them back.
+        let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fn split<T>(v: &mut [T], unit: usize) -> Vec<&mut [T]> {
+                if v.is_empty() || unit == 0 { Vec::new() } else { v.chunks_mut(unit).collect() }
+            }
+            let unit = rows * w;
+            let mut rgba = split(&mut rgba, unit * 4);
+            let mut depth = split(&mut depth, unit);
+            let mut stencil = split(&mut stencil, unit);
+            let mut wide: Vec<Option<(format::Format, Vec<&mut [[u32; 4]]>)>> = wide.iter_mut().map(|img| img.as_mut().map(|img| (img.fmt, split(&mut img.texels, unit)))).collect();
+            let mut extra: Vec<Option<Vec<&mut [u8]>>> = extra.iter_mut().map(|img| img.as_mut().map(|img| split(img, unit * 4))).collect();
+            fn take<'a, T>(parts: &mut [&'a mut [T]], b: usize) -> &'a mut [T] {
+                parts.get_mut(b).map(std::mem::take).unwrap_or_default()
+            }
+            let mut bands = Vec::new();
+            for b in 0..h.div_ceil(rows) {
+                let (r0, r1) = ((b * rows) as i64, ((b + 1) * rows).min(h) as i64);
+                let window = if self.drawing_to_texture { (r0, r1) } else { (h as i64 - r1, h as i64 - r0) };
+                bands.push(Band {
+                    first: b * unit,
+                    rows: window,
+                    rgba: take(&mut rgba, b),
+                    depth: take(&mut depth, b),
+                    stencil: take(&mut stencil, b),
+                    wide: std::array::from_fn(|i| wide.get_mut(i).and_then(|w| w.as_mut()).map(|(fmt, parts)| (*fmt, take(parts, b)))),
+                    extra: std::array::from_fn(|i| extra.get_mut(i).and_then(|w| w.as_mut()).map(|parts| take(parts, b))),
+                    samples: 0,
+                });
+            }
+            let ctx: &Context = self;
+            let run = |band: &mut Band, fmem: &mut [u32]| {
+                for t in triangles {
+                    if t.bounds[1] < band.rows.1 && t.bounds[3] > band.rows.0 {
+                        ctx.rasterize_band(t, e, fmem, band, parallel);
+                    }
+                }
+            };
+            let threads = if parallel { std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS).min(bands.len()) } else { 1 };
+            if threads <= 1 {
+                for band in &mut bands {
+                    run(band, fmem);
+                }
+                bands.iter().map(|b| b.samples).sum::<u64>()
+            } else {
+                let queue = std::sync::Mutex::new(bands.into_iter());
+                let total = std::sync::atomic::AtomicU64::new(0);
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(|| {
+                            let mut local = fmem.to_vec();
+                            loop {
+                                let next = queue.lock().unwrap().next();
+                                let Some(mut band) = next else { break };
+                                run(&mut band, &mut local);
+                                total.fetch_add(band.samples, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        });
+                    }
+                });
+                total.into_inner()
+            }
+        }));
+        self.rgba = rgba;
+        self.depth = depth;
+        self.stencil = stencil;
+        self.wide_colors = wide;
+        self.extra_colors = extra;
+        match pass {
+            Ok(samples) => self.samples_passed += samples,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+    /// Shades the pixels of `t` inside `band`, in row order. With `warm`, the
+    /// row above the band is shaded first without output, so derivatives at
+    /// the band's first row have their neighbours.
+    fn rasterize_band(&self, t: &Triangle, e: &Executable, fmem: &mut [u32], band: &mut Band, warm: bool) {
+        let derivs = std::cell::RefCell::new(Derivs::default());
+        let v = &t.vertices;
+        // Polygon offset: factor × max depth slope + units × the smallest resolvable step.
+        let offset = if self.polygon_offset {
+            let (factor, units) = self.polygon_offset_values;
+            let z = |i: usize| v[i].position[2] * 0.5;
+            let (x1, y1, x2, y2) = (v[1].position[0] - v[0].position[0], v[1].position[1] - v[0].position[1], v[2].position[0] - v[0].position[0], v[2].position[1] - v[0].position[1]);
+            let det = x1 * y2 - x2 * y1;
+            let (dzdx, dzdy) = if det != 0.0 { (((z(1) - z(0)) * y2 - (z(2) - z(0)) * y1) / det, ((z(2) - z(0)) * x1 - (z(1) - z(0)) * x2) / det) } else { (0.0, 0.0) };
+            factor as f64 * dzdx.abs().max(dzdy.abs()) + units as f64 / 65536.0
+        } else {
+            0.0
+        };
+        let inc = [inclusive(&v[1], &v[2]), inclusive(&v[2], &v[0]), inclusive(&v[0], &v[1])];
+        // A fragment shader that reads no per-fragment input produces the same result
+        // for every fragment: run it once per triangle.
+        let uniform_shader = e.varyings.is_empty() && e.frag_coord.is_none() && e.front_facing.is_none() && e.frag_depth.is_none() && e.point_coord.is_none();
+        let mut uniform_outcome: Option<bool> = None;
+        let (near, far) = (self.depth_range.0 as f64, self.depth_range.1 as f64);
+        let y_start = t.bounds[1].max(band.rows.0);
+        let first = if warm && !uniform_shader && y_start > t.bounds[1] { y_start - 1 } else { y_start };
+        for y in first..t.bounds[3].min(band.rows.1) {
+            let warming = y < y_start;
+            for x in t.bounds[0]..t.bounds[2] {
+                let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                let edges = [edge(&v[1], &v[2], px, py), edge(&v[2], &v[0], px, py), edge(&v[0], &v[1], px, py)];
+                if edges.iter().zip(inc).any(|(&a, inclusive)| a < 0. || (a == 0. && !inclusive)) {
+                    continue;
+                }
+                let bary = edges.map(|a| a / t.area);
+                let ndc = bary.iter().zip(v).map(|(b, v)| b * v.position[2]).sum::<f64>() * 0.5 + 0.5;
+                let depth = ((near + (far - near) * ndc) + offset).clamp(0., 1.) as f32;
+                let local = self.pixel_index(x, y).wrapping_sub(band.first);
+                let mut stored_depth = self.stored_depth(depth);
+                if !warming {
+                    if !band.stencil_apply(self, local, t.front_facing, None) {
+                        continue;
+                    }
+                    if self.depth_test && e.frag_depth.is_none() && !band.depth_passes(self, stored_depth, local) {
+                        band.stencil_apply(self, local, t.front_facing, Some(false));
+                        continue;
+                    }
+                }
+                let iw = bary.iter().zip(v).map(|(b, v)| b * v.inverse_w).sum::<f64>();
+                if iw <= 0. || !iw.is_finite() {
+                    continue;
+                }
+                let mut offset = 0;
+                for var in &e.varyings {
+                    for j in 0..var.cells as usize {
+                        let cell = if var.flat || !var.float {
+                            let raw = v[0].varyings[offset + j];
+                            if var.float { (raw as f32).to_bits() } else { raw as u32 }
+                        } else {
+                            ((bary.iter().zip(v).map(|(b, v)| b * v.varyings[offset + j] * v.inverse_w).sum::<f64>() / iw) as f32).to_bits()
+                        };
+                        fmem[var.fs as usize + j] = cell;
+                    }
+                    offset += var.cells as usize;
+                }
+                if let Some(a) = e.frag_coord {
+                    let a = a as usize;
+                    fmem[a..a + 4].copy_from_slice(&[(px as f32).to_bits(), (py as f32).to_bits(), depth.to_bits(), (iw as f32).to_bits()]);
+                }
+                if let Some(a) = e.front_facing {
+                    fmem[a as usize] = t.front_facing as u32;
+                }
+                {
+                    let mut d = derivs.borrow_mut();
+                    d.x = x;
+                    d.y = y;
+                }
+                if let Some(a) = e.frag_depth {
+                    fmem[a as usize] = depth.to_bits();
+                }
+                let done = match uniform_outcome {
+                    Some(done) => done,
+                    None => {
+                        let done = e.fragment.run(fmem, &TexAccess(self, Some(&derivs))) == glsl::Outcome::Done;
+                        if uniform_shader {
+                            uniform_outcome = Some(done);
+                        }
+                        done
+                    }
+                };
+                if !done || warming {
+                    continue;
+                }
+                if let Some(a) = e.frag_depth {
+                    // Shader-written depth: late depth test (GLES 3.0 §4.1.5).
+                    stored_depth = self.stored_depth(f32::from_bits(fmem[a as usize]).clamp(0.0, 1.0));
+                    if self.depth_test && !band.depth_passes(self, stored_depth, local) {
+                        band.stencil_apply(self, local, t.front_facing, Some(false));
+                        continue;
+                    }
+                }
+                let Some((color_at, _kind)) = e.color else { continue };
+                let c = color_at as usize;
+                // Blend normalized source and destination before applying write masks.
+                // Buffer bytes stay raw RGBA; canvas premultiplication is separate.
+                let cells = [fmem[c], fmem[c + 1], fmem[c + 2], fmem[c + 3]];
+                if !band.store_wide(self, 0, local, cells) {
+                    if let Some(dst) = band.rgba.get_mut(local * 4..local * 4 + 4) {
+                        self.blend_bytes(cells, dst, !self.alpha_channel);
+                    }
+                }
+                for &(buffer, addr) in &e.extra_outputs {
+                    let a = addr as usize;
+                    let cells = [fmem[a], fmem[a + 1], fmem[a + 2], fmem[a + 3]];
+                    if band.store_wide(self, buffer, local, cells) {
+                        continue;
+                    }
+                    if let Some(Some(img)) = band.extra.get_mut(buffer - 1) {
+                        if let Some(dst) = img.get_mut(local * 4..local * 4 + 4) {
+                            self.blend_bytes(cells, dst, false);
+                        }
+                    }
+                }
+                band.samples += 1;
+                band.stencil_apply(self, local, t.front_facing, Some(true));
+                if self.depth_test && self.depth_mask {
+                    if let Some(d) = band.depth.get_mut(local) {
+                        *d = stored_depth;
+                    }
+                }
+            }
+        }
+    }
+    /// Blends normalized fragment output `cells` into four RGBA8 bytes under the color mask.
+    fn blend_bytes(&self, cells: [u32; 4], dst: &mut [u8], opaque: bool) {
+        let source = std::array::from_fn(|k| clamp(f32::from_bits(cells[k])));
+        let destination = std::array::from_fn(|k| dst[k] as f32 / 255.);
+        let mut color = self.blend.apply(source, destination);
+        if opaque {
+            color[3] = 1.;
+        }
+        for k in 0..4 {
+            if self.color_mask[k] {
+                dst[k] = byte(color[k]);
+            }
+        }
+    }
+}
+
+/// Rows per band of a parallel triangle pass; fixed, so results do not depend
+/// on the number of threads.
+const BAND_ROWS: usize = 16;
+/// Estimated shading work (samples × fragment code size) above which a draw
+/// runs on several threads.
+const PARALLEL_WORK: usize = 4 * 1024 * 1024;
+const MAX_THREADS: usize = 8;
+
+/// The framebuffer images of one band of rows during a triangle pass.
+struct Band<'a> {
+    /// Pixel index of the band's first texel.
+    first: usize,
+    /// Window rows covered, [lo, hi).
+    rows: (i64, i64),
+    rgba: &'a mut [u8],
+    depth: &'a mut [f32],
+    stencil: &'a mut [u8],
+    wide: [Option<(format::Format, &'a mut [[u32; 4]])>; framebuffer::MAX_COLOR_ATTACHMENTS],
+    extra: [Option<&'a mut [u8]>; 3],
+    samples: u64,
+}
+impl Band<'_> {
+    fn stencil_apply(&mut self, ctx: &Context, at: usize, front: bool, depth: Option<bool>) -> bool {
+        if !ctx.stencil_test || at >= self.stencil.len() {
+            return true;
+        }
+        let (pass, new) = ctx.stencil_step(self.stencil[at], front, depth);
+        if let Some(new) = new {
+            self.stencil[at] = new;
+        }
+        pass
+    }
+    fn depth_passes(&self, ctx: &Context, stored: f32, at: usize) -> bool {
+        self.depth.get(at).is_none_or(|&old| ctx.depth_compare(stored, old))
+    }
+    fn store_wide(&mut self, ctx: &Context, buffer: usize, at: usize, cells: [u32; 4]) -> bool {
+        let Some(Some((fmt, texels))) = self.wide.get_mut(buffer) else { return false };
+        let Some(old) = texels.get_mut(at) else { return true };
+        let new = ctx.wide_value(fmt, *old, cells);
+        for c in 0..4 {
+            if ctx.color_mask[c] {
+                old[c] = new[c];
+            }
+        }
+        true
+    }
+}
+
+/// Keeps the low `bits` of an integer output, sign-extended for signed formats.
+fn truncate_int(v: u32, bits: u8, signed: bool) -> u32 {
+    if bits == 0 || bits >= 32 {
+        return v;
+    }
+    let mask = (1u32 << bits) - 1;
+    let x = v & mask;
+    if signed && x & (1 << (bits - 1)) != 0 { x | !mask } else { x }
+}
+
+impl Context {
+    /// Writes a fragment output to draw buffer `buffer` when its image is integer or
+    /// floating point; returns false for RGBA8 images.
+    fn store_wide(&mut self, buffer: usize, at: usize, cells: [u32; 4]) -> bool {
+        let Some(img) = self.wide_colors.get(buffer).and_then(|w| w.as_ref()) else { return false };
+        let new = self.wide_value(&img.fmt, img.texels[at], cells);
+        let mask = self.color_mask;
+        let img = self.wide_colors[buffer].as_mut().unwrap();
+        for c in 0..4 {
+            if mask[c] {
+                img.texels[at][c] = new[c];
+            }
+        }
+        true
+    }
+    /// The texel a fragment output gives over `old` in a wide image, before the color mask.
+    fn wide_value(&self, fmt: &format::Format, old: [u32; 4], cells: [u32; 4]) -> [u32; 4] {
+        let fmt = *fmt;
+        let mut new = match fmt.kind {
+            format::Kind::Int | format::Kind::Uint => {
+                let signed = fmt.kind == format::Kind::Int;
+                std::array::from_fn(|c| truncate_int(cells[c], fmt.bits[c], signed))
+            }
+            _ if fmt.srgb => {
+                // Blend in linear space against the decoded destination, then encode.
+                let old = old.map(f32::from_bits);
+                let dest = [framebuffer::srgb_decode(old[0]), framebuffer::srgb_decode(old[1]), framebuffer::srgb_decode(old[2]), old[3]];
+                let color = self.blend.apply(cells.map(|c| clamp(f32::from_bits(c))), dest);
+                framebuffer::color_texel(color, &fmt)
+            }
+            _ => {
+                let color = self.blend.apply_unclamped(cells.map(f32::from_bits), old.map(f32::from_bits));
+                format::from_rgba(color.map(|v| v as f64), &fmt)
+            }
+        };
+        if matches!(fmt.kind, format::Kind::Int | format::Kind::Uint) {
+            format::mask_layout(&mut new, fmt.layout, 0, 1);
+        }
+        new
+    }
+    /// Writes fragment outputs 1–3 to their draw buffers (MRT), blended like output 0.
+    fn write_extra_outputs(&mut self, e: &Executable, fmem: &[u32], at: usize) {
+        for &(buffer, addr) in &e.extra_outputs {
+            let a = addr as usize;
+            if self.store_wide(buffer, at, [fmem[a], fmem[a + 1], fmem[a + 2], fmem[a + 3]]) {
+                continue;
+            }
+            let Some(Some(img)) = self.extra_colors.get(buffer - 1) else { continue };
+            let source: [f32; 4] = std::array::from_fn(|k| clamp(f32::from_bits(fmem[addr as usize + k])));
+            let destination: [f32; 4] = std::array::from_fn(|k| img[at * 4 + k] as f32 / 255.);
+            let color = self.blend.apply(source, destination);
+            let mask = self.color_mask;
+            let Some(Some(img)) = self.extra_colors.get_mut(buffer - 1) else { continue };
+            for k in 0..4 {
+                if mask[k] {
+                    img[at * 4 + k] = byte(color[k]);
+                }
+            }
+        }
+    }
+    /// Writes captured vertices as independent primitives (GLES 3.0 §2.15.2).
+    fn write_feedback(&mut self, e: &Executable, mode: u32, per_instance: usize, instances: u32, captured: &[Vec<u32>]) -> Result<()> {
+        // Expand strips, fans and loops into the vertex order of independent primitives.
+        let order = |n: usize| -> Vec<usize> {
+            match mode {
+                gl::POINTS => (0..n).collect(),
+                gl::LINES => (0..n / 2 * 2).collect(),
+                gl::LINE_STRIP => (0..n.saturating_sub(1)).flat_map(|i| [i, i + 1]).collect(),
+                gl::LINE_LOOP => (0..n).flat_map(|i| [i, (i + 1) % n]).collect(),
+                gl::TRIANGLES => (0..n / 3 * 3).collect(),
+                gl::TRIANGLE_STRIP => (0..n.saturating_sub(2)).flat_map(|i| if i % 2 == 0 { [i, i + 1, i + 2] } else { [i + 1, i, i + 2] }).collect(),
+                _ => (0..n.saturating_sub(2)).flat_map(|i| [0, i + 1, i + 2]).collect(),
+            }
+        };
+        let verts_per_prim = match mode {
+            gl::POINTS => 1,
+            gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP => 2,
+            _ => 3,
+        };
+        let mut sequence: Vec<&Vec<u32>> = Vec::new();
+        for i in 0..instances as usize {
+            let base = i * per_instance;
+            for k in order(per_instance) {
+                sequence.push(&captured[base + k]);
+            }
+        }
+        let separate = e.feedback_mode == 0x8C8D;
+        let f = self.feedbacks[&self.current_feedback].clone();
+        // Check every destination range before writing anything.
+        let streams: Vec<(usize, usize, usize)> = if separate {
+            e.feedback.iter().enumerate().scan(0usize, |cell, (i, v)| {
+                let start = *cell;
+                *cell += v.cells as usize;
+                Some((i, start, v.cells as usize))
+            }).collect()
+        } else {
+            vec![(0, 0, e.feedback.iter().map(|v| v.cells as usize).sum())]
+        };
+        for &(binding, _, cells) in &streams {
+            let (id, offset, size) = f.buffers[binding];
+            let len = self.buffers.get(&id).map_or(0, |b| b.bytes.len());
+            let limit = if size == 0 { len.saturating_sub(offset) } else { size.min(len.saturating_sub(offset)) };
+            if f.written[binding] + sequence.len() * cells * 4 > limit {
+                return Err(Error::InvalidOperation);
+            }
+        }
+        for &(binding, start, cells) in &streams {
+            let (id, offset, _) = f.buffers[binding];
+            let mut at = offset + f.written[binding];
+            let bytes = &mut self.buffers.get_mut(&id).unwrap().bytes;
+            for v in &sequence {
+                for c in &v[start..start + cells] {
+                    bytes[at..at + 4].copy_from_slice(&c.to_le_bytes());
+                    at += 4;
+                }
+            }
+            self.feedbacks.get_mut(&self.current_feedback).unwrap().written[binding] += sequence.len() * cells * 4;
+        }
+        self.feedbacks.get_mut(&self.current_feedback).unwrap().primitives += (sequence.len() / verts_per_prim) as u64;
+        Ok(())
+    }
+    fn depth_passes(&self, stored: f32, at: usize) -> bool {
+        self.depth_compare(stored, self.depth[at])
+    }
+    fn depth_compare(&self, stored: f32, old: f32) -> bool {
+        match self.depth_func {
+            gl::NEVER => false,
+            gl::LESS => stored < old,
+            gl::EQUAL => stored == old,
+            gl::LEQUAL => stored <= old,
+            gl::GREATER => stored > old,
+            gl::NOTEQUAL => stored != old,
+            gl::GEQUAL => stored >= old,
+            _ => true,
+        }
+    }
+    fn to_window(&self, p: &[f64; 4]) -> Option<[f64; 4]> {
+        if p[3] <= 0.0 || !p.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let iw = 1.0 / p[3];
+        Some([
+            self.viewport[0] as f64 + (p[0] * iw + 1.0) * 0.5 * self.viewport[2] as f64,
+            self.viewport[1] as f64 + (p[1] * iw + 1.0) * 0.5 * self.viewport[3] as f64,
+            (self.depth_range.0 as f64 + (self.depth_range.1 - self.depth_range.0) as f64 * (p[2] * iw * 0.5 + 0.5)).clamp(0.0, 1.0),
+            iw,
+        ])
+    }
+    /// Shades one fragment with ready varying cells; applies depth test, blending and masks.
+    #[allow(clippy::too_many_arguments)]
+    fn shade(&mut self, e: &Executable, fmem: &mut [u32], x: i64, y: i64, depth: f32, iw: f64, cells: &[u32], point_coord: Option<[f32; 2]>) {
+        let rect = self.clip_rect(true);
+        if x < rect[0] || y < rect[1] || x >= rect[2] || y >= rect[3] {
+            return;
+        }
+        let at = self.pixel_index(x, y);
+        let mut stored_depth = self.stored_depth(depth);
+        if !self.stencil_apply(at, true, None) {
+            return;
+        }
+        if self.depth_test && e.frag_depth.is_none() && !self.depth_passes(stored_depth, at) {
+            self.stencil_apply(at, true, Some(false));
+            return;
+        }
+        let mut offset = 0;
+        for var in &e.varyings {
+            let n = var.cells as usize;
+            fmem[var.fs as usize..var.fs as usize + n].copy_from_slice(&cells[offset..offset + n]);
+            offset += n;
+        }
+        if let Some(a) = e.frag_coord {
+            let a = a as usize;
+            fmem[a..a + 4].copy_from_slice(&[(x as f32 + 0.5).to_bits(), (y as f32 + 0.5).to_bits(), depth.to_bits(), (iw as f32).to_bits()]);
+        }
+        if let Some(a) = e.front_facing {
+            fmem[a as usize] = 1;
+        }
+        if let (Some(a), Some(pc)) = (e.point_coord, point_coord) {
+            fmem[a as usize] = pc[0].to_bits();
+            fmem[a as usize + 1] = pc[1].to_bits();
+        }
+        if let Some(a) = e.frag_depth {
+            fmem[a as usize] = depth.to_bits();
+        }
+        if e.fragment.run(fmem, &TexAccess(self, None)) != glsl::Outcome::Done {
+            return;
+        }
+        if let Some(a) = e.frag_depth {
+            stored_depth = self.stored_depth(f32::from_bits(fmem[a as usize]).clamp(0.0, 1.0));
+            if self.depth_test && !self.depth_passes(stored_depth, at) {
+                return;
+            }
+        }
+        let Some((color_at, _)) = e.color else { return };
+        let c = color_at as usize;
+        if !self.store_wide(0, at, [fmem[c], fmem[c + 1], fmem[c + 2], fmem[c + 3]]) {
+            let source = std::array::from_fn(|k| clamp(f32::from_bits(fmem[c + k])));
+            let destination = std::array::from_fn(|k| self.rgba[at * 4 + k] as f32 / 255.);
+            let mut color = self.blend.apply(source, destination);
+            if !self.alpha_channel {
+                color[3] = 1.;
+            }
+            for k in 0..4 {
+                if self.color_mask[k] {
+                    self.rgba[at * 4 + k] = byte(color[k]);
+                }
+            }
+        }
+        self.write_extra_outputs(e, fmem, at);
+        self.samples_passed += 1;
+        self.stencil_apply(at, true, Some(true));
+        if self.depth_test && self.depth_mask {
+            self.depth[at] = stored_depth;
+        }
+    }
+    fn cells(e: &Executable, varyings: &[f64]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(varyings.len());
+        let mut offset = 0;
+        for var in &e.varyings {
+            for j in 0..var.cells as usize {
+                let raw = varyings[offset + j];
+                out.push(if var.float { (raw as f32).to_bits() } else { raw as u32 });
+            }
+            offset += var.cells as usize;
+        }
+        out
+    }
+    /// Points are squares of gl_PointSize pixels around the vertex (GLES 3.0 §3.4).
+    fn rasterize_point(&mut self, v: &Vertex, e: &Executable, fmem: &mut [u32]) {
+        let p = &v.position;
+        if (0..3).any(|i| p[i] < -p[3] || p[i] > p[3]) {
+            return;
+        }
+        let Some(w) = self.to_window(p) else { return };
+        let size = v.point_size.clamp(1.0, 64.0);
+        let cells = Self::cells(e, &v.varyings);
+        let (x0, x1) = ((w[0] - size / 2.0).round() as i64, (w[0] + size / 2.0).round() as i64);
+        let (y0, y1) = ((w[1] - size / 2.0).round() as i64, (w[1] + size / 2.0).round() as i64);
+        for y in y0..y1.max(y0 + 1) {
+            for x in x0..x1.max(x0 + 1) {
+                let s = ((x as f64 + 0.5 - (w[0] - size / 2.0)) / size) as f32;
+                let t = (0.5 - (y as f64 + 0.5 - w[1]) / size) as f32;
+                self.shade(e, fmem, x, y, w[2] as f32, w[3], &cells, Some([s, t]));
+            }
+        }
+    }
+    /// One-pixel-wide lines with perspective-correct varyings (GLES 3.0 §3.5).
+    fn rasterize_line(&mut self, seg: &[Vertex; 2], e: &Executable, fmem: &mut [u32]) {
+        // Clip against the view volume (Liang–Barsky in homogeneous space).
+        let (a, b) = (&seg[0], &seg[1]);
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for plane in 0..6 {
+            let da = distance(a, plane);
+            let db = distance(b, plane);
+            if da < 0.0 && db < 0.0 {
+                return;
+            }
+            if da < 0.0 {
+                t0 = t0.max(da / (da - db));
+            } else if db < 0.0 {
+                t1 = t1.min(da / (da - db));
+            }
+        }
+        if t0 > t1 {
+            return;
+        }
+        let (a, b) = (a.lerp(b, t0), a.lerp(b, t1));
+        let (Some(wa), Some(wb)) = (self.to_window(&a.position), self.to_window(&b.position)) else { return };
+        let (dx, dy) = (wb[0] - wa[0], wb[1] - wa[1]);
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i64;
+        let flat_cells = Self::cells(e, &b.varyings);
+        for i in 0..steps {
+            let t = (i as f64 + 0.5) / steps as f64;
+            let (x, y) = ((wa[0] + dx * t).floor() as i64, (wa[1] + dy * t).floor() as i64);
+            let iw = wa[3] + (wb[3] - wa[3]) * t;
+            let depth = (wa[2] + (wb[2] - wa[2]) * t) as f32;
+            let mut cells = Vec::with_capacity(flat_cells.len());
+            let mut offset = 0;
+            for var in &e.varyings {
+                for j in 0..var.cells as usize {
+                    let k = offset + j;
+                    cells.push(if var.flat || !var.float {
+                        flat_cells[k]
+                    } else {
+                        let v = (a.varyings[k] * wa[3] * (1.0 - t) + b.varyings[k] * wb[3] * t) / iw;
+                        (v as f32).to_bits()
+                    });
+                }
+                offset += var.cells as usize;
+            }
+            self.shade(e, fmem, x, y, depth, iw, &cells, None);
+        }
+    }
+}
+
+/// Multiplicative hash for the small integer keys of derivative sites; these
+/// maps are updated for every fragment, where SipHash dominated.
+#[derive(Default, Clone, Copy)]
+pub(super) struct SiteHash(u64);
+impl std::hash::Hasher for SiteHash {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type SiteMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<SiteHash>>;
+
+/// Per-primitive record of values at each derivative site, for finite differences.
+#[derive(Default)]
+pub(super) struct Derivs {
+    pub(super) x: i64,
+    pub(super) y: i64,
+    /// site -> (x, y, value) of the most recent fragment.
+    last: SiteMap<u32, (i64, i64, [f32; 4], [f32; 4])>,
+    /// (site, x) -> (y, value) from the previous rows.
+    rows: SiteMap<(u32, i64), (i64, [f32; 4])>,
+    /// site -> last (dx, dy) estimate, reused at primitive edges.
+    est: SiteMap<u32, ([f32; 4], [f32; 4])>,
+}
+
+/// Texture access for shader execution.
+pub(super) struct TexAccess<'a>(pub(super) &'a Context, pub(super) Option<&'a std::cell::RefCell<Derivs>>);
+impl glsl::Textures for TexAccess<'_> {
+    fn sample(&self, unit: u32, dim: glsl::types::SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>, grad: Option<([f32; 3], [f32; 3])>) -> [u32; 4] {
+        self.0.sample(unit, dim, coord, lod, bias, offset, compare, grad)
+    }
+    fn fetch(&self, unit: u32, dim: glsl::types::SamplerDim, coord: [i32; 3], lod: i32, offset: [i32; 3]) -> [u32; 4] {
+        self.0.fetch(unit, dim, [coord[0] + offset[0], coord[1] + offset[1], coord[2] + offset[2]], lod)
+    }
+    fn size(&self, unit: u32, dim: glsl::types::SamplerDim, lod: i32) -> [i32; 3] {
+        self.0.unit_level_size(unit, dim, lod)
+    }
+    fn derivative(&self, site: u32, v: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        let Some(cell) = self.1 else { return ([0.0; 4], [0.0; 4]) };
+        let mut d = cell.borrow_mut();
+        let (x, y) = (d.x, d.y);
+        let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        let (mut dx, mut dy) = d.est.get(&site).copied().unwrap_or(([0.0; 4], [0.0; 4]));
+        if let Some(&(px, py, pv, _)) = d.last.get(&site) {
+            if py == y && px == x - 1 {
+                dx = sub(v, pv);
+            }
+        }
+        if let Some(&(py, pv)) = d.rows.get(&(site, x)) {
+            if py == y - 1 {
+                dy = sub(v, pv);
+            }
+        }
+        d.last.insert(site, (x, y, v, dx));
+        d.rows.insert((site, x), (y, v));
+        d.est.insert(site, (dx, dy));
+        (dx, dy)
+    }
+}

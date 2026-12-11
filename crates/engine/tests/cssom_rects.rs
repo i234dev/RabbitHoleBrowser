@@ -1,0 +1,174 @@
+//! Boxless controls must not inherit a container's geometry in CSSOM.
+use rabbithole_engine::dom::NodeData;
+use rabbithole_engine::net::Url;
+use rabbithole_engine::{Engine, Page, Viewport};
+
+fn load(body: &str) -> (Engine, Page) {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let page = engine.load_html(
+        &format!("<!doctype html><style>html,body{{margin:0;padding:0;font:16px/20px sans-serif}}</style>{body}"),
+        Url::parse("https://example.test/controls").unwrap(),
+        Viewport { width: 800., height: 600. },
+    );
+    (engine, page)
+}
+
+fn eval(engine: &Engine, page: &mut Page, script: &str) -> String {
+    engine.eval_in_page(page, script).trim_matches(|c| c == '\'' || c == '"').to_string()
+}
+
+#[test]
+fn boxless_controls_and_contents_return_no_client_rects() {
+    let (engine, mut page) = load(r#"
+      <form id=container style="width:380px;height:96px">
+        <div id=password style="display:none"><input id=hiddenChild type=password></div>
+        <input id=hiddenInput type=hidden>
+        <span id=hiddenInline style="display:none">hidden</span>
+        <div id=contents style="display:contents"><div id=child style="width:20px;height:30px"></div></div>
+      </form>
+      <div id=invisible style="visibility:hidden;width:40px;height:17px"></div>
+      <div id=transparent style="opacity:0;width:35px;height:19px"></div>
+      <div id=empty style="position:absolute;left:33px;top:45px;width:0;height:0"></div>
+      <div style="height:2000px"></div>
+    "#);
+    for id in ["password", "hiddenChild", "hiddenInput", "hiddenInline", "contents"] {
+        let node = page.doc.element_by_id(id).unwrap();
+        assert!(page.layout_rect_of(node).is_none(), "#{id}");
+        assert!(page.client_rects_of(node).is_empty(), "#{id}");
+        assert!(page.client_rect_of(node).is_none(), "#{id}");
+    }
+    // The visual fallback remains available for existing GUI/anchor callers.
+    let hidden = page.doc.element_by_id("password").unwrap();
+    let container = page.doc.element_by_id("container").unwrap();
+    assert_eq!(page.rect_of(hidden), page.rect_of(container));
+    let result = eval(&engine, &mut page, r#"
+      function zero(id) {
+        const element=document.getElementById(id),r=element.getBoundingClientRect();
+        return [r.x,r.y,r.width,r.height,element.getClientRects().length,element.offsetWidth,element.offsetHeight].join(',');
+      }
+      ['password','hiddenChild','hiddenInput','hiddenInline','contents'].map(zero).join('|')
+    "#);
+    assert_eq!(result, ["0,0,0,0,0,0,0"; 5].join("|"));
+    let result = eval(&engine, &mut page, r#"
+      ['child','invisible','transparent'].map(id=>{
+        const e=document.getElementById(id),r=e.getBoundingClientRect();
+        return [r.width,r.height,e.getClientRects().length].join(',');
+      }).join('|')
+    "#);
+    assert_eq!(result, "20,30,1|40,17,1|35,19,1");
+    assert_eq!(eval(&engine, &mut page, "const r=document.getElementById('empty').getBoundingClientRect();[r.x,r.y,r.width,r.height,document.getElementById('empty').getClientRects().length].join(',')"), "33,45,0,0,1");
+    assert_eq!(eval(&engine, &mut page, "window.scrollTo(0,300); ['password','hiddenChild','hiddenInput','hiddenInline','contents'].map(zero).join('|')"), ["0,0,0,0,0,0,0"; 5].join("|"));
+}
+
+#[test]
+fn client_geometry_tracks_detachment_and_display_changes() {
+    let (engine, mut page) = load("<div id=host><input id=field style='display:block;width:80px;height:20px;padding:0;border:0'></div>");
+    let result = eval(&engine, &mut page, r#"
+      const field=document.getElementById('field'),host=document.getElementById('host');
+      function box(){const r=field.getBoundingClientRect();return [r.width,r.height,field.getClientRects().length].join(',');}
+      const results=[box()];
+      host.style.display='none';results.push(box());
+      host.style.display='block';results.push(box());
+      field.remove();results.push(box());
+      host.appendChild(field);results.push(box());
+      field.style.display='none';results.push(box());
+      results.join('|')
+    "#);
+    assert_eq!(result, "80,20,1|0,0,0|80,20,1|0,0,0|80,20,1|0,0,0");
+}
+
+#[test]
+fn client_geometry_keeps_viewport_fixed_boxes_in_place_during_scroll() {
+    let (engine, mut page) = load(r#"
+        <div id=fixed style="position:fixed;top:20px;left:30px"><span id=inline>Fixed text</span></div>
+        <div style="position:absolute;top:700px;left:0;transform:translateY(10px)">
+            <div id=contained style="position:fixed;top:10px;left:0">Local fixed box</div>
+        </div>
+        <dialog id=modal><span id=inside>Centered dialog</span></dialog>
+        <div style="height:2000px"></div>
+    "#);
+    let result = eval(&engine, &mut page, r#"
+        const find = id => document.getElementById(id);
+        const top = id => find(id).getBoundingClientRect().top;
+        const lineTop = id => find(id).getClientRects()[0].top;
+        const near = (a, b) => Math.abs(a - b) < 0.01;
+        find('modal').showModal();
+        const props = [top('fixed'), lineTop('inline'), top('modal'), lineTop('inside')];
+        const containedTop = top('contained');
+        window.scrollTo(0, 300);
+        const scrolled = [top('fixed'), lineTop('inline'), top('modal'), lineTop('inside')];
+        [window.scrollY === 300,
+         near(scrolled[0], 20),
+         near(scrolled[2], (innerHeight - find('modal').offsetHeight) / 2),
+         props.every((value, i) => near(value, scrolled[i])),
+         near(top('contained'), containedTop - 300)].join(',');
+    "#);
+    assert_eq!(result, "true,true,true,true,true");
+}
+
+#[test]
+fn svg_fallback_stays_within_a_rendered_svg_subtree() {
+    let (engine, mut page) = load(r#"
+      <div style="width:380px;height:96px">
+        <svg id=icon width=120 height=60><rect id=shape x=1 y=2 width=20 height=10/><g style="display:none"><rect id=hiddenShape width=10 height=10/></g></svg>
+        <svg id=hiddenSvg style="display:none" width=120 height=60><rect id=hiddenSvgChild width=20 height=10/></svg>
+      </div>
+    "#);
+    let result = eval(&engine, &mut page, r#"
+      const icon=document.getElementById('icon').getBoundingClientRect(),shape=document.getElementById('shape').getBoundingClientRect();
+      [icon.width===120,icon.height===60,shape.width>0&&shape.width<=icon.width,shape.height>0&&shape.height<=icon.height,
+       ...['hiddenShape','hiddenSvg','hiddenSvgChild'].map(id=>{const e=document.getElementById(id),r=e.getBoundingClientRect();return r.width===0&&r.height===0&&e.getClientRects().length===0;})].join(',')
+    "#);
+    assert_eq!(result, "true,true,true,true,true,true,true");
+}
+
+#[test]
+fn text_nodes_keep_rendered_parent_geometry_without_reviving_hidden_elements() {
+    let (engine, mut page) = load("<div id=container style='width:380px'><span id=inline>short text</span><span id=contents style='display:contents'>visible text</span><span id=hidden style='display:none'>hidden text</span><div id=skipped style='content-visibility:hidden'><span id=skippedContents style='display:contents'>omitted text</span></div></div>");
+    let inline = page.doc.element_by_id("inline").unwrap();
+    let text = page.doc.descendants(inline).find(|&n| matches!(&page.doc.node(n).data, NodeData::Text(_))).unwrap();
+    let rect = page.layout_rect_of(text).unwrap();
+    assert!(rect.w > 0. && rect.w < 380., "{rect:?}");
+    assert!(rect.h > 0.);
+    assert_eq!(page.layout_rect_of(inline), Some(rect));
+    let hidden = page.doc.element_by_id("hidden").unwrap();
+    let hidden_text = page.doc.descendants(hidden).find(|&n| matches!(&page.doc.node(n).data, NodeData::Text(_))).unwrap();
+    assert!(page.layout_rect_of(hidden_text).is_none());
+    assert!(page.layout_rect_of(hidden).is_none());
+    let contents = page.doc.element_by_id("contents").unwrap();
+    let contents_text = page.doc.descendants(contents).find(|&n| matches!(&page.doc.node(n).data, NodeData::Text(_))).unwrap();
+    let text_rect = page.layout_rect_of(contents_text).unwrap();
+    // The flattened layout may retain only the container's owner ID. Keep
+    // the previous bounded ancestor approximation, not character accuracy.
+    assert!(text_rect.w > 0. && text_rect.w <= 380. && text_rect.h > 0., "{text_rect:?}");
+    assert!(page.layout_rect_of(contents).is_none());
+    assert!(page.client_rects_of(contents).is_empty());
+    let skipped = page.doc.element_by_id("skippedContents").unwrap();
+    let skipped_text = page.doc.descendants(skipped).find(|&n| matches!(&page.doc.node(n).data, NodeData::Text(_))).unwrap();
+    assert!(page.layout_rect_of(skipped_text).is_none());
+    assert_eq!(eval(&engine, &mut page, "document.getElementById('inline').remove(); 'removed'"), "removed");
+    assert!(page.layout_rect_of(text).is_none());
+    assert_eq!(eval(&engine, &mut page, "document.getElementById('contents').style.display='none'; document.getElementById('contents').getClientRects().length"), "0");
+    assert!(page.layout_rect_of(contents_text).is_none());
+}
+
+#[test]
+fn boxless_width_and_height_resolve_to_computed_values() {
+    let (engine, mut page) = load(r#"
+      <div style="display:none">
+        <div id=autoW style="width:auto;padding:20px"></div>
+        <div id=fixedW style="width:100px;padding:20px"></div>
+        <div id=pctW style="width:50%"></div>
+      </div>
+      <div style="display:contents;height:30px" id=contentsH></div>
+      <div id=visible style="width:100px;padding:20px"></div>
+    "#);
+    let get = |engine: &Engine, page: &mut Page, id: &str, prop: &str| {
+        eval(engine, page, &format!("getComputedStyle(document.getElementById('{id}')).{prop}"))
+    };
+    assert_eq!(get(&engine, &mut page, "autoW", "width"), "auto");
+    assert_eq!(get(&engine, &mut page, "fixedW", "width"), "100px");
+    assert_eq!(get(&engine, &mut page, "pctW", "width"), "50%");
+    assert_eq!(get(&engine, &mut page, "contentsH", "height"), "30px");
+    assert_eq!(get(&engine, &mut page, "visible", "width"), "100px");
+}

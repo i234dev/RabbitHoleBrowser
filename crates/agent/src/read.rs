@@ -1,0 +1,832 @@
+//! Read mode: the main content of a page as clean Markdown
+//! (Readability-style scoring), links as refs, without navigation,
+//! footers, related-content blocks or hidden text.
+
+use std::collections::HashMap;
+
+use rabbithole_engine::dom::{Document, NodeId};
+use rabbithole_engine::style::Visibility;
+use rabbithole_engine::Page;
+
+use crate::ax::{clip_text, GeoMap};
+use crate::refs::RefMap;
+
+const POSITIVE: &[&str] = &["article", "body", "content", "entry", "hentry", "main", "page", "post", "text", "blog", "story", "prose", "markdown"];
+const NEGATIVE: &[&str] = &[
+    "comment", "meta", "footer", "footnote", "sidebar", "nav", "menu", "related", "share", "social", "promo", "advert", "ad-", "banner", "cookie", "newsletter",
+    "subscribe", "popup", "modal", "breadcrumb", "widget", "masthead", "outbrain", "taboola", "recommend",
+];
+
+fn class_id(doc: &Document, n: NodeId) -> String {
+    format!("{} {}", doc.attr(n, "class").unwrap_or(""), doc.attr(n, "id").unwrap_or("")).to_lowercase()
+}
+
+fn class_weight(doc: &Document, n: NodeId) -> f32 {
+    let s = class_id(doc, n);
+    if s.trim().is_empty() {
+        return 0.0;
+    }
+    let mut w = 0.0;
+    if NEGATIVE.iter().any(|k| s.contains(k)) {
+        w -= 25.0;
+    }
+    if POSITIVE.iter().any(|k| s.contains(k)) {
+        w += 25.0;
+    }
+    w
+}
+
+fn is_junk(doc: &Document, n: NodeId) -> bool {
+    let s = class_id(doc, n);
+    !s.trim().is_empty() && NEGATIVE.iter().any(|k| s.contains(k)) && !POSITIVE.iter().any(|k| s.contains(k))
+}
+
+fn subtree_visible(page: &Page, n: NodeId) -> bool {
+    let doc = &page.doc;
+    if doc.attr(n, "aria-hidden") == Some("true") {
+        return false;
+    }
+    let Some(st) = page.styles.get(n) else { return false };
+    if st.display == rabbithole_engine::style::Display::None {
+        return false;
+    }
+    if st.opacity < 0.05 {
+        return false;
+    }
+    true
+}
+
+fn style_visible(page: &Page, n: NodeId) -> bool {
+    subtree_visible(page, n) && page.styles.get(n).map(|s| s.visibility != Visibility::Hidden).unwrap_or(false)
+}
+
+fn visible(page: &Page, geo: &GeoMap, n: NodeId) -> bool {
+    if !style_visible(page, n) { return false; }
+    match geo.get(n) {
+        Some(g) => !((g.raw.w < 1.5 && g.raw.h < 1.5) || g.rect.right() <= 0.0 || g.rect.bottom() <= 0.0),
+        None => true,
+    }
+}
+
+fn body_visible(page: &Page) -> bool {
+    let mut current = page.doc.body();
+    while let Some(n) = current {
+        if page.doc.element(n).is_some() && !subtree_visible(page, n) { return false; }
+        current = page.doc.parent(n);
+    }
+    // visibility:hidden is overridable on descendants. Nor does a body with
+    // positioned children need a nonempty own rectangle to have visible prose.
+    true
+}
+
+// Keep main-content selection and the body fallback on the same exclusions.
+// Explicit read(ref) still starts at the requested node, as before.
+fn omitted_block(doc: &Document, n: NodeId) -> bool {
+    matches!(doc.tag(n), Some("script" | "style" | "noscript" | "template" | "nav" | "aside" | "footer" | "form" | "button" | "select" | "input" | "textarea" | "iframe" | "frame" | "dialog" | "svg" | "menu"))
+        || is_junk(doc, n)
+        || matches!(doc.attr(n, "role"), Some("navigation" | "complementary" | "contentinfo" | "dialog" | "alertdialog"))
+}
+
+#[derive(Clone, Copy, Default)]
+struct TextStats {
+    // Unicode scalar values, with whitespace and text-node boundaries normalized
+    // to one space. Neither hidden text nor control values enter this count.
+    chars: usize,
+    links: usize,
+    commas: usize,
+}
+
+impl TextStats {
+    fn append(&mut self, other: Self) {
+        if self.chars > 0 && other.chars > 0 { self.chars += 1; }
+        self.chars += other.chars;
+        self.links += other.links;
+        self.commas += other.commas;
+    }
+}
+
+struct Content {
+    root: NodeId,
+    order: Vec<NodeId>,
+    stats: HashMap<NodeId, TextStats>,
+}
+
+impl Content {
+    fn of(page: &Page) -> Self {
+        let doc = &page.doc;
+        let geo = GeoMap::build(page);
+        let root = doc.body().unwrap_or(Document::ROOT);
+        let mut content = Self { root, order: Vec::new(), stats: HashMap::new() };
+        if !body_visible(page) { return content; }
+        let mut stack = vec![(root, false)];
+        while let Some((n, visited)) = stack.pop() {
+            if let Some(text) = doc.text(n) {
+                // The root is traversed even when visibility:hidden, because
+                // a child may restore visibility. Its own text stays hidden.
+                if doc.parent(n) == Some(root) && !style_visible(page, root) { continue; }
+                let mut stats = TextStats::default();
+                for word in text.split_whitespace() {
+                    if stats.chars > 0 { stats.chars += 1; }
+                    stats.chars += word.chars().count();
+                    stats.commas += word.matches(',').count();
+                }
+                content.stats.insert(n, stats);
+                continue;
+            }
+            if n != root && (omitted_block(doc, n) || !visible(page, &geo, n)) { continue; }
+            if !visited {
+                if doc.element(n).is_some() { content.order.push(n); }
+                stack.push((n, true));
+                stack.extend(doc.flat_children(n).into_iter().rev().map(|c| (c, false)));
+            } else {
+                let mut stats = TextStats::default();
+                for c in doc.flat_children(n) {
+                    stats.append(content.get(c));
+                }
+                if doc.is_element(n, "a") { stats.links = stats.chars; }
+                content.stats.insert(n, stats);
+            }
+        }
+        content
+    }
+
+    fn get(&self, n: NodeId) -> TextStats { self.stats.get(&n).copied().unwrap_or_default() }
+
+    fn substantial(&self, n: NodeId) -> bool {
+        // A small shell labelled main must not hide the prose elsewhere. With
+        // several substantial regions the filtered body is the safe fallback.
+        self.get(n).chars.saturating_mul(2) >= self.get(self.root).chars
+    }
+}
+
+/// The element holding the main content.
+pub fn main_content(page: &Page) -> Option<NodeId> {
+    let content = Content::of(page);
+    select_main(page, &content)
+}
+
+/// Visible, normalized prose in the same live subtree used by read without ref.
+pub(crate) fn main_text_chars(page: &Page) -> usize {
+    let content = Content::of(page);
+    let root = select_main(page, &content).unwrap_or(content.root);
+    content.get(root).chars
+}
+
+fn select_main(page: &Page, content: &Content) -> Option<NodeId> {
+    let doc = &page.doc;
+    let all = &content.order;
+    // Explicit markers first.
+    let explicit: Vec<NodeId> = all.iter().copied().filter(|&n| doc.is_element(n, "main") || doc.attr(n, "role") == Some("main")).collect();
+    if let Some(&m) = explicit.iter().max_by_key(|&&n| content.get(n).chars) {
+        if content.get(m).chars > 200 && content.substantial(m) {
+            // A single big <article> inside main is even better.
+            let arts: Vec<NodeId> = doc.descendants(m).filter(|&d| doc.is_element(d, "article") && content.get(d).chars > 0).collect();
+            if arts.len() == 1 && content.get(arts[0]).chars * 2 > content.get(m).chars && content.substantial(arts[0]) {
+                return Some(arts[0]);
+            }
+            return Some(m);
+        }
+    }
+    let arts: Vec<NodeId> = all.iter().copied().filter(|&n| doc.is_element(n, "article")).collect();
+    if arts.len() == 1 && content.get(arts[0]).chars > 500 && content.substantial(arts[0]) {
+        return Some(arts[0]);
+    }
+    // Readability scoring.
+    let mut scores: HashMap<NodeId, f32> = HashMap::new();
+    for &n in all {
+        let tag = doc.tag(n).unwrap_or("");
+        // A div made of spans/links is prose too (including JS-created cards).
+        // Divs containing paragraphs already receive their children's scores.
+        let inline_div = tag == "div" && !doc.flat_children(n).into_iter().any(|c| {
+            content.get(c).chars > 0 && page.styles.get(c).map(|s| s.display.is_block_level()).unwrap_or(false)
+        });
+        if !matches!(tag, "p" | "pre" | "td" | "blockquote" | "li" | "dd") && !inline_div {
+            continue;
+        }
+        let stats = content.get(n);
+        let len = stats.chars;
+        if len < 25 {
+            continue;
+        }
+        let score = 1.0 + stats.commas as f32 + (len as f32 / 100.0).min(3.0);
+        let mut cur = doc.parent(n);
+        let mut div = 1.0;
+        for _ in 0..3 {
+            let Some(p) = cur else { break };
+            if doc.element(p).is_none() || !content.stats.contains_key(&p) {
+                break;
+            }
+            let base = scores.entry(p).or_insert_with(|| {
+                let t = doc.tag(p).unwrap_or("");
+                let b = match t {
+                    "div" | "article" | "section" | "main" => 5.0,
+                    "pre" | "td" | "blockquote" => 3.0,
+                    "ol" | "ul" | "dl" | "form" | "li" => -3.0,
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "th" => -5.0,
+                    _ => 0.0,
+                };
+                b + class_weight(doc, p)
+            });
+            *base += score / div;
+            div = if div == 1.0 { 2.0 } else { div * 1.5 };
+            cur = doc.parent(p);
+        }
+    }
+    let mut best: Option<(NodeId, f32)> = None;
+    // DOM order also makes ties deterministic, unlike HashMap iteration.
+    for &n in all {
+        let Some(&s) = scores.get(&n) else { continue };
+        if !content.substantial(n) { continue; }
+        let stats = content.get(n);
+        let ld = stats.links as f32 / stats.chars.max(1) as f32;
+        let fs = s * (1.0 - ld);
+        if best.map(|(_, b)| fs > b).unwrap_or(true) {
+            best = Some((n, fs));
+        }
+    }
+    let Some((mut n, s)) = best else { return Some(content.root) };
+    // Climb while the parent holds clearly more of the same content.
+    while let Some(p) = doc.parent(n) {
+        if doc.element(p).is_none() || doc.is_element(p, "body") || !content.stats.contains_key(&p) {
+            break;
+        }
+        let ps = scores.get(&p).copied().unwrap_or(0.0);
+        if ps >= s * 0.8 && content.get(p).chars < content.get(n).chars * 2 {
+            n = p;
+        } else {
+            break;
+        }
+    }
+    Some(n)
+}
+
+struct Md<'a> {
+    page: &'a Page,
+    geo: &'a GeoMap,
+    refs: &'a mut RefMap,
+    frame: usize,
+    links: bool,
+    cites: bool,
+    omit_root_text: Option<NodeId>,
+    out: String,
+}
+
+fn esc_md(s: &str) -> String {
+    s.replace(['⟦', '⟧'], "|")
+}
+
+// Normalize prose only: code spans are opaque to whitespace/punctuation cleanup.
+fn clean_inline(input: &str) -> String {
+    let mut out = String::new();
+    let mut pending = false;
+    let mut pos = 0;
+    while pos < input.len() {
+        let rest = &input[pos..];
+        if rest.starts_with('`') {
+            let count = rest.bytes().take_while(|&b| b == b'`').count();
+            let delimiter = "`".repeat(count);
+            if let Some(end) = rest[count..].find(&delimiter) {
+                if pending && !out.is_empty() { out.push(' '); }
+                let length = count + end + count;
+                out.push_str(&rest[..length]);
+                pos += length;
+                pending = false;
+                continue;
+            }
+            // Consume an unmatched run together (a long literal run must not
+            // rescan its remaining suffix once per backtick).
+            if pending && !out.is_empty() { out.push(' '); }
+            out.push_str(&delimiter);
+            pos += count;
+            pending = false;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        pos += ch.len_utf8();
+        if ch.is_whitespace() { pending = !out.is_empty(); }
+        else {
+            if pending && !matches!(ch, ',' | '.' | ';' | ':' | ')') { out.push(' '); }
+            out.push(ch);
+            pending = false;
+        }
+    }
+    out
+}
+
+fn tick_run(input: &str) -> usize {
+    input.split(|ch| ch != '`').map(str::len).max().unwrap_or(0)
+}
+
+fn inline_code(input: &str) -> String {
+    let input = esc_md(input);
+    if input.is_empty() { return String::new(); }
+    let delimiter = "`".repeat(tick_run(&input) + 1);
+    let padded_spaces = input.starts_with(' ') && input.ends_with(' ') && input.chars().any(|ch| ch != ' ');
+    let padding = if input.starts_with('`') || input.ends_with('`') || padded_spaces { " " } else { "" };
+    format!("{delimiter}{padding}{input}{padding}{delimiter}")
+}
+
+// Keep structural indentation, fences and every byte of preformatted lines.
+fn clean_blocks(input: &str) -> String {
+    let mut lines = Vec::new();
+    let mut fence = None;
+    let mut code_span = None;
+    let mut span_lines = Vec::new();
+    let mut span_indent = 0;
+    let mut blank = false;
+    for line in input.lines() {
+        let mut marker = line.trim_start();
+        while let Some(rest) = marker.strip_prefix('>') { marker = rest.trim_start(); }
+        let ticks = marker.bytes().take_while(|&b| b == b'`').count();
+        let boundary = ticks >= 3 && marker.len() == ticks;
+        if let Some(length) = fence {
+            lines.push(line.to_string());
+            if boundary && ticks == length { fence = None; }
+            continue;
+        }
+        // Inline code may cross a source line. Keep such lines opaque too;
+        // collapsing per-line whitespace would change code before its closer.
+        let was_span = code_span.is_some();
+        if !boundary || was_span {
+            let mut scan = line;
+            while let Some(at) = scan.find('`') {
+                scan = &scan[at..];
+                let run = scan.bytes().take_while(|&b| b == b'`').count();
+                if code_span == Some(run) { code_span = None; }
+                else if code_span.is_none() { code_span = Some(run); }
+                scan = &scan[run..];
+            }
+        }
+        if was_span || code_span.is_some() {
+            if !was_span { span_indent = line.len() - line.trim_start_matches(' ').len(); }
+            span_lines.push(line.to_string());
+            if code_span.is_none() {
+                let joined = span_lines.join("\n");
+                lines.push(format!("{}{}", &joined[..span_indent], clean_inline(&joined[span_indent..])));
+                span_lines.clear();
+            }
+            blank = false;
+        } else if boundary {
+            fence = Some(ticks);
+            blank = false;
+            lines.push(line.to_string());
+        } else if line.trim().is_empty() {
+            if !blank { lines.push(String::new()); }
+            blank = true;
+        } else {
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            lines.push(format!("{}{}", &line[..indent], clean_inline(&line[indent..])));
+            blank = false;
+        }
+    }
+    if !span_lines.is_empty() {
+        // An unmatched literal backtick is prose, not a code delimiter.
+        for line in span_lines {
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            lines.push(format!("{}{}", &line[..indent], clean_inline(&line[indent..])));
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+impl Md<'_> {
+    fn block_sep(&mut self) {
+        let t = self.out.trim_end_matches(' ');
+        let len = t.len();
+        self.out.truncate(len);
+        if self.out.is_empty() || self.out.ends_with("\n\n") {
+            return;
+        }
+        if self.out.ends_with('\n') {
+            self.out.push('\n');
+        } else {
+            self.out.push_str("\n\n");
+        }
+    }
+
+    fn inline(&mut self, n: NodeId) -> String {
+        let mut s = String::new();
+        self.inline_into(n, &mut s);
+        clean_inline(&s)
+    }
+
+    fn inline_into(&mut self, n: NodeId, s: &mut String) {
+        let doc = &self.page.doc;
+        for c in doc.flat_children(n) {
+            if let Some(t) = doc.text(c) {
+                s.push_str(&esc_md(t));
+                continue;
+            }
+            let Some(el) = doc.element(c) else { continue };
+            if !visible(self.page, self.geo, c) || matches!(el.tag.as_str(), "script" | "style" | "noscript" | "template" | "button" | "svg") {
+                continue;
+            }
+            if el.tag == "a" && el.attr("href").is_some() && self.omit_citation(c) { continue; }
+            let structural = !self.links && self.block_element(c);
+            if structural { s.push(' '); }
+            match el.tag.as_str() {
+                "a" if el.attr("href").is_some() => {
+                    if self.omit_citation(c) { continue; }
+                    if self.links {
+                        let text = self.inline(c);
+                        if text.is_empty() { continue; }
+                        let r = self.refs.assign(self.frame, c, "link", &text);
+                        s.push_str(&format!(" [{text}](@e{r}) "));
+                    } else {
+                        // Keep the source edges until the containing prose is
+                        // normalized, including whitespace-only anchors.
+                        self.inline_into(c, s);
+                    }
+                }
+                "strong" | "b" => self.marked_inline(c, "**", s),
+                "em" | "i" => self.marked_inline(c, "*", s),
+                "code" | "kbd" | "samp" => {
+                    let t = doc.text_content(c);
+                    if self.links { s.push(' '); }
+                    s.push_str(&inline_code(&t));
+                    if self.links { s.push(' '); }
+                }
+                "br" => s.push('\n'),
+                "img" => {
+                    if let Some(alt) = el.attr("alt").filter(|a| !a.trim().is_empty()) {
+                        s.push_str(&format!(" ![{}] ", esc_md(alt.trim())));
+                    }
+                }
+                "sup" | "sub" => {
+                    if self.links { s.push_str(&self.inline(c)); }
+                    else { self.inline_into(c, s); }
+                }
+                _ => {
+                    if self.links { s.push(' '); }
+                    self.inline_into(c, s);
+                    if self.links { s.push(' '); }
+                }
+            }
+            if structural { s.push(' '); }
+        }
+    }
+
+    fn marked_inline(&mut self, node: NodeId, marker: &str, out: &mut String) {
+        let mut raw = String::new();
+        self.inline_into(node, &mut raw);
+        let text = clean_inline(&raw);
+        if text.is_empty() { if !self.links { out.push_str(&raw); } return; }
+        if self.links || raw.chars().next().is_some_and(char::is_whitespace) { out.push(' '); }
+        out.push_str(marker); out.push_str(&text); out.push_str(marker);
+        if self.links || raw.chars().next_back().is_some_and(char::is_whitespace) { out.push(' '); }
+    }
+
+    fn omit_citation(&self, n: NodeId) -> bool {
+        if self.cites { return false; }
+        let doc = &self.page.doc;
+        let mut parent = doc.parent(n);
+        let mut in_sup = false;
+        while let Some(node) = parent {
+            if doc.is_element(node, "sup") { in_sup = true; break; }
+            parent = doc.parent(node);
+        }
+        in_sup && doc.attr(n, "href").and_then(|href| self.page.resolve(href)).is_some_and(|url|
+            url.fragment.is_some() && url.without_fragment() == self.page.url.without_fragment())
+    }
+
+    fn block_element(&self, n: NodeId) -> bool {
+        matches!(
+            self.page.doc.tag(n),
+            Some("p" | "div" | "section" | "article" | "ul" | "ol" | "table" | "pre" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "figure" | "header" | "dl" | "hr" | "main" | "aside" | "nav" | "footer" | "form" | "details")
+        ) || self.page.styles.get(n).is_some_and(|style| style.display.is_block_level())
+    }
+
+    fn has_block_child(&self, n: NodeId) -> bool {
+        self.page.doc.child_elements(n).any(|c| self.block_element(c))
+    }
+
+    fn block(&mut self, n: NodeId, list_depth: usize) {
+        let doc = &self.page.doc;
+        for c in doc.flat_children(n) {
+            if let Some(t) = doc.text(c) {
+                if self.omit_root_text == Some(n) { continue; }
+                if !self.links { self.out.push_str(&esc_md(t)); continue; }
+                let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !t.is_empty() {
+                    self.out.push_str(&esc_md(&t));
+                    self.out.push(' ');
+                }
+                continue;
+            }
+            let Some(el) = doc.element(c) else { continue };
+            let tag = el.tag.clone();
+            if omitted_block(doc, c) || !visible(self.page, self.geo, c) {
+                continue;
+            }
+            match tag.as_str() {
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    let level: usize = tag[1..].parse().unwrap_or(2);
+                    let t = self.inline(c);
+                    if !t.is_empty() {
+                        self.block_sep();
+                        self.out.push_str(&format!("{} {}", "#".repeat(level), t));
+                        self.block_sep();
+                    }
+                }
+                "p" => {
+                    let t = self.inline(c);
+                    if !t.is_empty() {
+                        self.block_sep();
+                        self.out.push_str(&t);
+                        self.block_sep();
+                    }
+                }
+                "ul" | "ol" | "dl" => {
+                    self.block_sep();
+                    let ordered = tag == "ol";
+                    let mut i = 0;
+                    for li in doc.child_elements(c).collect::<Vec<_>>() {
+                        if !visible(self.page, self.geo, li) {
+                            continue;
+                        }
+                        i += 1;
+                        let marker = if ordered { format!("{i}.") } else { "-".to_string() };
+                        let indent = "  ".repeat(list_depth);
+                        if self.has_block_child(li) {
+                            // Inline part first, nested lists after.
+                            let mut head = String::new();
+                            for cc in doc.flat_children(li) {
+                                if matches!(doc.tag(cc), Some("ul" | "ol")) {
+                                    continue;
+                                }
+                                if let Some(t) = doc.text(cc) {
+                                    head.push_str(&esc_md(t));
+                                } else if doc.element(cc).is_some() && visible(self.page, self.geo, cc) {
+                                    // Blocks separate prose even when inline links do not.
+                                    let separate = self.links || self.block_element(cc);
+                                    if separate { head.push(' '); }
+                                    self.inline_one(cc, &mut head);
+                                    if separate { head.push(' '); }
+                                }
+                            }
+                            let head = clean_inline(&head);
+                            self.out.push_str(&format!("{indent}{marker} {head}\n"));
+                            for cc in doc.child_elements(li).collect::<Vec<_>>() {
+                                if matches!(doc.tag(cc), Some("ul" | "ol")) {
+                                    let save = std::mem::take(&mut self.out);
+                                    self.block_list(cc, list_depth + 1);
+                                    let nested = std::mem::replace(&mut self.out, save);
+                                    self.out.push_str(&nested);
+                                }
+                            }
+                        } else {
+                            let t = self.inline(li);
+                            if !t.is_empty() {
+                                self.out.push_str(&format!("{indent}{marker} {t}\n"));
+                            }
+                        }
+                    }
+                    self.block_sep();
+                }
+                "pre" => {
+                    self.block_sep();
+                    let t = doc.text_content(c);
+                    let delimiter = "`".repeat((tick_run(&t) + 1).max(3));
+                    self.out.push_str(&delimiter);
+                    self.out.push('\n');
+                    self.out.push_str(&esc_md(&t));
+                    if !t.ends_with('\n') { self.out.push('\n'); }
+                    self.out.push_str(&delimiter);
+                    self.block_sep();
+                }
+                "blockquote" => {
+                    self.block_sep();
+                    let save = std::mem::take(&mut self.out);
+                    self.block(c, list_depth);
+                    let inner = std::mem::replace(&mut self.out, save);
+                    for l in inner.trim().lines() {
+                        self.out.push_str("> ");
+                        self.out.push_str(l);
+                        self.out.push('\n');
+                    }
+                    self.block_sep();
+                }
+                "table" => {
+                    self.block_sep();
+                    let rows: Vec<NodeId> = doc.descendants(c).filter(|&r| doc.is_element(r, "tr")).take(60).collect();
+                    for (i, r) in rows.iter().enumerate() {
+                        let cells: Vec<String> = doc
+                            .child_elements(*r)
+                            .filter(|&x| matches!(doc.tag(x), Some("td" | "th")))
+                            .map(|x| clip_text(&self.inline(x).replace('|', "/"), 240))
+                            .collect();
+                        if cells.is_empty() {
+                            continue;
+                        }
+                        self.out.push_str(&format!("| {} |\n", cells.join(" | ")));
+                        if i == 0 {
+                            self.out.push_str(&format!("|{}\n", " --- |".repeat(cells.len())));
+                        }
+                    }
+                    self.block_sep();
+                }
+                "hr" => {
+                    self.block_sep();
+                    self.out.push_str("---");
+                    self.block_sep();
+                }
+                "img" => {
+                    if let Some(alt) = el.attr("alt").filter(|a| !a.trim().is_empty()) {
+                        self.block_sep();
+                        self.out.push_str(&format!("![{}]", esc_md(alt.trim())));
+                        self.block_sep();
+                    }
+                }
+                "figcaption" => {
+                    let t = self.inline(c);
+                    if !t.is_empty() {
+                        self.block_sep();
+                        self.out.push_str(&format!("*{t}*"));
+                        self.block_sep();
+                    }
+                }
+                "a" | "strong" | "b" | "em" | "i" | "code" | "span" | "small" | "time" | "abbr" | "mark" | "label" | "cite" | "q" | "sup" | "sub" | "br" => {
+                    let mut s = String::new();
+                    // Reuse the inline converter on a one-element slice.
+                    let wrapper = c;
+                    let tmp = {
+                        let mut t = String::new();
+                        self.inline_one(wrapper, &mut t);
+                        t
+                    };
+                    s.push_str(&tmp);
+                    if self.links { self.out.push_str(s.trim()); self.out.push(' '); }
+                    else { self.out.push_str(&s); }
+                }
+                _ => {
+                    // Generic containers: recurse, separating blocks.
+                    let block_like = self.page.styles.get(c).map(|st| !matches!(st.display, rabbithole_engine::style::Display::Inline)).unwrap_or(true);
+                    if block_like {
+                        self.block_sep();
+                    }
+                    self.block(c, list_depth);
+                    if block_like {
+                        self.block_sep();
+                    }
+                }
+            }
+        }
+    }
+
+    fn block_list(&mut self, list: NodeId, depth: usize) {
+        let doc = &self.page.doc;
+        let ordered = doc.is_element(list, "ol");
+        let mut i = 0;
+        for li in doc.child_elements(list).collect::<Vec<_>>() {
+            if !visible(self.page, self.geo, li) {
+                continue;
+            }
+            i += 1;
+            let marker = if ordered { format!("{i}.") } else { "-".to_string() };
+            let t = self.inline(li);
+            if !t.is_empty() {
+                self.out.push_str(&format!("{}{marker} {t}\n", "  ".repeat(depth)));
+            }
+        }
+    }
+
+    /// Inline conversion of a single element (including itself).
+    fn inline_one(&mut self, n: NodeId, s: &mut String) {
+        let doc = &self.page.doc;
+        let Some(parent) = doc.parent(n) else { return };
+        // Convert just this child: temporarily walk parent's children but
+        // only emit `n`.
+        let _ = parent;
+        let Some(el) = doc.element(n) else { return };
+        if el.tag == "a" && el.attr("href").is_some() && self.omit_citation(n) { return; }
+        let structural = !self.links && self.block_element(n);
+        if structural { s.push(' '); }
+        match el.tag.as_str() {
+            "a" if el.attr("href").is_some() => {
+                if self.omit_citation(n) { return; }
+                if self.links {
+                    let text = self.inline(n);
+                    if !text.is_empty() {
+                        let r = self.refs.assign(self.frame, n, "link", &text);
+                        s.push_str(&format!("[{text}](@e{r})"));
+                    }
+                } else { self.inline_into(n, s); }
+            }
+            "strong" | "b" => self.marked_inline(n, "**", s),
+            "em" | "i" => self.marked_inline(n, "*", s),
+            "code" => s.push_str(&inline_code(&doc.text_content(n))),
+            "br" => s.push('\n'),
+            _ => if self.links { s.push_str(&self.inline(n)); } else { self.inline_into(n, s); },
+        }
+        if structural { s.push(' '); }
+    }
+}
+
+/// Byline / date metadata.
+fn metadata(page: &Page) -> Vec<String> {
+    let doc = &page.doc;
+    let mut out = Vec::new();
+    let meta = |name: &str| {
+        doc.descendants(Document::ROOT)
+            .find(|&n| doc.is_element(n, "meta") && (doc.attr(n, "name") == Some(name) || doc.attr(n, "property") == Some(name)))
+            .and_then(|n| doc.attr(n, "content"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(a) = meta("author").or_else(|| meta("article:author").filter(|a| !a.starts_with("http"))) {
+        out.push(format!("By {}", clip_text(&a, 80)));
+    }
+    let date = meta("article:published_time").or_else(|| meta("date")).or_else(|| {
+        doc.descendants(Document::ROOT).find(|&n| doc.is_element(n, "time")).and_then(|n| doc.attr(n, "datetime").map(|s| s.to_string()))
+    });
+    if let Some(d) = date {
+        out.push(clip_text(&d, 40));
+    }
+    out
+}
+
+/// One element's content as Markdown.
+pub fn read_subtree(page: &Page, refs: &mut RefMap, frame: usize, root: NodeId) -> String {
+    read_subtree_with_options(page, refs, frame, root, true, false)
+}
+
+pub fn read_subtree_with_options(page: &Page, refs: &mut RefMap, frame: usize, root: NodeId, links: bool, cites: bool) -> String {
+    let geo = GeoMap::build(page);
+    let mut md = Md { page, geo: &geo, refs, frame, links, cites, omit_root_text: None, out: String::new() };
+    if page.doc.is_element(root, "a") && md.omit_citation(root) { return String::new(); }
+    md.block(root, 0);
+    clean_blocks(&md.out)
+}
+
+/// Main content as Markdown.
+pub fn read(page: &Page, refs: &mut RefMap, frame: usize) -> String {
+    read_with_options(page, refs, frame, true, false)
+}
+
+/// A frameset is a document composed of child documents rather than prose in
+/// its own body. Preserve document/frame order and assign links to each actual
+/// child context so refs remain usable by actions. Ordinary article reads keep
+/// their existing readability exclusions.
+pub(crate) fn read_frameset_with_options(frames: &[crate::ax::FrameView<'_>], refs: &mut RefMap, root: usize, links: bool, cites: bool) -> String {
+    fn visit(frames: &[crate::ax::FrameView<'_>], refs: &mut RefMap, frame: usize, links: bool, cites: bool, seen: &mut [bool], out: &mut String) {
+        let Some(view) = frames.get(frame) else { return };
+        if seen[frame] { return; }
+        seen[frame] = true;
+        if !body_visible(view.page) { return; }
+        let is_frameset = view.page.doc.body().is_some_and(|body| view.page.doc.is_element(body, "frameset"));
+        if is_frameset {
+            for &(node, child) in &view.children {
+                let label = view.page.doc.attr(node,"title").or_else(|| view.page.doc.attr(node,"name")).unwrap_or("frame");
+                out.push_str(&format!("## Frame: {}\n\n", esc_md(label)));
+                visit(frames, refs, child, links, cites, seen, out);
+            }
+        } else {
+            out.push_str(&read_with_options(view.page, refs, frame, links, cites));
+            out.push_str("\n\n");
+        }
+    }
+    let mut out = String::new();
+    if let Some(view) = frames.get(root) {
+        if !body_visible(view.page) { return out; }
+        if !view.page.title.trim().is_empty() { out.push_str(&format!("# {}\n\n", esc_md(view.page.title.trim()))); }
+    }
+    visit(frames, refs, root, links, cites, &mut vec![false;frames.len()], &mut out);
+    clean_blocks(&out)
+}
+
+pub fn read_with_options(page: &Page, refs: &mut RefMap, frame: usize, links: bool, cites: bool) -> String {
+    if !body_visible(page) { return String::new(); }
+    let geo = GeoMap::build(page);
+    let doc = &page.doc;
+    let root = main_content(page).or_else(|| doc.body()).unwrap_or(Document::ROOT);
+    let omit_root_text = if doc.element(root).is_some() && !style_visible(page, root) { Some(root) } else { None };
+    let mut md = Md { page, geo: &geo, refs, frame, links, cites, omit_root_text, out: String::new() };
+    md.block(root, 0);
+    let body = clean_blocks(&md.out);
+    let mut out = String::new();
+    let title = page.title.trim();
+    if !body.starts_with("# ") && !title.is_empty() {
+        out.push_str(&format!("# {}\n\n", clean_inline(&esc_md(title))));
+    }
+    let meta = metadata(page);
+    if !meta.is_empty() {
+        out.push_str(&format!("_{}_\n\n", clean_inline(&esc_md(&meta.join(" · ")))));
+    }
+    out.push_str(&body);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clean_blocks,clean_inline,inline_code};
+    #[test]
+    fn prose_cleanup_preserves_markdown_links_and_code_contents(){
+        assert_eq!(clean_inline("  A\u{a0}\u{a0} [link](@e12) , **bold** ; `x  , y` . ( tail )  "),"A [link](@e12), **bold**; `x  , y`. ( tail)");
+        assert_eq!(clean_inline(&inline_code("`a  b`")),"`` `a  b` ``");
+        assert_eq!(inline_code(" a "),"`  a  `");
+        assert_eq!(inline_code("   "),"`   `");
+        assert_eq!(inline_code(""),"");
+        assert_eq!(clean_blocks("- one  , two\n  - nested   item\n\n\nend"),"- one, two\n  - nested item\n\nend");
+        assert_eq!(clean_blocks("before `a  \n\n b  ` , after ."),"before `a  \n\n b  `, after.");
+    }
+}

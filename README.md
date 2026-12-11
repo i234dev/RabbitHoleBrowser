@@ -1,0 +1,266 @@
+# RabbitHole Browser
+
+[![CI](https://github.com/i234dev/RabbitHoleBrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/i234dev/RabbitHoleBrowser/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+
+**A web browser written from scratch in Rust.** Its own HTML, CSS, layout,
+JavaScript and WebAssembly engines and its own software rasterizer. No
+Chromium, WebKit, Gecko or system webview. It runs as a desktop browser on
+Linux, macOS and Windows, as a command line tool, as an MCP server for LLM
+agents, and as an Android app.
+
+[Download RabbitHole 0.2.66 for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.66).
+
+![about:home rendered by RabbitHole](docs/about-home.png)
+
+![Wikipedia's Web browser article rendered by RabbitHole](docs/wikipedia.png)
+
+_Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
+[Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Capture details](docs/wikipedia.capture.json)
+
+> **Security notice.** Everything runs in one process, with no sandbox and no
+> site isolation. The JavaScript and WebAssembly JITs generate native code in
+> that same process, so a bug in any engine is a bug with full user
+> privileges. Do not use RabbitHole for banking, email, password managers or
+> other sensitive accounts. Report security issues through
+> [GitHub issues](https://github.com/i234dev/RabbitHoleBrowser/issues).
+>
+> An experimental multiprocess mode (`RH_MULTIPROCESS=1`, Linux and macOS
+> only, off by default) runs pages in sandboxed renderer processes, one per
+> site. It is not the default and has known gaps; see
+> [docs/multiprocess.md](docs/multiprocess.md).
+
+## Why this exists
+
+It is a moonshot, and I know it. Writing a browser engine from scratch, without Chromium,
+WebKit, Gecko or a system webview, is close to impossible. Servo and Ladybird
+have had teams of engineers working for years and are still not finished. This
+project is very unlikely to ever reach that level, and it is not trying to
+compete with them.
+
+The experiment is how far one person directing AI coding agents can get when
+every change is held to rigorous, external measurement: WPT, test262, the
+WebAssembly spec suite, Speedometer 3.1, a fixed list of real sites, and two
+real Android phones.
+
+What it is not: a replacement for Chrome, Firefox or Safari; safe for
+sensitive browsing; a product with support guarantees.
+
+AI agents write most of the code. I choose the priorities, review the work and
+decide what ships. A change is accepted only after the conformance suites show
+no regressions against the previous baseline, and performance-sensitive changes
+need a paired Speedometer A/B run with no loss beyond 1 %. Results are recorded
+in dated files under [docs/benchmarks](docs/benchmarks) with the corpus
+revision, the machine and the conditions.
+
+Some of it is subjective. The experience of using a browser every day is hard
+to measure with test suites. So I dogfood it: I try to use RabbitHole as my
+everyday browser on desktop and Android. When a page does not work, an "Open in
+default browser" option sends it to the system browser and I keep going, and
+the failure becomes a bug to fix.
+
+This approach has real risks. Code can overfit to the tests, passing a WPT case
+without implementing the feature in general. Code can grow that nobody fully
+understands. Claims can be inflated. The mitigations are these: the suites are
+large external corpora that the project does not write (WPT about 38,000 pages,
+test262 about 46,000 tests); failing tests are never removed from the baseline
+to improve the numbers; real sites and phones are checked by hand with
+screenshots; measurements are published with their caveats, and historical ones
+are labelled as such. These mitigations reduce the risk. They do not remove it.
+
+## Architecture
+
+```text
+ network (crates/net)
+        |
+        v
+ HTML parser + DOM  -->  CSS parse + style cascade  -->  layout (box tree)
+        ^                          ^                           |
+        |   read / mutate DOM,     |  restyle / relayout       v
+        |   trigger restyle        |                      display list
+   +----+--------------------------+----+                     |
+   |  JS engine (crates/js)              |                     v
+   |  Wasm engine (crates/wasm, wasm-js) |          software rasterizer (crates/gfx)
+   |  web bindings (crates/script)       |                     |
+   +-------------------------------------+                     v
+                                          window (winit + softbuffer) / PNG / MCP response
+```
+
+A Cargo workspace; each stage is its own crate.
+
+| Crate | Role |
+|---|---|
+| `crates/dom` | Arena DOM, mutation log |
+| `crates/html` | HTML tokenizer and tree builder, XML parser |
+| `crates/css` | CSS tokenizer, selectors, stylesheets |
+| `crates/style` | UA stylesheet, cascade, computed values, restyle |
+| `crates/layout` | Box tree, block/inline/flex/grid/table layout, display list |
+| `crates/gfx` | Software rasterizer, fonts, image decoding, canvas 2D |
+| `crates/webgl` | Experimental software WebGL |
+| `crates/svg` | SVG parsing and rendering |
+| `crates/net` | URL, HTTP/2 and HTTP/1.1, cache, cookies, CORS, WebSocket |
+| `crates/js` | JavaScript engine: parser, interpreter, GC, builtins, JIT front-end |
+| `crates/jit` | W^X executable memory and assemblers shared by the JITs |
+| `crates/wasm` | WebAssembly decoder, validator, interpreter, baseline compiler |
+| `crates/wasm-js` | The `WebAssembly` JavaScript API |
+| `crates/script` | Web platform bindings for the JS engine |
+| `crates/media` | Audio output, demuxers and decoders, media elements, MSE |
+| `crates/engine` | Glue: load, style, layout, paint, scripting, frames, input |
+| `crates/agent` | Agent interface: snapshots, refs, actions, read mode |
+| `crates/wpt` | Web Platform Tests runner |
+| `app` | The `rabbithole` binary: GUI, CLI and MCP server |
+| `app-android` | Android activity and APK build |
+
+**Threads and processes today.** There is one process. The UI thread owns the
+window and the browser chrome and presents frames. Each tab's engine runs on
+its own content thread, which rasterizes frames taller than the viewport so
+that scrolling does not wait for page scripts. A panic on a content thread is
+reported as a crashed tab; this is not a security boundary. Workers run on
+their own threads.
+
+## Deliberate trade-offs of this phase
+
+- **CPU rasterization only.** It is easier to debug, deterministic, and
+  pixel-exact against WPT reftests. GPU compositing (textured layers through
+  OpenGL/GLES, with the software rasterizer kept for page pixels) is the next
+  phase.
+- **Single process.** It is simpler to build and to measure. Multiprocess
+  operation with sandboxing is a later phase and the main blocker for
+  sensitive use.
+- **Baseline JITs only, no optimizing tier.** The JavaScript JIT targets x86-64
+  and AArch64, the WebAssembly compiler x86-64. Correctness comes first; an
+  optimizing tier follows the security work, because every new tier is also new
+  attack surface.
+- **System decoders for some video.** AV1 and VP9 are decoded in Rust; H.264
+  uses the system decoder (Media Foundation on Windows, VideoToolbox on macOS,
+  `AMediaCodec` on Android), so Linux has no H.264 for now. See
+  [media codec support](docs/media.md).
+
+## Status (v0.2.66)
+
+| Phase | Scope | Status | Exit criteria |
+|---|---|---|---|
+| 1. Engines and web compatibility | HTML, CSS, layout, JS, Wasm, web APIs | Mostly done | Conformance suites at the levels below and the smoke-site list usable; remaining work is long-tail |
+| 2. Usability | Android app and mobile UI, memory use, media, optional ad blocking | In progress | Daily browsing of the smoke sites on both test phones without crashes or memory kills |
+| 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
+| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Experimental on Linux and macOS, off by default (`RH_MULTIPROCESS=1`); Windows and Android not started | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
+| 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Not started | Measured Speedometer speedups over the baseline JIT, plus hardening |
+| 6. Embeddable engine | Public API of the engine | Not started | A stable Rust API to embed the engine in other applications |
+
+See [the roadmap](docs/ROADMAP.md) for each phase in detail and
+[the changelog](CHANGELOG.md) for release history.
+
+## Numbers with context
+
+| Measure | Result | Date and revision | Corpus and conditions |
+|---|---|---|---|
+| test262 | 99.99 % (46,060 / 46,064 run) | 2026-11-30, 0.2.57 candidate `5ab2d9b4` | Corpus `2e58f87`, profile ci, 8 workers, interpreter and forced JIT. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
+| WPT testharness | 94.6 % of subtests (2,049,634 / 2,167,309; 38,242 pages) | 2026-12-06, 0.2.64 candidate `16687e91` | WPT `831baf28`, native manifest, wptserve-only variants excluded, i7-12700H under WSL2. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-2026-12-06-v0.2.64.md). 0.2.65 against 0.2.64 on a MacBook Air M5 (macOS, 10 December): 2,049,734 vs 2,049,740 subtests, losses explained. [Record](docs/benchmarks/wpt-2026-12-10-v0.2.65.md) |
+| WPT testharness on macOS | 94.6% (2,049,900 / 2,167,720 counted cases); base 2,049,859 / 2,167,726 | 2026-12-11, `4e9a3f86` vs `b926a44f` | WPT `831baf28`, 38,242 pages per revision, MacBook Air M5, profile ci, four workers per run, 5 s timeout and 15 s for long tests. [Record](docs/benchmarks/wpt-2026-12-11-v0.2.66.md) |
+| WPT CSS reftests | 87.0 % (17,066 / 19,627) | 2026-11-30, `5ab2d9b4` | WPT `831baf28`, 8 workers, automatic mouse actions. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
+| WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-11-30, `5ab2d9b4` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
+| WebGL Khronos conformance | `conformance` 80,708 / 80,881 subtests; `conformance2` 256,925 / 257,004; 1,696 of 1,891 pages without failures, 97 pages not finishing in 30 s | 2026-12-03, 0.2.61 `83d3dfa1` | KhronosGroup/WebGL `39443210`, deqp excluded, MacBook Air M5. Subtest counts are not conformance; Three.js compatibility is not established. [Record](docs/webgl.md#conformance-record) |
+| Speedometer 3.1 | Median geometric mean 74.31 ms for the 0.2.66 candidate (`4e9a3f86`) vs 73.91 ms for 0.2.65 (`b926a44f`), median pair ratio 0.9940 (1 of 20 pairs faster) | 2026-12-11 | Corpus `1386415be8fe`, MacBook Air M5 on AC power, headless `shot`, ARM64 release, native JIT, 20 alternating pairs. [Record](docs/benchmarks/speedometer-2026-12-11-v0.2.66.md) |
+| Acid2 and Acid3 | Acid2: 0 pixels different from the reference; Acid3: 100 / 100 | 2026-11-29, 0.2.56 candidate `51dc6a1c` | Both JIT modes. [Record](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
+| html5lib tree construction; WHATWG URL | 1,945 / 1,945; 899 / 899 (+ 278 / 278 setters) | 2026-11-30, `5ab2d9b4`; 2026-11-29, `51dc6a1c` | WPT `831baf28`, profile ci. [html5lib](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) · [URL](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
+
+The only x86-64 JIT-versus-interpreter figure measured on the same build is
+old: +2.0 % on the full Speedometer 3.1 (median 1.020×, 10 of 10 blocks,
+2026-11-17; [record](docs/benchmarks/speedometer-2026-11-17-jit-default.md)).
+It is being re-measured, and no other JIT gain is claimed.
+
+The complete earlier table and historical figures are in
+[CHANGELOG.md](CHANGELOG.md); measurement sources are described in
+[tools/metrics/README.md](tools/metrics/README.md). The built-in `about:home`
+page shows the compiled version and the latest dated results from the
+committed records.
+
+## Known limitations
+
+- No process isolation, sandbox or site isolation by default (see the security
+  notice; `RH_MULTIPROCESS=1` is experimental).
+- WebGL1 and WebGL2 are experimental software implementations: no
+  multisampling (`antialias` is always false), no compressed textures, no
+  WebGPU, and Three.js compatibility is not established. See
+  [docs/webgl.md](docs/webgl.md).
+- No H.264 decoding on Linux. HE-AAC plays as its AAC-LC core (no SBR/PS)
+  on every platform.
+- Memory use on heavy pages is high; reducing it is part of the current phase,
+  especially on Android. On a 4 GB phone with more than a hundred tabs, a
+  heavy page can stay blank for minutes while the app is short of memory.
+- On Android, a swipe can leave YouTube Shorts on the same video. Long
+  YouTube videos can stop when the player requires attestation. Some Reddit
+  feeds scroll slowly or show blank areas.
+- One service-worker performance-timing test times out in the 0.2.66
+  candidate, and a media track loading test can fail intermittently.
+  [WPT record](docs/benchmarks/wpt-2026-12-11-v0.2.66.md)
+- Complex sign-in flows (for example Google Account) have layout and
+  interaction gaps.
+- WebRTC: data channels only, with no camera, microphone or media tracks.
+- Service Workers are partial: in-memory, top-level GET navigation and fetch
+  only. See [docs/service-workers.md](docs/service-workers.md).
+- No Temporal API; Intl is partial.
+
+## Building
+
+Requires a recent stable Rust toolchain.
+
+```sh
+cargo build --release
+./target/release/rabbithole
+```
+
+On Linux the GUI needs an X11 or Wayland session; the headless commands and
+the MCP server do not need a display. Machines without a system C toolchain can
+use Zig as the linker: see `scripts/dev-env.sh`. Application icons are
+generated with `python3 scripts/make-icons.py`.
+
+**Android.** An arm64 APK is built with `app-android/build-apk.sh [OUTPUT.apk]`.
+It needs the `aarch64-linux-android` Rust target, NDK r27 or newer, Android
+build-tools, `android.jar` and a JDK; the header of that script lists the
+variables.
+
+## Usage
+
+```sh
+rabbithole https://example.com                                   # desktop browser
+rabbithole screenshot https://example.com -o example.png         # headless PNG
+rabbithole text https://example.com                              # readable text
+claude mcp add rabbithole -- /path/to/rabbithole mcp             # MCP server
+```
+
+The MCP server gives agents a semantic snapshot of the page with element refs,
+actions on those refs and a read mode; see [docs/AI_INTERFACE.md](docs/AI_INTERFACE.md).
+Keyboard shortcuts, all CLI commands and the MCP tool list are in
+[docs/usage.md](docs/usage.md). The full feature list is in
+[docs/features.md](docs/features.md).
+
+## Dependencies
+
+External crates cover platform plumbing, TLS, codecs, font shaping and
+outlines, cryptography and the WebRTC transport, not browser engine
+functionality. The main ones are `winit` and `softbuffer` (window and pixels),
+`rustls`/`ring` and AWS-LC (TLS and cryptography), `rustybuzz` and `fontdue`
+(shaping and outlines), `rav1d`, `rusty_vp9`, `symphonia`, `opus` and the
+`image` family (media and images), `str0m` (ICE, DTLS, SRTP) and `sctp-proto`
+(data channels, vendored in `vendor/sctp-proto` with a small patch).
+
+Third-party code is limited to libraries; no code from other browser engines is
+used. The one ported algorithm is the HTML editing reference implementation
+from web-platform-tests (BSD-3-Clause) in
+`crates/script/src/js/editing_spec.js`. An embedded IANA tz database (public
+domain) backs time zones. See [third-party notices](THIRD_PARTY_NOTICES).
+
+## Roadmap, contributing and licence
+
+The plan is in [docs/ROADMAP.md](docs/ROADMAP.md) and the history in
+[CHANGELOG.md](CHANGELOG.md).
+
+Issues and bug reports are the most useful contribution, especially with a URL
+and a screenshot. Pull requests are welcome, but the project is directed by one
+person, so please open an issue first for anything large.
+
+RabbitHole is licensed under the [Apache License, Version 2.0](LICENSE).
+See [NOTICE](NOTICE) for project attribution and
+[third-party notices](THIRD_PARTY_NOTICES) for bundled components. The
+bundled DejaVu fonts have their [own license](assets/fonts/LICENSE-DejaVu.txt).

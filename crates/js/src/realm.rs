@@ -1,0 +1,1987 @@
+//! The realm: heap, intrinsics, global object, job queue and the embedding API.
+
+use crate::bytecode::FunctionCode;
+use crate::value::V;
+use crate::heap::*;
+use crate::value::*;
+use crate::vm::Frame;
+use std::any::Any;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+type ScriptCacheEntry = (Rc<str>, bool, Rc<str>, Rc<FunctionCode>);
+rabbithole_tls::thread_local! {
+    static SCRIPT_CODE: RefCell<(VecDeque<ScriptCacheEntry>, usize)> = RefCell::new((VecDeque::new(), 0));
+}
+
+/// Empty this thread's caches of compiled scripts and recycled property
+/// vectors (memory trim; they refill on use).
+pub fn trim_thread_caches() {
+    let cache = SCRIPT_CODE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    drop(cache);
+    crate::shape::clear_value_pool();
+}
+
+pub const SYM_ITERATOR: SymbolId = SymbolId(0);
+pub const SYM_ASYNC_ITERATOR: SymbolId = SymbolId(1);
+pub const SYM_HAS_INSTANCE: SymbolId = SymbolId(2);
+pub const SYM_TO_PRIMITIVE: SymbolId = SymbolId(3);
+pub const SYM_TO_STRING_TAG: SymbolId = SymbolId(4);
+pub const SYM_SPECIES: SymbolId = SymbolId(5);
+pub const SYM_IS_CONCAT_SPREADABLE: SymbolId = SymbolId(6);
+pub const SYM_UNSCOPABLES: SymbolId = SymbolId(7);
+pub const SYM_MATCH: SymbolId = SymbolId(8);
+pub const SYM_MATCH_ALL: SymbolId = SymbolId(9);
+pub const SYM_REPLACE: SymbolId = SymbolId(10);
+pub const SYM_SEARCH: SymbolId = SymbolId(11);
+pub const SYM_SPLIT: SymbolId = SymbolId(12);
+pub const SYM_DISPOSE: SymbolId = SymbolId(13);
+pub const SYM_ASYNC_DISPOSE: SymbolId = SymbolId(14);
+
+pub const WELL_KNOWN_SYMBOLS: [(&str, SymbolId); 15] = [
+    ("iterator", SYM_ITERATOR),
+    ("asyncIterator", SYM_ASYNC_ITERATOR),
+    ("hasInstance", SYM_HAS_INSTANCE),
+    ("toPrimitive", SYM_TO_PRIMITIVE),
+    ("toStringTag", SYM_TO_STRING_TAG),
+    ("species", SYM_SPECIES),
+    ("isConcatSpreadable", SYM_IS_CONCAT_SPREADABLE),
+    ("unscopables", SYM_UNSCOPABLES),
+    ("match", SYM_MATCH),
+    ("matchAll", SYM_MATCH_ALL),
+    ("replace", SYM_REPLACE),
+    ("search", SYM_SEARCH),
+    ("split", SYM_SPLIT),
+    ("dispose", SYM_DISPOSE),
+    ("asyncDispose", SYM_ASYNC_DISPOSE),
+];
+
+#[derive(Debug, Clone)]
+pub struct SymbolInfo {
+    pub description: Option<JsStr>,
+    pub is_private: bool,
+    pub registered: bool,
+}
+
+/// Commonly used intrinsic objects. Less common prototypes live in `others`.
+pub struct Intrinsics {
+    pub object_proto: ObjectId,
+    pub function_proto: ObjectId,
+    pub array_proto: ObjectId,
+    pub string_proto: ObjectId,
+    pub number_proto: ObjectId,
+    pub boolean_proto: ObjectId,
+    pub symbol_proto: ObjectId,
+    pub bigint_proto: ObjectId,
+    pub error_proto: ObjectId,
+    pub iterator_proto: ObjectId,
+    pub array_iterator_proto: ObjectId,
+    pub generator_proto: ObjectId,
+    pub async_generator_proto: ObjectId,
+    pub promise_proto: ObjectId,
+    pub promise_ctor: ObjectId,
+    pub object_ctor: ObjectId,
+    pub array_ctor: ObjectId,
+    pub function_ctor: ObjectId,
+    pub eval_fn: ObjectId,
+    pub others: HashMap<&'static str, ObjectId, FxBuild>,
+}
+
+impl Intrinsics {
+    pub fn get(&self, name: &str) -> Option<ObjectId> {
+        match name {
+            "ObjectPrototype" => Some(self.object_proto),
+            "FunctionPrototype" => Some(self.function_proto),
+            "ArrayPrototype" => Some(self.array_proto),
+            "StringPrototype" => Some(self.string_proto),
+            "NumberPrototype" => Some(self.number_proto),
+            "BooleanPrototype" => Some(self.boolean_proto),
+            "SymbolPrototype" => Some(self.symbol_proto),
+            "BigIntPrototype" => Some(self.bigint_proto),
+            "ErrorPrototype" => Some(self.error_proto),
+            "IteratorPrototype" => Some(self.iterator_proto),
+            "ArrayIteratorPrototype" => Some(self.array_iterator_proto),
+            "GeneratorPrototype" => Some(self.generator_proto),
+            "AsyncGeneratorPrototype" => Some(self.async_generator_proto),
+            "PromisePrototype" => Some(self.promise_proto),
+            "Promise" => Some(self.promise_ctor),
+            "Object" => Some(self.object_ctor),
+            "Array" => Some(self.array_ctor),
+            "Function" => Some(self.function_ctor),
+            _ => self.others.get(name).copied(),
+        }
+    }
+}
+
+pub enum Job {
+    Reaction { reaction: PromiseReaction, argument: Value },
+    ResolveThenable { promise: ObjectId, thenable: Value, then: Value },
+    Callback { func: Value, this: Value, args: Vec<Value> },
+}
+
+#[derive(Default)]
+pub struct RootTable {
+    next: u64,
+    pub values: HashMap<u64, Value>,
+}
+
+/// Keeps a value alive across garbage collections until dropped.
+pub struct Root {
+    id: u64,
+    table: Rc<RefCell<RootTable>>,
+    value: Value,
+}
+
+impl Root {
+    pub fn value(&self) -> Value {
+        self.value.clone()
+    }
+    pub fn object(&self) -> Option<ObjectId> {
+        self.value.as_object()
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        self.table.borrow_mut().values.remove(&self.id);
+    }
+}
+
+impl std::fmt::Debug for Root {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Root({:?})", self.value)
+    }
+}
+
+pub type ConsoleSink = Box<dyn FnMut(&str, String)>;
+
+/// HostEnsureCanCompileStrings: called with the compilation type
+/// (`"eval"` or `"Function"`) and the source before code is compiled from
+/// strings (`eval`, the Function constructors); an error refuses it.
+pub type CompileStringsHook = fn(&mut Realm, &str, &str) -> crate::interop::JsResult<()>;
+
+/// Smallest growth of the thread's memory that triggers a collection (see
+/// [`Realm::maybe_gc`]).
+pub const GC_MIN_BYTES: isize = 4 << 20;
+
+/// The next collection starts after the thread's allocations grew by
+/// `in_use / GC_GROWTH_DIVISOR` (2 by default; small devices use a larger
+/// divisor to collect sooner).
+static GC_GROWTH_DIVISOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+
+pub fn set_gc_growth_divisor(divisor: usize) {
+    GC_GROWTH_DIVISOR.store(divisor.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Most objects allocated between two cycles (see [`Realm::gc_cycle_done`]),
+/// unless the heap left by the last cycle is larger than twice this. The
+/// object table never shrinks below its highest live slot and a forced
+/// finish only comes after four times this many allocations, so on devices
+/// with little memory the default (no cap) let one busy page grow the table
+/// to millions of slots of 96 bytes.
+static GC_MAX_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+pub fn set_gc_max_objects(objects: usize) {
+    GC_MAX_OBJECTS.store(objects.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The trigger for the next cycle: `base`, limited by [`GC_MAX_OBJECTS`]
+/// (which never goes below half the objects the last cycle left alive, so a
+/// large live heap is not collected again and again).
+fn capped_gc_threshold(base: usize, live: usize) -> usize {
+    cap_threshold(base, live, GC_MAX_OBJECTS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn cap_threshold(base: usize, live: usize, cap: usize) -> usize {
+    base.min(cap.max(live / 2))
+}
+
+/// Receiver of one line per finished collection cycle (diagnostics; the
+/// Android app installs one when `debug.rabbithole.gctrace` is 1).
+static GC_LOG: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+pub fn set_gc_log(hook: fn(&str)) {
+    let _ = GC_LOG.set(hook);
+}
+/// Host memory of dropped frames that alone makes a collection due (at
+/// least; more when the heap's own budget is larger): a page closing a
+/// frame now and then collects on its usual schedule.
+const GC_EXTERNAL_MIN_BYTES: isize = 96 << 20;
+
+/// Objects allocated between two cycles, in percent of the objects alive
+/// after the last one (see [`GcPacing::growth`]). Marking costs in
+/// proportion to the live objects and sweeping to the dead ones, so letting
+/// twice the live count be allocated halves the marking per allocation;
+/// memory stays bounded by the separate trigger on bytes.
+const GC_GROWTH: usize = 200;
+
+/// During a collection cycle, a slice runs once the program allocated this
+/// many objects or bytes since the previous one.
+const GC_SLICE_OBJECTS: usize = 2048;
+const GC_SLICE_BYTES: isize = 512 << 10;
+/// Idle time shorter than this is left alone.
+const GC_IDLE_MIN: std::time::Duration = std::time::Duration::from_micros(300);
+
+/// `RH_GC_STRESS=1`: a whole collection at every safe point.
+pub(crate) const GC_STRESS_FULL: u8 = 1;
+/// `RH_GC_STRESS=inc`: a few units of incremental work at every safe point.
+pub(crate) const GC_STRESS_INCREMENTAL: u8 = 2;
+
+/// Pacing of the incremental collector.
+pub(crate) struct GcPacing {
+    /// `RH_GC_INCREMENTAL=0` collects all at once.
+    pub incremental: bool,
+    /// `RH_NO_GC`: never collect automatically.
+    pub no_gc: bool,
+    /// Length of a slice inside running script (`RH_GC_SLICE_US`).
+    pub slice: std::time::Duration,
+    /// `RH_GC_STRESS` mode (0, [`GC_STRESS_FULL`], [`GC_STRESS_INCREMENTAL`]).
+    pub stress: u8,
+    /// How many objects may be allocated between cycles, in percent of the
+    /// objects the last cycle left alive (at least 50 000), `RH_GC_GROWTH`.
+    pub growth: usize,
+    pub stress_n: u32,
+    /// When the running cycle started, and the allocation counters then.
+    pub cycle_start: std::time::Instant,
+    pub cycle_alloc: usize,
+    pub cycle_bytes: isize,
+    /// Allocation counters at the end of the last slice.
+    pub last_alloc: usize,
+    pub last_bytes: isize,
+    /// Slices of the running cycle, the longest and their total.
+    pub slices: u32,
+    pub max_slice: std::time::Duration,
+    pub work: std::time::Duration,
+}
+
+impl GcPacing {
+    fn from_env() -> GcPacing {
+        let var = |k: &str| std::env::var(k).ok();
+        GcPacing {
+            incremental: var("RH_GC_INCREMENTAL").map(|v| v != "0").unwrap_or(true),
+            no_gc: var("RH_NO_GC").is_some(),
+            slice: std::time::Duration::from_micros(var("RH_GC_SLICE_US").and_then(|v| v.parse().ok()).unwrap_or(1000)),
+            stress: match var("RH_GC_STRESS").as_deref() {
+                None => 0,
+                Some("inc" | "incremental" | "2") => GC_STRESS_INCREMENTAL,
+                Some(_) => GC_STRESS_FULL,
+            },
+            growth: var("RH_GC_GROWTH").and_then(|v| v.parse().ok()).filter(|&g| g > 0).unwrap_or(GC_GROWTH),
+            stress_n: 0,
+            cycle_start: std::time::Instant::now(),
+            cycle_alloc: 0,
+            cycle_bytes: 0,
+            last_alloc: 0,
+            last_bytes: 0,
+            slices: 0,
+            max_slice: std::time::Duration::ZERO,
+            work: std::time::Duration::ZERO,
+        }
+    }
+}
+
+/// See [`Realm::foreign_native`].
+pub type ForeignNativeHook = fn(&mut Realm, &mut dyn FnMut(&mut Realm) -> crate::interop::JsResult<Value>) -> crate::interop::JsResult<Value>;
+
+/// Realms alive in the process (diagnostics: leaked documents show up here).
+pub static LIVE_REALMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct LiveRealm;
+
+impl LiveRealm {
+    fn new() -> LiveRealm {
+        LIVE_REALMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LiveRealm
+    }
+}
+
+impl Drop for LiveRealm {
+    fn drop(&mut self) {
+        LIVE_REALMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// (With the `jit` feature the same is done by its `Drop for Realm`.)
+#[cfg(not(feature = "jit"))]
+impl Drop for Realm {
+    fn drop(&mut self) {
+        crate::heap::park(&mut self.heap);
+    }
+}
+
+pub struct Realm {
+    live: LiveRealm,
+    pub heap: Heap,
+    pub intrinsics: Intrinsics,
+    pub symbols: Vec<SymbolInfo>,
+    symbol_registry: HashMap<JsStr, SymbolId>,
+    pub global: ObjectId,
+    pub global_lex: crate::ic::GlobalLex,
+    pub jobs: VecDeque<Job>,
+    /// Values of jobs currently running (popped from `jobs`), kept alive.
+    pub job_roots: Vec<Vec<Value>>,
+    pub frames: Vec<Frame>,
+    roots: Rc<RefCell<RootTable>>,
+    pub console_sink: Option<ConsoleSink>,
+    /// See [`CompileStringsHook`]; `None`: always allowed.
+    pub compile_strings_hook: Option<CompileStringsHook>,
+    /// Template objects by (code, site), with the realm of the code.
+    pub template_cache: HashMap<(usize, u32), (ObjectId, u16)>,
+    /// Depth of native calls currently on the Rust stack.
+    pub native_depth: usize,
+    /// Natives on the Rust stack that are not `gc_safe`: no collection
+    /// while there are any (see [`NativeFunction::gc_safe`]).
+    pub gc_block: usize,
+    /// Receivers, arguments and [`Realm::native_root`] slots of the
+    /// `gc_safe` natives running.
+    pub native_roots: Vec<Value>,
+    /// Cached closure shapes (see `make_closure`).
+    /// Prototype epoch at which `Array.prototype` and `Object.prototype`
+    /// were last seen without indexed properties (0: not known).
+    pub(crate) array_protos_index_free: u32,
+    pub(crate) closure_shapes: Option<crate::vm::ClosureShapes>,
+    /// `new.target` for the innermost native constructor call.
+    pub new_target_stack: Vec<Value>,
+    pub gc_threshold: usize,
+    /// [`crate::alloc::thread_bytes_in_use`] after the last collection, and
+    /// how much it may grow before the next one.
+    gc_bytes_base: isize,
+    /// Memory outside this thread's accounted allocations that the next
+    /// collection may release (see [`Realm::note_external_bytes`]).
+    gc_external_bytes: isize,
+    /// [`Realm::gc_external_bytes`] alone exceed the budget.
+    pub(crate) gc_external_due: bool,
+    /// An idle-time cycle was requested ([`Realm::request_idle_gc`]); read
+    /// only by `gc_idle`.
+    gc_idle_requested: bool,
+    /// The compaction pass that follows a requested idle cycle, while it
+    /// has work left (see [`crate::heap::Compactor`]); and the result of the
+    /// last finished pass.
+    compactor: Option<Box<crate::heap::Compactor>>,
+    last_compaction: Option<crate::heap::CompactStats>,
+    pub gc_bytes_budget: isize,
+    /// Incremental collector pacing (see [`Realm::maybe_gc`]).
+    pub(crate) gcx: GcPacing,
+    /// When set, running JavaScript past this instant is interrupted with an
+    /// uncatchable "Script execution timed out" error (watchdog).
+    pub deadline: Option<std::time::Instant>,
+    /// (wall clock, thread CPU time) when the deadline was set (see
+    /// [`Realm::watch_now`]).
+    watch_origin: Option<(std::time::Instant, std::time::Duration)>,
+    /// Watchdog budget of one task (see [`Realm::begin_task`]); `None`
+    /// leaves the deadline to explicit [`Realm::set_deadline`] calls.
+    pub task_budget: Option<std::time::Duration>,
+    /// A timeout is unwinding: `catch`/`finally` handlers are skipped.
+    pub(crate) terminating: bool,
+    pub gc_enabled: bool,
+    pub unhandled_rejections: Vec<Value>,
+    /// Maximum JS frames (Chrome allows roughly 10-13k simple frames).
+    pub max_frames: usize,
+    /// Backstop on nested native calls; the real bound is the native
+    /// stack itself (see [`crate::stack`]).
+    pub max_native_depth: usize,
+    /// Most heap objects a realm may hold (garbage included while native
+    /// code is on the stack and no collection can run); past it running
+    /// script is stopped with an uncatchable "Out of memory" RangeError
+    /// instead of the process aborting on a failed allocation.
+    pub heap_limit: usize,
+    /// AgentCanSuspend(): `Atomics.wait` may block this agent's thread
+    /// (false for a page's main thread).
+    pub can_block: bool,
+    /// Pending `Atomics.waitAsync` promises of this realm.
+    pub(crate) atomics_async_waiters: u32,
+    /// Call-site index set by `Op::EvalSite` for the following `CallEval`.
+    pub(crate) eval_site: u32,
+    /// A generator is being resumed by `return()` (see `Op::ResumeIsReturn`).
+    pub(crate) resume_mode: u8,
+    /// Outcome of the last `Op::YieldStarStep` / `YieldStarCheck`: (kind, mode).
+    pub(crate) ystar: (u8, u8),
+    /// The value the next `Exit::Yield` carries is already an iterator
+    /// result object (`yield*` in a sync generator).
+    pub(crate) yield_raw: bool,
+    /// Host hook for `import()` / modules (unused by the core).
+    pub host_data: Option<Box<dyn Any>>,
+    /// Extra GC roots maintained by the host (e.g. DOM node wrappers).
+    pub extra_roots: Vec<Value>,
+    pub ops_executed: u64,
+    /// The native function object currently executing (for captures).
+    pub current_callee: Option<ObjectId>,
+    /// Arrays currently being joined (cycle guard for `Array.prototype.join`).
+    pub join_stack: Vec<ObjectId>,
+    /// ECMAScript module records and the host module hooks.
+    pub modules: crate::modules::ModuleRegistry,
+    /// Countdown to the next GC / watchdog safe point in the VM loop.
+    pub(crate) tick: u32,
+    /// Countdown to the next collection check at calls from Rust into
+    /// JavaScript (kept apart from `tick`, whose safe points it must not
+    /// consume).
+    pub(crate) entry_ticks: u32,
+    /// How the innermost run loop ended (see `Realm::run_inner`).
+    pub(crate) loop_end: Option<crate::interop::JsResult<crate::vm::Exit>>,
+    /// Baseline compiler state.
+    #[cfg(feature = "jit")]
+    pub(crate) jit: crate::jit::State,
+    /// Value slots of all active frames (see `vm::Frame`).
+    pub vstack: Vec<Value>,
+    /// Reusable buffer for call arguments taken off the operand stack.
+    pub(crate) arg_buf: Vec<Value>,
+    /// Megamorphic property cache: inline-cache records by (receiver
+    /// shape, key), consulted when an instruction's own cache misses.
+    pub(crate) mega: Vec<crate::ic::MegaEntry>,
+    /// `RegExp.prototype` as built; see `builtins::regexp::pristine`.
+    pub(crate) regexp_pristine: Option<Box<crate::builtins::regexp::Pristine>>,
+    /// Input and capture ranges of the last successful built-in RegExp
+    /// match (legacy `RegExp.$1`, `lastMatch`, ...).
+    pub(crate) regexp_last: Option<(JsStr, Vec<Option<(usize, usize)>>)>,
+    /// Run after a native function returns when the host asked for it
+    /// with [`request_post_native`] (custom element reactions of DOM
+    /// methods: `[CEReactions]`).
+    pub post_native: Option<fn(&mut Realm)>,
+    /// Host cleanup that runs after a complete microtask checkpoint.
+    pub after_job_checkpoint: Option<fn(&mut Realm)>,
+    /// Run after the running realm changed (see [`Realm::switch_realm`]):
+    /// hosts that keep per-realm state (several browsing contexts sharing
+    /// one agent) switch it here. Never called with a single realm.
+    pub on_realm_switch: Option<fn(&mut Realm)>,
+    /// Wraps the call of a native function of another realm than its
+    /// caller's (run with the native's realm running): hosts that keep
+    /// per-realm environments set up the native's around the call.
+    pub foreign_native: Option<ForeignNativeHook>,
+    /// Called when a weak realm (see [`Realm::set_realm_weak`]) was
+    /// collected: its index may be reused by the next realm.
+    pub on_realm_collected: Option<fn(&mut Realm, u16)>,
+    /// Weak realms, by index, with the host roots that live with them.
+    pub(crate) weak_realms: Vec<Option<Vec<ObjectId>>>,
+    /// Indices of collected realms, reused by [`Realm::create_realm`].
+    pub(crate) free_realms: Vec<u16>,
+    /// The running realm (ECMAScript Realm Record) among those sharing
+    /// this agent and heap: its intrinsics, global object and global
+    /// lexical bindings are the fields above; the others wait in
+    /// `realms` (see [`Realm::create_realm`]).
+    pub current_realm: u16,
+    /// The realm that entered the innermost run loop (see `Realm::run`).
+    pub(crate) entry_realm: u16,
+    /// Realm records by index; the running one's slot is empty. Empty
+    /// while there is only the first realm.
+    pub(crate) realms: Vec<Option<Box<crate::realms::RealmRecord>>>,
+    /// Actual deadline aborts, retained across task/deadline resets. Unlike
+    /// `terminating`, this does not also describe memory-limit failures.
+    pub(crate) watchdog_aborts: u64,
+}
+
+/// Opaque saved state for a bounded, idle host entry. Abort accounting is
+/// deliberately monotonic and is not rolled back on restoration.
+pub struct WatchdogState {
+    deadline: Option<std::time::Instant>,
+    origin: Option<(std::time::Instant, std::time::Duration)>,
+    budget: Option<std::time::Duration>,
+    terminating: bool,
+    credit: std::time::Duration,
+    regex: (Option<std::time::Instant>, bool),
+    wall: Option<std::time::Instant>,
+}
+
+rabbithole_tls::thread_local! {
+    /// Time spent in host work that must not count against the running
+    /// task's watchdog budget (see [`exclude_from_watchdog`]).
+    static WATCHDOG_CREDIT: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Exclude `spent` from the watchdog budget of the running task on this
+/// thread: hosts call it after work done on behalf of a script that is not
+/// script execution itself (forced style/layout, synchronous network
+/// loads), so a page is not killed for the browser's own slowness.
+pub fn exclude_from_watchdog(spent: std::time::Duration) {
+    WATCHDOG_CREDIT.with(|c| c.set(c.get() + spent));
+    crate::regex::shift_deadline(spent);
+}
+
+rabbithole_tls::thread_local! {
+    // A bounded host operation spans tasks and child realms on this thread.
+    // Task restarts and excluded host-work credits cannot extend this cap.
+    static WALL_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Thread-bound absolute deadline scope, including nested realms and host
+/// callbacks. It borrows no Realm, so embedders can cover layout/lifecycle too.
+pub struct WallDeadlineGuard {
+    previous: Option<std::time::Instant>,
+    _thread: std::marker::PhantomData<Rc<()>>,
+}
+impl WallDeadlineGuard {
+    pub fn new(deadline: std::time::Instant) -> Self {
+        let previous = WALL_DEADLINE.with(|slot| {
+            let previous = slot.get();
+            slot.set(Some(previous.map(|old| old.min(deadline)).unwrap_or(deadline)));
+            previous
+        });
+        Self { previous, _thread: std::marker::PhantomData }
+    }
+}
+impl WallDeadlineGuard {
+    pub fn expired(&self) -> bool { wall_deadline().is_some_and(|deadline| std::time::Instant::now() >= deadline) }
+}
+impl Drop for WallDeadlineGuard {
+    fn drop(&mut self) { WALL_DEADLINE.with(|slot| slot.set(self.previous)); }
+}
+
+fn remaining_cpu_allowance(deadline: std::time::Instant, now: std::time::Instant, credit: std::time::Duration) -> std::time::Duration {
+    // Preserve overdue time before applying host credit. Overflow is rejected
+    // conservatively rather than reviving an unbounded allowance.
+    deadline.checked_add(credit).map(|credited| credited.saturating_duration_since(now)).unwrap_or(std::time::Duration::ZERO)
+}
+
+pub(crate) fn wall_deadline() -> Option<std::time::Instant> {
+    WALL_DEADLINE.with(|deadline| deadline.get())
+}
+
+rabbithole_tls::thread_local! {
+    static POST_NATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Ask for [`Realm::post_native`] to run when the native function now
+/// running returns.
+pub fn request_post_native() {
+    POST_NATIVE.with(|p| p.set(true));
+}
+
+#[inline]
+pub(crate) fn take_post_native() -> bool {
+    POST_NATIVE.with(|p| p.replace(false))
+}
+
+/// CPU time used by the calling thread.
+pub fn thread_cpu_time() -> Option<std::time::Duration> {
+    #[cfg(any(target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
+    {
+        #[repr(C)]
+        struct Timespec {
+            sec: i64,
+            nsec: i64,
+        }
+        extern "C" {
+            fn clock_gettime(clk: i32, ts: *mut Timespec) -> i32;
+        }
+        let mut ts = Timespec { sec: 0, nsec: 0 };
+        // SAFETY: plain libc call writing into `ts`.
+        // CLOCK_THREAD_CPUTIME_ID = 3.
+        if unsafe { clock_gettime(3, &mut ts) } == 0 {
+            return Some(std::time::Duration::new(ts.sec as u64, ts.nsec as u32));
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime {
+            lo: u32,
+            hi: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn GetThreadTimes(t: isize, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+        }
+        let (mut c, mut e, mut k, mut u) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+        // SAFETY: plain Win32 call writing into the four structs.
+        if unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) } != 0 {
+            let t = |f: &FileTime| ((f.hi as u64) << 32 | f.lo as u64) * 100;
+            return Some(std::time::Duration::from_nanos(t(&k) + t(&u)));
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", all(target_os = "android", target_arch = "aarch64"), windows)))]
+    {
+        None
+    }
+}
+
+/// `RH_DEBUG_TASKS=<ms>`: report tasks that ran longer than that (the
+/// time between one task start and the next, including host work).
+fn task_debug(prev_deadline: Option<std::time::Instant>, budget: std::time::Duration) {
+    rabbithole_tls::thread_local! {
+        static LIMIT: Option<u64> = std::env::var("RH_DEBUG_TASKS").ok().and_then(|v| v.parse().ok());
+        static PREV: std::cell::Cell<Option<(std::time::Instant, std::time::Duration, Option<std::time::Duration>)>> = const { std::cell::Cell::new(None) };
+    }
+    let Some(limit) = LIMIT.with(|l| *l) else { return };
+    let now = std::time::Instant::now();
+    let cpu = thread_cpu_time();
+    if let Some((start, b, cpu0)) = PREV.with(|p| p.get()) {
+        let took = now - start;
+        if took.as_millis() as u64 >= limit {
+            let over = prev_deadline.map(|d| now > d).unwrap_or(false);
+            let used = match (cpu, cpu0) {
+                (Some(a), Some(b)) => format!(", cpu {:?}", a.saturating_sub(b)),
+                _ => String::new(),
+            };
+            eprintln!("[task] {:?}{} (budget {:?}{})", took, used, b, if over { ", past deadline" } else { "" });
+        }
+    }
+    PREV.with(|p| p.set(Some((now, budget, cpu))));
+}
+
+impl Default for Realm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Realm {
+    pub fn new() -> Realm {
+        crate::sampler::start_from_env();
+        crate::alloc::enable_for_this_thread();
+        crate::panics::install_hook();
+        let mut heap = Heap::new();
+        let (intrinsics, global) = Self::bootstrap_intrinsics(&mut heap, 0);
+        let mut symbols = Vec::new();
+        for (name, _) in WELL_KNOWN_SYMBOLS.iter() {
+            symbols.push(SymbolInfo { description: Some(JsStr::new(&format!("Symbol.{}", name))), is_private: false, registered: false });
+        }
+        let mut realm = Realm {
+            heap,
+            intrinsics,
+            symbols,
+            symbol_registry: HashMap::new(),
+            global,
+            global_lex: Default::default(),
+            jobs: VecDeque::new(),
+            job_roots: Vec::new(),
+            frames: Vec::new(),
+            roots: Rc::new(RefCell::new(RootTable::default())),
+            console_sink: None,
+            compile_strings_hook: None,
+            template_cache: HashMap::new(),
+            native_depth: 0,
+            gc_block: 0,
+            native_roots: Vec::new(),
+            array_protos_index_free: 0,
+            closure_shapes: None,
+            new_target_stack: Vec::new(),
+            gc_threshold: 200_000,
+            live: LiveRealm::new(),
+            gc_bytes_base: 0,
+            gc_external_bytes: 0,
+            gc_external_due: false,
+            gc_idle_requested: false,
+            compactor: None,
+            last_compaction: None,
+            gc_bytes_budget: GC_MIN_BYTES,
+            gcx: GcPacing::from_env(),
+            deadline: None,
+            watch_origin: None,
+            task_budget: None,
+            terminating: false,
+            gc_enabled: true,
+            unhandled_rejections: Vec::new(),
+            max_frames: 12_500,
+            max_native_depth: 100_000,
+            heap_limit: 60_000_000,
+            can_block: false,
+            atomics_async_waiters: 0,
+            eval_site: u32::MAX,
+            resume_mode: 0,
+            ystar: (0, 0),
+            yield_raw: false,
+            host_data: None,
+            extra_roots: Vec::new(),
+            ops_executed: 0,
+            current_callee: None,
+            join_stack: Vec::new(),
+            modules: Default::default(),
+            tick: if std::env::var_os("RH_GC_STRESS").is_some() { 1 } else { crate::vm::TICK_INTERVAL },
+            entry_ticks: if std::env::var_os("RH_GC_STRESS").is_some() { 1 } else { crate::vm::TICK_INTERVAL },
+            loop_end: None,
+            #[cfg(feature = "jit")]
+            jit: Default::default(),
+            vstack: Vec::with_capacity(1 << 14),
+            arg_buf: Vec::new(),
+            mega: Vec::new(),
+            regexp_pristine: None,
+            regexp_last: None,
+            post_native: None,
+            after_job_checkpoint: None,
+            on_realm_switch: None,
+            foreign_native: None,
+            on_realm_collected: None,
+            weak_realms: Vec::new(),
+            free_realms: Vec::new(),
+            current_realm: 0,
+            entry_realm: 0,
+            realms: Vec::new(),
+            watchdog_aborts: 0,
+        };
+        realm.install_builtins();
+        realm.gc_bytes_base = crate::alloc::thread_bytes_in_use();
+        realm
+    }
+
+    /// The first objects of a realm (the prototypes the others need) and
+    /// its global object; the rest is filled in by `register_builtins`.
+    pub(crate) fn bootstrap_intrinsics(heap: &mut Heap, realm: u16) -> (Intrinsics, ObjectId) {
+        let object_proto = heap.alloc(Object::new(None, ObjectKind::Ordinary));
+        let function_proto = heap.alloc(Object::new(
+            Some(object_proto),
+            ObjectKind::Native(Box::new(NativeFunction { func: |_, _, _| Ok(Value::Undefined), name: JsStr::empty(), data: None, captures: vec![], is_constructor: false, intrinsic: 0, gc_safe: false, realm })),
+        ));
+        let mk = |heap: &mut Heap, proto: ObjectId| heap.alloc(Object::new(Some(proto), ObjectKind::Ordinary));
+        let array_proto = heap.alloc(Object::new(Some(object_proto), ObjectKind::Array { elements: vec![], length: 0 }));
+        let string_proto = heap.alloc(Object::new(Some(object_proto), ObjectKind::String(JsStr::empty())));
+        let number_proto = heap.alloc(Object::new(Some(object_proto), ObjectKind::Number(0.0)));
+        let boolean_proto = heap.alloc(Object::new(Some(object_proto), ObjectKind::Boolean(false)));
+        let symbol_proto = mk(heap, object_proto);
+        let bigint_proto = mk(heap, object_proto);
+        let error_proto = mk(heap, object_proto);
+        let iterator_proto = mk(heap, object_proto);
+        let array_iterator_proto = mk(heap, iterator_proto);
+        let generator_proto = mk(heap, iterator_proto);
+        let async_generator_proto = mk(heap, object_proto);
+        let promise_proto = mk(heap, object_proto);
+        let global = mk(heap, object_proto);
+        let intrinsics = Intrinsics {
+            object_proto,
+            function_proto,
+            array_proto,
+            string_proto,
+            number_proto,
+            boolean_proto,
+            symbol_proto,
+            bigint_proto,
+            error_proto,
+            iterator_proto,
+            array_iterator_proto,
+            generator_proto,
+            async_generator_proto,
+            promise_proto,
+            promise_ctor: object_proto,
+            object_ctor: object_proto,
+            array_ctor: object_proto,
+            function_ctor: object_proto,
+            eval_fn: object_proto,
+            others: HashMap::default(),
+        };
+        (intrinsics, global)
+    }
+
+    /// Fill the running realm's intrinsics and global object.
+    pub(crate) fn install_builtins(&mut self) {
+        crate::builtins::register_builtins(self);
+        self.mark_intrinsics();
+        let (ap, gp) = (self.intrinsics.array_proto, self.intrinsics.generator_proto);
+        for name in ["forEach", "map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "reduce", "reduceRight"] {
+            self.mark_gc_safe(ap, name);
+        }
+        for name in ["next", "return", "throw"] {
+            self.mark_gc_safe(gp, name);
+        }
+    }
+
+    /// Tag the built-ins the interpreter inlines (see `vm::INTRINSIC_*`).
+    fn mark_intrinsics(&mut self) {
+        let string_ctor = self.obj(self.intrinsics.string_proto).props.get(&PropertyKey::str("constructor")).map(|p| p.value.clone());
+        let math = self.obj(self.global).props.get(&PropertyKey::str("Math")).map(|p| p.value.clone());
+        let object_ctor = self.obj(self.intrinsics.object_proto).props.get(&PropertyKey::str("constructor")).map(|p| p.value.clone());
+        let array_ctor = self.obj(self.intrinsics.array_proto).props.get(&PropertyKey::str("constructor")).map(|p| p.value.clone());
+        let marks = [
+            (Some(Value::Object(self.intrinsics.object_proto)), "hasOwnProperty", crate::vm::INTRINSIC_HAS_OWN),
+            (object_ctor, "is", crate::vm::INTRINSIC_OBJECT_IS),
+            (array_ctor, "isArray", crate::vm::INTRINSIC_IS_ARRAY),
+            (math.clone(), "round", crate::vm::INTRINSIC_ROUND),
+            (Some(Value::Object(self.global)), "isNaN", crate::vm::INTRINSIC_IS_NAN),
+            (Some(Value::Object(self.intrinsics.string_proto)), "charCodeAt", crate::vm::INTRINSIC_CHAR_CODE_AT),
+            (string_ctor, "fromCharCode", crate::vm::INTRINSIC_FROM_CHAR_CODE),
+            (math, "imul", crate::vm::INTRINSIC_IMUL),
+            (Some(Value::Object(self.intrinsics.function_proto)), "call", crate::vm::INTRINSIC_FN_CALL),
+            (Some(Value::Object(self.intrinsics.function_proto)), "apply", crate::vm::INTRINSIC_FN_APPLY),
+        ];
+        for (holder, name, tag) in marks {
+            let Some(V::Object(h)) = holder.as_ref().map(Value::v) else { continue };
+            let Some(V::Object(f)) = (self.obj(h).props.get(&PropertyKey::str(name)).map(|p| p.value.clone())).as_ref().map(Value::v) else { continue };
+            if let ObjectKind::Native(n) = &mut self.obj_mut(f).kind {
+                n.intrinsic = tag;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ objects
+
+    pub fn alloc(&mut self, obj: Object) -> ObjectId {
+        self.heap.alloc(obj)
+    }
+
+    pub fn obj(&self, id: ObjectId) -> &Object {
+        self.heap.get(id)
+    }
+
+    pub fn obj_mut(&mut self, id: ObjectId) -> &mut Object {
+        self.heap.get_mut(id)
+    }
+
+    pub fn global(&self) -> ObjectId {
+        self.global
+    }
+
+    pub fn new_object(&mut self) -> ObjectId {
+        let proto = self.intrinsics.object_proto;
+        self.alloc(Object::new(Some(proto), ObjectKind::Ordinary))
+    }
+
+    pub fn new_object_with_proto(&mut self, proto: Option<ObjectId>) -> ObjectId {
+        self.alloc(Object::new(proto, ObjectKind::Ordinary))
+    }
+
+    pub fn new_array(&mut self, values: Vec<Value>) -> ObjectId {
+        let proto = self.intrinsics.array_proto;
+        let length = values.len() as u32;
+        self.alloc(Object::new(Some(proto), ObjectKind::Array { elements: values, length }))
+    }
+
+    pub fn new_array_value(&mut self, values: Vec<Value>) -> Value {
+        Value::Object(self.new_array(values))
+    }
+
+    pub fn new_string(&mut self, s: &str) -> Value {
+        Value::String(JsStr::new(s))
+    }
+
+    pub fn new_native_function(&mut self, name: &str, arity: u32, func: NativeFn) -> ObjectId {
+        self.new_native_function_full(name, arity, func, None, Vec::new(), false)
+    }
+
+    /// Native function with captured Rust data and/or captured JS values
+    /// (kept alive by the GC).
+    pub fn new_native_function_full(&mut self, name: &str, arity: u32, func: NativeFn, data: Option<Rc<dyn Any>>, captures: Vec<Value>, is_constructor: bool) -> ObjectId {
+        let proto = self.intrinsics.function_proto;
+        let id = self.alloc(Object::new(Some(proto), ObjectKind::Native(Box::new(NativeFunction { func, name: JsStr::new(name), data, captures, is_constructor, intrinsic: 0, gc_safe: false, realm: self.current_realm }))));
+        let o = self.heap.get_mut(id);
+        o.props.insert(names::length(), Property::data(Value::Number(arity as f64), CONFIGURABLE));
+        o.props.insert(names::name(), Property::data(Value::str(name), CONFIGURABLE));
+        id
+    }
+
+    /// Native constructor: creates the `prototype` object (with `constructor`
+    /// back-link) using `proto` as the prototype object's prototype.
+    pub fn new_native_constructor(&mut self, name: &str, arity: u32, func: NativeFn, prototype: ObjectId) -> ObjectId {
+        let f = self.new_native_function_full(name, arity, func, None, Vec::new(), true);
+        self.obj_mut(f).props.insert(names::prototype(), Property::data(Value::Object(prototype), 0));
+        self.obj_mut(prototype).props.insert(PropertyKey::str("constructor"), Property::data(Value::Object(f), HIDDEN));
+        f
+    }
+
+    /// Data captured by the native function currently executing (looked up on the callee object).
+    pub fn native_data<T: 'static>(&self, func: ObjectId) -> Option<Rc<T>> {
+        match &self.obj(func).kind {
+            ObjectKind::Native(n) => n.data.clone().and_then(|d| d.downcast::<T>().ok()),
+            _ => None,
+        }
+    }
+
+    pub fn native_captures(&self, func: ObjectId) -> Vec<Value> {
+        match &self.obj(func).kind {
+            ObjectKind::Native(n) => n.captures.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn current_native(&self) -> Option<ObjectId> {
+        self.current_callee
+    }
+
+    /// Define a data property (own) with the given flags.
+    pub fn define_property(&mut self, obj: ObjectId, key: impl Into<PropertyKey>, value: Value, flags: u8) {
+        self.unlazy(obj);
+        self.obj_mut(obj).props.insert(key.into(), Property::data(value, flags));
+    }
+
+    /// Define a method (non-enumerable).
+    pub fn define_method(&mut self, obj: ObjectId, name: &str, arity: u32, func: NativeFn) -> ObjectId {
+        let f = self.new_native_function(name, arity, func);
+        self.define_property(obj, name, Value::Object(f), HIDDEN);
+        f
+    }
+
+    pub fn define_symbol_method(&mut self, obj: ObjectId, sym: SymbolId, name: &str, arity: u32, func: NativeFn) -> ObjectId {
+        let f = self.new_native_function(name, arity, func);
+        self.define_property(obj, sym, Value::Object(f), HIDDEN);
+        f
+    }
+
+    pub fn define_accessor(&mut self, obj: ObjectId, key: impl Into<PropertyKey>, getter: Option<NativeFn>, setter: Option<NativeFn>, flags: u8) {
+        let key = key.into();
+        let name = match &key {
+            PropertyKey::String(s) => s.to_rust_string(),
+            PropertyKey::Symbol(s) => format!("[{}]", self.symbol_description(*s)),
+        };
+        let g = getter.map(|f| Value::Object(self.new_native_function(&format!("get {}", name), 0, f)));
+        let s = setter.map(|f| Value::Object(self.new_native_function(&format!("set {}", name), 1, f)));
+        self.unlazy(obj);
+        self.obj_mut(obj).props.insert(key, Property::accessor(g, s, flags));
+    }
+
+    pub fn define_accessor_values(&mut self, obj: ObjectId, key: impl Into<PropertyKey>, getter: Option<Value>, setter: Option<Value>, flags: u8) {
+        self.unlazy(obj);
+        self.obj_mut(obj).props.insert(key.into(), Property::accessor(getter, setter, flags));
+    }
+
+    pub fn define_global(&mut self, name: &str, value: Value) {
+        let g = self.global;
+        self.define_property(g, name, value, HIDDEN);
+    }
+
+    pub fn set_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>) {
+        self.obj_mut(obj).kind = ObjectKind::Host(data);
+    }
+
+    /// Host data for an object with an indexed getter: array-index keys are
+    /// answered by the installed [`crate::heap::IndexedHostHook`].
+    pub fn set_indexed_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>) {
+        let o = self.obj_mut(obj);
+        o.kind = ObjectKind::Host(data);
+        o.indexed = true;
+    }
+
+    pub fn host_data<T: 'static>(&self, obj: ObjectId) -> Option<&T> {
+        match &self.obj(obj).kind {
+            ObjectKind::Host(d) => d.downcast_ref::<T>(),
+            _ => None,
+        }
+    }
+
+    pub fn host_data_mut<T: 'static>(&mut self, obj: ObjectId) -> Option<&mut T> {
+        match &mut self.obj_mut(obj).kind {
+            ObjectKind::Host(d) => d.downcast_mut::<T>(),
+            _ => None,
+        }
+    }
+
+    pub fn set_class_name(&mut self, obj: ObjectId, name: &str) {
+        self.obj_mut(obj).set_class_name(name);
+    }
+
+    // ------------------------------------------------------------ symbols
+
+    pub fn new_symbol(&mut self, description: Option<JsStr>) -> SymbolId {
+        self.symbols.push(SymbolInfo { description, is_private: false, registered: false });
+        SymbolId((self.symbols.len() - 1) as u32)
+    }
+
+    pub fn new_private_symbol(&mut self, description: JsStr) -> SymbolId {
+        self.symbols.push(SymbolInfo { description: Some(description), is_private: true, registered: false });
+        SymbolId((self.symbols.len() - 1) as u32)
+    }
+
+    pub fn symbol_for(&mut self, key: JsStr) -> SymbolId {
+        if let Some(s) = self.symbol_registry.get(&key) {
+            return *s;
+        }
+        self.symbols.push(SymbolInfo { description: Some(key.clone()), is_private: false, registered: true });
+        let id = SymbolId((self.symbols.len() - 1) as u32);
+        self.symbol_registry.insert(key, id);
+        id
+    }
+
+    pub fn symbol_key_for(&self, sym: SymbolId) -> Option<JsStr> {
+        let info = &self.symbols[sym.0 as usize];
+        if info.registered {
+            info.description.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn symbol_description(&self, sym: SymbolId) -> String {
+        self.symbols.get(sym.0 as usize).and_then(|s| s.description.as_ref()).map(|d| d.to_rust_string()).unwrap_or_default()
+    }
+
+    pub fn is_private_symbol(&self, sym: SymbolId) -> bool {
+        self.symbols.get(sym.0 as usize).map(|s| s.is_private).unwrap_or(false)
+    }
+
+    // ------------------------------------------------------------- errors
+
+    pub fn error_proto_for(&self, kind: &str) -> ObjectId {
+        match kind {
+            "Error" => self.intrinsics.error_proto,
+            other => self.intrinsics.others.get(format!("{}Prototype", other).as_str()).copied().unwrap_or(self.intrinsics.error_proto),
+        }
+    }
+
+    /// Create an error object of the given kind ("TypeError", ...).
+    pub fn new_error(&mut self, kind: &str, message: &str) -> Value {
+        let proto = self.error_proto_for(kind);
+        let id = self.alloc(Object::new(Some(proto), ObjectKind::Error));
+        self.define_property(id, "message", Value::str(message), HIDDEN);
+        let stack = self.build_stack_string(kind, message);
+        if error_log_enabled() {
+            let snippet = self.frames.last().and_then(|f| {
+                let code = f.code();
+                let src = code.source.as_ref()?;
+                let pos = code.position_at(f.pc.saturating_sub(1));
+                let line = src.lines().nth(pos.line.saturating_sub(1) as usize)?;
+                let chars: Vec<char> = line.chars().collect();
+                let c = (pos.column as usize).saturating_sub(1).min(chars.len());
+                let a = c.saturating_sub(160);
+                let b = (c + 80).min(chars.len());
+                Some(format!("{}<<HERE>>{}", chars[a..c].iter().collect::<String>(), chars[c..b].iter().collect::<String>()))
+            });
+            log_engine_error(&stack, snippet.as_deref());
+        }
+        self.define_property(id, "stack", Value::String(JsStr::new(&stack)), HIDDEN);
+        Value::Object(id)
+    }
+
+    pub fn throw_type_error(&mut self, message: &str) -> Value {
+        self.new_error("TypeError", message)
+    }
+    pub fn throw_range_error(&mut self, message: &str) -> Value {
+        self.new_error("RangeError", message)
+    }
+    pub fn throw_reference_error(&mut self, message: &str) -> Value {
+        self.new_error("ReferenceError", message)
+    }
+    pub fn throw_syntax_error(&mut self, message: &str) -> Value {
+        self.new_error("SyntaxError", message)
+    }
+
+    pub fn type_error<T>(&mut self, message: &str) -> Result<T, Value> {
+        Err(self.new_error("TypeError", message))
+    }
+    pub fn range_error<T>(&mut self, message: &str) -> Result<T, Value> {
+        Err(self.new_error("RangeError", message))
+    }
+
+    /// Render a stack trace from the current frames.
+    pub fn build_stack_string(&self, kind: &str, message: &str) -> String {
+        let mut s = if message.is_empty() { kind.to_string() } else { format!("{}: {}", kind, message) };
+        for f in self.frames.iter().rev().take(32) {
+            let pos = f.code().position_at(f.pc.saturating_sub(1));
+            let name = if f.code().name.is_empty() { "<anonymous>".to_string() } else { f.code().name.to_rust_string() };
+            s.push_str(&format!("\n    at {} ({}:{}:{})", name, f.code().filename, pos.line, pos.column));
+        }
+        s
+    }
+
+    // ------------------------------------------------------------- roots
+
+    /// A GC root slot holding `v` for the rest of the running `gc_safe`
+    /// native (see [`NativeFunction::gc_safe`]); update it with
+    /// [`Realm::set_native_root`].
+    pub fn native_root(&mut self, v: Value) -> usize {
+        self.native_roots.push(v);
+        self.native_roots.len() - 1
+    }
+
+    pub fn set_native_root(&mut self, slot: usize, v: Value) {
+        if let Some(s) = self.native_roots.get_mut(slot) {
+            *s = v;
+        }
+    }
+
+    /// Let the collector run while the built-in `holder[name]` calls back
+    /// into JavaScript (it must follow the rules of
+    /// [`NativeFunction::gc_safe`]).
+    pub fn mark_gc_safe(&mut self, holder: ObjectId, name: &str) {
+        let Some(V::Object(f)) = self.obj(holder).props.get(&PropertyKey::str(name)).map(|p| p.value.clone()).as_ref().map(Value::v) else { return };
+        if let ObjectKind::Native(n) = &mut self.obj_mut(f).kind {
+            n.gc_safe = true;
+        }
+    }
+
+    pub fn root(&mut self, value: Value) -> Root {
+        let mut t = self.roots.borrow_mut();
+        t.next += 1;
+        let id = t.next;
+        t.values.insert(id, value.clone());
+        Root { id, table: self.roots.clone(), value }
+    }
+
+    pub fn root_object(&mut self, id: ObjectId) -> Root {
+        self.root(Value::Object(id))
+    }
+
+    /// Install the host's HostEnsureCanCompileStrings check.
+    pub fn set_compile_strings_hook(&mut self, hook: CompileStringsHook) {
+        self.compile_strings_hook = Some(hook);
+    }
+
+    /// HostEnsureCanCompileStrings for `kind` (`"eval"`, `"Function"`).
+    #[inline]
+    pub fn ensure_can_compile_strings(&mut self, kind: &str, source: &str) -> crate::interop::JsResult<()> {
+        match self.compile_strings_hook {
+            None => Ok(()),
+            Some(hook) => hook(self, kind, source),
+        }
+    }
+
+    // ------------------------------------------------------------ console
+
+    pub fn set_console_sink(&mut self, sink: ConsoleSink) {
+        self.console_sink = Some(sink);
+    }
+
+    pub fn console_emit(&mut self, level: &str, text: String) {
+        match &mut self.console_sink {
+            Some(s) => s(level, text),
+            None => eprintln!("[console.{}] {}", level, text),
+        }
+    }
+
+    // --------------------------------------------------------------- GC
+
+    /// Every object the collector must keep besides what they reference:
+    /// intrinsics, the global, frames and their value stack, queued and
+    /// running jobs, handles, host roots, ...
+    fn gc_roots(&self) -> Vec<ObjectId> {
+        let mut roots: Vec<ObjectId> = Vec::with_capacity(1024 + self.extra_roots.len());
+        let i = &self.intrinsics;
+        roots.extend([
+            i.object_proto, i.function_proto, i.array_proto, i.string_proto, i.number_proto, i.boolean_proto, i.symbol_proto,
+            i.bigint_proto, i.error_proto, i.iterator_proto, i.array_iterator_proto, i.generator_proto, i.async_generator_proto,
+            i.promise_proto, i.promise_ctor, i.object_ctor, i.array_ctor, i.function_ctor, i.eval_fn, self.global,
+        ]);
+        roots.extend(i.others.values().copied());
+        self.trace_realms(&mut roots);
+        for (v, _) in self.global_lex.values() {
+            if let V::Object(o) = v.v() {
+                roots.push(o);
+            }
+        }
+        for f in &self.frames {
+            crate::heap::visit_frame(f, &mut |o| roots.push(o));
+        }
+        roots.extend(self.vstack.iter().filter_map(|v| v.as_object()));
+        let mut tmp = Vec::new();
+        for j in &self.jobs {
+            match j {
+                Job::Reaction { reaction, argument } => {
+                    trace_reaction(reaction, &mut tmp);
+                    tmp.push(argument.clone());
+                }
+                Job::ResolveThenable { promise, thenable, then } => {
+                    tmp.push(Value::Object(*promise));
+                    tmp.push(thenable.clone());
+                    tmp.push(then.clone());
+                }
+                Job::Callback { func, this, args } => {
+                    tmp.push(func.clone());
+                    tmp.push(this.clone());
+                    tmp.extend(args.iter().cloned());
+                }
+            }
+        }
+        tmp.extend(self.roots.borrow().values.values().cloned());
+        roots.extend(self.extra_roots.iter().filter_map(|v| v.as_object()));
+        roots.extend(self.native_roots.iter().filter_map(|v| v.as_object()));
+        for r in &self.job_roots {
+            roots.extend(r.iter().filter_map(|v| v.as_object()));
+        }
+        tmp.extend(self.new_target_stack.iter().cloned());
+        tmp.extend(self.unhandled_rejections.iter().cloned());
+        // (A weak realm's templates live with it, see `prepare_weak_realms`.)
+        let weak = |r: u16| self.weak_realms.get(r as usize).is_some_and(Option::is_some) && r != self.current_realm;
+        roots.extend(self.template_cache.values().filter(|(_, r)| !weak(*r)).map(|(o, _)| *o));
+        self.modules.trace(&mut tmp, |r| !weak(r));
+        if let Some(c) = self.current_callee {
+            roots.push(c);
+        }
+        roots.extend(tmp.iter().filter_map(|v| v.as_object()));
+        roots
+    }
+
+    /// Collect, then shrink the object table (memory trim).
+    pub fn gc_and_shrink(&mut self) -> usize {
+        let freed = self.gc();
+        self.heap.shrink_slots();
+        freed
+    }
+
+    /// (live objects, heap slots, bytes this thread has allocated and not freed).
+    pub fn heap_report(&self) -> (usize, usize, isize) {
+        (self.heap.live_count, self.heap.len(), crate::alloc::thread_bytes_in_use())
+    }
+
+    /// Walk the live heap once and measure where its memory goes (on
+    /// demand diagnostics; see [`crate::heap::HeapCensus`]).
+    pub fn heap_census(&self) -> crate::heap::HeapCensus {
+        self.heap.census()
+    }
+
+    /// Run a full garbage collection now (finishing an incremental cycle
+    /// in progress first); returns the objects freed.
+    pub fn gc(&mut self) -> usize {
+        let t0 = std::time::Instant::now();
+        self.heap.finish_cycle();
+        // Nothing is allocated while this cycle runs.
+        self.gcx.cycle_alloc = self.heap.allocated_total;
+        self.reap_realms();
+        let roots = self.gc_roots();
+        self.prepare_weak_realms();
+        if crate::gcstats::enabled() {
+            crate::gcstats::record_phase(0, t0.elapsed());
+        }
+        let freed = self.heap.collect(&roots);
+        if crate::gcstats::enabled() {
+            crate::gcstats::record_pause(t0.elapsed(), false);
+        }
+        self.reap_realms();
+        self.gc_cycle_done(t0);
+        freed
+    }
+
+    /// Count `bytes` the host holds for heap objects that may now be
+    /// garbage (a weak realm's documents, styles and layout) towards the
+    /// growth that triggers the next collection: those bytes are not this
+    /// thread's accounted allocations, so without this a page that drops
+    /// frames while allocating little never collects them.
+    pub fn note_external_bytes(&mut self, bytes: isize) {
+        self.gc_external_bytes += bytes.max(0);
+        // Past the budget: a collection is due, even if the script reaches
+        // few safe points outside natives (see `call_native`).
+        if self.gc_external_bytes > self.gc_bytes_budget.max(GC_EXTERNAL_MIN_BYTES) {
+            self.gc_external_due = true;
+        }
+    }
+
+    /// Thresholds for the next cycle, from the heap left by this one.
+    fn gc_cycle_done(&mut self, cycle_start: std::time::Instant) {
+        let freed = self.heap.last_freed;
+        let g = self.gcx.growth;
+        // The objects allocated while an incremental cycle ran are all kept
+        // by it (allocated black), so a busy page's count after the cycle
+        // is mostly garbage that the next cycle frees; sizing the next
+        // trigger from it made every cycle later and longer. With a cap set
+        // (devices with little memory) the trigger follows the objects the
+        // cycle itself found alive.
+        let during = self.heap.allocated_total.saturating_sub(self.gcx.cycle_alloc);
+        let live = if GC_MAX_OBJECTS.load(std::sync::atomic::Ordering::Relaxed) == usize::MAX { self.heap.live_count } else { self.heap.live_count.saturating_sub(during) };
+        self.gc_threshold = capped_gc_threshold((live.max(50_000) * g / 100).max(freed / 2), live);
+        let in_use = crate::alloc::thread_bytes_in_use();
+        if let Some(log) = GC_LOG.get() {
+            log(&format!(
+                "gc cycle {:.1}ms slices={} freed={freed} live={} found_alive={live} slots={} threshold={} in_use={}",
+                cycle_start.elapsed().as_secs_f64() * 1000.0,
+                self.gcx.slices,
+                self.heap.live_count,
+                self.heap.len(),
+                self.gc_threshold,
+                in_use
+            ));
+        }
+        if crate::gcstats::enabled() {
+            crate::gcstats::record_cycle();
+        }
+        if std::env::var_os("RH_GC_TRACE").is_some() {
+            let p = &self.gcx;
+            eprintln!(
+                "[gc] cycle {:.1}ms slices={} max_slice={:.2}ms work={:.2}ms freed={freed} live={} heap_slots={} in_use_before={} in_use_after={in_use}",
+                cycle_start.elapsed().as_secs_f64() * 1000.0,
+                p.slices,
+                p.max_slice.as_secs_f64() * 1000.0,
+                p.work.as_secs_f64() * 1000.0,
+                self.heap.live_count,
+                self.heap.len(),
+                self.gc_bytes_base + self.gc_bytes_budget,
+            );
+        }
+        self.gc_bytes_base = in_use;
+        self.gc_external_bytes = 0;
+        self.gc_external_due = false;
+        self.gc_bytes_budget = (in_use / GC_GROWTH_DIVISOR.load(std::sync::atomic::Ordering::Relaxed).max(1) as isize).max(GC_MIN_BYTES);
+    }
+
+    /// Whether the heap grew enough since the last cycle for a new one
+    /// (`num`/`den` of the trigger: an idle-time cycle starts earlier).
+    fn gc_due(&self, num: usize, den: usize) -> bool {
+        if self.heap.allocated_since_gc * den > self.gc_threshold * num {
+            return true;
+        }
+        // A new object reuses a free heap slot without allocating, so the
+        // slots are counted separately.
+        let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
+        grown * den as isize > self.gc_bytes_budget * num as isize || self.gc_external_due
+    }
+
+    /// One step of the incremental collector (starting a cycle when none
+    /// is running) within `budget`; returns whether the cycle finished.
+    fn gc_slice(&mut self, budget: crate::heap::GcBudget, idle: bool) -> bool {
+        let t0 = std::time::Instant::now();
+        let mut budget = budget;
+        let stats = crate::gcstats::enabled();
+        if self.heap.phase() == crate::heap::GcPhase::Idle {
+            self.reap_realms();
+            let roots = self.gc_roots();
+            self.prepare_weak_realms();
+            self.heap.start_cycle(&roots);
+            self.gcx.cycle_start = t0;
+            self.gcx.cycle_alloc = self.heap.allocated_total;
+            self.gcx.cycle_bytes = crate::alloc::thread_bytes_in_use();
+            self.gcx.slices = 0;
+            self.gcx.max_slice = std::time::Duration::ZERO;
+            self.gcx.work = std::time::Duration::ZERO;
+            if stats {
+                crate::gcstats::record_phase(0, t0.elapsed());
+            }
+        }
+        let mut done = false;
+        if self.heap.phase() == crate::heap::GcPhase::Marking {
+            let tm = std::time::Instant::now();
+            self.heap.mark_step(&mut budget);
+            self.reap_realms();
+            if stats {
+                crate::gcstats::record_phase(1, tm.elapsed());
+            }
+        }
+        if self.heap.phase() == crate::heap::GcPhase::Sweeping {
+            let ts = std::time::Instant::now();
+            done = self.heap.sweep_step(&mut budget);
+            if stats {
+                crate::gcstats::record_phase(3, ts.elapsed());
+            }
+        }
+        let spent = t0.elapsed();
+        if stats {
+            crate::gcstats::record_pause(spent, idle);
+        }
+        let p = &mut self.gcx;
+        p.slices += 1;
+        p.max_slice = p.max_slice.max(spent);
+        p.work += spent;
+        p.last_alloc = self.heap.allocated_total;
+        p.last_bytes = crate::alloc::thread_bytes_in_use();
+        if done {
+            let start = self.gcx.cycle_start;
+            self.gc_cycle_done(start);
+        }
+        done
+    }
+
+    /// Collect when enough objects were allocated since the last
+    /// collection, or when this thread's memory grew enough (objects are
+    /// not all the same size: a closure with its scope, an error with its
+    /// stack string or a long string cost far more than a plain object, so
+    /// counting objects alone let garbage reach hundreds of megabytes).
+    ///
+    /// Collections are incremental: a cycle starts when the heap grew
+    /// enough, then runs in slices of `RH_GC_SLICE_US` (1 ms) paced by
+    /// allocation, and in idle time between tasks ([`Realm::gc_idle`]).
+    pub(crate) fn maybe_gc(&mut self) {
+        if !self.gc_enabled || self.gc_block != 0 {
+            return;
+        }
+        if self.gcx.stress == GC_STRESS_INCREMENTAL {
+            // Vary the slice size to exercise collections across safe points.
+            // Realm setup can allocate thousands of objects between two safe
+            // points, so also budget mark and sweep work for new allocations.
+            self.gcx.stress_n = self.gcx.stress_n.wrapping_add(1);
+            let allocations = self.heap.allocated_total - self.gcx.last_alloc;
+            let units = 1 + (self.gcx.stress_n.wrapping_mul(7919) % 48) as usize + 2 * allocations;
+            self.gc_slice(crate::heap::GcBudget::units(units), false);
+            return;
+        }
+        if self.heap.phase() != crate::heap::GcPhase::Idle {
+            self.gc_pace();
+            return;
+        }
+        if !self.gc_due(1, 1) || self.gcx.no_gc {
+            return;
+        }
+        if !self.gcx.incremental {
+            self.gc();
+            return;
+        }
+        let slice = self.gcx.slice;
+        self.gc_slice(crate::heap::GcBudget::until(std::time::Instant::now() + slice), false);
+    }
+
+    /// During a cycle: a slice once the program allocated enough since the
+    /// last one; longer slices when allocation outpaces the collector, and
+    /// the rest of the cycle at once when the heap ran far past its budget.
+    fn gc_pace(&mut self) {
+        let p = &self.gcx;
+        let alloc = self.heap.allocated_total - p.last_alloc;
+        let bytes = crate::alloc::thread_bytes_in_use() - p.last_bytes;
+        if alloc < GC_SLICE_OBJECTS && bytes < GC_SLICE_BYTES && !self.gc_external_due {
+            return;
+        }
+        let during = (self.heap.allocated_total - p.cycle_alloc) as isize;
+        let grown = crate::alloc::thread_bytes_in_use() - p.cycle_bytes;
+        let objects = self.gc_threshold.max(1) as isize;
+        let budget_bytes = self.gc_bytes_budget.max(1);
+        // How far into the next cycle's allowance this one has run.
+        let pressure = (during * 4 / objects).max(grown * 4 / budget_bytes);
+        let mut slice = p.slice;
+        if pressure >= 16 {
+            let t0 = std::time::Instant::now();
+            self.heap.finish_cycle();
+            self.reap_realms();
+            if crate::gcstats::enabled() {
+                crate::gcstats::record_pause(t0.elapsed(), false);
+            }
+            self.gcx.slices += 1;
+            self.gc_cycle_done(self.gcx.cycle_start);
+            return;
+        }
+        if pressure >= 4 {
+            slice *= (pressure as u32 / 2).min(8);
+        }
+        self.gc_slice(crate::heap::GcBudget::until(std::time::Instant::now() + slice), false);
+    }
+
+    /// Collector work in idle time (no script running), until `deadline`:
+    /// continue the running cycle, or start one when the heap is past half
+    /// its trigger. Returns whether collector work remains.
+    pub fn gc_idle(&mut self, deadline: std::time::Instant) -> bool {
+        if !self.gc_enabled || self.gc_block != 0 || self.native_depth > 0 || !self.frames.is_empty() || self.gcx.no_gc || !self.gcx.incremental || self.gcx.stress != 0 {
+            return false;
+        }
+        #[cfg(feature = "jit")]
+        if crate::jit::release_deferred_code(Some(deadline)) {
+            return true;
+        }
+        loop {
+            let now = std::time::Instant::now();
+            if deadline <= now + GC_IDLE_MIN {
+                return self.heap.phase() != crate::heap::GcPhase::Idle || self.compactor.is_some();
+            }
+            if self.heap.phase() == crate::heap::GcPhase::Idle {
+                if let Some(mut c) = self.compactor.take() {
+                    // Only after a requested cycle (never for the cycles the
+                    // allocator paces): see `crate::heap::Compactor`.
+                    let t0 = std::time::Instant::now();
+                    let done = self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::until(deadline));
+                    if std::env::var_os("RH_GC_TRACE").is_some() {
+                        eprintln!("[gc] compaction slice {:.2}ms done={done}", t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    if done {
+                        self.last_compaction = Some(c.stats);
+                        return false;
+                    }
+                    self.compactor = Some(c);
+                    return true;
+                }
+                if !self.gc_idle_requested && !self.gc_due(1, 2) {
+                    return false;
+                }
+            }
+            if self.gc_slice(crate::heap::GcBudget::until(deadline), true) {
+                if !self.gc_idle_requested {
+                    return false;
+                }
+                self.gc_idle_requested = false;
+                self.heap.shrink_slots();
+                self.compactor = Some(Box::default());
+            }
+        }
+    }
+
+    /// Ask for one full collection in idle time even if the heap is not
+    /// past its trigger: the next `gc_idle` calls run a cycle and then
+    /// shrink the object table (what `gc_and_shrink` does, without the
+    /// pause). The request is dropped when that cycle finishes.
+    pub fn request_idle_gc(&mut self) {
+        self.gc_idle_requested = true;
+    }
+
+    /// Result of the last finished compaction pass.
+    pub fn last_compaction(&self) -> Option<crate::heap::CompactStats> {
+        self.last_compaction
+    }
+
+    /// Run a full collection and the whole compaction pass now (measurement
+    /// and tests; the host gets the same work in idle slices).
+    pub fn compact_now(&mut self) -> crate::heap::CompactStats {
+        self.gc_and_shrink();
+        let mut c = crate::heap::Compactor::new();
+        self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::unlimited());
+        self.last_compaction = Some(c.stats);
+        c.stats
+    }
+
+    /// Whether a requested idle cycle has not finished yet.
+    pub fn idle_gc_requested(&self) -> bool {
+        self.gc_idle_requested
+    }
+
+    /// Whether a collection cycle is in progress.
+    pub fn gc_in_progress(&self) -> bool {
+        self.heap.phase() != crate::heap::GcPhase::Idle
+    }
+
+    /// Called by the VM at safe points.
+    /// Set (or clear) the execution deadline for subsequent JavaScript.
+    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
+        self.watch_origin = thread_cpu_time().map(|c| (std::time::Instant::now(), c));
+        self.terminating = false;
+        crate::regex::set_deadline(deadline);
+        WATCHDOG_CREDIT.with(|c| c.set(std::time::Duration::ZERO));
+    }
+
+    /// Thread-local host wall cap, inherited by reentrant/child realms.
+    pub fn wall_deadline(&self) -> Option<std::time::Instant> { wall_deadline() }
+
+    /// Replace a scoped host cap. Embedders restore the returned previous cap.
+    pub fn replace_wall_deadline(&mut self, deadline: Option<std::time::Instant>) -> Option<std::time::Instant> {
+        WALL_DEADLINE.with(|slot| slot.replace(deadline))
+    }
+
+    /// Save all watchdog clocks/flags before a host-owned bounded entry.
+    pub fn save_watchdog(&self) -> WatchdogState {
+        WatchdogState { deadline: self.deadline, origin: self.watch_origin, budget: self.task_budget,
+            terminating: self.terminating, credit: WATCHDOG_CREDIT.with(|c| c.get()),
+            regex: crate::regex::watchdog_state(), wall: wall_deadline() }
+    }
+
+    pub fn restore_watchdog(&mut self, state: WatchdogState) {
+        self.deadline = state.deadline;
+        self.watch_origin = state.origin;
+        self.task_budget = state.budget;
+        self.terminating = state.terminating;
+        WATCHDOG_CREDIT.with(|c| c.set(state.credit));
+        crate::regex::restore_watchdog_state(state.regex);
+        WALL_DEADLINE.with(|c| c.set(state.wall));
+    }
+
+    /// Remaining CPU allowance, including any already earned host-work credit.
+    pub fn remaining_watchdog_budget(&self) -> Option<std::time::Duration> {
+        self.deadline.map(|deadline| {
+            if self.terminating { return std::time::Duration::ZERO; }
+            let credit = WATCHDOG_CREDIT.with(|c| c.get());
+            remaining_cpu_allowance(deadline, self.watch_now(), credit)
+        })
+    }
+
+    /// Set the per-task watchdog budget used by [`Realm::begin_task`].
+    pub fn set_task_budget(&mut self, budget: Option<std::time::Duration>) {
+        self.task_budget = budget;
+    }
+
+    /// A new task starts (timer callback, event listener, microtask
+    /// checkpoint, script): when no JavaScript is on the stack and a task
+    /// budget is set, the watchdog deadline restarts at now + budget and a
+    /// previous timeout stops unwinding. Nested calls (a listener run by
+    /// `el.click()` inside a timer) keep the enclosing task's deadline, so a
+    /// runaway script cannot extend its own budget. Returns whether a new
+    /// deadline was set.
+    pub fn begin_task(&mut self) -> bool {
+        match self.task_budget {
+            Some(budget) => self.begin_task_with(budget),
+            None => false,
+        }
+    }
+
+    /// [`Realm::begin_task`] with a specific budget (e.g. a large script),
+    /// when a task budget is set at all.
+    pub fn begin_task_with(&mut self, budget: std::time::Duration) -> bool {
+        if self.task_budget.is_none() || !self.frames.is_empty() || self.native_depth > 0 {
+            return false;
+        }
+        task_debug(self.deadline, budget);
+        self.set_deadline(Some(std::time::Instant::now() + budget));
+        true
+    }
+
+    /// Push the watchdog deadline forward by the time spent since `start`
+    /// outside JavaScript (see [`exclude_from_watchdog`]).
+    pub(crate) fn apply_watchdog_credit(&mut self) -> bool {
+        let credit = WATCHDOG_CREDIT.with(|c| c.replace(std::time::Duration::ZERO));
+        if credit.is_zero() {
+            return false;
+        }
+        if let Some(d) = self.deadline.as_mut() {
+            *d += credit;
+        }
+        true
+    }
+
+    /// The watchdog's clock: the wall clock at [`Realm::set_deadline`]
+    /// advanced by the CPU time this thread used since, so a script is
+    /// stopped for what it costs, not for the machine being busy with
+    /// other processes (wall clock where thread CPU time is unavailable).
+    #[inline]
+    pub(crate) fn watch_now(&self) -> std::time::Instant {
+        match (self.watch_origin, thread_cpu_time()) {
+            (Some((wall, cpu)), Some(now)) => wall + now.saturating_sub(cpu),
+            _ => std::time::Instant::now(),
+        }
+    }
+
+    /// Did the last run hit the deadline?
+    pub fn timed_out(&self) -> bool {
+        self.terminating
+    }
+
+    /// Number of tasks stopped by the execution watchdog. Observing an
+    /// already-aborted task does not increment it; starting a new task
+    /// does not erase earlier aborts.
+    pub fn watchdog_abort_count(&self) -> u64 {
+        self.watchdog_aborts
+    }
+
+    // --------------------------------------------------------- evaluation
+
+    /// Compile and run a script in the global scope.
+    pub fn eval(&mut self, source: &str, filename: &str) -> Result<Value, Value> {
+        let code = self.compile_script_cached(source, filename, true)?;
+        self.run_script(code)
+    }
+
+    /// Compile a classic script, reusing (a fresh copy of) the code of the
+    /// same script compiled earlier on this thread by any realm: pages and
+    /// their frames load the same bundles, and so do the documents of a
+    /// site. Small scripts are compiled anew; the cache keeps the most
+    /// recent scripts up to a total source size.
+    fn compile_script_cached(&mut self, source: &str, filename: &str, completion: bool) -> Result<Rc<FunctionCode>, Value> {
+        const MIN_LEN: usize = 4 * 1024;
+        const MAX_TOTAL: usize = 32 * 1024 * 1024;
+        if source.len() < MIN_LEN || source.len() > MAX_TOTAL / 4 {
+            return self.compile_with(source, filename, false, completion);
+        }
+        let hit = SCRIPT_CODE.with(|c| {
+            let c = c.borrow();
+            c.0.iter().rev().find(|(f, comp, src, _)| *comp == completion && &**f == filename && &**src == source).map(|e| e.3.clone())
+        });
+        if let Some(t) = hit {
+            let code = FunctionCode::fresh_copy(&t);
+            self.adopt_code(&code);
+            return Ok(code);
+        }
+        let t = self.compile_with(source, filename, false, completion)?;
+        SCRIPT_CODE.with(|c| {
+            let mut c = c.borrow_mut();
+            c.1 += source.len();
+            // The compiler retains escaped source for toString. Reuse it as
+            // the cache key when its bytes are identical to the caller's input.
+            let key = t.source.as_ref().filter(|text| text.as_ref() == source)
+                .cloned().unwrap_or_else(|| Rc::from(source));
+            c.0.push_back((Rc::from(filename), completion, key, t.clone()));
+            while c.1 > MAX_TOTAL {
+                let Some(old) = c.0.pop_front() else { break };
+                c.1 -= old.2.len();
+            }
+        });
+        Ok(t)
+    }
+
+    /// [`Realm::eval`] of a script built into the program (the same text
+    /// for every realm): it is compiled once per thread. The first realm
+    /// runs that code; the next ones run fresh copies of it (see
+    /// [`FunctionCode::fresh_copy`]), which also share the functions it
+    /// compiled lazily.
+    pub fn eval_builtin(&mut self, source: &'static str, filename: &str) -> Result<Value, Value> {
+        rabbithole_tls::thread_local! {
+            static BUILTIN_CODE: std::cell::RefCell<HashMap<(usize, usize), Rc<FunctionCode>>> = Default::default();
+        }
+        let key = (source.as_ptr() as usize, source.len());
+        let code = match BUILTIN_CODE.with(|c| c.borrow().get(&key).cloned()) {
+            Some(t) => {
+                let code = FunctionCode::fresh_copy(&t);
+                self.adopt_code(&code);
+                code
+            }
+            None => {
+                let t = self.compile(source, filename, false)?;
+                BUILTIN_CODE.with(|c| c.borrow_mut().insert(key, t.clone()));
+                t
+            }
+        };
+        self.run_script(code)
+    }
+
+    /// Compile, link (through the installed module loader) and evaluate a
+    /// module; see [`Realm::run_module`]. Returns the evaluation promise.
+    pub fn eval_module(&mut self, source: &str, filename: &str) -> Result<Value, Value> {
+        self.run_module(source, filename)
+    }
+
+    /// Run a classic script for its effects (its completion value is not
+    /// computed).
+    pub fn exec(&mut self, source: &str, filename: &str) -> Result<(), Value> {
+        let code = self.compile_script_cached(source, filename, false)?;
+        self.run_script(code)?;
+        Ok(())
+    }
+
+    pub fn compile(&mut self, source: &str, filename: &str, is_module: bool) -> Result<Rc<FunctionCode>, Value> {
+        self.compile_with(source, filename, is_module, true)
+    }
+
+    fn compile_with(&mut self, source: &str, filename: &str, is_module: bool, completion: bool) -> Result<Rc<FunctionCode>, Value> {
+        let source = crate::value::escape_source(source);
+        self.compile_escaped(&source, filename, is_module, completion)
+    }
+
+    /// Compile source already in source-escaped form (`eval`, `Function`:
+    /// see [`crate::value::SOURCE_ESC`]).
+    pub(crate) fn compile_escaped(&mut self, source: &str, filename: &str, is_module: bool, completion: bool) -> Result<Rc<FunctionCode>, Value> {
+        // Bodies the lazy parse skips are checked on other threads
+        // meanwhile: their early errors reject the script.
+        let validation = crate::validate::start(source);
+        let program = match crate::parser::parse_program_validating(source, is_module, validation.as_ref()) {
+            Ok(p) => p,
+            Err(e) => {
+                // Drain checks already queued before the top-level error:
+                // a zero-worker pool otherwise retains abandoned jobs.
+                if let Some(v) = validation {
+                    let _ = v.finish();
+                }
+                let msg = format!("{} ({}:{}:{})", e.message, filename, e.line, e.column);
+                return Err(self.new_error("SyntaxError", &msg));
+            }
+        };
+        let r = crate::compiler::compile_program_with(&program, filename, source, completion);
+        if let Some(e) = validation.and_then(|v| v.finish()) {
+            let msg = format!("{} ({}:{}:{})", e.message, filename, e.line, e.column);
+            return Err(self.new_error("SyntaxError", &msg));
+        }
+        match r {
+            Ok(c) => {
+                self.adopt_code(&c);
+                Ok(c)
+            }
+            Err(e) => Err(self.new_error("SyntaxError", &e.message)),
+        }
+    }
+
+    /// Enqueue a host callback to run on the job queue.
+    pub fn enqueue_callback(&mut self, func: Value, this: Value, args: Vec<Value>) {
+        self.jobs.push_back(Job::Callback { func, this, args });
+    }
+
+    /// Drain the job (microtask) queue. Errors thrown by jobs are reported
+    /// to the console and do not stop the drain.
+    pub fn run_jobs(&mut self) {
+        crate::builtins::typed_array::poll_async_waiters(self);
+        while let Some(job) = self.jobs.pop_front() {
+            if self.atomics_async_waiters > 0 {
+                crate::builtins::typed_array::poll_async_waiters(self);
+            }
+            if self.wall_deadline().is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                self.jobs.push_front(job);
+                let _ = self.check_watchdog();
+                break;
+            }
+            // Keep the running job's values alive: it is no longer in the
+            // queue, and the code it runs may trigger a collection.
+            let mut job_roots = Vec::new();
+            match &job {
+                Job::Reaction { reaction, argument } => {
+                    crate::heap::trace_reaction(reaction, &mut job_roots);
+                    job_roots.push(argument.clone());
+                }
+                Job::ResolveThenable { promise, thenable, then } => {
+                    job_roots.push(Value::Object(*promise));
+                    job_roots.push(thenable.clone());
+                    job_roots.push(then.clone());
+                }
+                Job::Callback { func, this, args } => {
+                    job_roots.push(func.clone());
+                    job_roots.push(this.clone());
+                    job_roots.extend(args.iter().cloned());
+                }
+            }
+            self.job_roots.push(job_roots);
+            let r = match job {
+                Job::Reaction { reaction, argument } => self.run_reaction(reaction, argument),
+                Job::ResolveThenable { promise, thenable, then } => self.run_resolve_thenable(promise, thenable, then),
+                Job::Callback { func, this, args } => self.call(func, this, &args).map(|_| ()),
+            };
+            self.job_roots.pop();
+            if let Err(e) = r {
+                let msg = self.error_to_string(&e);
+                self.console_emit("error", format!("Uncaught (in job) {}", msg));
+            }
+            if self.terminating {
+                // The checkpoint ran out of time: the remaining jobs stay
+                // queued for the next checkpoint (with a fresh budget)
+                // instead of each failing at once.
+                break;
+            }
+        }
+        if self.jobs.is_empty() && !self.terminating {
+            if let Some(cleanup) = self.after_job_checkpoint { cleanup(self); }
+        }
+    }
+
+    pub fn has_pending_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    /// Are `Atomics.waitAsync` promises of this realm still pending?
+    pub fn has_pending_atomics_waiters(&self) -> bool {
+        self.atomics_async_waiters > 0
+    }
+
+    /// Best-effort textual form of a thrown value (for logging).
+    pub fn error_to_string(&mut self, v: &Value) -> String {
+        if let V::Object(o) = v.v() {
+            if let Some(p) = self.obj(o).props.get(&PropertyKey::str("stack")) {
+                if let V::String(s) = p.value.v() {
+                    return s.to_rust_string();
+                }
+            }
+        }
+        match self.to_string(v.clone()) {
+            Ok(s) => s.to_rust_string(),
+            Err(_) => "<error>".into(),
+        }
+    }
+
+    pub fn is_callable(&self, v: &Value) -> bool {
+        match v.v() {
+            V::Object(o) => match &self.obj(o).kind {
+                ObjectKind::Proxy { target, .. } => self.is_callable(&Value::Object(*target)),
+                k => k.is_callable(),
+            },
+            _ => false,
+        }
+    }
+
+    pub fn is_constructor(&self, v: &Value) -> bool {
+        match v.v() {
+            V::Object(o) => match &self.obj(o).kind {
+                ObjectKind::Function(c) => !c.code.flags.is_arrow && !c.code.flags.is_method && !c.code.flags.is_generator && !c.code.flags.is_async,
+                ObjectKind::Native(n) => n.is_constructor,
+                ObjectKind::Bound(b) => self.is_constructor(&Value::Object(b.target)),
+                ObjectKind::Proxy { target, .. } => self.is_constructor(&Value::Object(*target)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `new.target` inside a native constructor (Undefined when called).
+    pub fn new_target(&self) -> Value {
+        self.new_target_stack.last().cloned().unwrap_or(Value::Undefined)
+    }
+
+    pub fn is_construct_call(&self) -> bool {
+        !self.new_target().is_undefined()
+    }
+
+    /// Prototype for an object created by a native constructor, honouring
+    /// subclassing via `new.target.prototype`; falls back to `default`.
+    /// [`Realm::proto_from_new_target`] with abrupt completions of
+    /// `new.target.prototype` (or a revoked proxy) propagated.
+    pub fn proto_from_new_target_checked(&mut self, default: ObjectId) -> crate::interop::JsResult<ObjectId> {
+        let nt = self.new_target();
+        self.proto_from_ctor(nt, default)
+    }
+
+    pub fn proto_from_new_target(&mut self, default: ObjectId) -> ObjectId {
+        let nt = self.new_target();
+        self.proto_from_ctor(nt, default).unwrap_or(default)
+    }
+
+    // ------------------------------------------------------------ promises
+
+    /// Create a pending promise plus native resolve/reject functions.
+    pub fn new_promise(&mut self) -> (ObjectId, ObjectId, ObjectId) {
+        crate::builtins::promise::new_promise_capability(self)
+    }
+
+    pub fn new_promise_object(&mut self) -> ObjectId {
+        let proto = self.intrinsics.promise_proto;
+        self.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false }))))
+    }
+
+    pub fn resolve_promise(&mut self, promise: ObjectId, value: Value) {
+        crate::builtins::promise::resolve_promise(self, promise, value);
+    }
+
+    pub fn reject_promise(&mut self, promise: ObjectId, reason: Value) {
+        crate::builtins::promise::reject_promise(self, promise, reason);
+    }
+
+    pub fn take_unhandled_rejections(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.unhandled_rejections)
+    }
+}
+
+#[cfg(test)]
+mod console_watchdog_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn console_cpu_credit_preserves_overdue_debt() {
+        let deadline = Instant::now();
+        let now = deadline + Duration::from_millis(100);
+        assert_eq!(remaining_cpu_allowance(deadline, now, Duration::from_millis(10)), Duration::ZERO);
+        assert_eq!(remaining_cpu_allowance(deadline, now, Duration::from_millis(100)), Duration::ZERO);
+        assert_eq!(remaining_cpu_allowance(deadline, now, Duration::from_millis(150)), Duration::from_millis(50));
+        assert_eq!(remaining_cpu_allowance(now, deadline, Duration::from_millis(10)), Duration::from_millis(110));
+        assert_eq!(remaining_cpu_allowance(deadline, now, Duration::MAX), Duration::ZERO);
+    }
+}
+
+/// `RH_JS_ERRORS=<file>`: append every error the engine raises (including
+/// those the page catches and never reports to the console) with its stack.
+/// A diagnostic for sites that swallow their own startup failures.
+static ERROR_LOG: std::sync::OnceLock<Option<std::sync::Mutex<(std::fs::File, usize)>>> = std::sync::OnceLock::new();
+
+fn error_log() -> Option<&'static std::sync::Mutex<(std::fs::File, usize)>> {
+    ERROR_LOG
+        .get_or_init(|| {
+            let path = std::env::var_os("RH_JS_ERRORS")?;
+            std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(|f| std::sync::Mutex::new((f, 0)))
+        })
+        .as_ref()
+}
+
+fn error_log_enabled() -> bool {
+    error_log().is_some()
+}
+
+fn log_engine_error(stack: &str, snippet: Option<&str>) {
+    use std::io::Write;
+    let Some(log) = error_log() else {
+        return;
+    };
+    if let Ok(mut g) = log.lock() {
+        if g.1 < 5000 {
+            g.1 += 1;
+            let _ = writeln!(g.0, "{}\n  code: {}\n", stack, snippet.unwrap_or("-"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod script_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_key_shares_unescaped_code_source() {
+        let mut realm = Realm::new();
+        for (suffix, shared) in [('x', true), (crate::value::SOURCE_ESC, false)] {
+            let source = format!("/* {}{} */ 1", "x".repeat(4096), suffix);
+            let code = realm.compile_script_cached(&source, "cache-key.js", false).unwrap();
+            SCRIPT_CODE.with(|cache| {
+                let cache = cache.borrow();
+                let (_, _, key, entry) = cache.0.back().unwrap();
+                assert_eq!(key.as_ref(), source);
+                assert!(Rc::ptr_eq(entry, &code));
+                assert_eq!(Rc::ptr_eq(key, code.source.as_ref().unwrap()), shared);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod gc_cap_tests {
+    use super::cap_threshold;
+
+    #[test]
+    fn cap_limits_the_trigger() {
+        assert_eq!(cap_threshold(750_000, 290_000, 150_000), 150_000);
+        // No cap: unchanged.
+        assert_eq!(cap_threshold(750_000, 290_000, usize::MAX), 750_000);
+        // A trigger below the cap is kept.
+        assert_eq!(cap_threshold(100_000, 50_000, 150_000), 100_000);
+    }
+
+    #[test]
+    fn cap_never_goes_below_half_the_live_heap() {
+        assert_eq!(cap_threshold(4_000_000, 2_000_000, 150_000), 1_000_000);
+    }
+}

@@ -1,0 +1,1481 @@
+//! The renderer process (`rabbithole --renderer`): hosts content workers for
+//! tabs the browser starts in it and talks to the browser over the inherited
+//! channel (fd 3). See docs/multiprocess.md.
+//!
+//! Threads: the main thread reads the channel and starts workers; one writer
+//! thread drains an mpsc queue into the channel (workers never block on the
+//! socket); a sampler thread reports busy transitions; each tab has its
+//! worker thread, exactly as in the single-process browser. Calls that need
+//! an answer from the browser (window operations, cookies, storage, `file:`
+//! reads) block only the calling thread.
+//!
+//! The renderer touches no network, cookie jar, profile file or storage file
+//! of its own: its fetchers carry a [`RemoteNetworkBroker`] (requests,
+//! redirects, WebSockets and `file:` reads run in the browser, bodies stream
+//! back in flow-controlled chunks), cookies and storage are calls to the
+//! browser, and `forbid_direct_network` makes any path that bypasses the
+//! broker fail. The main (reader) thread dispatches the stream messages and
+//! never blocks on them.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, OwnedFd};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+
+use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CookieBroker, CookieContext, FetchError, NetworkBroker, RedirectCheck, Request, Response, SocketWriter, Url};
+use rabbithole_engine::script::{AudioOutput, IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
+use rabbithole_engine::{Loader, LocalStorage, StorageBroker};
+
+use super::child::channel_from_inherited_fd;
+use super::codec::{encode_frame, video_size_ok, VideoInfo};
+use super::policy;
+use super::protocol::{AudioFormat, NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, AUDIO_CHUNK_SAMPLES, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK};
+use super::shm::SharedBuffer;
+use super::transport::Channel;
+use super::wire::{from_bytes, to_bytes, Encode, Writer};
+use crate::gui::browsing_context::{BlankOrigin, ContextBackend, WindowBinding};
+use crate::gui::content::{now_ms, spawn_worker_thread, ContentConfig, DownloadHook, Frame, FromContent, Inbox, Sink, ToContent, VideoLayer};
+
+/// Most shared buffers per tab.
+const MAX_BUFFERS: usize = 3;
+/// How long a worker waits for the browser to answer a call.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One channel message waiting for the writer thread.
+struct Outbound {
+    payload: Vec<u8>,
+    fd: Option<OwnedFd>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Queue of messages to the browser.
+#[derive(Clone)]
+pub(super) struct Out(Sender<Outbound>);
+
+impl Out {
+    fn send(&self, msg: &ToBrowser) {
+        let _ = self.0.send(Outbound { payload: to_bytes(msg), fd: None });
+    }
+}
+
+// ------------------------------------------------------------------- calls
+
+/// Calls to the browser: blocking (with an answer) or not.
+pub(super) struct Rpc {
+    out: Out,
+    next: AtomicU64,
+    waiting: Mutex<HashMap<u64, SyncSender<RpcReply>>>,
+}
+
+impl Rpc {
+    /// Run `call` in the browser and wait for the answer (`None` when the
+    /// browser does not answer in time).
+    fn call(&self, tab: u64, epoch: u64, call: RpcCall) -> RpcReply {
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = sync_channel(1);
+        lock(&self.waiting).insert(id, tx);
+        self.out.send(&ToBrowser::Call { id, tab, epoch, call });
+        let reply = rx.recv_timeout(CALL_TIMEOUT).unwrap_or(RpcReply::None);
+        lock(&self.waiting).remove(&id);
+        reply
+    }
+
+    /// Run `call` in the browser without waiting. Calls are processed in
+    /// order, so a later blocking call sees its effect.
+    fn notify(&self, tab: u64, epoch: u64, call: RpcCall) {
+        self.out.send(&ToBrowser::Call { id: 0, tab, epoch, call });
+    }
+
+    fn reply(&self, id: u64, payload: RpcReply) {
+        if let Some(tx) = lock(&self.waiting).remove(&id) {
+            let _ = tx.try_send(payload);
+        }
+    }
+}
+
+/// `document.cookie` lives in the browser. Request cookies never reach the
+/// renderer: the network broker attaches and stores them in the browser, so
+/// the request-header and response calls do nothing here (the browser would
+/// refuse them anyway: they would hand out HttpOnly cookies).
+struct RemoteCookieBroker(Arc<Rpc>);
+
+impl CookieBroker for RemoteCookieBroker {
+    fn request_header(&self, _url: &Url, _ctx: &CookieContext) -> Option<String> {
+        None
+    }
+    fn store_response_cookies(&self, _url: &Url, _ctx: &CookieContext, _set_cookie_values: &[String]) {}
+    fn script_cookies(&self, url: &Url) -> String {
+        match self.0.call(0, 0, RpcCall::CookieScript { url: url.clone() }) {
+            RpcReply::Text(Some(text)) => text,
+            _ => String::new(),
+        }
+    }
+    fn store_script_cookie(&self, url: &Url, value: &str) {
+        self.0.notify(0, 0, RpcCall::CookieStoreScript { url: url.clone(), value: value.to_string() });
+    }
+}
+
+/// Make `fetcher` reach the network, `file:` URLs and cookies only through the browser.
+fn use_browser(fetcher: &mut rabbithole_engine::net::Fetcher, net: &Arc<Net>, rpc: &Arc<Rpc>) {
+    fetcher.cookies = None;
+    fetcher.cookie_broker = Some(Arc::new(RemoteCookieBroker(rpc.clone())));
+    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: net.clone(), rpc: rpc.clone() }));
+}
+
+/// `localStorage` and IndexedDB live in the browser, per origin. Writes of
+/// `localStorage` do not wait for an answer; the channel keeps them in order
+/// with the calls that follow.
+struct RemoteStorageBroker(Arc<Rpc>);
+
+impl StorageBroker for RemoteStorageBroker {
+    fn local_load(&self, origin: &str) -> Vec<(String, String)> {
+        match self.0.call(0, 0, RpcCall::LocalLoad { origin: origin.to_string() }) {
+            RpcReply::Entries(entries) => entries,
+            _ => Vec::new(),
+        }
+    }
+    fn local_set(&self, origin: &str, key: &str, value: Option<&str>) {
+        self.0.notify(0, 0, RpcCall::LocalSet { origin: origin.to_string(), key: key.to_string(), value: value.map(str::to_string) });
+    }
+    fn local_clear(&self, origin: &str) {
+        self.0.notify(0, 0, RpcCall::LocalClear { origin: origin.to_string() });
+    }
+    fn idb_load(&self, origin: &str) -> Vec<(String, Vec<u8>)> {
+        match self.0.call(0, 0, RpcCall::IdbLoad { origin: origin.to_string() }) {
+            RpcReply::Snapshots(snapshots) => snapshots,
+            _ => Vec::new(),
+        }
+    }
+    fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> io::Result<()> {
+        done(self.0.call(0, 0, RpcCall::IdbSave { origin: origin.to_string(), name: name.to_string(), snapshot }))
+    }
+    fn idb_delete(&self, origin: &str, name: &str) -> io::Result<()> {
+        done(self.0.call(0, 0, RpcCall::IdbDelete { origin: origin.to_string(), name: name.to_string() }))
+    }
+}
+
+fn done(reply: RpcReply) -> io::Result<()> {
+    match reply {
+        RpcReply::Done(Ok(())) => Ok(()),
+        RpcReply::Done(Err(e)) => Err(io::Error::other(e)),
+        _ => Err(io::Error::other("the browser did not answer")),
+    }
+}
+
+// ----------------------------------------------------------------- network
+
+/// How long a request waits for the head of its response.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a WebSocket waits for its handshake.
+const WS_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bytes read from a stream before the browser is told (`NetAck`).
+const ACK_BATCH: usize = 32 * 1024;
+
+#[derive(Default)]
+struct StreamState {
+    head: Option<Result<NetHeadData, FetchError>>,
+    queue: VecDeque<Vec<u8>>,
+    /// `Some(None)`: the body is complete; `Some(Some(error))`: it failed.
+    ended: Option<Option<String>>,
+    aborted: bool,
+}
+
+/// One request in flight. The reader thread fills it; the thread that made
+/// the request reads it.
+struct Stream {
+    state: Mutex<StreamState>,
+    cv: Condvar,
+    /// The request's redirect check, run by the reader thread when the
+    /// browser asks.
+    check: Option<RedirectCheck>,
+}
+
+#[derive(Default)]
+struct SocketState {
+    open: Option<Result<WsInfo, String>>,
+    queue: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+struct Socket {
+    state: Mutex<SocketState>,
+    cv: Condvar,
+}
+
+/// The renderer's streams to the browser (requests and WebSockets).
+pub(super) struct Net {
+    out: Out,
+    next: AtomicU64,
+    streams: Mutex<HashMap<u64, Arc<Stream>>>,
+    sockets: Mutex<HashMap<u64, Arc<Socket>>>,
+}
+
+impl Net {
+    fn new(out: Out) -> Net {
+        Net { out, next: AtomicU64::new(0), streams: Mutex::new(HashMap::new()), sockets: Mutex::new(HashMap::new()) }
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn ack(&self, id: u64, bytes: usize) {
+        if bytes > 0 {
+            self.out.send(&ToBrowser::NetAck { id, bytes: bytes.min(u32::MAX as usize) as u32 });
+        }
+    }
+
+    // What the reader thread does with the browser's messages: lock, store,
+    // notify, never wait.
+
+    fn on_head(&self, id: u64, result: Result<NetHeadData, FetchError>) {
+        let stream = lock(&self.streams).get(&id).cloned();
+        let Some(stream) = stream else { return };
+        if result.is_err() {
+            lock(&self.streams).remove(&id);
+        }
+        lock(&stream.state).head = Some(result);
+        stream.cv.notify_all();
+    }
+
+    fn on_data(&self, id: u64, chunk: Vec<u8>) {
+        let stream = lock(&self.streams).get(&id).cloned();
+        if let Some(stream) = stream {
+            let mut state = lock(&stream.state);
+            if !state.aborted && !chunk.is_empty() {
+                state.queue.push_back(chunk);
+            }
+            drop(state);
+            stream.cv.notify_all();
+        }
+    }
+
+    fn on_end(&self, id: u64, error: Option<String>) {
+        let stream = lock(&self.streams).remove(&id);
+        if let Some(stream) = stream {
+            lock(&stream.state).ended = Some(error);
+            stream.cv.notify_all();
+        }
+    }
+
+    /// Evaluate the request's redirect check for `url` and answer the browser.
+    fn on_redirect_check(&self, id: u64, url: Url) {
+        let check = lock(&self.streams).get(&id).and_then(|s| s.check.clone());
+        // A check that panics blocks the redirect.
+        let allow = check.is_some_and(|c| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| !(c.0)(&url))).unwrap_or(false));
+        self.out.send(&ToBrowser::RedirectCheckReply { id, allow });
+    }
+
+    fn on_ws_open(&self, id: u64, result: Result<WsInfo, String>) {
+        let socket = lock(&self.sockets).get(&id).cloned();
+        let Some(socket) = socket else { return };
+        if result.is_err() {
+            lock(&self.sockets).remove(&id);
+        }
+        lock(&socket.state).open = Some(result);
+        socket.cv.notify_all();
+    }
+
+    fn on_ws_data(&self, id: u64, bytes: Vec<u8>) {
+        let socket = lock(&self.sockets).get(&id).cloned();
+        if let Some(socket) = socket {
+            let mut state = lock(&socket.state);
+            if !state.closed && !bytes.is_empty() {
+                state.queue.push_back(bytes);
+            }
+            drop(state);
+            socket.cv.notify_all();
+        }
+    }
+
+    fn on_ws_close(&self, id: u64) {
+        let socket = lock(&self.sockets).remove(&id);
+        if let Some(socket) = socket {
+            lock(&socket.state).closed = true;
+            socket.cv.notify_all();
+        }
+    }
+}
+
+/// Network and `file:` access through the browser.
+struct RemoteNetworkBroker {
+    net: Arc<Net>,
+    rpc: Arc<Rpc>,
+}
+
+impl NetworkBroker for RemoteNetworkBroker {
+    fn run(&self, req: &Request, cancellable: bool, redirect_check: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
+        if req.body.as_ref().is_some_and(|b| b.data.len() > policy::MAX_BODY) {
+            return Err(FetchError::TooLarge);
+        }
+        let id = self.net.next_id();
+        let stream = Arc::new(Stream { state: Mutex::new(StreamState::default()), cv: Condvar::new(), check: redirect_check.cloned() });
+        lock(&self.net.streams).insert(id, stream.clone());
+        self.net.out.send(&ToBrowser::NetStart { id, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() });
+        let head = {
+            let deadline = std::time::Instant::now() + HEAD_TIMEOUT;
+            let mut state = lock(&stream.state);
+            loop {
+                if let Some(head) = state.head.take() {
+                    break Some(head);
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break None;
+                }
+                state = stream.cv.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        };
+        let head = match head {
+            Some(Ok(head)) => head,
+            Some(Err(e)) => return Err(e),
+            None => {
+                lock(&self.net.streams).remove(&id);
+                self.net.out.send(&ToBrowser::NetCancel { id });
+                return Err(FetchError::Timeout);
+            }
+        };
+        let abort: Option<rabbithole_engine::net::AbortHandle> = cancellable.then(|| {
+            let (net, stream) = (self.net.clone(), stream.clone());
+            Box::new(move || {
+                net.out.send(&ToBrowser::NetCancel { id });
+                let mut state = lock(&stream.state);
+                state.aborted = true;
+                state.queue.clear();
+                drop(state);
+                stream.cv.notify_all();
+            }) as rabbithole_engine::net::AbortHandle
+        });
+        Ok(BrokeredResponse {
+            url: head.url,
+            status: head.status,
+            reason: head.reason,
+            headers: head.headers,
+            content_length: head.content_length,
+            kind: head.kind,
+            url_list: head.url_list,
+            body: Box::new(RemoteBody { net: self.net.clone(), id, stream, current: Vec::new(), pos: 0, unacked: 0 }),
+            abort,
+        })
+    }
+
+    fn read_file(&self, url: &Url) -> Result<Response, FetchError> {
+        match self.rpc.call(0, 0, RpcCall::ReadFile { url: url.clone() }) {
+            RpcReply::File(result) => result,
+            _ => Err(FetchError::Other("the browser did not answer a file read".into())),
+        }
+    }
+
+    fn websocket_connect(&self, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<BrokeredSocket, String> {
+        let id = self.net.next_id();
+        let socket = Arc::new(Socket { state: Mutex::new(SocketState::default()), cv: Condvar::new() });
+        lock(&self.net.sockets).insert(id, socket.clone());
+        self.net.out.send(&ToBrowser::WsConnect { id, url: url.clone(), protocols: protocols.to_vec(), initiator: initiator.cloned() });
+        let opened = {
+            let deadline = std::time::Instant::now() + WS_OPEN_TIMEOUT;
+            let mut state = lock(&socket.state);
+            loop {
+                if let Some(open) = state.open.take() {
+                    break Some(open);
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break None;
+                }
+                state = socket.cv.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        };
+        let info = match opened {
+            Some(Ok(info)) => info,
+            Some(Err(e)) => return Err(e),
+            None => {
+                lock(&self.net.sockets).remove(&id);
+                self.net.out.send(&ToBrowser::WsClose { id });
+                return Err("WebSocket opening handshake timed out".into());
+            }
+        };
+        let handle = Arc::new(SocketHandle { net: self.net.clone(), id, socket });
+        Ok(BrokeredSocket {
+            reader: Box::new(SocketReader { handle: handle.clone(), current: Vec::new(), pos: 0, unacked: 0 }),
+            writer: handle,
+            protocol: info.protocol,
+            extensions: info.extensions,
+            deflate: info.deflate,
+        })
+    }
+}
+
+/// The body of a brokered response: reads what the browser streamed, and
+/// tells it how much was consumed so it keeps sending.
+struct RemoteBody {
+    net: Arc<Net>,
+    id: u64,
+    stream: Arc<Stream>,
+    current: Vec<u8>,
+    pos: usize,
+    unacked: usize,
+}
+
+impl Read for RemoteBody {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos < self.current.len() {
+                let n = buf.len().min(self.current.len() - self.pos);
+                buf[..n].copy_from_slice(&self.current[self.pos..self.pos + n]);
+                self.pos += n;
+                self.unacked += n;
+                if self.unacked >= ACK_BATCH || self.pos == self.current.len() {
+                    self.net.ack(self.id, std::mem::take(&mut self.unacked));
+                }
+                return Ok(n);
+            }
+            let mut state = lock(&self.stream.state);
+            loop {
+                if state.aborted {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the transfer was aborted"));
+                }
+                if let Some(chunk) = state.queue.pop_front() {
+                    self.current = chunk;
+                    self.pos = 0;
+                    break;
+                }
+                match &state.ended {
+                    Some(None) => return Ok(0),
+                    Some(Some(error)) => return Err(io::Error::other(error.clone())),
+                    None => state = self.stream.cv.wait(state).unwrap_or_else(|e| e.into_inner()),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RemoteBody {
+    fn drop(&mut self) {
+        let finished = lock(&self.stream.state).ended.is_some();
+        if !finished {
+            self.net.out.send(&ToBrowser::NetCancel { id: self.id });
+        }
+        lock(&self.net.streams).remove(&self.id);
+    }
+}
+
+/// A brokered WebSocket: closes when the reader and the writer are gone.
+struct SocketHandle {
+    net: Arc<Net>,
+    id: u64,
+    socket: Arc<Socket>,
+}
+
+impl SocketWriter for SocketHandle {
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        if lock(&self.socket.state).closed {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the WebSocket is closed"));
+        }
+        for chunk in data.chunks(NET_CHUNK) {
+            self.net.out.send(&ToBrowser::WsData { id: self.id, bytes: chunk.to_vec() });
+        }
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        let mut state = lock(&self.socket.state);
+        if !state.closed {
+            state.closed = true;
+            state.queue.clear();
+            drop(state);
+            self.net.out.send(&ToBrowser::WsClose { id: self.id });
+            self.socket.cv.notify_all();
+        }
+        lock(&self.net.sockets).remove(&self.id);
+    }
+}
+
+impl Drop for SocketHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct SocketReader {
+    handle: Arc<SocketHandle>,
+    current: Vec<u8>,
+    pos: usize,
+    unacked: usize,
+}
+
+impl Read for SocketReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos < self.current.len() {
+                let n = buf.len().min(self.current.len() - self.pos);
+                buf[..n].copy_from_slice(&self.current[self.pos..self.pos + n]);
+                self.pos += n;
+                self.unacked += n;
+                if self.unacked >= ACK_BATCH || self.pos == self.current.len() {
+                    self.handle.net.ack(self.handle.id, std::mem::take(&mut self.unacked));
+                }
+                return Ok(n);
+            }
+            let socket = &self.handle.socket;
+            let mut state = lock(&socket.state);
+            loop {
+                if let Some(chunk) = state.queue.pop_front() {
+                    self.current = chunk;
+                    self.pos = 0;
+                    break;
+                }
+                if state.closed {
+                    return Ok(0);
+                }
+                state = socket.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+/// The window host of one tab: every operation is a call to the browser,
+/// which checks it against the registry for this (tab, epoch).
+struct RemoteWindowHost {
+    rpc: Arc<Rpc>,
+    tab: u64,
+    epoch: u64,
+}
+
+impl RemoteWindowHost {
+    fn flag(&self, call: RpcCall) -> bool {
+        matches!(self.rpc.call(self.tab, self.epoch, call), RpcReply::Bool(true))
+    }
+}
+
+impl WindowHost for RemoteWindowHost {
+    fn open(&self, request: WindowOpenRequest) -> Option<u64> {
+        match self.rpc.call(self.tab, self.epoch, RpcCall::WindowOpen(request)) {
+            RpcReply::Id(id) => id,
+            _ => None,
+        }
+    }
+    fn info(&self, id: u64) -> Option<WindowInfo> {
+        match self.rpc.call(self.tab, self.epoch, RpcCall::WindowInfo { id }) {
+            RpcReply::Info(info) => info,
+            _ => None,
+        }
+    }
+    fn navigate(&self, source: u64, target: u64, url: Url, replace: bool) -> bool {
+        self.flag(RpcCall::WindowNavigate { source, target, url, replace })
+    }
+    fn focus(&self, source: u64, target: u64) -> bool {
+        self.flag(RpcCall::WindowFocus { source, target })
+    }
+    fn close(&self, source: u64, target: u64) -> bool {
+        self.flag(RpcCall::WindowClose { source, target })
+    }
+    fn set_name(&self, source: u64, target: u64, name: String) -> bool {
+        self.flag(RpcCall::WindowSetName { source, target, name })
+    }
+    fn post_message(&self, source: u64, target: u64, data: String, target_origin_key: Option<String>) -> bool {
+        self.flag(RpcCall::WindowPostMessage { source, target, data, target_origin_key })
+    }
+    fn disown(&self, source: u64) {
+        self.rpc.notify(self.tab, self.epoch, RpcCall::WindowDisown { source });
+    }
+    fn document_changed(&self, id: u64, url: Url, origin: String) {
+        self.rpc.notify(self.tab, self.epoch, RpcCall::WindowDocumentChanged { id, url, origin });
+    }
+}
+
+/// The registry calls of a worker, forwarded to the browser.
+struct RemoteContexts(Arc<Rpc>);
+
+impl ContextBackend for RemoteContexts {
+    fn ready(&self, id: u64, tab: u64, epoch: u64) {
+        self.0.notify(tab, epoch, RpcCall::Ready { id });
+    }
+    fn acknowledge(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
+        matches!(self.0.call(tab, epoch, RpcCall::Acknowledge { id, ticket }), RpcReply::Bool(true))
+    }
+    fn prepare_blank(&self, id: u64, tab: u64, epoch: u64, seed: BlankOrigin) -> bool {
+        matches!(self.0.call(tab, epoch, RpcCall::PrepareBlank { id, seed }), RpcReply::Bool(true))
+    }
+    fn allow_javascript(&self, id: u64, tab: u64, epoch: u64, expected: &str) -> bool {
+        matches!(self.0.call(tab, epoch, RpcCall::AllowJavascript { id, key: expected.to_string() }), RpcReply::Bool(true))
+    }
+    fn host(&self, _id: u64, tab: u64, epoch: u64) -> Arc<dyn WindowHost> {
+        Arc::new(RemoteWindowHost { rpc: self.0.clone(), tab, epoch })
+    }
+}
+
+// ------------------------------------------------------------------ frames
+
+struct Slot {
+    id: u32,
+    buf: SharedBuffer,
+    /// The browser still shows a frame backed by it.
+    busy: bool,
+    /// The descriptor went to the browser.
+    sent: bool,
+}
+
+/// The shared buffers of one tab.
+#[derive(Default)]
+struct Pool {
+    slots: Vec<Slot>,
+    next_id: u32,
+}
+
+/// A buffer is reused for frames of about its size.
+fn fits(len: usize, need: usize) -> bool {
+    len >= need && len <= need.saturating_mul(2)
+}
+
+impl Pool {
+    /// Copy `pixels` into a free buffer and mark it busy. Returns the buffer
+    /// id, its length and the descriptor to send the first time.
+    fn put(&mut self, pixels: &[u32]) -> Option<(u32, usize, Option<OwnedFd>)> {
+        let bytes = pixels.len().checked_mul(4)?;
+        if bytes == 0 {
+            return None;
+        }
+        // Free buffers of another size are replaced; busy ones go when released.
+        self.slots.retain(|s| s.busy || fits(s.buf.len(), bytes));
+        let index = match self.slots.iter().position(|s| !s.busy) {
+            Some(i) => i,
+            None if self.slots.len() < MAX_BUFFERS => {
+                let buf = SharedBuffer::create(bytes).ok()?;
+                self.next_id = self.next_id.wrapping_add(1);
+                self.slots.push(Slot { id: self.next_id, buf, busy: false, sent: false });
+                self.slots.len() - 1
+            }
+            None => return None,
+        };
+        let slot = &mut self.slots[index];
+        slot.buf.as_mut_slice_u32()[..pixels.len()].copy_from_slice(pixels);
+        slot.busy = true;
+        let fd = if slot.sent {
+            None
+        } else {
+            let fd = slot.buf.fd().try_clone_to_owned().ok()?;
+            slot.sent = true;
+            Some(fd)
+        };
+        Some((slot.id, slot.buf.len(), fd))
+    }
+
+    fn release(&mut self, id: u32) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+            slot.busy = false;
+        }
+    }
+}
+
+// ------------------------------------------------------------------- video
+
+/// Most shared buffers per video stream.
+const MAX_VIDEO_BUFFERS: usize = 3;
+/// Bytes of video pictures in shared buffers this renderer holds at most (all tabs).
+const VIDEO_BUDGET: usize = 192 * 1024 * 1024;
+static VIDEO_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+struct VideoSlot {
+    id: u32,
+    buf: SharedBuffer,
+    /// The browser still shows (or maps) the picture in it.
+    busy: bool,
+    /// The descriptor went to the browser.
+    sent: bool,
+}
+
+impl Drop for VideoSlot {
+    fn drop(&mut self) {
+        VIDEO_BYTES.fetch_sub(self.buf.len(), Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct VideoStream {
+    /// The layer of the last frame: it keeps the decoder's wake-up alive.
+    layer: Option<VideoLayer>,
+    /// The stream number the browser knows the layer's player by.
+    stream: u32,
+    slots: Vec<VideoSlot>,
+    next_id: u32,
+    /// The decoder's serial of the last picture sent.
+    sent_serial: Option<u64>,
+    seq: u64,
+    /// Copy statistics (`RH_MEDIA_STATS=1`).
+    copies: u64,
+    copy_ns: u64,
+}
+
+/// The video of one tab: forwards the decoder's pictures to the browser
+/// through shared memory. A thread started with the first video frame does
+/// the copies, so the decoder and the worker never wait for them.
+struct VideoState {
+    inner: Mutex<VideoStream>,
+    wake: SyncSender<()>,
+    pump: Mutex<Option<Receiver<()>>>,
+}
+
+impl VideoState {
+    fn new() -> Arc<VideoState> {
+        let (wake, rx) = sync_channel(1);
+        Arc::new(VideoState { inner: Mutex::new(VideoStream::default()), wake, pump: Mutex::new(Some(rx)) })
+    }
+
+    fn nudge(&self) {
+        let _ = self.wake.try_send(());
+    }
+
+    /// The frame being sent has `layer`: remember it and describe it for the browser.
+    fn attach(self: &Arc<Self>, layer: VideoLayer, out: &Out, tab: u64, epoch: u64) -> Option<VideoInfo> {
+        let (plane, size, reader) = layer.local_parts()?;
+        if !video_size_ok(size.0, size.1) {
+            return None;
+        }
+        let (plane, reader) = (plane.clone(), reader.clone());
+        let mut st = lock(&self.inner);
+        let same = st.layer.as_ref().and_then(|l| l.local_parts()).is_some_and(|(_, _, r)| r.same_player(&reader));
+        if !same {
+            st.stream = st.stream.wrapping_add(1).max(1);
+            st.sent_serial = None;
+            st.slots.clear();
+        }
+        let stream = st.stream;
+        st.layer = Some(layer);
+        drop(st);
+        if let Some(rx) = lock(&self.pump).take() {
+            let weak = Arc::downgrade(self);
+            let out = out.clone();
+            let spawned = std::thread::Builder::new().name("rabbithole-video".into()).spawn(move || video_pump(weak, rx, out, tab, epoch));
+            if spawned.is_err() {
+                return None;
+            }
+        }
+        if !same {
+            self.nudge();
+        }
+        Some(VideoInfo { stream, size, plane })
+    }
+
+    fn release(&self, stream: u32, buffer: u32) {
+        let mut st = lock(&self.inner);
+        if st.stream != stream {
+            return;
+        }
+        if let Some(slot) = st.slots.iter_mut().find(|s| s.id == buffer) {
+            slot.busy = false;
+        }
+        drop(st);
+        // A picture may have been skipped while every buffer was busy.
+        self.nudge();
+    }
+
+    /// Send the decoder's current picture if the browser does not have it.
+    fn send_current(&self, out: &Out, tab: u64, epoch: u64) {
+        let reader = {
+            let st = lock(&self.inner);
+            let Some(layer) = &st.layer else { return };
+            // The next picture may ask for a redraw again.
+            layer.rearm();
+            let Some((_, _, reader)) = layer.local_parts() else { return };
+            reader.clone()
+        };
+        let Some((serial, pic)) = reader.current() else { return };
+        let bytes = pic.rgba.len();
+        if !video_size_ok(pic.width, pic.height) || pic.width as usize * pic.height as usize * 4 != bytes {
+            return;
+        }
+        let mut st = lock(&self.inner);
+        if st.sent_serial == Some(serial) {
+            return;
+        }
+        // Free buffers of another size go; a busy buffer is not touched.
+        st.slots.retain(|s| s.busy || s.buf.len() == bytes);
+        let index = match st.slots.iter().position(|s| !s.busy && s.buf.len() == bytes) {
+            Some(i) => i,
+            None if st.slots.len() < MAX_VIDEO_BUFFERS && VIDEO_BYTES.load(Ordering::Relaxed) + bytes <= VIDEO_BUDGET => {
+                let Ok(buf) = SharedBuffer::create(bytes) else { return };
+                VIDEO_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                st.next_id = st.next_id.wrapping_add(1);
+                let id = st.next_id;
+                st.slots.push(VideoSlot { id, buf, busy: false, sent: false });
+                st.slots.len() - 1
+            }
+            // Every buffer is on screen: skip this picture; the release of one nudges the pump.
+            None => return,
+        };
+        let started = std::time::Instant::now();
+        let stream = st.stream;
+        let slot = &mut st.slots[index];
+        slot.buf.as_mut_bytes()[..bytes].copy_from_slice(&pic.rgba);
+        let copy = started.elapsed();
+        slot.busy = true;
+        let (id, len) = (slot.id, slot.buf.len());
+        let fd = if slot.sent {
+            None
+        } else {
+            match slot.buf.fd().try_clone_to_owned() {
+                Ok(fd) => {
+                    slot.sent = true;
+                    Some(fd)
+                }
+                Err(_) => {
+                    slot.busy = false;
+                    return;
+                }
+            }
+        };
+        st.sent_serial = Some(serial);
+        st.seq += 1;
+        let seq = st.seq;
+        st.copies += 1;
+        st.copy_ns += copy.as_nanos() as u64;
+        if st.copies % 60 == 0 && std::env::var("RH_MEDIA_STATS").as_deref() == Ok("1") {
+            eprintln!("rh_video ipc pictures={} copy_avg_us={:.0} size={}x{}", st.copies, st.copy_ns as f64 / st.copies as f64 / 1000.0, pic.width, pic.height);
+        }
+        drop(st);
+        let msg = ToBrowser::VideoPicture { tab, epoch, stream, buffer: id, buffer_len: len as u64, width: pic.width, height: pic.height, seq };
+        let _ = out.0.send(Outbound { payload: to_bytes(&msg), fd });
+    }
+}
+
+/// The thread that copies pictures; it ends when the tab's state is dropped.
+fn video_pump(state: std::sync::Weak<VideoState>, rx: Receiver<()>, out: Out, tab: u64, epoch: u64) {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        let Some(state) = state.upgrade() else { return };
+        state.send_current(&out, tab, epoch);
+    }
+}
+
+// ------------------------------------------------------------------- audio
+
+/// The renderer's end of its audio output (the device is the browser's).
+struct AudioLink {
+    rpc: Arc<Rpc>,
+    out: Out,
+    st: Mutex<AudioState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct AudioState {
+    /// The open stream (0: none).
+    stream: u32,
+    /// Frames sent and not yet consumed by the device.
+    in_flight: u64,
+    /// The device's own latency at the last credit.
+    device_latency: f64,
+}
+
+static AUDIO_LINK: OnceLock<Arc<AudioLink>> = OnceLock::new();
+
+impl AudioLink {
+    fn credit(&self, stream: u32, frames: u32, latency_s: f32) {
+        let mut st = lock(&self.st);
+        if st.stream == stream {
+            st.in_flight = st.in_flight.saturating_sub(frames as u64);
+            st.device_latency = if latency_s.is_finite() { latency_s.clamp(0.0, 5.0) as f64 } else { 0.0 };
+            drop(st);
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// The audio output of a renderer: PCM goes to the browser, whose device
+/// consumes it and returns credits. `wait` blocks until fewer than
+/// [`RemoteAudioOutput::target`] frames are in flight, so the mixer paces
+/// itself on the real device and its latency figure (frames in flight plus
+/// the device's own) keeps media clocks and A/V sync right.
+struct RemoteAudioOutput {
+    link: Arc<AudioLink>,
+    stream: u32,
+    rate: u32,
+    channels: usize,
+}
+
+impl RemoteAudioOutput {
+    fn open(link: &Arc<AudioLink>) -> Result<Box<dyn AudioOutput>, String> {
+        match link.rpc.call(0, 0, RpcCall::AudioOpen) {
+            RpcReply::Audio(Ok(AudioFormat { stream, rate, channels, latency_s, .. })) => {
+                if rate == 0 || rate > 384_000 || channels == 0 || channels > 8 {
+                    return Err("the browser's audio device has an unusable format".into());
+                }
+                *lock(&link.st) = AudioState { stream, in_flight: 0, device_latency: latency_s.clamp(0.0, 5.0) as f64 };
+                Ok(Box::new(RemoteAudioOutput { link: link.clone(), stream, rate, channels: channels as usize }))
+            }
+            RpcReply::Audio(Err(e)) => Err(e),
+            _ => Err("the browser did not open an audio output".into()),
+        }
+    }
+
+    /// Frames in flight above which `wait` blocks (125 ms).
+    fn target(&self) -> u64 {
+        (self.rate as u64 / 8).max(1024)
+    }
+}
+
+impl AudioOutput for RemoteAudioOutput {
+    fn rate(&self) -> u32 {
+        self.rate
+    }
+    fn channels(&self) -> usize {
+        self.channels
+    }
+    fn wait(&mut self) -> Result<usize, String> {
+        let target = self.target();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut st = lock(&self.link.st);
+        loop {
+            if st.stream != self.stream {
+                return Err("audio stream replaced".into());
+            }
+            if st.in_flight < target {
+                return Ok(((target - st.in_flight) as usize).clamp(1, 16384));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("the browser stopped consuming audio".into());
+            }
+            st = self.link.cv.wait_timeout(st, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+    fn write(&mut self, data: &[f32]) -> Result<(), String> {
+        let frames = data.len() / self.channels;
+        {
+            let mut st = lock(&self.link.st);
+            if st.stream != self.stream {
+                return Err("audio stream replaced".into());
+            }
+            st.in_flight += frames as u64;
+        }
+        let chunk = (AUDIO_CHUNK_SAMPLES / self.channels) * self.channels;
+        for part in data[..frames * self.channels].chunks(chunk) {
+            self.link.out.send(&ToBrowser::AudioData { stream: self.stream, samples: part.to_vec() });
+        }
+        Ok(())
+    }
+    fn latency(&self) -> f64 {
+        let st = lock(&self.link.st);
+        st.in_flight as f64 / self.rate as f64 + st.device_latency
+    }
+    fn name(&self) -> &'static str {
+        "remote"
+    }
+}
+
+impl Drop for RemoteAudioOutput {
+    fn drop(&mut self) {
+        let mut st = lock(&self.link.st);
+        if st.stream == self.stream {
+            *st = AudioState::default();
+        }
+        drop(st);
+        self.link.rpc.notify(0, 0, RpcCall::AudioClose { stream: self.stream });
+    }
+}
+
+// -------------------------------------------------------------------- tabs
+
+struct TabCtx {
+    inbox: Sender<Inbox>,
+    pool: Mutex<Pool>,
+    busy: Arc<AtomicU64>,
+    last_busy: AtomicU64,
+    video: Arc<VideoState>,
+}
+
+/// What every tab of this process shares, built when the Hello arrives.
+struct Base {
+    loader: Loader,
+    local_storage: Arc<Mutex<LocalStorage>>,
+    indexed_db: rabbithole_engine::script::IndexedDbRegistry,
+    cache_storage: rabbithole_engine::script::CacheStorage,
+    next_download_id: Arc<AtomicU64>,
+}
+
+struct Proc {
+    out: Out,
+    rpc: Arc<Rpc>,
+    net: Arc<Net>,
+    tabs: Mutex<HashMap<(u64, u64), Arc<TabCtx>>>,
+    base: OnceLock<Base>,
+}
+
+impl Proc {
+    fn hello(&self, filter_lists: Vec<(String, String)>, _private: bool) {
+        // Cosmetic filtering uses the bundled lists and the browser's newer
+        // copies when a tab enables blocking (no profile file is read).
+        rabbithole_engine::net::blocker::set_list_overrides(filter_lists);
+        let mut loader = Loader::new();
+        // Network, cookies, the HTTP cache and the blocker are the browser's.
+        use_browser(&mut loader.fetcher, &self.net, &self.rpc);
+        // localStorage and IndexedDB data are the browser's, per origin.
+        let storage: Arc<dyn StorageBroker> = Arc::new(RemoteStorageBroker(self.rpc.clone()));
+        let base = Base {
+            loader,
+            local_storage: Arc::new(Mutex::new(LocalStorage::with_broker(storage.clone()))),
+            indexed_db: IndexedDbRegistry::with_broker(storage),
+            cache_storage: Default::default(),
+            next_download_id: Arc::new(AtomicU64::new(1)),
+        };
+        let _ = self.base.set(base);
+        // The audio device is the browser's: the mixer of this process sends
+        // its PCM there (a sandboxed renderer cannot open a device).
+        let link = Arc::new(AudioLink { rpc: self.rpc.clone(), out: self.out.clone(), st: Mutex::new(AudioState::default()), cv: Condvar::new() });
+        if AUDIO_LINK.set(link.clone()).is_ok() {
+            rabbithole_engine::script::media_audio::set_output_factory(Box::new(move || RemoteAudioOutput::open(&link)));
+        }
+        // From here on any code path that bypasses the broker fails loudly.
+        rabbithole_engine::net::transport::forbid_direct_network();
+    }
+
+    fn start_tab(self: &Arc<Self>, tab: u64, epoch: u64, mut config: ContentConfigParts) {
+        let Some(base) = self.base.get() else {
+            eprintln!("rabbithole renderer: StartTab before Hello");
+            std::process::exit(3);
+        };
+        let out = self.out.clone();
+        let hook: DownloadHook = Arc::new(move |request: Request| out.send(&ToBrowser::Download { tab, epoch, request }));
+        let backend: Arc<dyn ContextBackend> = Arc::new(RemoteContexts(self.rpc.clone()));
+        let window_context = config.window.take().map(|(id, blank)| WindowBinding::remote(backend, id, blank, tab, epoch));
+        let content = ContentConfig {
+            window_context,
+            loader: base.loader.clone(),
+            settings: config.settings,
+            local_storage: base.local_storage.clone(),
+            indexed_db: base.indexed_db.clone(),
+            cache_storage: base.cache_storage.clone(),
+            next_download_id: base.next_download_id.clone(),
+            view: config.view,
+            system_fonts: config.system_fonts,
+            console_to_stderr: config.console_to_stderr,
+            download: Some(hook),
+            site: None,
+        };
+        let (tx, rx) = channel();
+        let busy = Arc::new(AtomicU64::new(0));
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), pool: Mutex::new(Pool::default()), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        lock(&self.tabs).insert((tab, epoch), ctx.clone());
+        let sink = self.sink_for(ctx);
+        let this = self.clone();
+        let spawned = spawn_worker_thread(tab, epoch, content, sink.clone(), rx, tx, busy, move || this.tab_ended(tab, epoch));
+        if let Err(e) = spawned {
+            lock(&self.tabs).remove(&(tab, epoch));
+            sink(tab, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
+        }
+    }
+
+    /// The sink of a tab: encodes messages for the browser, frames through
+    /// shared memory.
+    fn sink_for(&self, ctx: Arc<TabCtx>) -> Sink {
+        let out = self.out.clone();
+        Arc::new(move |tab, epoch, msg| match msg {
+            FromContent::Frame(frame) => send_frame(&out, &ctx, tab, epoch, frame),
+            // Downloads go through the hook; nothing else crosses wrongly.
+            FromContent::Download(_) => {}
+            // The decoder has a new picture: the video pump copies it into
+            // shared memory for the browser to composite.
+            FromContent::VideoReady => ctx.video.nudge(),
+            other => out.send(&ToBrowser::FromTab { tab, epoch, msg: other }),
+        })
+    }
+
+    /// A tab's thread ended. The process does not exit with its last tab: the
+    /// browser may start another tab in it at any moment, and closes the
+    /// channel itself when no tab is left (EOF ends `run`).
+    fn tab_ended(&self, tab: u64, epoch: u64) {
+        lock(&self.tabs).remove(&(tab, epoch));
+    }
+
+    fn to_tab(&self, tab: u64, epoch: u64, msg: ToContent) {
+        let ctx = lock(&self.tabs).get(&(tab, epoch)).cloned();
+        if let Some(ctx) = ctx {
+            let _ = ctx.inbox.send(Inbox::Ui(msg));
+        }
+    }
+}
+
+/// `StartTab` without the identifiers.
+struct ContentConfigParts {
+    settings: crate::gui::content::ContentSettings,
+    view: crate::gui::content::ViewSize,
+    system_fonts: bool,
+    console_to_stderr: bool,
+    window: Option<(u64, bool)>,
+}
+
+/// Send a frame: pixels into a free shared buffer when there is one, else
+/// inline (correct, slower).
+fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
+    // The browser composites the video: it gets the plane with the frame and
+    // the pictures through the video pump.
+    // One layer at most (see `run`); the engine paints any other video.
+    let video = std::mem::take(&mut frame.video).into_iter().next().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
+    frame.raster_timing = None;
+    let (w, h) = (frame.canvas.width as usize, frame.canvas.height as usize);
+    let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { lock(&ctx.pool).put(&frame.canvas.data) } else { None };
+    match placed {
+        Some((buffer, buffer_len, fd)) => {
+            let mut w = Writer::new();
+            encode_frame(&frame, &mut w, false);
+            match &video {
+                Some(info) => { w.u8(1); info.encode(&mut w); }
+                None => w.u8(0),
+            }
+            let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta: w.buf };
+            let _ = out.0.send(Outbound { payload: to_bytes(&msg), fd });
+        }
+        None => out.send(&ToBrowser::FromTab { tab, epoch, msg: FromContent::Frame(frame) }),
+    }
+}
+
+fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
+    for msg in rx {
+        let fds: Vec<_> = msg.fd.iter().map(|fd| fd.as_fd()).collect();
+        if let Err(e) = channel.send(KIND_TO_BROWSER, &msg.payload, &fds) {
+            // Too large for the channel (an inline frame): drop it; any
+            // other error means the browser is gone and the reader exits.
+            if e.kind() != std::io::ErrorKind::InvalidInput {
+                return;
+            }
+            eprintln!("rabbithole renderer: dropped a message: {e}");
+        }
+    }
+}
+
+/// Reports busy transitions of every tab, sampled.
+fn busy_loop(proc: Arc<Proc>) {
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let tabs: Vec<_> = lock(&proc.tabs).iter().map(|(k, v)| (*k, v.clone())).collect();
+        for ((tab, epoch), ctx) in tabs {
+            let now = ctx.busy.load(Ordering::Relaxed);
+            if ctx.last_busy.swap(now, Ordering::Relaxed) != now {
+                let since_ms_ago = (now != 0).then(|| now_ms().saturating_sub(now));
+                proc.out.send(&ToBrowser::Busy { tab, epoch, since_ms_ago });
+            }
+        }
+    }
+}
+
+/// Exit code of a renderer that could not enter its sandbox.
+pub const EXIT_SANDBOX: i32 = 4;
+
+/// Everything the renderer will need from the file system, then the OS sandbox
+/// (docs/multiprocess.md, "Sandbox per platform"). Runs on the main thread
+/// right after `Hello`, before any other thread exists. Err is the exit code:
+/// a renderer that cannot sandbox itself does not run (the browser shows the
+/// crash page); `RH_SANDBOX=0` is the only way to run without.
+fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
+    // System fonts: scanned and read now; later font contexts use this set.
+    rabbithole_engine::gfx::preload_system_fonts();
+    // The local time zone and the zone name table.
+    rabbithole_js::builtins::intl::preload_time_zones();
+    // Random numbers need nothing: `fill_random` uses getrandom/getentropy.
+    let layers = match rabbithole_sandbox::enter_renderer_sandbox() {
+        Ok(rabbithole_sandbox::Status::Applied { layers }) => {
+            layers.into_iter().map(str::to_string).collect()
+        }
+        Ok(rabbithole_sandbox::Status::Disabled(why)) => {
+            eprintln!("rabbithole renderer: running WITHOUT the sandbox ({why})");
+            Vec::new()
+        }
+        Ok(rabbithole_sandbox::Status::Unsupported) => {
+            eprintln!("rabbithole renderer: no sandbox on this platform");
+            Vec::new()
+        }
+        Err(e) => {
+            eprintln!("rabbithole renderer: could not enter the sandbox: {e}");
+            return Err(EXIT_SANDBOX);
+        }
+    };
+    out.send(&ToBrowser::Sandbox { layers });
+    Ok(())
+}
+
+/// The writer and busy threads (after the sandbox, see `run`).
+fn start_threads(proc: &Arc<Proc>, channel: &Arc<Channel>, rx: Receiver<Outbound>) -> Result<(), i32> {
+    let channel = channel.clone();
+    if std::thread::Builder::new().name("rabbithole-ipc-write".into()).spawn(move || writer_loop(channel, rx)).is_err() {
+        return Err(2);
+    }
+    let proc = proc.clone();
+    let _ = std::thread::Builder::new().name("rabbithole-busy".into()).spawn(move || busy_loop(proc));
+    Ok(())
+}
+
+/// Entry point of `rabbithole --renderer`.
+pub fn main() -> ExitCode {
+    ExitCode::from(run() as u8)
+}
+
+/// Runs the renderer until the browser closes the channel; the exit code.
+pub fn run() -> i32 {
+    // Renderers keep no disk cache (the browser owns it, and runs every request):
+    // set before any Fetcher exists, while this is the only thread.
+    std::env::set_var("RH_DISK_CACHE", "0");
+    // The renderer protocol carries one video layer per frame: without the
+    // video fast path only a lone video becomes a layer and the others are
+    // painted into the page, as before every video had its own layer.
+    std::env::set_var("RH_MEDIA_FAST", "0");
+    let channel = match channel_from_inherited_fd() {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!("rabbithole renderer: no channel to the browser: {e}");
+            return 2;
+        }
+    };
+    let (tx, rx) = queue();
+    let out = Out(tx);
+    let proc = Arc::new(Proc {
+        out: out.clone(),
+        rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) }),
+        net: Arc::new(Net::new(out.clone())),
+        tabs: Mutex::new(HashMap::new()),
+        base: OnceLock::new(),
+    });
+    // The writer and busy threads start only after the sandbox is entered
+    // (below, on `Hello`), so that the whole process is covered even where a
+    // Landlock domain only reaches threads created after it. Until then
+    // messages for the browser wait in the queue.
+    let mut pending_threads = Some(rx);
+    loop {
+        let message = match channel.recv() {
+            Ok(Some(m)) => m,
+            Ok(None) => return 0,
+            Err(e) => {
+                eprintln!("rabbithole renderer: channel error: {e}");
+                return 3;
+            }
+        };
+        if message.kind != KIND_TO_RENDERER {
+            eprintln!("rabbithole renderer: unexpected message kind {}", message.kind);
+            return 3;
+        }
+        let decoded: ToRenderer = match from_bytes(&message.payload) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("rabbithole renderer: bad message: {e}");
+                return 3;
+            }
+        };
+        match decoded {
+            ToRenderer::Hello { filter_lists, private } => {
+                // Only the first `Hello` counts: the sandbox is entered once.
+                if let Some(rx) = pending_threads.take() {
+                    proc.hello(filter_lists, private);
+                    if let Err(code) = warm_up_and_sandbox(&proc.out) {
+                        return code;
+                    }
+                    if let Err(code) = start_threads(&proc, &channel, rx) {
+                        return code;
+                    }
+                    #[cfg(test)]
+                    self_check::run(&proc.out);
+                }
+            }
+            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window } => {
+                proc.start_tab(tab, epoch, ContentConfigParts { settings, view, system_fonts, console_to_stderr, window });
+            }
+            ToRenderer::ToTab { tab, epoch, msg } => proc.to_tab(tab, epoch, msg),
+            ToRenderer::Release { tab, epoch, buffer } => {
+                if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
+                    lock(&ctx.pool).release(buffer);
+                }
+            }
+            ToRenderer::VideoRelease { tab, epoch, stream, buffer } => {
+                let ctx = lock(&proc.tabs).get(&(tab, epoch)).cloned();
+                if let Some(ctx) = ctx {
+                    ctx.video.release(stream, buffer);
+                }
+            }
+            other => deliver(&proc.rpc, &proc.net, other),
+        }
+    }
+}
+
+/// Hand the browser's answers (to calls and to network streams) to whoever
+/// waits for them. Never blocks: this runs on the reader thread.
+fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
+    match msg {
+        ToRenderer::Reply { id, payload } => rpc.reply(id, payload),
+        ToRenderer::NetHead { id, result } => net.on_head(id, result),
+        ToRenderer::NetData { id, chunk } => net.on_data(id, chunk),
+        ToRenderer::NetEnd { id, error } => net.on_end(id, error),
+        ToRenderer::RedirectCheck { id, url } => net.on_redirect_check(id, url),
+        ToRenderer::WsOpen { id, result } => net.on_ws_open(id, result),
+        ToRenderer::WsData { id, bytes } => net.on_ws_data(id, bytes),
+        ToRenderer::WsClose { id } => net.on_ws_close(id),
+        // Tab messages are not for this function.
+        ToRenderer::AudioCredit { stream, frames, latency_s } => {
+            if let Some(link) = AUDIO_LINK.get() {
+                link.credit(stream, frames, latency_s);
+            }
+        }
+        ToRenderer::Hello { .. } | ToRenderer::StartTab { .. } | ToRenderer::ToTab { .. } | ToRenderer::Release { .. } | ToRenderer::VideoRelease { .. } => {}
+    }
+}
+
+/// The renderer half of a connection, for tests that run the real renderer
+/// network code against a browser-side process in this process: its
+/// writer and reader threads, and the shared call and stream state.
+#[cfg(test)]
+pub(super) fn connect_for_tests(channel: Arc<Channel>) -> (Arc<Net>, Arc<Rpc>) {
+    let (tx, rx) = queue();
+    let out = Out(tx);
+    let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) });
+    let net = Arc::new(Net::new(out));
+    {
+        let channel = channel.clone();
+        std::thread::spawn(move || writer_loop(channel, rx));
+    }
+    {
+        let (rpc, net) = (rpc.clone(), net.clone());
+        std::thread::spawn(move || {
+            while let Ok(Some(message)) = channel.recv() {
+                if let Ok(msg) = from_bytes::<ToRenderer>(&message.payload) {
+                    deliver(&rpc, &net, msg);
+                }
+            }
+        });
+    }
+    (net, rpc)
+}
+
+/// A fetcher that, like a renderer's, reaches the outside only through the browser.
+#[cfg(test)]
+pub(super) fn browser_fetcher_for_tests(net: &Arc<Net>, rpc: &Arc<Rpc>) -> rabbithole_engine::net::Fetcher {
+    let mut fetcher = rabbithole_engine::net::Fetcher::isolated();
+    fetcher.timeout = Duration::from_secs(10);
+    use_browser(&mut fetcher, net, rpc);
+    fetcher
+}
+
+/// The renderer's storage broker over `rpc`, for tests.
+#[cfg(test)]
+pub(super) fn storage_for_tests(rpc: &Arc<Rpc>) -> Arc<dyn StorageBroker> {
+    Arc::new(RemoteStorageBroker(rpc.clone()))
+}
+
+fn queue() -> (Sender<Outbound>, Receiver<Outbound>) {
+    channel()
+}
+
+/// Checks that only test builds run in a renderer (the tests start renderers
+/// from the test binary), reported to the browser as `TestReport` lines
+/// `name=ok` or `name=err:<kind>`.
+#[cfg(test)]
+mod self_check {
+    use super::*;
+
+    fn outcome<T>(name: &str, r: io::Result<T>) -> String {
+        match r {
+            Ok(_) => format!("{name}=ok"),
+            Err(e) => format!("{name}=err:{:?}", e.kind()),
+        }
+    }
+
+    pub(super) fn run(out: &Out) {
+        // `RH_IPC_PROBE_ADDR`: a connect through the engine's own transport,
+        // which `forbid_direct_network` must refuse (a path that bypasses the
+        // broker), reported as `probe=...`.
+        if let Ok(addr) = std::env::var("RH_IPC_PROBE_ADDR") {
+            let out = out.clone();
+            std::thread::spawn(move || {
+                let (host, port) = addr.rsplit_once(':').unwrap();
+                let result = match rabbithole_engine::net::transport::tcp_connect(host, port.parse().unwrap(), Duration::from_secs(2)) {
+                    Ok(_) => "probe=connected".to_string(),
+                    Err(e) => format!("probe=refused:{:?}", e.kind()),
+                };
+                out.send(&ToBrowser::TestReport { lines: vec![result] });
+            });
+        }
+        // `RH_RENDERER_SELFTEST=1`: after the sandbox is entered, try what a
+        // compromised renderer would: raw file, directory, TCP, UDP and
+        // process operations that bypass every broker. All must fail.
+        if std::env::var("RH_RENDERER_SELFTEST").as_deref() == Ok("1") {
+            let file = std::env::var("RH_RENDERER_SELFTEST_FILE").unwrap_or_default();
+            let addr = std::env::var("RH_RENDERER_SELFTEST_ADDR").unwrap_or_default();
+            let mut lines = vec![
+                outcome("file_open", std::fs::File::open(&file)),
+                outcome("file_read", std::fs::read(&file)),
+                outcome("file_create", std::fs::File::create(format!("{file}.new"))),
+                outcome("read_dir", std::fs::read_dir("/").map(|_| ())),
+                outcome("urandom", std::fs::File::open("/dev/urandom")),
+                outcome("tcp_connect", addr.parse().map_err(io::Error::other).and_then(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(2)))),
+                outcome("udp_bind", std::net::UdpSocket::bind("127.0.0.1:0")),
+                outcome("spawn", std::process::Command::new("/bin/sh").args(["-c", "true"]).spawn()),
+            ];
+            // What must keep working without the file system.
+            let mut random = [0u8; 16];
+            lines.push(outcome("random_bytes", rabbithole_sandbox::random_bytes(&mut random)));
+            rabbithole_engine::scripting::fill_random(&mut random);
+            out.send(&ToBrowser::TestReport { lines });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_reuses_replaces_and_limits_buffers() {
+        let mut pool = Pool::default();
+        let a = vec![1u32; 100];
+        let (id1, len1, fd1) = pool.put(&a).unwrap();
+        assert_eq!(len1, 400);
+        assert!(fd1.is_some());
+        let (id2, _, fd2) = pool.put(&a).unwrap();
+        let (id3, _, _) = pool.put(&a).unwrap();
+        assert!(fd2.is_some());
+        assert_ne!(id1, id2);
+        assert!(pool.put(&a).is_none(), "all three busy: inline fallback");
+        pool.release(id2);
+        let (again, _, fd) = pool.put(&a).unwrap();
+        assert_eq!(again, id2);
+        assert!(fd.is_none(), "descriptor goes once per buffer");
+        // A much larger frame replaces the free buffers that no longer fit.
+        pool.release(id1);
+        pool.release(id3);
+        let big = vec![2u32; 1000];
+        let (big_id, big_len, fd) = pool.put(&big).unwrap();
+        assert_eq!(big_len, 4000);
+        assert!(fd.is_some());
+        assert!(big_id != id1 && big_id != id3);
+        assert!(pool.slots.len() <= MAX_BUFFERS);
+    }
+
+    /// Prints numbers only: the CPU-side cost of handing one 1080p picture
+    /// to the browser (a copy into a reused shared buffer). Run with `--nocapture`.
+    #[test]
+    fn timing_video_picture_copy() {
+        let (w, h) = (1920usize, 1080usize);
+        let rgba: Vec<u8> = (0..w * h * 4).map(|i| i as u8).collect();
+        let mut buf = SharedBuffer::create(rgba.len()).unwrap();
+        buf.as_mut_bytes().copy_from_slice(&rgba);
+        const N: usize = 200;
+        let t0 = std::time::Instant::now();
+        for _ in 0..N {
+            buf.as_mut_bytes().copy_from_slice(&rgba);
+        }
+        let each = t0.elapsed() / N as u32;
+        println!("TIMING video picture copy 1920x1080 RGBA ({} bytes) into a shared buffer: {each:?} each over {N}", rgba.len());
+        assert!(each < Duration::from_millis(100));
+    }
+}

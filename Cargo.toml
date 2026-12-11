@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "app", "app-android"]
+
+[workspace.package]
+version = "0.2.66"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/i234dev/RabbitHoleBrowser"
+authors = ["i234dev"]
+
+[workspace.dependencies]
+rabbithole-dom = { path = "crates/dom" }
+rabbithole-html = { path = "crates/html" }
+rabbithole-css = { path = "crates/css" }
+rabbithole-style = { path = "crates/style" }
+rabbithole-gfx = { path = "crates/gfx" }
+rabbithole-net = { path = "crates/net" }
+rabbithole-layout = { path = "crates/layout" }
+rabbithole-engine = { path = "crates/engine" }
+rabbithole-js = { path = "crates/js" }
+rabbithole-svg = { path = "crates/svg" }
+rabbithole-script = { path = "crates/script" }
+rabbithole-agent = { path = "crates/agent" }
+rabbithole-wasm = { path = "crates/wasm" }
+rabbithole-wasm-js = { path = "crates/wasm-js" }
+rabbithole-media = { path = "crates/media" }
+rabbithole-unicode = { path = "crates/unicode" }
+rabbithole-adblock = { path = "crates/adblock" }
+rabbithole-tls = { path = "crates/tls" }
+rabbithole-sandbox = { path = "crates/sandbox" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 16
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[patch.crates-io]
+# Apply RFC 8831 empty-message framing for data channel writes.
+sctp-proto = { path = "vendor/sctp-proto" }

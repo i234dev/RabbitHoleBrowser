@@ -1,0 +1,725 @@
+//! Origin-scoped IndexedDB coordination. Realm objects stay in the script
+//! host; only serialized store data and connection/transaction tickets are
+//! shared, including by the GUI's independent content threads.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use rabbithole_js::{JsResult, Realm, Value, V};
+
+use crate::env::with_env;
+use crate::host::{arg, arg_str, call_logged, root_value, state, unroot_value};
+
+type Ticket = u64;
+type Stores = BTreeMap<String, Arc<str>>;
+
+#[derive(Clone, Debug, Default)]
+pub struct IndexedDbRegistry(Arc<Mutex<Registry>>);
+
+#[derive(Debug, Default)]
+struct Registry {
+    next: Ticket,
+    databases: BTreeMap<(String, String), Database>,
+    notices: BTreeMap<Ticket, Vec<Notice>>,
+    backend: Option<Backend>,
+    /// Brokered mode: origins whose databases were already fetched.
+    loaded: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Committed {
+    version: u64,
+    stores: Stores,
+}
+
+const STORAGE_HEADER: &[u8] = b"RHIDB\0\x01";
+const MAX_ORIGIN_BYTES: usize = 256 * 1024 * 1024;
+
+impl Committed {
+    fn bytes(&self, origin: &str, name: &str) -> usize {
+        if self.version == 0 { return 0; }
+        let header = STORAGE_HEADER.len().saturating_add(32)
+            .saturating_add(origin.len()).saturating_add(name.len());
+        self.stores.iter().fold(header, |bytes, (name, data)| {
+            bytes.saturating_add(16).saturating_add(name.len()).saturating_add(data.len())
+        })
+    }
+}
+
+/// Where committed snapshots go: files this process owns, or a broker.
+#[derive(Debug)]
+enum Backend {
+    Disk(Disk),
+    Broker(BrokerHandle),
+}
+
+struct BrokerHandle(Arc<dyn crate::StorageBroker>);
+
+impl std::fmt::Debug for BrokerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StorageBroker")
+    }
+}
+
+impl Backend {
+    fn save(&self, key: &(String, String), data: &Committed) -> io::Result<()> {
+        match self {
+            Backend::Disk(disk) => disk.save(key, data),
+            Backend::Broker(broker) => broker.0.idb_save(&key.0, &key.1, encode_snapshot(key, data)),
+        }
+    }
+
+    /// A durable tombstone for a deleted database.
+    fn erase(&self, key: &(String, String)) -> io::Result<()> {
+        match self {
+            Backend::Disk(disk) => disk.save(key, &Committed::default()),
+            Backend::Broker(broker) => broker.0.idb_delete(&key.0, &key.1),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Disk {
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl Disk {
+    fn open(dir: PathBuf) -> io::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(dir.join(".lock"))?;
+        lock.try_lock()?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    fn path(&self, key: &(String, String)) -> PathBuf {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(key.0.as_bytes());
+        digest.update(&[0]);
+        digest.update(key.1.as_bytes());
+        let digest = digest.finish();
+        let mut name = String::new();
+        for byte in digest.as_ref() {
+            write!(name, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        name.push_str(".idb");
+        self.dir.join(name)
+    }
+
+    fn load(&self) -> io::Result<BTreeMap<(String, String), Database>> {
+        let mut databases = BTreeMap::new();
+        for file in std::fs::read_dir(&self.dir)? {
+            let file = file?;
+            let path = file.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("idb") { continue; }
+            if !file.file_type()?.is_file() { return Err(invalid_snapshot()); }
+            let bytes = std::fs::read(&path)?;
+            let (key, committed) = read_snapshot(&bytes)?;
+            if self.path(&key) != path { return Err(invalid_snapshot()); }
+            if committed.version != 0 {
+                databases.insert(key, Database { committed, ..Database::default() });
+            }
+        }
+        Ok(databases)
+    }
+
+    fn save(&self, key: &(String, String), data: &Committed) -> io::Result<()> {
+        let bytes = encode_snapshot(key, data);
+        rabbithole_net::storage_io::atomic_write(&self.path(key), |file| file.write_all(&bytes))
+    }
+}
+
+/// The `.idb` bytes of one database, shared by the file and broker paths.
+fn encode_snapshot(key: &(String, String), data: &Committed) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(STORAGE_HEADER);
+    write_string(&mut out, &key.0);
+    write_string(&mut out, &key.1);
+    out.extend_from_slice(&data.version.to_le_bytes());
+    out.extend_from_slice(&(data.stores.len() as u64).to_le_bytes());
+    for (name, value) in &data.stores {
+        write_string(&mut out, name);
+        write_string(&mut out, value);
+    }
+    out
+}
+
+fn write_string(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn invalid_snapshot() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid IndexedDB snapshot")
+}
+
+fn read_number(reader: &mut &[u8]) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    reader.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_string(reader: &mut &[u8]) -> io::Result<String> {
+    let length = usize::try_from(read_number(reader)?).map_err(|_| invalid_snapshot())?;
+    let bytes = *reader;
+    let (value, remaining) = bytes.split_at_checked(length).ok_or_else(invalid_snapshot)?;
+    *reader = remaining;
+    Ok(std::str::from_utf8(value).map_err(|_| invalid_snapshot())?.to_owned())
+}
+
+fn read_snapshot(bytes: &[u8]) -> io::Result<((String, String), Committed)> {
+    let mut reader = bytes.strip_prefix(STORAGE_HEADER).ok_or_else(invalid_snapshot)?;
+    let key = (read_string(&mut reader)?, read_string(&mut reader)?);
+    let version = read_number(&mut reader)?;
+    let count = read_number(&mut reader)?;
+    if version > (1 << 53) - 1 || (version == 0 && count != 0) { return Err(invalid_snapshot()); }
+    let mut stores = Stores::new();
+    for _ in 0..count {
+        let name = read_string(&mut reader)?;
+        let value = read_string(&mut reader)?;
+        if stores.insert(name, Arc::from(value)).is_some() { return Err(invalid_snapshot()); }
+    }
+    if !reader.is_empty() { return Err(invalid_snapshot()); }
+    Ok((key, Committed { version, stores }))
+}
+
+#[derive(Debug, Default)]
+struct Database {
+    committed: Committed,
+    connections: BTreeMap<Ticket, Ticket>,
+    opens: VecDeque<OpenRequest>,
+    transactions: VecDeque<Transaction>,
+}
+
+#[derive(Debug)]
+struct Transaction {
+    id: Ticket,
+    owner: Ticket,
+    scope: BTreeSet<String>,
+    write: bool,
+    started: bool,
+}
+
+#[derive(Debug)]
+struct OpenRequest {
+    id: Ticket,
+    owner: Ticket,
+    version: Option<u64>,
+    deleting: bool,
+    awaiting: Option<BTreeSet<Ticket>>,
+    blocked: bool,
+    upgrade_connection: Option<Ticket>,
+}
+
+#[derive(Debug)]
+enum Notice {
+    VersionChange { name: String, request: Ticket, connection: Ticket, old_version: u64, new_version: Option<u64> },
+    ForcedClose(Ticket),
+}
+
+pub(crate) struct Binding {
+    registry: IndexedDbRegistry,
+    owner: Ticket,
+    origin: String,
+    callback: Option<Value>,
+    cleanups: Vec<Value>,
+}
+
+impl Registry {
+    fn ticket(&mut self) -> Ticket {
+        self.next += 1;
+        self.next
+    }
+
+    /// Brokered mode: fetch the committed databases of `origin` once.
+    fn ensure_origin(&mut self, origin: &str) {
+        let Some(Backend::Broker(broker)) = &self.backend else { return };
+        if !self.loaded.insert(origin.to_string()) { return; }
+        for (name, bytes) in broker.0.idb_load(origin) {
+            let Ok((key, committed)) = read_snapshot(&bytes) else { continue };
+            if key.0 != origin || key.1 != name || committed.version == 0 { continue; }
+            self.databases.entry(key).or_insert_with(|| Database { committed, ..Database::default() });
+        }
+    }
+
+    fn usage(&self, origin: &str) -> usize {
+        self.databases.iter().filter(|((key, _), _)| key == origin)
+            .map(|((_, name), db)| db.committed.bytes(origin, name))
+            .fold(0, usize::saturating_add)
+    }
+}
+
+impl IndexedDbRegistry {
+    /// Open the databases associated with one browser profile. A second process
+    /// cannot write a stale copy of the same profile while this registry is live.
+    pub fn open(dir: PathBuf) -> io::Result<Self> {
+        let disk = Disk::open(dir)?;
+        let databases = disk.load()?;
+        let registry = Registry { backend: Some(Backend::Disk(disk)), databases, ..Registry::default() };
+        Ok(Self(Arc::new(Mutex::new(registry))))
+    }
+
+    /// A registry with no file access: the databases of an origin are fetched
+    /// from `broker` on first use and every commit is sent back to it.
+    pub fn with_broker(broker: Arc<dyn crate::StorageBroker>) -> Self {
+        let registry = Registry { backend: Some(Backend::Broker(BrokerHandle(broker))), ..Registry::default() };
+        Self(Arc::new(Mutex::new(registry)))
+    }
+
+    pub fn usage(&self, origin: &str) -> usize {
+        let mut registry = self.0.lock().unwrap();
+        registry.ensure_origin(origin);
+        registry.usage(origin)
+    }
+
+    pub fn quota(&self) -> usize { MAX_ORIGIN_BYTES }
+
+    /// Committed databases of `origin` as `(name, snapshot bytes)` in the
+    /// on-disk `.idb` format, from the in-memory state (which is what a
+    /// non-brokered tab sees). For serving a sandboxed renderer.
+    pub fn snapshots(&self, origin: &str) -> Vec<(String, Vec<u8>)> {
+        let mut registry = self.0.lock().unwrap();
+        registry.ensure_origin(origin);
+        registry.databases.iter()
+            .filter(|((o, _), db)| o == origin && db.committed.version != 0)
+            .map(|(key, db)| (key.1.clone(), encode_snapshot(key, &db.committed)))
+            .collect()
+    }
+
+    /// Commit a snapshot received from a renderer. The bytes must parse, name
+    /// exactly `(origin, name)`, have a non-zero version (use
+    /// [`IndexedDbRegistry::remove_snapshot`] to delete) and fit the origin
+    /// quota. The disk file and the in-memory state are updated together,
+    /// so non-brokered tabs of this registry see the change immediately.
+    /// Cross-process version-change coordination is not done here.
+    pub fn store_snapshot(&self, origin: &str, name: &str, snapshot: &[u8]) -> io::Result<()> {
+        if snapshot.len() > MAX_ORIGIN_BYTES { return Err(invalid_snapshot()); }
+        let (key, committed) = read_snapshot(snapshot)?;
+        if key.0 != origin || key.1 != name || committed.version == 0 { return Err(invalid_snapshot()); }
+        let mut registry = self.0.lock().unwrap();
+        registry.ensure_origin(origin);
+        let existing = registry.databases.get(&key).map_or(0, |db| db.committed.bytes(origin, name));
+        let usage = registry.usage(origin);
+        let proposed = usage.saturating_sub(existing).saturating_add(committed.bytes(origin, name));
+        if proposed > MAX_ORIGIN_BYTES && proposed > usage {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "IndexedDB origin storage limit exceeded"));
+        }
+        if let Some(backend) = &registry.backend {
+            backend.save(&key, &committed)?;
+        }
+        registry.databases.entry(key).or_default().committed = committed;
+        Ok(())
+    }
+
+    /// Delete one database received from a renderer (durable tombstone on disk).
+    pub fn remove_snapshot(&self, origin: &str, name: &str) -> io::Result<()> {
+        let key = (origin.to_string(), name.to_string());
+        let mut registry = self.0.lock().unwrap();
+        registry.ensure_origin(origin);
+        if let Some(backend) = &registry.backend {
+            backend.erase(&key)?;
+        }
+        if let Some(db) = registry.databases.get_mut(&key) {
+            db.committed = Committed::default();
+        }
+        Ok(())
+    }
+
+    /// Origins with data (brokered mode: only origins used so far).
+    pub fn origins(&self) -> Vec<String> {
+        let registry = self.0.lock().unwrap();
+        registry.databases.iter().filter(|(_, db)| {
+            db.committed.version != 0 || !db.connections.is_empty() || !db.opens.is_empty()
+        }).map(|((origin, _), _)| origin.clone()).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// Delete selected origins without disturbing any other origin. A durable
+    /// tombstone becomes visible before its live connections are invalidated.
+    pub fn clear_origins(&self, origins: &[String]) -> io::Result<()> {
+        let origins: BTreeSet<_> = origins.iter().map(String::as_str).collect();
+        let mut registry = self.0.lock().unwrap();
+        for origin in &origins {
+            registry.ensure_origin(origin);
+        }
+        let keys: Vec<_> = registry.databases.keys().filter(|(origin, _)| origins.contains(origin.as_str())).cloned().collect();
+        for key in keys {
+            if let Some(backend) = &registry.backend {
+                backend.erase(&key)?;
+            }
+            let db = registry.databases.remove(&key).expect("selected database");
+            for (connection, owner) in db.connections {
+                let notices = registry.notices.entry(owner).or_default();
+                notices.retain(|notice| !matches!(notice, Notice::VersionChange { connection: pending, .. } if *pending == connection));
+                notices.push(Notice::ForcedClose(connection));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Binding {
+    fn new() -> Self {
+        let (origin, registry) = with_env(|env| (env.security_origin(), env.indexed_db_registry()));
+        let registry = if origin == "null" { IndexedDbRegistry::default() } else { registry.unwrap_or_default() };
+        let owner = registry.0.lock().unwrap().ticket();
+        Self { registry, owner, origin, callback: None, cleanups: Vec::new() }
+    }
+
+    pub(crate) fn has_notice(&self) -> bool {
+        self.registry.0.lock().unwrap().notices.get(&self.owner).is_some_and(|notices| !notices.is_empty())
+    }
+
+    pub(crate) fn has_work(&self) -> bool {
+        !self.cleanups.is_empty() || self.has_notice()
+    }
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        let mut registry = self.registry.0.lock().unwrap();
+        registry.notices.remove(&self.owner);
+        for ((origin, _), db) in &mut registry.databases {
+            if origin != &self.origin { continue; }
+            db.connections.retain(|_, owner| *owner != self.owner);
+            db.opens.retain(|request| request.owner != self.owner);
+            db.transactions.retain(|tx| tx.owner != self.owner);
+            if let Some(awaiting) = db.opens.front_mut().and_then(|op| op.awaiting.as_mut()) {
+                awaiting.retain(|connection| db.connections.contains_key(connection));
+            }
+        }
+        registry.databases.retain(|_, db| {
+            db.committed.version != 0 || !db.connections.is_empty()
+                || !db.opens.is_empty() || !db.transactions.is_empty()
+        });
+    }
+}
+
+pub(crate) fn listen(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let callback = arg(args, 0);
+    if !realm.is_callable(&callback) { return Err(realm.throw_type_error("Expected an IndexedDB callback")); }
+    let host = state();
+    // The binding is created only when the lazy IndexedDB globals are used.
+    if host.borrow().indexed_db.is_none() {
+        host.borrow_mut().indexed_db = Some(Binding::new());
+    }
+    if host.borrow().indexed_db.as_ref().is_some_and(|binding| binding.callback.is_none()) {
+        root_value(realm, &callback);
+        host.borrow_mut().indexed_db.as_mut().unwrap().callback = Some(callback);
+    }
+    realm.after_job_checkpoint = Some(finish_cleanup);
+    Ok(Value::Undefined)
+}
+
+pub(crate) fn defer_cleanup(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let callback = arg(args, 0);
+    if !realm.is_callable(&callback) { return Err(realm.throw_type_error("Expected a transaction cleanup callback")); }
+    root_value(realm, &callback);
+    state().borrow_mut().indexed_db.as_mut().expect("installed IndexedDB binding").cleanups.push(callback);
+    Ok(Value::Undefined)
+}
+
+fn finish_cleanup(realm: &mut Realm) {
+    if !crate::env::env_active() { return; }
+    let host = state();
+    let callbacks = host.borrow_mut().indexed_db.as_mut()
+        .map(|binding| std::mem::take(&mut binding.cleanups)).unwrap_or_default();
+    for callback in callbacks {
+        call_logged(realm, &callback, Value::Undefined, &[], "IndexedDB transaction cleanup");
+        unroot_value(realm, &callback);
+    }
+}
+
+pub(crate) fn deliver_notices(realm: &mut Realm) -> bool {
+    let host = state();
+    let (registry, owner, origin, callback) = {
+        let host = host.borrow();
+        let Some(binding) = &host.indexed_db else { return false; };
+        if !binding.has_notice() { return false; }
+        let Some(callback) = binding.callback.clone() else { return false; };
+        (binding.registry.clone(), binding.owner, binding.origin.clone(), callback)
+    };
+    let Some(notices) = registry.0.lock().unwrap().notices.remove(&owner) else { return false; };
+    for notice in notices {
+        realm.begin_task();
+        let args = match &notice {
+            Notice::VersionChange { connection, old_version, new_version, .. } => [
+                number(*connection), number(*old_version), new_version.map(number).unwrap_or(Value::Null),
+            ],
+            Notice::ForcedClose(connection) => [number(*connection), Value::Null, Value::Null],
+        };
+        call_logged(realm, &callback, Value::Undefined, &args, "IndexedDB versionchange");
+        realm.begin_task();
+        realm.run_jobs();
+        let Notice::VersionChange { name, request, connection, .. } = notice else { continue; };
+        let mut registry = registry.0.lock().unwrap();
+        if let Some(request) = registry.databases.get_mut(&(origin.clone(), name))
+            .and_then(|db| db.opens.front_mut()).filter(|op| op.id == request)
+        {
+            if let Some(awaiting) = &mut request.awaiting {
+                awaiting.remove(&connection);
+            }
+        }
+    }
+    true
+}
+
+fn number(value: u64) -> Value {
+    Value::Number(value as f64)
+}
+
+fn array(realm: &mut Realm, value: &Value) -> JsResult<Vec<Value>> {
+    value.as_object().and_then(|id| realm.obj(id).array_elements().cloned())
+        .ok_or_else(|| realm.throw_type_error("Expected an IndexedDB array"))
+}
+
+fn scope(realm: &mut Realm, value: &Value) -> JsResult<BTreeSet<String>> {
+    array(realm, value)?.iter().map(|value| string(realm, value)).collect()
+}
+
+fn string(realm: &mut Realm, value: &Value) -> JsResult<String> {
+    match value.v() {
+        V::String(value) => Ok(value.to_rust_string()),
+        _ => Err(realm.throw_type_error("Expected a serialized IndexedDB string")),
+    }
+}
+
+fn stores(realm: &mut Realm, value: &Value) -> JsResult<Stores> {
+    let mut stores = Stores::new();
+    for pair in array(realm, value)? {
+        let pair = array(realm, &pair)?;
+        let [name, data] = pair.as_slice() else {
+            return Err(realm.throw_type_error("Invalid IndexedDB store record"));
+        };
+        stores.insert(string(realm, name)?, Arc::from(string(realm, data)?));
+    }
+    Ok(stores)
+}
+
+fn snapshot(realm: &mut Realm, committed: &Committed) -> Value {
+    let entries: Vec<_> = committed.stores.iter()
+        .map(|(key, value)| realm.new_array_value(vec![Value::str(key), Value::str(value)]))
+        .collect();
+    realm.new_array_value(entries)
+}
+
+enum ConnectionState {
+    Wait,
+    Blocked(u64, Option<u64>),
+    WrongVersion(u64),
+    Opened(Ticket, Committed),
+    Upgrading(Ticket, Committed, u64),
+    Deleted(u64),
+    StorageError(io::Error),
+    Cancelled,
+}
+
+fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticket, id: Ticket) -> ConnectionState {
+    let connection = registry.ticket();
+    let Some(db) = registry.databases.get_mut(key) else { return ConnectionState::Cancelled; };
+    if !db.opens.front().is_some_and(|op| op.owner == owner && op.id == id) {
+        return if db.opens.iter().any(|op| op.owner == owner && op.id == id) { ConnectionState::Wait } else { ConnectionState::Cancelled };
+    }
+    let op = db.opens.front_mut().expect("validated connection ticket");
+    if op.upgrade_connection.is_some() { return ConnectionState::Wait; }
+    let old = db.committed.version;
+    let version = op.version.unwrap_or(old.max(1));
+    if !op.deleting && version < old {
+        db.opens.pop_front();
+        return ConnectionState::WrongVersion(old);
+    }
+    if !op.deleting && version == old {
+        db.connections.insert(connection, owner);
+        db.opens.pop_front();
+        return ConnectionState::Opened(connection, db.committed.clone());
+    }
+
+    let new_version = (!op.deleting).then_some(version);
+    if !db.connections.is_empty() {
+        if op.awaiting.is_none() {
+            op.awaiting = Some(db.connections.keys().copied().collect());
+            for (&connection, &target) in &db.connections {
+                registry.notices.entry(target).or_default().push(Notice::VersionChange {
+                    name: key.1.clone(), request: id, connection, old_version: old, new_version,
+                });
+            }
+        }
+        if op.awaiting.as_ref().is_some_and(|awaiting| awaiting.is_empty()) && !op.blocked {
+            op.blocked = true;
+            return ConnectionState::Blocked(old, new_version);
+        }
+        return ConnectionState::Wait;
+    }
+    if op.deleting {
+        let empty = Committed::default();
+        if let Some(backend) = &registry.backend {
+            if let Err(error) = backend.erase(key) {
+                db.opens.pop_front();
+                return ConnectionState::StorageError(error);
+            }
+        }
+        db.committed = empty;
+        db.opens.pop_front();
+        return ConnectionState::Deleted(old);
+    }
+    op.upgrade_connection = Some(connection);
+    db.connections.insert(connection, owner);
+    ConnectionState::Upgrading(connection, db.committed.clone(), version)
+}
+
+fn connection_reply(realm: &mut Realm, reply: ConnectionState) -> Value {
+    match reply {
+        ConnectionState::Wait => Value::Null,
+        ConnectionState::Blocked(old, new) => realm.new_array_value(vec![
+            Value::str("blocked"), number(old), new.map(number).unwrap_or(Value::Null),
+        ]),
+        ConnectionState::WrongVersion(old) => realm.new_array_value(vec![Value::str("version"), number(old)]),
+        ConnectionState::Deleted(old) => realm.new_array_value(vec![Value::str("deleted"), number(old)]),
+        ConnectionState::StorageError(error) => realm.new_array_value(vec![Value::str("storageError"), Value::str(&error.to_string())]),
+        ConnectionState::Cancelled => realm.new_array_value(vec![Value::str("cancelled")]),
+        ConnectionState::Opened(connection, committed) => {
+            let entries = snapshot(realm, &committed);
+            realm.new_array_value(vec![Value::str("opened"), number(connection), number(committed.version), entries])
+        }
+        ConnectionState::Upgrading(connection, committed, version) => {
+            let entries = snapshot(realm, &committed);
+            realm.new_array_value(vec![
+                Value::str("upgrade"), number(connection), number(committed.version), entries, number(version),
+            ])
+        }
+    }
+}
+
+fn start_transaction(db: &mut Database, owner: Ticket, ticket: Ticket) -> Option<Committed> {
+    let index = db.transactions.iter().position(|tx| tx.id == ticket && tx.owner == owner)?;
+    let tx = &db.transactions[index];
+    let earlier_conflicts = db.transactions.iter().take(index)
+        .any(|earlier| (tx.write || earlier.write) && !tx.scope.is_disjoint(&earlier.scope));
+    if earlier_conflicts { return None; }
+    let records = tx.scope.iter().filter_map(|name| db.committed.stores.get(name)
+        .map(|data| (name.clone(), data.clone()))).collect();
+    db.transactions[index].started = true;
+    Some(Committed { version: db.committed.version, stores: records })
+}
+
+pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let op = arg_str(realm, args, 0)?;
+    let name = arg_str(realm, args, 1)?;
+    let host = state();
+    let (registry, key, owner) = {
+        let host = host.borrow();
+        let Some(binding) = &host.indexed_db else { return Err(realm.throw_type_error("IndexedDB binding missing")); };
+        (binding.registry.clone(), (binding.origin.clone(), name), binding.owner)
+    };
+    let mut state = registry.0.lock().unwrap();
+    state.ensure_origin(&key.0);
+    let ticket = match arg(args, 2).v() { V::Number(number) => number as Ticket, _ => 0 };
+    match op.as_str() {
+        "catalog" => {
+            let values = state.databases.iter().filter(|((origin, _), db)| origin == &key.0 && db.committed.version != 0)
+                .map(|((_, name), db)| realm.new_array_value(vec![Value::str(name), number(db.committed.version)]))
+                .collect();
+            Ok(realm.new_array_value(values))
+        }
+        "queueOpen" => {
+            let id = state.ticket();
+            let version = (ticket != 0).then_some(ticket);
+            let deleting = matches!(arg(args, 3).v(), V::Bool(true));
+            state.databases.entry(key).or_default().opens.push_back(OpenRequest {
+                id, owner, version, deleting, awaiting: None, blocked: false, upgrade_connection: None,
+            });
+            Ok(number(id))
+        }
+        "pollOpen" => Ok(connection_reply(realm, poll_connection(&mut state, &key, owner, ticket))),
+        "upgrade" => {
+            let V::Number(version) = arg(args, 3).v() else { return Err(realm.throw_type_error("Expected an IndexedDB version")); };
+            let version = version as u64;
+            let records = stores(realm, &arg(args, 4))?;
+            if state.databases.get(&key).and_then(|db| db.opens.front())
+                .is_some_and(|op| op.id == ticket && op.owner == owner && op.upgrade_connection.is_some())
+            {
+                let committed = Committed { version, stores: records };
+                persist(realm, &mut state, &key, committed)?;
+                return Ok(Value::Bool(true));
+            }
+            Ok(Value::Bool(false))
+        }
+        "finishOpen" => {
+            if let Some(db) = state.databases.get_mut(&key) {
+                if db.opens.front().is_some_and(|op| op.id == ticket && op.owner == owner) {
+                    db.opens.pop_front();
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        "close" => {
+            if let Some(db) = state.databases.get_mut(&key) {
+                if db.connections.get(&ticket) == Some(&owner) {
+                    db.connections.remove(&ticket);
+                    if let Some(awaiting) = db.opens.front_mut().and_then(|op| op.awaiting.as_mut()) {
+                        awaiting.remove(&ticket);
+                    }
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        "queueTx" => {
+            let tx_scope = scope(realm, &arg(args, 3))?;
+            let write = matches!(arg(args, 4).v(), V::Bool(true));
+            let id = state.ticket();
+            if let Some(db) = state.databases.get_mut(&key) {
+                if db.connections.get(&ticket) == Some(&owner) {
+                    db.transactions.push_back(Transaction { id, owner, scope: tx_scope, write, started: false });
+                    return Ok(number(id));
+                }
+            }
+            Ok(Value::Null)
+        }
+        "startTx" => {
+            let Some(db) = state.databases.get_mut(&key) else { return Ok(Value::Undefined); };
+            if !db.transactions.iter().any(|tx| tx.id == ticket && tx.owner == owner) { return Ok(Value::Undefined); }
+            let Some(committed) = start_transaction(db, owner, ticket)
+                else { return Ok(Value::Null); };
+            Ok(snapshot(realm, &committed))
+        }
+        "commitTx" => {
+            let records = stores(realm, &arg(args, 3))?;
+            if let Some(db) = state.databases.get(&key) {
+                if let Some(tx) = db.transactions.iter().find(|tx| tx.id == ticket && tx.owner == owner && tx.started && tx.write) {
+                    if records.keys().eq(tx.scope.iter()) {
+                        let mut committed = db.committed.clone();
+                        committed.stores.extend(records);
+                        persist(realm, &mut state, &key, committed)?;
+                        return Ok(Value::Bool(true));
+                    }
+                }
+            }
+            Ok(Value::Bool(false))
+        }
+        "finishTx" => {
+            if let Some(db) = state.databases.get_mut(&key) {
+                db.transactions.retain(|tx| tx.id != ticket || tx.owner != owner);
+            }
+            Ok(Value::Undefined)
+        }
+        _ => Err(realm.throw_type_error("Unknown IndexedDB operation")),
+    }
+}
+
+fn persist(realm: &mut Realm, registry: &mut Registry, key: &(String, String), data: Committed) -> JsResult<()> {
+    let existing = registry.databases.get(key).expect("validated database ticket").committed.bytes(&key.0, &key.1);
+    let usage = registry.usage(&key.0);
+    let proposed = usage.saturating_sub(existing).saturating_add(data.bytes(&key.0, &key.1));
+    if proposed > MAX_ORIGIN_BYTES && proposed > usage {
+        return Err(crate::misc::dom_exception(realm, "QuotaExceededError", "IndexedDB origin storage limit exceeded"));
+    }
+    if let Some(backend) = &registry.backend {
+        backend.save(key, &data).map_err(|error| crate::misc::dom_exception(realm, "UnknownError", &error.to_string()))?;
+    }
+    registry.databases.get_mut(key).expect("validated database ticket").committed = data;
+    Ok(())
+}

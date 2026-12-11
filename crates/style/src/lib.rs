@@ -1,0 +1,207 @@
+//! Style resolution: the user-agent stylesheet, value parsing, the cascade
+//! (origin, importance, specificity, order) and inheritance, producing a
+//! `ComputedStyle` per element (and per `::before` / `::after` / `::marker`
+//! pseudo-element), plus `@font-face` and `@keyframes` collection.
+
+pub mod cascade;
+pub mod highlight;
+pub mod computed;
+pub mod props;
+pub mod restyle;
+pub mod shapes;
+#[cfg(test)]
+mod tests_props;
+#[cfg(test)]
+mod tests_errors;
+pub mod ua;
+pub mod values;
+mod vars;
+mod color_spaces;
+pub mod color_calc;
+pub mod specified_math;
+pub mod registered;
+pub mod color_model;
+pub mod color_profile;
+
+pub use computed::*;
+pub use color_spaces::{alpha_parts, layer_parts, color_to_wide, interpolate as interpolate_color, interpolate_wide, wide_to_color, ComputedColor, ColorInterp, HueMethod, InterpSpace, Wide};
+pub use restyle::{RestyleOutcome, StyleChange, StyleEngine};
+pub use rabbithole_css::{Declaration, MatchState, MediaEnv, PseudoElement, Stylesheet};
+
+use rabbithole_dom::{Document, NodeId};
+use std::collections::HashMap;
+
+pub use props::misc::take_containers_seen;
+
+/// Let `@supports` (parsed by `rabbithole_css`) check declarations
+/// against the property grammars of this crate.
+pub fn install_supports_validator() {
+    rabbithole_css::supports::set_declaration_validator(cascade::supports_declaration);
+}
+use std::rc::Rc;
+
+/// One `src` entry of an `@font-face` rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontSource {
+    /// Absolute URL (resolved through `StyleOptions::resolve_url`).
+    pub url: String,
+    /// `format("woff2")` hint, lower-cased.
+    pub format: Option<String>,
+    /// `cross-origin(use-credentials)` request modifier (CSS Values 5).
+    pub credentials: bool,
+    /// `integrity("…")` request modifier.
+    pub integrity: Option<String>,
+}
+
+/// A collected `@font-face` rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFace {
+    pub family: String,
+    pub sources: Vec<FontSource>,
+    /// Weight range (min, max); a single weight has min == max.
+    pub weight: (u16, u16),
+    pub italic: bool,
+    /// `font-stretch` range in percent (min, max); `normal` is (100, 100).
+    pub stretch: (u16, u16),
+    /// `font-display` (`auto` when unspecified).
+    pub display: String,
+    /// `unicode-range` as inclusive code point ranges.
+    pub unicode_range: Option<Vec<(u32, u32)>>,
+    /// The `font-feature-settings` descriptor (default features of the
+    /// face, before the element's own).
+    pub feature_settings: Vec<rabbithole_gfx::FontFeature>,
+    /// `ascent-override`, `descent-override` and `line-gap-override`.
+    pub metric_overrides: rabbithole_gfx::MetricOverrides,
+}
+
+/// Styles indexed by `NodeId`. Non-element nodes and `display: none`
+/// subtrees have `None`.
+pub struct StyledTree {
+    pub styles: Vec<Option<Rc<ComputedStyle>>>,
+    /// `::before` styles; `Some` only when a rule matched and `content` is
+    /// neither `normal` nor `none`.
+    pub before: Vec<Option<Rc<ComputedStyle>>>,
+    /// `::after` styles (same rule as `before`).
+    pub after: Vec<Option<Rc<ComputedStyle>>>,
+    /// `::marker` styles; `Some` when any `::marker` rule matched.
+    pub marker: Vec<Option<Rc<ComputedStyle>>>,
+    /// `::first-letter` styles; `Some` when any `::first-letter` rule matched.
+    pub first_letter: Vec<Option<Rc<ComputedStyle>>>,
+    /// `::first-line` styles; `Some` when any `::first-line` rule matched.
+    pub first_line: Vec<Option<Rc<ComputedStyle>>>,
+    /// Some element has (or had, since the last full restyle) a
+    /// `::first-letter` / `::first-line` style.
+    pub any_first_letter: bool,
+    pub any_first_line: bool,
+    pub any_position_area: bool,
+    pub any_motion_path: bool,
+    /// Some element has `contain-intrinsic-size: auto`.
+    pub any_cis_auto: bool,
+    pub any_reading_flow: bool,
+    /// @position-try names belong to the tree scope that owns the sheet.
+    pub position_tries: HashMap<NodeId, HashMap<String, Vec<Declaration>>>,
+    pub font_faces: Vec<FontFace>,
+    /// `@color-profile` rules: (name, absolute URL of the profile).
+    pub color_profiles: Vec<(String, String)>,
+    /// Raw `@keyframes` by tree root and name: (offsets, declarations) per frame.
+    pub(crate) keyframes: HashMap<NodeId, HashMap<String, Rc<[(Vec<f32>, Vec<Declaration>)]>>>,
+    /// Computed font size of the root element (px).
+    pub root_font_size: f32,
+}
+
+impl StyledTree {
+    pub fn get(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
+        self.styles.get(id).and_then(|s| s.as_ref())
+    }
+
+    /// Resolve an animation name in its reference scope, walking out through
+    /// shadow hosts. Return the definition's scope with its frames.
+    pub fn keyframes_for(
+        &self,
+        doc: &Document,
+        mut scope: Option<NodeId>,
+        name: &str,
+    ) -> Option<(Option<NodeId>, &[(Vec<f32>, Vec<Declaration>)])> {
+        loop {
+            let root = scope.unwrap_or(Document::ROOT);
+            if let Some(frames) = self.keyframes.get(&root).and_then(|rules| rules.get(name)) {
+                return Some((scope, frames.as_ref()));
+            }
+            let host = doc.shadow_host(scope?)?;
+            scope = doc.containing_shadow_root(host);
+        }
+    }
+
+    /// Style of a generated pseudo-element of `id`, if it generates a box.
+    pub fn pseudo(&self, id: NodeId, which: PseudoElement) -> Option<&Rc<ComputedStyle>> {
+        let v = match which {
+            PseudoElement::Before => &self.before,
+            PseudoElement::After => &self.after,
+            PseudoElement::Marker => &self.marker,
+            PseudoElement::FirstLetter => &self.first_letter,
+            PseudoElement::FirstLine => &self.first_line,
+            _ => return None,
+        };
+        v.get(id).and_then(|s| s.as_ref())
+    }
+
+    pub fn empty() -> StyledTree {
+        StyledTree {
+            styles: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            marker: Vec::new(),
+            first_letter: Vec::new(),
+            first_line: Vec::new(),
+            any_first_letter: false,
+            any_first_line: false,
+            any_position_area: false,
+            any_motion_path: false,
+            any_cis_auto: false,
+            any_reading_flow: false,
+            position_tries: HashMap::new(),
+            font_faces: Vec::new(),
+            color_profiles: Vec::new(),
+            keyframes: HashMap::new(),
+            root_font_size: 16.0,
+        }
+    }
+}
+
+/// Extra inputs for style resolution.
+pub struct StyleOptions<'a> {
+    /// Dynamic state for `:hover` / `:focus` / `:active` / `:target`.
+    pub state: &'a MatchState,
+    /// `(base, raw_url) -> absolute_url`, where `base` is the stylesheet's
+    /// `base_url` (or `document_base` for inline styles). Used for
+    /// `url()` values in `background`, `content`, `@font-face src`, ...
+    pub resolve_url: &'a dyn Fn(&str, &str) -> Option<String>,
+    /// Absolute URL of the document.
+    pub document_base: &'a str,
+}
+
+fn no_resolve(_base: &str, raw: &str) -> Option<String> {
+    Some(raw.to_string())
+}
+
+/// Resolve styles for the whole document (no dynamic state, URLs kept as
+/// written).
+pub fn style_tree(doc: &Document, author: &[Stylesheet], env: &MediaEnv) -> StyledTree {
+    let state = MatchState::default();
+    let opts = StyleOptions {
+        state: &state,
+        resolve_url: &no_resolve,
+        document_base: "",
+    };
+    cascade::style_tree_with(doc, author, env, &opts)
+}
+
+/// Resolve styles with dynamic state and URL resolution.
+pub fn style_tree_with(doc: &Document, author: &[Stylesheet], env: &MediaEnv, opts: &StyleOptions) -> StyledTree {
+    cascade::style_tree_with(doc, author, env, opts)
+}
+
+/// Style of one element computed on demand (see `cascade::style_chain`).
+pub fn style_chain(doc: &Document, author: &[Stylesheet], env: &MediaEnv, opts: &StyleOptions, node: NodeId) -> Option<Rc<ComputedStyle>> {
+    cascade::style_chain(doc, author, env, opts, node)
+}

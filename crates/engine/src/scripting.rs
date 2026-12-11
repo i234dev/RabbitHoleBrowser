@@ -1,0 +1,2876 @@
+//! JavaScript integration: the engine implements [`HostEnv`] for a page and
+//! drives the [`ScriptHost`] (script execution at load, timers, events).
+
+use crate::frames::FrameNavigation;
+use crate::{Engine, Loader, Page, ScriptSource};
+use rabbithole_dom::{Document, NodeId};
+use rabbithole_gfx::Rect;
+use rabbithole_net::{FetchError, Request, Response, Url};
+use rabbithole_script::{DispatchResult, EventDetail, EventInit, HostEnv, ScriptHost};
+use rabbithole_style::ComputedStyle;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+/// A navigation requested by a script (`location.href = …`, `form.submit()`).
+#[derive(Debug, Clone)]
+pub struct PendingNavigation {
+    pub request: Request,
+    pub replace: bool,
+    pub reload_srcdoc: bool,
+}
+
+/// A dialog a script asked for (`alert`, `confirm`, `prompt`).
+#[derive(Debug, Clone)]
+pub struct Dialog {
+    pub kind: &'static str,
+    pub message: String,
+}
+
+/// How script dialogs are answered. The default (used by the GUI) accepts
+/// `confirm()` and cancels `prompt()`; embedders such as the agent
+/// interface set their own policy per page.
+#[derive(Debug, Clone)]
+pub struct DialogPolicy {
+    /// Return value of `confirm()`.
+    pub confirm: bool,
+    /// Answer to `prompt()`: `None` cancels, `Some("")` accepts the
+    /// default value, `Some(text)` answers `text`.
+    pub prompt: Option<String>,
+}
+
+impl Default for DialogPolicy {
+    fn default() -> Self {
+        DialogPolicy { confirm: true, prompt: None }
+    }
+}
+
+/// Script-related state kept on a page.
+#[derive(Default)]
+pub struct ScriptState {
+    pub(crate) service_worker_client: Option<rabbithole_script::ServiceWorkerClient>,
+    pub host: Option<ScriptHost>,
+    frame_task_scope: OnceCell<Rc<()>>,
+    /// The agent of `host`'s realm, also while the host runs (taken out of
+    /// `host`): same-origin frames created meanwhile join it.
+    pub(crate) agent: Option<rabbithole_script::Agent>,
+    /// `host`'s realm serial (see `ScriptHost::realm_serial`), also while
+    /// it runs.
+    pub(crate) realm_serial: Option<u64>,
+    console_busy: bool,
+    /// DOM changed by scripts since the last style/layout.
+    pub dom_dirty: bool,
+    pub pending_navigation: Option<PendingNavigation>,
+    pub(crate) meta_refresh_dirty: bool,
+    pub(crate) declarative_refresh_document: Option<rabbithole_dom::DocumentWeak>,
+    pub new_windows: Vec<Url>,
+    pub console: Vec<(String, String)>,
+    pub dialogs: Vec<Dialog>,
+    pub scripts_ran: bool,
+    /// Loading state belongs to the document, including documents without JS.
+    pub(crate) load_complete: bool,
+    pub(crate) waiting_for_load: bool,
+    /// Page scripts not run yet (load-time scripts run in slices, see
+    /// [`Engine::run_page_scripts_for`]).
+    pub(crate) pending_scripts: Option<std::collections::VecDeque<crate::ScriptSource>>,
+    async_scripts: Option<Box<AsyncScriptLoads>>,
+    /// Session storage of this top-level page's browsing context, per
+    /// origin (shared with its same-origin frames).
+    pub session_storage: HashMap<String, HashMap<String, String>>,
+    /// Answers given to `confirm()` / `prompt()`.
+    pub dialog_policy: DialogPolicy,
+    /// `<link>` elements whose `load`/`error` event was queued, with the
+    /// resource URL it was for (a new `href` fires again).
+    pub link_loads: HashMap<NodeId, String>,
+    /// `load`/`error` events for `<link>` elements, fired on the next tick.
+    pub link_events: Vec<(NodeId, &'static str)>,
+    /// A script-created parser of this (frame) document finished and its
+    /// window fired `load`: the iframe element in the parent fires `load`
+    /// on the parent's next tick.
+    pub frame_load_pending: bool,
+    /// The initial about:blank load, before initial insertion or a task
+    /// delivers it. Kept separate from a script-created parser's load.
+    pub frame_initial_load_pending: bool,
+    /// A script moved the document's scroll position: `scroll` fires at
+    /// the document (bubbling to the window) on the next task turn, once
+    /// per turn however many times the position changed.
+    pub scroll_event_pending: bool,
+    /// An instant viewport scroll completed and its `scrollend` is pending.
+    scrollend_event_pending: bool,
+    /// A style update found that this focused element no longer renders.
+    pub(crate) focus_fixup_pending: Option<NodeId>,
+    /// Tracks long scheduled script work in this frame.
+    hog: FrameHog,
+}
+
+/// A tick of a frame at least this long counts as hogging the content
+/// thread (a watchdog stop always does).
+const HOG_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+/// Strikes are forgotten after this long without a new one.
+const HOG_FORGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// At most this long between two ticks of a frame that hogged.
+const HOG_MAX_DEFER_MS: f64 = 3000.0;
+
+/// Throttling state for a frame whose scheduled script work runs long.
+/// After a strike the frame's tasks run with a
+/// smaller watchdog budget (1 s after one strike, 250 ms after two or more)
+/// and its next tick waits four times as long as the hog took (at most 3 s),
+/// so the content thread keeps painting and answering input.
+#[derive(Default)]
+struct FrameHog {
+    strikes: u32,
+    last: Option<std::time::Instant>,
+    /// Engine clock (ms) before which the frame's tick does not run again.
+    defer_until: f64,
+}
+
+impl FrameHog {
+    fn strikes(&self) -> u32 {
+        match self.last {
+            Some(t) if t.elapsed() < HOG_FORGET => self.strikes,
+            _ => 0,
+        }
+    }
+
+    /// Watchdog budget for the frame's tasks, when it is not the default.
+    fn task_budget(&self) -> Option<std::time::Duration> {
+        match self.strikes() {
+            0 => None,
+            1 => Some(std::time::Duration::from_secs(1)),
+            _ => Some(std::time::Duration::from_millis(250)),
+        }
+    }
+
+    /// A tick of the frame took `spent` (`aborted`: the watchdog stopped a
+    /// task in it) and ended at `now_ms` on the engine clock.
+    fn record(&mut self, spent: std::time::Duration, aborted: bool, now_ms: f64) {
+        if spent < HOG_TICK && !aborted {
+            return;
+        }
+        self.strikes = (self.strikes() + 1).min(8);
+        self.last = Some(std::time::Instant::now());
+        self.defer_until = now_ms + (spent.as_secs_f64() * 4000.0).min(HOG_MAX_DEFER_MS);
+    }
+
+    /// The frame's tick must wait until this engine time (ms), if it hogged.
+    fn deferred_until(&self) -> Option<f64> {
+        (self.strikes() > 0).then_some(self.defer_until)
+    }
+}
+
+impl ScriptState {
+    /// Actual watchdog aborts in this page's main script realm, including
+    /// microtasks and event handlers. Unlike per-task timeout state, the
+    /// counter survives later scripts, readiness events and checkpoints.
+    pub fn watchdog_abort_count(&self) -> u64 {
+        self.host.as_ref().map_or(0, ScriptHost::watchdog_abort_count)
+    }
+}
+
+struct AsyncScriptFetch {
+    scripts: Vec<ScriptSource>,
+    response: Receiver<Result<Response, FetchError>>,
+}
+
+/// Async scripts use one request per URL and run as each response arrives.
+struct AsyncScriptLoads {
+    queued: VecDeque<(Url, Vec<ScriptSource>)>,
+    in_flight: Vec<AsyncScriptFetch>,
+    ready: VecDeque<ScriptSource>,
+    next_poll: f64,
+}
+
+impl AsyncScriptLoads {
+    fn new(scripts: Vec<ScriptSource>, loader: &Loader, initiator: &Url) -> Self {
+        let mut loads = Self {
+            queued: VecDeque::new(),
+            in_flight: Vec::new(),
+            ready: VecDeque::new(),
+            next_poll: 0.0,
+        };
+        let mut indices = HashMap::new();
+        for script in scripts {
+            let Some(url) = script.url.as_ref().filter(|_| !script.fetched && !script.failed && script.source.is_empty()) else {
+                loads.ready.push_back(script);
+                continue;
+            };
+            let index = *indices.entry(url.clone()).or_insert_with(|| {
+                let i = loads.queued.len();
+                loads.queued.push_back((url.clone(), Vec::new()));
+                i
+            });
+            loads.queued[index].1.push(script);
+        }
+        loads.start_fetches(loader, initiator);
+        loads
+    }
+
+    fn start_fetches(&mut self, loader: &Loader, initiator: &Url) {
+        const MAX_CONCURRENT_SCRIPTS: usize = 6;
+        while self.in_flight.len() < MAX_CONCURRENT_SCRIPTS {
+            let Some((url, scripts)) = self.queued.pop_front() else { break };
+            let response = loader.fetch_async_script(url, initiator);
+            self.in_flight.push(AsyncScriptFetch { scripts, response });
+        }
+    }
+
+    fn poll(&mut self, loader: &Loader, initiator: &Url, now: f64) {
+        if self.in_flight.is_empty() || now < self.next_poll {
+            return;
+        }
+        self.next_poll = now + 5.0;
+        let ready = &mut self.ready;
+        self.in_flight.retain_mut(|fetch| {
+            let result = match fetch.response.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => Err(FetchError::Other("async script download interrupted".to_owned())),
+            };
+            for mut script in fetch.scripts.drain(..) {
+                script.finish_fetch(&result);
+                ready.push_back(script);
+            }
+            false
+        });
+        self.start_fetches(loader, initiator);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queued.is_empty() && self.in_flight.is_empty() && self.ready.is_empty()
+    }
+
+    fn next_due(&self) -> f64 {
+        if self.ready.is_empty() { self.next_poll } else { 0.0 }
+    }
+}
+
+/// Size limit of one storage area (an origin's local storage, or its
+/// session storage in one browsing context): 5 Mi UTF-16 code units of
+/// keys and values, as in other engines.
+pub const STORAGE_QUOTA: usize = 5 * 1024 * 1024;
+
+fn storage_units(s: &str) -> usize {
+    if s.is_ascii() { s.len() } else { s.encode_utf16().count() }
+}
+
+/// Whether `area` with `key` set to `value` is larger than the quota.
+fn storage_exceeds(area: Option<&HashMap<String, String>>, key: &str, value: &str) -> bool {
+    let added = storage_units(key) + storage_units(value);
+    if added > STORAGE_QUOTA {
+        return true;
+    }
+    let Some(area) = area else { return false };
+    let mut used = 0usize;
+    for (k, v) in area {
+        if k != key {
+            used += storage_units(k) + storage_units(v);
+            if used + added > STORAGE_QUOTA {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Origin-scoped `localStorage`, shared by all pages of an engine and
+/// optionally persisted to a file.
+#[derive(Default)]
+pub struct LocalStorage {
+    data: HashMap<String, HashMap<String, String>>,
+    path: Option<std::path::PathBuf>,
+    dirty: bool,
+    /// Brokered mode: the browser process owns the data. Origins are loaded
+    /// on first access and every change is written through.
+    broker: Option<std::sync::Arc<dyn rabbithole_script::StorageBroker>>,
+    loaded: std::collections::HashSet<String>,
+}
+
+impl LocalStorage {
+    /// Storage with no file access: data comes from and goes to `broker`,
+    /// per origin. [`LocalStorage::save`] does nothing in this mode.
+    pub fn with_broker(broker: std::sync::Arc<dyn rabbithole_script::StorageBroker>) -> LocalStorage {
+        LocalStorage { broker: Some(broker), ..Default::default() }
+    }
+
+    /// Load `origin` from the broker the first time it is used.
+    fn ensure(&mut self, origin: &str) {
+        let Some(broker) = &self.broker else { return };
+        if self.loaded.contains(origin) {
+            return;
+        }
+        let area: HashMap<String, String> = broker.local_load(origin).into_iter().collect();
+        self.loaded.insert(origin.to_string());
+        if !area.is_empty() {
+            self.data.insert(origin.to_string(), area);
+        }
+    }
+
+    /// Every key and value of `origin`'s area.
+    pub fn entries(&mut self, origin: &str) -> Vec<(String, String)> {
+        self.ensure(origin);
+        self.data.get(origin).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+    }
+
+    pub fn load(path: std::path::PathBuf) -> LocalStorage {
+        let mut ls = LocalStorage { path: Some(path.clone()), ..Default::default() };
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            ls.read_contents(&text);
+        }
+        ls
+    }
+
+    /// Read the profile file once and keep the data in memory only: the
+    /// result has no save path, so nothing ever writes it back (renderer
+    /// processes, whose changes are not persisted).
+    pub fn load_read_only(path: &std::path::Path) -> LocalStorage {
+        let mut ls = LocalStorage::default();
+        if let Ok(text) = std::fs::read_to_string(path) {
+            ls.read_contents(&text);
+        }
+        ls
+    }
+
+    pub fn save(&mut self) -> std::io::Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
+        if !self.dirty {
+            return Ok(());
+        }
+        self.write_snapshot(path)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn read_contents(&mut self, text: &str) {
+        for line in text.lines() {
+            let mut parts = line.splitn(3, '\t');
+            if let (Some(origin), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next()) {
+                self.data.entry(origin.to_string()).or_default().insert(unescape(key), unescape(value));
+            }
+        }
+    }
+
+    /// Export the current data, including storage that normally lives in memory.
+    pub fn write_snapshot(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+
+        let mut out = String::new();
+        for (o, m) in &self.data {
+            for (k, v) in m {
+                out.push_str(&format!("{}\t{}\t{}\n", o, escape(k), escape(v)));
+            }
+        }
+        rabbithole_net::storage_io::atomic_write(path, |file| file.write_all(out.as_bytes()))
+    }
+
+    /// Restore a saved session while retaining this storage area's persistence.
+    pub fn restore_snapshot(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.broker.is_some() {
+            // A brokered renderer has no file access; the browser restores its own data.
+            return Ok(());
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut restored = LocalStorage { path: self.path.clone(), dirty: true, ..Default::default() };
+        restored.read_contents(&text);
+        restored.save()?;
+        *self = restored;
+        Ok(())
+    }
+
+    pub fn get(&mut self, origin: &str, key: &str) -> Option<String> {
+        self.ensure(origin);
+        self.data.get(origin)?.get(key).cloned()
+    }
+
+    pub fn set(&mut self, origin: &str, key: &str, value: Option<&str>) {
+        self.ensure(origin);
+        if let Some(broker) = &self.broker {
+            broker.local_set(origin, key, value);
+        }
+        let m = self.data.entry(origin.to_string()).or_default();
+        match value {
+            Some(v) => {
+                m.insert(key.to_string(), v.to_string());
+            }
+            None => {
+                m.remove(key);
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn keys(&mut self, origin: &str) -> Vec<String> {
+        self.ensure(origin);
+        self.data.get(origin).map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    fn usage_bytes(&mut self, origin: &str) -> usize {
+        self.ensure(origin);
+        self.data.get(origin).map_or(0, |area| {
+            area.iter().map(|(key, value)| (storage_units(key) + storage_units(value)) * 2).sum()
+        })
+    }
+
+    /// Whether setting `key` to `value` would take the origin's area past
+    /// [`STORAGE_QUOTA`].
+    pub fn exceeds_quota(&mut self, origin: &str, key: &str, value: &str) -> bool {
+        self.ensure(origin);
+        storage_exceeds(self.data.get(origin), key, value)
+    }
+
+    pub fn clear_origin(&mut self, origin: &str) {
+        if let Some(broker) = &self.broker {
+            broker.local_clear(origin);
+            self.loaded.insert(origin.to_string());
+        }
+        self.data.remove(origin);
+        self.dirty = true;
+    }
+
+    /// Origins with stored data (brokered mode: only origins loaded so far).
+    pub fn origins(&self) -> Vec<String> {
+        self.data.iter().filter(|(_, m)| !m.is_empty()).map(|(o, _)| o.clone()).collect()
+    }
+
+    /// Forget everything (clear browsing data).
+    pub fn clear_all(&mut self) {
+        if let Some(broker) = &self.broker {
+            // The renderer cannot enumerate the browser's origins; it clears
+            // the ones it has seen.
+            for origin in self.loaded.iter() {
+                broker.local_clear(origin);
+            }
+        }
+        self.data.clear();
+        self.dirty = true;
+    }
+}
+
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(o) => out.push(o),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The engine-side implementation of [`HostEnv`] for one page.
+pub struct EngineEnv<'a> {
+    pub engine: &'a Engine,
+    pub page: &'a mut Page,
+}
+
+impl EngineEnv<'_> {
+    fn scriptable_frame_page(&mut self, id: u64) -> Option<&mut Page> {
+        let shared = self.engine.shared_frame_agents;
+        let origin = crate::frames::frame_access_origin(self.page, shared)?;
+        if let Some(anc) = crate::frames::ancestor_page(id) {
+            // The parent / top document (or a sibling frame's), reached
+            // while this frame runs detached from it.
+            if crate::frames::frame_access_origin(anc, shared).as_ref() != Some(&origin) {
+                return None;
+            }
+            anc.script.dom_dirty = true;
+            return Some(anc);
+        }
+        let own = self.page.frame_id;
+        let child = if crate::frames::find_frame_page_mut(self.page, id).is_some() {
+            crate::frames::find_frame_page_mut(self.page, id)?
+        } else {
+            // A frame below this document running detached right now (its
+            // realm shares the agent of the script calling here).
+            crate::frames::detached_page(id).filter(|p| p.frame_id != own)?
+        };
+        if crate::frames::frame_access_origin(child, shared).as_ref() != Some(&origin) {
+            return None;
+        }
+        // The caller may change it: restyle the frame on the next sync.
+        child.script.dom_dirty = true;
+        Some(child)
+    }
+
+    fn navigate_form_request(&mut self, form: NodeId, submitter: Option<NodeId>, request: Option<Request>) {
+        let Some(request) = request else { return };
+        let doc = &self.page.doc;
+        let target = submitter.and_then(|node| doc.attr(node, "formtarget")).or_else(|| doc.attr(form, "target"));
+        if let Some(name) = target.filter(|name| !name.is_empty() && !name.starts_with('_')) {
+            let child = doc.descendants(Document::ROOT).find(|&node| {
+                matches!(doc.tag(node), Some("iframe" | "frame")) && doc.attr(node, "name") == Some(name)
+            });
+            if let Some(node) = child {
+                if self.ensure_frame(node).is_some() {
+                    self.engine.load_frame_request(self.page, node, request);
+                }
+                return;
+            }
+        }
+        self.page.script.pending_navigation = Some(PendingNavigation { request, replace: false, reload_srcdoc: false });
+    }
+
+    fn with_frame_layout<T>(&mut self, frame: Option<u64>, read: impl FnOnce(&Page) -> Option<T>) -> Option<T> {
+        let Some(id) = frame.filter(|&id| id != self.page.frame_id) else {
+            self.ensure_layout();
+            return read(self.page);
+        };
+        self.ensure_layout();
+        self.engine.update_frame_viewport(self.page, id);
+        let origin = crate::frames::page_origin(self.page);
+        if let Some(anc) = crate::frames::ancestor_page(id) {
+            if crate::frames::page_origin(anc) != origin { return None; }
+            self.engine.flush_layout(anc);
+            return read(anc);
+        }
+        let child = crate::frames::find_frame_page_mut(self.page, id)?;
+        if crate::frames::page_origin(child) != origin { return None; }
+        self.engine.flush_layout(child);
+        read(child)
+    }
+
+    fn custom_property(
+        page: &Page,
+        node: NodeId,
+        pseudo: Option<rabbithole_css::PseudoElement>,
+        name: &str,
+    ) -> Option<Vec<rabbithole_css::Token>> {
+        let style = page.incr.style_engine()?;
+        match pseudo {
+            Some(pseudo) => style.pseudo_custom_property(node, pseudo, name),
+            None => style.custom_property(node, name),
+        }
+    }
+}
+
+impl HostEnv for EngineEnv<'_> {
+    fn pending_pointer_capture(&mut self, frame: Option<u64>) -> Option<NodeId> {
+        let page = match frame {
+            Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id)?,
+            _ => &mut *self.page,
+        };
+        page.doc.pending_pointer_capture()
+    }
+
+    fn set_pointer_capture(&mut self, frame: Option<u64>, node: NodeId) {
+        let page = match frame {
+            Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id),
+            _ => Some(&mut *self.page),
+        };
+        if let Some(page) = page.filter(|page| page.pointer.pressed) {
+            page.doc.set_pending_pointer_capture(Some(node));
+        }
+    }
+
+    fn release_pointer_capture(&mut self, frame: Option<u64>, node: NodeId) {
+        let page = match frame {
+            Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id),
+            _ => Some(&mut *self.page),
+        };
+        if let Some(page) = page.filter(|page| page.doc.pending_pointer_capture() == Some(node)) {
+            page.doc.set_pending_pointer_capture(None);
+        }
+    }
+
+    fn indexed_db_registry(&self) -> Option<rabbithole_script::IndexedDbRegistry> {
+        Some(self.engine.indexed_db.clone())
+    }
+    fn service_worker_client(&self) -> Option<rabbithole_script::ServiceWorkerClient> { self.page.script.service_worker_client.clone() }
+    fn service_worker_registry(&self) -> Option<rabbithole_script::ServiceWorkerRegistry> {
+        Some(self.engine.service_workers.clone())
+    }
+    fn doc(&mut self) -> &mut Document {
+        &mut self.page.doc
+    }
+    fn document_url(&self) -> Url {
+        self.page.url.clone()
+    }
+    fn referrer_policy(&self) -> rabbithole_net::ReferrerPolicy { self.page.referrer_policy }
+    fn csp_headers(&self) -> Vec<(String, bool)> { self.page.csp_headers.clone() }
+    fn reporting_endpoints(&self) -> Vec<(String, String)> { self.page.reporting_endpoints.clone() }
+    fn document_is_complete(&self) -> bool { self.page.script.load_complete }
+    fn document_is_interactive(&self) -> bool { self.page.script.waiting_for_load }
+    fn security_origin(&self) -> String { crate::frames::page_origin(self.page) }
+    fn window_context(&self) -> Option<rabbithole_script::WindowContext> {
+        if self.page.frame_depth == 0 { self.engine.window_context.clone() } else { None }
+    }
+    fn base_url(&self) -> Url {
+        // The document base URL follows the current `<base href>` (scripts
+        // add and change it); only the head is searched, which is where
+        // base elements live in practice and keeps this cheap.
+        let doc = &self.page.doc;
+        let inherited = if self.page.url.scheme == "about" {
+            doc.fallback_base.as_deref().and_then(Url::parse_absolute)
+        } else {
+            None
+        };
+        if let Some(head) = doc.head() {
+            if let Some(b) = doc.children(head).find(|&c| doc.is_element(c, "base") && doc.attr(c, "href").is_some()) {
+                // (An about:blank or srcdoc document resolves it against its
+                // fallback base URL, its creator's; data: and javascript:
+                // base URLs are ignored.)
+                let fallback = inherited.as_ref().unwrap_or(&self.page.url);
+                if let Some(u) = doc.attr(b, "href").and_then(|h| fallback.join(h.trim())).filter(|u| !matches!(u.scheme.as_str(), "data" | "javascript")) {
+                    return u;
+                }
+            }
+        }
+        inherited.unwrap_or_else(|| self.page.base_url.clone())
+    }
+    fn mark_dom_dirty(&mut self) {
+        self.page.script.dom_dirty = true;
+        self.engine.retire_detached_frames(self.page);
+        if self.engine.shared_frame_agents && !self.page.frames.children.is_empty() {
+            self.engine.frames.borrow_mut().forget_disconnected_focus(self.page.frame_id, &self.page.doc);
+        }
+    }
+    fn retire_detached_frames(&mut self, owner_frame: Option<u64>) {
+        let engine = self.engine;
+        if let Some(owner) = owner_frame.filter(|&owner| owner != self.page.frame_id) {
+            if let Some(owner_page) = self.scriptable_frame_page(owner) {
+                engine.retire_detached_frames(owner_page);
+            }
+        } else {
+            engine.retire_detached_frames(self.page);
+        }
+    }
+    fn font_loads_pending(&mut self) -> bool {
+        // Install what arrived meanwhile (scripts poll this while waiting).
+        if self.page.resources_in_flight() {
+            self.engine.poll_resources(self.page);
+        }
+        self.page.resources_in_flight()
+    }
+    fn load_font_families(&mut self, families: Vec<String>) {
+        let fresh = families.into_iter().filter(|f| self.page.resources.requested.insert(f.clone())).count();
+        if fresh > 0 {
+            self.engine.flush_style(self.page);
+            self.engine.load_added_fonts(self.page, true);
+        }
+    }
+    fn web_animations(&mut self, registry: &rabbithole_script::WebAnimations) {
+        if !self.page.anim.script.as_ref().is_some_and(|r| Rc::ptr_eq(r, registry)) {
+            self.page.anim.script = Some(registry.clone());
+        }
+    }
+    fn web_animation_style(&mut self, node: NodeId, order: u64) -> Option<Rc<ComputedStyle>> {
+        self.ensure_layout();
+        self.engine.script_animation_style(self.page, node, order)
+    }
+    fn css_animations(&mut self) -> Vec<rabbithole_script::CssAnimationInfo> {
+        if self.page.script.dom_dirty {
+            // Style changes start and stop CSS animations.
+            let t = std::time::Instant::now();
+            self.engine.flush_style(self.page);
+            rabbithole_script::exclude_from_watchdog(t.elapsed());
+        }
+        self.engine.css_animation_infos(self.page)
+    }
+    fn css_animation(&mut self, id: u64) -> Option<rabbithole_script::CssAnimationInfo> {
+        self.engine.css_animation_info(self.page, id)
+    }
+    fn set_css_animation(&mut self, id: u64, start: Option<f64>, hold: Option<f64>, rate: f64) {
+        if self.engine.set_css_animation(self.page, id, start, hold, rate) {
+            self.page.script.dom_dirty = true;
+        }
+    }
+    fn caret_position(&mut self, x: f32, y: f32) -> Option<(NodeId, usize)> {
+        self.ensure_layout();
+        let fonts = self.page.fonts.clone();
+        let (sx, sy) = self.page.page_scroll;
+        self.page.position_at(&fonts, x + sx, y + sy).map(|p| (p.node, p.offset))
+    }
+    fn selection_text(&mut self) -> Option<String> {
+        self.ensure_layout();
+        let fonts = self.page.fonts.clone();
+        Some(self.page.selection_text(&fonts))
+    }
+    fn record_remembered_sizes(&mut self) {
+        // Last remembered sizes (CSS Sizing 4 §6.3), at the rendering step.
+        if !self.page.styles.any_cis_auto && self.page.doc.remembered_sizes.is_empty() {
+            return;
+        }
+        self.ensure_layout();
+        let page = &mut *self.page;
+        let has_auto = |s: &rabbithole_style::ComputedStyle| s.contain_intrinsic_width_auto || s.contain_intrinsic_height_auto;
+        let mut map = std::mem::take(&mut page.doc.remembered_sizes);
+        let styles = &page.styles;
+        let doc = &page.doc;
+        let before = map.clone();
+        map.retain(|&n, _| doc.is_connected(n) && styles.get(n).is_some_and(|s| has_auto(s)));
+        for node in 0..styles.styles.len() {
+            let Some(style) = styles.styles[node].as_ref().filter(|s| has_auto(s)) else { continue };
+            if style.content_visibility_hidden {
+                continue;
+            }
+            let Some(b) = page.layout.box_of(doc, node) else { continue };
+            let (mut w, mut h) = (b.content_rect.w, b.content_rect.h);
+            if b.style.layout_transposed || page.layout.box_turned(doc, node) {
+                std::mem::swap(&mut w, &mut h);
+            }
+            // (The element's own style is physical.)
+            let (auto_w, auto_h) = (style.contain_intrinsic_width_auto, style.contain_intrinsic_height_auto);
+            let mut e = map.get(&node).copied().unwrap_or((None, None));
+            e.0 = if auto_w { Some(w) } else { None };
+            e.1 = if auto_h { Some(h) } else { None };
+            if e == (None, None) {
+                map.remove(&node);
+            } else {
+                map.insert(node, e);
+            }
+        }
+        let changed = map != before;
+        page.doc.remembered_sizes = map;
+        if changed {
+            page.script.dom_dirty = true;
+        }
+    }
+    fn ensure_layout(&mut self) {
+        if self.page.anim.script.is_some() && self.engine.sync_script_animations(self.page) {
+            self.page.script.dom_dirty = true;
+        }
+        if self.page.script.dom_dirty {
+            self.page.script.dom_dirty = false;
+            let t = std::time::Instant::now();
+            // Style + layout only; the display list waits for paint.
+            self.engine.flush_layout(self.page);
+            // Elements styled for the first time get their script effects.
+            if self.page.anim.script.is_some() && self.engine.sync_script_animations(self.page) {
+                self.engine.flush_layout(self.page);
+            }
+            // The browser's own work does not count against the script.
+            rabbithole_script::exclude_from_watchdog(t.elapsed());
+            if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
+                eprintln!("[layout] forced restyle+layout {:?}", t.elapsed());
+            }
+        }
+    }
+    fn node_rect(&mut self, node: NodeId) -> Option<Rect> {
+        self.ensure_layout();
+        let r = self.page.layout_rect_of(node);
+        // A box broken across columns has its unfragmented size here.
+        r.map(|r| self.page.layout.unfragmented_rect(&self.page.doc, node).unwrap_or(r))
+    }
+    fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
+        self.ensure_layout();
+        self.page.client_rects_of(node)
+    }
+    fn node_client_rect(&mut self, node: NodeId) -> Option<Rect> {
+        self.ensure_layout();
+        self.page.client_rect_of(node)
+    }
+    fn elements_from_point(&mut self, x: f32, y: f32) -> Option<Vec<NodeId>> {
+        self.ensure_layout();
+        let t = std::time::Instant::now();
+        self.engine.flush_display_list(self.page);
+        rabbithole_script::exclude_from_watchdog(t.elapsed());
+        if x < 0.0 || y < 0.0 || x > self.page.viewport.width || y > self.page.viewport.height {
+            return Some(Vec::new());
+        }
+        Some(self.page.nodes_at_viewport(x, y))
+    }
+    fn ex_height(&mut self, node: NodeId) -> Option<f32> {
+        let s = self.computed_style(node)?;
+        let _fonts = rabbithole_style::values::scope_unit_fonts(Some(self.page.fonts.clone()), rabbithole_style::values::font_unit_skip(&self.page.styles.font_faces));
+        Some(rabbithole_style::values::font_units(&s).1 * s.computed_font_size())
+    }
+    fn write_edit_clipboard(&mut self, text: String, html: Option<String>) {
+        let mut clipboard = self.engine.edit_clipboard.borrow_mut();
+        clipboard.text = text;
+        clipboard.html = html;
+    }
+    fn author_white_space(&mut self, frame: Option<u64>, node: NodeId) -> bool {
+        let read = |page: &Page| {
+            let se = page.incr.style_engine()?;
+            let opts = rabbithole_style::StyleOptions {
+                state: &page.state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string(),
+            };
+            Some(se.author_white_space(&page.doc, &opts, &page.styles, node))
+        };
+        if frame.is_none() {
+            self.engine.flush_style(self.page);
+            return read(self.page).unwrap_or(false);
+        }
+        self.with_frame_layout(frame, read).unwrap_or(false)
+    }
+    fn style_chain_without_flush(&mut self, node: NodeId) -> Option<Vec<(NodeId, Rc<ComputedStyle>)>> {
+        // (Clean styles are read from the last flush.)
+        if !self.page.script.dom_dirty || self.page.anim.script.is_some() {
+            return None;
+        }
+        self.engine.style_chain_without_flush(self.page, node)
+    }
+    fn computed_style(&mut self, node: NodeId) -> Option<Rc<ComputedStyle>> {
+        let r = if self.page.script.dom_dirty {
+            // Scripts often interleave style writes and reads. Flush the
+            // pending styles and measure layout only when required.
+            let t = std::time::Instant::now();
+            let r = self.engine.computed_style_now(self.page, node);
+            rabbithole_script::exclude_from_watchdog(t.elapsed());
+            if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
+                eprintln!("[layout] style_chain {:?}", t.elapsed());
+            }
+            r
+        } else {
+            None
+        };
+        if self.page.anim.script.is_some() && self.engine.sync_script_animations(self.page) {
+            // Animated styles are patched in place; layout follows at the
+            // next geometry query or paint.
+            self.page.script.dom_dirty = true;
+            return self.page.styles.get(node).cloned().or(r);
+        }
+        if r.is_some() {
+            return r;
+        }
+        self.page.styles.get(node).cloned().or_else(|| self.engine.unrendered_style(self.page, node))
+    }
+    fn computed_custom_property(&mut self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>, name: &str) -> Option<Vec<rabbithole_css::Token>> {
+        self.engine.flush_computed_style(self.page);
+        Self::custom_property(self.page, node, pseudo, name)
+    }
+    fn computed_pseudo_style(&mut self, node: NodeId, pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
+        use rabbithole_css::PseudoElement::*;
+        self.engine.flush_computed_style(self.page);
+        let styles = &self.page.styles;
+        match pseudo {
+            Placeholder | SliderThumb | ProgressValue | FileSelectorButton => styles.marker.get(node)?.clone(),
+            Backdrop if self.page.doc.top_layer.contains(&node) => styles.marker.get(node)?.clone(),
+            _ => styles.pseudo(node, pseudo).cloned(),
+        }
+    }
+    fn anchor_style(&mut self, frame: Option<u64>, node: NodeId) -> Option<Rc<ComputedStyle>> {
+        self.with_frame_layout(frame,|page| page.layout.resolved_anchor_styles.get(&node).cloned())
+    }
+    fn used_grid_tracks(&mut self, node: NodeId, rows: bool) -> Option<Rc<rabbithole_style::UsedGridTrackList>> {
+        self.ensure_layout();
+        self.page.layout.used_grid_tracks(&self.page.doc, node, rows)
+    }
+    fn used_box_edges(&mut self, node: NodeId) -> Option<([f32; 4], [f32; 4])> {
+        self.ensure_layout();
+        let (b, _) = self.page.layout.box_in_document(&self.page.doc, node)?;
+        let (r, c, bw) = (b.rect, b.content_rect, b.style.border_width);
+        let m = b.margin;
+        let padding = [c.y - r.y - bw.top, r.x + r.w - (c.x + c.w) - bw.right, r.y + r.h - (c.y + c.h) - bw.bottom, c.x - r.x - bw.left];
+        let (margin, padding) = ([m.top, m.right, m.bottom, m.left], padding.map(|v| v.max(0.0)));
+        // A box of a vertical subtree is laid out in its logical space:
+        // its edges map back to their physical sides (the inverse of the
+        // transposition of its style).
+        if !b.style.layout_transposed {
+            return Some((margin, padding));
+        }
+        let mode = b.style.writing_mode;
+        let physical = |[t, r, bo, l]: [f32; 4]| match mode {
+            rabbithole_style::WritingMode::VerticalRl => [l, t, r, bo],
+            rabbithole_style::WritingMode::SidewaysLr => [r, bo, l, t],
+            _ => [l, bo, r, t],
+        };
+        Some((physical(margin), physical(padding)))
+    }
+    fn element_scroll(&mut self, node: NodeId) -> Option<((f32, f32), (f32, f32))> {
+        self.ensure_layout();
+        self.engine.element_scroll(self.page, node)
+    }
+    fn set_element_scroll(&mut self, node: NodeId, x: f32, y: f32) -> bool {
+        self.ensure_layout();
+        let t = std::time::Instant::now();
+        let moved = self.engine.set_element_scroll(self.page, node, x, y);
+        rabbithole_script::exclude_from_watchdog(t.elapsed());
+        moved
+    }
+    fn document_scroll_size(&mut self) -> Option<(f32, f32)> {
+        self.ensure_layout();
+        let vp = self.page.viewport;
+        Some((self.page.content_width().max(vp.width), self.page.content_height().max(vp.height)))
+    }
+    fn viewport(&self) -> (f32, f32) {
+        (self.page.viewport.width, self.page.viewport.height)
+    }
+    fn scroll(&self) -> (f32, f32) {
+        self.page.page_scroll
+    }
+    fn set_scroll(&mut self, x: f32, y: f32) {
+        // Instant: scripts see the new position right away (clamped to the
+        // scrollable area); the embedder follows `scroll_to`.
+        self.ensure_layout();
+        let vp = self.page.viewport;
+        let max_x = (self.page.content_width() - vp.width).max(0.0);
+        let max_y = (self.page.content_height() - vp.height).max(0.0);
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let (x, y) = (finite(x).clamp(0.0, max_x), finite(y).clamp(0.0, max_y));
+        self.engine.set_instant_page_scroll(self.page, x, y);
+        self.page.requested_scroll = Some((x, y));
+    }
+    fn fetch(&mut self, req: Request) -> Result<Response, String> {
+        if !req.url.is_http() && req.url.scheme != "data" && req.url.scheme != "file" {
+            return Err(format!("unsupported scheme {}", req.url.scheme));
+        }
+        // Waiting for the network is not script time.
+        let t = std::time::Instant::now();
+        let r = self.engine.loader.fetcher.request(&req).map_err(|e| e.to_string());
+        rabbithole_script::exclude_from_watchdog(t.elapsed());
+        r
+    }
+    fn fetch_background(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+        if !req.url.is_http() {
+            return None;
+        }
+        let fetcher = self.engine.loader.fetcher.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(fetcher.request(&req).map_err(|e| e.to_string()));
+        });
+        Some(rx)
+    }
+    fn fetch_background_xhr(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
+        if !req.url.is_http() {
+            return None;
+        }
+        let fetcher = self.engine.loader.fetcher.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = fetcher.request(&req).map_err(|error| error.to_string());
+            let _ = tx.send((std::time::Instant::now(), result));
+        });
+        Some(rx)
+    }
+    fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
+        req.url.is_http().then(|| self.engine.loader.fetcher.fetch_api_stream_async(req))
+    }
+    fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
+        Some(self.engine.loader.fetcher.clone())
+    }
+    fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, Some(&self.page.url), None))
+    }
+    fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
+        Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), None))
+    }
+    fn image_pixels(&mut self, node: NodeId, honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
+        self.page.images.get(&node).filter(|img| !img.broken)?;
+        // A display variant is decoded again at full size first.
+        let img = self.engine.full_image_for_script(self.page, node)?;
+        // Only images turned by their EXIF orientation look at the style.
+        if let Some(raw) = img.unoriented.as_ref().filter(|_| honor_orientation) {
+            if self.computed_style(node).is_some_and(|s| s.image_orientation_none) {
+                return Some((raw.width, raw.height, raw.pixels().to_vec()));
+            }
+        }
+        Some((img.width, img.height, img.pixels().to_vec()))
+    }
+    fn set_canvas_surface(&mut self, node: NodeId, surface: u32, width: u32, height: u32) -> bool {
+        crate::present::canvas_surface_shown(self.page, node, surface, width, height);
+        true
+    }
+    fn set_video_image(&mut self, node: NodeId, width: u32, height: u32, rgba: Vec<u8>, reader: rabbithole_script::VideoReader) {
+        self.page.track_video(node, reader);
+        self.engine.replace_video_frame(self.page, node, width, height, rgba);
+    }
+    fn video_layered(&mut self, node: NodeId, width: u32, height: u32, reader: &rabbithole_script::VideoReader) -> bool {
+        self.page.video_layered(node, (width, height), reader)
+    }
+    fn video_near_viewport(&mut self, node: NodeId) -> bool {
+        self.page.video_near_viewport(node)
+    }
+    fn trace_video_frame(&mut self, node: NodeId, timing: rabbithole_script::FrameTiming) {
+        self.page.trace_video_source(node, &timing);
+        self.page.incr.video_timings.retain(|(n, _)| *n != node);
+        self.page.incr.video_timings.push((node, timing));
+    }
+    fn set_canvas_image(&mut self, node: NodeId, width: u32, height: u32, rgba: Option<Vec<u8>>) {
+        self.page.incr.pending_canvases.retain(|c| c.0 != node);
+        match rgba {
+            Some(rgba) => {
+                self.page.images.insert(node, std::sync::Arc::new(rabbithole_gfx::Image::new(width, height, rgba)));
+            }
+            None => {
+                self.page.images.remove(&node);
+            }
+        }
+        self.page.script.dom_dirty = true;
+    }
+    fn font_context(&mut self) -> Option<std::rc::Rc<rabbithole_gfx::FontContext>> {
+        Some(self.page.fonts.clone())
+    }
+    fn navigate(&mut self, url: Url, replace: bool) {
+        self.page.script.pending_navigation = Some(PendingNavigation {
+            request: Request::get(url).with_referer(self.page.url.clone()).with_referrer_policy(self.page.referrer_policy),
+            replace,
+            reload_srcdoc: false,
+        });
+    }
+    fn reload_document(&mut self, url: Url) {
+        if url.scheme == "about" && url.path == "blank" && crate::frames::initial_lazy_navigation_pending(self.page.frame_id) {
+            return;
+        }
+        self.navigate(url, true);
+        if let Some(nav) = self.page.script.pending_navigation.as_mut() {
+            nav.reload_srcdoc = self.page.srcdoc.is_some();
+        }
+    }
+    fn history_url_changed(&mut self, url: &str) {
+        self.engine.frames.borrow_mut().history_url_changed(self.page.frame_id, url);
+        let current = &self.page.url;
+        if current.is_http() {
+            if let Some(base) = Url::parse(url).filter(|base| {
+                base.scheme == current.scheme && base.host == current.host && base.port == current.port
+            }) {
+                self.page.frames.set_lazy_history_base(base);
+            }
+        }
+    }
+    fn document_open_url_changed(&mut self, frame: Option<u64>, url: &Url) -> bool {
+        let engine = self.engine;
+        let page = match frame {
+            Some(id) if self.frame_fully_active(id) => {
+                let Some(page) = self.scriptable_frame_page(id) else { return false };
+                page
+            }
+            None if self.has_browsing_context() => &mut *self.page,
+            _ => return false,
+        };
+        let href = url.to_string();
+        page.url = url.clone();
+        if url.scheme != "about" {
+            page.base_url = url.clone();
+        }
+        page.doc.url = Some(href.clone());
+        if url.is_http() {
+            page.frames.set_lazy_history_base(url.clone());
+        }
+        engine.frames.borrow_mut().history_url_changed(page.frame_id, &href);
+        true
+    }
+    fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
+        let request = self.page.submit_request(form, submitter, &|_| Vec::new());
+        self.navigate_form_request(form, submitter, request);
+    }
+    fn submit_form_entries(&mut self, form: NodeId, submitter: Option<NodeId>, entries: &[(String, rabbithole_script::FormSubmissionValue)]) {
+        let request = crate::forms::submit_request_with_entries(self.page, form, submitter, &|_| Vec::new(), Some(entries));
+        self.navigate_form_request(form, submitter, request);
+    }
+    fn cookies(&mut self) -> String {
+        self.engine.loader.fetcher.script_cookies(&self.page.url)
+    }
+    fn set_cookie(&mut self, value: &str) {
+        self.engine.loader.fetcher.store_script_cookie(&self.page.url, value);
+    }
+    fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
+        if local {
+            self.engine.local_storage.lock().unwrap().get(&self.page.url.origin(), key)
+        } else {
+            self.session_area().get(key).cloned()
+        }
+    }
+
+    fn local_storage_estimate(&mut self, origin: &str) -> (usize, usize) {
+        let usage = self.engine.local_storage.lock().unwrap().usage_bytes(origin);
+        (usage, STORAGE_QUOTA * 2)
+    }
+    fn storage_set(&mut self, local: bool, key: &str, value: Option<&str>) {
+        let old = self.storage_get(local, key);
+        if old.as_deref() == value {
+            return;
+        }
+        if local {
+            self.engine.local_storage.lock().unwrap().set(&self.page.url.origin(), key, value);
+        } else {
+            let area = self.session_area();
+            match value {
+                Some(v) => {
+                    area.insert(key.to_string(), v.to_string());
+                }
+                None => {
+                    area.remove(key);
+                }
+            }
+        }
+        self.notify_storage(local, Some(key.to_string()), old, value.map(str::to_string));
+    }
+    fn storage_exceeds_quota(&mut self, local: bool, key: &str, value: &str) -> bool {
+        if local {
+            self.engine.local_storage.lock().unwrap().exceeds_quota(&self.page.url.origin(), key, value)
+        } else {
+            storage_exceeds(Some(self.session_area()), key, value)
+        }
+    }
+    fn storage_clear(&mut self, local: bool) {
+        let keys = self.storage_keys(local);
+        if keys.is_empty() {
+            return;
+        }
+        if local {
+            let origin = self.page.url.origin();
+            let mut store = self.engine.local_storage.lock().unwrap();
+            for k in &keys {
+                store.set(&origin, k, None);
+            }
+        } else {
+            self.session_area().clear();
+        }
+        self.notify_storage(local, None, None, None);
+    }
+    fn storage_keys(&mut self, local: bool) -> Vec<String> {
+        if local {
+            self.engine.local_storage.lock().unwrap().keys(&self.page.url.origin())
+        } else {
+            self.session_area().keys().cloned().collect()
+        }
+    }
+    fn log(&mut self, level: &str, msg: &str) {
+        if self.engine.console_to_stderr {
+            eprintln!("[js:{level}] {msg}");
+        }
+        if self.page.script.console.len() < 2000 {
+            self.page.script.console.push((level.to_string(), msg.to_string()));
+        }
+    }
+    fn alert(&mut self, msg: &str) {
+        self.page.script.dialogs.push(Dialog { kind: "alert", message: msg.to_string() });
+    }
+    fn confirm(&mut self, msg: &str) -> bool {
+        self.page.script.dialogs.push(Dialog { kind: "confirm", message: msg.to_string() });
+        self.page.script.dialog_policy.confirm
+    }
+    fn prompt(&mut self, msg: &str, default: &str) -> Option<String> {
+        self.page.script.dialogs.push(Dialog { kind: "prompt", message: msg.to_string() });
+        match &self.page.script.dialog_policy.prompt {
+            Some(t) if t.is_empty() => Some(default.to_string()),
+            other => other.clone(),
+        }
+    }
+    fn user_agent(&self) -> String {
+        self.engine.loader.fetcher.user_agent.clone()
+    }
+    fn title_changed(&mut self, title: &str) {
+        self.page.title = title.to_string();
+    }
+    fn now_ms(&self) -> f64 {
+        self.engine.start.elapsed().as_secs_f64() * 1000.0
+    }
+    fn random_bytes(&mut self, buf: &mut [u8]) {
+        fill_random(buf);
+    }
+    fn open_window(&mut self, url: Url) {
+        self.page.script.new_windows.push(url);
+    }
+    fn image_src_changed(&mut self, node: NodeId) -> bool {
+        self.page.image_state.script_changed(node);
+        self.page.script.dom_dirty = true;
+        true
+    }
+    fn image_state(&mut self, node: NodeId) -> Option<(u32, u32, bool, String)> {
+        let i = self.page.image_info(node);
+        Some((i.natural_width, i.natural_height, i.complete, i.current_src))
+    }
+    fn frame_id(&self) -> u64 {
+        self.page.frame_id
+    }
+    fn has_browsing_context(&self) -> bool {
+        if self.page.frame_depth == 0 {
+            return true;
+        }
+        if !self.engine.frames.borrow().exists(self.page.frame_id) {
+            return false;
+        }
+        let Some(&parent) = crate::frames::ancestors().first() else { return true };
+        // SAFETY: see `frames::ancestor_page`; only read here.
+        let parent = unsafe { &*parent };
+        match parent.frames.children.iter().find(|c| c.id == self.page.frame_id) {
+            Some(c) => parent.doc.is_connected(c.node),
+            None => true,
+        }
+    }
+    fn frame_parent(&self, id: u64) -> Option<u64> {
+        self.engine.frames.borrow().parent(id)
+    }
+    fn frame_children(&self, id: u64) -> Vec<u64> {
+        if id == self.page.frame_id {
+            return self.page.frames.children.iter().map(|c| c.id).collect();
+        }
+        self.engine.frames.borrow().children(id)
+    }
+    fn frame_exists(&self, id: u64) -> bool {
+        if id == self.page.frame_id {
+            return self.has_browsing_context();
+        }
+        self.engine.frames.borrow().exists(id)
+    }
+    fn frame_fully_active(&self, id: u64) -> bool {
+        fn active_in(page: &Page, id: u64) -> Option<bool> {
+            for c in &page.frames.children {
+                let connected = page.doc.is_connected(c.node);
+                if c.id == id {
+                    return Some(connected);
+                }
+                if let Some(r) = c.page.as_deref().and_then(|p| active_in(p, id)) {
+                    return Some(r && connected);
+                }
+            }
+            None
+        }
+        if id == self.page.frame_id {
+            return self.has_browsing_context();
+        }
+        self.engine.frames.borrow().exists(id) && active_in(self.page, id).unwrap_or(true)
+    }
+    fn active_frame_task_scope(&self, id: u64) -> Option<std::rc::Weak<()>> {
+        fn active_frame(page: &Page, id: u64) -> Option<&Page> {
+            if page.frame_id == id {
+                return Some(page);
+            }
+            page.frames.children.iter()
+                .filter(|c| page.doc.is_connected(c.node))
+                .filter_map(|c| c.page.as_deref())
+                .find_map(|p| active_frame(p, id))
+        }
+
+        let mut branch = &*self.page;
+        let mut owner = active_frame(branch, id);
+        // Script entry takes the running child out of its parent's slot.
+        // Check that each such link is still connected and look for owners
+        // outside the running branch as we walk back up the tree.
+        for ancestor in crate::frames::ancestors() {
+            // SAFETY: live until the running child is restored to its slot.
+            let ancestor = unsafe { &*ancestor };
+            if !ancestor.frames.children.iter().any(|c| c.id == branch.frame_id && ancestor.doc.is_connected(c.node)) {
+                owner = None;
+            }
+            owner = owner.or_else(|| active_frame(ancestor, id));
+            branch = ancestor;
+        }
+        let owner = owner?;
+        (crate::frames::page_origin(owner) == crate::frames::page_origin(self.page))
+            .then(|| Rc::downgrade(owner.script.frame_task_scope.get_or_init(Rc::default)))
+    }
+    fn frame_url(&self, id: u64) -> Option<String> {
+        if id == self.page.frame_id {
+            return Some(self.page.url.to_string());
+        }
+        self.engine.frames.borrow().url(id)
+    }
+    fn navigate_frame(&mut self, id: u64, url: &str) {
+        if let Some(u) = self.page.resolve(url) {
+            if id == self.page.frame_id {
+                self.navigate(u, false);
+            } else {
+                self.queue_frame_navigation(id, FrameNavigation::Navigate(u));
+            }
+        }
+    }
+    fn reload_frame(&mut self, id: u64, url: &str) {
+        let Some(url) = self.page.resolve(url) else { return };
+        self.queue_frame_navigation(id, FrameNavigation::ReloadSrcdoc(url));
+    }
+    fn frame_of_element(&self, node: NodeId) -> Option<u64> {
+        self.page.frames.get(node).map(|c| c.id)
+    }
+    fn ensure_frame_in(&mut self, owner: u64, node: NodeId) -> Option<u64> {
+        if owner == self.page.frame_id { return self.ensure_frame(node); }
+        let engine = self.engine;
+        let origin = crate::frames::frame_access_origin(self.page, engine.shared_frame_agents)?;
+        let owner_page = if let Some(ancestor) = crate::frames::ancestor_page(owner) { ancestor }
+            else { crate::frames::find_frame_page_mut(self.page, owner)? };
+        if crate::frames::frame_access_origin(owner_page, engine.shared_frame_agents).as_ref() != Some(&origin)
+            || !owner_page.doc.is_connected(node) { return None; }
+        engine.retire_detached_frames(owner_page);
+        if let Some(child) = owner_page.frames.get(node) { return Some(child.id); }
+        engine.create_blank_frame(owner_page, node)
+    }
+    fn frame_document(&mut self, id: u64) -> Option<&mut Document> {
+        self.scriptable_frame_page(id).map(|page| &mut page.doc)
+    }
+    fn frame_document_handle(&mut self, id: u64) -> Option<rabbithole_script::FrameDocument> {
+        if self.engine.shared_frame_agents { return None; }
+        let page = if id == self.page.frame_id { &mut *self.page } else { self.scriptable_frame_page(id)? };
+        page.bridged_frame_document()
+    }
+    fn frame_proxy_document(&mut self, id: u64) -> Option<Rc<rabbithole_script::FrameProxyDocument>> {
+        let engine = self.engine;
+        let origin = self.frame_proxy_access_origin();
+        let binding = engine.frames.borrow_mut().observe_frame_document(id, origin)?;
+        if binding.awaiting_document() {
+            if let Some(page) = self.scriptable_frame_page(id) {
+                if crate::frames::frame_access_origin(page, true).as_deref().is_some_and(|origin| binding.observes(origin)) {
+                    engine.initialize_frame_proxy_document(page, &binding);
+                }
+            }
+        }
+        Some(binding)
+    }
+    fn frame_proxy_access_origin(&self) -> Option<String> {
+        self.has_browsing_context().then(|| crate::frames::frame_access_origin(self.page, true)).flatten()
+    }
+    fn frame_computed_style(&mut self, id: u64, node: NodeId) -> Option<Rc<ComputedStyle>> {
+        // The frame's media queries depend on its size, which depends on
+        // this document's layout.
+        self.ensure_layout();
+        self.engine.update_frame_viewport(self.page, id);
+        let origin = crate::frames::page_origin(self.page);
+        if let Some(anc) = crate::frames::ancestor_page(id) {
+            if crate::frames::page_origin(anc) != origin {
+                return None;
+            }
+            if anc.script.dom_dirty {
+                return self.engine.computed_style_now(anc, node);
+            }
+            return anc.styles.get(node).cloned();
+        }
+        let child = crate::frames::find_frame_page_mut(self.page, id)?;
+        if crate::frames::page_origin(child) != origin {
+            return None;
+        }
+        if child.script.dom_dirty {
+            return self.engine.computed_style_now(child, node);
+        }
+        child.styles.get(node).cloned().or_else(|| self.engine.unrendered_style(child, node))
+    }
+    fn frame_computed_custom_property(
+        &mut self,
+        id: u64,
+        node: NodeId,
+        pseudo: Option<rabbithole_css::PseudoElement>,
+        name: &str,
+    ) -> Option<Vec<rabbithole_css::Token>> {
+        self.with_frame_layout(Some(id), |page| Self::custom_property(page, node, pseudo, name))
+    }
+    fn frame_viewport(&mut self, id: u64) -> Option<(f32, f32)> {
+        self.ensure_layout();
+        self.engine.update_frame_viewport(self.page, id);
+        let origin = crate::frames::page_origin(self.page);
+        let child = crate::frames::find_frame_page_mut(self.page, id)?;
+        (crate::frames::page_origin(child) == origin).then_some((child.viewport.width, child.viewport.height))
+    }
+    fn frame_node_rect(&mut self, id: u64, node: NodeId) -> Option<Rect> {
+        self.ensure_layout();
+        self.engine.update_frame_viewport(self.page, id);
+        let origin = crate::frames::page_origin(self.page);
+        let child = crate::frames::find_frame_page_mut(self.page, id)?;
+        if crate::frames::page_origin(child) != origin {
+            return None;
+        }
+        self.engine.flush_layout(child);
+        child.layout_rect_of(node)
+    }
+    fn frame_node_client_rect(&mut self, id: u64, node: NodeId) -> Option<Rect> {
+        self.with_frame_layout(Some(id), |page| {
+            let (sx, sy) = page.page_scroll;
+            page.client_rect_of(node).map(|rect| rect.translate(-sx, -sy))
+        })
+    }
+    fn frame_node_client_rects(&mut self, id: u64, node: NodeId) -> Vec<Rect> {
+        self.with_frame_layout(Some(id), |page| {
+            let (sx, sy) = page.page_scroll;
+            let mut rects = page.client_rects_of(node);
+            for rect in &mut rects { *rect = rect.translate(-sx, -sy); }
+            Some(rects)
+        }).unwrap_or_default()
+    }
+    fn frame_used_grid_tracks(&mut self, id: u64, node: NodeId, rows: bool) -> Option<Rc<rabbithole_style::UsedGridTrackList>> {
+        self.with_frame_layout(Some(id), |page| page.layout.used_grid_tracks(&page.doc,node,rows))
+    }
+    fn ensure_frame(&mut self, node: NodeId) -> Option<u64> {
+        if !self.page.doc.is_connected(node) {
+            return None;
+        }
+        self.engine.create_blank_frame(self.page, node)
+    }
+    fn frame_name(&self) -> Option<String> {
+        self.page.frame_name.clone()
+    }
+    fn frame_name_of(&self, id: u64) -> Option<String> {
+        if let Some(c) = self.page.frames.children.iter().find(|c| c.id == id) {
+            return self.page.doc.attr(c.node, "name").map(|s| s.to_string());
+        }
+        self.engine.frames.borrow().name(id)
+    }
+    fn frame_named_child(&self, id: u64, name: &str) -> Option<u64> {
+        if id == self.page.frame_id {
+            return self.page.frames.children.iter().find(|c| self.page.doc.attr(c.node, "name") == Some(name)).map(|c| c.id);
+        }
+        self.engine.frames.borrow().named_child(id, name)
+    }
+    fn frame_element(&mut self) -> Option<(u64, NodeId)> {
+        // The parent is the nearest page on the ancestor stack.
+        let parent = crate::frames::ancestors().into_iter().next()?;
+        // SAFETY: live while this frame runs (see `frames::ancestor_page`).
+        let parent = unsafe { &*parent };
+        if crate::frames::page_origin(parent) != crate::frames::page_origin(self.page) {
+            return None;
+        }
+        let node = parent.frames.children.iter().find(|c| c.id == self.page.frame_id)?.node;
+        Some((parent.frame_id, node))
+    }
+    fn fullscreen_allowed(&mut self) -> bool {
+        // Each frame on the way up must be allowed by its container: the
+        // `allowfullscreen` attribute or an `allow` directive for
+        // "fullscreen" (`'none'` disables it), else the default allowlist
+        // `'self'` (same origin as the parent).
+        let mut child: *const Page = self.page;
+        for parent in crate::frames::ancestors() {
+            // SAFETY: live while this frame runs (see `frames::ancestor_page`).
+            let (parent, page) = unsafe { (&*parent, &*child) };
+            let Some(node) = parent.frames.children.iter().find(|c| c.id == page.frame_id).map(|c| c.node) else { return false };
+            let directive = parent.doc.attr(node, "allow").and_then(|allow| allow.split(';').map(str::trim)
+                .find(|d| d.split_ascii_whitespace().next().is_some_and(|name| name.eq_ignore_ascii_case("fullscreen")))
+                .map(str::to_string));
+            let same_origin = crate::frames::page_origin(parent) == crate::frames::page_origin(page);
+            let allowed = match directive {
+                Some(d) => {
+                    let values: Vec<&str> = d.split_ascii_whitespace().skip(1).collect();
+                    let child_origin = crate::frames::page_origin(page);
+                    values.is_empty() || values.iter().any(|v| {
+                        *v == "*" || v.eq_ignore_ascii_case("'src'")
+                            || v.eq_ignore_ascii_case("'self'") && same_origin
+                            || v.trim_end_matches('/').eq_ignore_ascii_case(&child_origin)
+                    })
+                }
+                None => parent.doc.attr(node, "allowfullscreen").is_some() || same_origin,
+            };
+            if !allowed { return false; }
+            child = parent;
+        }
+        true
+    }
+    fn post_message(&mut self, target: u64, data: String, target_origin: String) {
+        self.queue_message(target, data, target_origin);
+    }
+    fn frame_call(&mut self, id: u64, call: rabbithole_script::FrameCall) -> Option<rabbithole_script::FrameReply> {
+        self.engine.call_in_frame(self.page, id, call)
+    }
+    fn frame_checkpoint(&mut self) {
+        self.engine.frame_microtasks(self.page);
+    }
+    fn shared_frame_agents(&self) -> bool {
+        self.engine.shared_frame_agents
+    }
+    fn frame_realm(&mut self, id: u64) -> Option<u64> {
+        if !self.shared_frame_agents() {
+            return None;
+        }
+        if id == self.page.frame_id {
+            return self.page.script.realm_serial;
+        }
+        let origin = crate::frames::frame_access_origin(self.page, true)?;
+        let engine = self.engine;
+        let mut get = |p: &mut Page| -> Option<u64> {
+            if crate::frames::frame_access_origin(p, true).as_ref() != Some(&origin) {
+                return None;
+            }
+            // A document without scripts of its own (the initial
+            // about:blank) gets its realm when another realm first
+            // reaches it.
+            if p.script.realm_serial.is_none() && !p.script.scripts_ran && engine.scripting {
+                engine.ensure_script_host(p);
+            }
+            p.script.realm_serial
+        };
+        if let Some(anc) = crate::frames::ancestor_page(id) {
+            return get(anc);
+        }
+        if let Some(detached) = crate::frames::detached_page(id) {
+            return get(detached);
+        }
+        engine.with_frame(self.page, id, &mut get).flatten()
+    }
+    fn with_frame_env(&mut self, frame: u64, serial: u64, f: &mut dyn FnMut(&mut dyn HostEnv)) -> bool {
+        if frame == self.page.frame_id {
+            return false;
+        }
+        let branch = {
+            let registry = self.engine.frames.borrow();
+            match registry.common_frame_ancestor(self.page.frame_id, frame) {
+                Some(owner) if owner == self.page.frame_id => Some(&mut *self.page),
+                Some(owner) => crate::frames::active_frame_ancestor(owner),
+                // A suspended document can have lost its slot in a
+                // callback. Its ancestor guards still keep the surviving
+                // owners alive while that entry point unwinds.
+                None if !registry.exists(self.page.frame_id) && registry.exists(frame) => {
+                    std::iter::successors(Some(frame), |&id| registry.parent(id))
+                        .find_map(crate::frames::active_frame_ancestor)
+                }
+                None => None,
+            }
+        };
+        let Some(branch) = branch else { return false };
+        let detached = branch.frame_id != frame;
+        let engine = self.engine;
+        // A navigation the frame's realm starts from another frame's script
+        // (`frame.contentWindow.location.href = ...`) is a navigation of
+        // that frame, as through `navigate_frame`.
+        let mut run = |page: &mut Page| {
+            if !page.script.host.as_ref().is_some_and(|host| host.realm_serial() == serial) {
+                return None;
+            }
+            let before = page.script.pending_navigation.is_some();
+            let epoch = page.doc.epoch();
+            let generation = page.incr.generation();
+            let scroll = page.page_scroll;
+            {
+                let mut env = EngineEnv { engine, page };
+                f(&mut env);
+            }
+            if detached && page.doc.epoch() != epoch {
+                page.script.dom_dirty = true;
+            }
+            let repaint = page.script.dom_dirty || page.incr.dirty() || page.incr.generation() != generation
+                || page.page_scroll != scroll || page.incr.canvas_drawn || page.incr.video_frame_pending;
+            let navigation = if before {
+                None
+            } else {
+                page.script.pending_navigation.take().map(|nav| (nav, page.doc.live_point_identity()))
+            };
+            Some((navigation, repaint))
+        };
+        let result = if detached {
+            // `with_frame` keeps the resident Page alive outside its slot
+            // while a callback can remove or replace that slot.
+            let result = engine.with_frame(branch, frame, &mut run).flatten();
+            if result.as_ref().is_some_and(|(_, repaint)| *repaint) {
+                // Invalidate the raster only for work that changed the frame.
+                let _ = crate::frames::find_frame_page_mut(branch, frame);
+            }
+            result
+        } else {
+            run(branch)
+        };
+        let Some((navigation, _)) = result else { return false };
+        if let Some((nav, document)) = navigation {
+            if document.is_active_frame_document() {
+                self.queue_frame_navigation(frame, nav.into());
+            }
+        }
+        true
+    }
+    fn document_load_complete(&mut self) {
+        self.ensure_layout();
+        self.page.resources.background = true;
+        self.page.script.load_complete = true;
+        self.page.cosmetic_rescan = true;
+        if self.page.frame_depth > 0 {
+            self.page.script.frame_load_pending = true;
+        }
+    }
+    fn document_load_started(&mut self) {
+        self.page.resources.background = false;
+        self.page.script.waiting_for_load = false;
+        self.page.script.async_scripts = None;
+        self.page.script.load_complete = false;
+        self.page.script.frame_load_pending = false;
+        self.page.script.frame_initial_load_pending = false;
+    }
+    fn take_initial_frame_load(&mut self, node: NodeId) -> bool {
+        self.page.frames.children.iter_mut().find(|c| c.node == node).and_then(|c| c.page.as_mut()).map(|p| std::mem::take(&mut p.script.frame_initial_load_pending)).unwrap_or(false)
+    }
+    fn selector_state(&mut self, frame: Option<u64>) -> rabbithole_css::MatchState {
+        let frame_id = frame.unwrap_or(self.page.frame_id);
+        let state = if let Some(id) = frame {
+            let origin = crate::frames::page_origin(self.page);
+            let target = crate::frames::ancestor_page(id).or_else(|| crate::frames::find_frame_page_mut(self.page, id));
+            let Some(target) = target.filter(|p| crate::frames::page_origin(p) == origin) else {
+                return Default::default();
+            };
+            &target.state
+        } else {
+            &self.page.state
+        };
+        // History is private. Script selector APIs always see links as unvisited.
+        let registry = self.engine.frames.borrow();
+        let focused = if registry.document_has_focus(frame_id) {
+            registry.focused_node(frame_id).unwrap_or(state.focused)
+        } else {
+            None
+        };
+        rabbithole_css::MatchState {
+            focused, focus_visible: state.focus_visible && state.focused == focused, active: state.active,
+            hovered: state.hovered, target_id: state.target_id.clone(), ..Default::default()
+        }
+    }
+
+    fn focused_node(&mut self, frame: Option<u64>) -> Option<Option<NodeId>> {
+        Some(match frame {
+            Some(id) if id != self.page.frame_id => {
+                let focus = self.engine.frames.borrow().focused_node(id);
+                focus.unwrap_or_else(|| self.selector_state(Some(id)).focused)
+            }
+            _ => self.engine.focused_node(self.page),
+        })
+    }
+
+    fn focused_context(&self, frame: Option<u64>) -> Option<u64> {
+        self.engine.frames.borrow().focused_context(frame.unwrap_or(self.page.frame_id))
+    }
+
+    fn local_focused_node(&mut self) -> Option<NodeId> {
+        self.engine.frames.borrow().local_focused_node(self.page.frame_id)
+            .filter(|&node| self.page.doc.is_connected(node))
+    }
+
+    fn select_focus_context(&mut self, selected: bool) {
+        self.engine.frames.borrow_mut().select_shared_focus(self.page.frame_id, selected);
+    }
+
+    fn is_active_focus_document(&mut self, serial: u64, document: &rabbithole_dom::DocumentWeak) -> bool {
+        if self.page.script.realm_serial != Some(serial) || !document.is_for(&self.page.doc) {
+            return false;
+        }
+        let registry = self.engine.frames.borrow();
+        let mut frame = self.page.frame_id;
+        if !registry.exists(frame) {
+            return false;
+        }
+        while let Some(parent) = registry.parent(frame) {
+            let Some(owner) = registry.frame_owner(frame) else { return false };
+            let Some(page) = crate::frames::ancestor_page(parent) else { return false };
+            if !page.doc.is_connected(owner) || !page.frames.children.iter().any(|child| child.id == frame && child.node == owner) {
+                return false;
+            }
+            frame = parent;
+        }
+        true
+    }
+
+    fn focus_is_in_descendant(&self) -> bool {
+        self.engine.frames.borrow().focus_is_in_descendant(self.page.frame_id)
+    }
+
+    fn document_has_focus(&self, frame: Option<u64>) -> bool {
+        let frame = frame.unwrap_or(self.page.frame_id);
+        self.frame_exists(frame) && self.engine.frames.borrow().document_has_focus(frame)
+    }
+
+    fn focus_node(&mut self, node: Option<NodeId>) {
+        use rabbithole_script::focus::FocusUpdate;
+        let update = if node.is_some() { FocusUpdate::ActivateContext } else { FocusUpdate::ClearElement };
+        self.update_focus(node, update);
+    }
+
+    fn update_focus(&mut self, node: Option<NodeId>, update: rabbithole_script::focus::FocusUpdate) {
+        let node = {
+            let mut registry = self.engine.frames.borrow_mut();
+            registry.update_focus(self.page.frame_id, node, update);
+            if registry.document_has_focus(self.page.frame_id) { node } else { None }
+        };
+        if self.page.state.focused != node {
+            self.page.doc.break_edit_group();
+            self.page.pointer.sequential_focus_start = None;
+            self.page.script.dom_dirty |= self.page.has_dynamic_rules;
+        }
+        self.page.doc.focus_editing_host(node);
+        self.page.state.focused = node;
+        self.page.state.focus_visible = node.map(|n| self.page.focus_should_be_visible(n)).unwrap_or(false);
+    }
+}
+
+impl EngineEnv<'_> {
+    /// This document's session storage area: its top-level browsing
+    /// context's, for its origin.
+    fn session_area(&mut self) -> &mut HashMap<String, String> {
+        let origin = self.page.url.origin();
+        let top: &mut Page = match crate::frames::ancestors().last() {
+            // SAFETY: ancestor pages stay live while their child's script
+            // runs (see `frames::ancestor_page`); the borrow ends with this
+            // host call.
+            Some(&p) => unsafe { &mut *p },
+            None => &mut *self.page,
+        };
+        top.script.session_storage.entry(origin).or_default()
+    }
+
+    /// Queue `storage` events for the other same-origin documents of this
+    /// browsing context tree (HTML "broadcast"); `key` None: cleared.
+    fn notify_storage(&mut self, local: bool, key: Option<String>, old: Option<String>, new: Option<String>) {
+        // (A page without frames has no other document to tell.)
+        if self.page.frames.children.is_empty() && crate::frames::ancestors().is_empty() {
+            return;
+        }
+        let notice = crate::frames::StorageNotice { from: self.page.frame_id, origin: self.page.url.origin(), local, key, old, new, url: self.page.url.to_string() };
+        self.engine.frames.borrow_mut().storage.push(notice);
+        crate::frames::set_mail_pending();
+    }
+}
+
+/// Fill with pseudo-random bytes (OS entropy when available, else a
+/// time-seeded xorshift).
+pub fn fill_random(buf: &mut [u8]) {
+    // `getrandom`/`getentropy`: no file access, so it works in a sandboxed renderer.
+    if rabbithole_sandbox::random_bytes(buf).is_ok() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(buf).is_ok() {
+                return;
+            }
+        }
+    }
+    rabbithole_tls::thread_local! {
+        static STATE: std::cell::Cell<u64> = std::cell::Cell::new({
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1));
+            h.finish() | 1
+        });
+    }
+    STATE.with(|s| {
+        let mut x = s.get();
+        for b in buf.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+        s.set(x);
+    });
+}
+
+/// Result of a script-driven interaction step.
+#[derive(Debug, Default)]
+pub struct ScriptOutcome {
+    /// Styles/layout were recomputed (repaint needed).
+    pub relayout: bool,
+    /// A listener called `preventDefault()`.
+    pub default_prevented: bool,
+    /// A navigation requested by scripts.
+    pub navigation: Option<PendingNavigation>,
+    /// `window.open` requests.
+    pub new_windows: Vec<Url>,
+    /// Dialogs requested by scripts.
+    pub dialogs: Vec<Dialog>,
+    /// Scroll position requested by scripts.
+    pub scroll_to: Option<(f32, f32)>,
+}
+
+impl Engine {
+    /// Run classic and deferred scripts, then fire DOMContentLoaded.
+    /// Pending async scripts and their load events finish in later ticks.
+    pub fn run_page_scripts(&self, page: &mut Page) -> ScriptOutcome {
+        if !self.begin_page_scripts(page) {
+            return ScriptOutcome::default();
+        }
+        loop {
+            if let Some(out) = self.run_page_scripts_for(page, None) {
+                return out;
+            }
+        }
+    }
+
+    /// Start running the page's load-time scripts: create the script host
+    /// and queue classic and deferred scripts. Async downloads start here
+    /// and complete independently. Returns false when there is nothing
+    /// to run. Continue with
+    /// [`Engine::run_page_scripts_for`].
+    pub fn begin_page_scripts(&self, page: &mut Page) -> bool {
+        if !self.scripting || page.script.scripts_ran {
+            return false;
+        }
+        page.script.scripts_ran = true;
+        page.script.load_complete = false;
+        let scripts = std::mem::take(&mut page.scripts);
+        let prepared = if page.script.service_worker_client.is_some() { page.script.host.take() } else { None };
+        let host = prepared.unwrap_or_else(|| self.new_script_host(page));
+        page.script.host = Some(host);
+        let mut classic = Vec::new();
+        let mut deferred = Vec::new();
+        let mut asyncs = Vec::new();
+        for s in scripts {
+            // Inline scripts without code do nothing; external ones still
+            // get their `load` (empty file) or `error` (failed fetch) event.
+            if s.source.trim().is_empty() && s.url.is_none() {
+                continue;
+            }
+            if s.runs_during_parse() {
+                classic.push(s);
+            } else if s.is_async && s.url.is_some() {
+                page.doc.script_started.insert(s.node);
+                asyncs.push(s);
+            } else {
+                deferred.push(s);
+            }
+        }
+        if !asyncs.is_empty() {
+            page.script.async_scripts = Some(Box::new(AsyncScriptLoads::new(asyncs, &self.loader, &page.url)));
+        }
+        page.script.pending_scripts = Some(classic.into_iter().chain(deferred).collect());
+        true
+    }
+
+    /// Give a loaded page that had no scripts of its own a script host
+    /// (its realm), as after a completed load.
+    pub(crate) fn ensure_script_host(&self, page: &mut Page) {
+        if page.script.host.is_some() || page.script.realm_serial.is_some() || page.script.scripts_ran || page.script.pending_scripts.is_some() {
+            return;
+        }
+        page.script.scripts_ran = true;
+        page.script.load_complete = !page.script.waiting_for_load;
+        let host = self.new_script_host(page);
+        page.script.host = Some(host);
+    }
+
+    /// Create the script host (realm) of `page`'s document. A frame joins
+    /// the agent of its nearest ancestor of the same (non-opaque) origin:
+    /// same-origin documents of a page share objects directly (see
+    /// `rabbithole_script::Agent`); any other document gets its own agent.
+    pub(crate) fn new_script_host(&self, page: &mut Page) -> ScriptHost {
+        // An agent made for this document by a same-origin frame that ran
+        // first (its first realm is this document's), or an ancestor's.
+        let agent = page.script.agent.clone().filter(|_| page.script.realm_serial.is_none()).or_else(|| self.shared_agent_for(page));
+        let mut host = {
+            let mut env = EngineEnv { engine: self, page };
+            match &agent {
+                Some(agent) => ScriptHost::new_in_agent(&mut env, agent),
+                None => ScriptHost::new(&mut env),
+            }
+        };
+        // A static document can receive focus before a script host exists.
+        host.set_focused(self.focused_node(page));
+        page.script.agent = Some(host.agent());
+        page.script.realm_serial = Some(host.realm_serial());
+        self.bind_shared_frame_proxy_documents(page);
+        host
+    }
+
+    fn shared_agent_for(&self, page: &Page) -> Option<rabbithole_script::Agent> {
+        if page.frame_depth == 0 || !self.shared_frame_agents {
+            return None;
+        }
+        let origin = crate::frames::frame_access_origin(page, true)?;
+        for p in crate::frames::ancestors() {
+            // SAFETY: live while this frame is processed (see
+            // `frames::ancestor_page`); only read here.
+            let p = unsafe { &*p };
+            if p.frame_id == page.frame_id || crate::frames::frame_access_origin(p, true).as_ref() != Some(&origin) {
+                continue;
+            }
+            if let Some(agent) = &p.script.agent {
+                return Some(agent.clone());
+            }
+        }
+        // No same-origin ancestor has scripts yet: make the agent of the
+        // nearest one now, its document's realm comes when it needs one.
+        for p in crate::frames::ancestors() {
+            // SAFETY: as above; the ancestor is only reachable here while
+            // this frame is processed detached from it.
+            let p = unsafe { &mut *p };
+            if p.frame_id != page.frame_id && crate::frames::frame_access_origin(p, true).as_ref() == Some(&origin) && p.script.realm_serial.is_none() {
+                let agent = rabbithole_script::Agent::new_for_page();
+                p.script.agent = Some(agent.clone());
+                return Some(agent);
+            }
+        }
+        None
+    }
+
+    /// Are load-time scripts still waiting to run?
+    pub fn page_scripts_pending(&self, page: &Page) -> bool {
+        page.script.pending_scripts.is_some()
+    }
+
+    /// Run queued load-time scripts until `slice` has passed (at least one;
+    /// `None`: all of them). The event loop can paint and handle input
+    /// between slices, as a parser yielding between scripts would. Returns
+    /// the outcome once the last classic or deferred script ran and
+    /// DOMContentLoaded fired; None while those scripts remain.
+    pub fn run_page_scripts_for(&self, page: &mut Page, slice: Option<std::time::Duration>) -> Option<ScriptOutcome> {
+        let mut queue = page.script.pending_scripts.take()?;
+        let Some(mut host) = page.script.host.take() else {
+            return Some(ScriptOutcome::default());
+        };
+        let start = std::time::Instant::now();
+        {
+            let mut env = EngineEnv { engine: self, page };
+            // Watchdog: each script, listener and microtask checkpoint is a
+            // task with its own budget (rabbithole_script::task_budget, plus
+            // 2 s per MB for scripts; forced layout and synchronous loads
+            // do not count), so a runaway script is stopped without failing
+            // the scripts after it.
+            while let Some(s) = queue.pop_front() {
+                let blocking = s.runs_during_parse();
+                Self::run_load_time_script(&mut host, &mut env, s);
+                if blocking {
+                    let next = queue.front().filter(|script| script.runs_during_parse()).map(|script| script.node);
+                    if env.page.frames.advance_parser_lazy_frames(next) {
+                        // Capture each parser span after the previous
+                        // script and its jobs, before the next script.
+                        env.page.script.host = Some(host);
+                        self.sync_frames(env.page);
+                        host = env.page.script.host.take().expect("frame reconciliation retains the script host");
+                    }
+                }
+                if slice.is_some_and(|d| start.elapsed() >= d) && !queue.is_empty() {
+                    break;
+                }
+            }
+            if queue.is_empty() {
+                host.document_parsed(&mut env);
+            }
+            host.realm().set_deadline(None);
+        }
+        page.script.host = Some(host);
+        if queue.is_empty() {
+            Some(self.finish_parsed_document(page))
+        } else {
+            // The embedder paints what the scripts built so far (painting
+            // flushes style and layout); requests made by the scripts stay
+            // on the page for the final settle.
+            page.script.pending_scripts = Some(queue);
+            None
+        }
+    }
+
+    fn run_load_time_script(host: &mut ScriptHost, env: &mut EngineEnv<'_>, script: ScriptSource) {
+        let name = script.url.as_ref().map(|u| u.to_string()).unwrap_or_else(|| format!("{}#inline", env.page.url));
+        let debug = std::env::var_os("RH_DEBUG_SCRIPTS").is_some();
+        if debug {
+            eprintln!("[script] start {name} ({} bytes)", script.source.len());
+        }
+        let t = std::time::Instant::now();
+        let async_document = (script.is_async && script.url.is_some()).then(|| env.page.doc.weak_identity());
+        if async_document.is_some() {
+            host.set_running_async_script(true);
+        }
+        if script.is_module && async_document.is_some() {
+            host.mark_script_ran(script.node);
+            host.set_current_script(None);
+        } else {
+            host.set_current_script(Some(script.node));
+        }
+        // Content Security Policy (script-src-elem) for parser-inserted
+        // scripts: a blocked external script fails, a blocked inline one
+        // does not run.
+        let mut script = script;
+        if !script.failed && script.node != Document::ROOT && host.csp_blocks_script(env, script.node, script.url.as_ref(), &script.source) {
+            if script.url.is_some() {
+                script.failed = true;
+            } else {
+                script.source.clear();
+            }
+        }
+        if !script.failed {
+            if script.node != Document::ROOT {
+                host.note_script_nonce(&name, script.node, &env.page.doc);
+            }
+            let _ = host.run_script(env, &script.source, &name, script.is_module);
+        }
+        host.set_current_script(None);
+        host.run_jobs(env);
+        if async_document.is_some() {
+            host.set_running_async_script(false);
+        }
+        // An external script fires its load/error event once its result
+        // and the microtask checkpoint have run.
+        if script.url.is_some() && script.node != Document::ROOT
+            && async_document.is_none_or(|doc| doc.is_for(&env.page.doc))
+        {
+            let event_type = if script.failed { "error" } else { "load" };
+            host.realm().begin_task();
+            host.dispatch_event(env, script.node, event_type, EventInit::simple(false, false));
+            host.run_jobs(env);
+        }
+        if debug {
+            eprintln!("[script] done  {name} in {:?}", t.elapsed());
+        }
+    }
+
+    fn tick_async_scripts(&self, page: &mut Page) -> ScriptOutcome {
+        if page.script.pending_scripts.is_some() || page.script.host.is_none() {
+            return ScriptOutcome::default();
+        }
+        let Some(loads) = page.script.async_scripts.as_mut() else { return ScriptOutcome::default() };
+        let now = self.start.elapsed().as_secs_f64() * 1000.0;
+        loads.poll(&self.loader, &page.url, now);
+        let Some(script) = loads.ready.pop_front() else { return ScriptOutcome::default() };
+        let mut host = page.script.host.take().expect("checked above");
+        Self::run_load_time_script(&mut host, &mut EngineEnv { engine: self, page }, script);
+        host.realm().set_deadline(None);
+        page.script.host = Some(host);
+        if page.script.async_scripts.as_deref().is_some_and(AsyncScriptLoads::is_empty) {
+            page.script.async_scripts = None;
+        }
+        self.settle(page, false)
+    }
+
+    /// Complete a document that did not need a load-time script queue.
+    /// A realm created by an early console evaluation still receives its
+    /// real ready/load events once; a later realm starts already complete.
+    pub(crate) fn complete_document_without_scripts(&self, page: &mut Page) -> ScriptOutcome {
+        if page.script.load_complete || page.script.waiting_for_load { return ScriptOutcome::default(); }
+        if let Some(mut host) = page.script.host.take() {
+            host.document_parsed(&mut EngineEnv { engine: self, page });
+            page.script.host = Some(host);
+        }
+        self.finish_parsed_document(page)
+    }
+
+    /// Initial parser work (including its script and microtask checkpoints)
+    /// and dynamic DOM insertion only enqueue candidates. Focus is applied
+    /// after a layout opportunity, once per top-level document.
+    fn flush_document_autofocus(&self, page: &mut Page) -> ScriptOutcome {
+        let mut out = ScriptOutcome::default();
+        if page.frame_depth != 0 || !page.doc.has_autofocus_candidates() {
+            return out;
+        }
+        if page.script.pending_navigation.is_some() {
+            return out;
+        }
+        let fragment = page.location_url().fragment;
+        if page.state.focused.is_some() || fragment.as_deref().is_some_and(|fragment| {
+            page.anchor_node(&rabbithole_net::percent_decode(fragment)).is_some()
+        }) {
+            page.doc.stop_document_autofocus();
+            return out;
+        }
+
+        self.flush_style(page);
+        if page.incr.dirty() {
+            self.relayout_only(page);
+            out.relayout = true;
+        }
+        let candidates = page.doc.take_autofocus_candidates();
+        if let Some(target) = candidates.into_iter().find_map(|node| page.document_autofocus_target(node)) {
+            // Focus listeners can open dialogs, insert further candidates or
+            // navigate. Consume document autofocus before firing them.
+            page.doc.stop_document_autofocus();
+            out.merge(self.focus_element(page, Some(target)));
+        }
+        out
+    }
+
+    fn finish_parsed_document(&self, page: &mut Page) -> ScriptOutcome {
+        // The initial layout discovered parser-inserted frames. Include
+        // children added or removed by scripts and DOMContentLoaded listeners.
+        page.frames.advance_parser_lazy_frames(None);
+        self.sync_frames(page);
+        let mut out = self.flush_document_autofocus(page);
+        // Prefetched images are already available, but their listeners
+        // must run before the window and owning iframe report completion.
+        out.merge(self.fire_image_events(page, true));
+        // Images inserted by scripts (or DOMContentLoaded listeners) start
+        // their requests once styled: they delay the load event too. (Frame
+        // documents are styled by their owner, which knows their visibility
+        // for lazy loading.)
+        if page.frame_depth == 0 {
+            self.restyle(page);
+        }
+        if page.has_load_delaying_resource() {
+            page.script.waiting_for_load = true;
+            out.merge(self.settle(page, false));
+        } else {
+            out.merge(self.finish_window_load(page));
+        }
+        out
+    }
+
+    fn finish_window_load(&self, page: &mut Page) -> ScriptOutcome {
+        page.script.load_complete = true;
+        page.cosmetic_rescan = true;
+        let Some(mut host) = page.script.host.take() else {
+            page.resources.background = true;
+            return ScriptOutcome::default();
+        };
+        {
+            let mut env = EngineEnv { engine: self, page };
+            host.document_loaded(&mut env);
+            host.run_jobs(&mut env);
+        }
+        page.script.host = Some(host);
+        let out = self.settle(page, false);
+        // From now on stylesheets and fonts load in the background (as
+        // browsers, resources requested before `load` delay it).
+        page.resources.background = page.script.load_complete;
+        out
+    }
+
+    /// Run due timers, rAF callbacks and microtasks. Call from the UI loop;
+    /// `Page::next_script_due` says when the next call is needed.
+    pub fn tick(&self, page: &mut Page) -> ScriptOutcome {
+        self.tick_tasks(page, None).1
+    }
+
+    /// HTML "update the rendering" before painting a frame: the Resize /
+    /// Intersection observer steps run against the current layout (when
+    /// observers are active and something changed), and what their
+    /// callbacks change is restyled, so the painted frame never shows the
+    /// state before them. Embedders call this right before painting.
+    pub fn update_rendering(&self, page: &mut Page) -> ScriptOutcome {
+        let mut out = ScriptOutcome::default();
+        if page.autofocus_due() {
+            out.merge(self.flush_document_autofocus(page));
+        }
+        let Some(mut host) = page.script.host.take() else {
+            return out;
+        };
+        let now = self.start.elapsed().as_secs_f64() * 1000.0;
+        let ran = {
+            let mut env = EngineEnv { engine: self, page };
+            let ran = host.update_rendering(&mut env, now);
+            host.realm().set_deadline(None);
+            ran
+        };
+        page.script.host = Some(host);
+        if ran {
+            out.merge(self.settle(page, false));
+        }
+        out
+    }
+
+    fn flush_focus_fixup(&self, page: &mut Page) -> ScriptOutcome {
+        if page.script.focus_fixup_pending.is_none() {
+            return ScriptOutcome::default();
+        }
+        // A later script or microtask may have moved focus or made the
+        // element visible again since the synchronous style update.
+        self.flush_style(page);
+        if let Some(node) = page.script.focus_fixup_pending.take() {
+            if page.state.focused == Some(node) && page.doc.is_connected(node) && !page.focus_target_is_rendered(node) {
+                return self.focus_element(page, None);
+            }
+        }
+        ScriptOutcome::default()
+    }
+
+    /// Resource Timing: hand finished subresource fetches to the top-level
+    /// page (frames' fetches included; one lock when nothing finished).
+    fn deliver_resource_timings(&self, page: &mut Page) {
+        if page.frame_depth != 0 {
+            return;
+        }
+        let events = {
+            let mut queue = self.loader.resource_timings.lock().unwrap();
+            if queue.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *queue)
+        };
+        let Some(mut host) = page.script.host.take() else { return };
+        let ms = |at: std::time::Instant| at.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
+        let records: Vec<_> = events.into_iter().map(|e| rabbithole_script::ResourceTiming {
+            name: e.request_url.to_string(),
+            url: e.url.to_string(),
+            initiator_type: match e.dest {
+                rabbithole_net::Destination::Image => "img",
+                rabbithole_net::Destination::Style => "link",
+                rabbithole_net::Destination::Script => "script",
+                rabbithole_net::Destination::Font => "css",
+                rabbithole_net::Destination::IFrame => "iframe",
+                rabbithole_net::Destination::Frame => "frame",
+                rabbithole_net::Destination::Audio => "audio",
+                rabbithole_net::Destination::Video => "video",
+                _ => "other",
+            },
+            start_ms: ms(e.started),
+            response_ms: ms(e.response_at),
+            status: e.status,
+            response_type: e.response_type,
+            redirected: e.redirected,
+            cross_origin_redirect: e.cross_origin_redirect,
+            content_type: e.content_type,
+            content_encoding: e.content_encoding,
+            content_length: e.content_length,
+            timing_allow_origin: e.timing_allow_origin,
+        }).collect();
+        {
+            let mut env = EngineEnv { engine: self, page };
+            host.deliver_resource_timings(&mut env, &records);
+        }
+        page.script.host = Some(host);
+    }
+
+    fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
+        self.deliver_resource_timings(page);
+        // Images first: install finished background loads, fire their
+        // events and advance animations.
+        let install_start = std::time::Instant::now();
+        let mut images_changed = self.poll_images(page);
+        let installed = images_changed;
+        // Stylesheets and web fonts that arrived (or font block periods
+        // that ended).
+        if self.poll_resources(page) {
+            images_changed = true;
+        }
+        let mut img_out = ScriptOutcome::default();
+        if images_changed {
+            self.relayout_only(page);
+            self.shrink_oversized_images(page);
+        }
+        if installed {
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::IMAGE_INSTALLS.fetch_add(1, Relaxed);
+            crate::IMAGE_INSTALL_US.fetch_add(install_start.elapsed().as_micros() as u64, Relaxed);
+        }
+        // Events queued by fetches finished now, or by sources installed
+        // straight from the cache during an earlier restyle.
+        if images_changed || !page.image_state.events.is_empty() {
+            img_out = self.fire_image_events(page, false);
+        }
+        if self.advance_animations(page) {
+            page.invalidate_video_foreground();
+            images_changed = true;
+        }
+        // CSS transitions / animations, then their events (before
+        // animation frame callbacks, as in "update the rendering").
+        if self.advance_css_animations(page) {
+            images_changed = true;
+        }
+        let anim_out = self.dispatch_animation_events(page);
+        let scroll_anim_out = self.advance_scroll_animations(page);
+        let link_out = self.fire_link_events(page);
+        let scrollend_document = std::mem::take(&mut page.script.scrollend_event_pending).then(|| page.doc.weak_identity());
+        let mut scroll_out = if std::mem::take(&mut page.script.scroll_event_pending) {
+            self.dispatch_window_event(page, "scroll")
+        } else {
+            ScriptOutcome::default()
+        };
+        if scrollend_document.is_some_and(|document| document.is_for(&page.doc)) {
+            scroll_out.merge(self.dispatch_event(page, Document::ROOT, "scrollend", plain_init(false)));
+        }
+        let mut out = self.flush_focus_fixup(page);
+        let (result, script_out) = if let Some(deadline) = console_deadline {
+            let now = self.start.elapsed().as_secs_f64() * 1000.0;
+            let result = if page.script.host.is_some() {
+                self.with_console_host(page, |host, env| host.pump_console_tasks(env, now, deadline))
+            } else { Ok(()) };
+            (result, self.settle(page, false))
+        } else { (Ok(()), self.tick_scripts(page)) };
+        out.merge(script_out);
+        // Script animations updated by this frame.
+        if page.anim.script.is_some() && self.sync_script_animations(page) {
+            images_changed = true;
+        }
+        out.merge(link_out);
+        out.merge(scroll_out);
+        out.merge(anim_out);
+        out.merge(scroll_anim_out);
+        if console_deadline.is_none_or(|deadline| std::time::Instant::now() < deadline) {
+            if page.script.async_scripts.is_some() {
+                out.merge(self.tick_async_scripts(page));
+            }
+            let frames_out = self.tick_frames(page);
+            out.merge(frames_out);
+            if out.navigation.is_none() && page.autofocus_due() {
+                out.merge(self.flush_document_autofocus(page));
+            }
+            if page.script.waiting_for_load && !page.has_load_delaying_resource() {
+                page.script.waiting_for_load = false;
+                out.merge(self.finish_window_load(page));
+                page.script.frame_load_pending = page.frame_depth > 0;
+            }
+        }
+        out.relayout |= images_changed || img_out.relayout;
+        if out.navigation.is_none() {
+            out.navigation = img_out.navigation;
+        }
+        out.new_windows.extend(img_out.new_windows);
+        out.dialogs.extend(img_out.dialogs);
+        if out.scroll_to.is_none() {
+            out.scroll_to = img_out.scroll_to;
+        }
+        (result, out)
+    }
+
+    /// Idle time until `deadline` (nothing due before it): garbage
+    /// collector work for the page's realm and its frames'. Returns
+    /// whether collector work remains.
+    pub fn idle_gc(&self, page: &mut Page, deadline: std::time::Instant) -> bool {
+        let mut more = false;
+        if let Some(h) = page.script.host.as_mut() {
+            more |= h.gc_idle(deadline);
+        }
+        for c in page.frames.children.iter_mut() {
+            if let Some(child) = c.page.as_mut() {
+                more |= self.idle_gc(child, deadline);
+            }
+        }
+        more
+    }
+
+    /// Ask for one full idle-time collection in the page's realm and its
+    /// frames' (carried out by later `idle_gc` calls).
+    pub fn request_idle_gc(&self, page: &mut Page) {
+        if let Some(h) = page.script.host.as_mut() {
+            h.request_idle_gc();
+        }
+        for c in page.frames.children.iter_mut() {
+            if let Some(child) = c.page.as_mut() {
+                self.request_idle_gc(child);
+            }
+        }
+    }
+
+    fn tick_scripts(&self, page: &mut Page) -> ScriptOutcome {
+        let started = std::time::Instant::now();
+        let now = started.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
+        if page.script.hog.deferred_until().is_some_and(|until| now < until) {
+            return ScriptOutcome::default();
+        }
+        let Some(mut host) = page.script.host.take() else {
+            return ScriptOutcome::default();
+        };
+        let is_frame = page.frame_depth > 0;
+        let aborts = if is_frame { host.watchdog_abort_count() } else { 0 };
+        let saved_budget = page.script.hog.task_budget().and_then(|budget| {
+            let realm = host.realm();
+            let previous = realm.task_budget?;
+            realm.set_task_budget(Some(previous.min(budget)));
+            Some(previous)
+        });
+        {
+            let mut env = EngineEnv { engine: self, page };
+            // run_timers gives every callback its own watchdog budget and
+            // yields after a time slice (timers still due run next tick).
+            if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
+                eprintln!("[tick] run_timers start");
+            }
+            let ran = host.run_timers(&mut env, now);
+            if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
+                eprintln!("[tick] run_timers done (ran={ran})");
+            }
+            if ran {
+                host.run_jobs(&mut env);
+            }
+            host.realm().set_deadline(None);
+        }
+        if let Some(previous) = saved_budget {
+            host.realm().set_task_budget(Some(previous));
+        }
+        if is_frame {
+            let finished = std::time::Instant::now();
+            let aborted = host.watchdog_abort_count() > aborts;
+            let now_ms = finished.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
+            page.script.hog.record(finished.saturating_duration_since(started), aborted, now_ms);
+        }
+        page.script.host = Some(host);
+        self.settle(page, false)
+    }
+
+    /// Queue `load` / `error` events for `<link>` elements whose resource
+    /// finished (stylesheets: once fetched into the cache by the last
+    /// style flush; `modulepreload` / `preload` / `prefetch`: right away).
+    /// Loaders such as Vite's preload helper await a stylesheet link's
+    /// `load` before importing the module that needs it.
+    ///
+    /// The flush that sees the `<link>` change can be a forced one inside a
+    /// script (`offsetHeight` after the insertion), while the script host
+    /// is out of the page: the events are still queued then, and fired
+    /// when the script returns. Later flushes do not look again.
+    pub(crate) fn queue_link_events(&self, page: &mut Page) {
+        const REFUSED_STYLE: &str = "\u{0}refused";
+        if !self.scripting {
+            return;
+        }
+        let mut roots = vec![Document::ROOT];
+        roots.extend(page.doc.connected_shadow_roots());
+        let mut found: Vec<(NodeId, String, bool)> = Vec::new();
+        for root in roots {
+            for n in page.doc.descendants(root) {
+                let Some(el) = page.doc.element(n) else { continue };
+                if el.tag != "link" {
+                    continue;
+                }
+                let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
+                let sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");
+                let preload = rel.split_ascii_whitespace().any(|r| matches!(r, "modulepreload" | "preload" | "prefetch"));
+                if !(sheet || preload) || el.attr("disabled").is_some() {
+                    continue;
+                }
+                let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
+                let Some(url) = page.base_url.join(href) else { continue };
+                let key = url.without_fragment().to_string();
+                if page.script.link_loads.get(&n) == Some(&key) {
+                    continue;
+                }
+                found.push((n, key, sheet));
+            }
+        }
+        // A `<style>` element refused by Content Security Policy fires
+        // `error` once.
+        if !page.doc.blocked_sheets.is_empty() {
+            let refused: Vec<NodeId> = page.doc.blocked_sheets.iter().copied().filter(|&n| page.doc.is_element(n, "style") && page.script.link_loads.get(&n).is_none_or(|k| k != REFUSED_STYLE)).collect();
+            for n in refused {
+                page.script.link_loads.insert(n, REFUSED_STYLE.to_string());
+                page.script.link_events.push((n, "error"));
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let caches = self.loader.caches.lock().unwrap();
+        for (n, key, sheet) in found {
+            let ev = if sheet && self.loader.load_stylesheets {
+                if !page.doc.blocked_sheets.is_empty() && page.doc.blocked_sheets.contains(&n) {
+                    // Refused by Content Security Policy or integrity.
+                    "error"
+                } else if !caches.css.contains_key(&key) {
+                    // Not fetched (yet): the next flush that collects it fires.
+                    continue;
+                } else if caches.css_failed.contains(&key) {
+                    "error"
+                } else {
+                    "load"
+                }
+            } else {
+                "load"
+            };
+            page.script.link_loads.insert(n, key);
+            page.script.link_events.push((n, ev));
+        }
+    }
+
+    /// Fire the queued `<link>` `load` / `error` events.
+    fn fire_link_events(&self, page: &mut Page) -> ScriptOutcome {
+        // Content Security Policy violations of styles first: the report
+        // task was queued before the error.
+        if !page.csp_style_violations.is_empty() && page.script.host.is_some() {
+            for (n, effective, url, source) in std::mem::take(&mut page.csp_style_violations) {
+                let Some(mut host) = page.script.host.take() else { break };
+                {
+                    let mut env = EngineEnv { engine: self, page };
+                    host.csp_report_style(&mut env, n, effective, url.as_ref(), &source);
+                    host.run_jobs(&mut env);
+                }
+                page.script.host = Some(host);
+            }
+        }
+        let events = std::mem::take(&mut page.script.link_events);
+        let mut out = ScriptOutcome::default();
+        for (n, ev) in events {
+            if !page.doc.is_connected(n) {
+                continue;
+            }
+            let o = self.dispatch_event(page, n, ev, EventInit { bubbles: false, cancelable: false, detail: None });
+            out.merge(o);
+        }
+        out
+    }
+
+    /// Dispatch a DOM event to scripts. Returns whether the default action
+    /// was prevented (plus any relayout/navigation side effects).
+    pub fn dispatch_event(&self, page: &mut Page, target: NodeId, event_type: &str, init: EventInit) -> ScriptOutcome {
+        let Some(mut host) = page.script.host.take() else {
+            return ScriptOutcome::default();
+        };
+        if event_type == "scroll" {
+            // A scroll container moved: observers rooted in it (or whose
+            // targets it holds) must be checked again.
+            host.invalidate_rendering();
+        }
+        // Script dispatch checks the complete path, including inline and IDL
+        // handlers. Registered-listener counts alone cannot skip this event.
+        let result: DispatchResult = {
+            let mut env = EngineEnv { engine: self, page };
+            host.realm().begin_task();
+            let r = host.dispatch_event(&mut env, target, event_type, init);
+            host.run_jobs(&mut env);
+            host.realm().set_deadline(None);
+            r
+        };
+        page.script.host = Some(host);
+        let mut out = self.settle(page, result.default_prevented);
+        out.default_prevented = result.default_prevented;
+        out
+    }
+
+    /// Run form validation, events and navigation for an actual user activation.
+    pub fn submit_form_from_user(&self, page: &mut Page, form: NodeId, submitter: Option<NodeId>) -> ScriptOutcome {
+        let cancelled = if let Some(mut host) = page.script.host.take() {
+            let cancelled = {
+                let mut env = EngineEnv { engine: self, page };
+                host.realm().begin_task();
+                let cancelled = host.submit_form_from_user(&mut env, form, submitter);
+                host.run_jobs(&mut env);
+                host.realm().set_deadline(None);
+                cancelled
+            };
+            page.script.host = Some(host);
+            cancelled
+        } else {
+            let doc = &page.doc;
+            let no_validate = doc.attr(form, "novalidate").is_some()
+                || submitter.is_some_and(|node| doc.attr(node, "formnovalidate").is_some());
+            if no_validate || !doc.form_controls(form).any(|node| rabbithole_css::selector::control_is_invalid(doc, node)) {
+                if doc.submission_uses_dialog(form, submitter) {
+                    if let Some(dialog) = doc.submission_dialog(form) {
+                        page.doc.top_layer.retain(|&node| node != dialog);
+                        page.doc.set_attr(dialog, "open", None);
+                        page.script.dom_dirty = true;
+                    }
+                } else {
+                    EngineEnv { engine: self, page }.submit_form(form, submitter);
+                }
+            }
+            false
+        };
+        self.settle(page, cancelled)
+    }
+
+    pub(crate) fn close_request(&self, page: &mut Page, dialog: Option<NodeId>, after: u64) -> Option<ScriptOutcome> {
+        let mut host = page.script.host.take()?;
+        let handled = {
+            let mut env = EngineEnv { engine: self, page };
+            host.realm().begin_task();
+            let handled = host.close_request(&mut env, dialog, after);
+            host.run_jobs(&mut env);
+            host.realm().set_deadline(None);
+            handled
+        };
+        page.script.host = Some(host);
+        handled.then(|| self.settle(page, false))
+    }
+
+    /// Navigate an existing document to a fragment without replacing DOM,
+    /// realm, child contexts or service-worker client. The embedder chooses
+    /// history push/traversal; this method refuses a different resource URL.
+    ///
+    /// The document's current URL is the one scripts moved it to
+    /// (`pushState`, fragment navigations) when they did. A traversal
+    /// (back/forward between entries of this document) may also return to
+    /// an entry `pushState` created with another path.
+    pub fn navigate_fragment(&self, page: &mut Page, url: Url, push: bool, traversal: bool) -> Option<ScriptOutcome> {
+        let current = page.location_url();
+        if !traversal && current.without_fragment() != url.without_fragment() { return None; }
+        if traversal && current.origin() != url.origin() { return None; }
+        let old = current.to_string();
+        if self.scripting {
+            self.ensure_script_host(page);
+            if page.script.host.is_none() { return None; }
+        }
+        // The loaded resource keeps its URL (base URL, reloads) unless only
+        // the fragment changed.
+        if page.url.without_fragment() == url.without_fragment() {
+            page.url = url.clone();
+        }
+        if self.scripting {
+            if let Some(mut host) = page.script.host.take() {
+                {
+                    let mut env = EngineEnv { engine: self, page };
+                    host.realm().begin_task();
+                    host.navigate_fragment(&mut env, &old, &url.to_string(), push, traversal);
+                    host.realm().set_deadline(None);
+                }
+                page.script.host = Some(host);
+            }
+        }
+        self.sync_frames(page);
+        if let Some(y) = page.fragment_scroll(url.fragment.as_deref().unwrap_or("")) {
+            self.set_instant_page_scroll(page, 0.0, y);
+        }
+        Some(ScriptOutcome::default())
+    }
+
+    /// Queue the viewport events for a scroll that starts and finishes in
+    /// this operation. The embedder's scroll-position updates also use
+    /// `set_page_scroll` directly when a gesture is still in progress.
+    fn set_instant_page_scroll(&self, page: &mut Page, x: f32, y: f32) {
+        if page.page_scroll == (x, y) {
+            return;
+        }
+        page.script.scroll_event_pending = true;
+        page.script.scrollend_event_pending = true;
+        self.set_page_scroll(page, x, y);
+    }
+
+    /// Dispatch a window-level event (`resize`, `scroll`, `hashchange`, ...).
+    pub fn dispatch_window_event(&self, page: &mut Page, event_type: &str) -> ScriptOutcome {
+        let Some(mut host) = page.script.host.take() else {
+            return ScriptOutcome::default();
+        };
+        {
+            let mut env = EngineEnv { engine: self, page };
+            host.realm().begin_task();
+            host.dispatch_window_event(&mut env, event_type);
+            host.run_jobs(&mut env);
+            host.realm().set_deadline(None);
+        }
+        page.script.host = Some(host);
+        self.settle(page, false)
+    }
+
+    fn with_console_host<T>(&self, page: &mut Page, f: impl FnOnce(&mut ScriptHost, &mut dyn rabbithole_script::HostEnv) -> Result<T, String>) -> Result<T, String> {
+        if page.script.console_busy { return Err("Console evaluation cannot reenter this page".into()); }
+        self.ensure_script_host(page);
+        let Some(mut host) = page.script.host.take() else { return Err("Console script realm is unavailable or running".into()) };
+        page.script.console_busy = true;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut env = EngineEnv { engine: self, page };
+            f(&mut host, &mut env)
+        }));
+        page.script.host = Some(host);
+        page.script.console_busy = false;
+        match result {
+            Ok(result) => result,
+            Err(_) => Err("Internal error while evaluating console JavaScript".into()),
+        }
+    }
+
+    /// Start a rooted observation belonging to this page's live document.
+    pub fn start_console_evaluation(&self, page: &mut Page, source: &str, deadline: std::time::Instant) -> (Result<rabbithole_script::ConsoleEvaluation, String>, ScriptOutcome) {
+        let wall = rabbithole_script::ConsoleDeadline::new(deadline);
+        let mut result = self.with_console_host(page, |host, env| host.start_console_evaluation(env, source, deadline));
+        let outcome = self.settle(page, false);
+        if let Ok(evaluation) = &result {
+            if !page.script.host.as_ref().is_some_and(|host| host.console_evaluation_is_current(evaluation, &page.doc)) {
+                result = Err("Console evaluation document was replaced".into());
+            }
+        }
+        if wall.expired() { result = Err("Console evaluation deadline expired".into()); }
+        (result, outcome)
+    }
+
+    pub fn poll_console_evaluation(&self, page: &mut Page, evaluation: &rabbithole_script::ConsoleEvaluation, deadline: std::time::Instant) -> (Result<rabbithole_script::ConsolePoll, String>, ScriptOutcome) {
+        let wall = rabbithole_script::ConsoleDeadline::new(deadline);
+        let mut result = self.with_console_host(page, |host, env| host.poll_console_evaluation(env, evaluation, deadline));
+        let outcome = self.settle(page, false);
+        if !page.script.host.as_ref().is_some_and(|host| host.console_evaluation_is_current(evaluation, &page.doc)) {
+            result = Err("Console evaluation document was replaced".into());
+        }
+        if wall.expired() { result = Err("Console evaluation deadline expired".into()); }
+        (result, outcome)
+    }
+
+    /// Advance the page as the UI loop does ([`Engine::tick`]) for an
+    /// observer that waits for the page (an agent's `wait`). The deadline
+    /// only decides whether page work starts: callbacks that start keep
+    /// their own watchdog budget, since stopping page code at an observer's
+    /// deadline would break the page with an uncatchable error in the
+    /// middle of its work. Console evaluations use
+    /// [`Engine::pump_console_tasks`], which bounds the work they start.
+    pub fn observe_page_tasks(&self, page: &mut Page, deadline: std::time::Instant) -> (Result<(), String>, ScriptOutcome) {
+        if std::time::Instant::now() >= deadline { return (Err("Observation deadline expired".into()), ScriptOutcome::default()); }
+        (Ok(()), self.tick(page))
+    }
+
+    /// Advance ready jobs, timers and network responses, with no quiet-period wait.
+    pub fn pump_console_tasks(&self, page: &mut Page, deadline: std::time::Instant) -> (Result<(), String>, ScriptOutcome) {
+        let wall = rabbithole_script::ConsoleDeadline::new(deadline);
+        if wall.expired() { return (Err("Console evaluation deadline expired".into()), ScriptOutcome::default()); }
+        let (mut result, outcome) = self.tick_tasks(page, Some(deadline));
+        if wall.expired() { result = Err("Console evaluation deadline expired".into()); }
+        (result, outcome)
+    }
+
+    /// Evaluate JavaScript in the page (devtools console / CLI).
+    pub fn eval_in_page(&self, page: &mut Page, src: &str) -> String {
+        self.eval_with_outcome(page, src).0
+    }
+
+    /// Deliver a real cross-tab message after checking the receiver's live
+    /// origin again. The sender origin was captured by the context owner.
+    pub fn deliver_window_message(&self, page: &mut Page, message: &rabbithole_script::WindowMessage) -> ScriptOutcome {
+        if !self.scripting || page.frame_depth != 0 { return ScriptOutcome::default(); }
+        let Some(context) = &self.window_context else { return ScriptOutcome::default() };
+        let Some(target) = context.host.info(context.id).filter(|info| !info.closed) else { return ScriptOutcome::default() };
+        if message.target_origin_key.as_ref().map(|key| key.is_empty() || key != &target.origin_key).unwrap_or(false) { return ScriptOutcome::default(); }
+        self.ensure_script_host(page);
+        let Some(mut host) = page.script.host.take() else { return ScriptOutcome::default() };
+        {
+            let mut env = EngineEnv { engine: self, page };
+            host.deliver_window_message(&mut env, message);
+            host.run_jobs(&mut env);
+        }
+        page.script.host = Some(host);
+        self.settle(page, false)
+    }
+
+    /// Evaluate JavaScript in the page and report its side effects
+    /// (navigation, relayout, ...), e.g. for `javascript:` links.
+    pub fn eval_with_outcome(&self, page: &mut Page, src: &str) -> (String, ScriptOutcome) {
+        let Some(mut host) = page.script.host.take() else {
+            // No scripts ran: create a host on demand.
+            let h = self.new_script_host(page);
+            page.script.host = Some(h);
+            return self.eval_with_outcome(page, src);
+        };
+        let out = {
+            let mut env = EngineEnv { engine: self, page };
+            host.realm().set_deadline(Some(std::time::Instant::now() + std::time::Duration::from_secs(10)));
+            let s = host.eval_for_console(&mut env, src);
+            host.run_jobs(&mut env);
+            host.realm().set_deadline(None);
+            s
+        };
+        page.script.host = Some(host);
+        let outcome = self.settle(page, false);
+        (out, outcome)
+    }
+
+    /// After script activity: restyle if the DOM changed and collect
+    /// side effects.
+    pub(crate) fn settle(&self, page: &mut Page, default_prevented: bool) -> ScriptOutcome {
+        let mut out = ScriptOutcome { default_prevented, ..Default::default() };
+        if page.frame_depth != 0 || !page.frames.children.is_empty() {
+            self.sync_page_focus(page);
+        }
+        let host_dirty = page.script.host.as_mut().map(|h| h.take_dirty()).unwrap_or(false);
+        if page.script.dom_dirty || host_dirty {
+            page.script.dom_dirty = false;
+            let t = std::time::Instant::now();
+            if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
+                eprintln!("[settle-engine] restyle start");
+            }
+            self.restyle(page);
+            if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
+                eprintln!("[settle-engine] restyle done in {:?}", t.elapsed());
+            }
+            out.relayout = true;
+        } else if page.incr.dirty() {
+            // Layout was flushed for a script query; finish the display list.
+            self.relayout_only(page);
+            out.relayout = true;
+        }
+        if !page.frames.children.is_empty() && self.sync_dirty_frames(page) {
+            out.relayout = true;
+        }
+        // A canvas drew something to show.
+        if std::mem::take(&mut page.incr.canvas_drawn) {
+            out.relayout = true;
+        }
+        if self.sync_selection(page) {
+            out.relayout = true;
+        }
+        out.navigation = page.script.pending_navigation.take();
+        if out.navigation.is_none() {
+            out.navigation = page.take_mutated_meta_refresh(self.scripting, false);
+        } else {
+            page.script.meta_refresh_dirty = false;
+        }
+        out.new_windows = std::mem::take(&mut page.script.new_windows);
+        out.dialogs = std::mem::take(&mut page.script.dialogs);
+        out.scroll_to = page.requested_scroll.take();
+        if let Ok(mut ls) = self.local_storage.lock() {
+            let _ = ls.save();
+        }
+        out
+    }
+}
+
+impl Page {
+    fn has_load_delaying_resource(&self) -> bool {
+        self.script.async_scripts.is_some() || self.has_load_delaying_frame() || self.has_load_delaying_image()
+    }
+
+    /// The document's current URL: where scripts moved it (`pushState`,
+    /// fragment navigations), else the URL it was loaded from.
+    pub fn location_url(&self) -> Url {
+        self.script.host.as_ref().and_then(|h| h.location_override()).and_then(|u| Url::parse(&u)).unwrap_or_else(|| self.url.clone())
+    }
+
+    /// Same-document URL changes and `history` traversals the page's
+    /// scripts made since the last call (for the embedder's address bar
+    /// and session history).
+    pub fn take_session_changes(&mut self) -> Vec<rabbithole_script::SessionChange> {
+        self.script.host.as_mut().map(|h| h.take_session_changes()).unwrap_or_default()
+    }
+
+    fn autofocus_due(&self) -> bool {
+        self.frame_depth == 0 && (self.script.load_complete || self.script.waiting_for_load)
+            && self.script.pending_navigation.is_none() && self.doc.has_autofocus_candidates()
+    }
+
+    /// Earliest time (engine ms) a timer or animation frame is due.
+    pub fn next_script_due(&self) -> Option<f64> {
+        let scripts = self.script.host.as_ref().and_then(|h| h.next_due()).map(|due| {
+            self.script.hog.deferred_until().map_or(due, |until| due.max(until))
+        });
+        let mut due = match (scripts, self.image_due()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(a) = self.anim.next_due() {
+            due = Some(due.map(|d| d.min(a)).unwrap_or(a));
+        }
+        if let Some(r) = self.resources.due() {
+            due = Some(due.map(|d| d.min(r)).unwrap_or(r));
+        }
+        if !self.scroll_animations.is_empty() {
+            due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
+        }
+        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) || self.script.scroll_event_pending || self.script.scrollend_event_pending
+            || self.script.focus_fixup_pending.is_some() || self.autofocus_due() {
+            due = Some(0.0);
+        }
+        if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {
+            due = Some(due.map_or(async_due, |d| d.min(async_due)));
+        }
+        let frames = if crate::frames::mail_pending() { Some(0.0) } else { self.frames_next_due() };
+        if let Some(f) = frames {
+            due = Some(due.map(|d| d.min(f)).unwrap_or(f));
+        }
+        due
+    }
+
+    /// Does the page have any script listeners at all (hover/click
+    /// dispatch can be skipped otherwise)?
+    pub fn has_script_listeners(&self, node: NodeId) -> bool {
+        self.script.host.as_ref().map(|h| h.element_has_any_listener(node)).unwrap_or(false)
+    }
+
+    /// Console messages (level, text) produced so far; cleared on read.
+    pub fn take_console(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.script.console)
+    }
+
+    pub fn has_scripts(&self) -> bool {
+        self.script.host.is_some()
+    }
+}
+
+/// Build a mouse event init for a click at document coordinates.
+pub fn mouse_init(x: f32, y: f32, button: u8, ctrl: bool, shift: bool, alt: bool, meta: bool) -> EventInit {
+    EventInit {
+        bubbles: true,
+        cancelable: true,
+        detail: Some(EventDetail::Mouse { x, y, button, ctrl, shift, alt, meta }),
+    }
+}
+
+/// Build a keyboard event init.
+/// Whether an uncanceled `keydown` of `key` is followed by `keypress`
+/// (keys that produce a character, and Enter), as browsers do.
+pub fn key_fires_keypress(key: &str, ctrl: bool, meta: bool) -> bool {
+    !ctrl && !meta && (key.chars().count() == 1 || key == "Enter")
+}
+
+pub fn key_init(key: &str, code: &str, ctrl: bool, shift: bool, alt: bool, meta: bool, repeat: bool) -> EventInit {
+    EventInit {
+        bubbles: true,
+        cancelable: true,
+        detail: Some(EventDetail::Key { key: key.to_string(), code: code.to_string(), ctrl, shift, alt, meta, repeat }),
+    }
+}
+
+/// Build an input event init.
+pub fn input_init(data: Option<&str>) -> EventInit {
+    input_event_init("insertText", data, false)
+}
+
+/// Build a text-editing event. `beforeinput` is cancelable; the matching
+/// `input` describes the same operation after its default mutation.
+pub fn input_event_init(input_type: &str, data: Option<&str>, cancelable: bool) -> EventInit {
+    EventInit { bubbles: true, cancelable, detail: Some(EventDetail::Input { data: data.map(str::to_string), input_type: input_type.to_string(), is_composing: false, target_range: None }) }
+}
+
+/// Plain bubbling event init (change, submit, ...).
+pub fn plain_init(cancelable: bool) -> EventInit {
+    EventInit { bubbles: true, cancelable, detail: None }
+}
+
+#[allow(dead_code)]
+fn _unused(_: &RefCell<()>) {}

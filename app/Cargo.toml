@@ -1,0 +1,47 @@
+[package]
+name = "rabbithole"
+description = "RabbitHole Browser: a web browser written from scratch, no Chromium/WebKit/Gecko"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "rabbithole"
+path = "src/main.rs"
+
+[[test]]
+name = "jit_cli"
+path = "tests/jit_cli.rs"
+required-features = ["jit"]
+
+[features]
+# The baseline JavaScript compiler is enabled by default on supported targets.
+default = ["jit"]
+jit = ["rabbithole-js/jit", "rabbithole-engine/jit", "rabbithole-agent/jit"]
+
+[dependencies]
+rabbithole-tls.workspace = true
+rabbithole-engine.workspace = true
+rabbithole-gfx.workspace = true
+rabbithole-net.workspace = true
+rabbithole-agent.workspace = true
+rabbithole-js.workspace = true
+rabbithole-sandbox.workspace = true
+winit = "0.30"
+softbuffer = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+arboard = { version = "3", default-features = false }
+dirs = "6"
+miniz_oxide = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
+objc2-foundation = { version = "0.2", default-features = false, features = ["NSData"] }
+objc2-app-kit = { version = "0.2", default-features = false, features = ["NSApplication", "NSImage", "NSResponder"] }

@@ -1,0 +1,1543 @@
+//! Canvas v0.2 operations: per-corner radii, gradients, shadows, transforms,
+//! paths, layers and image transforms.
+
+use crate::canvas::{blend, blend_image, span_coverage, Bounds, Canvas, Color, FillRule, Layer, LineCap, Matrix, Paint, PathSeg, Point, Radii, Rect, StrokeStyle, IDENTITY};
+use crate::font::{FontContext, FontId, ZERO_WIDTH_GLYPH};
+use crate::image::Image;
+use crate::paint::Shader;
+use crate::path::{
+    clamp_radii, flatten, invert, is_axis_aligned, is_identity, multiply, rect_path, scale_factor, transform_point, transform_rect_aligned,
+    transform_rect_bounds, Polylines,
+};
+use crate::raster::{blur_radius_for_sigma, box_blur, rasterize, Mask, RoundedBox};
+use crate::stroke::stroke_polylines;
+
+pub use crate::path::{ellipse_path, parse_svg_path, rounded_rect_path};
+
+/// Flattening tolerance in device pixels.
+const TOLERANCE: f32 = 0.2;
+
+/// Blurred outset box-shadow masks of this thread, by exact geometry.
+struct ShadowMasks {
+    map: std::collections::HashMap<Vec<u32>, std::rc::Rc<Mask>>,
+    bytes: usize,
+}
+
+/// Masks kept per thread before the cache is emptied.
+const SHADOW_CACHE_BYTES: usize = 32 << 20;
+
+rabbithole_tls::thread_local! {
+    static SHADOW_MASKS: std::cell::RefCell<ShadowMasks> = std::cell::RefCell::new(ShadowMasks { map: Default::default(), bytes: 0 });
+}
+
+fn shadow_mask_cached(key: Vec<u32>, make: impl FnOnce() -> Mask) -> std::rc::Rc<Mask> {
+    if let Some(m) = SHADOW_MASKS.with(|c| c.borrow().map.get(&key).cloned()) {
+        return m;
+    }
+    let m = std::rc::Rc::new(make());
+    SHADOW_MASKS.with(|c| {
+        let mut c = c.borrow_mut();
+        let size = m.data.len() + key.len() * 4 + 64;
+        if size > SHADOW_CACHE_BYTES / 4 {
+            return;
+        }
+        if c.bytes + size > SHADOW_CACHE_BYTES {
+            c.map.clear();
+            c.bytes = 0;
+        }
+        c.bytes += size;
+        c.map.insert(key, m.clone());
+    });
+    m
+}
+
+impl Canvas {
+    // ------------------------------------------------------------ transforms
+
+    /// Push a transform that is composed with the current one (current ×
+    /// m). All subsequent drawing (rects, paths, images, text, clips) is
+    /// mapped through it.
+    pub fn push_transform(&mut self, m: Matrix) {
+        let cur = self.transform();
+        self.transforms.push(multiply(&cur, &m));
+    }
+
+    pub fn pop_transform(&mut self) {
+        self.transforms.pop();
+    }
+
+    /// Current transform (identity when none pushed).
+    pub fn transform(&self) -> Matrix {
+        self.transforms.last().copied().unwrap_or(IDENTITY)
+    }
+
+    /// Map a point through the current transform.
+    pub fn map_point(&self, p: Point) -> Point {
+        transform_point(&self.transform(), p)
+    }
+
+    /// Push a clip given as a rounded rect (in current user space).
+    pub fn push_clip_rounded(&mut self, rect: Rect, radii: Radii) {
+        let m = self.transform();
+        let plain = radii.iter().all(|c| c.0 <= 0.0 || c.1 <= 0.0);
+        if plain {
+            return self.push_clip(rect);
+        }
+        if is_identity(&m) || is_axis_aligned(&m) {
+            let dr = transform_rect_aligned(&m, rect);
+            let dradii = scale_radii(radii, m[0], m[3]);
+            let shape = RoundedBox::new(dr, dradii);
+            let mask = shape.mask(self.clip_bounds().tuple());
+            self.push_mask_clip(mask);
+        } else {
+            self.push_clip_path(&rounded_rect_path(rect, radii), FillRule::NonZero);
+        }
+    }
+
+    /// Push a clip given as an arbitrary path (used by `clip-path`, SVG).
+    pub fn push_clip_path(&mut self, path: &[PathSeg], rule: FillRule) {
+        let m = self.transform();
+        let poly = flatten(path, &m, TOLERANCE);
+        let mask = rasterize(&poly, rule, self.clip_bounds().tuple());
+        self.push_mask_clip(mask);
+    }
+
+    // ------------------------------------------------------------------ fills
+
+    /// Fill a rect with per-corner radii using any paint.
+    pub fn fill_rounded_rect_radii(&mut self, rect: Rect, radii: Radii, paint: &Paint) {
+        if rect.is_empty() {
+            return;
+        }
+        let m = self.transform();
+        if !(is_identity(&m) || is_axis_aligned(&m)) {
+            return self.fill_path(&rounded_rect_path(rect, radii), FillRule::NonZero, paint);
+        }
+        let dr = transform_rect_aligned(&m, rect);
+        let dradii = scale_radii(radii, m[0], m[3]);
+        let shape = RoundedBox::new(dr, dradii);
+        let shader = Shader::new(paint, &m);
+        if shape.is_plain() {
+            if let Some(c) = shader.is_solid() {
+                return self.fill_device_rect(dr, c);
+            }
+        }
+        let mask = shape.mask(self.clip_bounds().tuple());
+        self.fill_mask(&mask, &shader);
+    }
+
+    /// Fill an arbitrary path (anti-aliased scanline rasterization with
+    /// coverage accumulation; curves flattened adaptively).
+    pub fn fill_path(&mut self, path: &[PathSeg], rule: FillRule, paint: &Paint) {
+        let m = self.transform();
+        let poly = flatten(path, &m, TOLERANCE);
+        let mask = rasterize(&poly, rule, self.clip_bounds().tuple());
+        let shader = Shader::new(paint, &m);
+        self.fill_mask(&mask, &shader);
+    }
+
+    /// Stroke a path (joins, caps, dashes) by converting the stroke to a
+    /// fill path.
+    pub fn stroke_path(&mut self, path: &[PathSeg], style: &StrokeStyle, paint: &Paint) {
+        if style.width <= 0.0 {
+            return;
+        }
+        let m = self.transform();
+        let sf = scale_factor(&m);
+        // Flatten and stroke in user space so the width is in user units,
+        // then map the outline to device space.
+        let poly = flatten(path, &IDENTITY, TOLERANCE / sf);
+        let mut outline = stroke_polylines(&poly, style);
+        if !is_identity(&m) {
+            for c in &mut outline.contours {
+                for p in &mut c.points {
+                    *p = transform_point(&m, *p);
+                }
+            }
+        }
+        let mask = rasterize(&outline, FillRule::NonZero, self.clip_bounds().tuple());
+        let shader = Shader::new(paint, &m);
+        self.fill_mask(&mask, &shader);
+    }
+
+    /// Borders with per-side widths/colors/styles and per-corner radii.
+    /// Styles: 0 solid, 1 dashed, 2 dotted, 3 double, 4 inset, 5 outset,
+    /// 6 groove, 7 ridge.
+    pub fn stroke_rect_radii(&mut self, rect: Rect, widths: [f32; 4], colors: [Color; 4], styles: [u8; 4], radii: Radii) {
+        if rect.is_empty() || widths.iter().all(|w| *w <= 0.0) {
+            return;
+        }
+        let widths = widths.map(|w| w.max(0.0));
+        let radii = clamp_radii(rect, radii);
+        let has_radius = radii.iter().any(|c| c.0 > 0.0 && c.1 > 0.0);
+        let visible: Vec<usize> = (0..4).filter(|&i| widths[i] > 0.0 && colors[i].a > 0).collect();
+        if visible.is_empty() {
+            return;
+        }
+        let same_visible = visible.iter().all(|&i| {
+            let f = visible[0];
+            widths[i] == widths[f] && colors[i] == colors[f] && styles[i] == styles[f]
+        });
+        let uniform = same_visible && visible.len() == 4;
+        let style0 = styles[visible[0]];
+
+        if same_visible && matches!(style0, 1 | 2) {
+            // Dashed / dotted: stroke the midline of the visible sides.
+            let w = widths[visible[0]];
+            let mid = rect.inset(w / 2.0, w / 2.0, w / 2.0, w / 2.0);
+            let path = if uniform {
+                let mid_radii = radii.map(|(h, v)| ((h - w / 2.0).max(0.0), (v - w / 2.0).max(0.0)));
+                if has_radius {
+                    rounded_rect_path(mid, mid_radii)
+                } else {
+                    rect_path(mid)
+                }
+            } else {
+                let mut p = Vec::new();
+                let corners = [
+                    (Point::new(mid.x, mid.y), Point::new(mid.right(), mid.y)),
+                    (Point::new(mid.right(), mid.y), Point::new(mid.right(), mid.bottom())),
+                    (Point::new(mid.right(), mid.bottom()), Point::new(mid.x, mid.bottom())),
+                    (Point::new(mid.x, mid.bottom()), Point::new(mid.x, mid.y)),
+                ];
+                for &i in &visible {
+                    p.push(PathSeg::MoveTo(corners[i].0));
+                    p.push(PathSeg::LineTo(corners[i].1));
+                }
+                p
+            };
+            if style0 == 2 && !uniform {
+                // Dotted sides, each on its own: whole dots at both ends,
+                // evenly spaced (so a side looks the same in either
+                // direction).
+                for seg in path.chunks(2) {
+                    let (PathSeg::MoveTo(a), PathSeg::LineTo(b)) = (&seg[0], &seg[1]) else { continue };
+                    let (a, b) = (*a, *b);
+                    let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+                    let n = ((len / (2.0 * w)).round() as usize).max(1);
+                    let pitch = if len > 0.0 { len / n as f32 } else { 2.0 * w };
+                    let style = StrokeStyle { width: w, cap: LineCap::Round, dashes: vec![0.01, (pitch - 0.01).max(0.01)], ..Default::default() };
+                    let end = PathSeg::LineTo(Point::new(b.x + (b.x - a.x) / len.max(1e-3) * 0.02, b.y + (b.y - a.y) / len.max(1e-3) * 0.02));
+                    self.stroke_path(&[PathSeg::MoveTo(a), end], &style, &Paint::Solid(colors[visible[0]]));
+                }
+                return;
+            }
+            let style = if style0 == 1 {
+                StrokeStyle { width: w, dashes: vec![3.0 * w, 1.5 * w], ..Default::default() }
+            } else {
+                StrokeStyle { width: w, cap: LineCap::Round, dashes: vec![0.01, 2.0 * w], ..Default::default() }
+            };
+            return self.stroke_path(&path, &style, &Paint::Solid(colors[visible[0]]));
+        }
+        if uniform && style0 == 3 {
+            // Double: outer and inner thirds.
+            let w = widths[0];
+            let t = (w / 3.0).max(1.0);
+            self.fill_ring(rect, radii, [t; 4], colors);
+            let inner_rect = rect.inset(w - t, w - t, w - t, w - t);
+            let inner_radii = radii.map(|(h, v)| ((h - (w - t)).max(0.0), (v - (w - t)).max(0.0)));
+            self.fill_ring(inner_rect, inner_radii, [t; 4], colors);
+            return;
+        }
+        // 3-D styles: derive per-side colors.
+        let mut side_colors = colors;
+        let mut groove_inner: Option<[Color; 4]> = None;
+        for i in 0..4 {
+            match styles[i] {
+                4 => side_colors[i] = shade_3d(colors[i], i, true),
+                5 => side_colors[i] = shade_3d(colors[i], i, false),
+                6 | 7 => {
+                    let inset = styles[i] == 6;
+                    side_colors[i] = shade_3d(colors[i], i, inset);
+                    let inner = groove_inner.get_or_insert(colors);
+                    inner[i] = shade_3d(colors[i], i, !inset);
+                }
+                _ => {}
+            }
+        }
+        if let Some(inner_colors) = groove_inner {
+            let half = widths.map(|w| w / 2.0);
+            self.fill_ring(rect, radii, half, side_colors);
+            let inner_rect = rect.inset(half[0], half[1], half[2], half[3]);
+            let inner_radii = [
+                ((radii[0].0 - half[3]).max(0.0), (radii[0].1 - half[0]).max(0.0)),
+                ((radii[1].0 - half[1]).max(0.0), (radii[1].1 - half[0]).max(0.0)),
+                ((radii[2].0 - half[1]).max(0.0), (radii[2].1 - half[2]).max(0.0)),
+                ((radii[3].0 - half[3]).max(0.0), (radii[3].1 - half[2]).max(0.0)),
+            ];
+            self.fill_ring(inner_rect, inner_radii, half, inner_colors);
+            return;
+        }
+        // Solid (and non-uniform dashed/dotted drawn solid).
+        let same_color = visible.iter().all(|&i| side_colors[i] == side_colors[visible[0]]);
+        // Transparent sides with a width still own their half of the
+        // corners (mitred: CSS triangles).
+        let no_hidden_sides = (0..4).all(|i| widths[i] == 0.0 || visible.contains(&i));
+        if !has_radius && same_color && no_hidden_sides && (is_identity(&self.transform()) || is_axis_aligned(&self.transform())) {
+            // Fast path: four bands.
+            let [wt, wr, wb, wl] = widths;
+            let c = side_colors[visible[0]];
+            if wt > 0.0 {
+                self.fill_rect(Rect::new(rect.x, rect.y, rect.w, wt), c);
+            }
+            if wb > 0.0 {
+                self.fill_rect(Rect::new(rect.x, rect.bottom() - wb, rect.w, wb), c);
+            }
+            if wl > 0.0 {
+                self.fill_rect(Rect::new(rect.x, rect.y + wt, wl, rect.h - wt - wb), c);
+            }
+            if wr > 0.0 {
+                self.fill_rect(Rect::new(rect.right() - wr, rect.y + wt, wr, rect.h - wt - wb), c);
+            }
+            return;
+        }
+        self.fill_ring(rect, radii, widths, side_colors);
+    }
+
+    /// Paint the ring between a rounded rect and its inset by `widths`,
+    /// coloring each pixel by the side it belongs to (mitred corners).
+    fn fill_ring(&mut self, rect: Rect, radii: Radii, widths: [f32; 4], colors: [Color; 4]) {
+        let m = self.transform();
+        if !(is_identity(&m) || is_axis_aligned(&m)) {
+            let visible: Vec<usize> = (0..4).filter(|&i| widths[i] > 0.0 && colors[i].a > 0).collect();
+            let one_color = visible.iter().all(|&i| colors[i] == colors[visible[0]]);
+            if !one_color {
+                // Rotated, sides of different colors: one mitred
+                // trapezoid per side.
+                let inner = rect.inset(widths[0], widths[1], widths[2], widths[3]);
+                let (ox0, oy0, ox1, oy1) = (rect.x, rect.y, rect.right(), rect.bottom());
+                let (ix0, iy0) = (inner.x.min(ox1), inner.y.min(oy1));
+                let (ix1, iy1) = ((ix0 + inner.w.max(0.0)).max(ix0), (iy0 + inner.h.max(0.0)).max(iy0));
+                let quads = [
+                    [(ox0, oy0), (ox1, oy0), (ix1, iy0), (ix0, iy0)],
+                    [(ox1, oy0), (ox1, oy1), (ix1, iy1), (ix1, iy0)],
+                    [(ox1, oy1), (ox0, oy1), (ix0, iy1), (ix1, iy1)],
+                    [(ox0, oy1), (ox0, oy0), (ix0, iy0), (ix0, iy1)],
+                ];
+                for &i in &visible {
+                    let q = quads[i];
+                    let path = [
+                        PathSeg::MoveTo(Point::new(q[0].0, q[0].1)),
+                        PathSeg::LineTo(Point::new(q[1].0, q[1].1)),
+                        PathSeg::LineTo(Point::new(q[2].0, q[2].1)),
+                        PathSeg::LineTo(Point::new(q[3].0, q[3].1)),
+                        PathSeg::Close,
+                    ];
+                    self.fill_path(&path, FillRule::NonZero, &Paint::Solid(colors[i]));
+                }
+                return;
+            }
+            // Rotated: even-odd fill of outer + inner path with the first visible color.
+            let mut path = rounded_rect_path(rect, radii);
+            let inner = rect.inset(widths[0], widths[1], widths[2], widths[3]);
+            if !inner.is_empty() {
+                path.extend(rounded_rect_path(inner, inner_radii(radii, widths)));
+            }
+            let color = (0..4).find(|&i| widths[i] > 0.0).map(|i| colors[i]).unwrap_or(colors[0]);
+            return self.fill_path(&path, FillRule::EvenOdd, &Paint::Solid(color));
+        }
+        let dr = transform_rect_aligned(&m, rect);
+        let sx = m[0];
+        let sy = m[3];
+        let dw = [widths[0] * sy, widths[1] * sx, widths[2] * sy, widths[3] * sx];
+        let dradii = scale_radii(radii, sx, sy);
+        let outer = RoundedBox::new(dr, dradii);
+        let inner_rect = dr.inset(dw[0], dw[1], dw[2], dw[3]);
+        let inner = if inner_rect.is_empty() { None } else { Some(RoundedBox::new(inner_rect, inner_radii(dradii, dw))) };
+        let b = self.bounds(&dr);
+        if b.is_empty() {
+            return;
+        }
+        let mask = self.current_mask();
+        let w = self.width as usize;
+        let [wt, wr, wb, wl] = dw;
+        // Rows below the inner box's top corners and above its bottom ones
+        // are fully covered by it between its straight edges: nothing to
+        // paint there (only the two side bands of the ring).
+        let hole = inner.map(|i| {
+            let r = i.r;
+            let top = (r.y + i.radii[0].1.max(i.radii[1].1)).ceil() as i32;
+            let bottom = (r.bottom() - i.radii[2].1.max(i.radii[3].1)).floor() as i32;
+            (top, bottom, r.x.ceil() as i32, r.right().floor() as i32)
+        });
+        for y in b.y0..b.y1 {
+            let row = y as usize * w;
+            let py = y as f32 + 0.5;
+            let (skip0, skip1) = match hole {
+                Some((top, bottom, x0, x1)) if y >= top && y < bottom && x1 > x0 => (x0, x1),
+                _ => (i32::MAX, i32::MAX),
+            };
+            for x in (b.x0..b.x1.min(skip0)).chain(b.x0.max(skip1)..b.x1) {
+                let cov_outer = outer.coverage(x, y);
+                if cov_outer <= 0.0 {
+                    continue;
+                }
+                let cov_inner = inner.map(|i| i.coverage(x, y)).unwrap_or(0.0);
+                let cov = (cov_outer - cov_inner).clamp(0.0, 1.0);
+                if cov <= 0.001 {
+                    continue;
+                }
+                let px = x as f32 + 0.5;
+                let side = if py < dr.y + wt && wt > 0.0 {
+                    if wl > 0.0 && px < dr.x + wl && (px - dr.x) / wl < (py - dr.y) / wt {
+                        3
+                    } else if wr > 0.0 && px >= dr.right() - wr && (dr.right() - px) / wr < (py - dr.y) / wt {
+                        1
+                    } else {
+                        0
+                    }
+                } else if py >= dr.bottom() - wb && wb > 0.0 {
+                    // Pixel centres exactly on a bottom corner's diagonal
+                    // belong to the side border (as in reference renderings).
+                    if wl > 0.0 && px < dr.x + wl && (px - dr.x) / wl <= (dr.bottom() - py) / wb {
+                        3
+                    } else if wr > 0.0 && px >= dr.right() - wr && (dr.right() - px) / wr <= (dr.bottom() - py) / wb {
+                        1
+                    } else {
+                        2
+                    }
+                } else if px < dr.x + wl {
+                    3
+                } else if px >= dr.right() - wr {
+                    1
+                } else if wl > 0.0 && px - dr.x < dr.right() - px {
+                    3
+                } else if wr > 0.0 {
+                    1
+                } else if wt > 0.0 && py - dr.y < dr.bottom() - py {
+                    0
+                } else {
+                    2
+                };
+                let color = colors[side];
+                let mut alpha = (color.a as f32 * cov + 0.5) as u32;
+                if let Some(mk) = &mask {
+                    alpha = (alpha * mk.get(x, y) as u32 + 127) / 255;
+                }
+                if alpha > 0 {
+                    let idx = row + x as usize;
+                    self.data[idx] = blend(self.data[idx], color, alpha);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- shadows
+
+    /// CSS box-shadow: a rounded rect (border box) with offset, gaussian
+    /// blur (sigma = blur / 2), spread and color; `inset` draws the shadow
+    /// inside the box instead. The box itself is not painted.
+    pub fn draw_box_shadow(&mut self, rect: Rect, radii: Radii, offset: (f32, f32), blur: f32, spread: f32, color: Color, inset: bool) {
+        if color.a == 0 || rect.is_empty() {
+            return;
+        }
+        let m = self.transform();
+        let sf = scale_factor(&m);
+        let (dr, dradii, off, blur, spread) = if is_identity(&m) || is_axis_aligned(&m) {
+            (transform_rect_aligned(&m, rect), scale_radii(radii, m[0], m[3]), (offset.0 * m[0], offset.1 * m[3]), blur * sf, spread * sf)
+        } else {
+            (transform_rect_bounds(&m, rect), scale_radii(radii, sf, sf), (offset.0 * sf, offset.1 * sf), blur * sf, spread * sf)
+        };
+        let radii = clamp_radii(dr, dradii);
+        let sigma = (blur / 2.0).max(0.0);
+        let blur_r = blur_radius_for_sigma(sigma);
+        let pad = (blur_r * 3) as f32 + 1.0;
+        let clipb = self.clip_bounds();
+        if clipb.is_empty() {
+            return;
+        }
+        let box_shape = RoundedBox::new(dr, radii);
+        if !inset {
+            let srect = Rect::new(dr.x + off.0 - spread, dr.y + off.1 - spread, (dr.w + 2.0 * spread).max(0.0), (dr.h + 2.0 * spread).max(0.0));
+            if srect.is_empty() {
+                return;
+            }
+            // Spreading a corner radius smaller than the spread grows it
+            // less (CSS Backgrounds 3 §7.1.1): spread × (1 + (r/s − 1)³).
+            let grow = |r: f32| {
+                if r <= 0.0 {
+                    0.0
+                } else if spread > 0.0 && r < spread {
+                    r + spread * (1.0 + (r / spread - 1.0).powi(3))
+                } else {
+                    (r + spread).max(0.0)
+                }
+            };
+            // A fully rounded box (a circle or a pill) stays fully rounded.
+            let full = |r: f32, len: f32| len > 0.0 && r >= len / 2.0 - 0.01;
+            let sradii = radii.map(|(h, v)| {
+                if full(h, dr.w) && full(v, dr.h) {
+                    (srect.w / 2.0, srect.h / 2.0)
+                } else {
+                    (grow(h), grow(v))
+                }
+            });
+            let shadow_shape = RoundedBox::new(srect, sradii);
+            // Region: shadow rect padded by the blur, limited to clip ± pad.
+            let region = Rect::new(srect.x - pad, srect.y - pad, srect.w + 2.0 * pad, srect.h + 2.0 * pad);
+            let limit = Rect::new(clipb.x0 as f32 - pad, clipb.y0 as f32 - pad, (clipb.x1 - clipb.x0) as f32 + 2.0 * pad, (clipb.y1 - clipb.y0) as f32 + 2.0 * pad);
+            let region = region.intersect(&limit);
+            if region.is_empty() {
+                return;
+            }
+            // The blurred mask depends only on this geometry (exact bits):
+            // a box repainted in place reuses it instead of blurring again.
+            let mut key: Vec<u32> = Vec::with_capacity(29);
+            for v in [region.x, region.y, region.w, region.h, srect.x, srect.y, srect.w, srect.h, dr.x, dr.y, dr.w, dr.h] {
+                key.push(v.to_bits());
+            }
+            for (h, v) in sradii.iter().chain(radii.iter()) {
+                key.push(h.to_bits());
+                key.push(v.to_bits());
+            }
+            key.push(blur_r as u32);
+            let mask = shadow_mask_cached(key, || {
+                let mut mask = shape_mask(&shadow_shape, region);
+                box_blur(&mut mask.data, mask.width as usize, mask.height as usize, blur_r, 3);
+                // Knock out the element's own border box.
+                knock_out(&mut mask, &box_shape);
+                mask
+            });
+            self.fill_mask(&mask, &Shader::Solid(color));
+        } else {
+            let region = dr;
+            let limit = Rect::new(clipb.x0 as f32 - pad, clipb.y0 as f32 - pad, (clipb.x1 - clipb.x0) as f32 + 2.0 * pad, (clipb.y1 - clipb.y0) as f32 + 2.0 * pad);
+            let region = region.intersect(&limit);
+            if region.is_empty() {
+                return;
+            }
+            // Mask = 1 - coverage(inner box), computed over a padded area so
+            // the blur has room, then clipped to the box.
+            let padded = Rect::new(region.x - pad, region.y - pad, region.w + 2.0 * pad, region.h + 2.0 * pad);
+            let irect = Rect::new(dr.x + off.0 + spread, dr.y + off.1 + spread, (dr.w - 2.0 * spread).max(0.0), (dr.h - 2.0 * spread).max(0.0));
+            let iradii = radii.map(|(h, v)| ((h - spread).max(0.0), (v - spread).max(0.0)));
+            let inner_shape = if irect.is_empty() { None } else { Some(RoundedBox::new(irect, iradii)) };
+            let mut mask = match &inner_shape {
+                Some(s) => shape_mask(s, padded),
+                None => Mask { x0: padded.x.floor() as i32, y0: padded.y.floor() as i32, width: padded.w.ceil() as u32, height: padded.h.ceil() as u32, data: vec![0; (padded.w.ceil() * padded.h.ceil()) as usize] },
+            };
+            for v in &mut mask.data {
+                *v = 255 - *v;
+            }
+            box_blur(&mut mask.data, mask.width as usize, mask.height as usize, blur_r, 3);
+            // Keep only inside the box.
+            for y in 0..mask.height as i32 {
+                for x in 0..mask.width as i32 {
+                    let i = y as usize * mask.width as usize + x as usize;
+                    if mask.data[i] == 0 {
+                        continue;
+                    }
+                    let c = box_shape.coverage(mask.x0 + x, mask.y0 + y);
+                    mask.data[i] = (mask.data[i] as f32 * c + 0.5) as u8;
+                }
+            }
+            self.fill_mask(&mask, &Shader::Solid(color));
+        }
+    }
+
+    /// Text with an optional blur (text-shadow). `blur == 0` is a plain
+    /// offset draw.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_shadow(&mut self, fonts: &FontContext, font: FontId, size: f32, text: &str, x: f32, baseline_y: f32, letter_spacing: f32, color: Color, blur: f32) {
+        if blur <= 0.5 {
+            self.draw_text_ext(fonts, font, size, text, x, baseline_y, color, letter_spacing, false, false);
+            return;
+        }
+        let m = self.transform();
+        let sf = scale_factor(&m);
+        let origin = transform_point(&m, Point::new(x, baseline_y));
+        let dsize = size * sf;
+        let glyphs = fonts.shape(font, dsize, text, letter_spacing * sf);
+        let sigma = blur * sf / 2.0;
+        let blur_r = blur_radius_for_sigma(sigma);
+        let pad = (blur_r * 3) as i32 + 1;
+        // Bounds of the text run.
+        let metrics = fonts.metrics(font, dsize);
+        let width = glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
+        let x0 = origin.x.floor() as i32 - pad;
+        let y0 = (origin.y - metrics.ascent).floor() as i32 - pad - 2;
+        let x1 = (origin.x + width).ceil() as i32 + pad + 2;
+        let y1 = (origin.y + metrics.descent).ceil() as i32 + pad + 2;
+        let clipb = self.clip_bounds();
+        let x0 = x0.max(clipb.x0 - pad);
+        let y0 = y0.max(clipb.y0 - pad);
+        let x1 = x1.min(clipb.x1 + pad);
+        let y1 = y1.min(clipb.y1 + pad);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let w = (x1 - x0) as usize;
+        let h = (y1 - y0) as usize;
+        let mut mask = Mask { x0, y0, width: w as u32, height: h as u32, data: vec![0; w * h] };
+        let baseline = origin.y.round() as i32;
+        for g in &glyphs {
+            if g.glyph == ZERO_WIDTH_GLYPH {
+                continue;
+            }
+            let bm = fonts.rasterize(g.font, g.glyph, dsize);
+            if bm.is_empty() {
+                continue;
+            }
+            let gx = (origin.x + g.x + g.dx).round() as i32 + bm.left;
+            let gy = baseline - (g.dy.round() as i32) - bm.top;
+            for by in 0..bm.height as i32 {
+                let my = gy + by - y0;
+                if my < 0 || my >= h as i32 {
+                    continue;
+                }
+                for bx in 0..bm.width as i32 {
+                    let mx = gx + bx - x0;
+                    if mx < 0 || mx >= w as i32 {
+                        continue;
+                    }
+                    let c = bm.coverage[(by * bm.width as i32 + bx) as usize];
+                    let i = my as usize * w + mx as usize;
+                    mask.data[i] = mask.data[i].max(c);
+                }
+            }
+        }
+        box_blur(&mut mask.data, w, h, blur_r, 3);
+        self.fill_mask(&mask, &Shader::Solid(color));
+    }
+
+    /// Like `draw_text` but with letter spacing, small-caps synthesis
+    /// (lowercase letters drawn as scaled capitals) and synthetic oblique
+    /// (sheared glyphs) for faces lacking italic. Returns the advance in
+    /// user units.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_ext(&mut self, fonts: &FontContext, font: FontId, size: f32, text: &str, x: f32, baseline_y: f32, color: Color, letter_spacing: f32, small_caps: bool, oblique: bool) -> f32 {
+        if text.is_empty() || size <= 0.0 {
+            return 0.0;
+        }
+        let m = self.transform();
+        // (A non-uniform scale, e.g. a squeezed combined-upright run, takes
+        // the general path: glyph bitmaps are mapped by the full matrix.)
+        let aligned = (is_identity(&m) || is_axis_aligned(&m)) && (m[0] - m[3]).abs() <= 1e-4 * m[3].abs().max(1.0);
+        let sf = if aligned { m[3] } else { scale_factor(&m) };
+        let dsize = size * sf;
+        let origin = transform_point(&m, Point::new(x, baseline_y));
+        let mut pen = 0.0f32; // device-space advance along the baseline
+        let small_scale = 0.8;
+
+        // Split the text into runs with their own size (small caps).
+        let mut runs: Vec<(String, f32)> = Vec::new();
+        if small_caps {
+            for ch in text.chars() {
+                let (c, s) = if ch.is_lowercase() { (ch.to_uppercase().collect::<String>(), small_scale) } else { (ch.to_string(), 1.0) };
+                match runs.last_mut() {
+                    Some((t, rs)) if *rs == s => t.push_str(&c),
+                    _ => runs.push((c, s)),
+                }
+            }
+        } else {
+            runs.push((text.to_string(), 1.0));
+        }
+        let shear = if oblique { (12.0f32).to_radians().tan() } else { 0.0 };
+        // Rotation part of the transform (device units per device unit),
+        // normalised so that glyph bitmaps rendered at `dsize` map 1:1.
+        let rot: Matrix = if aligned { IDENTITY } else { [m[0] / sf, m[1] / sf, m[2] / sf, m[3] / sf, 0.0, 0.0] };
+        for (run, scale) in &runs {
+            let rsize = dsize * scale;
+            let glyphs = fonts.shape(font, rsize, run, letter_spacing * sf);
+            for g in &glyphs {
+                if g.glyph != ZERO_WIDTH_GLYPH {
+                    if aligned && shear == 0.0 {
+                        if let Some(cg) = fonts.color_glyph(g.font, g.glyph, rsize) {
+                            // Emoji: draw the color image in device space.
+                            let gx = origin.x + pen + g.x + g.dx;
+                            let r = Rect::new(gx + cg.left, origin.y - g.dy - cg.top, cg.width, cg.height);
+                            self.transforms.push(IDENTITY);
+                            self.draw_image(&cg.image, r, color.a as f32 / 255.0);
+                            self.transforms.pop();
+                            continue;
+                        }
+                    }
+                    if aligned {
+                        let gx = origin.x + pen + g.x + g.dx;
+                        let frac = gx.fract();
+                        let quarter = ((frac * 4.0).round() as u8) % 4;
+                        let bm = fonts.rasterize_subpixel(g.font, g.glyph, rsize, quarter);
+                        if !bm.is_empty() {
+                            let base_x = gx.floor() as i32 + bm.left;
+                            let base_y = (origin.y - g.dy).round() as i32 - bm.top;
+                            if shear == 0.0 {
+                                self.draw_glyph(&bm, base_x, base_y, color);
+                            } else {
+                                // Shear around the baseline: x += (baseline - y) * shear
+                                let mm = [1.0, 0.0, -shear, 1.0, base_x as f32 + shear * (origin.y.round() - base_y as f32), base_y as f32];
+                                self.blit_mask_affine(&bm.coverage, bm.width, bm.height, &mm, color);
+                            }
+                        }
+                    } else {
+                        // Rotated or skewed: the device grid is not the
+                        // glyph's, so no grid fitting.
+                        let bm = fonts.rasterize_unhinted(g.font, g.glyph, rsize);
+                        if !bm.is_empty() {
+                            // Glyph origin on the baseline in device space.
+                            let along = Point::new(pen + g.x + g.dx, 0.0);
+                            // On a 1/64 px grid: equal positions computed
+                            // through different matrices draw the same.
+                            let q = |v: f32| (v * 64.0).round() / 64.0;
+                            let o = Point::new(q(origin.x + rot[0] * along.x), q(origin.y + rot[1] * along.x));
+                            let local = [1.0, 0.0, -shear, 1.0, bm.left as f32 + shear * bm.top as f32, -(bm.top as f32)];
+                            let mm = multiply(&[rot[0], rot[1], rot[2], rot[3], o.x, o.y], &local);
+                            self.blit_mask_affine(&bm.coverage, bm.width, bm.height, &mm, color);
+                        }
+                    }
+                }
+            }
+            pen += glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
+        }
+        pen / sf.max(1e-6)
+    }
+
+    /// Blit an 8-bit coverage mask through an affine matrix that maps mask
+    /// pixel coordinates to device coordinates (bilinear resampling).
+    pub(crate) fn blit_mask_affine(&mut self, cov: &[u8], w: u32, h: u32, m: &Matrix, color: Color) {
+        if w == 0 || h == 0 || color.a == 0 {
+            return;
+        }
+        let dev = transform_rect_bounds(m, Rect::new(0.0, 0.0, w as f32, h as f32));
+        let b = self.bounds(&Rect::new(dev.x - 1.0, dev.y - 1.0, dev.w + 2.0, dev.h + 2.0));
+        if b.is_empty() {
+            return;
+        }
+        let inv = invert(m);
+        let mask = self.current_mask();
+        let cw = self.width as usize;
+        let a = color.a as u32;
+        for py in b.y0..b.y1 {
+            let drow = py as usize * cw;
+            for px in b.x0..b.x1 {
+                let p = transform_point(&inv, Point::new(px as f32 + 0.5, py as f32 + 0.5));
+                let c = sample_mask_bilinear(cov, w, h, p.x - 0.5, p.y - 0.5);
+                if c == 0 {
+                    continue;
+                }
+                let mut alpha = (c * a + 127) / 255;
+                if let Some(mk) = &mask {
+                    alpha = (alpha * mk.get(px, py) as u32 + 127) / 255;
+                }
+                if alpha > 0 {
+                    let idx = drow + px as usize;
+                    self.data[idx] = blend(self.data[idx], color, alpha);
+                }
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- images
+
+    /// Draw the `src` sub-rectangle of an image into `dest` (user space),
+    /// honoring the current transform, clip and opacity.
+    pub fn draw_image_region(&mut self, image: &Image, src: Rect, dest: Rect, opacity: f32) {
+        if dest.is_empty() || src.is_empty() || image.width == 0 || image.height == 0 || opacity <= 0.0 {
+            return;
+        }
+        let op = opacity.clamp(0.0, 1.0);
+        let m = self.transform();
+        let mask = self.current_mask();
+        let w = self.width as usize;
+        if is_identity(&m) || is_axis_aligned(&m) {
+            let d = transform_rect_aligned(&m, dest);
+            let b = self.bounds(&d);
+            if b.is_empty() {
+                return;
+            }
+            let sx = src.w / d.w;
+            let sy = src.h / d.h;
+            // Unscaled at whole-pixel offsets (a canvas or image shown at its
+            // own size): every device pixel is exactly one source pixel, so
+            // sampling (bilinear or nearest, at the pixel centre) returns it
+            // unchanged and the coverage is 1. Copy it directly: same result.
+            let whole = |v: f32| v == v.trunc();
+            let inside = src.x >= 0.0 && src.y >= 0.0 && src.right() <= image.width as f32 && src.bottom() <= image.height as f32;
+            if inside && sx == 1.0 && sy == 1.0 && whole(d.x) && whole(d.y) && whole(src.x) && whole(src.y) {
+                let px_data = image.pixels();
+                let iw = image.width as i64;
+                let (ox, oy) = (src.x as i64 - d.x as i64, src.y as i64 - d.y as i64);
+                if mask.is_none() && op >= 1.0 {
+                    // Fully opaque copy (a frame's raster): row slices,
+                    // opaque pixels stored as they are.
+                    let n = (b.x1 - b.x0) as usize;
+                    for py in b.y0..b.y1 {
+                        let d0 = py as usize * w + b.x0 as usize;
+                        let s0 = (((py as i64 + oy) * iw + b.x0 as i64 + ox) * 4) as usize;
+                        let src_row = &px_data[s0..s0 + n * 4];
+                        for (dp, sp) in self.data[d0..d0 + n].iter_mut().zip(src_row.chunks_exact(4)) {
+                            match sp[3] {
+                                255 => *dp = ((sp[0] as u32) << 16) | ((sp[1] as u32) << 8) | sp[2] as u32,
+                                0 => {}
+                                a => *dp = blend_image(*dp, [sp[0] as f32, sp[1] as f32, sp[2] as f32], a as u32),
+                            }
+                        }
+                    }
+                    return;
+                }
+                for py in b.y0..b.y1 {
+                    let drow = py as usize * w;
+                    let srow = (py as i64 + oy) * iw;
+                    for px in b.x0..b.x1 {
+                        let i = ((srow + px as i64 + ox) * 4) as usize;
+                        let a = px_data[i + 3];
+                        if a == 0 {
+                            continue;
+                        }
+                        let mut alpha = (a as f32 * op + 0.5) as u32;
+                        if let Some(mk) = &mask {
+                            alpha = (alpha * mk.get(px, py) as u32 + 127) / 255;
+                        }
+                        if alpha == 0 {
+                            continue;
+                        }
+                        let idx = drow + px as usize;
+                        self.data[idx] = blend_image(self.data[idx], [px_data[i] as f32, px_data[i + 1] as f32, px_data[i + 2] as f32], alpha);
+                    }
+                }
+                return;
+            }
+            // Decoded YUV video is opaque. Filter its rows and columns separately
+            // for whole device-pixel edges, including object-fit source crops.
+            if image.video_frame && self.image_smoothing && op == 1.0 && mask.is_none()
+                && inside
+                && whole(d.x) && whole(d.y) && whole(d.w) && whole(d.h) && sx <= 4.0 && sy <= 4.0
+            {
+                crate::video_scale::paint(self, image.pixels(), image.width as usize, image.height as usize, src, d, b);
+                return;
+            }
+            self.draw_sampled_image(image.into(), src, d, b, self.image_smoothing, op, mask.as_deref());
+            return;
+        }
+        // General transform: inverse-map each device pixel.
+        let dev = transform_rect_bounds(&m, dest);
+        let b = self.bounds(&dev);
+        if b.is_empty() {
+            return;
+        }
+        let inv = invert(&m);
+        let sx = src.w / dest.w;
+        let sy = src.h / dest.h;
+        // A flip or quarter turn at unit scale maps device pixel centres
+        // onto source pixel centres: one sample per pixel copies exactly.
+        let unit = |v: f32| (v.abs() - 1.0).abs() < 1e-4;
+        let quarter_turn = ((m[1].abs() < 1e-6 && m[2].abs() < 1e-6 && unit(m[0]) && unit(m[3])) || (m[0].abs() < 1e-6 && m[3].abs() < 1e-6 && unit(m[1]) && unit(m[2])))
+            && (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4;
+        const CENTRE: [(f32, f32); 1] = [(0.5, 0.5)];
+        const GRID: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+        let samples: &[(f32, f32)] = if quarter_turn { &CENTRE } else { &GRID };
+        for py in b.y0..b.y1 {
+            let drow = py as usize * w;
+            for px in b.x0..b.x1 {
+                // 2×2 supersampling for edge anti-aliasing.
+                let mut acc = [0.0f32; 4];
+                let mut hits = 0;
+                for &(ox, oy) in samples {
+                    let p = transform_point(&inv, Point::new(px as f32 + ox, py as f32 + oy));
+                    if !dest.contains(p.x, p.y) {
+                        continue;
+                    }
+                    let u = src.x + (p.x - dest.x) * sx;
+                    let v = src.y + (p.y - dest.y) * sy;
+                    let s = if self.image_smoothing {
+                        crate::canvas::sample_bilinear(image.into(), clamp_center(u, src.x, src.right()) - 0.5, clamp_center(v, src.y, src.bottom()) - 0.5)
+                    } else {
+                        crate::canvas::sample_nearest(image.into(), u, v)
+                    };
+                    for i in 0..3 {
+                        acc[i] += s[i] * s[3];
+                    }
+                    acc[3] += s[3];
+                    hits += 1;
+                }
+                if hits == 0 || acc[3] <= 0.0 {
+                    continue;
+                }
+                let r = acc[0] / acc[3];
+                let g = acc[1] / acc[3];
+                let bl = acc[2] / acc[3];
+                let a = acc[3] / samples.len() as f32;
+                let mut alpha = (a * op + 0.5) as u32;
+                if let Some(mk) = &mask {
+                    alpha = (alpha * mk.get(px, py) as u32 + 127) / 255;
+                }
+                if alpha == 0 {
+                    continue;
+                }
+                let idx = drow + px as usize;
+                self.data[idx] = blend_image(self.data[idx], [r, g, bl], alpha);
+            }
+        }
+    }
+
+    fn draw_sampled_image(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect,
+        b: Bounds, smooth: bool, op: f32, mask: Option<&Mask>) {
+        let (sx, sy) = (src.w / d.w, src.h / d.h);
+        let downscale = sx > 1.0 || sy > 1.0;
+        let w = self.width as usize;
+        for py in b.y0..b.y1 {
+            let drow = py as usize * w;
+            let v0 = src.y + (py as f32 - d.y) * sy;
+            let v1 = src.y + (py as f32 + 1.0 - d.y) * sy;
+            let cy = span_coverage(py as f32, d.y, d.bottom());
+            for px in b.x0..b.x1 {
+                let u0 = src.x + (px as f32 - d.x) * sx;
+                let u1 = src.x + (px as f32 + 1.0 - d.x) * sx;
+                let [r, g, bl, a] = if !smooth {
+                    crate::canvas::sample_nearest(image, (u0 + u1) * 0.5, (v0 + v1) * 0.5)
+                } else if downscale {
+                    crate::canvas::sample_box(image, u0.max(src.x), v0.max(src.y), u1.min(src.right()), v1.min(src.bottom()))
+                } else {
+                    // Filtering never reads outside the source rect.
+                    crate::canvas::sample_bilinear(image, clamp_center((u0 + u1) * 0.5, src.x, src.right()) - 0.5, clamp_center((v0 + v1) * 0.5, src.y, src.bottom()) - 0.5)
+                };
+                let cx = span_coverage(px as f32, d.x, d.right());
+                let mut alpha = (a * op * cx * cy + 0.5) as u32;
+                if let Some(mk) = mask {
+                    alpha = (alpha * mk.get(px, py) as u32 + 127) / 255;
+                }
+                if alpha == 0 {
+                    continue;
+                }
+                let idx = drow + px as usize;
+                self.data[idx] = blend_image(self.data[idx], [r, g, bl], alpha);
+            }
+        }
+    }
+
+    /// Composite an opaque decoder buffer in device coordinates. Unsupported
+    /// geometry retains the image already rasterized in the content frame.
+    pub fn composite_video(&mut self, pixels: &[u8], size: (u32, u32), src: Rect, dest: Rect, clip: Rect, pixelated: bool) -> bool {
+        self.composite_video_with_background(pixels, size, src, dest, clip, pixelated, |_| {})
+    }
+
+    /// A fractional destination exposes the background through its edge
+    /// pixels. Restore those pixels after validation, before drawing.
+    pub fn composite_video_with_background(&mut self, pixels: &[u8], size: (u32, u32), src: Rect,
+        dest: Rect, clip: Rect, pixelated: bool, restore: impl FnOnce(&mut Self)) -> bool {
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        if w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(pixels.len())
+            || src.is_empty() || dest.is_empty() || src.x < 0.0 || src.y < 0.0
+            || src.right() > w as f32 || src.bottom() > h as f32
+            || ![src.x, src.y, src.w, src.h, dest.x, dest.y, dest.w, dest.h, clip.x, clip.y, clip.w, clip.h].iter().all(|n| n.is_finite())
+            || self.current_mask().is_some() || !is_identity(&self.transform()) {
+            return false;
+        }
+        let b = self.bounds(&dest.intersect(&clip));
+        if b.is_empty() { return false; }
+        let (sx, sy) = (src.w / dest.w, src.h / dest.h);
+        if !pixelated && (sx > 4.0 || sy > 4.0) { return false; }
+        // Android only: desktop keeps the exact fractional sampling.
+        #[cfg(target_os = "android")]
+        if [dest.x, dest.y, dest.w, dest.h].iter().any(|v| v.fract() != 0.0) && !pixelated {
+            // Fast path: fill the nearest whole-pixel rectangle (at most half a
+            // pixel off per edge) with the separable scaler instead of
+            // sampling every pixel with fractional edge coverage.
+            let (x0, y0, x1, y1) = (dest.x.round(), dest.y.round(), dest.right().round(), dest.bottom().round());
+            let snapped = Rect::new(x0, y0, x1 - x0, y1 - y0);
+            let b = self.bounds(&snapped.intersect(&clip));
+            if crate::video_fast() && !snapped.is_empty() && !b.is_empty() && (src.w / snapped.w <= 4.0) && (src.h / snapped.h <= 4.0) {
+                crate::video_scale::paint(self, pixels, w, h, src, snapped, b);
+                return true;
+            }
+        }
+        if [dest.x, dest.y, dest.w, dest.h].iter().any(|v| v.fract() != 0.0) {
+            restore(self);
+            self.draw_sampled_image(crate::canvas::Samples { width: size.0, height: size.1, pixels },
+                src, dest, b, !pixelated, 1.0, None);
+            return true;
+        }
+        let exact = sx == 1.0 && sy == 1.0 && src.x.fract() == 0.0 && src.y.fract() == 0.0;
+        if pixelated || exact {
+            for y in b.y0..b.y1 {
+                let v = (src.y + (y as f32 + 0.5 - dest.y) * sy).floor().clamp(0.0, (h - 1) as f32) as usize;
+                for x in b.x0..b.x1 {
+                    let u = (src.x + (x as f32 + 0.5 - dest.x) * sx).floor().clamp(0.0, (w - 1) as f32) as usize;
+                    let i = (v * w + u) * 4;
+                    self.data[y as usize * self.width as usize + x as usize] =
+                        u32::from_be_bytes([0, pixels[i], pixels[i + 1], pixels[i + 2]]);
+                }
+            }
+        } else {
+            crate::video_scale::paint(self, pixels, w, h, src, dest, b);
+        }
+        true
+    }
+
+    /// Tile an image across `area` starting at `origin` with the tile size
+    /// `tile` (CSS background-repeat). `repeat_x/y` false = single tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_image_tiled(&mut self, image: &Image, area: Rect, origin: Point, tile: (f32, f32), repeat_x: bool, repeat_y: bool, opacity: f32) {
+        if area.is_empty() || image.width == 0 || image.height == 0
+            || !(tile.0.is_finite() && tile.0 > 0.0 && tile.1.is_finite() && tile.1 > 0.0)
+        {
+            return;
+        }
+        // Filter repeated subpixel tiles along the axes that are too small
+        // to resolve. Painting each copy separately would blend coverage
+        // against the backdrop at every seam and can exceed the tile limit.
+        let (collapse_x, collapse_y) = if tile.0 < 0.5 || tile.1 < 0.5 {
+            let [a, b, c, d, _, _] = self.transform();
+            (repeat_x && tile.0 * a.hypot(b) < 0.5, repeat_y && tile.1 * c.hypot(d) < 0.5)
+        } else {
+            (false, false)
+        };
+        let size = (if collapse_x { 1 } else { image.width }, if collapse_y { 1 } else { image.height });
+        let filtered;
+        let image = if size != (image.width, image.height) {
+            filtered = filter_subpixel_tile(image, size, self.image_smoothing);
+            &filtered
+        } else {
+            image
+        };
+        let origin = Point::new(if collapse_x { area.x } else { origin.x }, if collapse_y { area.y } else { origin.y });
+        let tile = (if collapse_x { area.w } else { tile.0 }, if collapse_y { area.h } else { tile.1 });
+        let (repeat_x, repeat_y) = (repeat_x && !collapse_x, repeat_y && !collapse_y);
+        let src = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
+        let mut start_x = origin.x;
+        let mut start_y = origin.y;
+        let (mut end_x, mut end_y) = (origin.x + tile.0, origin.y + tile.1);
+        if repeat_x {
+            start_x = first_image_tile(start_x, area.x, tile.0);
+            end_x = area.right();
+        }
+        if repeat_y {
+            start_y = first_image_tile(start_y, area.y, tile.1);
+            end_y = area.bottom();
+        }
+        let max_tiles = 4096;
+        // Many small tiles (a 1x1 image over a large box): draw blocks of
+        // tiles copied once into a larger image instead.
+        let (nx, ny) = (((end_x - start_x) / tile.0).ceil().max(1.0), ((end_y - start_y) / tile.1).ceil().max(1.0));
+        let block;
+        let (image, src, tile) = if nx * ny > max_tiles as f32 && !image.is_animated() {
+            let kx = (nx / 48.0).ceil().max(1.0) as u32;
+            let ky = (ny / 48.0).ceil().max(1.0) as u32;
+            let (w, h) = (image.width, image.height);
+            let (bw, bh) = (w as u64 * kx as u64, h as u64 * ky as u64);
+            if bw.saturating_mul(bh) <= 4 << 20 {
+                let px = image.pixels();
+                let (bw, bh) = (bw as u32, bh as u32);
+                let mut rgba = Vec::with_capacity(bw as usize * bh as usize * 4);
+                for y in 0..bh {
+                    let row = &px[((y % h) * w * 4) as usize..((y % h + 1) * w * 4) as usize];
+                    for _ in 0..kx {
+                        rgba.extend_from_slice(row);
+                    }
+                }
+                block = Image::new(bw, bh, rgba);
+                (&block, Rect::new(0.0, 0.0, bw as f32, bh as f32), (tile.0 * kx as f32, tile.1 * ky as f32))
+            } else {
+                (image, src, tile)
+            }
+        } else {
+            (image, src, tile)
+        };
+        if repeat_x {
+            end_x = area.right();
+        }
+        if repeat_y {
+            end_y = area.bottom();
+        }
+        if !repeat_x {
+            end_x = start_x + tile.0;
+        }
+        if !repeat_y {
+            end_y = start_y + tile.1;
+        }
+        if !(start_x < end_x && start_y < end_y) {
+            return;
+        }
+        self.push_clip(area);
+        let mut count = 0;
+        let mut y = start_y;
+        while y < end_y && count < max_tiles {
+            let mut x = start_x;
+            while x < end_x && count < max_tiles {
+                let d = Rect::new(x, y, tile.0, tile.1);
+                if !d.intersect(&area).is_empty() {
+                    self.draw_image_region(image, src, d, opacity);
+                    count += 1;
+                }
+                let next_x = x + tile.0;
+                if next_x <= x {
+                    break;
+                }
+                x = next_x;
+            }
+            let next_y = y + tile.1;
+            if next_y <= y {
+                break;
+            }
+            y = next_y;
+        }
+        self.pop_clip();
+    }
+
+    // ------------------------------------------------------------------ layers
+
+    /// Begin an offscreen layer; everything drawn until `end_layer` is
+    /// composited back with `opacity` (CSS `opacity` on a subtree).
+    pub fn begin_layer(&mut self, bounds: Rect) {
+        let m = self.transform();
+        let dev = transform_rect_bounds(&m, bounds);
+        let b = self.bounds(&Rect::new(dev.x - 1.0, dev.y - 1.0, dev.w + 2.0, dev.h + 2.0));
+        let (x0, y0, w, h) = if b.is_empty() { (0, 0, 0, 0) } else { (b.x0, b.y0, (b.x1 - b.x0) as usize, (b.y1 - b.y0) as usize) };
+        let mut saved = Vec::with_capacity(w * h);
+        let cw = self.width as usize;
+        for y in 0..h {
+            let row = (y0 as usize + y) * cw + x0 as usize;
+            saved.extend_from_slice(&self.data[row..row + w]);
+        }
+        self.layers.push(Layer { x0, y0, w, h, saved });
+    }
+
+    /// Device bounds (x0, y0, w, h) of the innermost open layer.
+    pub fn layer_bounds(&self) -> Option<(i32, i32, usize, usize)> {
+        self.layers.last().map(|l| (l.x0, l.y0, l.w, l.h))
+    }
+
+    /// End a layer, compositing each pixel with `opacity` × `alpha` (one
+    /// byte per pixel of the layer bounds, CSS `mask-image`).
+    pub fn end_layer_masked(&mut self, opacity: f32, alpha: &[u8]) {
+        let Some(layer) = self.layers.pop() else { return };
+        if alpha.len() != layer.w * layer.h {
+            return;
+        }
+        let op = opacity.clamp(0.0, 1.0);
+        let cw = self.width as usize;
+        for y in 0..layer.h {
+            let row = (layer.y0 as usize + y) * cw + layer.x0 as usize;
+            for x in 0..layer.w {
+                let drawn = self.data[row + x];
+                let bg = layer.saved[y * layer.w + x];
+                if drawn != bg {
+                    let a = (alpha[y * layer.w + x] as f32 * op + 0.5) as u32;
+                    self.data[row + x] = blend(bg, Color::from_u32(drawn), a);
+                }
+            }
+        }
+    }
+
+    /// End a layer, compositing what it drew with blend mode `mode` (CSS
+    /// Compositing 1 §10; see [`blend_mode_index`]) and `opacity` × the
+    /// optional mask `alpha`.
+    pub fn end_layer_blend(&mut self, opacity: f32, mode: u8, alpha: Option<&[u8]>) {
+        let Some(layer) = self.layers.pop() else { return };
+        if alpha.is_some_and(|a| a.len() != layer.w * layer.h) {
+            return;
+        }
+        let op = opacity.clamp(0.0, 1.0);
+        let cw = self.width as usize;
+        for y in 0..layer.h {
+            let row = (layer.y0 as usize + y) * cw + layer.x0 as usize;
+            for x in 0..layer.w {
+                let drawn = self.data[row + x];
+                let bg = layer.saved[y * layer.w + x];
+                if drawn != bg {
+                    let mixed = blend_pixel(mode, bg, drawn);
+                    let a = (alpha.map(|a| a[y * layer.w + x] as f32).unwrap_or(255.0) * op + 0.5) as u32;
+                    self.data[row + x] = blend(bg, Color::from_u32(mixed), a);
+                }
+            }
+        }
+    }
+
+    /// End a blended layer of an isolated group painted twice, over black
+    /// (`black`) and over white (`white`), in lockstep: where the group's
+    /// backdrop is transparent (the two renderings differ) the source and
+    /// backdrop alphas are recovered and composited with the blend mode
+    /// as the spec's group compositing does (CSS Compositing 1 §5.8),
+    /// keeping both renderings consistent.
+    pub fn end_layer_blend_isolated(black: &mut Canvas, white: &mut Canvas, opacity: f32, mode: u8, alpha: Option<&[u8]>) {
+        let (Some(lb), Some(lw)) = (black.layers.pop(), white.layers.pop()) else { return };
+        if lb.w != lw.w || lb.h != lw.h || lb.x0 != lw.x0 || lb.y0 != lw.y0 || alpha.is_some_and(|a| a.len() != lb.w * lb.h) {
+            return;
+        }
+        let op = opacity.clamp(0.0, 1.0);
+        let cw = black.width as usize;
+        let ch = |v: u32, s: u32| ((v >> s) & 0xff) as f32 / 255.0;
+        for y in 0..lb.h {
+            let row = (lb.y0 as usize + y) * cw + lb.x0 as usize;
+            for x in 0..lb.w {
+                let i = y * lb.w + x;
+                let (bk, bw) = (lb.saved[i], lw.saved[i]);
+                let (dk, dw) = (black.data[row + x], white.data[row + x]);
+                if dk == bk && dw == bw {
+                    continue;
+                }
+                if bk == bw {
+                    // Opaque backdrop: as a plain blended layer.
+                    let a = (alpha.map(|a| a[i] as f32).unwrap_or(255.0) * op + 0.5) as u32;
+                    black.data[row + x] = blend(bk, Color::from_u32(blend_pixel(mode, bk, dk)), a);
+                    white.data[row + x] = blend(bw, Color::from_u32(blend_pixel(mode, bw, dw)), a);
+                    continue;
+                }
+                let k = alpha.map(|a| a[i] as f32 / 255.0).unwrap_or(1.0) * op;
+                // Backdrop alpha and premultiplied colour.
+                let ab = (1.0 - [16, 8, 0].iter().map(|&s| ch(bw, s) - ch(bk, s)).sum::<f32>() / 3.0).clamp(0.0, 1.0);
+                // Source alpha: what of the backdrop shows through it.
+                let as_ = if ab < 1.0 - 1e-3 {
+                    let through = [16, 8, 0].iter().map(|&s| (ch(dw, s) - ch(dk, s)) / (ch(bw, s) - ch(bk, s)).max(1e-3)).sum::<f32>() / 3.0;
+                    (1.0 - through).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                let mut cb_p = [0.0f32; 3];
+                let mut cs_p = [0.0f32; 3];
+                let (mut cb, mut cs) = (0u32, 0u32);
+                for (j, &sh) in [16u32, 8, 0].iter().enumerate() {
+                    cb_p[j] = ch(bk, sh);
+                    cs_p[j] = (ch(dk, sh) - cb_p[j] * (1.0 - as_)).max(0.0);
+                    cb |= to(if ab > 0.0 { cb_p[j] / ab } else { 0.0 }) << sh;
+                    cs |= to(if as_ > 0.0 { cs_p[j] / as_ } else { 0.0 }) << sh;
+                }
+                let mixed = blend_pixel(mode, cb, cs);
+                let sa = as_ * k;
+                let ao = sa + ab - sa * ab;
+                let mut out_k = [0.0f32; 3];
+                let mut out_w = [0.0f32; 3];
+                for (j, &sh) in [16u32, 8, 0].iter().enumerate() {
+                    let co = cs_p[j] * k * (1.0 - ab) + cb_p[j] * (1.0 - sa) + sa * ab * ch(mixed, sh);
+                    out_k[j] = co;
+                    out_w[j] = co + (1.0 - ao);
+                }
+                let pack = |c: [f32; 3]| c.iter().fold(0u32, |acc, v| (acc << 8) | ((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32));
+                black.data[row + x] = pack(out_k);
+                white.data[row + x] = pack(out_w);
+            }
+        }
+    }
+
+    pub fn end_layer(&mut self, opacity: f32) {
+        let Some(layer) = self.layers.pop() else { return };
+        let op = opacity.clamp(0.0, 1.0);
+        if op >= 1.0 {
+            return;
+        }
+        let cw = self.width as usize;
+        let a = (op * 255.0 + 0.5) as u32;
+        for y in 0..layer.h {
+            let row = (layer.y0 as usize + y) * cw + layer.x0 as usize;
+            for x in 0..layer.w {
+                let drawn = self.data[row + x];
+                let bg = layer.saved[y * layer.w + x];
+                if drawn != bg {
+                    self.data[row + x] = blend(bg, Color::from_u32(drawn), a);
+                }
+            }
+        }
+    }
+
+    /// Gaussian blur of a region in place (used for `filter: blur()` and
+    /// `backdrop-filter`).
+    pub fn blur_region(&mut self, rect: Rect, sigma: f32) {
+        let m = self.transform();
+        let dev = transform_rect_bounds(&m, rect);
+        let b = self.bounds(&dev);
+        if b.is_empty() || sigma <= 0.0 {
+            return;
+        }
+        let r = blur_radius_for_sigma(sigma * scale_factor(&m));
+        if r == 0 {
+            return;
+        }
+        let w = (b.x1 - b.x0) as usize;
+        let h = (b.y1 - b.y0) as usize;
+        let cw = self.width as usize;
+        let mut ch = [vec![0u8; w * h], vec![0u8; w * h], vec![0u8; w * h]];
+        for y in 0..h {
+            for x in 0..w {
+                let p = self.data[(b.y0 as usize + y) * cw + b.x0 as usize + x];
+                ch[0][y * w + x] = (p >> 16) as u8;
+                ch[1][y * w + x] = (p >> 8) as u8;
+                ch[2][y * w + x] = p as u8;
+            }
+        }
+        for c in &mut ch {
+            box_blur(c, w, h, r, 3);
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                self.data[(b.y0 as usize + y) * cw + b.x0 as usize + x] = ((ch[0][i] as u32) << 16) | ((ch[1][i] as u32) << 8) | ch[2][i] as u32;
+            }
+        }
+    }
+}
+
+fn first_image_tile(origin: f32, clip_start: f32, step: f32) -> f32 {
+    if step < 0.5 {
+        // A transform can magnify a very small CSS tile. Rebase it near
+        // the clip, preserving the phase across large position offsets.
+        let phase = (clip_start as f64 - origin as f64).rem_euclid(step as f64);
+        return clip_start - phase as f32;
+    }
+    origin - ((origin - clip_start) / step).ceil().max(0.0) * step
+}
+
+/// Reduce each unresolved repeat axis to a single source sample, using the
+/// currently displayed frame of an animated image.
+fn filter_subpixel_tile(image: &Image, size: (u32, u32), smooth: bool) -> Image {
+    use crate::canvas::{sample_box, sample_nearest, Samples};
+
+    let source = Samples::from(image);
+    let (w, h) = size;
+    let (step_x, step_y) = (image.width as f32 / w as f32, image.height as f32 / h as f32);
+    let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        let v = y as f32 * step_y;
+        for x in 0..w {
+            let u = x as f32 * step_x;
+            let rgba = if smooth {
+                sample_box(source, u, v, u + step_x, v + step_y)
+            } else {
+                sample_nearest(source, u + step_x * 0.5, v + step_y * 0.5)
+            };
+            pixels.extend(rgba.map(|channel| channel.round() as u8));
+        }
+    }
+    Image::new(w, h, pixels)
+}
+
+/// Render a rounded box's coverage over `region` (device space).
+fn shape_mask(shape: &RoundedBox, region: Rect) -> Mask {
+    let x0 = region.x.floor() as i32;
+    let y0 = region.y.floor() as i32;
+    let x1 = region.right().ceil() as i32;
+    let y1 = region.bottom().ceil() as i32;
+    let w = (x1 - x0).max(0) as usize;
+    let h = (y1 - y0).max(0) as usize;
+    let mut data = vec![0u8; w * h];
+    let r = shape.r;
+    for y in y0..y1 {
+        let cy = span_coverage(y as f32, r.y, r.bottom());
+        if cy <= 0.0 {
+            continue;
+        }
+        let row = (y - y0) as usize * w;
+        for x in x0..x1 {
+            if (x as f32 + 1.0) <= r.x || (x as f32) >= r.right() {
+                continue;
+            }
+            data[row + (x - x0) as usize] = (shape.coverage(x, y) * 255.0 + 0.5) as u8;
+        }
+    }
+    Mask { x0, y0, width: w as u32, height: h as u32, data }
+}
+
+/// Remove the coverage of `shape` from `mask` (mask *= 1 - shape).
+fn knock_out(mask: &mut Mask, shape: &RoundedBox) {
+    let r = shape.r;
+    let x0 = (r.x.floor() as i32).max(mask.x0);
+    let y0 = (r.y.floor() as i32).max(mask.y0);
+    let x1 = (r.right().ceil() as i32).min(mask.x0 + mask.width as i32);
+    let y1 = (r.bottom().ceil() as i32).min(mask.y0 + mask.height as i32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y - mask.y0) as usize * mask.width as usize + (x - mask.x0) as usize;
+            if mask.data[i] == 0 {
+                continue;
+            }
+            let c = shape.coverage(x, y);
+            if c > 0.0 {
+                mask.data[i] = (mask.data[i] as f32 * (1.0 - c) + 0.5) as u8;
+            }
+        }
+    }
+}
+
+fn scale_radii(radii: Radii, sx: f32, sy: f32) -> Radii {
+    radii.map(|(h, v)| (h * sx, v * sy))
+}
+
+/// Radii of the inner edge of a border ring.
+fn inner_radii(radii: Radii, widths: [f32; 4]) -> Radii {
+    let [wt, wr, wb, wl] = widths;
+    [
+        ((radii[0].0 - wl).max(0.0), (radii[0].1 - wt).max(0.0)),
+        ((radii[1].0 - wr).max(0.0), (radii[1].1 - wt).max(0.0)),
+        ((radii[2].0 - wr).max(0.0), (radii[2].1 - wb).max(0.0)),
+        ((radii[3].0 - wl).max(0.0), (radii[3].1 - wb).max(0.0)),
+    ]
+}
+
+/// Lighten/darken a border color for the 3-D styles. Sides: 0 top, 1
+/// right, 2 bottom, 3 left. `inset` → top/left dark, bottom/right light.
+fn shade_3d(c: Color, side: usize, inset: bool) -> Color {
+    let dark = matches!(side, 0 | 3) == inset;
+    let f = |v: u8| -> u8 {
+        if dark {
+            (v as f32 * 0.55) as u8
+        } else {
+            (v as f32 + (255.0 - v as f32) * 0.45) as u8
+        }
+    };
+    Color { r: f(c.r), g: f(c.g), b: f(c.b), a: c.a }
+}
+
+/// Bilinear sample of an 8-bit mask at (u, v); outside → 0.
+#[inline]
+fn sample_mask_bilinear(cov: &[u8], w: u32, h: u32, u: f32, v: f32) -> u32 {
+    if u <= -1.0 || v <= -1.0 || u >= w as f32 || v >= h as f32 {
+        return 0;
+    }
+    let x0 = u.floor() as i32;
+    let y0 = v.floor() as i32;
+    let fx = u - x0 as f32;
+    let fy = v - y0 as f32;
+    let get = |x: i32, y: i32| -> f32 {
+        if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+            0.0
+        } else {
+            cov[y as usize * w as usize + x as usize] as f32
+        }
+    };
+    let top = get(x0, y0) * (1.0 - fx) + get(x0 + 1, y0) * fx;
+    let bot = get(x0, y0 + 1) * (1.0 - fx) + get(x0 + 1, y0 + 1) * fx;
+    (top * (1.0 - fy) + bot * fy + 0.5) as u32
+}
+
+/// Public helper so callers can flatten+stroke without painting (used by
+/// SVG hit testing later).
+pub fn stroke_outline(path: &[PathSeg], style: &StrokeStyle) -> Polylines {
+    let poly = flatten(path, &IDENTITY, TOLERANCE);
+    stroke_polylines(&poly, style)
+}
+
+#[allow(dead_code)]
+fn _bounds_unused(_: Bounds) {}
+
+/// Index of a `<blend-mode>` keyword (0 = normal), for
+/// [`Canvas::end_layer_blend`].
+pub fn blend_mode_index(name: &str) -> Option<u8> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "normal" => 0,
+        "multiply" => 1,
+        "screen" => 2,
+        "overlay" => 3,
+        "darken" => 4,
+        "lighten" => 5,
+        "color-dodge" => 6,
+        "color-burn" => 7,
+        "hard-light" => 8,
+        "soft-light" => 9,
+        "difference" => 10,
+        "exclusion" => 11,
+        "hue" => 12,
+        "saturation" => 13,
+        "color" => 14,
+        "luminosity" => 15,
+        "plus-lighter" => 16,
+        "plus-darker" => 17,
+        _ => return None,
+    })
+}
+
+/// Blend an opaque source pixel over an opaque backdrop pixel with blend
+/// mode `mode` (0x00RRGGBB pixels).
+pub fn blend_pixel(mode: u8, backdrop: u32, source: u32) -> u32 {
+    let ch = |p: u32, s: u32| ((p >> s) & 0xff) as f32 / 255.0;
+    let cb = [ch(backdrop, 16), ch(backdrop, 8), ch(backdrop, 0)];
+    let cs = [ch(source, 16), ch(source, 8), ch(source, 0)];
+    fn sep(mode: u8, b: f32, s: f32) -> f32 {
+        let multiply = |b: f32, s: f32| b * s;
+        let screen = |b: f32, s: f32| b + s - b * s;
+        let hard = |b: f32, s: f32| if s <= 0.5 { multiply(b, 2.0 * s) } else { screen(b, 2.0 * s - 1.0) };
+        match mode {
+            1 => multiply(b, s),
+            2 => screen(b, s),
+            3 => hard(s, b),
+            4 => b.min(s),
+            5 => b.max(s),
+            6 => {
+                if b <= 0.0 {
+                    0.0
+                } else if s >= 1.0 {
+                    1.0
+                } else {
+                    (b / (1.0 - s)).min(1.0)
+                }
+            }
+            7 => {
+                if b >= 1.0 {
+                    1.0
+                } else if s <= 0.0 {
+                    0.0
+                } else {
+                    1.0 - ((1.0 - b) / s).min(1.0)
+                }
+            }
+            8 => hard(b, s),
+            9 => {
+                if s <= 0.5 {
+                    b - (1.0 - 2.0 * s) * b * (1.0 - b)
+                } else {
+                    let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() };
+                    b + (2.0 * s - 1.0) * (d - b)
+                }
+            }
+            10 => (b - s).abs(),
+            11 => b + s - 2.0 * b * s,
+            16 => (b + s).min(1.0),
+            17 => (b + s - 1.0).max(0.0),
+            _ => s,
+        }
+    }
+    fn lum(c: [f32; 3]) -> f32 {
+        0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+    }
+    fn clip(c: [f32; 3]) -> [f32; 3] {
+        let l = lum(c);
+        let n = c[0].min(c[1]).min(c[2]);
+        let x = c[0].max(c[1]).max(c[2]);
+        let mut o = c;
+        for v in o.iter_mut() {
+            if n < 0.0 {
+                *v = l + (*v - l) * l / (l - n);
+            }
+            if x > 1.0 {
+                *v = l + (*v - l) * (1.0 - l) / (x - l);
+            }
+        }
+        o
+    }
+    fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+        let d = l - lum(c);
+        clip([c[0] + d, c[1] + d, c[2] + d])
+    }
+    fn sat(c: [f32; 3]) -> f32 {
+        c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+    }
+    fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+        let mut idx = [0usize, 1, 2];
+        idx.sort_by(|a, b| c[*a].partial_cmp(&c[*b]).unwrap_or(std::cmp::Ordering::Equal));
+        let (mn, md, mx) = (idx[0], idx[1], idx[2]);
+        let mut o = [0.0; 3];
+        if c[mx] > c[mn] {
+            o[md] = (c[md] - c[mn]) * s / (c[mx] - c[mn]);
+            o[mx] = s;
+        }
+        o
+    }
+    let out = match mode {
+        12 => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        13 => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        14 => set_lum(cs, lum(cb)),
+        15 => set_lum(cb, lum(cs)),
+        _ => [sep(mode, cb[0], cs[0]), sep(mode, cb[1], cs[1]), sep(mode, cb[2], cs[2])],
+    };
+    let q = |v: f32| ((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32) & 0xff;
+    (q(out[0]) << 16) | (q(out[1]) << 8) | q(out[2])
+}
+
+/// A bilinear sample centre kept half a pixel inside `lo..hi`, so the
+/// filter only reads source pixels of that span.
+#[inline]
+fn clamp_center(c: f32, lo: f32, hi: f32) -> f32 {
+    if hi - lo <= 1.0 {
+        (lo + hi) * 0.5
+    } else {
+        c.clamp(lo + 0.5, hi - 0.5)
+    }
+}

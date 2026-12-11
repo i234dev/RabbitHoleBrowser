@@ -1,0 +1,137 @@
+// The realm owns every live value between registration and first use. Only
+// bytecode is shared between realms. Keep page changes to sibling exports
+// (including deletion) and never put private bindings back on the global.
+(function () {
+  'use strict';
+  const g = globalThis, N = g.__rhNative;
+  const { defineProperty, getOwnPropertyDescriptor, create } = Object;
+  const bindings = {
+    g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set,
+    defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
+    setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,
+    HTMLImageElementC: g.HTMLImageElement, HTMLVideoElementC: g.HTMLVideoElement,
+    invoke: Reflect.apply, UniformFloats: Float32Array, UniformInts: Int32Array,
+    cloneCodec: g.__rhClone, stringify: JSON.stringify, parse: JSON.parse,
+    uniformLength: getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), 'length').get,
+    truncateOffset: Math.trunc, finiteOffset: Number.isFinite,
+  };
+  function register(module, globals, hooks = '') {
+    const names = globals.split(' ');
+    const firstHook = names.length;
+    if (hooks) names.push(...hooks.split(' '));
+    const getters = [];
+    let values;
+    let loading = false;
+    function load() {
+      if (values) return values;
+      if (loading) throw new TypeError('Recursive initialization of ' + module);
+      loading = true;
+      try {
+        const exports = create(null);
+        const initialize = N.lazyInitializer(module);
+        initialize(bindings, exports);
+        N.webidlEnumerable(undefined, exports);
+        for (let i = 0; i < names.length; ++i) {
+          const key = names[i], target = i < firstHook ? g : N;
+          const desc = getOwnPropertyDescriptor(target, key);
+          if (desc && desc.configurable && desc.get === getters[i])
+            defineProperty(target, key, getOwnPropertyDescriptor(exports, key));
+        }
+        values = exports;
+        return values;
+      } finally {
+        loading = false;
+      }
+    }
+    for (let i = 0; i < names.length; ++i) {
+      const key = names[i], target = i < firstHook ? g : N;
+      const get = function () { return load()[key]; };
+      getters.push(get);
+      const readonly = key === 'indexedDB' || key === 'trustedTypes';
+      defineProperty(target, key, {
+        __proto__: null, get, configurable: true, enumerable: readonly,
+        set: readonly ? undefined : function (value) {
+          defineProperty(this, key, { __proto__: null, value, configurable: true, writable: true, enumerable: this !== target });
+        },
+      });
+    }
+    load.loaded = () => values !== undefined;
+    return load;
+  }
+  const hidden = (o, k, v) => defineProperty(o, k, { __proto__: null, value: v, writable: true, configurable: true });
+  register('urlpattern', 'URLPattern');
+  register('reporting', 'ReportingObserver');
+  if (g.WebSocket) register('websocketstream', 'WebSocketStream WebSocketError');
+  register('idb', 'IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBRecord indexedDB');
+  register('webgl', 'WebGLObject WebGL2RenderingContext WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback WebGLRenderingContext WebGLShader WebGLProgram WebGLBuffer WebGLTexture WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent',
+    'makeWebGLContext resizeWebGLSurface webglSurfacePresented');
+  if (N.waVoiceCreate)
+    register('webaudio', 'AudioBuffer AudioParam AudioNode AudioDestinationNode GainNode AudioScheduledSourceNode AudioBufferSourceNode OscillatorNode BaseAudioContext AudioContext OfflineAudioContext webkitAudioContext AnalyserNode BiquadFilterNode ChannelMergerNode ChannelSplitterNode ConstantSourceNode ConvolverNode DelayNode DynamicsCompressorNode IIRFilterNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamTrackAudioSourceNode MediaStreamAudioDestinationNode PeriodicWave PannerNode StereoPannerNode WaveShaperNode ScriptProcessorNode AudioListener AudioWorklet AudioParamMap AudioWorkletNode OfflineAudioCompletionEvent AudioProcessingEvent');
+  // CSS Typed OM: the Element / CSSStyleRule members and the CSS.<unit>()
+  // factories are installed now and load the module when used.
+  const typedom = register('typedom', 'CSSStyleValue CSSNumericValue CSSUnitValue CSSMathValue CSSMathSum CSSMathProduct CSSMathNegate CSSMathInvert CSSMathMin CSSMathMax CSSMathClamp CSSNumericArray CSSKeywordValue CSSUnparsedValue CSSVariableReferenceValue CSSImageValue CSSTransformValue CSSTransformComponent CSSTranslate CSSRotate CSSScale CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent StylePropertyMapReadOnly StylePropertyMap');
+  const typedomHooks = () => typedom().__hooks;
+  if (g.Element) {
+    defineProperty(g.Element.prototype, 'attributeStyleMap', {
+      __proto__: null, get: getOwnPropertyDescriptor({ get attributeStyleMap() { return typedomHooks().styleMap(this); } }, 'attributeStyleMap').get, configurable: true, enumerable: true,
+    });
+    defineProperty(g.Element.prototype, 'computedStyleMap', {
+      __proto__: null, value: function computedStyleMap() { return typedomHooks().computedStyleMap(this); }, writable: true, configurable: true,
+    });
+  }
+  if (g.CSSStyleRule) {
+    defineProperty(g.CSSStyleRule.prototype, 'styleMap', {
+      __proto__: null, get: getOwnPropertyDescriptor({ get styleMap() { return typedomHooks().styleMap(this); } }, 'styleMap').get, configurable: true, enumerable: true,
+    });
+  }
+  if (g.CSS) {
+    // (Units in the order typedom.js lists them.)
+    const unit = (name) => function (value) { return typedomHooks().unit(name, value); };
+    for (const name of 'number percent em rem ex rex cap rcap ch rch ic ric lh rlh vw svw lvw dvw vh svh lvh dvh vi svi lvi dvi vb svb lvb dvb vmin svmin lvmin dvmin vmax svmax lvmax dvmax cqw cqh cqi cqb cqmin cqmax cm mm Q in pt pc px deg grad rad turn s ms Hz kHz dpi dpcm dppx x fr'.split(' '))
+      defineProperty(g.CSS, name, { __proto__: null, value: unit(name), writable: true, configurable: true, enumerable: true });
+  }
+  // Canvas 2D, OffscreenCanvas, ImageData / ImageBitmap: the
+  // HTMLCanvasElement members, createImageBitmap and the clone codec
+  // entries are installed now and load the module when used.
+  const canvas = register('canvas', 'CanvasRenderingContext2D OffscreenCanvasRenderingContext2D OffscreenCanvas CanvasGradient CanvasPattern Path2D ImageData ImageBitmap ImageBitmapRenderingContext TextMetrics',
+    'svgPathPolys measureText canvasMarkDirty canvasSurface canvasSourcePixels');
+  const canvasHooks = () => canvas().__hooks;
+  const invoke = Reflect.apply;
+  const CE = g.HTMLCanvasElement;
+  if (CE) {
+    hidden(CE.prototype, 'getContext', function getContext(type, attrs = {}) { return invoke(canvasHooks().getContext, this, arguments); });
+    // Setting either reflected dimension clears an existing bitmap.
+    for (const dimension of ['width', 'height']) {
+      const descriptor = getOwnPropertyDescriptor(CE.prototype, dimension);
+      if (descriptor && descriptor.set) defineProperty(CE.prototype, dimension, {
+        ...descriptor,
+        set(value) {
+          descriptor.set.call(this, value);
+          if (canvas.loaded()) canvasHooks().dimensionSet(this);
+        },
+      });
+    }
+    hidden(CE.prototype, 'toDataURL', function toDataURL(type, quality) { return invoke(canvasHooks().toDataURL, this, arguments); });
+    hidden(CE.prototype, 'toBlob', function toBlob(cb, type, quality) { return invoke(canvasHooks().toBlob, this, arguments); });
+    hidden(CE.prototype, 'captureStream', function () { return null; });
+  }
+  hidden(g, 'createImageBitmap', function createImageBitmap(source, ...rest) { return invoke(canvasHooks().createImageBitmap, this, arguments); });
+  const codec = bindings.cloneCodec;
+  if (codec) {
+    // (Only canvases and bitmaps of a loaded module exist to be sent.)
+    // (Loading replaces these with the module's.)
+    for (const k of ['canvasSize', 'checkCanvasTransfer', 'detachCanvas', 'receiveCanvas'])
+      codec[k] = (x) => { canvas(); return codec[k](x); };
+    if (codec.platform) for (const [i, kind] of [[0, 'ImageData'], [1, 'ImageBitmap']]) codec.platform.push({
+      kind,
+      encode: (v) => (canvas.loaded() ? canvasHooks().platform[i].encode(v) : null),
+      decode: (r) => canvasHooks().platform[i].decode(r),
+    });
+  }
+  register('trustedtypes', 'TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory TrustedHTMLParserOptions trustedTypes',
+    'ttString ttInput ttOptions ttAttribute ttWrite');
+  if (!N.workerInfo())
+    register('sanitizer', 'Sanitizer', 'sanitizerConfig sanitizeCreated sanitizeTree');
+  if (!N.workerInfo())
+    register('webrtc', 'RTCSessionDescription RTCIceCandidate RTCPeerConnectionIceEvent RTCPeerConnectionIceErrorEvent RTCError RTCErrorEvent RTCCertificate RTCStatsReport RTCIceTransport RTCIceCandidatePair RTCDtlsTransport RTCSctpTransport RTCDataChannel RTCDataChannelEvent RTCPeerConnection');
+})();

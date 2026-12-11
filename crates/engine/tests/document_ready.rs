@@ -1,0 +1,132 @@
+//! A static document can finish before a script realm is requested.
+use rabbithole_engine::{Engine, Viewport};
+use rabbithole_engine::net::Url;
+
+const VIEW: Viewport = Viewport { width: 800.0, height: 600.0 };
+
+#[test]
+fn late_script_realm_observes_a_completed_static_document() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html("<!doctype html><title>Static</title><input id=auto autofocus>", Url::parse("about:blank").unwrap(), VIEW);
+    assert!(page.script.host.is_none(), "static loading stays lazy");
+    assert_eq!(page.state.focused, page.doc.element_by_id("auto"));
+    assert_eq!(engine.eval_in_page(&mut page, "document.readyState+'|'+document.activeElement.id"), "'complete|auto'");
+}
+
+#[test]
+fn early_script_realm_stays_loading_until_completion_and_fires_load_once() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let loaded = engine.loader.load_html("<!doctype html><title>Progressive</title>", Url::parse("https://example.test/").unwrap(), VIEW);
+    let mut page = engine.build_page_unscripted(loaded, VIEW);
+    assert_eq!(engine.eval_in_page(&mut page, "var seen=[];document.addEventListener('DOMContentLoaded',()=>seen.push('dom'));addEventListener('load',()=>seen.push('load'));document.readyState"), "'loading'");
+    engine.finish_page_load(&mut page);
+    assert_eq!(engine.eval_in_page(&mut page, "document.readyState+'|'+seen.join(',')"), "'complete|dom,load'");
+    assert!(engine.continue_page_load(&mut page, None));
+    assert_eq!(engine.eval_in_page(&mut page, "seen.join(',')"), "'dom,load'");
+}
+
+#[test]
+fn document_autofocus_waits_for_parser_and_filters_candidates() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html(r#"<!doctype html>
+      <style>#hidden { display:none }</style>
+      <dialog><input autofocus></dialog>
+      <div popover><input autofocus></div>
+      <input id=hidden autofocus>
+      <input autofocus disabled>
+      <div autofocus>Unfocusable</div>
+      <input id=removed autofocus>
+      <div id=host autofocus>
+        <template shadowrootmode=open shadowrootdelegatesfocus>
+          <input id=delegate>
+        </template>
+      </div>
+      <input id=after autofocus>
+      <script>
+      window.seen = [document.readyState + ':' + document.activeElement.tagName];
+      document.getElementById('removed').remove();
+      document.addEventListener('DOMContentLoaded', () => seen.push('dom'));
+      const host = document.getElementById('host');
+      host.shadowRoot.getElementById('delegate').addEventListener('focus', () => {
+        seen.push(document.readyState + ':' + document.activeElement.id + '/' + host.shadowRoot.activeElement.id);
+      });
+      window.addEventListener('load', () => seen.push('load'));
+      </script>
+    "#, Url::parse("https://example.test/").unwrap(), VIEW);
+    assert_eq!(engine.eval_in_page(&mut page, "seen.join(',')"), "'loading:BODY,dom,interactive:host/delegate,load'");
+}
+
+#[test]
+fn document_autofocus_preserves_fragment_navigation_and_script_focus() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut fragment = engine.load_html(
+        "<!doctype html><input autofocus><div id=target></div>",
+        Url::parse("https://example.test/#tar%67et").unwrap(), VIEW,
+    );
+    assert!(fragment.state.focused.is_none());
+    assert_eq!(engine.eval_in_page(&mut fragment, "document.activeElement.tagName"), "'BODY'");
+
+    let page = engine.load_html(
+        "<!doctype html><input autofocus><button id=chosen>Keep</button><script>document.getElementById('chosen').focus()</script>",
+        Url::parse("https://example.test/").unwrap(), VIEW,
+    );
+    assert_eq!(page.state.focused, page.doc.element_by_id("chosen"));
+
+    let mut redirect = engine.load_html(
+        "<!doctype html><input autofocus><script>location.href='/next'</script>",
+        Url::parse("https://example.test/").unwrap(), VIEW,
+    );
+    assert!(redirect.state.focused.is_none());
+    assert_eq!(engine.take_page_navigation(&mut redirect).unwrap().request.url.path, "/next");
+}
+
+#[test]
+fn document_autofocus_applies_to_dynamic_insertion_once_per_page() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html(
+        "<!doctype html><dialog id=modal><input id=inner autofocus></dialog><input id=invalid autofocus disabled>",
+        Url::parse("https://example.test/").unwrap(), VIEW,
+    );
+    assert!(page.state.focused.is_none());
+    assert_eq!(engine.eval_in_page(&mut page, r#"
+        const field = document.createElement('input');
+        field.autofocus = true;
+        field.id = 'first';
+        document.body.append(field);
+        document.activeElement.tagName
+    "#), "'BODY'");
+    assert_eq!(page.next_script_due(), Some(0.0));
+    engine.tick(&mut page);
+    assert_eq!(page.state.focused, page.doc.element_by_id("first"));
+
+    engine.eval_in_page(&mut page, r#"
+        document.activeElement.blur();
+        document.body.insertAdjacentHTML('beforeend', '<input id=second autofocus>');
+    "#);
+    engine.tick(&mut page);
+    assert!(page.state.focused.is_none());
+    let active = engine.eval_in_page(&mut page, "document.getElementById('modal').showModal(); document.activeElement.id");
+    assert_eq!(active, "'inner'");
+}
+
+#[test]
+fn nested_documents_do_not_collect_autofocus_candidates() {
+    // Only the top-level document runs the autofocus steps. A frame whose
+    // document has an autofocus control must not keep queueing candidates
+    // (and walking each inserted subtree for them) for as long as it lives.
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html(
+        "<!doctype html><iframe srcdoc=\"<input autofocus><div id=list></div><script>for (let i = 0; i < 3; i++) list.insertAdjacentHTML('beforeend', '<p><input autofocus></p>')</script>\"></iframe>",
+        Url::parse("https://example.test/").unwrap(), VIEW,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while page.frames.children.first().and_then(|f| f.page.as_ref()).is_none() && std::time::Instant::now() < deadline {
+        engine.tick(&mut page);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let child = page.frames.children.first().and_then(|f| f.page.as_ref()).expect("srcdoc child");
+    let inputs = child.doc.descendants(rabbithole_engine::dom::Document::ROOT).filter(|&n| child.doc.tag(n) == Some("input")).count();
+    assert_eq!(inputs, 4, "the frame's script ran");
+    assert!(!child.doc.has_autofocus_candidates());
+    assert!(page.state.focused.is_none());
+}

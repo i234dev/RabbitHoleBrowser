@@ -1,0 +1,2841 @@
+//! Nested browsing contexts: `<iframe>` elements host child [`Page`]s with
+//! their own document, styles, layout and script realm.
+//!
+//! * Child documents load on a background thread and are built (scripts
+//!   included) on the owner's thread when they arrive ([`Engine::tick`]).
+//! * A child page is laid out for the iframe's content box and painted
+//!   into an image that the parent lays out and paints like any replaced
+//!   element, so stacking, clipping and transforms of the parent apply.
+//! * Pointer input over an iframe, wheel scrolling and key presses while
+//!   it has focus are routed into the child page.
+//! * Scripts see the frame tree through [`FrameRegistry`] (`parent`,
+//!   `top`, `frames[i]`, `iframe.contentWindow`) and talk across realms
+//!   with `postMessage`, which the engine routes after script activity.
+
+use crate::scripting::{EngineEnv, PendingNavigation, ScriptOutcome};
+use crate::{Engine, Loaded, Page, Viewport};
+use rabbithole_dom::{Document, NodeId};
+use rabbithole_gfx::{Canvas, Image, Rect};
+use rabbithole_layout::LayoutBox;
+use rabbithole_net::{Destination, ReferrerPolicy, Request, Url};
+use rabbithole_script::EventInit;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+
+/// Most frames one document hosts, and deepest nesting.
+const MAX_FRAMES_PER_PAGE: usize = 16;
+const MAX_DEPTH: u32 = 4;
+/// Largest frame raster (device pixels per side).
+const MAX_RASTER: f32 = 4096.0;
+/// Begin loading before the frame enters the viewport or an inner scroller.
+const LAZY_FRAME_MARGIN: f32 = 1250.0;
+
+static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+
+rabbithole_tls::thread_local! {
+    /// Cross-frame messages or navigations are queued on this thread's
+    /// engines (pages report a timer due now so they get delivered).
+    static MAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+rabbithole_tls::thread_local! {
+    /// Frames whose realm a parent's script called into since the parent's
+    /// last microtask checkpoint (see [`Engine::frame_microtasks`]).
+    static TOUCHED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+rabbithole_tls::thread_local! {
+    /// Pages whose child frame is running scripts right now, outermost
+    /// first. The running child is detached from its owner (see
+    /// [`Engine::with_child`]), so the owner can be reached here without
+    /// aliasing: `parent.document`, `top.document`, `frameElement`.
+    static ANCESTORS: std::cell::RefCell<Vec<*mut Page>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+rabbithole_tls::thread_local! {
+    /// Child pages detached from their owner while they run (see
+    /// [`Engine::with_child`]), innermost last: a realm sharing the agent
+    /// of such a page reaches its document here.
+    static DETACHED: std::cell::RefCell<Vec<(u64, *mut Page)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A page detached while it runs (or a frame below one) with frame id `id`.
+///
+/// # Safety
+/// As for [`ancestor_page`]: the pointers are live while their page runs
+/// detached; the returned borrow is used within the current host call.
+pub(crate) fn detached_page(id: u64) -> Option<&'static mut Page> {
+    let pages: Vec<*mut Page> = DETACHED.with(|d| d.borrow().iter().rev().map(|&(_, page)| page).collect());
+    for p in pages {
+        // SAFETY: see above.
+        let page = unsafe { &mut *p };
+        if page.frame_id == id {
+            return Some(page);
+        }
+        if let Some(found) = find_frame_page_mut(page, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Exposes the current child while its Page is out of the owner's slot.
+struct DetachedFrameGuard;
+
+impl DetachedFrameGuard {
+    fn push(page: &mut Page) -> Self {
+        DETACHED.with(|d| d.borrow_mut().push((page.frame_id, page as *mut Page)));
+        Self
+    }
+}
+
+impl Drop for DetachedFrameGuard {
+    fn drop(&mut self) {
+        DETACHED.with(|d| {
+            d.borrow_mut().pop();
+        });
+    }
+}
+
+/// Keeps a page on the ancestor stack while one of its child frames runs.
+pub(crate) struct AncestorGuard;
+
+impl AncestorGuard {
+    pub(crate) fn push(page: &mut Page) -> AncestorGuard {
+        ANCESTORS.with(|a| a.borrow_mut().push(page as *mut Page));
+        AncestorGuard
+    }
+}
+
+impl Drop for AncestorGuard {
+    fn drop(&mut self) {
+        ANCESTORS.with(|a| {
+            a.borrow_mut().pop();
+        });
+    }
+}
+
+/// The ancestor pages of the running child, nearest first.
+pub(crate) fn ancestors() -> Vec<*mut Page> {
+    ANCESTORS.with(|a| a.borrow().iter().rev().copied().collect())
+}
+
+/// A pending lazy navigation has not replaced the child's initial document.
+pub(crate) fn initial_lazy_navigation_pending(frame: u64) -> bool {
+    ancestors().into_iter().any(|parent| {
+        // SAFETY: ancestors are live for the duration of the child's call.
+        let parent = unsafe { &*parent };
+        parent.frames.children.iter().any(|child| {
+            child.id == frame && child.lazy_load && (child.stale || child.pending.is_some())
+        })
+    })
+}
+
+/// An ancestor page (or a frame below one, e.g. a sibling) with frame id
+/// `id`.
+///
+/// # Safety
+/// The pointers on the stack are live for the duration of the child's
+/// script run: each owner is only reachable through this stack while its
+/// child runs detached.
+pub(crate) fn ancestor_page(id: u64) -> Option<&'static mut Page> {
+    for p in ancestors() {
+        // SAFETY: see above; the returned borrow is used within the
+        // current host call and never stored.
+        let page = unsafe { &mut *p };
+        if page.frame_id == id {
+            return Some(page);
+        }
+        if let Some(found) = find_frame_page_mut(page, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// An owner already kept alive by an ancestor guard. A page resident
+/// below one of these owners must instead be taken out through `with_frame`
+/// before running code that can edit the owner's frame tree.
+pub(crate) fn active_frame_ancestor(id: u64) -> Option<&'static mut Page> {
+    for ptr in ancestors() {
+        // SAFETY: the ancestor guard outlives the callback. Borrow only
+        // the owner itself, whose running descendant was taken out.
+        let page = unsafe { &mut *ptr };
+        if page.frame_id == id {
+            return Some(page);
+        }
+    }
+    None
+}
+
+pub(crate) fn mail_pending() -> bool {
+    MAIL.with(|m| m.get())
+}
+
+pub(crate) fn set_mail_pending() {
+    MAIL.with(|m| m.set(true));
+}
+
+/// A fresh engine-wide frame id.
+pub(crate) fn new_frame_id() -> u64 {
+    NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Pointer feedback for the embedder (see [`Page::hover_info`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoverInfo {
+    /// `"default"`, `"pointer"` or `"text"`.
+    pub cursor: &'static str,
+    /// The link under the pointer (status bar).
+    pub link: Option<Url>,
+}
+
+/// What an iframe displays.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameSource {
+    Blank,
+    Url(Url),
+    Srcdoc(String),
+}
+
+struct LazyFrameNavigation {
+    /// The author-supplied attribute, before URL resolution.
+    src: Option<String>,
+    base: Url,
+    referrer_policy: ReferrerPolicy,
+}
+
+type FrameResponse = Result<Loaded, String>;
+type FrameLoad = Box<dyn FnOnce(&Engine) -> FrameFetch>;
+
+enum FrameFetch {
+    Document { response: Receiver<FrameResponse>, client: Option<rabbithole_script::ServiceWorkerClient> },
+    ServiceWorker { navigation: Box<crate::PendingServiceWorkerNavigation>, loader: Box<crate::Loader>, viewport: Viewport },
+}
+
+impl FrameFetch {
+    fn document(response: Receiver<FrameResponse>) -> Self {
+        Self::Document { response, client: None }
+    }
+}
+
+enum PendingFrameDocument {
+    BeforeUnload(FrameLoad),
+    /// Retained while the callback can start a different navigation.
+    DispatchingBeforeUnload,
+    Fetching { response: FrameFetch, since: std::time::Instant },
+}
+
+impl PendingFrameDocument {
+    fn fetching(response: FrameFetch) -> Self {
+        Self::Fetching { response, since: std::time::Instant::now() }
+    }
+}
+
+fn fetch_frame_document(load: impl FnOnce() -> FrameResponse + Send + 'static) -> Receiver<FrameResponse> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(load());
+    });
+    rx
+}
+
+fn loaded_frame_document(result: FrameResponse) -> Receiver<FrameResponse> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = tx.send(result);
+    rx
+}
+
+fn frame_destination(doc: &Document, node: NodeId) -> Destination {
+    match doc.tag(node) {
+        Some("frame") => Destination::Frame,
+        Some("iframe") => Destination::IFrame,
+        _ => Destination::Document,
+    }
+}
+
+fn frame_service_worker_allowed(sandboxed_ancestor: bool, doc: &Document, node: NodeId) -> bool {
+    matches!(doc.tag(node), Some("frame" | "iframe"))
+        && !sandboxed_ancestor
+        && !lacks_frame_sandbox_permission(doc, node, "allow-same-origin")
+}
+
+/// One `<iframe>` of a page and the document inside it.
+pub struct ChildFrame {
+    /// The iframe element in the owner's document.
+    pub node: NodeId,
+    /// Frame id (stable across navigations of the frame).
+    pub id: u64,
+    pub source: FrameSource,
+    pub page: Option<Box<Page>>,
+    pending: Option<PendingFrameDocument>,
+    /// A location navigation superseded the child resource that delayed
+    /// the owner. Its replacement has its own navigation lifecycle.
+    replaced_load: bool,
+    /// The page shows a previous source; the current one must be loaded.
+    stale: bool,
+    /// No navigation has replaced the initial about:blank document.
+    initial_document: bool,
+    /// The initial about:blank load event was deferred with a nonblank source.
+    deferred_initial_load: bool,
+    /// This navigation was initiated with `loading=lazy` and does not delay its owner.
+    lazy_load: bool,
+    lazy_navigation: Option<LazyFrameNavigation>,
+    /// Content box size (CSS px) the child is laid out for.
+    pub size: (f32, f32),
+    /// The owner (an `<object>` showing an SVG image) paints its image:
+    /// the document is only there for scripts, never painted or hit.
+    script_only: bool,
+    /// The child changed: [`Engine::paint_frames`] must look at it.
+    pub(crate) dirty: bool,
+    /// The child changed since `image` was painted (it is painted again
+    /// when the page is presented).
+    unpainted: bool,
+    pub(crate) image: Option<Arc<Image>>,
+    /// The child painted at device scale 1, kept to repaint only what
+    /// changed (like the top-level page) instead of everything.
+    canvas: Option<Canvas>,
+    /// Where the owner draws `image` (see [`Page::frame_plane_candidates`]).
+    plane: Option<FramePlane>,
+}
+
+impl ChildFrame {
+    /// The frame's page changed (a script did not tell): it is painted again.
+    pub(crate) fn mark_changed(&mut self, changed: bool) {
+        self.dirty |= changed;
+    }
+
+    /// The browsing context keeps its current document while its script runs.
+    pub(crate) fn has_document(&self) -> bool {
+        self.page.is_some() || DETACHED.with(|d| d.borrow().iter().any(|&(id, _)| id == self.id))
+    }
+
+    fn start_load(&mut self, engine: &Engine, load: impl FnOnce(&Engine) -> FrameFetch + 'static) {
+        // A running old child may be temporarily detached from this slot.
+        let notify = !self.initial_document && self.page.as_ref().is_none_or(|page| page.has_scripts());
+        self.pending = Some(if notify {
+            PendingFrameDocument::BeforeUnload(Box::new(load))
+        } else {
+            PendingFrameDocument::fetching(load(engine))
+        });
+    }
+
+    fn take_mutated_meta_refresh(&mut self, scripting: bool) -> Option<crate::PendingNavigation> {
+        let page = self.page.as_mut()?;
+        page.take_mutated_meta_refresh(scripting, self.initial_document)
+    }
+
+    fn needs_load(&self) -> bool {
+        self.pending.is_none() && (self.stale || !self.has_document())
+    }
+
+    fn same_source(&self, source: &FrameSource, src: Option<&str>) -> bool {
+        self.source == *source || self.lazy_navigation.as_ref().is_some_and(|navigation| {
+            match (&self.source, source) {
+                (FrameSource::Srcdoc(_), _) | (_, FrameSource::Srcdoc(_)) => false,
+                _ => navigation.src.as_deref() == src,
+            }
+        })
+    }
+}
+
+/// Child frames of a page.
+#[derive(Default)]
+pub struct Frames {
+    pub children: Vec<ChildFrame>,
+    parser_frontier: Option<Box<ParserFrameFrontier>>,
+    lazy_history_base: Option<Box<Url>>,
+    /// The frame elements of the document and their sources, as last
+    /// found by [`Engine::sync_frames`] (see [`FrameScan`]).
+    scan: Option<FrameScan>,
+}
+
+/// The `<iframe>` / `<frame>` elements of a document in tree order with
+/// their sources, valid while the document has the same incarnation and
+/// mutation count, the base URL is the same (sources resolve against it)
+/// and scripting is still on or off (`<noscript>` content).
+struct FrameScan {
+    doc: rabbithole_dom::DocumentWeak,
+    epoch: u64,
+    base: Url,
+    uses_fallback_base: bool,
+    fallback_base: Url,
+    scripting: bool,
+    nodes: Vec<NodeId>,
+    sources: Vec<FrameSource>,
+}
+
+/// Before the parser's next blocking script, initial lazy navigations
+/// beyond that script have no insertion-time request yet.
+struct ParserFrameFrontier {
+    doc: rabbithole_dom::DocumentWeak,
+    original_nodes: usize,
+    next_script: NodeId,
+    first_waiting: Option<NodeId>,
+}
+
+impl Frames {
+    pub(crate) fn child_page_mut(&mut self, index: usize) -> Option<&mut Page> {
+        self.children.get_mut(index)?.page.as_deref_mut()
+    }
+
+    pub fn get(&self, node: NodeId) -> Option<&ChildFrame> {
+        self.children.iter().find(|f| f.node == node)
+    }
+
+    fn index_after_callback(&self, index: usize, id: u64) -> Option<usize> {
+        if self.children.get(index).is_some_and(|frame| frame.id == id) {
+            return Some(index);
+        }
+        self.children.iter().position(|frame| frame.id == id)
+    }
+
+    pub(crate) fn begin_parser_lazy_frames(&mut self, doc: &Document, next_script: NodeId) {
+        self.parser_frontier = Some(Box::new(ParserFrameFrontier {
+            doc: doc.weak_identity(),
+            original_nodes: doc.node_count(),
+            next_script,
+            first_waiting: None,
+        }));
+    }
+
+    pub(crate) fn advance_parser_lazy_frames(&mut self, next_script: Option<NodeId>) -> bool {
+        let Some(frontier) = self.parser_frontier.as_mut() else { return false };
+        let cutoff = next_script.unwrap_or(frontier.original_nodes);
+        let crossed_frame = frontier.first_waiting.is_some_and(|node| node < cutoff);
+        frontier.next_script = cutoff;
+        if next_script.is_none() {
+            self.parser_frontier = None;
+        }
+        crossed_frame
+    }
+
+    pub(crate) fn set_lazy_history_base(&mut self, base: Url) {
+        if self.lazy_history_base.as_deref() != Some(&base) {
+            self.lazy_history_base = Some(Box::new(base));
+            self.scan = None;
+        }
+    }
+}
+
+/// A message posted to another frame, waiting to be delivered.
+#[derive(Debug, Clone)]
+pub(crate) struct FrameMessage {
+    pub from: u64,
+    pub from_origin: String,
+    pub to: u64,
+    pub data: String,
+    pub target_origin: String,
+}
+
+/// A storage area changed in document `from` (see
+/// [`Engine::route_frame_messages`]).
+pub(crate) struct StorageNotice {
+    pub from: u64,
+    pub origin: String,
+    pub local: bool,
+    pub key: Option<String>,
+    pub old: Option<String>,
+    pub new: Option<String>,
+    pub url: String,
+}
+
+#[derive(Debug, Default, Clone)]
+struct FrameEntry {
+    parent: Option<u64>,
+    owner: Option<NodeId>,
+    local_focus: Option<NodeId>,
+    children: Vec<u64>,
+    url: String,
+    /// `name` attribute of the hosting iframe (named frame access).
+    name: Option<String>,
+    /// Only live JavaScript WindowProxies own this binding.
+    proxy_documents: HashMap<Option<String>, Weak<rabbithole_script::FrameProxyDocument>>,
+}
+
+#[derive(Clone)]
+pub(crate) enum FrameNavigation {
+    Navigate(Url),
+    ReloadSrcdoc(Url),
+}
+
+impl From<PendingNavigation> for FrameNavigation {
+    fn from(nav: PendingNavigation) -> Self {
+        if nav.reload_srcdoc {
+            Self::ReloadSrcdoc(nav.request.url)
+        } else {
+            Self::Navigate(nav.request.url)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FocusSelection {
+    Legacy(u64),
+    Shared(Option<u64>),
+}
+
+impl FocusSelection {
+    fn context(self) -> Option<u64> {
+        match self {
+            Self::Legacy(frame) => Some(frame),
+            Self::Shared(frame) => frame,
+        }
+    }
+}
+
+/// The frame tree of every page of an engine (what scripts can see of
+/// other frames), plus queued cross-frame messages and navigations.
+#[derive(Default)]
+pub struct FrameRegistry {
+    entries: HashMap<u64, FrameEntry>,
+    /// The selected browsing context, keyed by top-level context.
+    focused: HashMap<u64, FocusSelection>,
+    pub(crate) outbox: Vec<FrameMessage>,
+    pub(crate) navigations: Vec<(u64, FrameNavigation)>,
+    pub(crate) storage: Vec<StorageNotice>,
+}
+
+impl FrameRegistry {
+    pub(crate) fn observe_frame_document(&mut self, frame: u64, origin: Option<String>) -> Option<Rc<rabbithole_script::FrameProxyDocument>> {
+        let entry = self.entries.get_mut(&frame)?;
+        entry.proxy_documents.retain(|_, binding| binding.strong_count() != 0);
+        if let Some(binding) = entry.proxy_documents.get(&origin).and_then(Weak::upgrade) {
+            return Some(binding);
+        }
+        let binding = Rc::new(rabbithole_script::FrameProxyDocument::new(frame, origin.clone()));
+        entry.proxy_documents.insert(origin, Rc::downgrade(&binding));
+        Some(binding)
+    }
+
+    fn focus_root(&self, mut frame: u64) -> u64 {
+        while let Some(parent) = self.parent(frame) {
+            frame = parent;
+        }
+        frame
+    }
+
+    fn child_towards(&self, ancestor: u64, mut frame: u64) -> Option<u64> {
+        while let Some(parent) = self.parent(frame) {
+            if parent == ancestor {
+                return Some(frame);
+            }
+            frame = parent;
+        }
+        None
+    }
+
+    pub(crate) fn common_frame_ancestor(&self, mut source: u64, target: u64) -> Option<u64> {
+        loop {
+            if source == target || self.child_towards(source, target).is_some() {
+                return Some(source);
+            }
+            source = self.parent(source)?;
+        }
+    }
+
+    pub(crate) fn focused_context(&self, frame: u64) -> Option<u64> {
+        let root = self.focus_root(frame);
+        self.focused.get(&root).copied().unwrap_or(FocusSelection::Legacy(root)).context()
+    }
+
+    pub(crate) fn focus_is_in_descendant(&self, frame: u64) -> bool {
+        self.focused_context(frame).and_then(|selected| self.child_towards(frame, selected)).is_some()
+    }
+
+    pub(crate) fn document_has_focus(&self, frame: u64) -> bool {
+        self.focused_context(frame).is_some_and(|selected| frame == selected || self.child_towards(frame, selected).is_some())
+    }
+
+    /// An ancestor exposes the iframe leading to the selected context.
+    /// Each document can also have its own focused element.
+    pub(crate) fn focused_node(&self, frame: u64) -> Option<Option<NodeId>> {
+        let root = self.focus_root(frame);
+        let Some(&selected) = self.focused.get(&root) else {
+            return (frame != root).then_some(None);
+        };
+        let local = self.entries.get(&frame)?.local_focus;
+        let owner = selected.context().and_then(|context| self.child_towards(frame, context))
+            .and_then(|child| self.frame_owner(child));
+        Some(match selected {
+            FocusSelection::Legacy(_) => owner.or(local),
+            FocusSelection::Shared(_) => local.or(owner),
+        })
+    }
+
+    pub(crate) fn local_focused_node(&self, frame: u64) -> Option<NodeId> {
+        self.entries.get(&frame)?.local_focus
+    }
+
+    pub(crate) fn select_shared_focus(&mut self, frame: u64, selected: bool) {
+        if self.entries.contains_key(&frame) {
+            self.focused.insert(self.focus_root(frame), FocusSelection::Shared(selected.then_some(frame)));
+        }
+    }
+
+    /// The child on the selected shared-realm focus chain, independently
+    /// of the element each ancestor exposes through activeElement.
+    fn shared_focused_child(&self, frame: u64) -> Option<u64> {
+        let FocusSelection::Shared(Some(selected)) = self.focused.get(&self.focus_root(frame)).copied()? else {
+            return None;
+        };
+        self.child_towards(frame, selected)
+    }
+
+    pub(crate) fn forget_disconnected_focus(&mut self, frame: u64, document: &Document) {
+        if let Some(owner) = self.shared_focused_child(frame).and_then(|child| self.frame_owner(child)) {
+            if !document.is_connected(owner) {
+                self.select_shared_focus(frame, false);
+            }
+        }
+    }
+
+    pub(crate) fn frame_owner(&self, frame: u64) -> Option<NodeId> {
+        self.entries.get(&frame)?.owner
+    }
+
+    pub(crate) fn update_focus(&mut self, frame: u64, node: Option<NodeId>, update: rabbithole_script::focus::FocusUpdate) {
+        use rabbithole_script::focus::FocusUpdate;
+
+        let root = self.focus_root(frame);
+        let selection = self.focused.get(&root).copied().unwrap_or(FocusSelection::Legacy(root));
+        let selected = selection.context();
+        let activate = match update {
+            FocusUpdate::ClearElement => matches!(selection, FocusSelection::Legacy(selected)
+                if frame == selected || self.child_towards(frame, selected).is_some()),
+            FocusUpdate::ActivateContext => true,
+            FocusUpdate::KeepContext => false,
+        };
+        let Some(entry) = self.entries.get_mut(&frame) else { return };
+        entry.local_focus = node;
+        if activate {
+            if selected != Some(frame) {
+                if let Some(previous) = selected.and_then(|selected| self.entries.get_mut(&selected)) {
+                    previous.local_focus = None;
+                }
+            }
+            let selection = match selection {
+                FocusSelection::Shared(Some(selected)) if selected == frame => selection,
+                _ => FocusSelection::Legacy(frame),
+            };
+            self.focused.insert(root, selection);
+        }
+    }
+
+    fn reset_document_focus(&mut self, frame: u64) {
+        if let Some(entry) = self.entries.get_mut(&frame) {
+            entry.local_focus = None;
+        }
+    }
+
+    pub(crate) fn history_url_changed(&mut self, id: u64, url: &str) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.url = url.to_owned();
+        }
+    }
+
+    pub fn parent(&self, id: u64) -> Option<u64> {
+        self.entries.get(&id).and_then(|e| e.parent)
+    }
+    pub fn children(&self, id: u64) -> Vec<u64> {
+        self.entries.get(&id).map(|e| e.children.clone()).unwrap_or_default()
+    }
+    pub fn exists(&self, id: u64) -> bool {
+        self.entries.contains_key(&id)
+    }
+    pub fn url(&self, id: u64) -> Option<String> {
+        self.entries.get(&id).map(|e| e.url.clone())
+    }
+    /// The `name` of the iframe hosting frame `id`.
+    pub fn name(&self, id: u64) -> Option<String> {
+        self.entries.get(&id)?.name.clone()
+    }
+    /// The child of frame `id` whose iframe is named `name`.
+    pub fn named_child(&self, id: u64, name: &str) -> Option<u64> {
+        self.entries.get(&id)?.children.iter().copied().find(|c| self.entries.get(c).and_then(|e| e.name.as_deref()) == Some(name))
+    }
+    fn remove_tree(&mut self, id: u64) {
+        if !self.focused.is_empty() {
+            let root = self.focus_root(id);
+            if id == root {
+                self.focused.remove(&root);
+            } else if let Some(selection) = self.focused.get(&root).copied() {
+                if selection.context().is_some_and(|selected| selected == id || self.child_towards(id, selected).is_some()) {
+                    match selection {
+                        FocusSelection::Legacy(_) => {
+                            let parent = self.parent(id).expect("non-root frame has a parent");
+                            self.reset_document_focus(parent);
+                            self.focused.insert(root, FocusSelection::Legacy(parent));
+                        }
+                        FocusSelection::Shared(_) => self.select_shared_focus(id, false),
+                    }
+                }
+            }
+        }
+        if let Some(e) = self.entries.remove(&id) {
+            for binding in e.proxy_documents.values().filter_map(Weak::upgrade) {
+                binding.detach();
+            }
+            for c in e.children {
+                self.remove_tree(c);
+            }
+        }
+        self.outbox.retain(|m| m.to != id);
+    }
+}
+
+/// Origin used for messages and `targetOrigin` checks. Documents without
+/// a network origin (about:blank, srcdoc) inherit their parent's.
+/// Is frame `id` `page` or one of its descendants?
+fn find_frame_page(page: &Page, id: u64) -> bool {
+    page.frame_id == id || page.frames.children.iter().any(|c| c.id == id || c.page.as_ref().map(|p| find_frame_page(p, id)).unwrap_or(false))
+}
+
+fn origin_of(page: &Page) -> String {
+    page.frame_origin.clone().unwrap_or_else(|| page.url.origin())
+}
+
+pub(crate) fn page_origin(page: &Page) -> String {
+    origin_of(page)
+}
+
+/// A serialized opaque origin never grants access to a shared realm.
+pub(crate) fn frame_access_origin(page: &Page, shared: bool) -> Option<String> {
+    let origin = origin_of(page);
+    (!shared || (!page.frame_origin_sandboxed && !matches!(origin.as_str(), "null" | ""))).then_some(origin)
+}
+
+/// The page of frame `id` anywhere below `page`.
+pub(crate) fn find_frame_page_mut(page: &mut Page, id: u64) -> Option<&mut Page> {
+    for c in page.frames.children.iter_mut() {
+        let Some(child) = c.page.as_mut() else { continue };
+        if child.frame_id == id {
+            c.dirty = true;
+            return Some(child);
+        }
+        if let Some(p) = find_frame_page_mut(child, id) {
+            c.dirty = true;
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Iframe size from its attributes (the default 300×150 otherwise): the
+/// natural size of the frame raster, so layout sizes the box exactly as
+/// it would without content.
+fn attr_size(doc: &Document, node: NodeId) -> (f32, f32) {
+    let parse = |v: Option<&str>| v.and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| *v >= 0.0);
+    (parse(doc.attr(node, "width")).unwrap_or(300.0), parse(doc.attr(node, "height")).unwrap_or(150.0))
+}
+
+fn find_box_mut(b: &mut LayoutBox, node: NodeId) -> Option<&mut LayoutBox> {
+    if b.node == Some(node) && b.pseudo.is_none() {
+        return Some(b);
+    }
+    b.children.iter_mut().find_map(|c| find_box_mut(c, node))
+}
+
+fn find_box(b: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
+    if b.node == Some(node) && b.pseudo.is_none() {
+        return Some(b);
+    }
+    b.children.iter().find_map(|c| find_box(c, node))
+}
+
+impl Page {
+    pub(crate) fn bridged_frame_document(&mut self) -> Option<rabbithole_script::FrameDocument> {
+        if self.frame_document_handle.is_none() {
+            self.frame_document_handle = rabbithole_script::FrameDocument::new(self.frame_id, &mut self.doc);
+        }
+        self.frame_document_handle.clone()
+    }
+}
+
+impl Engine {
+    fn frame_proxy_documents(&self, frame: u64) -> Vec<Rc<rabbithole_script::FrameProxyDocument>> {
+        self.frames.borrow().entries.get(&frame).map_or_else(Vec::new, |entry| {
+            entry.proxy_documents.values().filter_map(Weak::upgrade).collect()
+        })
+    }
+
+    fn publish_frame_proxy_document(&self, page: &mut Page) -> bool {
+        let bindings = self.frame_proxy_documents(page.frame_id);
+        if bindings.is_empty() {
+            return false;
+        }
+        let origin = frame_access_origin(page, true);
+        let mut observed = false;
+        for binding in bindings {
+            if origin.as_deref().is_some_and(|origin| binding.observes(origin)) {
+                self.initialize_frame_proxy_document(page, &binding);
+                observed = true;
+            } else if self.shared_frame_agents {
+                binding.commit_shared(None);
+            } else {
+                binding.commit(None);
+            }
+        }
+        observed
+    }
+
+    pub(crate) fn initialize_frame_proxy_document(&self, page: &mut Page, binding: &rabbithole_script::FrameProxyDocument) {
+        if self.shared_frame_agents {
+            let identity = page.doc.live_point_identity();
+            binding.commit_shared(Some(identity.clone()));
+            if let (Some(serial), Some(agent)) = (page.script.realm_serial, page.script.agent.as_ref()) {
+                binding.bind_shared_document(&identity, serial, agent);
+            }
+        } else {
+            binding.commit(page.bridged_frame_document());
+        }
+    }
+
+    pub(crate) fn bind_shared_frame_proxy_documents(&self, page: &mut Page) {
+        if !self.shared_frame_agents {
+            return;
+        }
+        let bindings = self.frame_proxy_documents(page.frame_id);
+        if bindings.is_empty() {
+            return;
+        }
+        let (Some(serial), Some(agent)) = (page.script.realm_serial, page.script.agent.as_ref()) else { return };
+        let identity = page.doc.live_point_identity();
+        for binding in bindings {
+            binding.bind_shared_document(&identity, serial, agent);
+        }
+    }
+
+    fn frame_page_is_active(&self, page: &Page) -> bool {
+        page.frame_depth == 0 || self.frames.borrow().exists(page.frame_id)
+    }
+
+    pub(crate) fn focused_node(&self, page: &Page) -> Option<NodeId> {
+        self.frames.borrow().focused_node(page.frame_id).unwrap_or(page.state.focused)
+    }
+
+    fn active_focus_node(&self, page: &Page) -> Option<NodeId> {
+        if self.frame_page_is_active(page) && self.frames.borrow().document_has_focus(page.frame_id) {
+            self.focused_node(page)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn sync_page_focus(&self, page: &mut Page) -> Option<NodeId> {
+        let focused = self.active_focus_node(page).filter(|&node| page.doc.is_connected(node));
+        if self.update_page_focus(page, focused) {
+            page.script.dom_dirty |= page.has_dynamic_rules;
+            let local = self.focused_node(page);
+            if let Some(host) = page.script.host.as_mut() {
+                host.set_focused(local);
+            }
+        }
+        focused
+    }
+
+    /// Run `f` on the page of child frame `i`, detached from `page` and
+    /// with `page` on the ancestor stack (so scripts in the child can reach
+    /// their parent's document). The child is put back afterwards.
+    pub(crate) fn with_child<R>(&self, page: &mut Page, i: usize, f: impl FnOnce(&mut Page) -> R) -> Option<R> {
+        let id = page.frames.children.get(i)?.id;
+        let mut child = page.frames.children.get_mut(i)?.page.take()?;
+        let r = {
+            let _g = AncestorGuard::push(page);
+            let _detached = DetachedFrameGuard::push(&mut child);
+            f(&mut child)
+        };
+        if let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id) {
+            if c.page.is_none() {
+                c.page = Some(child);
+            }
+        }
+        // The child's scripts may have changed this document or activated
+        // its frame owner while this document's script host was in use.
+        self.sync_page_focus(page);
+        if page.script.dom_dirty && page.script.host.is_some() {
+            page.script.dom_dirty = false;
+            self.restyle(page);
+        }
+        Some(r)
+    }
+
+    /// Run an embedder operation in the existing browsing context, retaining
+    /// the ancestor guard used by normal frame input and script dispatch.
+    /// Returns None when the context was removed; no Page pointer is retained.
+    pub fn with_browsing_context<R>(&self, page: &mut Page, id: u64, run: impl FnOnce(&mut Page) -> R) -> Option<R> {
+        if page.frame_id == id { return Some(run(page)); }
+        let mut run = Some(run);
+        self.with_frame(page, id, &mut |child| run.take().expect("frame callback runs once")(child))
+    }
+
+    /// Install a request already loaded by an embedder into an existing child.
+    /// The normal frame installer owns ID/origin/realm and parent load events.
+    pub fn install_browsing_context(&self, page: &mut Page, id: u64, loaded: Loaded) -> Option<ScriptOutcome> {
+        fn owner(page: &Page, id: u64) -> Option<(u64, NodeId)> {
+            for child in &page.frames.children {
+                if child.id == id { return Some((page.frame_id, child.node)); }
+                if let Some(found) = child.page.as_deref().and_then(|page| owner(page, id)) { return Some(found); }
+            }
+            None
+        }
+        let (parent, node) = owner(page, id)?;
+        self.with_browsing_context(page, parent, |page| {
+            let index=page.frames.children.iter().position(|child|child.id==id && child.node==node)?;
+            // An older in-flight request must not overwrite this navigation.
+            page.frames.children[index].pending=None;
+            page.frames.children[index].stale=false;
+            let mut outcome=ScriptOutcome::default();
+            self.install_frame(page,index,Ok(loaded),None,&mut outcome);
+            Some(outcome)
+        }).flatten()
+    }
+
+    /// Run `f` on the page of descendant frame `id` of `page` (detached
+    /// like [`Engine::with_child`], every page between them on the
+    /// ancestor stack).
+    pub(crate) fn with_frame<R>(&self, page: &mut Page, id: u64, f: &mut dyn FnMut(&mut Page) -> R) -> Option<R> {
+        if let Some(i) = page.frames.children.iter().position(|c| c.id == id) {
+            return self.with_child(page, i, |c| f(c));
+        }
+        let i = page.frames.children.iter().position(|c| c.page.as_ref().map(|p| find_frame_page(p, id)).unwrap_or(false))?;
+        self.with_child(page, i, |c| self.with_frame(c, id, f)).flatten()
+    }
+
+    fn with_script_frame<R>(&self, page: &mut Page, id: u64, run: &mut dyn FnMut(&mut Page) -> R) -> Option<R> {
+        if id == page.frame_id {
+            return None;
+        }
+        let owner = self.frames.borrow().common_frame_ancestor(page.frame_id, id)?;
+        let branch = if owner == page.frame_id { page } else { active_frame_ancestor(owner)? };
+        if branch.frame_id == id {
+            // This ancestor is already guarded. A resident browsing context
+            // in another branch must be taken out of its slot before JS.
+            Some(run(branch))
+        } else {
+            self.with_frame(branch, id, run)
+        }
+    }
+
+    /// Run a same-origin request in the realm of frame `id` (see
+    /// [`rabbithole_script::FrameCall`]): a descendant of `page`, or an
+    /// ancestor (or a frame below one) of the page whose script is running
+    /// (`parent.f()` from a child). None when the frame is cross-origin,
+    /// gone, or running script itself.
+    pub(crate) fn call_in_frame(&self, page: &mut Page, id: u64, call: rabbithole_script::FrameCall) -> Option<rabbithole_script::FrameReply> {
+        let origin = frame_access_origin(page, self.shared_frame_agents)?;
+        let mut call = Some(call);
+        let mut run = |child: &mut Page| {
+            if frame_access_origin(child, self.shared_frame_agents).as_ref() != Some(&origin) {
+                return None;
+            }
+            // A document without scripts of its own (the initial
+            // about:blank) gets its realm when a parent first scripts it.
+            if child.script.host.is_none() && !child.script.scripts_ran && self.scripting {
+                self.ensure_script_host(child);
+            }
+            let mut host = child.script.host.take()?;
+            let reply = {
+                let mut env = EngineEnv { engine: self, page: child };
+                host.frame_call(&mut env, call.take()?)
+            };
+            child.script.host = Some(host);
+            // Restyled and repainted on the next sync (or layout query).
+            child.script.dom_dirty = true;
+            Some(reply)
+        };
+        let r = self.with_script_frame(page, id, &mut run).flatten();
+        if r.is_some() {
+            TOUCHED.with(|t| {
+                let mut t = t.borrow_mut();
+                if !t.contains(&id) {
+                    t.push(id);
+                }
+            });
+        }
+        r
+    }
+
+    /// Microtask checkpoint of the frames scripts of `page` called into.
+    pub(crate) fn frame_microtasks(&self, page: &mut Page) {
+        let ids = TOUCHED.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        for id in ids {
+            let mut run = |child: &mut Page| {
+                if let Some(mut host) = child.script.host.take() {
+                    {
+                        let mut env = EngineEnv { engine: self, page: child };
+                        host.run_jobs(&mut env);
+                    }
+                    child.script.host = Some(host);
+                    child.script.dom_dirty = true;
+                }
+            };
+            self.with_script_frame(page, id, &mut run);
+        }
+    }
+
+    /// Whether `node` owns a child frame (an `<iframe>`, `<frame>`, ...).
+    pub fn is_frame_owner(page: &Page, node: NodeId) -> bool {
+        Self::child_index(page, node).is_some()
+    }
+
+    fn child_index(page: &Page, node: NodeId) -> Option<usize> {
+        page.frames.children.iter().position(|c| c.node == node)
+    }
+}
+
+impl Page {
+    /// Whether the video of a child frame (nested ones included) has a
+    /// picture the page has not painted yet.
+    pub fn frames_video_pending(&self) -> bool {
+        self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.incr.video_frame_pending || p.frames_video_pending()))
+    }
+
+    /// The child owning the press can hold capture outside its viewport.
+    pub(crate) fn captured_pointer_frame(&self) -> Option<NodeId> {
+        let node = self.pointer.frame_press?;
+        let child = self.frames.get(node)?.page.as_deref()?;
+        (child.pointer.tracks_capture(&child.doc) || child.captured_pointer_frame().is_some()).then_some(node)
+    }
+
+    /// The loaded child documents with their iframe content boxes
+    /// (document coordinates), for the embedder's touch routing.
+    pub fn frame_pages(&self) -> Vec<(Rect, &Page)> {
+        self.frames.children.iter().filter(|c| !c.script_only).filter_map(|c| Some((self.frame_content_rect(c.node)?, c.page.as_deref()?))).collect()
+    }
+
+    /// Content box (document coordinates) of the iframe hosting `frame`.
+    pub fn frame_content_rect(&self, node: NodeId) -> Option<Rect> {
+        find_box(&self.layout.root, node).map(|b| b.content_rect)
+    }
+
+    /// The child frame (iframe element, child page) at viewport point
+    /// `(x, y)`, with the point in the child's viewport coordinates.
+    fn frame_at_viewport(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
+        let node = self.node_at_viewport(x, y)?;
+        let f = self.frames.get(node)?;
+        if f.script_only {
+            return None;
+        }
+        f.page.as_ref()?;
+        let r = self.frame_content_rect(node)?;
+        let (dx, dy) = (x + self.page_scroll.0, y + self.page_scroll.1);
+        Some((node, dx - r.x, dy - r.y))
+    }
+
+    /// Cursor and link under viewport point `(x, y)` for the embedder's
+    /// pointer feedback, looking into the frame under the point (nested
+    /// frames included).
+    pub fn hover_info(&self, x: f32, y: f32) -> HoverInfo {
+        if let Some((node, cx, cy)) = self.frame_at_viewport(x, y) {
+            if let Some(child) = self.frames.get(node).and_then(|c| c.page.as_deref()) {
+                return child.hover_info(cx - child.page_scroll.0, cy - child.page_scroll.1);
+            }
+        }
+        let node = self.node_at_viewport(x, y);
+        let link = node.and_then(|n| self.link_of(n));
+        let mut cursor = match self.cursor_at(x + self.page_scroll.0, y + self.page_scroll.1) {
+            "pointer" => "pointer",
+            "text" => "text",
+            _ => "default",
+        };
+        if link.is_some() {
+            cursor = "pointer";
+        }
+        if let Some(c) = node.and_then(|n| self.control_of(n)) {
+            if matches!(self.control_kind(c), crate::forms::ControlKind::Text | crate::forms::ControlKind::Password | crate::forms::ControlKind::TextArea) {
+                cursor = "text";
+            }
+        }
+        HoverInfo { cursor, link }
+    }
+
+    fn frame_mut(&mut self, node: NodeId) -> Option<&mut ChildFrame> {
+        self.frames.children.iter_mut().find(|f| f.node == node)
+    }
+
+    /// Visit this page and every descendant frame page.
+    pub fn for_each_frame_page(&self, f: &mut dyn FnMut(&Page)) {
+        f(self);
+        for c in &self.frames.children {
+            if let Some(p) = &c.page {
+                p.for_each_frame_page(f);
+            }
+        }
+    }
+
+    /// Lazy embeds do not delay the owner's load event. Eager children
+    /// finish after their own load-delaying descendants.
+    pub(crate) fn has_load_delaying_frame(&self) -> bool {
+        self.frames.children.iter().any(|c| {
+            !c.replaced_load && !c.lazy_load
+                && (c.pending.is_some() || c.page.as_ref().is_some_and(|p|
+                    p.script.waiting_for_load || p.script.frame_initial_load_pending || p.script.frame_load_pending))
+        })
+    }
+
+    fn lazy_frame_near_viewport(&self, node: NodeId) -> bool {
+        let viewport = Rect::new(self.page_scroll.0, self.page_scroll.1, self.viewport.width, self.viewport.height);
+        self.layout.near_scrollports(&self.doc, node, viewport, LAZY_FRAME_MARGIN)
+    }
+
+    /// Any frame load still in progress (this page or below)?
+    pub fn frames_loading(&self) -> bool {
+        self.frames.children.iter().any(|c| c.pending.is_some() || c.page.as_ref().map(|p| p.script.waiting_for_load || p.script.frame_load_pending || p.script.frame_initial_load_pending || p.frames_loading()).unwrap_or(false))
+    }
+
+    pub(crate) fn frames_next_due(&self) -> Option<f64> {
+        let mut due: Option<f64> = None;
+        // Poll background loads every 25 ms (engine clock), every 4 ms in
+        // their first second (a nearby or cached document arrives within a
+        // few milliseconds; waiting for a slow poll would dominate).
+        let now = std::time::Instant::now();
+        let poll = |since| {
+            let young = now.saturating_duration_since(since) < std::time::Duration::from_secs(1);
+            let interval = std::time::Duration::from_millis(if young { 4 } else { 25 });
+            self.image_state.clock.map(|origin| (now + interval).saturating_duration_since(origin).as_secs_f64() * 1000.0).unwrap_or(0.0)
+        };
+        for c in &self.frames.children {
+            let d = match &c.pending {
+                Some(PendingFrameDocument::Fetching { since, .. }) => Some(poll(*since)),
+                Some(_) => Some(0.0),
+                None => c.page.as_ref().and_then(|p| if p.script.frame_load_pending || p.script.frame_initial_load_pending { Some(0.0) } else { p.next_script_due() }),
+            };
+            if let Some(d) = d {
+                due = Some(due.map(|x: f64| x.min(d)).unwrap_or(d));
+            }
+        }
+        due
+    }
+}
+
+impl Engine {
+    pub(crate) fn resume_visible_lazy_frames(&self, page: &mut Page) {
+        if page.frames.children.iter().any(|c| c.lazy_navigation.is_some() && c.needs_load() && page.lazy_frame_near_viewport(c.node)) {
+            self.sync_frames(page);
+        }
+    }
+
+    /// Reconcile the page's child frames with its `<iframe>` elements and
+    /// their laid-out sizes; start loads, resize and repaint children.
+    /// Called after every layout of the page.
+    /// Resize the viewport of child frame `id` to its iframe's current
+    /// content box (the parent's layout must be up to date), so the
+    /// frame's media queries see it before the next frame sync.
+    pub(crate) fn update_frame_viewport(&self, page: &mut Page, id: u64) {
+        let Some(i) = page.frames.children.iter().position(|c| c.id == id) else { return };
+        let node = page.frames.children[i].node;
+        let Some(r) = page.frame_content_rect(node) else { return };
+        let s = (r.w.max(0.0), r.h.max(0.0));
+        let c = &mut page.frames.children[i];
+        if (s.0 - c.size.0).abs() <= 0.01 && (s.1 - c.size.1).abs() <= 0.01 {
+            return;
+        }
+        c.size = s;
+        c.dirty = true;
+        if let Some(p) = c.page.as_mut() {
+            let vp = Viewport { width: s.0.max(1.0), height: s.1.max(1.0) };
+            if p.viewport != vp {
+                p.viewport = vp;
+                p.script.dom_dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn retire_detached_frames(&self, page: &mut Page) {
+        for node in page.doc.take_detached_frame_owners() {
+            let Some(index) = Self::child_index(page, node) else { continue };
+            let frame = page.frames.children.remove(index);
+            {
+                let mut registry = self.frames.borrow_mut();
+                registry.remove_tree(frame.id);
+                if let Some(owner) = registry.entries.get_mut(&page.frame_id) {
+                    owner.children.retain(|&id| id != frame.id);
+                }
+            }
+            if frame.image.is_some() {
+                page.images.remove(&node);
+            }
+            if page.pointer.frame_hover == Some(node) {
+                page.pointer.frame_hover = None;
+            }
+            if page.pointer.frame_press == Some(node) {
+                page.pointer.frame_press = None;
+            }
+            page.script.dom_dirty = true;
+        }
+    }
+
+    pub(crate) fn sync_frames(&self, page: &mut Page) {
+        if !self.frame_page_is_active(page) {
+            // A callback can outlive removal of its frame. Nothing in that
+            // retained document may register new browsing contexts.
+            return;
+        }
+        self.retire_detached_frames(page);
+        if page.frames.parser_frontier.as_ref().is_some_and(|frontier| !frontier.doc.is_for(&page.doc)) {
+            page.frames.parser_frontier = None;
+        }
+        let epoch = page.doc.epoch();
+        let fallback = frame_fallback_base(page);
+        let fresh = page.frames.scan.as_ref().is_some_and(|s| s.epoch == epoch && s.scripting == self.scripting && s.doc.is_for(&page.doc) && &s.fallback_base == fallback);
+        if !fresh {
+            let nodes: Vec<NodeId> = if page.frame_depth >= MAX_DEPTH {
+                Vec::new()
+            } else {
+                // With scripting on, `<noscript>` content is inert. Frames
+                // in connected shadow trees have browsing contexts too
+                // (after the document tree's, which keep their indices):
+                // without one, a frame's document was dropped and
+                // recreated on every sync while scripts still held nodes
+                // of the old one.
+                let roots = std::iter::once(Document::ROOT).chain(page.doc.connected_shadow_roots());
+                roots
+                    .flat_map(|r| page.doc.descendants(r))
+                    .filter(|&n| (matches!(page.doc.tag(n), Some("iframe" | "frame")) || rabbithole_layout::object_shows_document(&page.doc, n) || (self.scripting && rabbithole_layout::object_has_script_document(&page.doc, n))) && !(self.scripting && crate::in_noscript(&page.doc, n)))
+                    .take(MAX_FRAMES_PER_PAGE)
+                    .collect()
+            };
+            let explicit_base = if nodes.is_empty() { None } else { frame_explicit_base(page) };
+            let uses_fallback_base = explicit_base.is_none();
+            let base = explicit_base.unwrap_or_else(|| fallback.clone());
+            let lazy_base = if uses_fallback_base {
+                page.frames.lazy_history_base.as_deref().unwrap_or(&base)
+            } else {
+                &base
+            };
+            let sources = nodes.iter().map(|&node| {
+                let source_base = if frame_has_lazy_loading(&page.doc, node) { lazy_base } else { &base };
+                frame_source(&page.doc, node, source_base)
+            }).collect();
+            page.frames.scan = Some(FrameScan { doc: page.doc.weak_identity(), epoch, base, uses_fallback_base, fallback_base: fallback.clone(), scripting: self.scripting, nodes, sources });
+        }
+        let repeated_srcdoc = std::mem::take(&mut page.doc.pending_srcdoc);
+        let changed_src = std::mem::take(&mut page.doc.pending_iframe_src);
+        let scan = page.frames.scan.as_ref().expect("frame scan");
+        if scan.nodes.is_empty() && page.frames.children.is_empty() {
+            page.frames.parser_frontier = None;
+            return;
+        }
+        let base = scan.base.clone();
+        let lazy_base = if scan.uses_fallback_base { page.frames.lazy_history_base.as_deref().cloned() } else { None };
+        let iframes = scan.nodes.clone();
+        let sources = scan.sources.clone();
+        let mut reg = self.frames.borrow_mut();
+        // Removed iframes drop their browsing context.
+        let before = page.frames.children.len();
+        page.frames.children.retain(|c| {
+            let keep = iframes.contains(&c.node);
+            if !keep {
+                page.doc.untrack_frame_owner(c.node);
+                reg.remove_tree(c.id);
+            }
+            keep
+        });
+        let mut changed = before != page.frames.children.len();
+        for (&node, source) in iframes.iter().zip(sources) {
+            match page.frames.children.iter_mut().find(|c| c.node == node) {
+                Some(c) if c.same_source(&source, page.doc.attr(node, "src"))
+                    && !repeated_srcdoc.contains(&node)
+                    && !(c.lazy_navigation.is_some() && changed_src.contains(&node)) => {}
+                Some(c) => {
+                    // `src` changed: navigate the frame. The current
+                    // document stays until the new one arrives (scripts
+                    // keep seeing the initial about:blank document).
+                    c.source = source;
+                    c.script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
+                    c.replaced_load = false;
+                    c.pending = None;
+                    c.stale = true;
+                    c.lazy_load = false;
+                    c.lazy_navigation = None;
+                    if let Some(p) = c.page.as_mut() {
+                        p.script.frame_load_pending = false;
+                        p.script.frame_initial_load_pending = false;
+                    }
+                    changed = true;
+                }
+                None => {
+                    let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None, plane: None });
+                    if matches!(page.doc.tag(node), Some("iframe" | "frame")) {
+                        page.doc.track_frame_owner(node);
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            // Document order.
+            page.frames.children.sort_by_key(|c| iframes.iter().position(|&n| n == c.node));
+        }
+        let id = page.frame_id;
+        let entry = reg.entries.entry(id).or_default();
+        entry.url = page.url.to_string();
+        entry.children = page.frames.children.iter().map(|c| c.id).collect();
+        for c in &page.frames.children {
+            let e = reg.entries.entry(c.id).or_default();
+            e.parent = Some(id);
+            e.owner = Some(c.node);
+            e.name = page.doc.attr(c.node, "name").map(|s| s.to_string());
+            if let Some(p) = &c.page {
+                e.url = p.script.host.as_ref().and_then(|host| host.location_override()).unwrap_or_else(|| p.url.to_string());
+            }
+        }
+        drop(reg);
+
+        // Sizes from layout; start loads.
+        let base_loader = {
+            let mut l = self.loader.bound_to_frames_of(page);
+            l.defer_scripts = false;
+            l.xml_documents = true;
+            l
+        };
+        // A frame without a document and without `src` gets its initial
+        // about:blank document now (not through a later load, which would
+        // replace a document scripts already wrote into and fire a stray
+        // `load`).
+        let blank: Vec<NodeId> = page.frames.children.iter().filter(|c| c.pending.is_none() && c.source == FrameSource::Blank && !c.has_document()).map(|c| c.node).collect();
+        for node in blank {
+            self.create_blank_frame(page, node);
+        }
+        let mut first_waiting: Option<NodeId> = None;
+        for i in 0..page.frames.children.len() {
+            let node = page.frames.children[i].node;
+            let size = page.frame_content_rect(node).map(|r| (r.w.max(0.0), r.h.max(0.0)));
+            let lazy = page.frames.children[i].needs_load() && self.scripting && !page.frame_scripts_disabled
+                && frame_has_lazy_loading(&page.doc, node);
+            let waits_for_parser = lazy && page.frames.children[i].lazy_navigation.is_none()
+                && page.frames.parser_frontier.as_ref().is_some_and(|frontier| {
+                    node > frontier.next_script && node < frontier.original_nodes
+                        && !changed_src.contains(&node) && !repeated_srcdoc.contains(&node)
+                });
+            let defer = lazy && (waits_for_parser || !page.lazy_frame_near_viewport(node));
+            let referrer_source = page.location_url();
+            let c = &mut page.frames.children[i];
+            let hidden = page.frame_hidden || size.is_none();
+            if let Some(s) = size.filter(|s| (s.0 - c.size.0).abs() > 0.01 || (s.1 - c.size.1).abs() > 0.01) {
+                c.size = s;
+                c.dirty = true;
+            }
+            if let Some(p) = c.page.as_mut() {
+                let viewport = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
+                let visibility_changed = p.frame_hidden != hidden;
+                let resized = size.is_some() && p.viewport != viewport;
+                if p.script.dom_dirty || p.incr.fonts_changed(&p.fonts) || resized || visibility_changed {
+                    p.script.dom_dirty = false;
+                    if resized {
+                        p.viewport = viewport;
+                    }
+                    p.frame_hidden = hidden;
+                    self.restyle(p);
+                    if visibility_changed && !hidden && self.sync_images(p) {
+                        self.relayout_only(p);
+                    }
+                    c.dirty = true;
+                }
+            }
+            if let Some(refresh) = c.take_mutated_meta_refresh(self.scripting) {
+                // Process a child document's refresh before revealing its
+                // deferred source. An owner that replaced src in this sync
+                // already supplied the navigation for this browsing context.
+                if !changed_src.contains(&node) && !repeated_srcdoc.contains(&node) {
+                    self.preserve_replaced_frame_source(page, i);
+                    self.navigate_frame_request(page, node, refresh.request);
+                    continue;
+                }
+            }
+            if c.needs_load() {
+                c.lazy_load |= lazy;
+                let referrer_policy = page.doc.attr(node, "referrerpolicy").and_then(ReferrerPolicy::parse).unwrap_or(page.referrer_policy);
+                if waits_for_parser {
+                    first_waiting = Some(first_waiting.map_or(node, |first| first.min(node)));
+                } else if lazy && c.lazy_navigation.is_none() {
+                    c.lazy_navigation = Some(LazyFrameNavigation {
+                        src: page.doc.attr(node, "src").map(str::to_owned),
+                        base: lazy_base.as_ref().unwrap_or(&base).clone(),
+                        referrer_policy,
+                    });
+                }
+                if defer {
+                    c.stale = true;
+                    if !c.has_document() {
+                        self.create_blank_frame(page, node);
+                    }
+                    continue;
+                }
+                c.stale = false;
+                let vp = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
+                let mut loader = base_loader.clone();
+                // A sandboxed iframe without allow-scripts runs no scripts.
+                if frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node) {
+                    loader.load_scripts = false;
+                }
+                let dest = frame_destination(&page.doc, node);
+                let worker_allowed = frame_service_worker_allowed(page.frame_origin_sandboxed, &page.doc, node);
+                match c.source.clone() {
+                    FrameSource::Blank => {
+                        let url = Url::parse("about:blank").expect("about:blank");
+                        let fallback_base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
+                        c.start_load(self, move |_| {
+                            let blank = "<!doctype html><html><head></head><body></body></html>";
+                            FrameFetch::document(loaded_frame_document(Ok(Loaded::Page(loader.load_srcdoc(blank, url, fallback_base, vp)))))
+                        });
+                    }
+                    FrameSource::Srcdoc(html) => {
+                        let url = Url::parse("about:srcdoc").unwrap_or_else(|| page.url.clone());
+                        let base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
+                        c.start_load(self, move |_| {
+                            FrameFetch::document(fetch_frame_document(move || Ok(Loaded::Page(loader.load_srcdoc(&html, url, base, vp)))))
+                        });
+                    }
+                    FrameSource::Url(url) if url.scheme == "blob" => {
+                        // Object URLs live in the creating realm's blob URL
+                        // store (this page's or an ancestor's).
+                        let key = url.to_string();
+                        let mut resp = page.script.host.as_ref().and_then(|h| h.blob_url_response(&key));
+                        if resp.is_none() {
+                            for a in crate::frames::ancestors() {
+                                // SAFETY: ancestor pages outlive this call (see AncestorGuard).
+                                let a = unsafe { &*a };
+                                resp = a.script.host.as_ref().and_then(|h| h.blob_url_response(&key));
+                                if resp.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                        c.start_load(self, move |_| {
+                            FrameFetch::document(loaded_frame_document(match resp {
+                                Some(r) => Ok(Loaded::Page(loader.load_response(r, vp))),
+                                None => Err("blob URL not found".to_string()),
+                            }))
+                        });
+                    }
+                    FrameSource::Url(url) => {
+                        let policy = c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy);
+                        let req = Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy);
+                        c.start_load(self, move |engine| engine.fetch_frame_request(req, loader, vp, worker_allowed));
+                    }
+                }
+            }
+        }
+        if first_waiting.is_none() {
+            page.frames.parser_frontier = None;
+        } else if let Some(frontier) = page.frames.parser_frontier.as_mut() {
+            frontier.first_waiting = first_waiting;
+        }
+        self.paint_frames(page);
+    }
+
+    /// Give a connected `<iframe>` without a browsing context its initial
+    /// `about:blank` document now (scripts can use `contentDocument` /
+    /// `contentWindow` right after inserting it). A `src` still loads on
+    /// the next sync.
+    pub(crate) fn create_blank_frame(&self, page: &mut Page, node: NodeId) -> Option<u64> {
+        if !self.frame_page_is_active(page) {
+            return None;
+        }
+        self.retire_detached_frames(page);
+        let existing = page.frames.children.iter().position(|c| c.node == node);
+        if let Some(frame) = existing.map(|i| &page.frames.children[i]).filter(|frame| frame.has_document()) {
+            return Some(frame.id);
+        }
+        if existing.is_none() && (!matches!(page.doc.tag(node), Some("iframe" | "frame")) || !page.doc.is_connected(node) || page.frame_depth >= MAX_DEPTH || page.frames.children.len() >= MAX_FRAMES_PER_PAGE) {
+            return None;
+        }
+        let id = existing.map(|i| page.frames.children[i].id).unwrap_or_else(new_frame_id);
+        let rect = page.frame_content_rect(node);
+        let size = rect.map(|r| (r.w, r.h)).unwrap_or_else(|| attr_size(&page.doc, node));
+        let vp = Viewport { width: size.0.max(1.0), height: size.1.max(1.0) };
+        let fallback_base = frame_document_base(page);
+        let blank = Url::parse("about:blank").expect("about:blank");
+        let loaded = self.loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
+        let name = page.doc.attr(node, "name").map(|s| s.to_string());
+        let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
+        let origin_sandboxed = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
+        let hidden = page.frame_hidden || rect.is_none();
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled, origin_sandboxed, hidden, ancestor_origins: ancestor_origins_of(page) }));
+        let mut child = self.build_page_unscripted(loaded, vp);
+        self.frame_context.replace(None);
+        // Keep the initial document available synchronously and queue its
+        // load. The no-src insertion steps can deliver it synchronously;
+        // document.open() replaces it with the new parser's load instead.
+        let deferred_initial_load = frame_source(&page.doc, node, &fallback_base) != FrameSource::Blank;
+        child.script.frame_initial_load_pending = !deferred_initial_load;
+        {
+            let mut reg = self.frames.borrow_mut();
+            let e = reg.entries.entry(id).or_default();
+            e.parent = Some(page.frame_id);
+            e.owner = Some(node);
+            e.url = child.url.to_string();
+            e.name = page.doc.attr(node, "name").map(|s| s.to_string());
+            let parent = reg.entries.entry(page.frame_id).or_default();
+            if !parent.children.contains(&id) {
+                parent.children.push(id);
+            }
+        }
+        self.publish_frame_proxy_document(&mut child);
+        if let Some(i) = existing {
+            // Its document is still loading: show about:blank meanwhile.
+            page.frames.children[i].page = Some(Box::new(child));
+            page.frames.children[i].initial_document = true;
+            page.frames.children[i].deferred_initial_load = deferred_initial_load;
+            page.frames.children[i].dirty = true;
+            return Some(id);
+        }
+        // Source Blank: a `src` attribute shows up as a change on the next
+        // sync and starts the real load.
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None, plane: None });
+        page.doc.track_frame_owner(node);
+        Some(id)
+    }
+
+    /// Restyle frame documents changed by this page's scripts (same-origin
+    /// `contentDocument` access) and repaint them. Returns true when any
+    /// frame changed.
+    pub(crate) fn sync_dirty_frames(&self, page: &mut Page) -> bool {
+        let mut any = false;
+        for i in 0..page.frames.children.len() {
+            let c = &mut page.frames.children[i];
+            let Some(p) = c.page.as_mut() else { continue };
+            self.sync_page_focus(p);
+            let mut changed = self.sync_dirty_frames(p);
+            if p.script.dom_dirty {
+                p.script.dom_dirty = false;
+                self.restyle(p);
+                changed = true;
+            }
+            // A selection changed by a script of another realm.
+            if self.sync_selection(p) {
+                changed = true;
+            }
+            c.dirty |= changed;
+            // A foreign native may already have updated the frame's scroll
+            // or layout. Its cached image still needs to be repainted.
+            any |= c.dirty && !c.script_only;
+            if let Some(refresh) = c.take_mutated_meta_refresh(self.scripting) {
+                let node = c.node;
+                if !page.doc.pending_iframe_src.contains(&node) && !page.doc.pending_srcdoc.contains(&node) {
+                    self.preserve_replaced_frame_source(page, i);
+                    self.navigate_frame_request(page, node, refresh.request);
+                }
+            }
+        }
+        if any {
+            self.paint_frames(page);
+        }
+        any
+    }
+
+    /// Note the child frames that changed since they were last painted
+    /// and bring their layout up to date. Their rasters are made when the
+    /// page is presented
+    /// ([`Engine::present`]), not on every script task or tick; a frame
+    /// that has never been painted is painted now (its raster is what
+    /// layout sees as the iframe's image). Returns true when any frame
+    /// changed (the embedder should present a new frame).
+    pub(crate) fn paint_frames(&self, page: &mut Page) -> bool {
+        let mut any = false;
+        let mut first = false;
+        for c in page.frames.children.iter_mut() {
+            if !c.dirty {
+                continue;
+            }
+            if c.script_only {
+                c.dirty = false;
+                continue;
+            }
+            let Some(child) = c.page.as_mut() else { continue };
+            // Layout and the display list stay as current as the parent's
+            // (only rasterizing waits).
+            self.flush_display_list(child);
+            c.dirty = false;
+            c.unpainted = true;
+            any = true;
+            first |= c.image.is_none();
+        }
+        if first {
+            self.raster_frames(page, true);
+        }
+        any
+    }
+
+    /// Repaint the unpainted child frames (only those without a raster
+    /// yet when `only_new`) into their images and install them in the
+    /// parent's layout and display list (no relayout needed: the raster's
+    /// natural size is what the box was sized from).
+    pub(crate) fn raster_frames(&self, page: &mut Page, only_new: bool) {
+        let mut need_display_list = false;
+        for i in 0..page.frames.children.len() {
+            let c = &mut page.frames.children[i];
+            if c.script_only {
+                continue;
+            }
+            let changed = c.unpainted || c.page.as_ref().is_some_and(|p| frames_unpainted(p));
+            if !changed || (only_new && c.image.is_some()) {
+                continue;
+            }
+            // Far from the area being painted: keep the last raster (the
+            // frame stays unpainted and is rasterized once it comes near).
+            if let (Some(area), true) = (page.incr.present_area, c.image.is_some()) {
+                if !page.layout.near_scrollports(&page.doc, c.node, area, 0.0) {
+                    continue;
+                }
+            }
+            let Some(child) = c.page.as_mut() else { continue };
+            c.unpainted = false;
+            page.incr.frame_rasters += 1;
+            let natural = attr_size(&page.doc, c.node);
+            let natural = (natural.0.round() as u32, natural.1.round() as u32);
+            let raster = self.render_frame_damage(child, c.size, &mut c.canvas, c.image.as_deref(), natural);
+            // A new video picture in the frame is a video update of this
+            // page too (paint statistics, video-only damage).
+            if std::mem::take(&mut child.incr.video_frame_pending) {
+                page.incr.video_frame_pending = true;
+            }
+            // Nothing changed since the last raster.
+            let Some(raster) = raster else { continue };
+            let mut raster = raster.with_natural_size(natural.0, natural.1);
+            raster.frame_raster = true;
+            let img = Arc::new(raster);
+            let old = c.image.replace(img.clone());
+            let node = c.node;
+            page.invalidate_video_foreground();
+            // The box is patched below: the same natural size needs no
+            // relayout.
+            if let Some(old) = page.images.insert(node, img.clone()).filter(|o| (o.natural_width, o.natural_height) == (img.natural_width, img.natural_height)) {
+                page.incr.image_replaced(node, &old, &img);
+            }
+            match find_box_mut(&mut page.layout.root, node) {
+                Some(b) => {
+                    let had = b.image.is_some();
+                    b.image = Some(img.clone());
+                    let mut patched = false;
+                    // Patch the painted item in place only when the raster
+                    // keeps its pixel size (its source rectangle is in raster
+                    // pixels); a resized frame needs a new display list.
+                    if let Some(old) = old.as_ref().filter(|o| o.width == img.width && o.height == img.height) {
+                        let first = page.display_list.items.iter().position(|it| {
+                            matches!(it, rabbithole_layout::DisplayItem::Image { image, .. } if Arc::ptr_eq(image, old))
+                        });
+                        if let Some(first) = first {
+                            // The cached canvas still contains the old image.
+                            // Save it before patching, once per painted list.
+                            page.incr.display_list_will_change(&page.display_list);
+                            for it in &mut page.display_list.items[first..] {
+                                if let rabbithole_layout::DisplayItem::Image { image, .. } = it {
+                                    if Arc::ptr_eq(image, old) {
+                                        *image = img.clone();
+                                        patched = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !had || !patched {
+                        need_display_list = true;
+                    }
+                }
+                None => {}
+            }
+        }
+        if need_display_list {
+            self.rebuild_display_list(page);
+        }
+    }
+
+    /// [`Engine::render_frame`] into the frame's kept
+    /// canvas, repainting only the regions whose display items changed
+    /// since the last paint (the same pixels as a full repaint). `old`,
+    /// the previous raster, gives the pixels outside those regions; None
+    /// when nothing changed and `old` can stay.
+    fn render_frame_damage(&self, child: &mut Page, size: (f32, f32), kept: &mut Option<Canvas>, old: Option<&Image>, natural: (u32, u32)) -> Option<Image> {
+        let scale = self.device_pixel_ratio.max(1.0);
+        let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
+        let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
+        let mut fresh = false;
+        if kept.as_ref().is_none_or(|c| c.width != pw || c.height != ph) {
+            *kept = Some(Canvas::new(pw, ph));
+            child.incr.forget_canvas();
+            fresh = true;
+        }
+        let canvas = kept.as_mut().expect("kept frame canvas");
+        let damage = self.render_damage_scaled(child, canvas, scale);
+        // The previous raster holds this canvas' pixels before the repaint.
+        let old = old.filter(|o| !fresh && o.width == pw && o.height == ph && o.anim.is_none() && o.vector.is_none());
+        let Some(old) = old else { return Some(Image::new(pw, ph, canvas.to_rgba8())) };
+        if damage.is_empty() && (old.natural_width, old.natural_height) == natural {
+            return None;
+        }
+        // Whole pixels covering each region (as `repaint_regions` paints them).
+        let regions: Vec<(u32, u32, u32, u32)> = damage
+            .iter()
+            .map(|r| {
+                let x0 = r.x.floor().clamp(0.0, pw as f32) as u32;
+                let y0 = r.y.floor().clamp(0.0, ph as f32) as u32;
+                let x1 = r.right().ceil().clamp(0.0, pw as f32) as u32;
+                let y1 = r.bottom().ceil().clamp(0.0, ph as f32) as u32;
+                (x0, y0, x1, y1)
+            })
+            .filter(|&(x0, y0, x1, y1)| x1 > x0 && y1 > y0)
+            .collect();
+        let area: u64 = regions.iter().map(|&(x0, y0, x1, y1)| (x1 - x0) as u64 * (y1 - y0) as u64).sum();
+        if area * 2 > pw as u64 * ph as u64 {
+            return Some(Image::new(pw, ph, canvas.to_rgba8()));
+        }
+        let mut rgba = old.rgba.clone();
+        for (x0, y0, x1, y1) in regions {
+            canvas.write_rgba8_region(&mut rgba, x0, y0, x1, y1);
+        }
+        Some(Image::new(pw, ph, rgba))
+    }
+
+    /// Paint a child page's display list `list` at its scroll position
+    /// into an image of the frame's size (device pixels).
+    pub(crate) fn render_frame(&self, child: &Page, list: &rabbithole_layout::DisplayList, size: (f32, f32)) -> Image {
+        let scale = self.device_pixel_ratio.max(1.0);
+        let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
+        let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
+        let mut canvas = Canvas::new(pw, ph);
+        if child.background.a > 0 {
+            canvas.fill_rect(Rect::new(0.0, 0.0, pw as f32, ph as f32), child.background);
+        }
+        let (sx, sy) = child.page_scroll;
+        canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        rabbithole_layout::paint(list, &mut canvas, &child.fonts, sx, sy);
+        canvas.pop_transform();
+        Image::new(pw, ph, canvas.to_rgba8())
+    }
+
+    /// (old, new) images of the frames of `page` changed since they were
+    /// last rasterized, painted now from their current content.
+    pub(crate) fn frame_swaps(&self, page: &Page) -> Vec<(Arc<Image>, Arc<Image>)> {
+        let mut swaps = Vec::new();
+        if !frames_unpainted(page) {
+            return swaps;
+        }
+        for c in &page.frames.children {
+            let (Some(old), Some(child)) = (c.image.as_ref(), c.page.as_ref()) else { continue };
+            if !c.unpainted && !frames_unpainted(child) {
+                continue;
+            }
+            let list = self.display_list_to_paint(child);
+            let natural = attr_size(&page.doc, c.node);
+            let img = self.render_frame(child, &list, c.size).with_natural_size(natural.0.round() as u32, natural.1.round() as u32);
+            swaps.push((old.clone(), Arc::new(img)));
+        }
+        swaps
+    }
+
+    /// Frame work for one tick: build arrived documents, tick children,
+    /// route messages (top-level page only), repaint changed frames.
+    pub(crate) fn tick_frames(&self, page: &mut Page) -> ScriptOutcome {
+        let mut out = ScriptOutcome::default();
+        if page.frames.children.is_empty() && page.frame_depth > 0 {
+            return out;
+        }
+        // Advance at most one navigation per tick. The old document can
+        // post messages while leaving, and the root delivers them before
+        // the next tick can install the new one.
+        let mut advanced_navigation = false;
+        // Scripts run while installing or ticking a frame can add or remove
+        // frames: re-check the bound on every step.
+        let mut i = 0;
+        while let Some(frame) = page.frames.children.get(i) {
+            let id = frame.id;
+            if !advanced_navigation && self.advance_frame_navigation(page, i, &mut out) {
+                advanced_navigation = true;
+                let Some(index) = page.frames.index_after_callback(i, id) else { continue };
+                i = index;
+            }
+            let now = self.start.elapsed().as_secs_f64() * 1000.0 + 0.5;
+            let run = page.frames.children[i].page.as_ref().map(|child| child.next_script_due().map(|d| d <= now).unwrap_or(false) || !child.frames.children.is_empty()).unwrap_or(false);
+            if run {
+                if let Some(o) = self.with_child(page, i, |child| self.tick(child)) {
+                    let Some(index) = page.frames.index_after_callback(i, id) else { continue };
+                    i = index;
+                    let frame = &mut page.frames.children[i];
+                    frame.dirty |= o.relayout;
+                    let node = frame.node;
+                    self.frame_side_effects(page, node, o, &mut out);
+                    let Some(index) = page.frames.index_after_callback(i, id) else { continue };
+                    i = index;
+                }
+            }
+            // The frame's document finished loading again (document.open /
+            // close): the iframe fires `load` in this document.
+            let reloaded = page.frames.children.get_mut(i).and_then(|c| c.page.as_mut()).map(|p| {
+                let initial = std::mem::take(&mut p.script.frame_initial_load_pending);
+                std::mem::take(&mut p.script.frame_load_pending) || initial
+            }).unwrap_or(false);
+            if reloaded && page.script.host.is_some() {
+                let node = page.frames.children[i].node;
+                page.frames.children[i].dirty = true;
+                let o = self.dispatch_event(page, node, "load", EventInit::simple(false, false));
+                out.merge(o);
+                out.relayout = true;
+            }
+            i += 1;
+        }
+        if page.frame_depth == 0 {
+            self.route_frame_messages(page, &mut out);
+        }
+        // Frame console output shows in the page's console, tagged with
+        // the frame's URL.
+        for c in page.frames.children.iter_mut() {
+            if let Some(child) = c.page.as_mut() {
+                if !child.script.console.is_empty() {
+                    let url = child.url.to_string();
+                    let short: String = url.chars().take(80).collect();
+                    for (level, msg) in std::mem::take(&mut child.script.console) {
+                        page.script.console.push((level, format!("[frame {short}] {msg}")));
+                    }
+                }
+            }
+        }
+        if self.paint_frames(page) {
+            out.relayout = true;
+        }
+        out
+    }
+
+    fn advance_frame_navigation(&self, page: &mut Page, i: usize, out: &mut ScriptOutcome) -> bool {
+        let frame = &mut page.frames.children[i];
+        match frame.pending.as_mut() {
+            Some(PendingFrameDocument::BeforeUnload(_)) => {
+                let Some(PendingFrameDocument::BeforeUnload(load)) =
+                    frame.pending.replace(PendingFrameDocument::DispatchingBeforeUnload)
+                else {
+                    unreachable!();
+                };
+                let id = frame.id;
+                let node = frame.node;
+                if let Some(outcome) = self.with_child(page, i, |old| {
+                    self.dispatch_window_event(old, "beforeunload")
+                }) {
+                    // A location change by the leaving document itself
+                    // cannot navigate the frame during its beforeunload.
+                    out.new_windows.extend(outcome.new_windows);
+                    out.dialogs.extend(outcome.dialogs);
+                    out.relayout = true;
+                }
+                if let Some(frame) = page.frames.children.iter_mut().find(|f| f.id == id) {
+                    if matches!(frame.pending, Some(PendingFrameDocument::DispatchingBeforeUnload)) {
+                        frame.pending = page.doc.is_connected(node).then(|| PendingFrameDocument::fetching(load(self)));
+                    }
+                }
+                true
+            }
+            Some(PendingFrameDocument::Fetching { response, .. }) => {
+                if let FrameFetch::ServiceWorker { navigation, loader, viewport } = response {
+                    let result = match self.poll_service_worker_navigation(navigation) {
+                        std::task::Poll::Ready(result) => result,
+                        std::task::Poll::Pending => return false,
+                    };
+                    page.script.console.extend(navigation.take_console());
+                    *response = match result {
+                        Ok(controlled) => {
+                            let rabbithole_script::ServiceWorkerNavigation { response, client } = controlled;
+                            let loader = loader.clone();
+                            let viewport = *viewport;
+                            let response = fetch_frame_document(move || {
+                                let attachment = response.header("content-disposition").is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("attachment"));
+                                if attachment || !crate::is_displayable(&response.content_type) || (response.status >= 400 && response.body.is_empty()) {
+                                    return Err("Service worker response cannot be displayed in a frame".into());
+                                }
+                                Ok(Loaded::Page(loader.load_response(response, viewport)))
+                            });
+                            FrameFetch::Document { response, client: Some(client) }
+                        }
+                        Err(error) => FrameFetch::document(loaded_frame_document(Err(error.to_string()))),
+                    };
+                    return false;
+                }
+                let FrameFetch::Document { response, client } = response else { unreachable!() };
+                let result = match response.try_recv() {
+                    Ok(result) => result,
+                    Err(TryRecvError::Disconnected) => Err("load failed".to_string()),
+                    Err(TryRecvError::Empty) => return false,
+                };
+                let client = client.take();
+                frame.pending = None;
+                self.install_frame(page, i, result, client, out);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Report a `frame-ancestors` violation of the response at `url`, in the
+    /// background: to the `Reporting-Endpoints` endpoint a `report-to`
+    /// directive names (`application/reports+json`), else to the
+    /// `report-uri` endpoints of the policy (`application/csp-report`).
+    fn send_frame_ancestors_report(&self, url: &Url, violation: &rabbithole_net::csp::Violation, endpoints: &[String], group: Option<&str>, named: &[(String, String)]) {
+        let status = if url.is_http() { 200 } else { 0 };
+        let mut requests = Vec::new();
+        if let Some(group) = group {
+            let Some(target) = named.iter().find(|(name, _)| name == group).and_then(|(_, u)| Url::parse_absolute(u)) else { return };
+            let payload = rabbithole_net::reporting::csp_violation_report_json(violation, &url.to_string(), &url.to_string(), "", status, &self.loader.fetcher.user_agent);
+            let request = rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
+                .with_referer(url.clone())
+                .with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+            requests.push(request);
+        } else {
+            let body = rabbithole_net::csp::csp_report_body(violation, &url.to_string(), &url.to_string(), "", status);
+            for endpoint in endpoints {
+                let Some(target) = url.join(endpoint).filter(|u| u.is_http()) else { continue };
+                requests.push(
+                    rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
+                        .with_referer(url.clone())
+                        .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin),
+                );
+            }
+        }
+        for mut request in requests {
+            request.redirect = rabbithole_net::RedirectMode::Error;
+            request.dest = rabbithole_net::Destination::Empty;
+            let fetcher = self.loader.fetcher.clone();
+            std::thread::spawn(move || {
+                let _ = fetcher.request(&request);
+            });
+        }
+    }
+
+    /// A child document arrived: build it (running its scripts) and fire
+    /// `load` on the iframe.
+    fn install_frame(&self, page: &mut Page, i: usize, result: Result<Loaded, String>, client: Option<rabbithole_script::ServiceWorkerClient>, out: &mut ScriptOutcome) {
+        let (node, id, size) = {
+            let c = &page.frames.children[i];
+            (c.node, c.id, c.size)
+        };
+        let vp = Viewport { width: size.0.max(1.0), height: size.1.max(1.0) };
+        // An `<object>` whose document fails to load (or is an HTTP error)
+        // keeps showing its fallback content (HTML §4.8.7).
+        let script_only = page.frames.children[i].script_only;
+        if page.doc.is_element(node, "object") && !matches!(&result, Ok(Loaded::Page(p)) if (200..300).contains(&p.status) || p.status == 0) {
+            if script_only {
+                // The image load reports the object's success or failure.
+                return;
+            }
+            page.images.insert(node, Arc::new(rabbithole_gfx::Image::broken()));
+            page.incr.style_patched(node);
+            return;
+        }
+        let client = client.filter(|_| matches!(&result, Ok(Loaded::Page(_))));
+        let loaded = match result {
+            Ok(Loaded::Page(p)) if p.url.is_http() && (!p.csp_headers.is_empty() || p.x_frame_options.is_some()) => {
+                let ancestors = ancestor_origins_of(page);
+                let (blocked, reports) = frame_response_blocked(&p.csp_headers, p.x_frame_options.as_deref(), &p.url, &ancestors);
+                for (violation, endpoints, group) in &reports {
+                    self.send_frame_ancestors_report(&p.url, violation, endpoints, group.as_deref(), &p.reporting_endpoints);
+                }
+                if blocked {
+                    // An empty document with an opaque origin: the parent
+                    // cannot reach it and none of the response's scripts run.
+                    self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("data:text/html,").expect("data URL"), vp)
+                } else {
+                    p
+                }
+            }
+            Ok(Loaded::Page(p)) => p,
+            // Downloads and failures show an empty frame.
+            _ => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
+        };
+        let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
+        let name = page.doc.attr(node, "name").map(|s| s.to_string());
+        let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
+        let origin_sandboxed = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
+        let hidden = page.frame_hidden || page.frame_content_rect(node).is_none();
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled, origin_sandboxed, hidden, ancestor_origins: ancestor_origins_of(page) };
+        self.frame_context.replace(Some(ctx));
+        let mut child = self.build_page_unscripted(loaded, vp);
+        self.frame_context.replace(None);
+        if child.url.scheme == "about" && child.url.path == "blank"
+            && child.base_url == child.url && child.doc.fallback_base.is_none() {
+            child.inherit_about_base(frame_document_base(page));
+        }
+        // A mature response commits the document before its first parser
+        // script. While that script calls back into its parent, lookups
+        // reach this Page through DETACHED instead of the previous Page.
+        if let Some(old) = page.frames.children[i].page.take() {
+            let mut reg = self.frames.borrow_mut();
+            for descendant in &old.frames.children {
+                reg.remove_tree(descendant.id);
+            }
+            drop(reg);
+            if let Some(host) = page.script.host.as_mut() {
+                host.forget_frame_document(id);
+            }
+        }
+        {
+            let mut registry = self.frames.borrow_mut();
+            registry.reset_document_focus(id);
+            if let Some(entry) = registry.entries.get_mut(&id) {
+                entry.url = child.url.to_string();
+            }
+        }
+        let observed_document = self.publish_frame_proxy_document(&mut child);
+        {
+            let _ancestor = AncestorGuard::push(page);
+            let _detached = DetachedFrameGuard::push(&mut child);
+            if let Some(client) = client.filter(|_| !origin_sandboxed) {
+                self.bind_service_worker_navigation_client(&mut child, client);
+            }
+            self.finish_page_load(&mut child);
+            if observed_document && self.shared_frame_agents && self.scripting && self.frame_page_is_active(&child) {
+                // A scriptless document still needs the realm that an
+                // already exposed WindowProxy will retain after removal.
+                self.ensure_script_host(&mut child);
+            }
+        }
+        let nav = child.script.pending_navigation.take();
+        // Scripts can remove this container, or install a newer Page.
+        // The committed document can only return to its own vacant slot.
+        let Some(i) = page.frames.children.iter().position(|frame| frame.id == id) else { return };
+        let frame = &mut page.frames.children[i];
+        if frame.page.is_some() || !page.doc.is_connected(node) {
+            return;
+        }
+        frame.initial_document = false;
+        frame.deferred_initial_load = false;
+        frame.page = Some(Box::new(child));
+        page.frames.children[i].dirty = true;
+        if let Some(nav) = nav {
+            self.apply_frame_navigation(page, node, nav);
+        }
+        // Nested eager frames may still delay this document's window load.
+        // (A script-only document's owner fires `load` for its image.)
+        if !script_only && page.script.host.is_some() && !page.frames.children[i].page.as_ref().is_some_and(|p| p.script.waiting_for_load) {
+            let o = self.dispatch_event(page, node, "load", EventInit::simple(false, false));
+            out.merge(o);
+        }
+        out.relayout = true;
+    }
+
+    /// Apply a synthetic click's effects to the same context that handled it.
+    pub(crate) fn frame_click_done(&self, page: &mut Page, node: NodeId, id: u64, mut o: ScriptOutcome, out: &mut ScriptOutcome) {
+        if let Some(c) = page.frames.children.iter_mut().find(|frame| frame.id == id) {
+            c.dirty = true;
+        } else {
+            o.navigation = None;
+        }
+        self.frame_side_effects(page, node, o, out);
+        if self.paint_frames(page) {
+            out.relayout = true;
+        }
+    }
+
+    /// Apply what a child frame's scripts asked for: navigations load in
+    /// the frame, new windows and dialogs go to the embedder.
+    fn frame_side_effects(&self, page: &mut Page, node: NodeId, o: ScriptOutcome, out: &mut ScriptOutcome) {
+        out.new_windows.extend(o.new_windows);
+        out.dialogs.extend(o.dialogs);
+        if let Some(nav) = o.navigation {
+            self.apply_frame_navigation(page, node, nav);
+        }
+    }
+
+    fn apply_frame_navigation(&self, page: &mut Page, node: NodeId, nav: PendingNavigation) {
+        if nav.reload_srcdoc {
+            self.reload_frame_srcdoc(page, node, nav.request.url);
+        } else {
+            self.navigate_frame_request(page, node, nav.request);
+        }
+    }
+
+    fn navigate_frame_action(&self, page: &mut Page, node: NodeId, navigation: FrameNavigation) {
+        match navigation {
+            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url),
+            FrameNavigation::ReloadSrcdoc(url) => self.reload_frame_srcdoc(page, node, url),
+        }
+    }
+
+    fn reload_frame_srcdoc(&self, page: &mut Page, node: NodeId, url: Url) {
+        let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
+        let Some(frame) = page.frame_mut(node) else { return };
+        let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
+        let mut loader = self.loader.clone();
+        loader.defer_scripts = false;
+        loader.xml_documents = true;
+        loader.load_scripts &= !scripts_disabled;
+        let viewport = Viewport { width: frame.size.0.max(1.0), height: frame.size.1.max(1.0) };
+        frame.stale = false;
+        // Parse the committed inline resource again. The owner could have
+        // since changed its base or started a different attribute navigation.
+        frame.start_load(self, move |_| {
+            FrameFetch::document(fetch_frame_document(move || {
+                Ok(Loaded::Page(loader.load_srcdoc(&srcdoc.html, url, srcdoc.fallback_base.clone(), viewport)))
+            }))
+        });
+    }
+
+    /// Apply a navigation before frame synchronization can install the
+    /// request it supersedes, or before a later `src` change overtakes it.
+    pub(crate) fn replace_pending_frame_navigation(&self, page: &mut Page, id: u64, navigation: &FrameNavigation) -> bool {
+        if matches!(navigation, FrameNavigation::Navigate(url) if url.scheme == "javascript") { return false; }
+        let Some(i) = page.frames.children.iter().position(|c| c.id == id) else { return false };
+        let c = &page.frames.children[i];
+        let node = c.node;
+        if c.pending.is_none() && !(c.lazy_load && c.stale) {
+            let blank_lazy_frame = c.source == FrameSource::Blank && frame_has_lazy_loading(&page.doc, node);
+            if !blank_lazy_frame {
+                return false;
+            }
+        }
+        self.preserve_replaced_frame_source(page, i);
+        self.navigate_frame_action(page, node, navigation.clone());
+        true
+    }
+
+    fn preserve_replaced_frame_source(&self, page: &mut Page, i: usize) {
+        let c = &page.frames.children[i];
+        let node = c.node;
+        if c.lazy_load && c.stale && c.lazy_navigation.is_none() {
+            // An explicit navigation can reach a placeholder while the
+            // parser is still before its source. Preserve that source's
+            // identity so a later base change cannot reinstate it.
+            let base = frame_explicit_base(page).unwrap_or_else(|| {
+                page.frames.lazy_history_base.as_deref().unwrap_or_else(|| frame_fallback_base(page)).clone()
+            });
+            let referrer_policy = page.doc.attr(node, "referrerpolicy").and_then(ReferrerPolicy::parse).unwrap_or(page.referrer_policy);
+            page.frames.children[i].lazy_navigation = Some(LazyFrameNavigation {
+                src: page.doc.attr(node, "src").map(str::to_owned), base, referrer_policy,
+            });
+        }
+        page.frames.children[i].replaced_load = true;
+    }
+
+    /// Load `url` in the frame hosted by `node`.
+    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url) {
+        let mut request = Request::get(url);
+        if let Some(child) = page.frames.get(node).and_then(|frame| frame.page.as_ref()) {
+            request = request.with_referer(child.url.clone());
+        }
+        self.navigate_frame_request(page, node, request);
+    }
+
+    fn navigate_frame_request(&self, page: &mut Page, node: NodeId, request: Request) {
+        let url = &request.url;
+        if url.scheme == "javascript" {
+            return;
+        }
+        // A navigation to a fragment of the frame's current document (a
+        // hash router setting `location = '#/'` while it loads) stays in
+        // that document: no new fetch. If it was the initial blank
+        // document, deliver the load delayed by the now canceled source.
+        if let Some(i) = Self::child_index(page, node) {
+            let c = &page.frames.children[i];
+            let id = c.id;
+            let same_document = url.fragment.is_some() && c.pending.is_none()
+                && c.page.as_ref().is_some_and(|p| p.location_url().without_fragment() == url.without_fragment());
+            if same_document {
+                if let Some(Some(o)) = self.with_child(page, i, |child| self.navigate_fragment(child, url.clone(), true, false)) {
+                    if let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id) {
+                        c.dirty |= o.relayout;
+                        if c.lazy_load && c.stale {
+                            c.stale = false;
+                            if std::mem::take(&mut c.deferred_initial_load) {
+                                if let Some(child) = c.page.as_mut() {
+                                    child.script.frame_initial_load_pending = true;
+                                }
+                            }
+                        }
+                        if let Some(child) = c.page.as_ref() {
+                            if let Some(entry) = self.frames.borrow_mut().entries.get_mut(&c.id) {
+                                entry.url = child.location_url().to_string();
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        // Keep the iframe's `src` as the author set it; the frame shows
+        // the new document.
+        self.load_frame_request(page, node, request);
+    }
+
+    /// Deliver queued `postMessage`s and frame navigations anywhere in the
+    /// tree below (and including) the top-level `page`.
+    fn route_frame_messages(&self, page: &mut Page, out: &mut ScriptOutcome) {
+        for _ in 0..8 {
+            let (msgs, navs, storage) = {
+                let mut reg = self.frames.borrow_mut();
+                MAIL.with(|m| m.set(false));
+                (std::mem::take(&mut reg.outbox), std::mem::take(&mut reg.navigations), std::mem::take(&mut reg.storage))
+            };
+            if msgs.is_empty() && navs.is_empty() && storage.is_empty() {
+                break;
+            }
+            for n in &storage {
+                let o = storage_in_tree(self, page, n);
+                out.merge(o);
+            }
+            for (id, navigation) in navs {
+                navigate_in_tree(self, page, id, navigation);
+            }
+            for m in msgs {
+                if let Some(o) = deliver_in_tree(self, page, &m) {
+                    out.merge(o);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ input
+
+    /// Route a pointer move into the frame under the point (and out of
+    /// the one the pointer left). Returns true when the point is over a
+    /// frame (the child handled it).
+    pub(crate) fn frame_pointer_move(&self, page: &mut Page, x: f32, y: f32, m: crate::Modifiers, captured: Option<NodeId>, out: &mut ScriptOutcome) -> bool {
+        let hit = captured.and_then(|node| {
+            let rect = page.frame_content_rect(node)?;
+            Some((node, x + page.page_scroll.0 - rect.x, y + page.page_scroll.1 - rect.y))
+        }).or_else(|| page.frame_at_viewport(x, y));
+        let prev = page.pointer.frame_hover;
+        if prev.is_some() && prev != hit.map(|h| h.0) {
+            if let Some(i) = prev.and_then(|n| Self::child_index(page, n)) {
+                let id = page.frames.children[i].id;
+                if let Some(o) = self.with_child(page, i, |child| self.pointer_move(child, -1.0, -1.0, m)) {
+                    if let Some(index) = page.frames.index_after_callback(i, id) {
+                        page.frames.children[index].dirty |= o.relayout;
+                    }
+                }
+            }
+        }
+        page.pointer.frame_hover = hit.map(|h| h.0);
+        let Some((node, cx, cy)) = hit else { return false };
+        if let Some(i) = Self::child_index(page, node) {
+            let id = page.frames.children[i].id;
+            if let Some(mut o) = self.with_child(page, i, |child| self.pointer_move(child, cx, cy, m)) {
+                if let Some(index) = page.frames.index_after_callback(i, id) {
+                    page.frames.children[index].dirty |= o.relayout;
+                } else {
+                    o.navigation = None;
+                }
+                self.frame_side_effects(page, node, o, out);
+            }
+        }
+        if self.paint_frames(page) {
+            out.relayout = true;
+        }
+        true
+    }
+
+    /// A press over a frame: focus the iframe and press inside the child.
+    pub(crate) fn frame_pointer_down(&self, page: &mut Page, x: f32, y: f32, button: u8, m: crate::Modifiers, count: u8) -> Option<crate::pointer::PointerDown> {
+        let (node, cx, cy) = page.frame_at_viewport(x, y)?;
+        let mut out = ScriptOutcome::default();
+        page.pointer.pointer_modality = true;
+        if button == crate::pointer::BUTTON_PRIMARY {
+            out.merge(self.focus_element(page, Some(node)));
+        }
+        page.pointer.frame_press = Some(node);
+        page.pointer.down = None;
+        page.pointer.pressed = false;
+        let i = Self::child_index(page, node)?;
+        let id = page.frames.children[i].id;
+        let mut d = self.with_child(page, i, |child| self.pointer_down_counted(child, cx, cy, button, m, count))?;
+        let mut o = std::mem::take(&mut d.outcome);
+        let live = page.frames.index_after_callback(i, id);
+        if let Some(index) = live {
+            page.frames.children[index].dirty = true;
+        } else {
+            o.navigation = None;
+        }
+        self.frame_side_effects(page, node, o, &mut out);
+        if self.paint_frames(page) {
+            out.relayout = true;
+        }
+        let navigating = button == crate::pointer::BUTTON_SECONDARY && out.navigation.is_some();
+        Some(crate::pointer::PointerDown {
+            target: (live.is_some() && !navigating).then_some(node),
+            prevented: true,
+            context_menu_prevented: navigating || d.context_menu_prevented,
+            outcome: out,
+        })
+    }
+
+    /// Release after a press that started in a frame: released in the
+    /// child (activation behaviour runs there).
+    pub(crate) fn frame_pointer_up(&self, page: &mut Page, x: f32, y: f32, button: u8, m: crate::Modifiers, count: u8, dispatch_double_click: bool) -> Option<crate::pointer::PointerUp> {
+        let node = page.pointer.frame_press.take()?;
+        let r = page.frame_content_rect(node)?;
+        let (cx, cy) = (x + page.page_scroll.0 - r.x, y + page.page_scroll.1 - r.y);
+        let mut out = ScriptOutcome::default();
+        let i = Self::child_index(page, node)?;
+        let id = page.frames.children[i].id;
+        let mut up = self.with_child(page, i, |child| self.finish_pointer_up(child, cx, cy, button, m, count, dispatch_double_click))?;
+        let o = std::mem::take(&mut up.outcome);
+        let Some(index) = page.frames.index_after_callback(i, id) else {
+            self.frame_side_effects(page, node, ScriptOutcome { navigation: None, ..o }, &mut out);
+            out.relayout = true;
+            return Some(crate::pointer::PointerUp { target: None, clicked: None, action: crate::ClickAction::None, outcome: out });
+        };
+        page.frames.children[index].dirty = true;
+        let action = match up.action {
+            crate::ClickAction::Navigate { url, new_tab: false } => {
+                self.navigate_frame_node(page, node, url);
+                crate::ClickAction::Changed
+            }
+            crate::ClickAction::Submit { form, submitter } => {
+                let req = page.frame_mut(node).and_then(|c| c.page.as_ref()).and_then(|p| p.submit_request(form, submitter, &|_| Vec::new()));
+                if let Some(req) = req {
+                    self.load_frame_request(page, node, req);
+                }
+                crate::ClickAction::Changed
+            }
+            a @ crate::ClickAction::Navigate { .. } => a,
+            _ => crate::ClickAction::Changed,
+        };
+        self.frame_side_effects(page, node, o, &mut out);
+        if self.paint_frames(page) {
+            out.relayout = true;
+        }
+        Some(crate::pointer::PointerUp { target: Some(node), clicked: None, action, outcome: out })
+    }
+
+    pub(crate) fn load_frame_request(&self, page: &mut Page, node: NodeId, req: Request) {
+        let dest = frame_destination(&page.doc, node);
+        let worker_allowed = frame_service_worker_allowed(page.frame_origin_sandboxed, &page.doc, node);
+        let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
+        let Some(frame) = page.frame_mut(node) else { return };
+        let viewport = Viewport { width: frame.size.0.max(1.0), height: frame.size.1.max(1.0) };
+        let mut loader = self.loader.clone();
+        loader.defer_scripts = false;
+        loader.xml_documents = true;
+        if scripts_disabled { loader.load_scripts = false; }
+        frame.stale = false;
+        frame.start_load(self, move |engine| engine.fetch_frame_request(req.with_dest(dest), loader, viewport, worker_allowed));
+    }
+
+    fn fetch_frame_request(&self, request: Request, loader: crate::Loader, viewport: Viewport, worker_allowed: bool) -> FrameFetch {
+        if worker_allowed && self.service_workers.controls_navigation(&request.url) {
+            match self.begin_service_worker_navigation(request.clone(), viewport) {
+                Ok(Some(navigation)) => return FrameFetch::ServiceWorker { navigation: Box::new(navigation), loader: Box::new(loader), viewport },
+                Err(error) => return FrameFetch::document(loaded_frame_document(Err(error.to_string()))),
+                Ok(None) => {}
+            }
+        }
+        FrameFetch::document(fetch_frame_document(move || loader.load_request(&request, viewport).map_err(|error| error.to_string())))
+    }
+
+    /// Wheel scrolling over a frame (document point of the owner):
+    /// scroll the child's inner scroll container or the child page.
+    pub(crate) fn frame_scroll_at(&self, page: &mut Page, x: f32, y: f32, dx: f32, dy: f32) -> Option<bool> {
+        let (vx, vy) = (x - page.page_scroll.0, y - page.page_scroll.1);
+        let (node, cx, cy) = page.frame_at_viewport(vx, vy)?;
+        let c = page.frame_mut(node)?;
+        let child = c.page.as_mut()?;
+        let (sx, sy) = child.page_scroll;
+        let scrolled = if self.scroll_at(child, cx + sx, cy + sy, dx, dy) {
+            true
+        } else {
+            let max_x = (child.content_width() - child.viewport.width).max(0.0);
+            let max_y = (child.content_height() - child.viewport.height).max(0.0);
+            let nx = (sx + dx).clamp(0.0, max_x);
+            let ny = (sy + dy).clamp(0.0, max_y);
+            if (nx, ny) != (sx, sy) {
+                self.set_page_scroll(child, nx, ny);
+                true
+            } else {
+                false
+            }
+        };
+        if scrolled {
+            c.dirty = true;
+            self.paint_frames(page);
+        }
+        Some(scrolled)
+    }
+
+    /// A key press while an iframe has focus: `keydown`/`keyup` go to the
+    /// child's focused element (or body), and printable keys / Backspace
+    /// edit a focused text control there. None when no frame has focus.
+    pub fn frame_key_event(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers) -> Option<ScriptOutcome> {
+        self.frame_key_event_with_paste(page, key, code, pressed, m, None)
+    }
+
+    /// Whether keyboard input goes into a child frame (the same routing
+    /// as [`Engine::frame_key_event_with_paste`]): the embedder must then
+    /// forward keys instead of using them for its own shortcuts.
+    pub fn keyboard_goes_to_frame(&self, page: &Page) -> bool {
+        let shared = self.frames.borrow().shared_focused_child(page.frame_id).is_some();
+        shared || self.active_focus_node(page).filter(|&node| page.doc.is_connected(node)).and_then(|node| Self::child_index(page, node)).is_some()
+    }
+
+    pub fn frame_key_event_with_paste(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers, paste: Option<&str>) -> Option<ScriptOutcome> {
+        let shared_owner = {
+            let registry = self.frames.borrow();
+            registry.shared_focused_child(page.frame_id).and_then(|frame| registry.frame_owner(frame))
+        };
+        let node = shared_owner.or_else(|| self.active_focus_node(page)).filter(|&node| page.doc.is_connected(node))?;
+        let i = Self::child_index(page, node)?;
+        let id = page.frames.children[i].id;
+        page.frames.children[i].page.as_ref()?;
+        let mut o = self.with_child(page, i, |child| match self.frame_key_event_with_paste(child, key, code, pressed, m, paste) {
+            Some(o) => o,
+            None => key_into_page(self, child, key, code, pressed, m, paste),
+        })?;
+        let mut out = ScriptOutcome { default_prevented: o.default_prevented, ..Default::default() };
+        out.new_windows = std::mem::take(&mut o.new_windows);
+        out.dialogs = std::mem::take(&mut o.dialogs);
+        if let Some(index) = page.frames.index_after_callback(i, id) {
+            page.frames.children[index].dirty |= o.relayout;
+            if let Some(nav) = o.navigation {
+                self.navigate_frame_action(page, node, nav.into());
+            }
+        }
+        c_dirty_paint(self, page);
+        out.relayout = true;
+        Some(out)
+    }
+}
+
+fn c_dirty_paint(engine: &Engine, page: &mut Page) {
+    engine.paint_frames(page);
+}
+
+/// Some frame below `page` changed since it was last rasterized.
+pub(crate) fn frames_unpainted(page: &Page) -> bool {
+    page.frames.children.iter().any(|c| c.unpainted || c.page.as_ref().is_some_and(|p| frames_unpainted(p)))
+}
+
+
+impl Engine {
+    /// Keyboard input for a page without an embedder's editing machinery
+    /// (WebDriver-style test automation): route through focused frames to
+    /// the element receiving `keydown`/`keyup` and simple text editing.
+    pub fn key_input(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers) -> ScriptOutcome {
+        let ordinary_key_press = pressed && !m.ctrl && !m.alt && !m.meta;
+        if ordinary_key_press {
+            page.pointer.pointer_modality = false;
+        }
+        if let Some(outcome) = self.frame_key_event(page, key, code, pressed, m) {
+            return outcome;
+        }
+        key_into_page(self, page, key, code, pressed, m, None)
+    }
+}
+
+/// Keyboard input for a page without the embedder's editing machinery
+/// (a frame): key events to the focused element, simple text editing.
+fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers, paste: Option<&str>) -> ScriptOutcome {
+    let focused = engine.sync_page_focus(page);
+    let target = focused.or_else(|| page.doc.body());
+    let Some(target) = target else { return ScriptOutcome::default() };
+    let init = crate::scripting::key_init(key, code, m.ctrl, m.shift, m.alt, m.meta, false);
+    let mut out = engine.dispatch_event(page, target, if pressed { "keydown" } else { "keyup" }, init);
+    if pressed && !out.default_prevented && out.navigation.is_none() && crate::scripting::key_fires_keypress(key, m.ctrl, m.meta) {
+        let init = crate::scripting::key_init(key, code, m.ctrl, m.shift, m.alt, m.meta, false);
+        let press = engine.dispatch_event(page, target, "keypress", init);
+        // A canceled keypress suppresses the character's insertion.
+        out.default_prevented |= press.default_prevented;
+        out.merge(press);
+    }
+    if let Some(summary) = engine.summary_key_default(page, key, pressed, out.default_prevented || out.navigation.is_some(), m) {
+        out.merge(summary);
+        return out;
+    }
+    if !pressed || out.default_prevented || out.navigation.is_some() {
+        return out;
+    }
+    if key == "Escape" {
+        if let Some(close) = engine.cancel_modal(page) {
+            out.merge(close);
+            return out;
+        }
+    }
+    if key == "Tab" && !m.ctrl && !m.alt && !m.meta {
+        if let Some(next) = page.next_sequential_focus(page.state.focused, !m.shift) {
+            out.merge(engine.focus_element(page, Some(next)));
+        }
+        return out;
+    }
+    if let Some(edit) = engine.clipboard_key_default(page, key, m, paste)
+        .or_else(|| engine.editable_key_default(page, key, m))
+        .or_else(|| engine.document_selection_key_default(page, key, m)) {
+        out.merge(edit);
+        return out;
+    }
+    let (scrolled, o) = engine.keyboard_scroll(page, key, m);
+    if scrolled {
+        out.merge(o);
+        return out;
+    }
+    if m.ctrl || m.alt || m.meta { return out; }
+    let Some(focused) = page.state.focused else { return out };
+    if key == "Enter" {
+        if let Some(activation) = engine.button_enter_default(page, focused, m) {
+            out.merge(activation);
+            return out;
+        }
+        if page.doc.is_element(focused, "input") {
+            out.merge(engine.implicit_form_submit(page, focused));
+            return out;
+        }
+    }
+    if !crate::pointer::is_text_entry(&page.doc, focused) || page.doc.attr(focused, "contenteditable").is_some() {
+        return out;
+    }
+    if let Some(edit) = engine.frame_control_key_default(page, focused, key) {
+        out.merge(edit);
+        return out;
+    }
+    let mut text = page.control_text(focused);
+    let data = match key {
+        "Backspace" => {
+            text.pop();
+            None
+        }
+        "Enter" if page.doc.is_element(focused, "textarea") => {
+            text.push('\n');
+            Some("\n".to_string())
+        }
+        k if k.chars().count() == 1 => {
+            text.push_str(k);
+            Some(k.to_string())
+        }
+        _ => return out,
+    };
+    page.set_control_text(focused, &text);
+    engine.restyle(page);
+    out.relayout = true;
+    let o = engine.dispatch_event(page, focused, "input", crate::scripting::input_init(data.as_deref()));
+    out.merge(o);
+    out
+}
+
+/// Context for the page being built as a frame (consumed by
+/// [`Engine::build_page_unscripted`]).
+#[derive(Debug, Clone)]
+pub(crate) struct FrameContext {
+    pub id: u64,
+    pub depth: u32,
+    pub name: Option<String>,
+    pub origin: Option<String>,
+    pub scripts_disabled: bool,
+    pub origin_sandboxed: bool,
+    pub hidden: bool,
+    /// Ancestor origins, nearest first.
+    pub ancestor_origins: Vec<String>,
+}
+
+/// The origins of the ancestors of a frame hosted by `page`: its own
+/// (`"null"` when sandboxed) then its ancestors'.
+fn ancestor_origins_of(page: &Page) -> Vec<String> {
+    let own = if page.frame_origin_sandboxed { "null".to_string() } else { origin_of(page) };
+    let mut out = Vec::with_capacity(1 + page.frame_ancestor_origins.len());
+    out.push(own);
+    out.extend(page.frame_ancestor_origins.iter().cloned());
+    out
+}
+
+/// Whether a framed response must be refused: its `frame-ancestors`
+/// policies (header policies only) and `X-Frame-Options` against the
+/// ancestors. Returns the verdict and the violations to report.
+fn frame_response_blocked(csp_headers: &[(String, bool)], x_frame_options: Option<&str>, url: &Url, ancestors: &[String]) -> (bool, Vec<(rabbithole_net::csp::Violation, Vec<String>, Option<String>)>) {
+    use rabbithole_net::csp;
+    let policies: Vec<csp::Policy> = csp_headers.iter().flat_map(|(value, report_only)| csp::parse_header(value, url, *report_only)).collect();
+    let violations = csp::check_frame_ancestors(&policies, ancestors);
+    let mut blocked = violations.iter().any(|v| !v.report_only);
+    if !blocked && !policies.iter().any(|p| !p.report_only && p.directive("frame-ancestors").is_some()) {
+        if let Some(xfo) = x_frame_options {
+            blocked = csp::x_frame_options_blocks(xfo, &url.origin(), ancestors);
+        }
+    }
+    let reports = violations
+        .into_iter()
+        .map(|v| {
+            let policy = policies.iter().find(|p| p.serialized == v.original_policy && p.report_only == v.report_only);
+            let endpoints = policy.and_then(|p| p.directive("report-uri")).map(|e| e.to_vec()).unwrap_or_default();
+            // `report-to` (the Reporting API) replaces `report-uri`.
+            let group = policy.and_then(|p| p.directive("report-to")).map(|g| g.first().cloned().unwrap_or_default());
+            (v, endpoints, group)
+        })
+        .collect();
+    (blocked, reports)
+}
+
+fn frame_scripts_disabled(inherited: bool, doc: &Document, node: NodeId) -> bool {
+    inherited || lacks_frame_sandbox_permission(doc, node, "allow-scripts")
+}
+
+fn lacks_frame_sandbox_permission(doc: &Document, node: NodeId, permission: &str) -> bool {
+    doc.is_element(node, "iframe") && doc.attr(node, "sandbox").is_some_and(|sandbox| {
+        !sandbox.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(permission))
+    })
+}
+
+fn frame_fallback_base(page: &Page) -> &Url {
+    if page.url.scheme == "about" { &page.base_url } else { &page.url }
+}
+
+fn frame_document_base(page: &Page) -> Url {
+    frame_explicit_base(page).unwrap_or_else(|| frame_fallback_base(page).clone())
+}
+
+pub(crate) fn frame_explicit_base(page: &Page) -> Option<Url> {
+    let fallback = frame_fallback_base(page);
+    let base = page.doc.head().and_then(|head| {
+        page.doc.children(head).find(|&node| page.doc.is_element(node, "base") && page.doc.attr(node, "href").is_some())
+    });
+    base.and_then(|node| page.doc.attr(node, "href"))
+        .and_then(|href| fallback.join(href.trim()))
+        .filter(|url| !matches!(url.scheme.as_str(), "data" | "javascript"))
+}
+
+fn frame_has_lazy_loading(doc: &Document, node: NodeId) -> bool {
+    doc.is_element(node, "iframe") && doc.attr(node, "loading").is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+}
+
+fn frame_source(doc: &Document, node: NodeId, base: &Url) -> FrameSource {
+    if doc.is_element(node, "iframe") {
+        if let Some(s) = doc.attr(node, "srcdoc") { return FrameSource::Srcdoc(s.to_string()); }
+    }
+    // (An `<object>` showing a document names it with `data`.)
+    let src = doc.attr(node, if doc.is_element(node, "object") { "data" } else { "src" }).map(str::trim).unwrap_or("");
+    if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
+        return FrameSource::Blank;
+    }
+    if src.len() >= 11 && src[..11].eq_ignore_ascii_case("javascript:") {
+        return FrameSource::Blank;
+    }
+    match crate::encoding_join(doc, base, src) {
+        Some(u) if matches!(u.scheme.as_str(), "http" | "https" | "data" | "file" | "about" | "blob") => FrameSource::Url(u),
+        _ => FrameSource::Blank,
+    }
+}
+
+fn target_origin_ok(target: &Page, m: &FrameMessage) -> bool {
+    match m.target_origin.trim() {
+        "*" => true,
+        "/" => origin_of(target) == m.from_origin,
+        o => match Url::parse(o) {
+            Some(u) => u.origin() == origin_of(target),
+            None => false,
+        },
+    }
+}
+
+/// Deliver `m` to the page with frame id `m.to` in the tree under `page`;
+/// marks the frames on the way dirty when the target changed.
+/// Fire `storage` in every document of the tree under `page` that shares
+/// the changed area: same origin, not the one that changed it.
+fn storage_in_tree(engine: &Engine, page: &mut Page, n: &StorageNotice) -> ScriptOutcome {
+    let mut out = ScriptOutcome::default();
+    if page.frame_id != n.from && page.url.origin() == n.origin {
+        if let Some(mut host) = page.script.host.take() {
+            {
+                let mut env = EngineEnv { engine, page };
+                host.realm().begin_task();
+                host.deliver_storage_event(&mut env, n.key.as_deref(), n.old.as_deref(), n.new.as_deref(), &n.url, n.local);
+                host.run_jobs(&mut env);
+                host.realm().set_deadline(None);
+            }
+            page.script.host = Some(host);
+            out.merge(engine.settle(page, false));
+        }
+    }
+    let children: Vec<u64> = page.frames.children.iter().map(|frame| frame.id).collect();
+    for id in children {
+        let Some(i) = page.frames.children.iter().position(|frame| frame.id == id) else { continue };
+        if let Some(mut o) = engine.with_child(page, i, |child| storage_in_tree(engine, child, n)) {
+            let navigation = o.navigation.take();
+            if let Some(index) = page.frames.index_after_callback(i, id) {
+                let frame = &mut page.frames.children[index];
+                frame.dirty |= o.relayout;
+                if let Some(nav) = navigation {
+                    let node = frame.node;
+                    engine.navigate_frame_action(page, node, nav.into());
+                }
+            }
+            out.merge(o);
+        }
+    }
+    out
+}
+
+fn deliver_in_tree(engine: &Engine, page: &mut Page, m: &FrameMessage) -> Option<ScriptOutcome> {
+    if page.frame_id == m.to {
+        if !target_origin_ok(page, m) || page.script.host.is_none() {
+            return Some(ScriptOutcome::default());
+        }
+        let mut host = page.script.host.take()?;
+        {
+            let mut env = EngineEnv { engine, page };
+            host.realm().begin_task();
+            host.deliver_message(&mut env, &m.data, &m.from_origin, m.from);
+            host.run_jobs(&mut env);
+            host.realm().set_deadline(None);
+        }
+        page.script.host = Some(host);
+        return Some(engine.settle(page, false));
+    }
+    for i in 0..page.frames.children.len() {
+        let frame = &page.frames.children[i];
+        if frame.page.is_none() {
+            continue;
+        }
+        let id = frame.id;
+        if let Some(mut o) = engine.with_child(page, i, |child| deliver_in_tree(engine, child, m)).flatten() {
+            let navigation = o.navigation.take();
+            if let Some(index) = page.frames.index_after_callback(i, id) {
+                let frame = &mut page.frames.children[index];
+                frame.dirty |= o.relayout;
+                if id == m.to {
+                    if let Some(nav) = navigation {
+                        let node = frame.node;
+                        engine.navigate_frame_action(page, node, nav.into());
+                    }
+                }
+            }
+            engine.paint_frames(page);
+            o.relayout = true;
+            return Some(o);
+        }
+    }
+    None
+}
+
+fn navigate_in_tree(engine: &Engine, page: &mut Page, id: u64, navigation: FrameNavigation) -> bool {
+    if let Some(node) = page.frames.children.iter().find(|c| c.id == id).map(|c| c.node) {
+        engine.navigate_frame_action(page, node, navigation);
+        return true;
+    }
+    for c in page.frames.children.iter_mut() {
+        if let Some(child) = c.page.as_mut() {
+            if navigate_in_tree(engine, child, id, navigation.clone()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl EngineEnv<'_> {
+    pub(crate) fn queue_frame_navigation(&mut self, id: u64, navigation: FrameNavigation) {
+        if !self.engine.replace_pending_frame_navigation(self.page, id, &navigation) {
+            self.engine.frames.borrow_mut().navigations.push((id, navigation));
+            set_mail_pending();
+        }
+    }
+
+    pub(crate) fn queue_message(&mut self, target: u64, data: String, target_origin: String) {
+        let from_origin = origin_of(self.page);
+        self.engine.frames.borrow_mut().outbox.push(FrameMessage { from: self.page.frame_id, from_origin, to: target, data, target_origin });
+        set_mail_pending();
+    }
+}
+
+/// Where a frame's raster is drawn in its owner, as last placed (the
+/// owner's display list is walked again only when one of these changes).
+struct FramePlane {
+    generation: u64,
+    viewport: Rect,
+    canvas_y: f32,
+    scale: f32,
+    image: Arc<Image>,
+    plane: Result<rabbithole_layout::paint::VideoPlane, &'static str>,
+}
+
+fn contains_rect(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x - 1e-3 && inner.y >= outer.y - 1e-3 && inner.right() <= outer.right() + 1e-3 && inner.bottom() <= outer.bottom() + 1e-3
+}
+
+impl Page {
+    pub(crate) fn forget_frame_planes(&mut self) {
+        for c in &mut self.frames.children { c.plane = None; }
+    }
+
+    /// Videos of child frames no longer have layers.
+    pub(crate) fn clear_frame_video_layers(&mut self) {
+        for c in &mut self.frames.children {
+            if let Some(child) = c.page.as_mut() { child.clear_video_layers(); }
+        }
+    }
+
+    /// Add the planes of the videos in child frames (nested ones too) to
+    /// `out`, in this page's raster coordinates (`viewport` and `canvas_y`
+    /// as for [`Page::video_planes_in_raster`]).
+    ///
+    /// A frame's picture is an image of its raster in this page's display
+    /// list. When it is drawn 1:1, its video is placed against the frame's
+    /// own display list (its scroll and size, the same device scale) and
+    /// moved by where the picture lands on this page's device grid
+    /// (`at`, whole device pixels): device pixel (x, y) of the frame's
+    /// raster is pixel (at.x + x, at.y + y) of this one, which is how the
+    /// owner paints the picture. The result is the same pixels as copying
+    /// the picture into the frame and painting everything again, so a new
+    /// picture needs neither a copy, a frame raster nor an owner repaint.
+    /// Cases it cannot place stay unlayered (the reason is noted):
+    /// a scaled, cropped or transformed picture, ink over the video or an
+    /// irregular clip touching it, and a video clipped by the frame
+    /// itself or one of its owner's clips (not by the viewport).
+    pub(crate) fn frame_plane_candidates(&mut self, viewport: Rect, scale: f32, canvas_y: f32, out: &mut Vec<crate::present::PlaneCandidate>) {
+        use rabbithole_script::perf::note_layer_reject as reject;
+        if !self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.has_video_sources())) {
+            return;
+        }
+        let generation = self.incr.generation();
+        let Page { frames, display_list, fonts, background, .. } = self;
+        for (index, c) in frames.children.iter_mut().enumerate() {
+            let (Some(child), Some(image)) = (c.page.as_mut(), c.image.clone()) else { continue };
+            if c.script_only || !child.has_video_sources() { continue; }
+            // The picture must show what the frame's display list says.
+            if c.unpainted || frames_unpainted(child) { reject("frame-unpainted"); continue; }
+            let (sx, sy) = child.page_scroll;
+            let inner = Rect::new(sx, sy, image.width as f32 / scale, image.height as f32 / scale);
+            let found = child.plane_candidates(inner, scale, sy);
+            if found.is_empty() { continue; }
+            let owner = match &c.plane {
+                Some(p) if p.generation == generation && p.viewport == viewport && p.canvas_y == canvas_y && p.scale == scale && Arc::ptr_eq(&p.image, &image) => p.plane.clone(),
+                _ => {
+                    let plane = rabbithole_layout::paint::video_plane_checked(display_list, &image, viewport, scale, fonts, *background, canvas_y);
+                    c.plane = Some(FramePlane { generation, viewport, canvas_y, scale, image: image.clone(), plane: plane.clone() });
+                    plane
+                }
+            };
+            let owner = match owner {
+                Ok(p) => p,
+                Err(why) => {
+                    reject(match why {
+                        "outside-viewport" => "frame-outside-viewport",
+                        "transformed-video" => "frame-transformed",
+                        "no-top-level-image" => "frame-not-drawn",
+                        "video-opacity-group" => "frame-opacity",
+                        _ => "frame-unplaceable",
+                    });
+                    continue;
+                }
+            };
+            // Drawn at its size, whole, with nothing cropped.
+            let (src, dest) = (owner.src, owner.dest);
+            // (the last row or column of a fractional size is left out: the raster has ceil(size) pixels)
+            let short = |s: f32, full: u32| s <= full as f32 + 0.01 && s >= full as f32 - 1.01;
+            if !short(src.w, image.width) || !short(src.h, image.height) || src.x.abs() > 0.01 || src.y.abs() > 0.01
+                || (dest.w * scale - src.w).abs() > 0.01 || (dest.h * scale - src.h).abs() > 0.01 {
+                reject("frame-scaled");
+                continue;
+            }
+            let raster_y = viewport.y + owner.raster_offset_y();
+            let at = (((dest.x - viewport.x) * scale).round(), ((dest.y - raster_y) * scale).round());
+            let seen_area = Rect::new(0.0, 0.0, viewport.w * scale, viewport.h * scale);
+            for mut cand in found {
+                let plane = cand.plane.in_frame((sx, sy), at, (viewport.x, raster_y), owner.raster_offset_y(), scale);
+                let seen = plane.device_clip().intersect(&seen_area);
+                if seen.is_empty() { reject("frame-outside-viewport"); continue; }
+                // What is outside the owner's visible part of the picture
+                // (the frame's edge, an owner's clip) would still show.
+                if !contains_rect(owner.device_clip(), seen) { reject("frame-clipped-video"); continue; }
+                if let Some(why) = owner.obstructs(seen) { reject(why); continue; }
+                cand.path.insert(0, index);
+                cand.plane = plane;
+                out.push(cand);
+            }
+        }
+    }
+}

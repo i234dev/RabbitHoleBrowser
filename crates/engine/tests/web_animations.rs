@@ -1,0 +1,468 @@
+//! Web Animations: script animations (`Element.animate`) and the
+//! `CSSAnimation` / `CSSTransition` objects of CSS animations render and
+//! reach computed styles.
+
+use rabbithole_engine::net::Url;
+use rabbithole_engine::{Engine, Page, Viewport};
+
+fn engine() -> Engine {
+    let mut e = Engine::new_bundled_fonts_only();
+    e.scripting = true;
+    e
+}
+
+fn load(engine: &mut Engine, html: &str) -> Page {
+    let url = Url::parse("https://example.test/").unwrap();
+    let mut page = engine.load_html(html, url, Viewport { width: 400.0, height: 300.0 });
+    engine.settle_for_snapshot(&mut page, std::time::Duration::from_millis(50));
+    page
+}
+
+/// Console lines logged by the page.
+fn logs(page: &mut Page) -> Vec<String> {
+    page.take_console().into_iter().map(|(_, m)| m).collect()
+}
+
+/// RGB of the frame pixel at (x, y).
+fn rgb(e: &Engine, page: &Page, x: u32, y: u32) -> (u8, u8, u8) {
+    let f = e.snapshot(page);
+    let i = ((y * f.width + x) * 4) as usize;
+    (f.rgba[i], f.rgba[i + 1], f.rgba[i + 2])
+}
+
+const BOX: &str = "<!doctype html><style>body { margin: 0 } #t { width: 100px; height: 100px; background: green }</style><div id=t></div>";
+
+#[test]
+fn css_animation_resolves_shadow_keyframe_functions_for_the_target() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"
+        <!doctype html>
+        <style>
+            @function --start() { result: 400px; }
+            @keyframes scoped { from { width: 400px } to { width: 500px } }
+        </style>
+        <div id=host>
+            <template shadowrootmode=open>
+                <style>
+                    @function --start() returns <length> { result: var(--from, 0px); }
+                    @function --end() returns <length> { result: 100px; }
+                    @keyframes scoped { from { width: --start(); } to { width: --end(); } }
+                    :host { --from: 20px; animation: scoped 1s linear -0.5s paused; }
+                    #inside { animation: scoped 1s linear -0.5s paused; }
+                </style>
+                <div id=inside style="--from: 10px"></div>
+            </template>
+        </div>
+    "#);
+    let result = e.eval_in_page(&mut p, r#"
+        const host = document.getElementById('host');
+        const inside = host.shadowRoot.getElementById('inside');
+        [getComputedStyle(host).width, getComputedStyle(inside).width,
+          host.getAnimations()[0].effect.getKeyframes()[0].width].join(',');
+    "#);
+    assert_eq!(result, "'60px,55px,20px'");
+}
+
+#[test]
+fn css_animation_samples_and_exposes_keyframes_from_its_tree() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"
+        <!doctype html>
+        <style>
+            @keyframes scoped { from { width: 100px } to { width: 200px } }
+            #outside { animation: scoped 1s linear -0.5s paused; }
+        </style>
+        <div id=outside></div>
+        <div id=first>
+            <template shadowrootmode=open>
+                <style>
+                    @keyframes scoped { from { width: 0px } to { width: 100px } }
+                    #inside { animation: scoped 1s linear -0.5s paused; }
+                </style>
+                <div id=inside></div>
+                <div id=nested>
+                    <template shadowrootmode=open>
+                        <style>#leaf { animation: scoped 1s linear -0.5s paused; }</style>
+                        <div id=leaf></div>
+                    </template>
+                </div>
+            </template>
+        </div>
+        <div id=second>
+            <template shadowrootmode=open>
+                <style>
+                    @keyframes scoped { from { width: 200px } to { width: 300px } }
+                    #inside { animation: scoped 1s linear -0.5s paused; }
+                </style>
+                <div id=inside></div>
+            </template>
+        </div>
+    "#);
+    let actual = e.eval_in_page(&mut p, r#"
+        const first = document.getElementById('first').shadowRoot;
+        const second = document.getElementById('second').shadowRoot;
+        const nested = first.querySelector('#nested').shadowRoot;
+        const nodes = [document.getElementById('outside'), first.querySelector('#inside'),
+                       nested.querySelector('#leaf'), second.querySelector('#inside')];
+        nodes.map(node => {
+            const width = getComputedStyle(node).width;
+            const offsets = node.getAnimations()[0].effect.getKeyframes().map(frame => frame.width);
+            return width + ':' + offsets.join(',');
+        }).join('|');
+    "#);
+    assert_eq!(actual.trim_matches(|c| c == '\'' || c == '"'),
+        "150px:100px,200px|50px:0px,100px|50px:0px,100px|250px:200px,300px");
+}
+
+#[test]
+fn seeked_script_animation_reaches_computed_style_and_layout() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{BOX}<script>
+            const t = document.getElementById('t');
+            const a = t.animate([{{ width: '0px', opacity: 0 }}, {{ width: '200px', opacity: 1 }}], 1000);
+            a.pause();
+            a.currentTime = 250;
+            const cs = getComputedStyle(t);
+            console.log(cs.width, cs.opacity, t.offsetWidth, a.playState);
+            a.currentTime = 750;
+            console.log(cs.width, cs.opacity, t.offsetWidth);
+            a.cancel();
+            console.log(cs.width, cs.opacity, a.playState);
+            </script>"
+        ),
+    );
+    assert_eq!(logs(&mut p), vec!["50px 0.25 50 paused", "150px 0.75 150", "100px 1 idle"]);
+}
+
+#[test]
+fn filling_animation_renders_and_commits() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{BOX}<script>
+            const t = document.getElementById('t');
+            const a = t.animate({{ backgroundColor: ['red', 'blue'] }}, {{ duration: 100, fill: 'forwards' }});
+            a.finish();
+            console.log(a.playState, getComputedStyle(t).backgroundColor);
+            a.commitStyles();
+            a.cancel();
+            console.log(t.getAttribute('style'));
+            const b = t.animate({{ opacity: [1, 0] }}, {{ duration: 1000, fill: 'both' }});
+            b.pause();
+            b.currentTime = 1000;
+            </script>"
+        ),
+    );
+    assert_eq!(logs(&mut p), vec!["finished rgb(0, 0, 255)", "background-color: rgb(0, 0, 255);"]);
+    // opacity 0 over a blue box: white page.
+    assert_eq!(rgb(&e, &p, 50, 50), (255, 255, 255));
+}
+
+#[test]
+fn easing_composite_and_keyframe_offsets() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{BOX}<script>
+            const t = document.getElementById('t');
+            const a = t.animate([{{ marginLeft: '0px' }}, {{ marginLeft: '100px', offset: 0.5 }}, {{ marginLeft: '0px' }}], {{ duration: 1000, easing: 'steps(2)' }});
+            a.pause();
+            a.currentTime = 600;
+            const cs = getComputedStyle(t);
+            console.log(cs.marginLeft, a.effect.getComputedTiming().progress);
+            const b = t.animate({{ marginLeft: ['10px', '10px'] }}, {{ duration: 1000, composite: 'add' }});
+            b.pause();
+            console.log(cs.marginLeft, document.getAnimations().length, t.getAnimations()[1] === b);
+            </script>"
+        ),
+    );
+    assert_eq!(logs(&mut p), vec!["100px 0.5", "110px 2 true"]);
+}
+
+#[test]
+fn effect_easing_keeps_sampling_precision_after_serialization() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><div id=t></div><script>
+        const t = document.getElementById('t');
+        const a = t.animate({ color: ['black', 'orange'] }, {
+            duration: 1000, easing: 'cubic-bezier(0, 0.2333333333333333, 1, 0.2333333333333333)',
+        });
+        a.pause();
+        a.currentTime = 500;
+        console.log(getComputedStyle(t).color, a.effect.getTiming().easing);
+        a.effect.updateTiming({ easing: 'cubic-bezier(0, 1.8333333333333333, 1, 1.8333333333333333)' });
+        console.log(getComputedStyle(t).color, a.effect.getComputedTiming().easing);
+        </script>",
+    );
+    assert_eq!(logs(&mut p), vec![
+        "rgb(77, 50, 0) cubic-bezier(0, 0.233333, 1, 0.233333)",
+        "rgb(255, 248, 0) cubic-bezier(0, 1.833333, 1, 1.833333)",
+    ]);
+}
+
+#[test]
+fn css_animation_objects_control_rendering() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>@keyframes slide { from { margin-left: 0px } to { margin-left: 100px } }
+         #t { width: 10px; height: 10px; animation: slide 1000s linear }</style><div id=t></div><script>
+        const t = document.getElementById('t');
+        const [a] = t.getAnimations();
+        console.log(a instanceof CSSAnimation, a.animationName, a.effect.getKeyframes().length, t.getAnimations()[0] === a);
+        a.pause();
+        a.currentTime = 500000;
+        console.log(getComputedStyle(t).marginLeft, a.playState);
+        a.cancel();
+        console.log(getComputedStyle(t).marginLeft, t.getAnimations().length);
+        </script>",
+    );
+    assert_eq!(logs(&mut p), vec!["true slide 2 true", "50px paused", "0px 0"]);
+}
+
+#[test]
+fn replaced_filling_animations_are_removed() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{BOX}<script>
+            const t = document.getElementById('t');
+            const a = t.animate({{ opacity: 0.5 }}, {{ duration: 1, fill: 'forwards' }});
+            const b = t.animate({{ opacity: 0.25 }}, {{ duration: 1, fill: 'forwards' }});
+            a.onremove = (e) => console.log('remove', a.replaceState, e.constructor.name);
+            Promise.all([a.finished, b.finished]).then(() => requestAnimationFrame(() => requestAnimationFrame(() =>
+              console.log(a.replaceState, b.replaceState, getComputedStyle(t).opacity, t.getAnimations().length))));
+            </script>"
+        ),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut out = Vec::new();
+    while std::time::Instant::now() < deadline && out.len() < 2 {
+        e.tick(&mut p);
+        out.extend(logs(&mut p));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(out, vec!["remove removed AnimationPlaybackEvent", "removed active 0.25 1"]);
+}
+
+#[test]
+fn effects_on_elements_inserted_by_the_script_apply() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><body><script>
+        const d = document.createElement('div');
+        document.body.appendChild(d);
+        const a = d.animate([{ width: '0px' }, { width: '100px', easing: 'steps(2, start)' }, { width: '200px' }], { duration: 2000, fill: 'forwards' });
+        const out = [];
+        for (const t of [0, 999, 1100, 2000]) { a.currentTime = t; out.push(getComputedStyle(d).width); }
+        console.log(out.join(' '));
+        </script>",
+    );
+    assert_eq!(logs(&mut p), vec!["0px 99.9px 150px 200px"]);
+}
+
+#[test]
+fn commit_styles_of_new_elements_and_finished_effects() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><body><script>
+        const mk = () => document.body.appendChild(document.createElement('div'));
+        const d = mk();
+        d.style.marginLeft = '10px';
+        const a = d.animate({ opacity: [0.2, 0.7] }, 1000);
+        a.currentTime = 500;
+        a.commitStyles();
+        a.cancel();
+        const d2 = mk();
+        d2.style.opacity = '0.1';
+        const b = d2.animate({ opacity: [0.5, 1] }, { duration: 1 });
+        b.playbackRate = -1;
+        b.finish();
+        b.commitStyles();
+        console.log(getComputedStyle(d).opacity, getComputedStyle(d2).opacity);
+        </script>",
+    );
+    assert_eq!(logs(&mut p), vec!["0.45 0.5"]);
+}
+
+#[test]
+fn committing_animated_border_color_delivers_the_inline_style_reaction() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html><body><script>
+        const trace = [];
+        class XAnimated extends HTMLElement {
+            static observedAttributes = ['style'];
+            attributeChangedCallback(name, old, value) { trace.push(`${name}:${old}:${value}`); }
+        }
+        customElements.define('x-animated-test', XAnimated);
+        const el = document.body.appendChild(document.createElement('x-animated-test'));
+        const animation = el.animate([{borderColor: 'blue'}], {duration: 100, fill: 'both'});
+        animation.finish();
+        animation.commitStyles();
+        animation.cancel();
+        console.log(getComputedStyle(el).borderTopColor, getComputedStyle(el).borderColor);
+        console.log(trace.join('|'));
+    </script>"#);
+    assert_eq!(logs(&mut p), ["rgb(0, 0, 255) rgb(0, 0, 255)", "style:null:border-color: rgb(0, 0, 255);"]);
+}
+
+#[test]
+fn css_animations_set_by_scripts_are_listed() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>@keyframes move { to { margin-left: 100px } }</style><body><script>
+        const d = document.body.appendChild(document.createElement('div'));
+        d.style.animation = 'move 100s -50s linear';
+        const [a] = d.getAnimations();
+        console.log(a && a.animationName, a && a.effect.getComputedTiming().delay, getComputedStyle(d).marginLeft);
+        const d2 = document.createElement('div');
+        d2.setAttribute('style', 'animation: move 100s');
+        document.body.appendChild(d2);
+        console.log(d2.getAnimations().length, document.getAnimations().length);
+        const finished = a.finished;
+        d.style.animation = '';
+        getComputedStyle(d).marginLeft;
+        finished.catch((e) => console.log('rejected', e.name, a.playState, a.finished !== finished));
+        </script>",
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut out = logs(&mut p);
+    while std::time::Instant::now() < deadline && out.len() < 2 {
+        e.tick(&mut p);
+        out.extend(logs(&mut p));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(out, vec!["move -50000 50px", "1 2", "rejected AbortError idle true"]);
+}
+
+#[test]
+fn discrete_alignment_keeps_modifiers_and_switches_at_half_progress() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <div id=t style="display:grid;align-items:safe center"></div><script>
+        const t = document.querySelector('#t'), cs = getComputedStyle(t);
+        console.log(cs.alignItems);
+        t.style.transition = 'align-items 1s linear allow-discrete';
+        t.style.alignItems = 'last baseline';
+        const a = t.getAnimations()[0];
+        a.pause();
+        a.currentTime = 499;
+        console.log(cs.transitionBehavior, cs.alignItems);
+        a.currentTime = 500;
+        console.log(cs.alignItems);
+        a.finish();
+        t.style.transitionBehavior = 'normal';
+        t.style.alignItems = 'end';
+        console.log(cs.alignItems, t.getAnimations().filter(x=>x.playState==='running').length);
+        </script>"#);
+    assert_eq!(logs(&mut p), ["safe center", "allow-discrete safe center", "last baseline", "end 0"]);
+}
+
+#[test]
+fn discrete_anchor_effects_update_the_selected_box_and_its_position() {
+    let mut e = engine();
+    let mut page = load(&mut e, r#"<!doctype html>
+        <style>body{margin:0}.box{width:20px;height:10px}#a{anchor-name:--a}#b{anchor-name:--b;margin-left:80px}#t{position:absolute;position-area:bottom right;position-anchor:--a;width:10px;height:10px}</style>
+        <div class=box id=a></div><div class=box id=b></div><div id=t></div><script>
+        const cs=getComputedStyle(t);
+        console.log(cs.positionAnchor,t.offsetLeft);
+        t.style.transition='position-anchor 1s linear allow-discrete';
+        t.style.positionAnchor='--b';
+        const transition=t.getAnimations()[0];
+        transition.pause();
+        for (const ms of [499,500]) {
+            transition.currentTime=ms;
+            console.log(cs.positionAnchor,t.offsetLeft);
+        }
+        </script>"#);
+    assert_eq!(logs(&mut page), ["--a 20","--a 20","--b 100"]);
+}
+
+#[test]
+fn grid_track_effects_reach_layout_and_preserve_repeat_structure() {
+    let mut e = engine();
+    let mut page = load(&mut e, r#"<!doctype html>
+        <style>#grid {display:grid; width:200px} #sample {grid-template-rows: 4px 2fr}</style>
+        <div id=grid><i id=first></i></div><div id=sample></div>
+        <script>
+        let move = grid.animate({gridTemplateColumns:['20px 1fr','100px 2fr']}, 1000);
+        move.pause(); move.currentTime = 250;
+        console.log(first.offsetWidth);
+        let add = sample.animate({gridTemplateRows:['4px 2fr','12px 4fr']},
+                                 {duration:1000, composite:'add'});
+        add.pause(); add.currentTime = 500;
+        console.log(getComputedStyle(sample).gridTemplateRows);
+        const run = (from, to) => sample.animate({gridTemplateColumns:[from, to]}, 1000);
+        let rep = run('repeat(2, [start] 10px auto)', 'repeat(2, [end] 30px 2fr)');
+        rep.pause(); rep.currentTime = 750;
+        console.log(getComputedStyle(sample).gridTemplateColumns);
+        rep.cancel();
+        let mismatch = run('repeat(3, 10px)', 'repeat(2, 40px)');
+        mismatch.pause(); mismatch.currentTime = 250;
+        console.log(getComputedStyle(sample).gridTemplateColumns);
+        </script>"#);
+    assert_eq!(logs(&mut page), ["40", "12px 5fr", "repeat(2, [end] 25px 2fr)", "repeat(3, 10px)"]);
+}
+
+#[test]
+fn auto_repeated_grid_lists_switch_as_a_whole() {
+    let mut e = engine();
+    let mut page = load(&mut e, r#"<!doctype html><div id=sample></div><script>
+        const effect = sample.animate({gridTemplateColumns:[
+            '10px repeat(auto-fill, 20px)', '40px repeat(auto-fill, 60px)']}, 1000);
+        effect.pause(); effect.currentTime = 250;
+        console.log(getComputedStyle(sample).gridTemplateColumns);
+        effect.currentTime = 750;
+        console.log(getComputedStyle(sample).gridTemplateColumns);
+        </script>"#);
+    assert_eq!(logs(&mut page), ["10px repeat(auto-fill, 20px)", "40px repeat(auto-fill, 60px)"]);
+}
+
+#[test]
+fn css_keyframe_composition_uses_the_underlying_value_at_each_endpoint() {
+    let mut e = engine();
+    let mut page = load(&mut e, r#"<!doctype html><style>
+        @keyframes wider {from {width:10px} to {width:30px; animation-composition:replace}}
+        @keyframes extra {from {width:2px} to {width:6px}}
+        #box {width:50px; animation: wider 1s linear both, extra 1s linear both; animation-composition:add}
+        </style><div id=box></div><script>
+        const effects = box.getAnimations();
+        for (const a of effects) { a.pause(); a.currentTime = 500; }
+        console.log(getComputedStyle(box).animationComposition, box.offsetWidth);
+        </script>"#);
+    assert_eq!(logs(&mut page), ["add 49"]);
+}
+
+#[test]
+fn transitions_start_when_a_stylesheet_change_restyles_everything() {
+    // The element gains its transition and its new value in the same
+    // restyle, which a new style sheet turns into a full recomputation.
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{BOX}<script>
+            const t = document.getElementById('t');
+            getComputedStyle(t).width;
+            t.style.transition = 'all 100s -50s linear';
+            t.style.width = '200px';
+            const s = document.createElement('style');
+            s.textContent = '#unused {{ color: red }}';
+            document.body.append(s);
+            console.log(getComputedStyle(t).width, document.getAnimations().length);
+            </script>"
+        ),
+    );
+    assert_eq!(logs(&mut p), vec!["150px 1"]);
+}

@@ -1,0 +1,31 @@
+//! Storage seam for sandboxed renderers: `localStorage` and IndexedDB data
+//! live in the browser process and cross this trait per origin. Arguments are
+//! plain data so an IPC layer can carry them.
+//!
+//! Authorization is NOT done here. The IPC layer must check that the site of
+//! `origin` matches the renderer's site key before calling the broker, and
+//! must bound the sizes of keys, values and snapshots it accepts.
+//!
+//! Cache Storage is not part of this seam: it keeps one budgeted store for
+//! all origins, and a per-origin split needs a larger refactor. A renderer
+//! with a broker keeps Cache Storage in memory only (not persisted).
+
+use std::io;
+
+pub trait StorageBroker: Send + Sync {
+    /// All `localStorage` entries of `origin`.
+    fn local_load(&self, origin: &str) -> Vec<(String, String)>;
+    /// Set `key` to `value`, or remove it when `value` is `None`.
+    fn local_set(&self, origin: &str, key: &str, value: Option<&str>);
+    /// Remove every entry of `origin`.
+    fn local_clear(&self, origin: &str);
+
+    /// Committed IndexedDB databases of `origin` as `(database name, snapshot
+    /// bytes)` in the on-disk `.idb` format.
+    fn idb_load(&self, origin: &str) -> Vec<(String, Vec<u8>)>;
+    /// Persist one database snapshot. The broker validates the bytes and that
+    /// they belong to `(origin, name)`.
+    fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> io::Result<()>;
+    /// Delete one database.
+    fn idb_delete(&self, origin: &str, name: &str) -> io::Result<()>;
+}

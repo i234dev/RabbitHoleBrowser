@@ -1,0 +1,37 @@
+[package]
+name = "rabbithole-script"
+description = "RabbitHole browser engine: web platform bindings (DOM, events, timers, fetch) for the JavaScript engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# Baseline JavaScript compiler (off at run time unless enabled).
+jit = ["rabbithole-js/jit"]
+
+[dependencies]
+rabbithole-tls.workspace = true
+ring = "0.17"
+rabbithole-js.workspace = true
+rabbithole-dom.workspace = true
+rabbithole-html.workspace = true
+rabbithole-css.workspace = true
+rabbithole-style.workspace = true
+rabbithole-gfx.workspace = true
+rabbithole-net.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli-decompressor = "4"
+rabbithole-wasm-js.workspace = true
+rabbithole-media.workspace = true
+
+rabbithole-webgl = { path = "../webgl" }
+aes = "0.8.4"
+ghash = "0.5.1"
+subtle = "2.6"
+rabbithole-rtc = { path = "../rtc" }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+curve25519-dalek = { version = "5", default-features = false }
+aws-lc-sys = { version = "0.47", default-features = false }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }

@@ -1,0 +1,578 @@
+package dev.i234.rabbithole;
+
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.NativeActivity;
+import android.content.ActivityNotFoundException;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.webkit.MimeTypeMap;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * The browser's activity: a NativeActivity that also forwards links sent
+ * by other apps (onNewIntent) and memory pressure (onTrimMemory) to the
+ * native library. The natives are registered from Rust at startup
+ * (RegisterNatives), so a callback that arrives before that is ignored.
+ */
+public class MainActivity extends NativeActivity {
+    private static native void nativeIntent(String url);
+
+    private static native void nativeTrim(int level);
+
+    private static native void nativeVisible(boolean visible);
+
+    private static native void nativeBack();
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        try {
+            nativeVisible(true);
+        } catch (UnsatisfiedLinkError e) {
+            // Native side not registered yet: it starts in the foreground.
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        try {
+            nativeVisible(false);
+        } catch (UnsatisfiedLinkError e) {
+            // Native side not registered yet.
+        }
+        super.onStop();
+    }
+
+    /**
+     * Back: the native side closes a menu, goes back in history or calls
+     * sendToBackground(). Never finish the activity: a finished NativeActivity
+     * cannot be started again in the same process (winit's event loop is
+     * created once).
+     */
+    @Override
+    public void onBackPressed() {
+        try {
+            nativeBack();
+        } catch (UnsatisfiedLinkError e) {
+            moveTaskToBack(true);
+        }
+    }
+
+    /** Relaunch the app shortly after this process ends (last resort). */
+    public void scheduleRestart() {
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (launch == null) {
+                return;
+            }
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            int flags = PendingIntent.FLAG_CANCEL_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent pi = PendingIntent.getActivity(this, 4103, launch, flags);
+            ((android.app.AlarmManager) getSystemService(Context.ALARM_SERVICE)).set(android.app.AlarmManager.RTC, System.currentTimeMillis() + 500, pi);
+        } catch (RuntimeException e) {
+            // The user can start the app again from the launcher.
+        }
+    }
+
+    /**
+     * A fullscreen page (video player): hide the status and navigation bars
+     * (they come back with an edge swipe, transiently) and draw into the
+     * display cutout. Called by the native side.
+     */
+    public void setImmersive(boolean on) {
+        runOnUiThread(() -> {
+            android.view.Window window = getWindow();
+            android.view.View decor = window.getDecorView();
+            if (Build.VERSION.SDK_INT >= 28) {
+                android.view.WindowManager.LayoutParams lp = window.getAttributes();
+                lp.layoutInDisplayCutoutMode = on
+                        ? android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        : android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+                window.setAttributes(lp);
+            }
+            if (on) {
+                decor.setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            } else {
+                decor.setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_VISIBLE);
+            }
+        });
+    }
+
+    /** The orientation in effect before a page locked one (valid while a page lock is active). */
+    private boolean orientationLocked;
+    private int savedOrientation = -1;
+    private int savedRotation;
+    private final Runnable releaseToSensor = () -> {
+        if (!orientationLocked) {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        }
+    };
+
+    /**
+     * Lock the orientation a fullscreen page asked for (an
+     * ActivityInfo.SCREEN_ORIENTATION_* value), or release it (-1). The
+     * state before the first lock is saved and restored at the release:
+     * when it was automatic, the rotation the screen had is applied right
+     * away (a phone lying flat gives the sensor nothing to rotate to) and
+     * the sensor takes over a moment later.
+     */
+    public void setOrientation(int orientation) {
+        runOnUiThread(() -> {
+            getWindow().getDecorView().removeCallbacks(releaseToSensor);
+            if (orientation != -1) {
+                if (!orientationLocked) {
+                    orientationLocked = true;
+                    savedOrientation = getRequestedOrientation();
+                    savedRotation = getWindowManager().getDefaultDisplay().getRotation();
+                }
+                setRequestedOrientation(orientation);
+                return;
+            }
+            if (!orientationLocked) {
+                return;
+            }
+            orientationLocked = false;
+            int saved = savedOrientation;
+            boolean automatic = saved == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    || saved == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER
+                    || saved == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                    || saved == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR
+                    || saved == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
+            if (!automatic) {
+                setRequestedOrientation(saved);
+                return;
+            }
+            int fixed;
+            switch (savedRotation) {
+                case android.view.Surface.ROTATION_90: fixed = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE; break;
+                case android.view.Surface.ROTATION_180: fixed = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT; break;
+                case android.view.Surface.ROTATION_270: fixed = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE; break;
+                default: fixed = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT; break;
+            }
+            setRequestedOrientation(fixed);
+            getWindow().getDecorView().postDelayed(releaseToSensor, 1200);
+            if (saved != android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+                // Re-apply the saved automatic mode (not plain unspecified) after the turn.
+                getWindow().getDecorView().postDelayed(() -> {
+                    if (!orientationLocked) setRequestedOrientation(saved);
+                }, 1300);
+            }
+        });
+    }
+
+    /** Send the app to the background (called by the native side). */
+    public void sendToBackground() {
+        runOnUiThread(() -> moveTaskToBack(true));
+    }
+
+    /**
+     * The activity is going away. winit's event loop cannot be created a
+     * second time in this process, so end the process: the state was saved
+     * by onStop, and the next launch starts fresh. EXIT_SELF with status 0
+     * is not reported as a crash.
+     */
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (!isChangingConfigurations()) {
+            System.exit(0);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) {
+            return;
+        }
+        String data = intent.getDataString();
+        if (data == null || data.isEmpty()) {
+            return;
+        }
+        try {
+            nativeIntent(data);
+            // Handled: a recreated activity must not open it again.
+            setIntent(new Intent());
+        } catch (UnsatisfiedLinkError e) {
+            // The native side is not up yet: it reads getIntent() when it starts.
+        }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try {
+            nativeTrim(level);
+        } catch (UnsatisfiedLinkError e) {
+            // Native side not registered yet.
+        }
+    }
+
+    // ---------------------------------------------------------------- downloads
+    //
+    // Called from the native side on instance methods of the activity (a
+    // native thread cannot FindClass app classes). The browser downloads into
+    // its private storage; publishDownload() then copies the finished file
+    // into the public Downloads folder.
+
+    private static final String CHANNEL = "downloads";
+    private static final int REQ_STORAGE = 4101;
+    private static final int REQ_NOTIFY = 4102;
+    private long lastProgressMs = 0;
+    /** Counted down when the user answers the storage permission prompt (Android 8-9). */
+    private volatile CountDownLatch storageAnswer = null;
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_STORAGE) {
+            CountDownLatch latch = storageAnswer;
+            if (latch != null) {
+                latch.countDown();
+            }
+        }
+    }
+
+    private void ensureChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm.getNotificationChannel(CHANNEL) == null) {
+                nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Downloads", NotificationManager.IMPORTANCE_LOW));
+            }
+        }
+    }
+
+    private boolean hasStoragePermission() {
+        return Build.VERSION.SDK_INT >= 29 || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** Ask for what a download needs, once, when the first one starts. */
+    public void prepareDownloads() {
+        if (Build.VERSION.SDK_INT <= 28 && !hasStoragePermission()) {
+            // publishDownload() waits for the answer instead of falling back at once.
+            storageAnswer = new CountDownLatch(1);
+        }
+        runOnUiThread(() -> {
+            try {
+                ensureChannel();
+                if (Build.VERSION.SDK_INT <= 28 && !hasStoragePermission()) {
+                    requestPermissions(new String[] {Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
+                } else if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIFY);
+                }
+            } catch (RuntimeException e) {
+                // No permission prompt: downloads still work.
+            }
+        });
+    }
+
+    private Notification.Builder builder() {
+        ensureChannel();
+        return Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
+    }
+
+    private void post(int id, Notification n) {
+        try {
+            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).notify(id, n);
+        } catch (RuntimeException e) {
+            // Notifications refused: the download itself is unaffected.
+        }
+    }
+
+    /** Progress notification, at most about twice a second (total <= 0: unknown). */
+    public void downloadProgress(int id, String name, long done, long total) {
+        long now = System.currentTimeMillis();
+        if (now - lastProgressMs < 500) {
+            return;
+        }
+        lastProgressMs = now;
+        Notification.Builder b = builder().setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle(name).setOngoing(true).setOnlyAlertOnce(true);
+        if (total > 0) {
+            b.setProgress(1000, (int) Math.min(1000L, done * 1000L / total), false);
+            b.setContentText((int) Math.min(100L, done * 100L / total) + "%");
+        } else {
+            b.setProgress(0, 0, true);
+        }
+        post(id, b.build());
+    }
+
+    public void downloadCancel(int id) {
+        try {
+            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).cancel(id);
+        } catch (RuntimeException e) {
+            // Ignore.
+        }
+    }
+
+    private static String mimeFor(String name) {
+        int dot = name.lastIndexOf('.');
+        String ext = dot >= 0 ? name.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+        String mime = ext.isEmpty() ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+        return mime != null ? mime : "application/octet-stream";
+    }
+
+    private static void copy(InputStream in, OutputStream out) throws java.io.IOException {
+        byte[] buf = new byte[64 * 1024];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+        }
+        out.flush();
+    }
+
+    /**
+     * Copy the finished private file to the public Downloads folder and
+     * replace the progress notification with "Download complete". Returns
+     * "uri\nlocation" ("location" is "Downloads folder", or the fallback
+     * folder when storage access was refused; uri is empty when the file
+     * cannot be opened from outside) or "!message" on failure. Blocking:
+     * call from a worker thread.
+     */
+    public String publishDownload(int id, String path, String name) {
+        File src = new File(path);
+        String mime = mimeFor(name);
+        String uri = "";
+        String location = "Downloads folder";
+        String finalName = name;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                Uri target = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (target == null) {
+                    return "!MediaStore refused the file";
+                }
+                try (InputStream in = new FileInputStream(src); OutputStream out = getContentResolver().openOutputStream(target)) {
+                    copy(in, out);
+                } catch (java.io.IOException | RuntimeException e) {
+                    getContentResolver().delete(target, null, null);
+                    throw e;
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                getContentResolver().update(target, done, null, null);
+                try (Cursor c = getContentResolver().query(target, new String[] {MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+                    if (c != null && c.moveToFirst() && c.getString(0) != null) {
+                        finalName = c.getString(0);
+                    }
+                }
+                uri = target.toString();
+            } else if (awaitStoragePermission()) {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                dir.mkdirs();
+                File dst = uniqueFile(dir, name);
+                try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(dst)) {
+                    copy(in, out);
+                }
+                finalName = dst.getName();
+                final String[] scanned = {""};
+                final CountDownLatch latch = new CountDownLatch(1);
+                MediaScannerConnection.scanFile(this, new String[] {dst.getAbsolutePath()}, new String[] {mime}, (p, u) -> {
+                    if (u != null) {
+                        scanned[0] = u.toString();
+                    }
+                    latch.countDown();
+                });
+                latch.await(4, TimeUnit.SECONDS);
+                uri = scanned[0];
+            } else {
+                // Storage access refused (Android 8/9): keep the file in the
+                // app's own external folder, which needs no permission.
+                File base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                if (base == null) {
+                    base = getFilesDir();
+                }
+                base.mkdirs();
+                File dst = uniqueFile(base, name);
+                try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(dst)) {
+                    copy(in, out);
+                }
+                finalName = dst.getName();
+                location = dst.getParent() + " (storage permission refused)";
+            }
+        } catch (Exception e) {
+            return "!" + e;
+        }
+        src.delete();
+        Notification.Builder b = builder().setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle(finalName).setContentText("Download complete").setAutoCancel(true);
+        if (!uri.isEmpty()) {
+            Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(uri), mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            b.setContentIntent(PendingIntent.getActivity(this, id, view, flags));
+        }
+        b.setOngoing(false).setProgress(0, 0, false);
+        post(id, b.build());
+        return uri + "\n" + location;
+    }
+
+    /** Android 8-9: true when public storage may be written, waiting for a pending prompt. */
+    private boolean awaitStoragePermission() throws InterruptedException {
+        CountDownLatch latch = storageAnswer;
+        if (!hasStoragePermission() && latch != null) {
+            latch.await(120, TimeUnit.SECONDS);
+        }
+        return hasStoragePermission();
+    }
+
+    private static File uniqueFile(File dir, String name) {
+        File f = new File(dir, name);
+        if (!f.exists()) {
+            return f;
+        }
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int i = 1; i < 10000; i++) {
+            f = new File(dir, stem + " (" + i + ")" + ext);
+            if (!f.exists()) {
+                return f;
+            }
+        }
+        return new File(dir, stem + "-" + System.currentTimeMillis() + ext);
+    }
+
+    /** about:downloads "open": ACTION_VIEW of the published content URI. */
+    public boolean openUri(String uri, String name) {
+        try {
+            Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(uri), mimeFor(name)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(view);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            return false;
+        }
+    }
+
+    /** about:downloads "show in folder": the system Downloads screen. */
+    public boolean showDownloads() {
+        try {
+            startActivity(new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return true;
+        } catch (ActivityNotFoundException e) {
+            return false;
+        }
+    }
+
+    // -------------------------------------------------------------------- share
+
+    /** The system share sheet for a page or link. */
+    public void shareText(String subject, String text) {
+        runOnUiThread(() -> {
+            Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
+            if (subject != null && !subject.isEmpty()) {
+                send.putExtra(Intent.EXTRA_SUBJECT, subject);
+            }
+            startActivity(Intent.createChooser(send, "Share"));
+        });
+    }
+
+    /** Let the user open the page in another browser or app. */
+    public void openWith(String url) {
+        runOnUiThread(() -> {
+            try {
+                Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                Intent chooser = Intent.createChooser(view, "Open with");
+                // Not offered back to ourselves (API 24+; minSdk is 26).
+                chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new android.content.ComponentName[] {new android.content.ComponentName(this, MainActivity.class)});
+                startActivity(chooser);
+            } catch (ActivityNotFoundException e) {
+                // No app handles it.
+            }
+        });
+    }
+
+    /**
+     * Open {@code url} in the user's default browser. When there is no
+     * default, or it is this app or the system resolver, fall back to the
+     * {@link #openWith} chooser (which excludes this app).
+     */
+    public void openInDefaultBrowser(String url) {
+        runOnUiThread(() -> {
+            try {
+                Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                view.addCategory(Intent.CATEGORY_BROWSABLE);
+                view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                android.content.pm.ResolveInfo ri = getPackageManager().resolveActivity(view, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+                if (ri != null && ri.activityInfo != null) {
+                    String pkg = ri.activityInfo.packageName;
+                    String name = ri.activityInfo.name == null ? "" : ri.activityInfo.name;
+                    if (pkg != null && !pkg.equals(getPackageName()) && !pkg.equals("android") && !name.contains("ResolverActivity")) {
+                        view.setPackage(pkg);
+                        startActivity(view);
+                        return;
+                    }
+                }
+            } catch (RuntimeException e) {
+                // Fall through to the chooser.
+            }
+            openWith(url);
+        });
+    }
+
+    /**
+     * Ask the launcher to pin a shortcut that opens {@code url} in this app
+     * (API 26+). The icon is given as ARGB pixels. Returns false when the
+     * launcher cannot pin shortcuts.
+     */
+    public boolean pinShortcut(String id, String label, String url, int[] argbPixels, int w, int h) {
+        runOnUiThread(() -> {
+            try {
+                android.content.pm.ShortcutManager sm = getSystemService(android.content.pm.ShortcutManager.class);
+                if (sm == null || !sm.isRequestPinShortcutSupported()) {
+                    return;
+                }
+                android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(argbPixels, w, h, android.graphics.Bitmap.Config.ARGB_8888);
+                Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                open.setClass(this, MainActivity.class);
+                android.content.pm.ShortcutInfo info = new android.content.pm.ShortcutInfo.Builder(this, id)
+                    .setShortLabel(label)
+                    .setLongLabel(label)
+                    .setIcon(android.graphics.drawable.Icon.createWithBitmap(bmp))
+                    .setIntent(open)
+                    .build();
+                sm.requestPinShortcut(info, null);
+            } catch (RuntimeException e) {
+                // The launcher refused; nothing to show.
+            }
+        });
+        return true;
+    }
+
+    /** Whether the launcher can pin shortcuts (API 26+). */
+    public boolean canPinShortcut() {
+        try {
+            android.content.pm.ShortcutManager sm = getSystemService(android.content.pm.ShortcutManager.class);
+            return sm != null && sm.isRequestPinShortcutSupported();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+}
