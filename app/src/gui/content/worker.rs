@@ -16,7 +16,7 @@ use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
 use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
 use super::frame::{Frame, Pixels, VideoLayer};
-use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
+use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, LayerProps, PageLayer};
 use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, ViewSize};
 use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
 use crate::gui::input::TextBuffer;
@@ -208,6 +208,32 @@ struct Painted {
     scale: f32,
     /// The display list depends on the scroll position (fixed / sticky).
     scroll_dependent: bool,
+    /// Set when the frame's animated layers can follow the page through
+    /// layer properties alone.
+    anim: Option<AnimFrame>,
+}
+
+/// The animated layers of a frame painted for a compositor.
+struct AnimFrame {
+    seq: u64,
+    /// (index in `Frame::layers`, index in `DisplayList::animated`).
+    runs: Vec<(usize, usize)>,
+    /// Properties last given to the UI, for all the frame's layers.
+    props: Vec<LayerProps>,
+    /// Window size (device px) and document size (CSS px) of the frame.
+    view: (u32, u32),
+    content: (f32, f32),
+}
+
+/// The layer properties of an element with document matrix `m` and
+/// `opacity`, for a layer rasterized without them into a canvas whose
+/// top-left corner is the document point `origin`, at `scale`: device px
+/// `q` of the canvas go to `scale * m(q / scale + origin) - scale * origin`.
+fn animated_props(m: [f32; 6], opacity: f32, scale: f32, origin: (f32, f32)) -> LayerProps {
+    let [a, b, c, d, e, f] = m;
+    let tx = scale * (a * origin.0 + c * origin.1 + e - origin.0);
+    let ty = scale * (b * origin.0 + d * origin.1 + f - origin.1);
+    LayerProps { transform: [a, b, c, d, tx, ty], opacity }
 }
 
 pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Receiver<Inbox>, tx: Sender<Inbox>, busy: Arc<AtomicU64>) {
@@ -300,6 +326,8 @@ struct Worker {
     cache: Option<PaintCache>,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
+    /// The UI composites on the GPU (`ToContent::Compositor`).
+    compositor: bool,
     paint_stats: PaintStats,
     /// Node outlined for the devtools Elements view.
     inspect: Option<NodeId>,
@@ -387,6 +415,7 @@ impl Worker {
             cache: None,
             layer_cache: Vec::new(),
             fixed_trace: None,
+            compositor: false,
             paint_stats: PaintStats::default(),
             inspect: None,
             sent_hover: ("default", None),
@@ -731,7 +760,9 @@ impl Worker {
             return;
         }
         let st = if self.active { scrollstats::start() } else { None };
+        let t = Instant::now();
         let out = self.engine.tick(page);
+        trace_time("tick", t);
         self.apply_outcome(out);
         if st.is_some() {
             scrollstats::count(Stat::TickN);
@@ -811,7 +842,9 @@ impl Worker {
             // what their callbacks change is in the frame painted now.
             if let Some(page) = self.page.as_mut() {
                 let st = scrollstats::start();
+                let t = Instant::now();
                 let out = self.engine.update_rendering(page);
+                trace_time("update-rendering", t);
                 self.apply_outcome(out);
                 scrollstats::end(Stat::RenderUs, st);
             }
@@ -886,6 +919,12 @@ impl Worker {
             }
             ToContent::MemReport(label) => self.mem_report(label),
             ToContent::Resize(view) => self.resize(view),
+            ToContent::Compositor(on) => {
+                if self.compositor != on {
+                    self.compositor = on;
+                    self.dirty = true;
+                }
+            }
             ToContent::SetActive(active) => {
                 self.active = active;
                 if active {
@@ -1704,20 +1743,76 @@ impl Worker {
     fn paint(&mut self) {
         let t = Instant::now();
         let st = scrollstats::start();
-        self.paint_frame();
+        if !(self.compositor && self.follow_animation()) {
+            super::super::gpu::trace("paint-frame", || format!("compositor {}", self.compositor));
+            self.paint_frame();
+        }
         scrollstats::end_paint(st);
         debug_time("paint", t);
     }
 
+    /// With the compositor, when only the transforms and opacities of the
+    /// animated layers of the current frame changed, send their new
+    /// properties instead of painting. False: a normal paint is needed.
+    fn follow_animation(&mut self) -> bool {
+        let Some(p) = self.painted.as_ref() else { return self.no_follow("no painted frame") };
+        let Some(a) = p.anim.as_ref() else { return self.no_follow("frame has no animated layers") };
+        if p.scroll_dependent || self.needs_repaint_at_scroll() {
+            return self.no_follow("scroll dependent");
+        }
+        if a.view != (self.view.width, self.view.height) || self.overlay_rows(Overlays::All, (0.0, 0.0), (0.0, 0.0), u32::MAX).is_some() {
+            return self.no_follow("view changed or overlays");
+        }
+        let (seq, runs, old, content, origin) = (a.seq, a.runs.clone(), a.props.clone(), a.content, (p.covered.x, p.covered.y));
+        let s = self.view.scale;
+        let Some(page) = self.page.as_mut() else { return self.no_follow("no page") };
+        let t = Instant::now();
+        self.engine.flush_display_list(page);
+        trace_time("flush-display-list", t);
+        let t = Instant::now();
+        self.engine.present(page);
+        trace_time("present", t);
+        let t = Instant::now();
+        let same = !page.scroll_anchored && content == (page.content_width(), page.content_height()) && self.engine.only_animation_changed(page);
+        trace_time("compare", t);
+        if !same {
+            return self.no_follow("more than the animation changed");
+        }
+        let mut props = old.clone();
+        for &(layer, run) in &runs {
+            let Some((m, opacity)) = page.display_list.animated.get(run).and_then(|r| r.values(&page.display_list.items)) else { return self.no_follow("animated values") };
+            props[layer] = animated_props(m, opacity, s, origin);
+        }
+        self.dirty = false;
+        if props != old {
+            if let Some(a) = self.painted.as_mut().and_then(|p| p.anim.as_mut()) {
+                a.props = props.clone();
+            }
+            self.send(FromContent::LayerProps { seq, props });
+        }
+        true
+    }
+
+    fn no_follow(&self, why: &'static str) -> bool {
+        super::super::gpu::trace("no-follow", || why.to_string());
+        false
+    }
+
     fn paint_frame(&mut self) {
         let paint_start = Instant::now();
-        // Layout first: scroll anchoring may move the viewport.
+        // Layout first: scroll anchoring may move the viewport. (With a
+        // compositor, animated transforms / opacities become runs of the
+        // list it can move.)
         let st = scrollstats::start();
         if let Some(page) = self.page.as_mut() {
+            self.engine.set_compositor_layers(page, self.compositor);
             self.engine.flush_display_list(page);
         }
         scrollstats::end(Stat::LayoutUs, st);
         self.adopt_anchor_scroll();
+        // Highlights of the scrolling content do not follow a sticky box.
+        let scrolling_overlays = self.compositor && self.overlay_rows(Overlays::Scrolling, (0.0, 0.0), (0.0, 0.0), u32::MAX).is_some();
+        let any_overlay = self.compositor && self.overlay_rows(Overlays::All, (0.0, 0.0), (0.0, 0.0), u32::MAX).is_some();
         let Some(page) = self.page.as_mut() else { return };
         let video_paint = page.video_paint_start();
         let _perf = (page.incr.video_frame_pending || page.frames_video_pending()).then(|| {
@@ -1759,7 +1854,7 @@ impl Worker {
         // Fixed and sticky boxes (and what is painted above them) become
         // layers the UI can keep in place while it scrolls the canvas.
         // (`RH_NO_PAGE_LAYERS` paints a single canvas, for comparisons.)
-        let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()))
+        let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()) || !page.display_list.animated.is_empty())
             && !no_page_layers();
         let plan_t = scrollstats::start();
         let plan = if layered { page.display_list.layer_plan() } else { Err("no-fixed") };
@@ -1781,6 +1876,27 @@ impl Worker {
             }
         }
         let plan = plan.ok();
+        // An animated run is a layer of its own, moved by the compositor,
+        // only when everything it can show is in this canvas (it is painted
+        // at its untransformed place) and nothing is highlighted on it.
+        let canvas_area = Rect::new(origin.0, origin.1, w as f32 / s, h as f32 / s);
+        let animated_ok = !any_overlay
+            && plan.as_ref().is_some_and(|p| {
+                p.layers.iter().all(|(k, _)| match k {
+                    LayerKind::Animated(n) => matches!(page.display_list.items.get(page.display_list.animated[*n].layer),
+                        Some(DisplayItem::PushLayer(b)) if b.x >= canvas_area.x && b.y >= canvas_area.y && b.right() <= canvas_area.right() && b.bottom() <= canvas_area.bottom()),
+                    _ => true,
+                })
+            });
+        // With the compositor, fixed and sticky content that is fully
+        // promoted to layers does not make the base canvas depend on the
+        // scroll: the UI moves the layers, no repaint per scroll step.
+        let fixed = fixed && !(self.compositor
+            && plan.as_ref().is_some_and(|p| {
+                page.display_list.plan_is_scroll_independent(p)
+                    && !(scrolling_overlays && p.layers.iter().any(|l| matches!(l.0, LayerKind::Sticky(_))))
+            })
+            && !page.layout.depends_on_page_scroll());
         // Can pixels of the previous frame be shifted and reused when the
         // page scrolls? Not with fixed backgrounds (the list is rebuilt per
         // scroll position) or fixed / sticky content outside its own layer
@@ -1925,12 +2041,23 @@ impl Worker {
         let layers_t = scrollstats::start();
         let mut layers = Vec::new();
         let mut cache = Vec::new();
+        // (layer index in `layers`, animated run) of promoted layers.
+        let mut anim_runs: Vec<(usize, usize)> = Vec::new();
         if let Some(plan) = &plan {
             let fonts = page.fonts.selection_generation();
             let viewport = (page.viewport.width, page.viewport.height);
             for (kind, range) in &plan.layers {
-                let items = &page.display_list.items[range.clone()];
                 let kind = *kind;
+                // A promoted layer is painted without its own transform and
+                // opacity, which its layer properties carry.
+                let neutral = match kind {
+                    LayerKind::Animated(n) if animated_ok => Some((n, page.display_list.animated[n].neutral_items(&page.display_list.items))),
+                    _ => None,
+                };
+                let items = match &neutral {
+                    Some((_, v)) => &v[..],
+                    None => &page.display_list.items[range.clone()],
+                };
                 if kind == LayerKind::FixedBackdrop {
                     // Depends on the pixels below: painted every frame.
                     let t = Instant::now();
@@ -1952,7 +2079,7 @@ impl Worker {
                 }
                 let (motion, key) = match kind {
                     LayerKind::Fixed | LayerKind::FixedBackdrop => (LayerMotion::Fixed, (w, self.view.height, s, fonts, (0.0, 0.0), (0.0, 0.0))),
-                    LayerKind::Scroll => (LayerMotion::Scroll, (w, h, s, fonts, origin, fixed_origin)),
+                    LayerKind::Scroll | LayerKind::Animated(_) => (LayerMotion::Scroll, (w, h, s, fonts, origin, fixed_origin)),
                     LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) => (LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll }, (w, h, s, fonts, origin, fixed_origin)),
                 };
                 let reuse = self.layer_cache.iter().position(|c| c.motion == motion && c.key == key && DisplayList::same_fixed_items(&c.items, items));
@@ -1994,7 +2121,10 @@ impl Worker {
                 if let Some(t) = trace_t {
                     trace_layer(kind, how, items.len(), t.elapsed(), rabbithole_engine::layout::paint::take_item_profile());
                 }
-                if !layer.is_empty() { layers.push(layer.clone()); }
+                if !layer.is_empty() {
+                    if let Some((n, _)) = &neutral { anim_runs.push((layers.len(), *n)); }
+                    layers.push(layer.clone());
+                }
                 cache.push(CachedLayer { kind, motion, key, items: items.to_vec(), layer });
             }
         }
@@ -2055,8 +2185,26 @@ impl Worker {
         let canvas = Arc::new(frame_pixels.unwrap_or_else(|| Pixels::from_canvas(&mut frame_canvas)));
         scrollstats::end(Stat::CopyUs, pixels_t);
         let tail2_t = scrollstats::start();
+        // Properties of the promoted layers (the identity for the others).
+        let mut layer_props = Vec::new();
+        if !anim_runs.is_empty() {
+            layer_props = vec![LayerProps::default(); layers.len()];
+            for &(i, n) in &anim_runs {
+                if let Some((m, opacity)) = page.display_list.animated[n].values(&page.display_list.items) {
+                    layer_props[i] = animated_props(m, opacity, s, origin);
+                }
+            }
+        }
+        let anim = (!anim_runs.is_empty() && video.is_empty()).then(|| AnimFrame {
+            seq: self.frame_seq,
+            runs: anim_runs,
+            props: layer_props.clone(),
+            view: (self.view.width, self.view.height),
+            content: (page.content_width(), page.content_height()),
+        });
         let frame = Frame {
             layers,
+            layer_props,
             raster_timing: page.raster_video_timing(viewport),
             video,
             seq: self.frame_seq,
@@ -2075,7 +2223,7 @@ impl Worker {
             all.retain(|e| e.0 != self.tab_id);
             all.push((self.tab_id, self.paint_stats));
         }
-        self.painted = Some(Painted { covered, scroll: (sx, sy), scale: s, scroll_dependent });
+        self.painted = Some(Painted { covered, scroll: (sx, sy), scale: s, scroll_dependent, anim });
         scrollstats::end(Stat::TailUs, tail2_t);
         self.send(FromContent::Frame(frame));
         #[cfg(target_os = "android")]
@@ -3149,6 +3297,30 @@ fn trace_layer(kind: LayerKind, how: &str, items: usize, took: Duration, profile
         }
     }
     scrollstats::trace(&line);
+}
+
+/// Per-second totals of the content path while the compositor traces
+/// (`RH_GPU_TRACE`): calls, total and mean milliseconds of each step.
+fn trace_time(key: &'static str, since: Instant) {
+    use std::sync::Mutex;
+    if !super::super::gpu::trace_enabled() {
+        return;
+    }
+    static ACC: Mutex<(Option<Instant>, Vec<(&'static str, f64, u64)>)> = Mutex::new((None, Vec::new()));
+    let Ok(mut acc) = ACC.lock() else { return };
+    let ms = since.elapsed().as_secs_f64() * 1000.0;
+    match acc.1.iter_mut().find(|e| e.0 == key) {
+        Some(e) => { e.1 += ms; e.2 += 1; }
+        None => acc.1.push((key, ms, 1)),
+    }
+    let now = Instant::now();
+    let last = *acc.0.get_or_insert(now);
+    if now.duration_since(last) >= Duration::from_secs(1) {
+        let line: Vec<String> = acc.1.iter().map(|(k, t, n)| format!("{k} n={n} total={t:.1}ms mean={:.3}ms", t / *n as f64)).collect();
+        eprintln!("rh_gpu content-time/s: {}", line.join(" | "));
+        acc.1.clear();
+        acc.0 = Some(now);
+    }
 }
 
 fn debug_time(what: &str, since: Instant) {
