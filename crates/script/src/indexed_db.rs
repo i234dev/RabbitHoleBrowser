@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -129,29 +129,38 @@ impl Disk {
     }
 
     fn save(&self, key: &(String, String), data: &Committed) -> io::Result<()> {
-        let bytes = encode_snapshot(key, data);
-        rabbithole_net::storage_io::atomic_write(&self.path(key), |file| file.write_all(&bytes))
+        rabbithole_net::storage_io::atomic_write(&self.path(key), |file| {
+            let mut out = BufWriter::with_capacity(8 * 1024, file);
+            write_snapshot(&mut out, key, data)?;
+            out.flush()
+        })
     }
 }
 
-/// The `.idb` bytes of one database, shared by the file and broker paths.
+/// A contiguous snapshot for callers that send snapshots as byte vectors.
 fn encode_snapshot(key: &(String, String), data: &Committed) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(STORAGE_HEADER);
-    write_string(&mut out, &key.0);
-    write_string(&mut out, &key.1);
-    out.extend_from_slice(&data.version.to_le_bytes());
-    out.extend_from_slice(&(data.stores.len() as u64).to_le_bytes());
-    for (name, value) in &data.stores {
-        write_string(&mut out, name);
-        write_string(&mut out, value);
-    }
+    write_snapshot(&mut out, key, data).expect("writing to Vec<u8> cannot fail");
     out
 }
 
-fn write_string(out: &mut Vec<u8>, value: &str) {
-    out.extend_from_slice(&(value.len() as u64).to_le_bytes());
-    out.extend_from_slice(value.as_bytes());
+/// The `.idb` bytes of one database, shared by the file and broker paths.
+fn write_snapshot(out: &mut impl Write, key: &(String, String), data: &Committed) -> io::Result<()> {
+    out.write_all(STORAGE_HEADER)?;
+    write_string(out, &key.0)?;
+    write_string(out, &key.1)?;
+    out.write_all(&data.version.to_le_bytes())?;
+    out.write_all(&(data.stores.len() as u64).to_le_bytes())?;
+    for (name, value) in &data.stores {
+        write_string(out, name)?;
+        write_string(out, value)?;
+    }
+    Ok(())
+}
+
+fn write_string(out: &mut impl Write, value: &str) -> io::Result<()> {
+    out.write_all(&(value.len() as u64).to_le_bytes())?;
+    out.write_all(value.as_bytes())
 }
 
 fn invalid_snapshot() -> io::Error {
@@ -751,6 +760,48 @@ fn persist(realm: &mut Realm, registry: &mut Registry, key: &(String, String), d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexeddb_snapshot_writer_preserves_v1_bytes_and_reports_write_failure() {
+        const PREFIX: &str = concat!(
+            "RHIDB\0\x01",
+            "\x10\0\0\0\0\0\0\0https://idb.test",
+            "\x03\0\0\0\0\0\0\0dβ",
+        );
+        const POPULATED: &str = concat!(
+            "\x02\0\0\0\0\0\0\0",
+            "\x01\0\0\0\0\0\0\0a\0\0\0\0\0\0\0\0",
+            "\x03\0\0\0\0\0\0\0猫\x04\0\0\0\0\0\0\0💡",
+        );
+        const EMPTY: &str = "\0\0\0\0\0\0\0\0";
+        let key = ("https://idb.test".into(), "dβ".into());
+        let populated = Committed {
+            version: 7,
+            stores: Stores::from([
+                ("猫".into(), Arc::from("💡")),
+                ("a".into(), Arc::from("")),
+            ]),
+        };
+        let cases = [
+            (populated, POPULATED),
+            (Committed { version: 7, stores: Stores::new() }, EMPTY),
+            (Committed::default(), EMPTY),
+        ];
+        for (data, suffix) in cases {
+            let expected = [PREFIX.as_bytes(), &data.version.to_le_bytes(), suffix.as_bytes()].concat();
+            assert_eq!(encode_snapshot(&key, &data), expected);
+
+            let mut out = BufWriter::with_capacity(16, Vec::new());
+            write_snapshot(&mut out, &key, &data).unwrap();
+            out.flush().unwrap();
+            assert_eq!(out.get_ref(), &expected);
+
+            let mut limited = vec![0; expected.len() - 1];
+            let mut out = io::Cursor::new(limited.as_mut_slice());
+            let error = write_snapshot(&mut out, &key, &data).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        }
+    }
 
     #[test]
     fn indexeddb_pins_an_owned_transaction_scope_at_first_start() {
