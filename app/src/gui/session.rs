@@ -1,0 +1,740 @@
+//! `rabbithole ui-session <SCRIPT-FILE> [--shots DIR]`: drive the real `App`
+//! (tabs, omnibox navigation, process swaps, popups, the frame path) from a
+//! script, without a window. A diagnostic tool like `ui-bench`, which only
+//! drives one content handle and never goes through `App`.
+//!
+//! The `App` is built the way the GUI builds it (a real profile in a
+//! temporary directory) with a sink that queues the content messages; the
+//! driver hands them to `App::on_content` and paints the window into the
+//! `App`'s own canvas at 60 Hz, which is what the event loop does.
+//!
+//! Script: one command per line, `#` starts a comment.
+//!
+//! ```text
+//! open URL | newtab URL | back | forward | reload | close-tab | tab N
+//! wait-load [SECONDS] | wait SECONDS
+//! click X Y            (CSS viewport coordinates, real pointer events)
+//! click-text TEXT      (script click on the first link or button with that text)
+//! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
+//! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
+//! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
+//! shot NAME | tabs
+//! ```
+//!
+//! The summary at the end counts commands, renderer processes, swaps,
+//! crashes and the refusal / protocol lines the browser logged. The exit
+//! status is non-zero when a command failed.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rabbithole_engine::Modifiers;
+
+use super::content::{FromContent, Sink, ToContent};
+use super::ipc::sites;
+use super::{App, GuiOptions};
+use crate::profile::Profile;
+
+const FRAME: Duration = Duration::from_millis(16);
+/// Time a click, key or navigation gets to start a load before `wait-load`.
+const SETTLE: Duration = Duration::from_millis(600);
+
+type Msg = (u64, u64, FromContent);
+
+/// Log lines about refused requests and protocol trouble (stderr is teed).
+static LOG_LINES: AtomicUsize = AtomicUsize::new(0);
+static LOG_SAMPLES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[derive(Default)]
+struct Stats {
+    ok: usize,
+    failed: usize,
+    pids: BTreeSet<u32>,
+    swaps: usize,
+    crashes: usize,
+    frames: usize,
+    notes: Vec<String>,
+    /// Largest resident size seen per renderer pid (KiB, from `tabs`).
+    rss: BTreeMap<u32, u64>,
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut script = None;
+    let mut shots = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--shots" => shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
+            s if !s.starts_with('-') => script = Some(s.to_string()),
+            other => return Err(format!("unknown option `{other}`")),
+        }
+    }
+    let script = script.ok_or("usage: rabbithole ui-session <SCRIPT-FILE> [--shots DIR]")?;
+    let text = std::fs::read_to_string(&script).map_err(|e| format!("could not read {script}: {e}"))?;
+    if let Some(dir) = &shots {
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    tee_stderr();
+    let mut session = Session::new(shots, true);
+    session.run_script(&text);
+    // Let the log thread catch up with the renderers' last lines.
+    std::thread::sleep(Duration::from_millis(200));
+    let failed = session.stats.failed;
+    println!("{}", session.summary());
+    session.finish();
+    if failed > 0 {
+        return Err(format!("{failed} command(s) failed"));
+    }
+    Ok(())
+}
+
+pub(crate) struct Session {
+    pub(crate) app: App,
+    rx: Receiver<Msg>,
+    shots: Option<PathBuf>,
+    profile_dir: PathBuf,
+    last_paint: Instant,
+    /// The tab and epoch whose `EvalResult` the driver is waiting for.
+    pending_eval: Option<(u64, u64)>,
+    eval_result: Option<String>,
+    /// Per tab: renderer pid, epoch and process key last seen.
+    seen: HashMap<u64, (Option<u32>, u64, Option<String>)>,
+    crashed: BTreeSet<u64>,
+    stats: Stats,
+}
+
+impl Session {
+    /// `real`: the binary's own run (loads the filter lists and tells the
+    /// renderer host about the profile); tests leave both out.
+    pub(crate) fn new(shots: Option<PathBuf>, real: bool) -> Session {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("rh-session-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile = Profile::at(&dir);
+        if real {
+            rabbithole_engine::net::blocker::configure_profile(&dir);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            super::ipc::host::configure(Some(dir.clone()), Some(dir.clone()), false);
+        }
+        let (tx, rx) = channel::<Msg>();
+        let tx = Mutex::new(tx);
+        let sink: Sink = Arc::new(move |tab, epoch, msg| {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send((tab, epoch, msg));
+            }
+        });
+        let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true }, profile, sink);
+        app.lists_dir = dir.clone();
+        app.new_tab(None, false);
+        let mut s = Session { app, rx, shots, profile_dir: dir, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
+        s.pump(Duration::from_millis(500));
+        s
+    }
+
+    /// Stop every tab (its renderer) and delete the profile.
+    pub(crate) fn finish(self) {
+        let dir = self.profile_dir.clone();
+        drop(self.app);
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ------------------------------------------------------------ the loop
+
+    /// One turn of the event loop: wait up to a frame for a message, hand
+    /// over everything queued, paint at most every 16 ms.
+    fn step(&mut self) {
+        if let Ok(m) = self.rx.recv_timeout(FRAME) {
+            self.on_message(m);
+            while let Ok(m) = self.rx.try_recv() {
+                self.on_message(m);
+            }
+        }
+        if self.last_paint.elapsed() >= FRAME {
+            self.last_paint = Instant::now();
+            self.app.tick_scroll();
+            let _ = self.app.paint(1200, 800);
+        }
+        self.observe();
+        if self.app.tabs.is_empty() {
+            // The last tab closed on its own (a page closing its popup).
+            self.app.new_tab(None, false);
+        }
+    }
+
+    fn pump(&mut self, dur: Duration) {
+        let end = Instant::now() + dur;
+        while Instant::now() < end {
+            self.step();
+        }
+    }
+
+    /// Pump until `done` is true or `limit` passes; whether it became true.
+    fn pump_until(&mut self, limit: Duration, mut done: impl FnMut(&mut Session) -> bool) -> bool {
+        let end = Instant::now() + limit;
+        loop {
+            self.step();
+            if done(self) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+        }
+    }
+
+    fn on_message(&mut self, (tab, epoch, msg): Msg) {
+        if let FromContent::EvalResult(r) = &msg {
+            if self.pending_eval == Some((tab, epoch)) {
+                self.eval_result = Some(r.clone());
+                self.pending_eval = None;
+                return;
+            }
+        }
+        let current = self.app.tab_index(tab).and_then(|i| self.app.tabs[i].content.as_ref()).is_some_and(|c| c.epoch == epoch);
+        match &msg {
+            FromContent::Frame(_) if current => self.stats.frames += 1,
+            FromContent::Crashed(why) if current => {
+                self.stats.crashes += 1;
+                self.stats.notes.push(format!("tab id {tab} crashed: {why}"));
+                self.crashed.insert(tab);
+            }
+            _ => {}
+        }
+        self.app.on_content(None, tab, epoch, msg);
+    }
+
+    /// Note renderer processes and swaps (a new epoch for another key).
+    fn observe(&mut self) {
+        for t in &self.app.tabs {
+            let Some(c) = t.content.as_ref() else { continue };
+            let now = (c.renderer_pid(), c.epoch, c.site().map(str::to_string));
+            if let Some(pid) = now.0 {
+                self.stats.pids.insert(pid);
+            }
+            match self.seen.get(&t.id) {
+                Some(old) if old.1 != now.1 && old.2 != now.2 => self.stats.swaps += 1,
+                _ => {}
+            }
+            self.seen.insert(t.id, now);
+        }
+    }
+
+    // ------------------------------------------------------------ commands
+
+    pub(crate) fn run_script(&mut self, text: &str) -> usize {
+        let before = self.stats.failed;
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match self.command(line) {
+                Ok(note) => {
+                    self.stats.ok += 1;
+                    println!("[{}] ok   {line}{}", n + 1, if note.is_empty() { String::new() } else { format!("  -> {note}") });
+                }
+                Err(why) => {
+                    self.stats.failed += 1;
+                    println!("[{}] FAIL {line}  -> {why}", n + 1);
+                }
+            }
+        }
+        self.stats.failed - before
+    }
+
+    fn command(&mut self, line: &str) -> Result<String, String> {
+        let (cmd, arg) = match line.split_once(char::is_whitespace) {
+            Some((c, a)) => (c, a.trim()),
+            None => (line, ""),
+        };
+        let need = |what: &str| if arg.is_empty() { Err(format!("{cmd} needs {what}")) } else { Ok(()) };
+        match cmd {
+            "open" => {
+                need("a URL")?;
+                self.app.url_field.set_text(arg);
+                self.app.url_edited = true;
+                self.app.submit_url_field();
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
+            "newtab" => {
+                need("a URL")?;
+                let target = self.app.resolve_input(arg);
+                self.app.new_tab(Some(&target), false);
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
+            "back" | "forward" | "reload" => {
+                match cmd {
+                    "back" => self.app.go_history(-1),
+                    "forward" => self.app.go_history(1),
+                    _ => self.app.reload(false),
+                }
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
+            "close-tab" => {
+                let i = self.app.active;
+                self.app.close_tab_keep_app(i);
+                self.pump(Duration::from_millis(300));
+                Ok(String::new())
+            }
+            "tab" => {
+                let n: usize = arg.parse().map_err(|_| "tab needs an index".to_string())?;
+                if n >= self.app.tabs.len() {
+                    return Err(format!("no tab {n} ({} open)", self.app.tabs.len()));
+                }
+                self.app.activate_tab(n);
+                self.pump(Duration::from_millis(300));
+                Ok(String::new())
+            }
+            "wait" => {
+                let s: f64 = arg.parse().map_err(|_| "wait needs seconds".to_string())?;
+                self.pump(Duration::from_secs_f64(s.clamp(0.0, 600.0)));
+                Ok(String::new())
+            }
+            "wait-load" => {
+                let s: f64 = if arg.is_empty() { 30.0 } else { arg.parse().map_err(|_| "wait-load needs seconds".to_string())? };
+                let mut quiet: Option<Instant> = None;
+                let loaded = self.pump_until(Duration::from_secs_f64(s.clamp(0.0, 600.0)), |s| {
+                    if s.app.tab().is_some_and(|t| t.is_loading()) {
+                        quiet = None;
+                        false
+                    } else {
+                        quiet.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(400)
+                    }
+                });
+                if loaded {
+                    Ok(String::new())
+                } else {
+                    Err(format!("still loading after {s} s"))
+                }
+            }
+            "click" => {
+                let mut it = arg.split_whitespace().map(|v| v.parse::<f32>());
+                let (Some(Ok(x)), Some(Ok(y))) = (it.next(), it.next()) else { return Err("click needs X Y".into()) };
+                let mods = Modifiers::default();
+                self.app.send_active(ToContent::PointerMove { x, y, mods });
+                self.app.send_active(ToContent::PointerDown { x, y, button: 0, mods, click_count: 1 });
+                self.app.send_active(ToContent::PointerUp { x, y, button: 0, mods, inside: true });
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
+            "click-text" => {
+                need("the text")?;
+                let js = format!(
+                    "(function(t){{t=t.toLowerCase();var l=document.querySelectorAll('a,button,input[type=submit],input[type=button],[role=button],summary');\
+                     for(var i=0;i<l.length;i++){{var e=l[i];var s=((e.innerText||e.textContent||e.value||'')+' '+(e.getAttribute('aria-label')||'')).toLowerCase();\
+                     if(s.indexOf(t)>=0){{e.click();return 'clicked';}}}}return 'notfound';}})({})",
+                    js_string(arg)
+                );
+                let r = self.eval(&js)?;
+                self.pump(SETTLE);
+                if r.contains("clicked") {
+                    Ok(String::new())
+                } else {
+                    Err(format!("no link or button with the text {arg:?}"))
+                }
+            }
+            "type" => {
+                need("the text")?;
+                self.app.handle_text_input(arg);
+                self.pump(Duration::from_millis(200));
+                Ok(String::new())
+            }
+            "key" => {
+                need("a key name")?;
+                if self.app.ui_focus == super::UiFocus::Url && arg == "Enter" {
+                    self.app.submit_url_field();
+                } else {
+                    for pressed in [true, false] {
+                        let code = if arg.chars().count() == 1 { format!("Key{}", arg.to_uppercase()) } else { arg.to_string() };
+                        let text = (pressed && arg.chars().count() == 1).then(|| arg.to_string());
+                        self.app.send_active(ToContent::Key(super::content::KeyInput { key: arg.to_string(), code, text, mods: Modifiers::default(), repeat: false, pressed, clipboard: None }));
+                    }
+                }
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
+            "eval" => {
+                need("JavaScript")?;
+                self.eval(arg)
+            }
+            "expect-eval" => {
+                let (js, expected) = arg.rsplit_once(char::is_whitespace).ok_or("expect-eval needs JS and the expected text")?;
+                let got = self.eval(js.trim())?;
+                let plain = got.trim().trim_matches('"').trim_matches('\'');
+                if got.trim() == expected || plain == expected {
+                    Ok(got)
+                } else {
+                    Err(format!("expected {expected}, got {got}"))
+                }
+            }
+            "expect-url" => {
+                need("a text")?;
+                let url = self.app.tab().and_then(|t| t.current_url.as_ref()).map(|u| u.to_string()).unwrap_or_default();
+                if url.contains(arg) {
+                    Ok(url)
+                } else {
+                    Err(format!("url is {url}"))
+                }
+            }
+            "expect-tabs" => {
+                let n: usize = arg.parse().map_err(|_| "expect-tabs needs a number".to_string())?;
+                if self.app.tabs.len() == n {
+                    Ok(String::new())
+                } else {
+                    Err(format!("{} tabs open", self.app.tabs.len()))
+                }
+            }
+            "expect-process-key" => {
+                need("a key")?;
+                if !sites::active() {
+                    return Ok("skipped (thread mode)".into());
+                }
+                let key = self.app.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.site()).unwrap_or("-").to_string();
+                let want = arg.strip_suffix('*');
+                if key == arg || want.is_some_and(|p| key.starts_with(p)) {
+                    Ok(key)
+                } else {
+                    Err(format!("renderer key is {key}"))
+                }
+            }
+            "shot" => {
+                need("a name")?;
+                self.shot(arg)
+            }
+            "tabs" => {
+                self.print_tabs();
+                Ok(String::new())
+            }
+            other => Err(format!("unknown command `{other}`")),
+        }
+    }
+
+    /// Evaluate script in the active tab and wait for the result.
+    pub(crate) fn eval(&mut self, js: &str) -> Result<String, String> {
+        let Some(tab) = self.app.tab() else { return Err("no tab".into()) };
+        let Some(content) = tab.content.as_ref() else { return Err("tab has no content".into()) };
+        self.pending_eval = Some((tab.id, content.epoch));
+        self.eval_result = None;
+        self.app.send_active(ToContent::Eval(js.to_string()));
+        let got = self.pump_until(Duration::from_secs(20), |s| s.eval_result.is_some());
+        self.pending_eval = None;
+        match (got, self.eval_result.take()) {
+            (true, Some(r)) => Ok(r.trim().to_string()),
+            _ => Err("no result within 20 s".into()),
+        }
+    }
+
+    fn shot(&mut self, name: &str) -> Result<String, String> {
+        let dir = self.shots.clone().ok_or("shot needs --shots DIR")?;
+        let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let _ = self.app.paint(1200, 800);
+        let c = &self.app.canvas;
+        let path = dir.join(format!("{name}.png"));
+        image::save_buffer(&path, &c.to_rgba8(), c.width, c.height, image::ExtendedColorType::Rgba8).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        Ok(path.display().to_string())
+    }
+
+    /// The renderer pid of the active tab (None in thread mode).
+    pub(crate) fn active_pid(&self) -> Option<u32> {
+        self.app.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.renderer_pid())
+    }
+
+    pub(crate) fn active_key(&self) -> Option<String> {
+        self.app.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.site()).map(str::to_string)
+    }
+
+    fn print_tabs(&mut self) {
+        let mut lines = Vec::new();
+        for (i, t) in self.app.tabs.iter().enumerate() {
+            let c = t.content.as_ref();
+            let pid = c.and_then(|c| c.renderer_pid());
+            let layers = match c.and_then(|c| c.sandbox_layers()) {
+                Some(l) if l.is_empty() => "none".to_string(),
+                Some(l) => l.join("+"),
+                None => "-".to_string(),
+            };
+            let rss = pid.and_then(rss_kb);
+            if let (Some(pid), Some(kb)) = (pid, rss) {
+                let e = self.stats.rss.entry(pid).or_insert(0);
+                *e = (*e).max(kb);
+            }
+            lines.push(format!(
+                "  tab {i}{}: url={} title={:?} pid={} site={} sandbox={} rss={} crashed={}{}",
+                if i == self.app.active { "*" } else { "" },
+                t.current_url.as_ref().map(|u| u.to_string()).unwrap_or_else(|| "-".into()),
+                t.title,
+                pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                c.and_then(|c| c.site()).unwrap_or("-"),
+                layers,
+                rss.map(|k| format!("{:.0} MB", k as f64 / 1024.0)).unwrap_or_else(|| "-".into()),
+                self.crashed.contains(&t.id),
+                if t.is_loading() { " loading" } else { "" },
+            ));
+        }
+        for l in lines {
+            println!("{l}");
+        }
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let s = &self.stats;
+        let mut out = String::new();
+        out += "---- ui-session summary ----\n";
+        out += &format!("commands: {} ok, {} failed\n", s.ok, s.failed);
+        out += &format!("mode: renderer processes: {}\n", super::ipc::mode_description());
+        out += &format!("renderer processes started: {} {:?}\n", s.pids.len(), s.pids);
+        out += &format!("process swaps: {}\n", s.swaps);
+        out += &format!("crashes: {}\n", s.crashes);
+        out += &format!("frames received (current epochs): {}\n", s.frames);
+        out += &format!("refusal / protocol log lines: {}\n", LOG_LINES.load(Ordering::SeqCst));
+        if let Ok(samples) = LOG_SAMPLES.lock() {
+            for l in samples.iter() {
+                out += &format!("  log: {l}\n");
+            }
+        }
+        for n in &s.notes {
+            out += &format!("  note: {n}\n");
+        }
+        if !s.rss.is_empty() {
+            let list: Vec<String> = s.rss.iter().map(|(p, k)| format!("{p}={:.0} MB", *k as f64 / 1024.0)).collect();
+            out += &format!("renderer RSS (largest seen in `tabs`): {}\n", list.join(", "));
+        }
+        out
+    }
+}
+
+/// A JavaScript string literal for `text`.
+fn js_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Resident set size of a process in KiB (`ps`, macOS and Linux).
+fn rss_kb(pid: u32) -> Option<u64> {
+    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Copy stderr (ours and the renderers', which inherit it) through a pipe
+/// so the summary can count refusal and protocol lines. Best effort: on any
+/// failure stderr is left alone.
+#[cfg(unix)]
+fn tee_stderr() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::FromRawFd;
+    let mut fds = [0i32; 2];
+    // SAFETY: plain descriptor calls on descriptors this function owns; the
+    // two files made from raw descriptors take over their ownership.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return;
+        }
+        let orig = libc::dup(2);
+        if orig < 0 || libc::dup2(fds[1], 2) < 0 {
+            return;
+        }
+        libc::close(fds[1]);
+        libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(orig, libc::F_SETFD, libc::FD_CLOEXEC);
+        let reader = std::fs::File::from_raw_fd(fds[0]);
+        let mut out = std::fs::File::from_raw_fd(orig);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(reader);
+            let mut line = Vec::new();
+            while reader.read_until(b'\n', &mut line).map(|n| n > 0).unwrap_or(false) {
+                let _ = out.write_all(&line);
+                let text = String::from_utf8_lossy(&line);
+                if ["refused", "violation", "bad message", "dropped a message", "unexpected message"].iter().any(|k| text.contains(k)) {
+                    LOG_LINES.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(mut s) = LOG_SAMPLES.lock() {
+                        if s.len() < 20 {
+                            s.push(text.trim_end().chars().take(240).collect());
+                        }
+                    }
+                }
+                line.clear();
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::js_string;
+
+    #[test]
+    fn js_strings_are_escaped() {
+        assert_eq!(js_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_tests {
+    use super::*;
+    use crate::gui::ipc::host::tests::TestHost;
+    use crate::gui::ipc::host::ProcessModel;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+
+    /// Requests the test server saw: (method, path, body).
+    type Log = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    /// A small HTTP server on 127.0.0.1: the same pages answer on the hosts
+    /// `127.0.0.1` and `localhost`, which are two sites.
+    struct Server {
+        port: u16,
+        log: Log,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Server {
+        fn start() -> Server {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let log: Log = Arc::default();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (l, st) = (log.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !st.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((conn, _)) => {
+                            let l = l.clone();
+                            std::thread::spawn(move || serve(conn, port, l));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+            });
+            Server { port, log, stop }
+        }
+
+        fn count(&self, method: &str, path: &str) -> usize {
+            self.log.lock().unwrap().iter().filter(|(m, p, _)| m == method && p == path).count()
+        }
+    }
+
+    fn serve(mut conn: std::net::TcpStream, port: u16, log: Log) {
+        let _ = conn.set_nonblocking(false);
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            match conn.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let mut first = head.lines().next().unwrap_or("").split(' ');
+        let (method, path) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("").to_string());
+        let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+        while buf.len() < head_end + len {
+            match conn.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+        log.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
+        let page = |title: &str, inner: &str| format!("<!doctype html><html><head><title>{title}</title></head><body>{inner}</body></html>");
+        let ok = |html: String| format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+        let reply = match path.as_str() {
+            "/a" => ok(page(
+                "A",
+                &format!(
+                    "<a id=l href=\"http://localhost:{port}/b\">to b</a>\
+                     <form method=post action=\"http://localhost:{port}/post307\"><input name=x value=1><input type=submit value=send></form>\
+                     <script>window.got='';window.addEventListener('message',function(e){{window.got=e.data}});</script>"
+                ),
+            )),
+            "/b" => ok(page("B", "<p>page b</p>")),
+            "/post307" => format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{port}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            "/landing" => ok(page("Landing", &format!("method={method} body={body}"))),
+            "/popup" => ok(page("Popup", "<script>window.opener.postMessage('hi','*');</script>popup")),
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        };
+        let _ = conn.write_all(reply.as_bytes());
+    }
+
+    /// The real `App` with renderer processes (sandboxed unless the
+    /// environment says otherwise) driven through navigation, swaps, a form
+    /// redirect and popups.
+    #[test]
+    fn real_app_swaps_redirects_and_popups() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false);
+
+        // Omnibox navigation to A, link click to B: a process of its own.
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\nexpect-url /a\nexpect-process-key http://127.0.0.1*\nexpect-eval document.title A\ntabs")), 0);
+        let (pid_a, key_a) = (s.active_pid().expect("renderer for A"), s.active_key().unwrap());
+        assert_eq!(s.run_script("click-text to b\nwait-load 20\nexpect-url /b\nexpect-process-key http://localhost*\nexpect-eval document.title B"), 0);
+        let (pid_b, key_b) = (s.active_pid().unwrap(), s.active_key().unwrap());
+        assert_ne!(pid_a, pid_b, "B runs in another process");
+        assert_ne!(key_a, key_b);
+        // Back returns to A's key.
+        assert_eq!(s.run_script("back\nwait-load 20\nexpect-url /a\nexpect-eval document.title A"), 0);
+        assert_eq!(s.active_key().unwrap(), key_a);
+        assert_ne!(s.active_pid().unwrap(), pid_b);
+
+        // A form POST to B answered with a 307 to A: one POST arrives at each.
+        assert_eq!(s.run_script("click-text send\nwait-load 20\nexpect-url /landing\nexpect-eval document.body.textContent.indexOf('method=POST')>=0 true"), 0);
+        assert_eq!(s.active_key().unwrap(), key_a, "the redirect target runs in A's site process");
+        assert_eq!(server.count("POST", "/post307"), 1);
+        assert_eq!(server.count("POST", "/landing"), 1, "{:?}", server.log.lock().unwrap());
+        assert_eq!(server.count("GET", "/landing"), 0);
+
+        // A cross-site popup gets its own process and can message its opener.
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\neval typeof window.open('http://localhost:{p}/popup')\nwait 3\nexpect-tabs 2")), 0);
+        let opener_pid = {
+            s.app.activate_tab(0);
+            s.active_pid().unwrap()
+        };
+        s.app.activate_tab(1);
+        s.pump(Duration::from_millis(300));
+        assert_ne!(s.active_pid().unwrap(), opener_pid, "the cross-site popup has its own process");
+        assert_eq!(s.active_key().unwrap(), key_b);
+        assert_eq!(s.run_script("tab 0\nexpect-eval window.got hi"), 0);
+
+        // An about:blank popup stays with its opener.
+        assert_eq!(s.run_script("eval typeof window.open('about:blank')\nwait 2\nexpect-tabs 3"), 0);
+        let blank = s.app.tabs.iter().position(|t| t.id != s.app.tabs[0].id && t.current_url.as_ref().is_none_or(|u| u.scheme == "about")).expect("the blank popup tab");
+        s.app.activate_tab(blank);
+        s.pump(Duration::from_millis(300));
+        assert_eq!(s.active_pid().unwrap(), opener_pid, "an about:blank popup stays in its opener's process");
+        assert_eq!(s.stats.crashes, 0);
+        s.finish();
+    }
+}

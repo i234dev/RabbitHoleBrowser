@@ -444,9 +444,11 @@ mod tests {
     #[test]
     fn dead_peer_gives_error_not_signal() {
         let (a, b) = Channel::pair().unwrap();
+        // Shutdown affects the socket even if a parallel test has just
+        // forked a child that still holds a copy of the peer descriptor.
+        b.shutdown();
         drop(b);
-        let r = (0..10).map(|_| a.send(1, b"hello", &[])).find(|r| r.is_err());
-        assert!(r.is_some());
+        assert_eq!(a.send(1, b"hello", &[]).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]

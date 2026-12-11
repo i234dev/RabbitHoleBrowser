@@ -43,6 +43,9 @@ USAGE:
     rabbithole agent [options] [-c CMD]... Agent tools from the shell (REPL on stdin without -c;
                                            --script FILE replays commands, --replay FILE.json checks a test)
     rabbithole ui-bench <URL> [--legacy]   Measure UI-thread stalls while a page loads (developer tool)
+    rabbithole ui-session <SCRIPT> [--shots DIR]
+                                           Drive the real browser UI state (tabs, omnibox, process swaps)
+                                           from a script without a window (developer tool)
     rabbithole --help | --version
 
 SCREENSHOT OPTIONS:
@@ -88,8 +91,7 @@ fn main() -> ExitCode {
     if let Some(mb) = std::env::var("RH_ALLOC_TRAP_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
         rabbithole_js::alloc::trap_large_allocations(mb << 20);
     }
-    // A renderer process of RH_MULTIPROCESS=1: match first, before any
-    // other setup, GUI or thread starts.
+    // Match the internal renderer entry point before GUI setup or thread starts.
     if std::env::args().nth(1).as_deref() == Some("--renderer") {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return gui::ipc::renderer::main();
@@ -116,7 +118,7 @@ fn main() -> ExitCode {
     // Headless subcommands use the standard browser identity (like the
     // GUI); `--bot` opts into the RabbitHoleBot identity + robots.txt.
     const HEADLESS: &[&str] = &["screenshot", "text", "reader", "links", "dump", "cookies", "js", "click"];
-    if args.first().map(|a| HEADLESS.contains(&a.as_str()) || a == "diff" || a == "ui-bench").unwrap_or(false) {
+    if args.first().map(|a| HEADLESS.contains(&a.as_str()) || a == "diff" || a == "ui-bench" || a == "ui-session").unwrap_or(false) {
         // `--browser-headers` is the (now default) legacy spelling.
         args.retain(|a| a != "--browser-headers");
         if let Some(i) = args.iter().position(|a| a == "--bot") {
@@ -199,6 +201,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("mcp") => mcp::serve(&args[1..]),
         Some("agent") => cli::agent(&args[1..]),
         Some("ui-bench") => gui::bench::run(&args[1..]),
+        Some("ui-session") => gui::session::run(&args[1..]),
         Some(url) if url.starts_with('-') => Err(format!("unknown option `{url}` (try --help)")),
         Some(_) => gui::run(args.to_vec(), gui::GuiOptions::default()),
     }

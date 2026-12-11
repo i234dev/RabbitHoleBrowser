@@ -13,6 +13,49 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The text of the error a renderer's navigation fetch ends with when the
+/// browser process moved the navigation to another process (a cross-site
+/// redirect): the load is cancelled, no error page. The browser has already
+/// told the UI to start the target in the right process.
+pub const MOVED_MARKER: &str = "navigation moved to another process";
+
+/// The text of the error a renderer's navigation fetch ends with when the
+/// browser process took the response over as a download (it decided with
+/// [`rabbithole_engine::is_download`] before sending any body): the load
+/// ends as a download, and nothing is requested again.
+pub const DOWNLOAD_TAKEN_MARKER: &str = "navigation taken over as a download";
+
+thread_local! {
+    /// Set on a load thread while it runs a top-level navigation: the first
+    /// request it makes through a renderer's network broker is that
+    /// navigation, which the browser may move to another process or take as
+    /// a download (iframes and subresources never set it).
+    static TOP_LEVEL_NAVIGATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark this thread's next network request as the top-level navigation.
+struct TopLevelGuard;
+
+impl TopLevelGuard {
+    fn set() -> TopLevelGuard {
+        TOP_LEVEL_NAVIGATION.with(|f| f.set(true));
+        TopLevelGuard
+    }
+}
+
+impl Drop for TopLevelGuard {
+    fn drop(&mut self) {
+        TOP_LEVEL_NAVIGATION.with(|f| f.set(false));
+    }
+}
+
+/// Is the request this thread makes now the top-level navigation of its
+/// load? True once per load.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn take_top_level_navigation() -> bool {
+    TOP_LEVEL_NAVIGATION.with(|f| f.replace(false))
+}
+
 /// What a navigation produced.
 pub enum LoadOutcome {
     Page(Box<LoadedPage>),
@@ -71,7 +114,11 @@ pub struct LoadJob {
     pub viewport: Viewport,
     pub downloads: DownloadPrefs,
     /// When set, a response that becomes a download is not saved here: the
-    /// hook receives the request (the owner of the downloads fetches it again).
+    /// hook receives the request (the owner of the downloads fetches it
+    /// again). A top-level navigation through a renderer's network broker
+    /// never gets here: the browser decides first and takes the response
+    /// over ([`DOWNLOAD_TAKEN_MARKER`]); the hook is the fallback for a
+    /// response that arrived another way (a service worker's).
     pub download_hook: Option<Arc<dyn Fn(Request) + Send + Sync>>,
 }
 
@@ -87,15 +134,17 @@ pub fn spawn(job: LoadJob, deliver: impl Fn(LoadResult) + Send + 'static, downlo
 fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEvent)) {
     let result = match job.response {
         Some(response) => {
-            let attachment = response.header("content-disposition").is_some_and(|header| header.trim_start().to_ascii_lowercase().starts_with("attachment"));
-            if attachment || !rabbithole_engine::is_displayable(&response.content_type) {
+            if rabbithole_engine::is_download(response.header("content-disposition"), &response.content_type) {
                 let length = response.body.len() as u64;
                 Ok(Loaded::Download(StreamedResponse { url: response.url, status: response.status, content_type: response.content_type, charset: response.charset, headers: response.headers, status_text: response.status_text, content_length: Some(length), reader: Box::new(std::io::Cursor::new(response.body)) }))
             } else if response.status >= 400 && response.body.is_empty() {
                 Err(rabbithole_engine::EngineError::Fetch(format!("HTTP {}", response.status)))
             } else { Ok(Loaded::Page(job.loader.load_response(response, job.viewport))) }
         },
-        None => job.loader.load_request(&job.request, job.viewport),
+        None => {
+            let _top_level = TopLevelGuard::set();
+            job.loader.load_request(&job.request, job.viewport)
+        }
     };
     let mut deferred: Option<(Url, Vec<ScriptSource>)> = None;
     let (outcome, download) = match result {
@@ -106,6 +155,8 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
             (Ok(LoadOutcome::Page(Box::new(p))), None)
         }
         Ok(Loaded::Download(stream)) => (Ok(LoadOutcome::Download), Some(stream)),
+        // The browser took the response over: nothing is left to save here.
+        Err(e) if e.to_string().contains(DOWNLOAD_TAKEN_MARKER) => (Ok(LoadOutcome::Download), None),
         Err(e) => (Err(e.to_string()), None),
     };
     deliver(LoadResult::Loaded(outcome));
@@ -123,6 +174,14 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
         let id = job.downloads.next_id.fetch_add(1, Ordering::SeqCst);
         save_stream(stream, id, None, &job.downloads, &downloads);
     }
+}
+
+/// Save a response the browser process already has (a navigation it decided
+/// is a download), on a new thread: the body is read from `stream`, nothing
+/// is requested again.
+pub fn spawn_save_stream(stream: StreamedResponse, prefs: DownloadPrefs, events: impl Fn(DownloadEvent) + Send + Sync + 'static) {
+    let id = prefs.next_id.fetch_add(1, Ordering::SeqCst);
+    let _ = std::thread::Builder::new().name("rabbithole-download".into()).spawn(move || save_stream(stream, id, None, &prefs, &events));
 }
 
 /// Download `request` directly (save link / image as, retry), on a new

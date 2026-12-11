@@ -58,6 +58,10 @@ pub struct Tab {
     /// The renderer was already replaced for the navigation in progress after
     /// it committed on another site (redirect): the loop guard.
     pub redirect_swapped: bool,
+    /// The navigation in progress sends a request that must not be repeated
+    /// (a POST): the commit backstop never replays it (see
+    /// `App::commit_needs_swap`).
+    pub nav_not_replayable: bool,
     /// Latest painted frame.
     pub frame: Option<Frame>,
     pub title: String,
@@ -118,6 +122,7 @@ impl Tab {
             restore_scroll: None,
             generated_docs: 0,
             redirect_swapped: false,
+            nav_not_replayable: false,
             frame: None,
             title: String::from("New tab"),
             current_url: None,

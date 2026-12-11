@@ -41,6 +41,9 @@ pub struct BrokeredResponse {
     pub content_length: Option<u64>,
     pub kind: ResponseType,
     pub url_list: Vec<Url>,
+    /// The real status and headers of an opaque response (its own are empty),
+    /// for Opaque Response Blocking in the browser; None from a renderer.
+    pub raw_head: Option<(u16, Vec<(String, String)>)>,
     pub body: Box<dyn Read + Send>,
     /// Aborts the transfer; only meaningful when the request was cancellable.
     pub abort: Option<AbortHandle>,

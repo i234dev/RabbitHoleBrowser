@@ -258,6 +258,7 @@ impl Decode for Request {
             cache: CacheMode::decode(r)?,
             priority: Option::<Priority>::decode(r)?,
             redirect_check: None,
+            redirect_handoff: None,
         })
     }
 }

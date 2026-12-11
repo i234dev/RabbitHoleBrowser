@@ -1,19 +1,28 @@
-//! Shared memory buffers for frame pixels. See docs/multiprocess.md
-//! ("Frames and shared memory").
+//! Shared memory buffers for frame pixels and video pictures. See
+//! docs/multiprocess.md ("Frames and shared memory").
 //!
-//! The renderer creates buffers with [`SharedBuffer::create`] (read-write
-//! mapping) and sends the descriptor over the channel once. The browser maps
-//! it with [`SharedBuffer::map_readonly`]: it can never write renderer
-//! memory, and a renderer that keeps writing to a buffer it was told to
-//! release only changes its own tab's image.
+//! The BROWSER creates and sizes every buffer it reads
+//! ([`SharedBuffer::create_for_peer`]), keeps its own read-only mapping and
+//! sends the descriptor to the renderer, which maps it read-write
+//! ([`SharedBuffer::map_readwrite`]). A renderer therefore never chooses the
+//! size of an object the browser reads, and a renderer that keeps writing to a
+//! buffer it was told to release only changes its own tab's image.
 //!
-//! Linux: `memfd_create`, sealed against shrinking and growing; the receiver
-//! requires the shrink seal, so a hostile renderer cannot truncate the object
-//! after the size check and make the browser fault (SIGBUS) on access.
-//! macOS: `shm_open` with a random name, unlinked immediately. macOS has no
-//! sealing: a hostile peer could `ftruncate` the object smaller after
-//! `map_readonly` checked it. That gap is known and documented here; it needs
-//! the Mach-port or a copy-on-receive design to close.
+//! The browser must never fault on its mapping: reading past the end of a
+//! shared object after its owner shrank it raises SIGBUS, which would kill the
+//! whole browser. The renderer holds a read-write descriptor of the object, so
+//! it could try to `ftruncate` it:
+//! - Linux: `memfd_create`, sealed (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`)
+//!   by the browser before the descriptor is sent; `ftruncate` fails with EPERM.
+//! - macOS: `shm_open` with a random name, unlinked at once. macOS lets a
+//!   POSIX shm object be sized exactly once: every later `ftruncate` (smaller,
+//!   larger or equal) fails with EINVAL (measured on macOS 27, see the test
+//!   `the_peer_cannot_resize_a_granted_buffer`). The browser sizes it before
+//!   sending, so the renderer cannot resize it.
+//!
+//! [`SharedBuffer::create`] (renderer-style: creator maps read-write, and the
+//! creator could still resize the object on macOS) remains for tests and for
+//! the old direction; production code does not use it.
 //!
 //! The memory is shared with a process that is not trusted, so its contents
 //! can change at any time while we read them. The `u32` slice accessors hand
@@ -70,13 +79,39 @@ impl SharedBuffer {
         if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: valid fd; sealing a memfd we just created.
-            let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+        seal(&fd)?;
+        let ptr = map(fd.as_raw_fd(), len, true)?;
+        Ok(SharedBuffer { fd, ptr, len, writable: true })
+    }
+
+    /// Creates a buffer for the browser to read and the peer to write: sized
+    /// and sealed here (see the module docs), mapped READ-ONLY by us. Send
+    /// [`SharedBuffer::fd`] to the peer, which maps it with
+    /// [`SharedBuffer::map_readwrite`].
+    pub fn create_for_peer(len: usize) -> io::Result<SharedBuffer> {
+        check_len(len)?;
+        let fd = create_object()?;
+        // SAFETY: valid fd.
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        seal(&fd)?;
+        let ptr = map(fd.as_raw_fd(), len, false)?;
+        Ok(SharedBuffer { fd, ptr, len, writable: false })
+    }
+
+    /// Maps a descriptor granted by the browser read-write. Fails if the
+    /// object is smaller than `len`.
+    pub fn map_readwrite(fd: OwnedFd, len: usize) -> io::Result<SharedBuffer> {
+        check_len(len)?;
+        // SAFETY: zeroed stat is a valid out-parameter.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid fd and pointer.
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if st.st_size < 0 || (st.st_size as u64) < len as u64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "shared buffer smaller than announced"));
         }
         let ptr = map(fd.as_raw_fd(), len, true)?;
         Ok(SharedBuffer { fd, ptr, len, writable: true })
@@ -173,6 +208,22 @@ impl Drop for SharedBuffer {
             libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.len);
         }
     }
+}
+
+/// Seals a freshly sized object against resizing (Linux; macOS has no seals
+/// but refuses a second `ftruncate`, see the module docs).
+fn seal(fd: &OwnedFd) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: valid fd; sealing a memfd we created.
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = fd;
+    Ok(())
 }
 
 fn map(fd: RawFd, len: usize, write: bool) -> io::Result<NonNull<u8>> {
@@ -275,6 +326,47 @@ mod tests {
         // The writer still sees through to the reader.
         buf.as_mut_slice_u32()[0] = 42;
         assert_eq!(ro.as_slice_u32()[0], 42);
+    }
+
+    /// The defense of the browser-creates design: a peer holding the
+    /// read-write descriptor of a granted buffer cannot resize it (EPERM from
+    /// the seals on Linux, EINVAL from macOS's size-once rule), so the
+    /// browser's mapping never faults.
+    #[test]
+    fn the_peer_cannot_resize_a_granted_buffer() {
+        let len = 4 * 4096;
+        let browser = SharedBuffer::create_for_peer(len).unwrap();
+        assert!(!browser.is_writable());
+        let peer_fd = browser.fd().try_clone_to_owned().unwrap();
+        let mut peer = SharedBuffer::map_readwrite(peer_fd, len).unwrap();
+        peer.as_mut_slice_u32()[len / 4 - 1] = 0xabcd;
+        for size in [0, 1, 4096, len - 4, len + 4096] {
+            // SAFETY: valid fd.
+            let r = unsafe { libc::ftruncate(peer.fd().as_raw_fd(), size as libc::off_t) };
+            let err = io::Error::last_os_error();
+            assert_ne!(r, 0, "ftruncate to {size} must fail");
+            #[cfg(target_os = "macos")]
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+            #[cfg(target_os = "linux")]
+            assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        }
+        // SAFETY: zeroed stat is a valid out-parameter.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid fd and pointer.
+        assert_eq!(unsafe { libc::fstat(browser.fd().as_raw_fd(), &mut st) }, 0);
+        assert_eq!(st.st_size as usize, len);
+        // The browser's last page is still readable and sees the peer's write.
+        assert_eq!(browser.as_slice_u32()[len / 4 - 1], 0xabcd);
+        assert!(SharedBuffer::create_for_peer(0).is_err());
+        assert!(SharedBuffer::create_for_peer(MAX_MAP_LEN + 4).is_err());
+    }
+
+    #[test]
+    fn map_readwrite_rejects_short_object() {
+        // (macOS rounds the object up to a page of 16 KiB, so ask for far more.)
+        let browser = SharedBuffer::create_for_peer(4096).unwrap();
+        let fd = browser.fd().try_clone_to_owned().unwrap();
+        assert!(SharedBuffer::map_readwrite(fd, 1 << 20).is_err());
     }
 
     #[test]

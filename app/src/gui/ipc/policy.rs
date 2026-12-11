@@ -1,5 +1,5 @@
-//! The browser's per-site policy for what a renderer process may ask for
-//! (`RH_MULTIPROCESS=1`). Pure functions over the process's site keys: no I/O,
+//! The browser's per-site policy for what a renderer process may ask for.
+//! Pure functions over the process's site keys: no I/O,
 //! no process state. `host` applies them to every request it receives, because
 //! a compromised renderer controls every field it sends. See
 //! docs/multiprocess.md ("Strict site policy").
