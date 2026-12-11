@@ -140,7 +140,7 @@ fn media_frame(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     let Some((reader, frame)) = f else { return Ok(Value::Bool(false)) };
     use rabbithole_media::perf::{add, timer, Counter};
     add(Counter::Handoffs, 1);
-    if n.doc == 0 && !with_env(|env| env.video_layered(n.node, frame.width, frame.height)) {
+    if n.doc == 0 && !with_env(|env| env.video_layered(n.node, frame.width, frame.height, &reader)) {
         let _t = timer(Counter::HandoffNs);
         add(Counter::HandoffCopies, 1);
         add(Counter::HandoffBytes, frame.rgba.len() as u64);
