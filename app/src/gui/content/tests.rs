@@ -23,6 +23,7 @@ mod selection;
 mod service_workers;
 mod sso;
 mod scroll_events;
+mod touch_scroll_snap;
 mod scroll_reuse;
 mod spa;
 mod video_ring;

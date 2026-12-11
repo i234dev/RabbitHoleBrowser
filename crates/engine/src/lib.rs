@@ -23,6 +23,8 @@ pub mod images;
 pub mod incremental;
 mod deadpage;
 pub mod keyscroll;
+mod touch_scroll;
+pub use touch_scroll::ScrollMovement;
 pub mod pointer;
 pub mod reader;
 mod resources;
@@ -2001,6 +2003,7 @@ pub struct Page {
     pub page_scroll: (f32, f32),
     /// Scroll offsets of inner scroll containers.
     pub scroll_offsets: HashMap<NodeId, (f32, f32)>,
+    touch_scroll: Option<touch_scroll::Gesture>,
     /// Dynamic selector state (hover/focus/active/target).
     pub state: MatchState,
     /// Whether any stylesheet uses dynamic pseudo-classes (so hover
@@ -2451,6 +2454,7 @@ impl Engine {
             background: Color::TRANSPARENT,
             page_scroll: (0.0, 0.0),
             scroll_offsets: HashMap::new(),
+            touch_scroll: None,
             state: MatchState::default(),
             has_dynamic_rules,
             script: ScriptState::default(),
@@ -2741,24 +2745,29 @@ impl Engine {
     /// [`Self::scroll_at`] for a point given in document coordinates and
     /// in viewport coordinates (the latter locates fixed boxes).
     pub fn scroll_at_view(&self, page: &mut Page, doc: (f32, f32), view: (f32, f32), dx: f32, dy: f32) -> bool {
+        self.cancel_touch_scroll(page);
+        self.scroll_movement_at_view(page, doc, view, dx, dy) != ScrollMovement::Unmoved
+    }
+
+    fn scroll_movement_at_view(&self, page: &mut Page, doc: (f32, f32), view: (f32, f32), dx: f32, dy: f32) -> ScrollMovement {
         let (x, y) = doc;
         // A frame that is at its end hands the step to the containers
         // around it, then to the caller (the page).
         if self.frame_scroll_at(page, x, y, dx, dy) == Some(true) {
-            return true;
+            return ScrollMovement::Frame;
         }
         let Some(info) = page.layout.scroll_container_under(&page.doc, doc, view) else {
-            return false;
+            return ScrollMovement::Unmoved;
         };
         let max_x = (info.content_width - info.viewport.w).max(0.0);
         let max_y = (info.content_height - info.viewport.h).max(0.0);
         let nx = (info.offset.0 + dx).clamp(0.0, max_x);
         let ny = (info.offset.1 + dy).clamp(0.0, max_y);
         if (nx, ny) == info.offset {
-            return false;
+            return ScrollMovement::Unmoved;
         }
         self.apply_scroll_offset(page, info.node, (nx, ny));
-        true
+        ScrollMovement::Element { node: info.node, from: info.offset, to: (nx, ny) }
     }
 
     /// Move a scroll container's contents to `offset` (already clamped).
@@ -2797,15 +2806,13 @@ impl Engine {
         if !b.scroll_container {
             return false;
         }
-        let p = b.padding_rect();
-        // The scrolling area may extend past what layout recorded (content
-        // overflowing through negative margins, end padding).
-        // (Layout records that larger size once an offset needs it.)
-        let area = scrolling_area(b);
-        let max = ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0));
+        let max = element_scroll_range(b);
         let to = (x.clamp(0.0, max.0), y.clamp(0.0, max.1));
         if to == b.scroll_offset {
             return false;
+        }
+        if page.touch_scroll.as_ref().is_some_and(|gesture| gesture.tracks(node)) {
+            self.cancel_touch_scroll(page);
         }
         self.apply_scroll_offset(page, node, to);
         true
@@ -4129,6 +4136,15 @@ fn parsed_sheet_cached(text: &str, media: Option<&str>, base: &str, parse: impl 
         c.1.insert(key, sheet.clone());
     });
     sheet
+}
+
+fn element_scroll_range(b: &rabbithole_layout::LayoutBox) -> (f32, f32) {
+    let p = b.padding_rect();
+    // The scrolling area may extend past what layout recorded (content
+    // overflowing through negative margins, end padding).
+    // (Layout records that larger size once an offset needs it.)
+    let area = scrolling_area(b);
+    ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0))
 }
 
 /// The scrolling area of box `b` (`scrollWidth` / `scrollHeight`); see

@@ -173,7 +173,7 @@ impl Engine {
     /// Apply one scroll position and fire what follows from it: `scroll`
     /// at an element now, the window's `scroll` at the next tick, and the
     /// embedder's `scroll_to` for the viewport.
-    fn set_scroll_position(&self, page: &mut Page, node: Option<NodeId>, to: (f32, f32)) -> ScriptOutcome {
+    pub(crate) fn set_scroll_position(&self, page: &mut Page, node: Option<NodeId>, to: (f32, f32)) -> ScriptOutcome {
         match node {
             Some(n) => {
                 if !self.set_element_scroll(page, n, to.0, to.1) {
@@ -194,7 +194,7 @@ impl Engine {
         }
     }
 
-    fn fire_scrollend(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
+    pub(crate) fn fire_scrollend(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
         match node {
             Some(n) => self.dispatch_event(page, n, "scrollend", crate::scripting::plain_init(false)),
             // The document's `scrollend` bubbles to the window.
