@@ -961,6 +961,26 @@ impl Engine {
         ScriptOutcome { relayout: true, ..ScriptOutcome::default() }
     }
 
+    /// Is the viewport's user scrolling locked along (x, y)? The root's
+    /// `overflow` decides, or the first body's when the root's is
+    /// `visible` (CSS Overflow 3 §3.3): `hidden` and `clip` there stop
+    /// scrolling by the user, not by scripts (e.g. a consent dialog that
+    /// locks the page behind it).
+    pub fn viewport_scroll_lock(&self, page: &Page) -> (bool, bool) {
+        use rabbithole_style::Overflow::{Clip, Hidden};
+        let doc = &page.doc;
+        let Some(html) = doc.child_elements(rabbithole_dom::Document::ROOT).find(|&c| doc.tag(c) == Some("html")) else { return (false, false) };
+        let locks = |node| page.layout.box_of(doc, node).map(|b| (matches!(b.style.overflow_x, Hidden | Clip), matches!(b.style.overflow_y, Hidden | Clip), b.style.overflow_x.clips() || b.style.overflow_y.clips(), b.style.has_containment()));
+        let Some((hx, hy, h_clips, h_contained)) = locks(html) else { return (false, false) };
+        if h_clips || h_contained {
+            return (hx, hy);
+        }
+        match doc.child_elements(html).find(|&c| doc.tag(c) == Some("body")).and_then(locks) {
+            Some((bx, by, _, false)) => (bx, by),
+            _ => (false, false),
+        }
+    }
+
     /// Do scripts listen for `wheel` (any listener; `blocking`: one that
     /// may cancel it)?
     pub fn wheel_listeners(&self, page: &Page) -> (bool, bool) {

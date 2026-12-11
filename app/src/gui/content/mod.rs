@@ -229,6 +229,10 @@ pub struct PageState {
     /// may cancel it, so the UI must let the page decide before scrolling).
     pub wheel_listeners: bool,
     pub wheel_blocking: bool,
+    /// The root or body has `overflow: hidden` (or `clip`) along x / y:
+    /// the user cannot scroll the page that way (scripts still can).
+    pub scroll_lock_x: bool,
+    pub scroll_lock_y: bool,
     pub has_selection: bool,
     /// Keyboard scrolling would start in an inner scroll container (the
     /// last pressed element is inside one): scroll keys go to the page.
