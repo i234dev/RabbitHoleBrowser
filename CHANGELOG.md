@@ -6,6 +6,45 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.66
+
+Android scrolling reuses previously painted pixels, including on pages with
+fixed and sticky content. Touches scroll the container under the finger and
+preserve scroll locks. When Android discards a tab under memory pressure,
+RabbitHole restores its saved scroll position as it reloads. Turning the
+screen off keeps the active tab. The mobile tab list can close all other tabs.
+
+Android now plays audio through AAudio. Videos in iframes use their own
+compositing layers, and Android can enter video fullscreen and return to the
+previous orientation. Buffered media responses deliver available chunks in
+the same event-loop turn. The about:media page shows the audio backend,
+decoder activity and video layer counters.
+
+Ad and tracker blocking defaults to off. It can be enabled in
+about:settings. An explicit setting saved in an existing profile is
+preserved. Touch scrolling can find containers across shadow roots and
+assigned slots. Android screen orientation and paint diagnostics use the
+shared thread-local key pool.
+
+Known limitations include long YouTube videos cutting out when YouTube
+requires player attestation, some Shorts staying on the current video after
+a swipe, slow rendering and occasional blank areas on Reddit feeds, and the
+appearance of the pseudo-elements of checkboxes and radio inputs with
+`appearance: none`.
+
+Document stylesheet insertion can restyle only matching elements. On a
+12,022-node synthetic feed in three paired runs on the Dell WSL2 host,
+inserting a sheet with no matches went from 129.6 to 11.7 ms. Editing an
+existing sheet took 129.2 and 130.8 ms. [Measurement and conditions](docs/benchmarks/document-sheet-insertion-2026-12-11.md)
+
+A three-pair Galaxy S8 test of a local feed measured faster slow scrolling
+and more incomplete frames during fast forward scrolling.
+[Android feed measurement](docs/benchmarks/android-feed-2026-12-11-v0.2.66.md)
+
+Speedometer 3.1 on a MacBook Air M5 on 11 December measured candidate
+`4e9a3f86` against `b926a44f` at a median pair ratio of 0.9940
+(20 pairs, range 0.9883–1.0023). [Measurement and conditions](docs/benchmarks/speedometer-2026-12-11-v0.2.66.md)
+
 ## 0.2.65
 
 Version 0.2.65 adds an experimental multiprocess and sandbox mode on Linux and
