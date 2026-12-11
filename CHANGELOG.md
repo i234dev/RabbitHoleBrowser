@@ -14,6 +14,13 @@ to use threads. The startup log and `about:version` identify the selected
 mode. Cross-site iframes share their parent renderer, and the renderer
 limit can group different sites. [Process model](docs/multiprocess.md#process-model)
 
+On 11 December 2026, candidate `8c98ca79` scored 0.40% lower than the
+0.2.65 baseline in 20 paired headless Speedometer 3.1 runs on a MacBook
+Air M5. In 12 UI pairs on the same candidate, renderer processes scored
+0.54% lower than threads. Across eight startup pairs, processes added a
+median 6.5 ms to first-frame time and 19.64 MiB to combined RSS with a
+single local tab. [Measurement and conditions](docs/benchmarks/speedometer-2026-12-11-v0.2.67.md)
+
 ## 0.2.66
 
 Android scrolling reuses previously painted pixels, including on pages with
