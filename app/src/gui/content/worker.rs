@@ -13,7 +13,7 @@ use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
-use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
+use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome, ScrollMovement};
 
 use super::frame::{Frame, Pixels, VideoLayer};
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
@@ -104,6 +104,9 @@ fn is_user_input(m: &ToContent) -> bool {
             | ToContent::PointerUp { .. }
             | ToContent::Wheel { .. }
             | ToContent::TouchScroll { .. }
+            | ToContent::BeginScrollGesture { .. }
+            | ToContent::ScrollGestureDelta { .. }
+            | ToContent::EndScrollGesture { .. }
             | ToContent::Key(_)
             | ToContent::Text(_)
     )
@@ -232,6 +235,11 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
     }
 }
 
+enum TouchGestureRoute {
+    Content,
+    Page,
+}
+
 struct Worker {
     tab_id: u64,
     epoch: u64,
@@ -258,6 +266,9 @@ struct Worker {
     load_phase: Option<&'static str>,
     view: ViewSize,
     active: bool,
+    touch_gesture: Option<TouchGestureRoute>,
+    /// Highest ID seen in this worker epoch, including closed gestures.
+    touch_gesture_id: u64,
     scroll: (f32, f32),
     edit: Option<ControlEdit>,
     /// Inside `end_edit`: don't let script focus sync restart the edit.
@@ -362,6 +373,8 @@ impl Worker {
             load_phase: None,
             view,
             active: false,
+            touch_gesture: None,
+            touch_gesture_id: 0,
             scroll: (0.0, 0.0),
             edit: None,
             ending_edit: false,
@@ -764,6 +777,65 @@ impl Worker {
         }
     }
 
+    fn begin_scroll_gesture(&mut self, id: u64) {
+        if id <= self.touch_gesture_id {
+            return;
+        }
+        self.close_scroll_gesture(self.touch_gesture_id, false);
+        self.touch_gesture_id = id;
+        if let Some(page) = self.page.as_mut().filter(|_| self.active && self.pending.is_none()) {
+            self.engine.begin_touch_scroll(page);
+            self.touch_gesture = Some(TouchGestureRoute::Content);
+        } else {
+            self.send(FromContent::ScrollGestureClosed { id });
+        }
+    }
+
+    fn scroll_gesture_delta(&mut self, id: u64, x: f32, y: f32, dx: f32, dy: f32) {
+        if id != self.touch_gesture_id || ![x, y, dx, dy].into_iter().all(f32::is_finite) || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
+        match self.touch_gesture {
+            None => return,
+            Some(TouchGestureRoute::Page) => {
+                // Deltas may already be queued when the UI sees the first
+                // remainder. Forward them in order up to the terminal.
+                self.send(FromContent::ScrollGestureRemainder { id, dx, dy });
+                return;
+            }
+            Some(TouchGestureRoute::Content) => {}
+        }
+        let Some(page) = self.page.as_mut() else { return };
+        let doc = (x + self.scroll.0, y + self.scroll.1);
+        match self.engine.touch_scroll_delta(page, doc, (x, y), dx, dy) {
+            ScrollMovement::Unmoved => {
+                self.touch_gesture = Some(TouchGestureRoute::Page);
+                self.send(FromContent::ScrollGestureRemainder { id, dx, dy });
+            }
+            ScrollMovement::Element { node, .. } => {
+                self.dirty = true;
+                self.dispatch_to(node, "scroll", EventInit::simple(false, false));
+                self.after_script_activity();
+            }
+            ScrollMovement::Frame => self.dirty = true,
+        }
+    }
+
+    fn close_scroll_gesture(&mut self, id: u64, settle: bool) {
+        if id != self.touch_gesture_id || self.touch_gesture.take().is_none() {
+            return;
+        }
+        if let Some(page) = self.page.as_mut() {
+            if settle {
+                let out = self.engine.end_touch_scroll(page);
+                self.apply_outcome(out);
+            } else {
+                self.engine.cancel_touch_scroll(page);
+            }
+        }
+        self.send(FromContent::ScrollGestureClosed { id });
+    }
+
     /// Send what changed: console lines, state, title, favicon, progress
     /// and a new frame.
     fn flush(&mut self) {
@@ -888,6 +960,9 @@ impl Worker {
             ToContent::Resize(view) => self.resize(view),
             ToContent::SetActive(active) => {
                 self.active = active;
+                if !active {
+                    self.close_scroll_gesture(self.touch_gesture_id, false);
+                }
                 if active {
                     self.dirty = true;
                 }
@@ -907,6 +982,10 @@ impl Worker {
                 self.scroll_under(x, y, dx, dy);
             }
             ToContent::TouchScroll { x, y, dx, dy } => self.scroll_under(x, y, dx, dy),
+            ToContent::BeginScrollGesture { id } => self.begin_scroll_gesture(id),
+            ToContent::ScrollGestureDelta { id, x, y, dx, dy } => self.scroll_gesture_delta(id, x, y, dx, dy),
+            ToContent::EndScrollGesture { id } => self.close_scroll_gesture(id, true),
+            ToContent::CancelScrollGesture { id } => self.close_scroll_gesture(id, false),
             ToContent::Key(k) => self.key(&k),
             ToContent::Text(text) => {
                 // This message carries committed text, not IME preedit.
@@ -1165,6 +1244,7 @@ impl Worker {
     }
 
     fn navigate(&mut self, request: Request, push_history: bool) {
+        self.close_scroll_gesture(self.touch_gesture_id, false);
         self.set_blocking_for(&request.url);
         // Tell the old page it is going away.
         if let Some(page) = self.page.as_mut() {
@@ -1386,6 +1466,7 @@ impl Worker {
 
     /// A new document replaces the old one.
     fn install(&mut self, page: Page, push_history: bool) {
+        self.close_scroll_gesture(self.touch_gesture_id, false);
         self.running_scripts = None;
         // The old page's settle is moot; the new load asks again.
         self.settle_pending = None;
@@ -3159,7 +3240,8 @@ fn debug_time(what: &str, since: Instant) {
 
 /// Drop messages superseded by a later one of the same kind right after
 /// them (pointer moves, scrolls, resizes): the content thread catches up
-/// with the latest state instead of replaying every step.
+/// with the latest state instead of replaying every step. Relative gesture
+/// deltas and their terminals always remain in FIFO order.
 fn coalesce(batch: Vec<Inbox>) -> Vec<Inbox> {
     fn kind(m: &Inbox) -> u8 {
         match m {

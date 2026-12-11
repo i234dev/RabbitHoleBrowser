@@ -296,9 +296,15 @@ pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
 
 /// The computed value of `name`, or `None` for other properties.
 pub fn computed(style: &ComputedStyle, name: &str) -> Option<String> {
+    computed_keyword(style, name).map(str::to_owned)
+}
+
+/// The computed keyword, borrowed from the style or its initial value.
+pub fn computed_keyword<'a>(style: &'a ComputedStyle, name: &str) -> Option<&'a str> {
     let i = index(canonical(name))?;
     let p = &PROPS[i as usize];
-    Some(list(style, p.inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map_or_else(|| p.initial.to_string(), |(_, v)| v.to_string()))
+    let value = list(style, p.inherited).and_then(|l| l.iter().find(|(j, _)| *j == i));
+    Some(value.map_or(p.initial, |(_, value)| value.as_ref()))
 }
 
 /// The names of these properties.

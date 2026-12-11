@@ -1393,6 +1393,26 @@ impl LayoutTree {
         Some(b)
     }
 
+    /// The fragment-free box in the ordinary document coordinate space.
+    /// Reject paths whose painting makes raw layout rectangles unsuitable
+    /// for measuring a scroll-relative distance.
+    pub fn untransformed_box_of(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&LayoutBox> {
+        let path = guided_path(&self.root, doc, node)?;
+        let mut b = &self.root;
+        let eligible = |b: &LayoutBox| {
+            !b.style.has_transform() && b.wm_transform.is_none() && b.col_pieces.is_none()
+                && b.style.column_count.is_none() && b.style.column_width.is_none()
+                && !b.is_top_layer_root() && !b.fixed && !b.clamped && b.style.position != Position::Sticky
+        };
+        for i in path {
+            if !eligible(b) {
+                return None;
+            }
+            b = &b.children[i];
+        }
+        eligible(b).then_some(b)
+    }
+
     /// The physical top-layer box, including its writing-mode wrapper.
     pub fn top_layer_box(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&LayoutBox> {
         let path = guided_path(&self.root, doc, node)?;

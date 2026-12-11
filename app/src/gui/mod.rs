@@ -452,7 +452,7 @@ impl App {
             context_pos: (0.0, 0.0),
             clipboard: None,
             #[cfg(target_os = "android")]
-            touch: android::TouchState::default(),
+            touch: android::TouchState::new(),
             #[cfg(test)]
             clipboard_test: None,
             start_urls,
@@ -632,6 +632,15 @@ impl App {
 
     pub(crate) fn tab_mut(&mut self) -> Option<&mut Tab> {
         self.tabs.get_mut(self.active)
+    }
+
+    fn cancel_tab_touch_gesture(&mut self, idx: usize) {
+        #[cfg(target_os = "android")]
+        if idx == self.active {
+            self.cancel_touch_gesture();
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = idx;
     }
 
     /// Send a message to the active tab's content thread.
@@ -817,6 +826,7 @@ impl App {
     pub(crate) fn restart_content(&mut self, idx: usize, reason: &str) {
         let Some(tab) = self.tabs.get(idx) else { return };
         let (tab_id, url) = (tab.id, tab.current_url.clone());
+        self.cancel_tab_touch_gesture(idx);
         let view = self.view_for(idx);
         let handle = self.spawn_content(tab_id, view);
         let active = idx == self.active;
@@ -852,6 +862,7 @@ impl App {
         crash::event(format_args!("process swap tab={idx} {} -> {key}", content.site().unwrap_or("-")));
         let (tab_id, view) = (tab.id, self.view_for(idx));
         let Some(handle) = self.spawn_context_content(tab_id, view, None, Some(key)) else { return };
+        self.cancel_tab_touch_gesture(idx);
         let active = idx == self.active;
         let tab = &mut self.tabs[idx];
         // The old handle is dropped here, after the new one exists.
@@ -939,6 +950,7 @@ impl App {
         }
         self.scrollbar_drag = None;
         if idx != self.active {
+            self.cancel_tab_touch_gesture(self.active);
             if let Some(old) = self.tabs.get(self.active) {
                 old.send(ToContent::SetActive(false));
             }
@@ -1022,6 +1034,7 @@ impl App {
             return;
         }
         self.in_background = true;
+        self.cancel_touch_gesture();
         crash::event(format_args!("{what}"));
         // "suspended" is a label the IPC codec knows (MemReport).
         self.log_memory("suspended");
@@ -1156,6 +1169,7 @@ impl App {
             return;
         }
         self.scrollbar_drag = None;
+        self.cancel_tab_touch_gesture(idx);
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
         self.closed.push(ClosedTab { history: tab.history_strings(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
@@ -1253,10 +1267,12 @@ impl App {
     /// Free a tab's page, script heap and frame; it reloads its current
     /// history entry when it is shown again.
     pub(crate) fn discard_tab(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        let Some(tab) = self.tabs.get(idx) else { return };
         if tab.discarded || tab.history.is_empty() {
             return;
         }
+        self.cancel_tab_touch_gesture(idx);
+        let tab = &mut self.tabs[idx];
         crash::event(format_args!("tab discarded {idx}"));
         memlog::log_line(&format!("discard tab {idx} active={}", idx == self.active));
         // Remember where the page was. The tab has no document now, so its
@@ -1416,6 +1432,7 @@ impl App {
             return;
         }
         if idx == self.active { self.scrollbar_drag = None; }
+        self.cancel_tab_touch_gesture(idx);
         self.wake_tab(idx, false);
         let url = req.url.clone();
         if url.scheme == "rabbithole" {
@@ -1470,6 +1487,7 @@ impl App {
 
     /// Show generated HTML in a tab as if it were loaded from `url`.
     fn show_internal(&mut self, idx: usize, html: &str, url: &str, push_history: bool) {
+        self.cancel_tab_touch_gesture(idx);
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let parsed = Url::parse(url).unwrap_or_else(about_url);
         tab.loading = None;
@@ -1516,6 +1534,7 @@ impl App {
     }
 
     fn show_about_page_with(&mut self, idx: usize, url: &Url, push_history: bool, notice: Option<&str>) {
+        self.cancel_tab_touch_gesture(idx);
         if url.path == "reader" {
             // Extracted from the page on its content thread.
             if let (true, Some(source)) = (idx < self.tabs.len(), reader_page::source_of(url)) {
@@ -1916,6 +1935,7 @@ impl App {
         self.tabs[idx].index = target;
         let url = self.tabs[idx].history[target].clone();
         if same_document {
+            self.cancel_tab_touch_gesture(idx);
             if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
             let tab = &mut self.tabs[idx];
             tab.current_url = Some(url.clone());
@@ -2184,6 +2204,7 @@ impl App {
                 }
             }
             FromContent::Committed { url, title, push_history } => {
+                self.cancel_tab_touch_gesture(idx);
                 if self.commit_needs_swap(idx, &url, push_history) {
                     return;
                 }
@@ -2319,6 +2340,18 @@ impl App {
                     }
                 }
             }
+            #[cfg(target_os = "android")]
+            FromContent::ScrollGestureRemainder { id, dx, dy } => {
+                let owner = touch::gesture::GestureOwner { tab: tab_id, epoch };
+                self.touch_scroll_remainder(owner, id, dx, dy);
+            }
+            #[cfg(target_os = "android")]
+            FromContent::ScrollGestureClosed { id } => {
+                let owner = touch::gesture::GestureOwner { tab: tab_id, epoch };
+                self.touch_gesture_closed(owner, id);
+            }
+            #[cfg(not(target_os = "android"))]
+            FromContent::ScrollGestureRemainder { .. } | FromContent::ScrollGestureClosed { .. } => {}
             FromContent::History(delta) => {
                 if active {
                     self.go_history(delta);
@@ -2951,6 +2984,7 @@ impl App {
     }
 
     pub(crate) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        self.cancel_tab_touch_gesture(self.active);
         crash::mark_running(false);
         self.save_session();
         self.save_downloads();
@@ -3151,7 +3185,16 @@ impl ApplicationHandler<UserEvent> for App {
         // Page frames, video pictures, hover, scripts' state and scrolling, status text,
         // network events and console lines do not change the toolbar; any other
         // message may (titles, loading state, downloads, settings...).
-        if !matches!(&event, UserEvent::Content { msg: FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_), .. }) {
+        if !matches!(
+            &event,
+            UserEvent::Content {
+                msg: FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. }
+                    | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. }
+                    | FromContent::ScrollGestureRemainder { .. } | FromContent::ScrollGestureClosed { .. }
+                    | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_),
+                ..
+            }
+        ) {
             self.toolbar_cache.invalidate();
         }
         match event {
@@ -3309,6 +3352,7 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(target_os = "android")]
             WindowEvent::Touch(touch) => self.handle_touch(touch, event_loop),
             WindowEvent::Focused(false) => {
+                self.cancel_tab_touch_gesture(self.active);
                 self.mouse_down = None;
                 self.tab_drag = None;
                 self.scrollbar_drag = None;
