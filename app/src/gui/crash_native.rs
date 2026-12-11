@@ -453,7 +453,17 @@ pub fn startup_scan(app: &AndroidApp) {
     if let Some(name) = dir.attach_panic_to_native() {
         log::info!("crash: attached the last panic to {name}");
     }
+    // Installing an update kills the running app without an exit record
+    // the app can read before Android 11: a marker left by another build
+    // is an update, not a crash.
+    let updated = dir.marker_build().is_some_and(|b| b != crash::version_label());
     let marker = dir.take_marker();
+    let marker = if updated {
+        log::info!("crash: previous session was another build (app updated); not a crash");
+        None
+    } else {
+        marker
+    };
     let records = exit_records(app).unwrap_or_else(|e| {
         log::warn!("crash: process exit records unavailable: {e}");
         Vec::new()

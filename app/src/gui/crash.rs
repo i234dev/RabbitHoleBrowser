@@ -693,7 +693,14 @@ impl CrashDir {
 
     /// Record that a session is in use (`pid`, start time).
     pub fn write_marker(&self, pid: i32, start: u64) {
-        let _ = std::fs::write(self.marker_path(), format!("pid {pid}\nstart {start}\n"));
+        let _ = std::fs::write(self.marker_path(), format!("pid {pid}\nstart {start}\nbuild {}\n", version_label()));
+    }
+
+    /// The build that wrote the session marker (None for an older marker
+    /// without it, or no marker).
+    pub fn marker_build(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.marker_path()).ok()?;
+        text.lines().find_map(|l| l.strip_prefix("build ").map(|b| b.trim().to_string()))
     }
 
     /// Read and remove the previous session's marker (garbage gives None
@@ -1432,6 +1439,8 @@ mod tests {
         assert_eq!(dir.take_marker(), None);
         dir.write_marker(4242, 1_700_000_000);
         assert!(dir.path().join(MARKER).exists());
+        // The marker names the build that wrote it (an update replaces it).
+        assert_eq!(dir.marker_build(), Some(version_label()));
         assert_eq!(dir.take_marker(), Some(Marker { pid: 4242, start: 1_700_000_000 }));
         assert!(!dir.path().join(MARKER).exists());
         dir.write_marker(1, 2);
