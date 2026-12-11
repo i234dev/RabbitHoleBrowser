@@ -19,22 +19,32 @@ Reports live in `crashes/` of the app's private data and are listed in
   16 records newer than `exit-seen` are read; on the very first scan only the
   newest counts.
 * Decision (`crash::plan_startup`): a record that is a crash, native crash, ANR
-  or initialization failure raises the banner. For any other reason the
+  or initialization failure is eligible for the banner. For other reasons, the
   importance recorded by the system wins over the marker: importance above 200
   (not visible: perceptible, service, top-sleeping = screen off, cached) is a
   quiet `note` (listed under "Background exits", no banner) even when the
   marker pid matches, since the marker may be stale. This covers vendor killers
   such as `[UNKNOWN] o-kill(...)` with reason OTHER, and SIGNALED or LOW_MEMORY
   at cached importance. With importance 1..=200, or unknown (0) and the marker
-  present, the app was in use and the banner is raised. Notes say "classified:
-  closed by the system in the background (not a crash)" and "foreground at
-  exit: no (importance N; stale in-use marker)".
+  present, the app was in use and the report is eligible for the banner. Notes
+  say "classified: closed by the system in the background (not a crash)" and
+  "foreground at exit: no (importance N; stale in-use marker)".
   EXIT_SELF with status 0 (the app ended itself, e.g. the relaunch path) is
   ignored. Permission change, user requested, user stopped and package updated
   are not reports (a quiet note when the marker says the app was in use).
 * A marker whose pid has no exit record (Android < 11, or the record is
   missing) and no native/panic report written since the session start gives an
-  `unexpected` report and the banner.
+  `unexpected` report eligible for the banner.
+
+At startup the banner selects the newest eligible unread report from the last
+24 hours by the time recorded in its filename. A report expires at exactly
+24 hours of age. Reports dated after startup are skipped while the device clock
+is earlier than their recorded time. Importing an old exit record or adding
+details to a report leaves its original time in place. For an `unexpected`
+report without a system exit record, that time is when startup detected the
+unclean exit. The banner's Copy button uses the report selected at startup.
+Reports remain available in `about:crashes` until normal rotation or deletion,
+and expiry leaves their read markers as they were.
 
 ## Report content
 

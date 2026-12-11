@@ -339,8 +339,8 @@ pub struct App {
     /// Transient banners for script dialogs (`alert`, ...).
     pub(crate) toasts: Vec<(String, Instant)>,
     pub(crate) save_prompt: Option<SavePrompt>,
-    /// Unread crash reports exist: the "closed unexpectedly" bar is shown.
-    pub(crate) crash_banner: bool,
+    /// Name of the report selected for the "closed unexpectedly" bar at startup.
+    crash_banner: Option<String>,
     pub(crate) scroll_anim: Option<ScrollAnim>,
     /// The session changed since it was last saved.
     pub(crate) session_dirty: bool,
@@ -473,7 +473,7 @@ impl App {
             panel: Panel::Console,
             toasts: Vec::new(),
             save_prompt: None,
-            crash_banner: crash::global_dir().is_some_and(|d| !d.unread().is_empty()),
+            crash_banner: crash::global_dir().and_then(|d| d.banner_report(crash::unix_now())),
             scroll_anim: None,
             session_dirty: false,
             session_saved: Instant::now(),
@@ -2692,7 +2692,7 @@ impl App {
                 if let Some(d) = dir {
                     d.delete_all();
                 }
-                self.crash_banner = false;
+                self.crash_banner = None;
                 None
             }
             _ => None,
@@ -2705,9 +2705,7 @@ impl App {
 
     /// Geometry of the "closed unexpectedly" bar: (bar, copy, dismiss).
     pub(crate) fn crash_bar(&self) -> Option<(Rect, Rect, Rect)> {
-        if !self.crash_banner {
-            return None;
-        }
+        self.crash_banner.as_ref()?;
         let area = self.chrome().page_area();
         let s = self.ui_scale();
         let h = 40.0 * s;
@@ -2718,22 +2716,26 @@ impl App {
         Some((bar, copy, dismiss))
     }
 
-    /// Copy the newest unread report to the clipboard and mark all read.
+    /// Copy the report shown in the banner to the clipboard and mark all read.
     pub(crate) fn crash_copy_report(&mut self) {
         if let Some(dir) = crash::global_dir() {
-            if let Some(text) = dir.unread().first().and_then(|f| dir.read(&f.name)) {
-                let ok = self.clipboard_write(&text);
-                self.set_status(if ok { "Report copied" } else { "Clipboard unavailable" }.to_string());
-            }
+            self.copy_banner_report(dir);
         }
         self.crash_dismiss();
+    }
+
+    fn copy_banner_report(&mut self, dir: &crash::CrashDir) {
+        if let Some(text) = self.crash_banner.as_deref().and_then(|name| dir.read(name)) {
+            let ok = self.clipboard_write(&text);
+            self.set_status(if ok { "Report copied" } else { "Clipboard unavailable" }.to_string());
+        }
     }
 
     pub(crate) fn crash_dismiss(&mut self) {
         if let Some(dir) = crash::global_dir() {
             dir.mark_all_read();
         }
-        self.crash_banner = false;
+        self.crash_banner = None;
         self.request_redraw();
     }
 
