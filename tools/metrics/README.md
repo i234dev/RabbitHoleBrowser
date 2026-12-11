@@ -24,8 +24,8 @@ changing the page or its generator.
 The build uses Rust's standard library and embeds only the resulting table,
 not the complete baseline files. It requires no Python or network requests.
 
-The Mac M5 engine and UI rows use the [0.2.67 candidate measurements](../../docs/benchmarks/speedometer-2026-12-11-v0.2.67.md)
-of `8c98ca79` against 0.2.65 (`b926a44f`) and of processes versus threads in
+The Mac M5 engine and UI rows use the [0.2.67 integrated candidate measurements](../../docs/benchmarks/speedometer-2026-12-11-v0.2.67.md#integrated-candidate)
+of `785110c1` against 0.2.65 (`b926a44f`) and of processes versus threads in
 the same UI binary. The [0.2.66 candidate measurement](../../docs/benchmarks/speedometer-2026-12-11-v0.2.66.md)
 of `4e9a3f86` remains available with its original conditions. The Dell row uses the [0.2.58 measurements](../../docs/benchmarks/speedometer-2026-12-01-v0.2.58.md)
 of engine `e3eb5a79` against 0.2.57, which record two runs. The

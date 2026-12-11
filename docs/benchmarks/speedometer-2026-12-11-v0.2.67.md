@@ -51,3 +51,28 @@ The results describe a single candidate on this Mac and corpus. The UI
 and startup comparisons measure changing the renderer model in the same
 binary. The engine comparison measures the combined changes since the
 0.2.65 baseline.
+
+## Integrated candidate
+
+Later on 11 December, the same Mac measured `785110c1`, which includes
+the IndexedDB and Android crash notice changes. The engine comparison
+kept the same 0.2.65 baseline. The UI and startup comparisons used one
+integrated binary with renderer processes on or off.
+
+| Comparison | Pairs | Median by mode or revision | Median paired change [min, max] |
+| --- | ---: | --- | --- |
+| Engine `shot`, `b926a44f` → `785110c1` | 20 | 74.075 → 74.450 ms geomean | Score −0.52% [−0.94%, +0.16%] |
+| `ui-bench`, threads → renderer processes | 12 | 11.871 → 11.773 points | −0.84% [−1.27%, −0.42%] |
+| First frame, threads → renderer processes | 4 | 22 → 30.5 ms | +8.5 ms [+5, +14 ms] |
+| Combined RSS, threads → renderer processes | 4 | 60.29 → 80.53 MiB | +20.17 MiB [+20.06, +22.36 MiB] |
+
+The host, corpus, build flags and pair order procedure were the same as
+above. Runs lasted from 20:53:50 to 21:06:26 CET, with one-minute load
+averages of 1.78 at the start and 1.23 at the end. The integrated engine
+was faster in 3 of 20 pairs. The startup sample used four pairs, with RSS
+measured between 2.051 and 2.056 seconds after launch.
+
+| Executable | Source revision | SHA-256 |
+| --- | --- | --- |
+| Integrated `shot` | `785110c13a08bcc8083b03ac6dee94d4f7433d3e` | `e5cd4610dc5d3a44c403b3f433f42d3f37ebb56d5baf54edcf90ef019e26a464` |
+| Integrated browser | `785110c13a08bcc8083b03ac6dee94d4f7433d3e` | `24fa454eeaeab53d68feca1349efe49e8e647aa85a356f862d68a25bcb40febb` |
