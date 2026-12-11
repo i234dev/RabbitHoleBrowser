@@ -32,6 +32,9 @@ const OVERSCAN: f32 = 0.5;
 /// canvas is no larger than at rest.
 const OVERSCAN_AHEAD: f32 = 0.75;
 const OVERSCAN_BEHIND: f32 = 0.25;
+/// During a fling, move this fraction of one viewport of canvas ahead
+/// without growing it or changing when the worker asks for a repaint.
+const FLING_OVERSCAN_BIAS: f32 = 0.125;
 /// Repaint once less than this fraction of the ahead margin is left.
 const AHEAD_REPAINT_FRACTION: f32 = 0.5;
 /// A scroll direction is trusted for this long after the last scroll.
@@ -97,7 +100,7 @@ struct SettlePending {
 fn is_user_input(m: &ToContent) -> bool {
     matches!(
         m,
-        ToContent::Scroll { .. }
+        ToContent::Scroll { .. } | ToContent::FlingScroll { .. }
             | ToContent::PointerMove { .. }
             | ToContent::PointerLeave { .. }
             | ToContent::PointerDown { .. }
@@ -292,6 +295,7 @@ struct Worker {
     /// and when it happened: the overscan is biased ahead of it.
     scroll_dir: i8,
     scroll_dir_at: Instant,
+    scroll_fling: bool,
     /// Tests: paint as before pixel reuse and directional overscan.
     legacy_scroll: bool,
     dirty: bool,
@@ -380,6 +384,7 @@ impl Worker {
             scroll_event_pending: false,
             scroll_dir: 0,
             scroll_dir_at: Instant::now(),
+            scroll_fling: false,
             legacy_scroll: false,
             dirty: false,
             frame_seq: 0,
@@ -892,7 +897,8 @@ impl Worker {
                     self.dirty = true;
                 }
             }
-            ToContent::Scroll { x, y } => self.on_ui_scroll(x, y),
+            ToContent::Scroll { x, y } => self.on_ui_scroll(x, y, false),
+            ToContent::FlingScroll { x, y } => self.on_ui_scroll(x, y, true),
             ToContent::PointerMove { x, y, mods } => self.pointer_move(x, y, mods),
             ToContent::PointerLeave { mods } => self.pointer_leave(mods),
             ToContent::PointerDown { x, y, button, mods, click_count } => self.pointer_down(x, y, button, mods, click_count),
@@ -1395,6 +1401,7 @@ impl Worker {
         self.find.matches.clear();
         self.find.current = 0;
         self.scroll = (0.0, 0.0);
+        self.scroll_fling = false;
         self.painted = None;
         self.cache = None;
         self.layer_cache.clear();
@@ -1575,9 +1582,10 @@ impl Worker {
     }
 
     /// The UI scrolled the page.
-    fn on_ui_scroll(&mut self, x: f32, y: f32) {
+    fn on_ui_scroll(&mut self, x: f32, y: f32, fling: bool) {
         let (mx, my) = self.max_scroll();
         let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        self.scroll_fling = fling && y != self.scroll.1;
         if (x, y) == self.scroll {
             return;
         }
@@ -1603,6 +1611,7 @@ impl Worker {
         if (x, y) == self.scroll {
             return;
         }
+        self.scroll_fling = false;
         self.scroll = (x, y);
         if let Some(page) = self.page.as_mut() {
             self.engine.set_page_scroll(page, x, y);
@@ -1753,6 +1762,16 @@ impl Worker {
         let bottom = (sy + vp.height + margin_bottom).min(content_h.max(sy + vp.height));
         let max_h = self.view.height as f32 * (1.0 + 2.0 * OVERSCAN) + 2.0;
         let h = (((bottom - oy) * s).ceil()).clamp(1.0, max_h.min(16384.0)) as u32;
+        let oy = if self.scroll_fling && dir != 0 {
+            let origin_px = (oy * s).round();
+            let shifted = fling_canvas_origin(origin_px, h as f32, sy * s, vp.height * s, content_h * s, dir);
+            if shifted != origin_px {
+                scrollstats::count(Stat::FlingBias);
+            }
+            shifted / s
+        } else {
+            oy
+        };
         let w = self.view.width.max(1);
         let origin = (sx, oy);
         let fixed = page.layout.has_sticky_or_fixed();
@@ -3121,6 +3140,17 @@ fn canvas_below(cv: &Canvas, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32
     below
 }
 
+/// Move the baseline canvas by whole device pixels. Keep the viewport
+/// covered and the new interval inside the document wherever the baseline
+/// interval already was, including when a page edge clips the overscan.
+fn fling_canvas_origin(origin: f32, height: f32, view_top: f32, view_height: f32, content_bottom: f32, direction: i8) -> f32 {
+    let view_bottom = (view_top + view_height).ceil();
+    let first = (view_bottom - height).max(0.0).min(origin);
+    let last = (content_bottom.ceil() - height).min(view_top.floor()).max(origin);
+    let bias = (view_height * FLING_OVERSCAN_BIAS).floor() * f32::from(direction);
+    (origin + bias).clamp(first, last)
+}
+
 /// `RH_LEGACY_SCROLL_PAINT` paints scrolling pages with fixed content as
 /// before pixel reuse and directional overscan (for comparisons).
 fn legacy_scroll_paint() -> bool {
@@ -3164,7 +3194,7 @@ fn coalesce(batch: Vec<Inbox>) -> Vec<Inbox> {
     fn kind(m: &Inbox) -> u8 {
         match m {
             Inbox::Ui(ToContent::PointerMove { .. }) => 1,
-            Inbox::Ui(ToContent::Scroll { .. }) => 2,
+            Inbox::Ui(ToContent::Scroll { .. } | ToContent::FlingScroll { .. }) => 2,
             Inbox::Ui(ToContent::Resize(_)) => 3,
             _ => 0,
         }

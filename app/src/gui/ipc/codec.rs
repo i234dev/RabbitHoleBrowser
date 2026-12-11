@@ -1036,6 +1036,7 @@ impl Encode for ToContent {
             ToContent::Resize(size) => { w.tag(9); size.encode(w); }
             ToContent::SetActive(active) => { w.tag(10); active.encode(w); }
             ToContent::Scroll { x, y } => { w.tag(11); x.encode(w); y.encode(w); }
+            ToContent::FlingScroll { x, y } => { w.tag(40); x.encode(w); y.encode(w); }
             ToContent::PointerMove { x, y, mods } => { w.tag(12); x.encode(w); y.encode(w); mods.encode(w); }
             ToContent::PointerLeave { mods } => { w.tag(13); mods.encode(w); }
             ToContent::PointerDown { x, y, button, mods, click_count } => {
@@ -1163,6 +1164,7 @@ impl Decode for ToContent {
             37 => ToContent::Shutdown,
             38 => ToContent::Crash,
             39 => ToContent::ExitFullscreen,
+            40 => ToContent::FlingScroll { x: f32::decode(r)?, y: f32::decode(r)? },
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1306,11 +1308,12 @@ mod tests {
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
+            T::FlingScroll { .. } => 40,
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = 40;
+    const TO_COUNT: usize = 41;
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1370,6 +1373,7 @@ mod tests {
             T::InspectAt { x: 10.0, y: 20.0 },
             T::SaveUrl(url("https://example.test/file.bin")),
             T::Shutdown, T::Crash, T::ExitFullscreen,
+            T::FlingScroll { x: 0.5, y: 310.75 },
         ]
     }
 

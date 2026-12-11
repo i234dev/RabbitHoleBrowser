@@ -255,7 +255,19 @@ impl App {
         let (lx, ly) = (tab.state.scroll_lock_x, tab.state.scroll_lock_y);
         let next = (if lx { x } else { (x - dx / s).clamp(0.0, mx.max(0.0)) }, if ly { y } else { (y - dy / s).clamp(0.0, my.max(0.0)) });
         self.touch.page_pos = Some(next);
-        self.set_scroll(next.0, next.1);
+        self.set_touch_page_scroll(next.0, next.1);
+    }
+
+    fn set_touch_page_scroll(&mut self, x: f32, y: f32) {
+        static FLING_OVERSCAN: OnceLock<bool> = OnceLock::new();
+        let vertical_fling = matches!(self.touch.fling, Some(((vx, vy), _)) if vy.abs() >= vx.abs());
+        let bias = vertical_fling && *FLING_OVERSCAN.get_or_init(|| {
+            let enabled = super::memlog::system_property("debug.rabbithole.flingscan") == "1";
+            log::info!("fling overscan bias={enabled}");
+            enabled
+        });
+        self.scroll_anim = None;
+        self.set_scroll_now(x, y, bias);
     }
 
     /// A drag or fling step over an inner scroll container: scrolled on
@@ -289,7 +301,7 @@ impl App {
         let Some(tab) = self.tab() else { return false };
         let next = (x.clamp(0.0, tab.max_scroll_x(vp.width).max(0.0)), y.clamp(0.0, tab.max_scroll(vp.height).max(0.0)));
         self.touch.page_pos = Some(next);
-        self.set_scroll(next.0, next.1);
+        self.set_touch_page_scroll(next.0, next.1);
         crash::event(format_args!("touch chained to page"));
         true
     }

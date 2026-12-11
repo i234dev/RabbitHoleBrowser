@@ -102,8 +102,9 @@ pub enum C {
     UiTabBarUs,
     UiToolbarUs,
     UiToolbarHits,
+    FlingBias,
 }
-const NC: usize = 25;
+const NC: usize = C::FlingBias as usize + 1;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static VALUES: [AtomicU64; NC] = [ZERO; NC];
@@ -289,7 +290,7 @@ impl ScrollStats {
         );
         let n = self.frames.len().max(1) as f32;
         let per = |c: C| take(c) as f32 / 1000.0 / n;
-        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiChromeUs), per(C::UiLockUs), per(C::UiCopyUs), per(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits));
+        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={} fling_bias={}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiChromeUs), per(C::UiLockUs), per(C::UiCopyUs), per(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits), take(C::FlingBias));
         log_line(&line);
         self.reset();
     }
@@ -303,7 +304,7 @@ impl ScrollStats {
         self.lat.clear();
         self.unanswered = 0;
         self.stall = (0.0, "");
-        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits] {
+        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::FlingBias] {
             take(c);
         }
         rabbithole_engine::IMAGE_INSTALLS.store(0, Relaxed);

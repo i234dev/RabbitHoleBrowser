@@ -2008,17 +2008,18 @@ impl App {
     /// shifted; the content thread repaints and catches up).
     pub(crate) fn set_scroll(&mut self, x: f32, y: f32) {
         self.scroll_anim = None;
-        self.set_scroll_now(x, y);
+        self.set_scroll_now(x, y, false);
     }
 
-    fn set_scroll_now(&mut self, x: f32, y: f32) {
+    fn set_scroll_now(&mut self, x: f32, y: f32, fling: bool) {
         let vp = self.css_viewport();
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let nx = x.clamp(0.0, tab.max_scroll_x(vp.width));
         let ny = y.clamp(0.0, tab.max_scroll(vp.height));
         if (nx, ny) != tab.scroll {
             tab.scroll = (nx, ny);
-            tab.send(ToContent::Scroll { x: nx, y: ny });
+            let scroll = if fling { ToContent::FlingScroll { x: nx, y: ny } } else { ToContent::Scroll { x: nx, y: ny } };
+            tab.send(scroll);
             self.stats.scroll.sent(ny);
             self.request_redraw();
             self.update_hover();
@@ -2042,7 +2043,7 @@ impl App {
         if last || (y <= tab.max_scroll(vp.height) + 0.5 && x <= tab.max_scroll_x(vp.width) + 0.5) {
             tab.restore_scroll = None;
             memlog::log_line(&format!("restore scroll to ({x}, {y}) last={last}"));
-            self.set_scroll_now(x, y);
+            self.set_scroll_now(x, y, false);
         }
     }
 
@@ -2100,7 +2101,7 @@ impl App {
         if a.done(now) {
             self.scroll_anim = None;
         }
-        self.set_scroll_now(x, y);
+        self.set_scroll_now(x, y, false);
         self.request_redraw();
     }
 

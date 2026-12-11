@@ -156,6 +156,9 @@ pub enum ToContent {
     SetActive(bool),
     /// The page scroll position (CSS px) set by the UI.
     Scroll { x: f32, y: f32 },
+    /// An opt-in Android fling step with the same scroll semantics as
+    /// `Scroll` and extra paint coverage in the direction of movement.
+    FlingScroll { x: f32, y: f32 },
     /// Pointer at viewport CSS coordinates (may be outside the page area
     /// during a drag, clamped by the UI).
     PointerMove { x: f32, y: f32, mods: Modifiers },

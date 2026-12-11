@@ -527,18 +527,20 @@ fn stop_cancels_a_pending_load() {
 #[test]
 fn coalescing_keeps_order_of_different_messages() {
     let m = |y: f32| Inbox::Ui(ToContent::Scroll { x: 0.0, y });
+    let fling = |y: f32| Inbox::Ui(ToContent::FlingScroll { x: 0.0, y });
     let mods = rabbithole_engine::Modifiers::default();
-    let batch = vec![m(1.0), m(2.0), Inbox::Ui(ToContent::PointerDown { x: 0.0, y: 0.0, button: 0, mods, click_count: 1 }), m(3.0), m(4.0)];
+    let batch = vec![m(1.0), fling(2.0), Inbox::Ui(ToContent::PointerDown { x: 0.0, y: 0.0, button: 0, mods, click_count: 1 }), fling(3.0), m(4.0)];
     let out = worker_coalesce(batch);
     let ys: Vec<String> = out
         .iter()
         .map(|i| match i {
             Inbox::Ui(ToContent::Scroll { y, .. }) => format!("s{y}"),
+            Inbox::Ui(ToContent::FlingScroll { y, .. }) => format!("f{y}"),
             Inbox::Ui(ToContent::PointerDown { .. }) => "down".into(),
             _ => "?".into(),
         })
         .collect();
-    assert_eq!(ys, vec!["s2", "down", "s4"]);
+    assert_eq!(ys, vec!["f2", "down", "s4"]);
 }
 
 fn worker_coalesce(batch: Vec<Inbox>) -> Vec<Inbox> {

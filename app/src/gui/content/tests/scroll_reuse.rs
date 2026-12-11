@@ -82,7 +82,7 @@ fn settle(rx: &Received, tab: u64, first: Duration, quiet: Duration) -> Option<F
 fn present(f: &Frame, scroll: (f32, f32)) -> Vec<u32> {
     let mut dst = Canvas::new(VIEW.0, VIEW.1);
     let area = rabbithole_engine::gfx::Rect::new(0.0, 0.0, VIEW.0 as f32, VIEW.1 as f32);
-    f.present(&mut dst, area, scroll, 1.0);
+    f.present(&mut dst, area, scroll, f.scale);
     dst.data
 }
 
@@ -178,6 +178,55 @@ fn blurred_images_under_a_sticky_header() {
 #[test]
 fn many_images_with_a_fixed_button() {
     run(704, "images", STEPS, true);
+}
+
+#[test]
+fn fling_bias_keeps_the_canvas_height_and_visible_pixels() {
+    const SCALE: f32 = 1.25;
+    let html = page("sticky-and-fixed");
+    let start = |tab| {
+        let (sink, rx) = sink();
+        let handle = ContentHandle::spawn(tab, 1, config(ViewSize::new(VIEW.0, VIEW.1, SCALE)), sink);
+        handle.send(ToContent::SetActive(true));
+        load(&handle, &html);
+        let (_, FromContent::Frame(first)) = wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame") else { unreachable!() };
+        let frame = settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(300)).unwrap_or(first);
+        (handle, rx, frame)
+    };
+    let (a, arx, first) = start(713);
+    let (b, brx, _) = start(714);
+    let height = VIEW.1 as f32 / SCALE;
+    let bottom = first.content.1 - height;
+    let frame_at = |rx: &Received, tab, scroll_y| {
+        let (_, FromContent::Frame(frame)) = wait_for(&rx, tab, Duration::from_secs(5), |msg| {
+            matches!(msg, FromContent::Frame(f) if f.scroll.1 == scroll_y)
+        }).expect("frame at scroll position") else { unreachable!() };
+        frame
+    };
+    // A drag, a downward fling, a reversal, a normal drag, then both edges.
+    for (y, fling, shift_px) in [
+        (1000.0, false, 0.0),
+        (1480.0, true, 75.0),
+        (1960.0, true, 75.0),
+        (1480.0, true, -75.0),
+        (1000.0, false, 0.0),
+        (0.0, true, 0.0),
+        (bottom, true, 0.0),
+    ] {
+        let partial_before = stats(714).partial;
+        a.send(ToContent::Scroll { x: 0.0, y });
+        b.send(if fling { ToContent::FlingScroll { x: 0.0, y } } else { ToContent::Scroll { x: 0.0, y } });
+        let base = frame_at(&arx, 713, y);
+        let biased = frame_at(&brx, 714, y);
+        assert_eq!(biased.canvas.height, base.canvas.height, "y={y}");
+        assert!(biased.canvas.height <= VIEW.1 * 2 + 2, "y={y}");
+        assert!(((biased.origin.1 - base.origin.1) * SCALE - shift_px).abs() < 0.01, "y={y}");
+        assert_eq!(biased.missing_px(height, y, SCALE), 0.0, "y={y}");
+        assert_eq!(mismatches(&present(&biased, (0.0, y)), &present(&base, (0.0, y))), 0, "y={y}");
+        if y == 1960.0 {
+            assert!(stats(714).partial > partial_before, "the fling reuses the overlap");
+        }
+    }
 }
 
 /// Timing of a drag over an image-heavy feed with a sticky header and a fixed
