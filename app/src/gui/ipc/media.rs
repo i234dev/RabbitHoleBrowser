@@ -1,11 +1,10 @@
 //! The browser's half of video and audio for renderer processes (see
 //! docs/multiprocess.md, "Frames and shared memory" and "Audio").
 //!
-//! Video: a renderer sends decoded pictures as RGBA in shared buffers
-//! (`ToBrowser::VideoPicture`) that the browser created for it
-//! (`ToBrowser::AllocBuffer`, see [`VideoRx::grant`]); each stream keeps the
-//! latest picture, mapped read-only, for the UI to composite, and gives a
-//! buffer back (`ToRenderer::VideoRelease`) when its picture is no longer shown.
+//! Video: the browser grants capacity to each stream and keeps its latest
+//! complete RGBA picture for compositing. Linux uses read-only mappings;
+//! macOS assembles chunks in browser-owned allocations. The last display
+//! lease returns the slot to the renderer.
 //!
 //! Audio: a renderer sends PCM (`ToBrowser::AudioData`) for a stream the
 //! browser opened on a real output device. A thread per stream feeds the

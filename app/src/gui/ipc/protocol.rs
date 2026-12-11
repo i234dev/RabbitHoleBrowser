@@ -4,9 +4,9 @@
 //! [`KIND_TO_BROWSER`]). Every message is encoded with the wire codec, so
 //! decoding bounds every length and never panics.
 //!
-//! Frame pixels do not travel here: a [`ToBrowser::Frame`] names a shared
-//! memory buffer (its descriptor is attached to the channel message the
-//! first time the buffer is used) and carries the frame without pixels.
+//! A frame commit refers to a browser-issued image slot. Linux shares a
+//! mapped buffer with the renderer. macOS sends bounded pixel chunks before
+//! the commit and keeps all image storage in the browser.
 
 use rabbithole_engine::net::{CookieContext, FetchError, Request, Response, ResponseType, Url};
 use rabbithole_engine::script::{IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest};
@@ -78,9 +78,9 @@ pub enum ToRenderer {
     /// not yet heard) at that moment.
     AudioCredit { stream: u32, frames: u32, latency_s: f32 },
     /// Answer to [`ToBrowser::AllocBuffer`] and [`ToBrowser::FontOpen`] `id`.
-    /// A descriptor is attached when the request was granted: the shared
-    /// buffer the browser created (`buffer` is its id) or the font file opened
-    /// read-only (`buffer` is 0). No descriptor: refused.
+    /// A nonzero image slot carries a shared descriptor on Linux and a
+    /// descriptor-free credit on macOS. A font grant carries a read-only
+    /// descriptor with slot zero. Zero without a descriptor is a refusal.
     Granted { id: u64, buffer: u32 },
     /// The system font catalog, sent once right after `Hello`: the faces of
     /// the browser's scan with the index of the file each lives in. The
@@ -262,11 +262,8 @@ pub enum ToBrowser {
     /// the tabs of the process and takes the page's top-level site (tracker
     /// exception) and the blocked-request counter from the tab it knows.
     NetTab { id: u64, tab: u64, epoch: u64 },
-    /// Ask for a shared buffer of `len` bytes for frames of the tab
-    /// ([`BUFFER_FRAME`], `stream` 0) or pictures of video stream `stream`
-    /// ([`BUFFER_VIDEO`]). The browser creates and sizes it (sealed against
-    /// shrinking where the OS can), keeps its read-only mapping, and answers
-    /// `Granted` with the descriptor; the renderer maps it read-write.
+    /// Request image capacity for frames of the tab (stream 0) or for the
+    /// specified video stream. The browser enforces per-process budgets.
     AllocBuffer { id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: u64 },
     /// The renderer stopped using a buffer it was granted: the browser drops
     /// its mapping (frames still showing it keep it alive).
@@ -504,8 +501,22 @@ impl Encode for ToBrowser {
 
 impl Decode for ToBrowser {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Self::decode_message(r, true)
+    }
+}
+
+impl ToBrowser {
+    #[cfg(target_os = "macos")]
+    pub fn from_renderer_payload(payload: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader::new(payload);
+        let message = Self::decode_message(&mut r, false)?;
+        if !r.is_empty() { return Err(WireError::Invalid("trailing bytes")); }
+        Ok(message)
+    }
+
+    fn decode_message(r: &mut Reader, allow_inline_frame: bool) -> Result<Self, WireError> {
         Ok(match r.tag()? {
-            0 => ToBrowser::FromTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: super::codec::decode_content_message(r, !cfg!(target_os = "macos"))? },
+            0 => ToBrowser::FromTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: FromContent::decode_message(r, allow_inline_frame)? },
             1 => ToBrowser::Frame { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)?, buffer_len: u64::decode(r)?, meta: r.byte_vec()? },
             2 => ToBrowser::Busy { tab: u64::decode(r)?, epoch: u64::decode(r)?, since_ms_ago: Option::<u64>::decode(r)? },
             3 => ToBrowser::Call { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, call: RpcCall::decode(r)? },

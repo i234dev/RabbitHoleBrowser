@@ -155,6 +155,10 @@ impl FdLink {
             Err(_) => {
                 if let Some(w) = lock(&self.waiting).get_mut(&id) {
                     w.abandoned = true;
+                } else if let Ok(Some((buffer, _fd))) = rx.recv() {
+                    // The reader already took the waiter and is completing
+                    // its non-blocking delivery. Return any late credit once.
+                    self.give_back(free, Some(buffer));
                 }
                 None
             }
@@ -189,7 +193,7 @@ impl FdLink {
         }
     }
 
-    /// Ask for a shared buffer of `len` bytes and map it read-write.
+    /// Ask for a descriptor-free image credit of `len` bytes.
     #[cfg(target_os = "macos")]
     fn credit(&self, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> Option<u32> {
         let (buffer, _) = self.request(Some((tab, epoch, kind, stream)), |id| ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len: len as u64 })?;
@@ -1082,6 +1086,17 @@ struct VideoStream {
     copy_ns: u64,
 }
 
+impl VideoStream {
+    fn record_copy(&mut self, elapsed: Duration, width: u32, height: u32, metric: &str) {
+        self.copies += 1;
+        self.copy_ns += elapsed.as_nanos() as u64;
+        if self.copies % 60 == 0 && std::env::var("RH_MEDIA_STATS").as_deref() == Ok("1") {
+            let micros = self.copy_ns as f64 / self.copies as f64 / 1000.0;
+            eprintln!("rh_video ipc pictures={} {metric}={micros:.0} size={width}x{height}", self.copies);
+        }
+    }
+}
+
 /// The video of one tab: forwards the decoder's pictures to the browser
 /// through shared memory. A thread started with the first video frame does
 /// the copies, so the decoder and the worker never wait for them.
@@ -1214,22 +1229,21 @@ impl VideoState {
         let slot = &mut st.slots[index];
         #[cfg(target_os = "linux")]
         slot.buf.as_mut_bytes()[..bytes].copy_from_slice(&pic.rgba);
+        #[cfg(target_os = "linux")]
         let copy = started.elapsed();
         slot.busy = true;
         let (id, len) = (slot.id, slot.len());
         st.sent_serial = Some(serial);
         st.seq += 1;
         let seq = st.seq;
-        st.copies += 1;
-        st.copy_ns += copy.as_nanos() as u64;
-        if st.copies % 60 == 0 && std::env::var("RH_MEDIA_STATS").as_deref() == Ok("1") {
-            eprintln!("rh_video ipc pictures={} copy_avg_us={:.0} size={}x{}", st.copies, st.copy_ns as f64 / st.copies as f64 / 1000.0, pic.width, pic.height);
-        }
+        #[cfg(target_os = "linux")]
+        st.record_copy(copy, pic.width, pic.height, "copy_avg_us");
         drop(st);
         #[cfg(target_os = "macos")]
         {
             let route = super::protocol::PixelRoute { tab, epoch, kind: BUFFER_VIDEO, stream, buffer: id };
             if !out.send_pixels(route, &pic.rgba) { return; }
+            lock(&self.inner).record_copy(started.elapsed(), pic.width, pic.height, "send_avg_us");
         }
         out.send(&ToBrowser::VideoPicture { tab, epoch, stream, buffer: id, buffer_len: len as u64, width: pic.width, height: pic.height, seq });
     }
@@ -1512,6 +1526,16 @@ struct ContentConfigParts {
     window: Option<(u64, bool)>,
 }
 
+fn frame_metadata(frame: &Frame, video: Option<&VideoInfo>) -> Vec<u8> {
+    let mut w = Writer::new();
+    encode_frame(frame, &mut w, false);
+    match video {
+        Some(info) => { w.u8(1); info.encode(&mut w); }
+        None => w.u8(0),
+    }
+    w.buf
+}
+
 /// Send a frame: pixels into a free shared buffer when there is one, else
 /// inline (correct, slower).
 fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
@@ -1520,19 +1544,23 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     // One layer at most (see `run`); the engine paints any other video.
     let video = std::mem::take(&mut frame.video).into_iter().next().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
     frame.raster_timing = None;
+    #[cfg(target_os = "macos")]
+    let meta = {
+        let meta = frame_metadata(&frame, video.as_ref());
+        // Frame wire header: tag, tab, epoch, buffer, length, meta-vector length.
+        const FRAME_HEADER: usize = 4 + 8 + 8 + 4 + 8 + 8;
+        if meta.len() > super::transport::MAX_PAYLOAD - FRAME_HEADER { return; }
+        meta
+    };
     let (w, h) = (frame.canvas.width as usize, frame.canvas.height as usize);
     let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { put_frame(ctx, out, tab, epoch, &frame.canvas.data) } else { None };
     match placed {
         Some((buffer, buffer_len)) => {
-            let mut w = Writer::new();
-            encode_frame(&frame, &mut w, false);
-            match &video {
-                Some(info) => { w.u8(1); info.encode(&mut w); }
-                None => w.u8(0),
-            }
+            #[cfg(target_os = "linux")]
+            let meta = frame_metadata(&frame, video.as_ref());
             #[cfg(test)]
             let (buffer, buffer_len) = attack::on_frame(tab, buffer, buffer_len);
-            let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta: w.buf };
+            let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta };
             out.send(&msg);
         }
         #[cfg(target_os = "linux")]

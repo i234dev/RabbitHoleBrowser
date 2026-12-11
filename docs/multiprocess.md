@@ -306,8 +306,8 @@ Not implemented yet:
 
 One socket per renderer process. The browser keeps a writer thread (draining
 an mpsc queue) and a reader thread per renderer. Messages are framed as
-`u32 length + u8 kind + payload`, length capped (64 MiB; frame pixels never go
-through the socket). The child is started with `std::process::Command` on
+`u32 length + u8 kind + payload`, with a 64 MiB ceiling for control messages.
+macOS uses a separate message kind with pixel fragments limited to 64 KiB. The child is started with `std::process::Command` on
 `std::env::current_exe()`, argument `--renderer`, with the socket duplicated to
 fd 3 in `pre_exec`; on Linux `PR_SET_PDEATHSIG(SIGKILL)` makes it die with the
 browser, and on every platform a renderer exits when its socket reaches EOF.
@@ -338,59 +338,30 @@ Types that are not plain data today and how they cross:
 - `Frame.video` (a live `VideoReader` into the decoder): see Frames.
 - `Frame.raster_timing`: diagnostics only, dropped across processes.
 
-### Frames and shared memory
+### Frame transport
 
-A frame canvas is about `width × 2·height × 4` bytes (overscan of half a
-viewport above and below, `OVERSCAN` in `worker.rs`): about 7.7 MB at
-1200×800, 30 MB at 2560×1440 ×2. Copying that through a socket at 60 Hz is not
-acceptable, so pixels go through shared memory:
+A frame canvas can cover up to twice the viewport height. At 1200×800 its
+pixel data can reach about 7.7 MB. The browser authorizes frame storage per
+tab and document epoch with a reusable buffer ID. A renderer keeps up to
+three frame buffers per tab. The browser caps a single frame buffer at
+256 MiB and the frame storage reserved by each renderer at 768 MiB.
 
-- The BROWSER creates every buffer it reads (anonymous shared memory:
-  `memfd_create` on Linux; `shm_open` + immediate `shm_unlink` on macOS;
-  `ashmem`/`ASharedMemory` on Android; a pagefile-backed section on Windows).
-  The renderer asks with `AllocBuffer { kind, len }` (one round trip, answered
-  on the browser's reader thread) and the browser answers `Granted` with the
-  descriptor (`SCM_RIGHTS`) and a buffer id; the renderer maps it read-write
-  and from then on sends only the id with each frame. The browser keeps its own
-  read-only mapping.
-- Why the browser creates them: an object the renderer sized could be shrunk
-  by the renderer after the browser checked it, and the browser's next read of
-  its mapping would raise SIGBUS and kill the whole browser. The browser sizes
-  the object before sending it. Linux: it also seals it (`F_SEAL_SHRINK |
-  F_SEAL_GROW | F_SEAL_SEAL`), so the renderer's `ftruncate` fails with EPERM.
-  macOS has no seals, but a POSIX shm object can be sized only once: every
-  later `ftruncate` (smaller, larger or equal, on any duplicate of the
-  descriptor) fails with EINVAL (measured on macOS 27.2.1, Apple M5; the test
-  `the_peer_cannot_resize_a_granted_buffer` repeats it, and
-  `a_renderer_that_tries_to_resize_its_buffers_fails_and_the_browser_keeps_compositing`
-  does it from a real sandboxed renderer). The macOS defense therefore rests on
-  that kernel behavior, not on a documented guarantee.
-- A `Frame` names a buffer by id. The browser accepts only an id it granted to
-  that very tab (ids are unique across the browser) and a length within the
-  buffer; an unknown, freed or other tab's id, a longer length, a descriptor
-  on the message, a request with a bad size or kind, or more than four frame
-  buffers for a tab is a protocol violation (the process is dropped). Bounds:
-  a frame buffer is at most 256 MiB, all frame buffers of one process together
-  at most 768 MiB (above that the request is refused and the renderer paints
-  that frame inline), video as below.
-- The `Frame` the UI gets has its canvas backed by the browser's mapping (zero
-  copy). When the UI drops the frame, the browser sends `Release(buffer)` and
-  the renderer may paint into it again. The renderer keeps a small pool per tab
-  (normally 2, at most 3 buffers; a frame of another size replaces the free
-  buffers and tells the browser with `FreeBuffer`). A pool that already holds
-  fitting buffers needs no round trip: the steady state is unchanged; a first
-  frame, a resize or a third buffer costs one round trip (see the measurements
-  below). With no buffer free, refused or unanswered (5 s) the renderer paints
-  the frame inline as before.
-- Layer bands (`PageLayer`, `crates/layout/src/paint.rs`) are usually small
-  and go inline in milestone 1; they move to the same pool if measurements
-  show it matters.
-- The renderer never maps browser memory. A renderer that keeps writing into a
-  buffer it does not own any more can only corrupt its own tab's image.
+- On Linux, the browser creates and seals a shared-memory file, then grants
+  the renderer its descriptor. The browser keeps a read-only mapping and
+  presents directly from it. The renderer can send a frame inline when no
+  shared buffer is available.
+- On macOS, the browser reserves its own storage before granting a buffer ID.
+  The renderer writes ordered fragments of at most 64 KiB over the existing
+  socket. Socket backpressure limits the data awaiting delivery. The browser
+  presents only an assembled image whose byte length matches its dimensions.
+  When the renderer cannot obtain a credit, it leaves the previous frame on
+  screen until a new one is ready.
 
-Video: the decoder stays in the renderer; the browser composites the video
-over the frame, as in thread mode, from pictures it receives through shared
-memory. See [Video and audio](#video-and-audio-across-processes).
+The compositor keeps the reservation until it releases the image. A released
+buffer can serve another frame of a fitting size. Closing a tab discards its
+incomplete transfers. Layer bands and other bounded frame metadata travel
+with the frame. Video uses the same platform-specific storage transport with
+its own allocation budget.
 
 ### Video and audio across processes
 
@@ -405,19 +376,19 @@ unchanged) or `Remote` (the latest picture of a stream a renderer sent).
   plus the stream number of the video's player. Decoding checks every number:
   finite rectangles, picture size 1..=8192 per side and at most 128 MiB,
   bounded edge and foreground sizes; the compositor also clamps the
-  foreground to its own size. A frame sent inline (no free frame buffer) has
-  no video layer for that frame.
+  foreground to its own size. A Linux frame sent inline has no video layer
+  for that frame.
 - The renderer keeps the layer of the last frame of each tab alive (that
   keeps the decoder's wake-up registered) and a pump thread per tab: on every
-  new decoded picture it copies `pic.rgba` into a shared buffer of a pool of
-  at most three per stream (created by the browser on request, like frame
-  buffers: `AllocBuffer` with kind video) and sends `VideoPicture { tab, epoch,
+  new decoded picture it reserves one of up to three credits per stream.
+  Linux copies `pic.rgba` into mapped shared memory. macOS sends the pixel
+  fragments over the socket. The renderer then sends `VideoPicture { tab, epoch,
   stream, buffer, buffer_len, width, height, seq }`. No free buffer means the
   picture is skipped;
   a `VideoRelease` nudges the pump to send the latest one. All video buffers
   of a renderer together stay under 192 MiB.
-- The browser keeps its read-only mapping of each buffer it granted and the
-  latest picture of the stream (zero copy; the compositor reads the mapping) and sends
+- The browser keeps the latest picture of each stream. The compositor reads
+  a Linux mapping or a browser-owned macOS image. The browser sends
   `VideoRelease { tab, epoch, stream, buffer }` when the picture is replaced
   and no frame is compositing it. A `VideoPicture` triggers the same redraw
   (`VideoReady`) that thread mode uses, coalesced until the UI presents. Bounds
@@ -456,11 +427,10 @@ only a renderer sets it, so thread mode is unchanged.
 
 **Remaining gaps of video and audio.**
 
-- Every decoded picture is copied to shared memory (one CPU copy of
-  `width * height * 4` bytes); there is no GPU or `IOSurface` hand-over. A
-  picture is dropped when the three buffers of a stream are all on screen.
-- A frame that has to be sent inline (no free frame buffer) has no video
-  layer for that frame; the next frame has it again.
+- Every picture crosses the process boundary as CPU pixel data. When the
+  compositor holds all three credits for a stream, the pump skips the picture.
+- An inline Linux frame produced while its buffer pool is busy omits the
+  video layer for that frame.
 - A frame carries one video layer. In thread mode every video of a page
   can be a layer (the video fast path); renderer processes turn that path off
   (`RH_MEDIA_FAST=0`), so only a lone video is a layer there and the others
@@ -868,9 +838,8 @@ sandboxes build on; deprecated in the headers but still supported). The
 profile: `(deny default)`, allow `process-info*` on self, `sysctl-read` of a
 few names, `mach-lookup` of nothing (or the minimum the font and time zone
 code needs after warm-up, found by testing), `file-read*` of nothing after
-warm-up, no `ipc-posix-shm` (the browser creates every buffer and a received
-descriptor maps without a rule; a renderer's `shm_open(O_CREAT)` fails, checked
-by the self-check test), signals to self, and
+warm-up, no `ipc-posix-shm` (frame and video pixels travel through the
+bounded socket transport), signals to self, and
 `dynamic-code-generation` for the JIT. No `network*`, no `file-write*`, no
 `process-exec`, no `process-fork`. For H.264 (VideoToolbox) four more rules
 are appended (the video decoder Mach service, read of `/System/Library`,

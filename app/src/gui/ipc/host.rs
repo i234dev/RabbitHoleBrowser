@@ -975,6 +975,9 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
     if message.kind != KIND_TO_BROWSER {
         return false;
     }
+    #[cfg(target_os = "macos")]
+    let Ok(decoded) = ToBrowser::from_renderer_payload(&message.payload) else { return false };
+    #[cfg(target_os = "linux")]
     let Ok(decoded) = from_bytes::<ToBrowser>(&message.payload) else { return false };
     let fds = message.fds;
     match decoded {

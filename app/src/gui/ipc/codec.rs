@@ -1228,51 +1228,53 @@ impl Encode for FromContent {
 
 impl Decode for FromContent {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        decode_content_message(r, true)
+        Self::decode_message(r, true)
     }
 }
 
-/// A descriptor-free renderer carries every canvas through image credits.
-pub(super) fn decode_content_message(r: &mut Reader, allow_inline_frame: bool) -> Result<FromContent, WireError> {
-    Ok(match r.tag()? {
-        0 if !allow_inline_frame => return Err(WireError::Invalid("frame requires an image credit")),
-        0 => FromContent::Frame(decode_frame(r, None)?),
-        1 => FromContent::VideoReady,
-        2 => FromContent::Committed { url: Url::decode(r)?, title: String::decode(r)?, push_history: bool::decode(r)? },
-        3 => FromContent::Loading(Option::<String>::decode(r)?.map(|s| known(&PHASES, &s))),
-        4 => FromContent::Title(String::decode(r)?),
-        5 => FromContent::UrlChanged { url: Url::decode(r)?, push_history: bool::decode(r)? },
-        6 => FromContent::HistoryGo(i32::decode(r)?),
-        7 => FromContent::HistoryTraversed { delta: i32::decode(r)?, url: Url::decode(r)? },
-        8 => FromContent::Favicon(decode_icon(r)?),
-        9 => FromContent::Hover { cursor: known(&CURSORS, &String::decode(r)?), link: Option::<Url>::decode(r)? },
-        10 => FromContent::State(PageState::decode(r)?),
-        11 => FromContent::Console(Vec::decode(r)?),
-        12 => FromContent::EvalResult(String::decode(r)?),
-        13 => FromContent::Navigate { request: Request::decode(r)?, push_history: bool::decode(r)? },
-        14 => FromContent::OpenTab(Url::decode(r)?),
-        15 => FromContent::OpenContext(u64::decode(r)?),
-        16 => FromContent::FocusContext(u64::decode(r)?),
-        17 => FromContent::CloseContext(u64::decode(r)?),
-        18 => FromContent::Dialog(String::decode(r)?),
-        19 => FromContent::ScrollTo { x: f32::decode(r)?, y: f32::decode(r)? },
-        20 => FromContent::ScrollBy { dx: f32::decode(r)?, dy: f32::decode(r)? },
-        21 => FromContent::History(isize::decode(r)?),
-        22 => FromContent::ContextMenu { link: Option::<Url>::decode(r)?, image: Option::<Url>::decode(r)?, has_selection: bool::decode(r)? },
-        23 => FromContent::SelectDropdown { node: usize::decode(r)?, options: Vec::decode(r)?, rect: Rect::decode(r)? },
-        24 => FromContent::Clipboard(String::decode(r)?),
-        25 => FromContent::Status(String::decode(r)?),
-        26 => FromContent::FindResult { count: usize::decode(r)?, current: usize::decode(r)? },
-        27 => return Err(WireError::Invalid("download event")),
-        28 => FromContent::Network(NetEvent::decode(r)?),
-        29 => FromContent::DomTree(Vec::decode(r)?),
-        30 => FromContent::ElementsHtml(Option::<String>::decode(r)?),
-        31 => FromContent::NodeDetails(NodeDetails::decode(r)?),
-        32 => FromContent::Consent(ConsentEvent::decode(r)?),
-        33 => FromContent::Crashed(String::decode(r)?),
-        34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
-        t => return Err(WireError::Tag("FromContent", t)),
-    })
+impl FromContent {
+    /// A descriptor-free renderer carries every canvas through image credits.
+    pub(super) fn decode_message(r: &mut Reader, allow_inline_frame: bool) -> Result<Self, WireError> {
+        Ok(match r.tag()? {
+            0 if !allow_inline_frame => return Err(WireError::Invalid("frame requires an image credit")),
+            0 => FromContent::Frame(decode_frame(r, None)?),
+            1 => FromContent::VideoReady,
+            2 => FromContent::Committed { url: Url::decode(r)?, title: String::decode(r)?, push_history: bool::decode(r)? },
+            3 => FromContent::Loading(Option::<String>::decode(r)?.map(|s| known(&PHASES, &s))),
+            4 => FromContent::Title(String::decode(r)?),
+            5 => FromContent::UrlChanged { url: Url::decode(r)?, push_history: bool::decode(r)? },
+            6 => FromContent::HistoryGo(i32::decode(r)?),
+            7 => FromContent::HistoryTraversed { delta: i32::decode(r)?, url: Url::decode(r)? },
+            8 => FromContent::Favicon(decode_icon(r)?),
+            9 => FromContent::Hover { cursor: known(&CURSORS, &String::decode(r)?), link: Option::<Url>::decode(r)? },
+            10 => FromContent::State(PageState::decode(r)?),
+            11 => FromContent::Console(Vec::decode(r)?),
+            12 => FromContent::EvalResult(String::decode(r)?),
+            13 => FromContent::Navigate { request: Request::decode(r)?, push_history: bool::decode(r)? },
+            14 => FromContent::OpenTab(Url::decode(r)?),
+            15 => FromContent::OpenContext(u64::decode(r)?),
+            16 => FromContent::FocusContext(u64::decode(r)?),
+            17 => FromContent::CloseContext(u64::decode(r)?),
+            18 => FromContent::Dialog(String::decode(r)?),
+            19 => FromContent::ScrollTo { x: f32::decode(r)?, y: f32::decode(r)? },
+            20 => FromContent::ScrollBy { dx: f32::decode(r)?, dy: f32::decode(r)? },
+            21 => FromContent::History(isize::decode(r)?),
+            22 => FromContent::ContextMenu { link: Option::<Url>::decode(r)?, image: Option::<Url>::decode(r)?, has_selection: bool::decode(r)? },
+            23 => FromContent::SelectDropdown { node: usize::decode(r)?, options: Vec::decode(r)?, rect: Rect::decode(r)? },
+            24 => FromContent::Clipboard(String::decode(r)?),
+            25 => FromContent::Status(String::decode(r)?),
+            26 => FromContent::FindResult { count: usize::decode(r)?, current: usize::decode(r)? },
+            27 => return Err(WireError::Invalid("download event")),
+            28 => FromContent::Network(NetEvent::decode(r)?),
+            29 => FromContent::DomTree(Vec::decode(r)?),
+            30 => FromContent::ElementsHtml(Option::<String>::decode(r)?),
+            31 => FromContent::NodeDetails(NodeDetails::decode(r)?),
+            32 => FromContent::Consent(ConsentEvent::decode(r)?),
+            33 => FromContent::Crashed(String::decode(r)?),
+            34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
+            t => return Err(WireError::Tag("FromContent", t)),
+        })
+    }
 }
 
 #[cfg(test)]
