@@ -58,7 +58,19 @@ impl IndexedDbRegistry {
     /// Atomically compare a renderer revision and apply only its changed stores.
     /// A stale caller receives the authoritative state, without changing it.
     pub fn apply_change(&self, origin: &str, name: &str, expected: u64, change: IdbChange) -> io::Result<IdbChangeReply> {
+        self.apply_change_with_snapshot_limit(origin, name, expected, change, usize::MAX)
+    }
+
+    /// The caller must be able to send a complete snapshot when a revision is
+    /// stale. Avoid admitting commits that its transport cannot reopen.
+    pub fn apply_change_with_snapshot_limit(&self, origin: &str, name: &str, expected: u64,
+        change: IdbChange, snapshot_limit: usize) -> io::Result<IdbChangeReply> {
         let key = (origin.to_owned(), name.to_owned());
+        let check_size = |size| {
+            if size > snapshot_limit {
+                Err(io::Error::new(io::ErrorKind::StorageFull, "IndexedDB snapshot exceeds the broker message limit"))
+            } else { Ok(()) }
+        };
         let mut registry = self.0.lock().unwrap();
         if matches!(registry.backend, Some(Backend::Broker(_))) {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
@@ -66,6 +78,7 @@ impl IndexedDbRegistry {
         let db = registry.databases.get(&key).filter(|db| db.committed.version != 0);
         let (generation, revision) = db.map_or((0, 0), |db| (db.generation, db.revision));
         if expected != revision {
+            if let Some(db) = db { check_size(db.committed.bytes(origin, name))?; }
             return Ok(IdbChangeReply::Stale {
                 generation, revision, snapshot: db.map_or_else(Vec::new, |db| encode_snapshot(&key, &db.committed)),
             });
@@ -81,6 +94,7 @@ impl IndexedDbRegistry {
         let (generation, revision) = match change {
             IdbChange::Check => (generation, revision),
             IdbChange::Replace(bytes) => {
+                check_size(bytes.len())?;
                 let committed = validated_snapshot(&key, &bytes)?;
                 store_authoritative(&mut registry, &key, committed, true)?
             }
@@ -97,6 +111,7 @@ impl IndexedDbRegistry {
                     let slot = committed.stores.get_mut(&name).ok_or_else(invalid_snapshot)?;
                     *slot = value.apply(slot)?;
                 }
+                check_size(committed.bytes(origin, name))?;
                 store_authoritative(&mut registry, &key, committed, false)?
             }
             IdbChange::Delete => {

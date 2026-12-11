@@ -1700,7 +1700,8 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
                 process.refuse("storage", "an origin of another site");
                 return RpcReply::IdbChange(Err((0, "refused by the browser".into())));
             }
-            RpcReply::IdbChange(process.storage.idb_change(&origin, &name, revision, change).map_err(|error| {
+            RpcReply::IdbChange(process.storage.idb_change_with_snapshot_limit(&origin, &name, revision, change,
+                super::protocol::IDB_SNAPSHOT_REPLY_LIMIT).map_err(|error| {
                 let kind = match error.kind() {
                     std::io::ErrorKind::StorageFull => 1,
                     std::io::ErrorKind::WouldBlock => 2,
