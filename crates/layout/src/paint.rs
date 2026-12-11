@@ -1329,17 +1329,40 @@ fn item_profile_on() -> bool {
     ITEM_PROFILE.with(|p| p.borrow().is_some())
 }
 
+/// The variant name of `item` (the identifier `Debug` writes first). The
+/// writer fails once the name ends, so the item's fields are never
+/// formatted: a page with thousands of items and large images costs
+/// seconds to format in full.
+fn item_kind_name(item: &DisplayItem) -> String {
+    use std::fmt::Write;
+    struct Name(String);
+    impl Write for Name {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for c in s.chars() {
+                if !(c.is_alphanumeric() || c == '_') {
+                    return Err(std::fmt::Error);
+                }
+                self.0.push(c);
+            }
+            Ok(())
+        }
+    }
+    let mut name = Name(String::new());
+    let _ = write!(name, "{item:?}");
+    name.0
+}
+
 fn record_item(item: &DisplayItem, d: std::time::Duration) {
     let us = d.as_micros() as u64;
     ITEM_PROFILE.with(|p| {
         let mut p = p.borrow_mut();
         let Some(p) = p.as_mut() else { return };
-        let dbg = format!("{item:?}");
-        let name: String = dbg.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let name = item_kind_name(item);
         let e = p.by_kind.entry(name.clone()).or_default();
         e.0 += 1;
         e.1 += us;
         if us >= 20_000 {
+            let dbg = format!("{item:?}");
             p.slowest.push((us, name, dbg.chars().take(200).collect()));
             p.slowest.sort_by(|a, b| b.0.cmp(&a.0));
             p.slowest.truncate(6);
@@ -3048,5 +3071,40 @@ mod band_parts_tests {
         assert!(PageLayer::from_bands(LayerMotion::Scroll, vec![(Rect::new(0.0, 5.0, 3.0, 3.0), f)]).is_none());
         let f = RasterForeground::from_parts(3, vec![0; 6]).unwrap();
         assert!(PageLayer::from_bands(LayerMotion::Fixed, vec![(Rect::new(f32::NAN, 0.0, 3.0, 2.0), f)]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod item_profile_tests {
+    use super::*;
+
+    /// A group of `n` nested rectangles under a blur.
+    fn filtered(n: usize) -> DisplayItem {
+        let rect = DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 4.0, 4.0), color: Color::BLACK, radius: 0.0 };
+        DisplayItem::Filtered { bounds: Rect::new(0.0, 0.0, 4.0, 4.0), filters: vec![rabbithole_style::FilterOp::Blur(1.0)], items: vec![rect; n], svg: None }
+    }
+
+    #[test]
+    fn kind_name_is_the_variant_only() {
+        assert_eq!(item_kind_name(&filtered(3)), "Filtered");
+        let rect = DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 1.0, 1.0), color: Color::BLACK, radius: 0.0 };
+        assert_eq!(item_kind_name(&rect), "Rect");
+        assert_eq!(item_kind_name(&DisplayItem::PopClip), "PopClip");
+    }
+
+    #[test]
+    fn profile_of_a_large_list_does_not_format_every_item() {
+        // 2000 groups of 500 rectangles: formatting each in full is ~10^6
+        // Debug dumps; the profile must only name the variants.
+        let items: Vec<DisplayItem> = (0..2000).map(|_| filtered(500)).collect();
+        let t = std::time::Instant::now();
+        start_item_profile();
+        for item in &items {
+            record_item(item, std::time::Duration::from_micros(10));
+        }
+        let profile = take_item_profile().unwrap();
+        assert_eq!(profile.by_kind["Filtered"].0, 2000);
+        assert!(profile.slowest.is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "profiling formatted whole items: {:?}", t.elapsed());
     }
 }
