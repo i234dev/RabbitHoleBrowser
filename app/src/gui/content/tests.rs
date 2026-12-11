@@ -1200,3 +1200,160 @@ fn hidden_overflow_on_the_root_or_body_locks_the_viewport() {
         assert_eq!(lock, want, "{page}");
     }
 }
+
+/// A page with a fixed header and sticky headings (all promoted to layers).
+const FIXED_AND_STICKY: &str = "<style>*{margin:0}header{position:fixed;top:0;left:0;width:100%;height:30px;background:#781753}\
+    section{height:900px;background:linear-gradient(#123,#9ab)}h2{position:sticky;top:30px;height:20px;background:rgb(200,30,30)}</style>\
+    <section><h2>One</h2></section><section><h2>Two</h2></section><section></section><header></header>";
+
+/// Wait until no frame arrives for `quiet`.
+fn settle(rx: &Received, quiet: Duration) {
+    while wait_for(rx, 1, quiet, |_| true).is_some() {}
+}
+
+/// With the compositor on, fixed and sticky content promoted to layers
+/// does not make the page repaint at each scroll step inside the overscan.
+#[test]
+fn compositor_does_not_repaint_fixed_pages_while_scrolling() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    h.send(ToContent::Compositor(true));
+    load(&h, FIXED_AND_STICKY);
+    let (_, FromContent::Frame(first)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap() else { unreachable!() };
+    assert!(motions(&first).contains(&"sticky") && motions(&first).contains(&"fixed"), "{:?}", motions(&first));
+    settle(&rx, Duration::from_millis(600));
+    // (Scrolling down asks for a repaint once the painted margin ahead drops
+    // under `OVERSCAN_AHEAD * AHEAD_REPAINT_FRACTION` of the viewport: past
+    // scroll 75 here, so stay inside it.)
+    for y in [5.0, 12.0, 30.0, 47.5, 70.0] {
+        h.send(ToContent::Scroll { x: 0.0, y });
+        assert_eq!(eval_number(&h, &rx, "window.scrollY"), y);
+        assert!(wait_for(&rx, 1, Duration::from_millis(300), is_frame).is_none(), "a frame was painted for scroll {y}");
+    }
+}
+
+/// The same page with a backdrop-filter header: it reads the pixels below
+/// it, so it depends on the scroll position in software.
+const FIXED_BACKDROP: &str = "<style>*{margin:0}header{position:fixed;top:0;left:0;width:100%;height:30px;background:rgba(120,23,83,.5);backdrop-filter:blur(4px)}\
+    section{height:900px;background:linear-gradient(#123,#9ab)}</style>\
+    <section></section><section></section><section></section><header></header>";
+
+/// Without the compositor, a page that depends on the scroll position is
+/// repainted at every step. (Plain fixed and sticky layers are reused
+/// inside the overscan: see `layers_are_scroll_free`.)
+#[test]
+fn scroll_dependent_pages_are_repainted_while_scrolling_without_the_compositor() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, FIXED_BACKDROP);
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap();
+    settle(&rx, Duration::from_millis(600));
+    for y in [5.0, 12.0, 30.0] {
+        h.send(ToContent::Scroll { x: 0.0, y });
+        frame_at(&rx, y);
+    }
+}
+
+/// Without the compositor, fixed and sticky layers are reused inside the
+/// overscan: no frame per scroll step.
+#[test]
+fn scroll_free_fixed_pages_are_not_repainted_without_the_compositor() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, FIXED_AND_STICKY);
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap();
+    settle(&rx, Duration::from_millis(600));
+    for y in [5.0, 12.0, 30.0] {
+        h.send(ToContent::Scroll { x: 0.0, y });
+        assert_eq!(eval_number(&h, &rx, "window.scrollY"), y);
+        assert!(wait_for(&rx, 1, Duration::from_millis(300), is_frame).is_none(), "a frame was painted for scroll {y}");
+    }
+}
+
+/// A box sliding sideways forever (`transform` only), with a fade.
+const SLIDER: &str = "<style>*{margin:0}@keyframes slide{from{transform:translateX(0);opacity:1}to{transform:translateX(300px);opacity:.5}}\
+    #a{position:relative;width:60px;height:40px;background:#c22;animation:slide 4s linear infinite}</style>\
+    <div style='height:30px'></div><div id=a></div><div style='height:2000px'></div>";
+
+/// With the compositor, a transform / opacity animation sends layer
+/// properties for its frame instead of new frames.
+#[test]
+fn compositor_follows_a_transform_animation_without_new_frames() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    h.send(ToContent::Compositor(true));
+    load(&h, SLIDER);
+    // The first frame with the animated layer, then only properties.
+    let mut frame_seq = 0;
+    let (_, first) = wait_for(&rx, 1, Duration::from_secs(15), |m| match m {
+        FromContent::Frame(f) => { frame_seq = f.seq; false }
+        FromContent::LayerProps { .. } => true,
+        _ => false,
+    }).expect("layer properties");
+    let FromContent::LayerProps { seq, props } = first else { unreachable!() };
+    assert_eq!(seq, frame_seq, "properties of the last frame");
+    let mut xs = vec![props[0].transform[4]];
+    let mut opacities = vec![props[0].opacity];
+    let end = Instant::now() + Duration::from_millis(1500);
+    while let Some(left) = Some(end.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero()) {
+        match rx.recv_timeout(left) {
+            Ok((_, 1, FromContent::LayerProps { seq, props })) => {
+                assert_eq!(seq, frame_seq);
+                xs.push(props[0].transform[4]);
+                opacities.push(props[0].opacity);
+            }
+            Ok((_, 1, FromContent::Frame(f))) => panic!("a frame was painted while only the transform changed (seq {})", f.seq),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(xs.len() >= 5, "{xs:?}");
+    assert!(xs.windows(2).all(|w| w[1] >= w[0]), "{xs:?}");
+    assert!(xs.last().unwrap() - xs[0] > 20.0, "the box moves: {xs:?}");
+    assert!(xs.iter().all(|x| (0.0..=300.5).contains(x)), "{xs:?}");
+    assert!(opacities.last().unwrap() < &1.0 && opacities.iter().all(|o| (0.5..=1.0).contains(o)), "{opacities:?}");
+}
+
+/// Without the compositor the same page is repainted by every tick.
+#[test]
+fn transform_animations_repaint_without_the_compositor() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, SLIDER);
+    wait_for(&rx, 1, Duration::from_secs(15), is_frame).expect("first frame");
+    let mut frames = 0;
+    let end = Instant::now() + Duration::from_millis(1500);
+    while let Some(left) = Some(end.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero()) {
+        match rx.recv_timeout(left) {
+            Ok((_, 1, FromContent::Frame(f))) => { frames += 1; assert!(f.layer_props.is_empty()); }
+            Ok((_, 1, FromContent::LayerProps { .. })) => panic!("layer properties without the compositor"),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(frames >= 5, "{frames} frames");
+}
+
+/// A failed GPU restart after suspend switches existing tabs back to software.
+#[test]
+fn a_failed_gpu_restart_repaints_animations_in_software() {
+    let _theme = super::super::snapshots::lock();
+    let mut app = super::super::snapshots::headless_app("gpu-restart");
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    h.send(ToContent::Compositor(true));
+    load(&h, SLIDER);
+    wait_for(&rx, 1, Duration::from_secs(15), |m| matches!(m, FromContent::LayerProps { .. })).expect("layer properties");
+
+    let mut tab = super::super::Tab::new(1);
+    tab.content = Some(h);
+    app.tabs.push(tab);
+    app.tabs[0].send(ToContent::SetActive(false));
+    assert!(!app.finish_gpu_start(Err("forced init failure".to_string())));
+    app.tabs[0].send(ToContent::SetActive(true));
+
+    let (_, FromContent::Frame(f)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("a full frame") else { unreachable!() };
+    assert!(f.layer_props.is_empty());
+    assert!(!f.layers.iter().any(|l| l.is_empty()));
+    wait_for(&rx, 1, Duration::from_secs(5), is_frame).expect("animation frames follow");
+}
