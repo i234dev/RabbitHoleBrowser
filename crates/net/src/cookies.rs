@@ -389,14 +389,22 @@ impl Cookie {
                 if !domain_matches(&d, &host) {
                     return None;
                 }
-                // A Domain shorter than the registrable domain is (part
-                // of) a public suffix (RFC 6265bis §5.7, step 9).
-                let site = crate::url::site_of(&host);
-                if d.len() < site.len() {
-                    return None;
+                // A Domain that is a public suffix is rejected, unless it is
+                // the request host itself, which then gets a host-only cookie
+                // (RFC 6265bis §5.7, step 9).
+                if crate::psl::is_public_suffix(&d) {
+                    if d != host {
+                        return None;
+                    }
+                } else {
+                    // Defence in depth: never shorter than the registrable domain.
+                    let site = crate::url::site_of(&host);
+                    if d.len() < site.len() {
+                        return None;
+                    }
+                    c.host_only = false;
+                    c.domain = d;
                 }
-                c.host_only = false;
-                c.domain = d;
             }
         }
         let secure_origin = is_secure_url(url);
@@ -1126,6 +1134,11 @@ mod tests {
         assert_eq!((c.domain.as_str(), c.host_only), ("example.com", false));
         assert!(Cookie::parse("a=1; Domain=com", &u).is_none());
         assert!(Cookie::parse("a=1; Domain=co.uk", &url("https://shop.example.co.uk/")).is_none());
+        assert!(Cookie::parse("a=1; Domain=github.io", &url("https://user.github.io/")).is_none());
+        assert!(Cookie::parse("a=1; Domain=user.github.io", &url("https://x.user.github.io/")).is_some());
+        // A host that is itself a public suffix may only set host-only cookies.
+        let c = Cookie::parse("a=1; Domain=github.io", &url("https://github.io/")).unwrap();
+        assert!(c.host_only && c.domain == "github.io");
         // IP hosts: Domain must be the host itself.
         let ip = url("http://127.0.0.1:8080/");
         assert!(Cookie::parse("a=1; Domain=0.0.1", &ip).is_none());

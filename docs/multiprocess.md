@@ -1,18 +1,18 @@
 # Multiprocess architecture and sandboxing
 
-Status (2026-12-10, branch `security-065`): milestones 1 and 2 are implemented
-for Linux and macOS behind `RH_MULTIPROCESS=1`, which is off by default. With
-the variable unset everything still runs in one process, as the README security
-notice says. Android and Windows have no renderer processes yet. See
-[Milestones](#milestones) for what each step contains and
-[Process model: implemented now and planned](#process-model-implemented-now-and-planned)
-for the current behaviour.
+The GUI on Linux and macOS uses renderer processes by default. Set `RH_MULTIPROCESS=0`
+for thread mode, or `RH_MULTIPROCESS=1` to select processes explicitly. With
+the variable unset, empty or invalid, the platform default applies. Windows
+and Android always use thread mode. The GUI start-up log and `about:version`
+show the selected mode. `ui-session` reports the same selection, and
+`ui-bench` reports the renderer PID and applied sandbox layers when available.
+See [Milestones](#milestones) and the [process model](#process-model-implemented-now-and-planned).
 
 This document describes where RabbitHole is going, what each step changes in
 the code, and what each step does not protect against. File paths are relative
 to the repository root.
 
-## Today (single process)
+## Thread mode
 
 - The UI (winit window, tab strip, omnibox, settings, history, bookmarks,
   downloads list, crash reports) runs on the main thread: `app/src/gui/mod.rs`.
@@ -113,10 +113,15 @@ service-worker realms, media decoding, WebGL (software).
 - `file:` URLs: one `file://` key (all local files share a renderer).
 - IP addresses and `localhost`: the host itself.
 
-`site_of` approximates eTLD+1 without the full public suffix list (it knows
-two-label suffixes such as `co.uk`). Hosting domains with many owners
-(`*.github.io`, `*.blogspot.com`) are therefore one site today. This is a known
-isolation gap; the fix is a compiled-in public suffix list.
+`site_of` uses the Public Suffix List (ICANN and private sections), embedded
+from `crates/net/data/public_suffix_list.dat` and parsed once on first use
+(`crates/net/src/psl.rs`). Hosting domains such as `*.github.io` are therefore
+separate sites, and the cookie jar rejects `Domain=` attributes that are public
+suffixes. The data file is a snapshot: refresh it with
+`python3 -B scripts/update-public-suffix-list.py` (downloads the list, converts
+Unicode rules to punycode and records source and date in the file header). A
+browser built from an old snapshot knows no newer suffixes; nothing updates the
+list at runtime.
 
 **Per-tab fallback.** `RH_PROCESS_MODEL=per-tab` gives every tab its own
 renderer regardless of site, without cross-site navigation swaps. It is the
@@ -132,15 +137,12 @@ messages from the old one ignored). Swap points:
   `ToContent::Navigate`.
 - Page-initiated navigations already come back to the UI as
   `FromContent::Navigate`, which the UI routes; the swap happens there.
-- Server redirects to another site: with network in the renderer
-  (milestone 1) the redirect is followed inside the renderer and the document
-  commits there; the browser sees `FromContent::Committed` with a foreign
-  site and reloads the URL in the right renderer (one extra request). With
-  the brokered network (milestone 2) the browser sees the redirect before the
-  commit and swaps first.
-- `about:blank` popups and same-site `window.open` stay in the opener's
-  renderer; cross-site popups get the target site's renderer and talk to the
-  opener through the browser-side registry (as today, with IPC in between).
+- Server redirects to another site: the browser sees the redirect before
+  anything commits (the network is brokered) and moves the tab first, see
+  "Redirects" below.
+- Popups start in the opener's renderer. A first cross-site `window.open`
+  can commit there and move to the target renderer only after the commit
+  check. The popup and opener talk through the browser-side registry.
 
 **Cross-site iframes.** In milestones 1 and 2 an iframe renders in its
 parent's process, whatever its site (`crates/engine/src/frames.rs` builds the
@@ -161,10 +163,9 @@ background renderers are terminated and their tabs reloaded when shown.
 
 ### Process model: implemented now and planned
 
-Implemented in milestone 1 (`RH_MULTIPROCESS=1`; with the flag off nothing
-here applies):
+When renderer processes are enabled:
 
-- **Selection.** `RH_PROCESS_MODEL=site` (the default with the flag on) or
+- **Selection.** `RH_PROCESS_MODEL=site` (the default) or
   `per-tab`, read once (`ipc::host::process_model`). The browser starts a
   tab's renderer for a key (`ContentConfig::site`): `site_key(url)` for
   `http`, `https` and `file` documents (all local files share `file://`),
@@ -205,17 +206,61 @@ here applies):
   (`LoadHtml`) swap to `internal:`; the reader view swaps to its source's key.
   New tabs, restored tabs and woken discarded tabs are started for the key of
   the page they will show, so loading it needs no swap.
-- **Redirects.** The renderer follows redirects itself, so the document
-  commits in the old process first. When `FromContent::Committed` carries a
-  `http`, `https` or `file` URL of another site than the process was started
-  for (and the process is not shared, and the commit is not a page the UI
-  generated), the UI swaps and loads the committed URL again with a GET, with
-  the same history behaviour; at most once per navigation. **This costs one
-  extra request, and the page's scripts have already run in the wrong
-  process,** until the network is brokered (milestone 2). The same check
-  covers navigations the UI never routes (a script navigating a named
-  window). A POST that redirects across sites is repeated as a GET of the
-  final URL.
+- **Redirects.** A top-level navigation's request reaches the browser as
+  `NetStartNav { tab, epoch, .. }` (the load thread marks its first request;
+  iframes, subresources and every other request are plain `NetStart`). The
+  browser's redirect loop offers each hop to `RedirectHandoff`
+  (`crates/net/src/fetch.rs`, `host/nav.rs`): when the target's site is not
+  one the renderer's process hosts, the loop stops *before* requesting the
+  target. The browser then (1) sends the tab's sink
+  `FromContent::Navigate { request, push_history }` with the request the
+  redirect rules give (301/302 after POST and 303: GET without body; 307/308:
+  same method and body; the hop's referrer and referrer policy; the
+  `Sec-Fetch-Site`/SameSite chain state; the Location's fragment), which the
+  UI routes like any navigation (`navigate_request`: swap to the target's
+  process, send the request) and (2) ends the renderer's fetch with an error
+  the loader treats as a cancelled navigation (`loader::MOVED_MARKER`: no
+  error page, no commit). `push_history` is the one of the navigation the
+  browser sent the tab, so the redirect replaces the pending entry. The target
+  is requested exactly once, by the new process, as a POST if the redirect
+  said so; the old process never receives a document of the target's site.
+  The browser only hands a redirect over when the request matches the last
+  `ToContent::Navigate`/`ContextNavigate` it sent that tab and nothing was
+  sent since (`stop`, another navigation, generated pages), so a stale load
+  cannot override what the user did meanwhile; the renderer's `tab`/`epoch`
+  only select a tab of its own process and the target comes from the browser's
+  own redirect loop. Same-site redirects, iframe redirects (they render in the
+  parent's process until OOPIF, so they never move the tab), redirects in a
+  process that hosts the target (shared by the process limit) and the
+  `per-tab` model are followed as before. Redirects followed inside the
+  renderer's own code (service worker navigations answer from the worker, not
+  the broker) are not intercepted.
+  **Commit backstop (last resort).** When `FromContent::Committed` still
+  carries a `http`, `https` or `file` URL of another site than the process was
+  started for (and the process is not shared, and the commit is not a page the
+  UI generated), the UI swaps and loads the committed URL again with a GET,
+  with the same history behaviour; at most once per navigation. That costs one
+  extra request and the page's scripts have already run in the wrong process.
+  It now only catches what the browser cannot intercept (a service worker's
+  answer, a script navigating a named window the UI did not route).
+  **A navigation that sent a POST is never replayed by the backstop** (it would
+  repeat the POST as a GET): its page stays in the process it committed in and
+  the event is logged. This is an isolation hole for those paths, chosen over
+  a repeated request; an error page would not undo that the scripts ran.
+- **Navigation downloads.** For a top-level navigation the browser decides
+  from the response head, with the loader's own predicate
+  (`rabbithole_engine::is_download`: `Content-Disposition: attachment`, or a
+  type the page cannot render), before any body is sent. A download goes to
+  the download manager with the stream already open (`loader::spawn_save_stream`:
+  same progress, pause/resume and ask-where events as other downloads), the
+  renderer gets `loader::DOWNLOAD_TAKEN_MARKER` instead of a head, its load
+  ends as a download ("Downloading ..."), and the server sees one request
+  (a POST is not repeated). The renderer's fallback (`ToBrowser::Download`,
+  which fetches the URL again) is only left for a response that did not come
+  through the broker (a service worker's) and "Save link as" (`SaveUrl`), which
+  is browser-initiated and requests once. A cross-site redirect to a download
+  moves the tab first (the new process then gets the download); the tab then
+  shows no document, as for any UI-routed cross-site navigation to a download.
 - **Limit.** `RH_RENDERER_LIMIT` (default 12; 4 on Android, which has no
   renderer processes yet). When a new process would exceed it, the tab joins
   the live web process (not `internal:`, not an opaque one) with the fewest
@@ -226,8 +271,9 @@ here applies):
 
 Not implemented yet:
 
-- A cross-site `ContextNavigate` into a tab is only caught after the commit
-  (above). The UI-side check does not see it.
+- Navigations answered by a service worker, and the rare path that reaches a
+  commit on another site without a broker redirect, are only caught after the
+  commit (the backstop above, one extra request, never for a POST).
 - `about:processes`, memory-pressure based limits, terminating idle
   background renderers (Android).
 - Moving back-forward history entries between processes keeps working through
@@ -237,9 +283,8 @@ Not implemented yet:
   sandbox exist (see their sections).
 - The shared-process fallback weakens isolation by design when more than the
   limit's worth of sites are open.
-- The tests start renderers from the test binary; no test drives the
-  `App`-level swap with a window (the decisions are pure functions with unit
-  tests, the host side has process tests).
+- `ui-session` drives the real `App` headlessly, including cross-site swaps
+  and popups. Its session checks do not exercise a native window and compositor.
 
 ### Utility processes (later)
 
@@ -300,16 +345,43 @@ viewport above and below, `OVERSCAN` in `worker.rs`): about 7.7 MB at
 1200×800, 30 MB at 2560×1440 ×2. Copying that through a socket at 60 Hz is not
 acceptable, so pixels go through shared memory:
 
-- The renderer allocates frame buffers as anonymous shared memory
-  (`memfd_create` on Linux; `shm_open` + immediate `shm_unlink` on macOS;
-  `ashmem`/`ASharedMemory` on Android; a pagefile-backed section on Windows),
-  sends the descriptor once per buffer with `SCM_RIGHTS`, and from then on only
-  a buffer id with each frame.
-- The browser maps each buffer read-only. The `Frame` the UI gets has its
-  canvas backed by the mapping (zero copy). When the UI drops the frame, the
-  browser sends `Release(buffer)` and the renderer may paint into it again.
-  The renderer keeps a small pool per tab (normally 2, at most 3 buffers;
-  resized buffers are replaced).
+- The BROWSER creates every buffer it reads (anonymous shared memory:
+  `memfd_create` on Linux; `shm_open` + immediate `shm_unlink` on macOS;
+  `ashmem`/`ASharedMemory` on Android; a pagefile-backed section on Windows).
+  The renderer asks with `AllocBuffer { kind, len }` (one round trip, answered
+  on the browser's reader thread) and the browser answers `Granted` with the
+  descriptor (`SCM_RIGHTS`) and a buffer id; the renderer maps it read-write
+  and from then on sends only the id with each frame. The browser keeps its own
+  read-only mapping.
+- Why the browser creates them: an object the renderer sized could be shrunk
+  by the renderer after the browser checked it, and the browser's next read of
+  its mapping would raise SIGBUS and kill the whole browser. The browser sizes
+  the object before sending it. Linux: it also seals it (`F_SEAL_SHRINK |
+  F_SEAL_GROW | F_SEAL_SEAL`), so the renderer's `ftruncate` fails with EPERM.
+  macOS has no seals, but a POSIX shm object can be sized only once: every
+  later `ftruncate` (smaller, larger or equal, on any duplicate of the
+  descriptor) fails with EINVAL (measured on macOS 27.2.1, Apple M5; the test
+  `the_peer_cannot_resize_a_granted_buffer` repeats it, and
+  `a_renderer_that_tries_to_resize_its_buffers_fails_and_the_browser_keeps_compositing`
+  does it from a real sandboxed renderer). The macOS defense therefore rests on
+  that kernel behavior, not on a documented guarantee.
+- A `Frame` names a buffer by id. The browser accepts only an id it granted to
+  that very tab (ids are unique across the browser) and a length within the
+  buffer; an unknown, freed or other tab's id, a longer length, a descriptor
+  on the message, a request with a bad size or kind, or more than four frame
+  buffers for a tab is a protocol violation (the process is dropped). Bounds:
+  a frame buffer is at most 256 MiB, all frame buffers of one process together
+  at most 768 MiB (above that the request is refused and the renderer paints
+  that frame inline), video as below.
+- The `Frame` the UI gets has its canvas backed by the browser's mapping (zero
+  copy). When the UI drops the frame, the browser sends `Release(buffer)` and
+  the renderer may paint into it again. The renderer keeps a small pool per tab
+  (normally 2, at most 3 buffers; a frame of another size replaces the free
+  buffers and tells the browser with `FreeBuffer`). A pool that already holds
+  fitting buffers needs no round trip: the steady state is unchanged; a first
+  frame, a resize or a third buffer costs one round trip (see the measurements
+  below). With no buffer free, refused or unanswered (5 s) the renderer paints
+  the frame inline as before.
 - Layer bands (`PageLayer`, `crates/layout/src/paint.rs`) are usually small
   and go inline in milestone 1; they move to the same pool if measurements
   show it matters.
@@ -338,18 +410,22 @@ unchanged) or `Remote` (the latest picture of a stream a renderer sent).
 - The renderer keeps the layer of the last frame of each tab alive (that
   keeps the decoder's wake-up registered) and a pump thread per tab: on every
   new decoded picture it copies `pic.rgba` into a shared buffer of a pool of
-  at most three per stream and sends `VideoPicture { tab, epoch, stream,
-  buffer, buffer_len, width, height, seq }` (the descriptor is attached the
-  first time a buffer is used). No free buffer means the picture is skipped;
+  at most three per stream (created by the browser on request, like frame
+  buffers: `AllocBuffer` with kind video) and sends `VideoPicture { tab, epoch,
+  stream, buffer, buffer_len, width, height, seq }`. No free buffer means the
+  picture is skipped;
   a `VideoRelease` nudges the pump to send the latest one. All video buffers
   of a renderer together stay under 192 MiB.
-- The browser maps each buffer read-only, keeps the latest picture of the
-  stream (zero copy; the compositor reads the mapping) and sends
+- The browser keeps its read-only mapping of each buffer it granted and the
+  latest picture of the stream (zero copy; the compositor reads the mapping) and sends
   `VideoRelease { tab, epoch, stream, buffer }` when the picture is replaced
   and no frame is compositing it. A `VideoPicture` triggers the same redraw
   (`VideoReady`) that thread mode uses, coalesced until the UI presents. Bounds
-  in the browser: at most 4 streams per tab, 6 mapped buffers per stream and
-  384 MiB mapped per renderer process; more is a protocol violation.
+  in the browser: at most 4 streams per tab, 6 buffers per stream, a buffer of
+  at most 128 MiB and 384 MiB per renderer process (above that a request is
+  refused and the picture skipped); a picture in a buffer the stream was not
+  granted, longer than its buffer, or a request beyond the first bounds is a
+  protocol violation.
 - `Frame.raster_timing` is still dropped across processes.
 
 **Audio.** The mixer thread of a process is the one that talks to the device
@@ -415,7 +491,7 @@ running, so two tabs in one renderer cannot deadlock each other):
   owns. A renderer can only act for tabs the browser placed in it.
 - `document.cookie` get and set (milestone 1 cookie broker, below).
 - localStorage load/set/clear and IndexedDB load/save/delete, per origin (see
-  [Brokers and the strict site policy](#brokers-and-the-strict-site-policy-implemented-rh_multiprocess1)).
+  [Brokers and the strict site policy](#brokers-and-the-strict-site-policy)).
   Cache Storage stays in the renderer.
 - Sync XHR: in milestone 2 it is a normal brokered fetch whose caller waits.
 
@@ -446,7 +522,7 @@ The browser never blocks on a renderer.
 | DOM, style, layout, paint, JS, wasm, JITs | renderer | renderer (sandboxed) |
 | Navigation and subresource fetches | renderer (own `Fetcher`, memory HTTP cache) | browser, brokered |
 | Cookies | browser, brokered (`CookieStore` trait in `crates/net`) | browser |
-| localStorage, IndexedDB | renderer, in memory, seeded read-only from the profile; not persisted (replaced by the broker below) | browser, brokered per origin (implemented, `RH_MULTIPROCESS=1`) |
+| localStorage, IndexedDB | renderer, in memory, seeded read-only from the profile; not persisted (replaced by the broker below) | browser, brokered per origin |
 | Cache Storage | renderer, in memory | renderer, in memory (not brokered) |
 | HTTP disk cache | browser only (renderers use memory caches) | browser |
 | Ad blocker | renderer (loads the bundled and profile lists at start) | browser (network side); cosmetic filtering stays in the renderer |
@@ -454,7 +530,7 @@ The browser never blocks on a renderer.
 | WebSocket, EventSource | renderer | browser, brokered as streams |
 | WebRTC (UDP) | renderer | not available in a sandboxed renderer until brokered |
 | Audio output | renderer (own mixer) | the renderer's mixer sends PCM to the browser, which owns the device (one output per renderer) |
-| Fonts | renderer scans system fonts at start | scanned and files opened before entering the sandbox; data read on demand through the open descriptors |
+| Fonts | renderer scans system fonts at start | the browser scans once and sends the catalog (faces and file indices, no paths) after `Hello`; a face's file arrives as a read-only descriptor the first time it is needed (`FontOpen`) |
 | Time zone data, `/dev/urandom` | lazily on use | preloaded before entering the sandbox (`getrandom` syscall afterwards) |
 
 ### Network broker (milestone 2)
@@ -474,10 +550,26 @@ The browser runs the real `Fetcher::run` with:
   documented gap);
 - cookies attached and stored in the browser only; `document.cookie` answers
   only for the renderer's sites, without `HttpOnly` cookies;
-- CORS checks in the browser. Planned, not implemented yet: CORB-like checks
-  that empty no-cors responses of types a page cannot use (JSON, HTML, XML to
-  a cross-site no-cors request) before they reach the renderer; today such
-  opaque bodies reach the renderer.
+- CORS checks in the browser, and Opaque Response Blocking (ORB,
+  `crates/net/src/orb.rs`, implemented): a cross-origin response to a `no-cors`
+  request (or to an element load: image, script, stylesheet, media, font) of a
+  type the page cannot use but could steal (HTML, XML, JSON, PDF and other
+  documents, `text/plain` or unknown types that start like HTML, XML or JSON,
+  any `nosniff` response of those types, JSON anti-hijacking prefixes such as
+  `)]}'`, error statuses of those types) never reaches the renderer: the
+  request fails with a network error (`fetch` rejects with a `TypeError`, an
+  element fires `error`) and no head or body byte is sent. Only these
+  responses are read ahead (the first 1 KiB, before the head is forwarded);
+  same-origin, CORS and navigation responses and responses decided by their
+  head alone (stylesheets, responses without a type) are not delayed. The rules
+  and their differences from the ORB specification (a CORB-like denylist with
+  sniffing instead of the specification's allowlist, no JavaScript parse) are
+  in the module's documentation. The first block in a process is logged.
+  A hostile renderer can claim an initiator equal to the response's origin to
+  make a response "same-origin"; that is bounded by the site policy below (a
+  foreign initiator sends no credentials, an own one is the site's own data), so
+  ORB protects credentialed data of other sites against bugs and against
+  Spectre-style reads, not against a renderer that has taken over its own site.
 
 WebSocket (`crates/net/src/websocket.rs`, which calls `transport::connect`
 itself) and EventSource are brokered the same way as streams. `file:` URLs
@@ -485,7 +577,7 @@ are read by the browser and only for top-level `file:` documents the user
 opened. WebRTC data channels stay disabled in sandboxed renderers until UDP is
 brokered.
 
-### Brokers and the strict site policy (implemented, `RH_MULTIPROCESS=1`)
+### Brokers and the strict site policy
 
 In multiprocess mode the renderer does no network, cookie, file or storage-file
 access of its own. After `Hello` it calls `transport::forbid_direct_network()`,
@@ -496,13 +588,19 @@ functions, unit tested) to every request before running it.
 
 **Protocol** (`protocol.rs`, bounded decoding as everywhere):
 
-- Requests: `NetStart { id, req, cancellable, has_redirect_check }` (renderer),
+- Requests: `NetTab { id, tab, epoch }` (renderer, just before a `NetStart` or
+  `WsConnect` of that id: which tab the request belongs to),
+  `NetStart { id, req, cancellable, has_redirect_check }` (renderer),
   then `NetHead { id, result }`, `NetData { id, chunk }` (at most 64 KiB), `NetEnd
   { id, error }` (browser). Flow control: the browser keeps at most
   `NET_WINDOW` (512 KiB) unacknowledged per stream and the renderer sends
   `NetAck { id, bytes }` as its reader consumes, so the renderer's reader
   thread never blocks and a stalled page stalls only its own stream.
   `NetCancel { id }` (a dropped body or an abort) aborts the transfer.
+  `NetStartNav { id, tab, epoch, req, .. }` is `NetStart` for a tab's
+  top-level navigation; its answer may be a `NetHead` error that ends the load
+  without an error page (moved to another process, or taken over as a
+  download; see "Redirects" and "Navigation downloads" in the process model).
   Redirect checks (CSP): the browser sends `RedirectCheck { id, url }` before
   each hop and waits at most 10 s for `RedirectCheckReply { id, allow }`; no
   answer blocks the redirect. The renderer evaluates its own closure on its
@@ -510,9 +608,17 @@ functions, unit tested) to every request before running it.
 - Each `NetStart` runs on its own browser thread (never the reader thread),
   with at most 128 streams, WebSockets and file reads at once per process;
   the excess gets an error. The fetcher is the App's loader fetcher (cookie
-  jar, disk cache, blocker, `NetContext`) with the tracker setting and
-  `Accept-Language` of the tab's last `Settings`. Network events are
-  reported once, by the renderer.
+  jar, disk cache, blocker, `NetContext`) with the `Accept-Language` of the
+  tab's last `Settings`. The tracker setting and its per-site exception come
+  from the tab the request names in `NetTab` (and that the process has): its
+  `Settings` and its top-level page, which the browser learns from the UI's own
+  navigations (`Navigate`, `ContextNavigate`, `LoadHtml`), never from the
+  initiator the renderer claims. A request that names no tab of the process
+  gets the global setting and no exception. Requests the blocker refuses are
+  counted per tab in the browser (`TabEntry::blocked`, restarted at each
+  top-level navigation); the browser puts that count in every `PageState` it
+  forwards and sends one itself when the count changes, which is what the menu
+  shows. Network events are reported once, by the renderer.
 - WebSocket: `WsConnect { id, url, protocols, initiator }`, `WsOpen`, then raw
   frame bytes both ways as `WsData` and `WsClose` (the renderer keeps the frame
   protocol; reads are flow controlled with `NetAck`, writes go through a
@@ -586,12 +692,17 @@ that joined because of `RH_RENDERER_LIMIT`). With the `site` process model:
   per-origin quota, but there is no cap on the number of origins of its sites
   or on the rate of calls. IndexedDB is bounded by the existing per-origin
   limit.
-- Not carried over: the per-site "allow trackers" exception (the tracker
-  setting is the tab's global one; it applies to the page the request comes
-  from, from the browser's settings), the per-tab blocked-request counter in the
-  menu, WebRTC (UDP is not brokered), and `Fetcher::download` (still the
-  browser's own path). A `localStorage` change by one process is not
-  pushed to another process that already read that origin.
+- Not carried over: WebRTC (UDP is not brokered), and `Fetcher::download`
+  (still the browser's own path). A `localStorage` change by one process is not
+  pushed to another process that already read that origin. The per-site tracker
+  exception follows the tab's top-level page as the UI last navigated it: a
+  redirect of the top-level document to another site keeps the exception of the
+  requested one (as in thread mode). The blocked count covers brokered requests
+  and WebSockets; cosmetic filtering stays in the renderer and is not counted.
+- ORB is not a defense against a renderer that lies about its initiator (see
+  the network broker section), and it can break a site that serves scripts or
+  images with an HTML, XML or JSON `Content-Type` whose body does not give it
+  away, together with `nosniff`. Thread mode applies ORB only with `RH_ORB=1`.
 - Requests are not rate limited beyond the stream cap.
 
 ## JIT policy per process
@@ -614,7 +725,7 @@ silicon it uses `MAP_JIT` with per-thread `pthread_jit_write_protect_np`.
 
 ## Sandbox per platform
 
-**State (milestone 2, desktop).** Every renderer process (`RH_MULTIPROCESS=1`)
+**State (milestone 2, desktop).** On supported targets each renderer process
 enters the OS sandbox in `renderer::run`, on the main thread, right after
 `Hello` and before any other thread of the process exists and before any tab
 starts: first the warm-up below, then `forbid_direct_network()`, then
@@ -634,23 +745,29 @@ one fails and that a page still loads, runs a JIT-hot loop, stores
 Environment: `RH_SANDBOX=0` runs the renderer unsandboxed (logged once by the
 renderer, empty layer list); `RH_SANDBOX_STRICT=1` makes the Linux filter kill
 the process on a syscall outside the allowlist instead of returning `EPERM`.
-Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
+Thread mode has no renderer sandbox.
 
 **Warm-up** (everything that later needs the file system, done before entering):
 
-- System fonts: `rabbithole_gfx::preload_system_fonts()` scans the font
-  directories (headers only, as before) and opens the font files, keeping the
-  descriptors; a descriptor opened before the sandbox keeps working inside it
-  (`pread`), so face data is still read on demand, only for the faces pages
-  use, and every tab's `load_system_fonts` uses the scan and these files and
-  never opens a path. Files of the generic and script-fallback families come
-  first; at most `RH_FONT_PRELOAD_FILES` (default 96) files are kept, because
-  descriptors are limited (256 by default on macOS). Faces of other files are
-  unavailable in a sandboxed renderer and pages fall back to the bundled
-  fonts. Without the preload (thread mode) fonts load lazily from disk as
-  before. (A first version read the font data into memory instead: renderer
-  RSS rose from about 80 MB to 334 MB and the first frame took 2-3 times
-  longer, so it was dropped.)
+- System fonts: the browser scans the font directories once (headers only,
+  `fonts.rs`) and sends each renderer the catalog right after `Hello`
+  (`FontCatalog`: family, face name, weight, style, face index and the index
+  of the file; no path). The renderer scans nothing. When a face's data is
+  first needed the font loader's thread (a tab's content thread) asks the
+  browser `FontOpen { file }` and blocks for the answer (a call like the
+  others; the browser answers on its reader thread and never waits for a
+  renderer). The browser looks the index up in its own catalog (anything
+  outside it gets no descriptor: the renderer never names a path), opens the
+  file read-only (`O_RDONLY | O_CLOEXEC`; regular files up to 512 MiB only) and
+  sends the descriptor with `SCM_RIGHTS`. The renderer reads the face with
+  `pread` and keeps at most 64 files open (least recently used closed,
+  reopened on demand). Every file in the catalog is available, replacing the
+  old budget of 96 preloaded files (`RH_FONT_PRELOAD_FILES` is gone); the
+  generic families are not preloaded, so the first paint of a page costs one
+  round trip per font file it uses. Without the catalog (the browser's first
+  tab had system fonts off) a sandboxed renderer has no system fonts and pages
+  use the bundled ones. Thread mode scans and reads
+  lazily from disk as before.
 - Time zones: `rabbithole_js::builtins::intl::preload_time_zones()` loads the
   local zone (`TZ`, `/etc/localtime`) and the zone name table. A zone looked up
   by name later (`timeZone: "Asia/Tokyo"`) reads its zoneinfo file on demand and
@@ -659,9 +776,9 @@ Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
 - Randomness: `scripting::fill_random` uses `rabbithole_sandbox::random_bytes`
   (`getrandom` / `getentropy`) and only falls back to `/dev/urandom` when that
   fails.
-- The IPC socket, the frame shared-memory buffers (created after the sandbox
-  with `memfd_create` / `shm_open`, both allowed) and the broker channels need
-  nothing else.
+- The IPC socket, the shared-memory buffers (created by the browser and mapped
+  from descriptors it sends; the renderer no longer creates shared memory) and
+  the broker channels need nothing else.
 
 **Fails gracefully inside the sandbox** (no crash, feature unavailable):
 
@@ -679,7 +796,7 @@ Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
   sandbox on both platforms.
 - WebRTC (UDP) and any other direct socket: refused; not brokered yet.
 - `/proc` readers (JIT's RWX self-check, memory diagnostics) return no data.
-- Fonts beyond the preload budget, as above.
+- Without a font catalog (system fonts off in the first tab of the process), system fonts, as above.
 
 **H.264 and the Seatbelt profile (macOS, measured 2026-12-10).** Decoding H.264
 through VideoToolbox in a sandboxed renderer needs, on top of the profile
@@ -725,11 +842,15 @@ widening the renderer.
    `clock_nanosleep`, `nanosleep`, `gettimeofday`); I/O on existing descriptors
    (`read`, `write`, `readv`, `writev`, `pread64`, `close`, `lseek`, `fstat`,
    `sendmsg`, `recvmsg`, `recvfrom`, `sendto` with a null address, `poll`,
-   `ppoll`, `epoll_*`, `eventfd2`, `pipe2`, `dup`, `fcntl` without `F_SETOWN`);
+   `ppoll`, `epoll_*`, `eventfd2`, `pipe2`, `dup`, `fcntl` limited to `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`, `F_DUPFD`,
+   `F_DUPFD_CLOEXEC`);
    signals (`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`,
    `tgkill` on itself); `getrandom`, `getpid`, `gettid`, `prctl(PR_SET_NAME)`,
-   `memfd_create` (frame buffers), `ftruncate`. Everything else returns
-   `EPERM`, in particular `open`, `openat`, `socket`, `connect`, `bind`,
+   `prlimit64` to read its own limits. Neither `memfd_create` nor `ftruncate`
+   is allowed (and no `F_ADD_SEALS`): the browser creates, sizes and seals every
+   shared buffer, so a renderer cannot create shared memory or resize one.
+   Everything else returns `EPERM`, in particular `open`, `openat`, `statx`,
+   `socket`, `connect`, `bind`,
    `execve`, `ptrace`, `kill` of other processes. `EPERM` rather than kill makes
    missing entries visible in logs during development; `RH_SANDBOX_STRICT=1`
    switches unknown syscalls to `SECCOMP_RET_KILL_PROCESS`.
@@ -747,7 +868,9 @@ sandboxes build on; deprecated in the headers but still supported). The
 profile: `(deny default)`, allow `process-info*` on self, `sysctl-read` of a
 few names, `mach-lookup` of nothing (or the minimum the font and time zone
 code needs after warm-up, found by testing), `file-read*` of nothing after
-warm-up, `ipc-posix-shm` for our own buffers, signals to self, and
+warm-up, no `ipc-posix-shm` (the browser creates every buffer and a received
+descriptor maps without a rule; a renderer's `shm_open(O_CREAT)` fails, checked
+by the self-check test), signals to self, and
 `dynamic-code-generation` for the JIT. No `network*`, no `file-write*`, no
 `process-exec`, no `process-fork`. For H.264 (VideoToolbox) four more rules
 are appended (the video decoder Mach service, read of `/System/Library`,
@@ -780,8 +903,8 @@ renderer gets its own 128 keys.
 
 ## Milestones
 
-1. **Out-of-process renderer behind a flag** (`RH_MULTIPROCESS=1`, default
-   off), Linux and macOS. Renderer mode in the same binary, the codec, socket
+1. **Out-of-process renderer** (initially opt-in), Linux and macOS.
+   Renderer mode in the same binary, the codec, socket
    framing, frame shared memory, remote `ContentHandle`, remote `WindowHost`,
    downloads in the browser, cookie broker, crash → crash page, per-tab
    processes then site-keyed reuse with swaps. *Done (2026-12-10).*
@@ -789,24 +912,21 @@ renderer gets its own 128 keys.
    Seatbelt; network, cookies, storage, files and downloads through the
    browser with the strict site policy; video pictures and audio carried to the
    browser; tests that a sandboxed renderer cannot open a file or a socket.
-   *Done (2026-12-10); Linux validated in GitHub CI only (ubuntu-24.04
-   runners), macOS on an Apple M5.*
+   *Implemented (2026-12-10).* Historical checks include Linux x86-64 on
+   WSL2 and macOS on an Apple M5.
 3. **Android**: isolated-process renderer services, memory policy.
 4. **Windows**: named pipes, restricted token, job object, AppContainer.
 5. **Out-of-process iframes** (removes the credential and storage loss of
    cross-site iframes described in the strict policy).
-6. **Default on**, after measurements on all platforms, then drop the README
-   security notice to what is still true.
-
-With the flag off nothing changes: `ContentHandle::spawn` starts a thread as
-today.
+6. **Default on for Linux and macOS**, with an opt-out for thread mode.
+   Cross-platform validation of this change is pending.
 
 ## Measurements
 
-Each row gives the date, machine, build profile, page and conditions. All
-rows are single runs (not averaged) of `ui-bench --seconds 8` with
-`RH_MULTIPROCESS=1`, per-tab processes, 1200x800 window, synthetic pages served
-from 127.0.0.1; partial and historical until repeated on more machines.
+The following legacy results predate the change of default. The page
+and scroll rows are single runs of `ui-bench --seconds 8` in a 1200x800
+viewport with per-tab renderers (`RH_MULTIPROCESS=1`) and synthetic pages
+served from 127.0.0.1. The media rows list their own conditions.
 
 | Measure | Value | Conditions |
 |---|---|---|
@@ -816,7 +936,6 @@ from 127.0.0.1; partial and historical until repeated on more machines.
 | Sandboxed renderer RSS after 8 s | 102.1 / 81.4 / 105.2 MB (unsandboxed `RH_SANDBOX=0`: 91.0 / 80.8 / 105.2 MB) | 2026-12-10, Apple M5 Mac, release, Seatbelt; synthetic pages from 127.0.0.1: text+images (`/text`), cookie+localStorage+fetch (`/state`), 60 images and text (`/long`); `ui-bench --seconds 8`, system fonts on |
 | Sandboxed first frame from spawn | 41 / 44 / 52 ms (unsandboxed: 38 / 39 / 41 ms; thread mode: 32 / 31 / 38 ms) | same runs |
 | Sandboxed scroll sent to the frame painted for it | mean 11.5 / 17.0 / 8.5 ms, p95 17.2 / 17.9 / 21.0 ms (n=4 / 2 / 27; unsandboxed mean 15.5 / 13.6 / 8.1 ms) | same runs, browser clock; the `/text` and `/state` pages are short, so few scrolls |
-
 | Video pictures sent to the browser | 960 pictures in 8 s (64x48 H.264 clip, sandboxed; 660 unsandboxed on a second run); copy into the shared buffer 0-1 us per picture | 2026-12-10, Apple M5 Mac, release, `RH_MEDIA_STATS=1` (the renderer prints every 60 pictures), `ui-bench --seconds 8`, local clip served from 127.0.0.1, single run |
 | Copy of one 1920x1080 RGBA picture into a reused shared buffer | 0.29 ms (8.3 MB, 200 repetitions) | 2026-12-10, Apple M5 Mac, test profile (`timing_video_picture_copy`), memory-to-memory only, no decoder |
 | Renderer RSS after 8 s with video | 216 MB sandboxed with H.264 (VideoToolbox), 244 MB unsandboxed; 87 MB sandboxed with the VP9 clip (82 MB on the audio page) | same runs |
@@ -833,6 +952,9 @@ screenshots of the sandboxed and thread-mode runs of all three pages are
 identical pixel for pixel (system fonts included). Linux has not been measured.
 
 ### Measurements of 2026-12-10: Speedometer and startup
+
+These are historical `security-065` measurements from before the change of
+default. `RH_MULTIPROCESS` unset selected thread mode in the binaries measured.
 
 Machine: Apple M5 Mac, macOS 27.2.1 (26B131). Release profile with
 `CARGO_PROFILE_RELEASE_STRIP=false`, `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`,
@@ -858,7 +980,7 @@ iteration (one of A, one of B; see below), so 28 paired rounds are used.
 | B against A, per round (score, + is faster) | mean +0.04 %, sd 0.45 | min -0.62 %, max +1.46 % | same; no difference outside the noise |
 | Subtests that moved most (median of paired ratios) | TodoMVC-jQuery -0.55 %, React-Redux -0.23 %, WebComponents -0.19 % | Preact-Complex-DOM +0.67 %, TipTap +0.55 %, Lit-Complex-DOM +0.48 % | all within the spread of single rounds |
 
-Conclusion: no measurable engine cost with `RH_MULTIPROCESS` unset.
+The paired runs show no measurable engine cost for block S in `shot`.
 
 Hangs seen: in 30 rounds the `shot` harness stalled once on each side (B in
 round 9 of the first series, A in round 4 of the second): the page loads
@@ -907,7 +1029,35 @@ buffer and the IPC state; one run each, not decomposed). RSS of 1, 2 and 4
 renderers was not measured: `ui-bench` opens a single tab, and driving several
 sites needs the GUI.
 
-## Status of this document
+### Partial security-067 measurements of 2026-12-10
 
-Written 2026-12-09 for 0.2.65 (branch `security-065`). Sections describing
-milestones that have not shipped describe a design, not current behaviour.
+Before the default was switched, the S2 `ui-session` checks exercised public
+pages on an Apple M5 Mac in release builds, with one tab per script, in thread
+mode and with `RH_MULTIPROCESS=1` and Seatbelt. Peak RSS was sampled with `ps`
+every second, with one run per page and mode. The S2 report records these
+builds at the W5 stage without an exact revision for the RSS runs.
+
+| Page or flow | Thread peak RSS | Renderer mode peak RSS |
+|---|---:|---:|
+| Public encyclopedia article | 456 MB | 577 MB |
+| Video site, EU consent screen | 1152 MB | 1450 MB |
+| Code hosting, home, repository and sign-in form | 1082 MB | 1142 MB |
+| English-language daily newspaper | 571 MB | 454 MB |
+| Public search home page | 924 MB | 979 MB |
+
+The browser process peaked at 72–322 MB in renderer mode. Screenshot
+differences between modes were 0.00–0.14 % on the desktop scripts and
+0.38 % on the video site's consent page. The video element was never reached,
+the sign-in form was left unsubmitted, and an automated-traffic block stopped
+the search in both modes. The S2 report records no crashes in those runs.
+RSS for multiple tabs is unmeasured in this corpus.
+
+The S2 ORB checks for `0bf57e44` used `rh-wpt` debug on Linux x86-64 (WSL2),
+WPT `831baf28d`, `--wptserve -j 4` and thread mode. In a single run per
+setting, switching `RH_ORB=0` to `RH_ORB=1` changed `fetch/orb` from 135/174
+to 156/174 and `fetch/corb` from 46/77 to 73/77. These counts cover only
+those two WPT directories on the pre-default ORB implementation.
+
+Paired `shot` runs against the previous engine baseline, a same-build
+`ui-bench` comparison of thread mode and renderer mode, and start-up and
+RSS measurements for the final default-on revision are pending.

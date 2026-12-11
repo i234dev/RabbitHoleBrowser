@@ -1,4 +1,4 @@
-//! The browser side of out-of-process renderers (`RH_MULTIPROCESS=1`): starts
+//! The browser side of out-of-process renderers: starts
 //! a renderer process for a tab, forwards the UI's messages to it, hands its
 //! messages to the tab's sink, answers its calls and turns its death into a
 //! crash report. See docs/multiprocess.md.
@@ -44,20 +44,43 @@ use super::codec::{decode_frame_with, video_size_ok, VideoInfo, MAX_VIDEO_BYTES}
 use super::media::{open_audio, AudioStream, VideoStreams};
 use super::policy::{self, Scope};
 use super::sites;
-use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK, NET_WINDOW};
+use super::fonts;
+use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, BUFFER_FRAME, BUFFER_VIDEO, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK, NET_WINDOW};
 use super::shm::SharedBuffer;
 use super::transport::{Channel, Message};
 use super::wire::{from_bytes, to_bytes, Decode, Reader, WireError};
 use crate::gui::browsing_context::WindowBinding;
-use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromContent, Inbox, PixelData, PixelSource, Pixels, Sink, ToContent, VideoLayer};
+use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromContent, Inbox, PageState, PixelData, PixelSource, Pixels, Sink, ToContent, VideoLayer};
 use crate::gui::loader::{self, DownloadPrefs};
+
+mod nav;
 
 /// After this long a renderer that has not exited is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
-/// Mapped frame buffers kept per tab (the renderer rotates at most three).
-const MAX_MAPPED: usize = 8;
+/// Frame buffers granted to one tab at once (the renderer rotates at most
+/// three; a fourth is a protocol violation).
+const MAX_MAPPED: usize = 4;
+/// Largest frame buffer granted (256 MiB: 8192 x 8192 pixels).
+const MAX_FRAME_BUFFER: usize = 256 * 1024 * 1024;
+/// Frame buffers granted to one renderer process, all tabs together; more is
+/// refused (the renderer sends the frame inline).
+const MAX_FRAME_PROCESS_BYTES: usize = 768 * 1024 * 1024;
+/// Buffer ids are unique across the whole browser, so an id the renderer was
+/// not given never names a buffer of another tab by accident.
+static NEXT_BUFFER_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn next_buffer_id() -> u32 {
+    loop {
+        let id = NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 /// Requests, WebSockets and file reads running at once for one renderer.
 const MAX_STREAMS: usize = 128;
+/// Media URLs remembered per process for ORB (later ranges of an allowed first one).
+const MAX_ORB_MEDIA: usize = 256;
 /// How long the browser waits for the renderer to answer a redirect check
 /// (no answer: the redirect is blocked).
 const REDIRECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -110,14 +133,42 @@ impl Drop for Multiprocess {
     }
 }
 
-/// Is `RH_MULTIPROCESS=1` set? Read once.
+/// A missing or invalid override preserves the platform's default.
+fn parse_enabled(value: Option<&str>) -> Result<bool, ()> {
+    match value.map(str::trim) {
+        None | Some("") | Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(_) => Err(()),
+    }
+}
+
+/// Tabs use processes on Linux and macOS unless the user selects thread mode.
+/// Unit tests opt into processes on the calling thread with a guard.
 pub fn enabled() -> bool {
     #[cfg(test)]
-    if let Some(forced) = FORCED.with(|f| f.get()) {
-        return forced;
+    return FORCED.with(|f| f.get()).unwrap_or(false);
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            parse_enabled(std::env::var("RH_MULTIPROCESS").ok().as_deref()).unwrap_or_else(|()| {
+                eprintln!("rabbithole: invalid RH_MULTIPROCESS value (expected 0 or 1), using renderer processes");
+                true
+            })
+        })
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RH_MULTIPROCESS").is_ok_and(|v| v == "1"))
+}
+
+/// Describe the renderer mode selected for this launch.
+pub(super) fn mode_description() -> String {
+    if !enabled() {
+        return "Off (tabs run on threads in the browser process)".into();
+    }
+    let model = match process_model() {
+        ProcessModel::Site => "grouped by site",
+        ProcessModel::PerTab => "one per tab",
+    };
+    format!("On ({model})")
 }
 
 /// How tabs map to renderer processes (`RH_PROCESS_MODEL`).
@@ -151,7 +202,7 @@ pub fn process_model() -> ProcessModel {
     *MODEL.get_or_init(|| parse_model(std::env::var("RH_PROCESS_MODEL").ok().as_deref()))
 }
 
-/// Renderer processes with the site model: `RH_MULTIPROCESS=1` and not `per-tab`.
+/// Renderer processes with the site model: enabled and not `per-tab`.
 pub fn site_mode() -> bool {
     #[cfg(test)]
     if let Some(host) = HOST_FOR_TESTS.with(|h| h.borrow().clone()) {
@@ -193,12 +244,53 @@ struct TabEntry {
     next_download_id: Arc<AtomicU64>,
     settings: Mutex<ContentSettings>,
     busy: Arc<AtomicU64>,
-    /// Mapped buffers by id, most recently used last.
+    /// Frame buffers the browser created for this tab (read-only mappings),
+    /// by id, until the renderer frees them.
     buffers: Mutex<Vec<(u32, Arc<SharedBuffer>)>>,
     /// The video streams the renderer sends pictures for.
     videos: VideoStreams,
     /// A `Crashed` message was already delivered for this tab.
     crashed: AtomicBool,
+    /// What the browser last asked the tab to load (see `nav`).
+    nav: Mutex<nav::NavState>,
+    /// The tab's top-level URL as the UI last asked to load it. The browser's
+    /// own knowledge (never the renderer's claim): the tracker exception
+    /// follows this page's site, as in thread mode.
+    top: Mutex<Option<Url>>,
+    /// Requests the blocker refused for this tab; the tab's brokered fetchers
+    /// count into it.
+    blocked: Arc<AtomicU64>,
+    /// `blocked` at the tab's last top-level navigation.
+    blocked_base: AtomicU64,
+    /// The last `PageState` handed to the UI (with the browser's count).
+    last_state: Mutex<PageState>,
+}
+
+impl TabEntry {
+    /// A top-level load starts: blocking follows its site, the count starts again.
+    fn begin_navigation(&self, url: &Url) {
+        *lock(&self.top) = Some(url.clone());
+        self.blocked_base.store(self.blocked.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    fn blocked_here(&self) -> u64 {
+        self.blocked.load(Ordering::Relaxed).saturating_sub(self.blocked_base.load(Ordering::Relaxed))
+    }
+
+    /// Tell the UI the tab's blocked count changed (the renderer cannot: it
+    /// does not see the blocker).
+    fn report_blocked(&self, tab: u64, epoch: u64) {
+        let state = {
+            let mut last = lock(&self.last_state);
+            let blocked = self.blocked_here();
+            if last.blocked == blocked {
+                return;
+            }
+            last.blocked = blocked;
+            *last
+        };
+        (self.sink)(tab, epoch, FromContent::State(state));
+    }
 }
 
 struct Process {
@@ -237,6 +329,10 @@ struct Process {
     active: AtomicUsize,
     /// Kinds of refusal already logged.
     refused: Mutex<HashSet<&'static str>>,
+    /// The tab a request or WebSocket id belongs to (`NetTab`), until its start.
+    net_tabs: Mutex<HashMap<u64, (u64, u64)>>,
+    /// Media URLs whose first response passed ORB (later ranges follow it).
+    orb_media: Mutex<HashSet<String>>,
     /// The sandbox layers the renderer reported (None: not reported yet; an
     /// empty list: it runs without a sandbox).
     sandbox: Mutex<Option<Vec<String>>>,
@@ -267,6 +363,16 @@ struct NetStream {
     /// Bytes for the server of a WebSocket.
     ws_tx: Mutex<Option<SyncSender<Vec<u8>>>>,
     ws_queued: AtomicUsize,
+    /// The tab the request belongs to, when the renderer named one the
+    /// process has.
+    tab: Mutex<Option<Arc<TabEntryRef>>>,
+}
+
+/// A tab of the process, by id.
+struct TabEntryRef {
+    entry: Arc<TabEntry>,
+    tab: u64,
+    epoch: u64,
 }
 
 #[derive(Default)]
@@ -280,7 +386,7 @@ struct NetState {
 
 impl NetStream {
     fn new() -> NetStream {
-        NetStream { state: Mutex::new(NetState::default()), cv: Condvar::new(), abort: Mutex::new(None), ws_tx: Mutex::new(None), ws_queued: AtomicUsize::new(0) }
+        NetStream { state: Mutex::new(NetState::default()), cv: Condvar::new(), abort: Mutex::new(None), ws_tx: Mutex::new(None), ws_queued: AtomicUsize::new(0), tab: Mutex::new(None) }
     }
 
     /// Stop the stream: wake its thread and abort the transfer.
@@ -309,16 +415,41 @@ impl Process {
     }
 
     /// The fetcher for one request: the browser's, with the tracker setting
-    /// for the page the request comes from, and no cookies without credentials.
-    fn fetcher_for(&self, page: &Url, credentials: bool) -> Fetcher {
+    /// of the request's tab and no cookies without credentials.
+    ///
+    /// The per-site tracker exception follows the *top-level* page of the tab
+    /// the request belongs to, which the browser knows from the UI's
+    /// navigations; the initiator the renderer claims never decides it. A
+    /// request without a tab the process has gets the tab-independent setting
+    /// and no exception. Blocked requests count for the tab.
+    fn fetcher_for(&self, tab: Option<&TabEntryRef>, credentials: bool) -> Fetcher {
         let settings = lock(&self.net);
         let mut fetcher = settings.fetcher.clone();
-        fetcher.block_trackers = crate::profile::blocking_for(settings.block_trackers, &settings.adblock_allowed, page);
+        // ORB is applied per stream by the broker, which logs and tracks media.
+        fetcher.orb = false;
+        match tab {
+            Some(t) => {
+                let s = lock(&t.entry.settings);
+                let top = lock(&t.entry.top).clone();
+                // No navigation yet: no page to be exempt.
+                let page = top.unwrap_or_else(|| Url::parse_absolute("about:blank").expect("about:blank parses"));
+                fetcher.block_trackers = crate::profile::blocking_for(s.block_trackers, &s.adblock_allowed, &page);
+                fetcher.blocked_requests = t.entry.blocked.clone();
+            }
+            None => fetcher.block_trackers = settings.block_trackers,
+        }
         if !credentials {
             fetcher.cookies = None;
             fetcher.cookie_broker = None;
         }
         fetcher
+    }
+
+    /// The tab a request id said it belongs to, if the process has that tab.
+    fn take_net_tab(&self, id: u64) -> Option<Arc<TabEntryRef>> {
+        let (tab, epoch) = lock(&self.net_tabs).remove(&id)?;
+        let entry = self.entry(tab, epoch)?;
+        Some(Arc::new(TabEntryRef { entry, tab, epoch }))
     }
 
     fn update_settings(&self, settings: &ContentSettings) {
@@ -500,6 +631,11 @@ impl Host {
             buffers: Mutex::new(Vec::new()),
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
+            nav: Mutex::default(),
+            top: Mutex::new(None),
+            blocked: Arc::new(AtomicU64::new(0)),
+            blocked_base: AtomicU64::new(0),
+            last_state: Mutex::new(PageState::default()),
         });
         let start_msg = ToRenderer::StartTab {
             tab,
@@ -609,6 +745,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         streams: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
         refused: Mutex::new(HashSet::new()),
+        net_tabs: Mutex::new(HashMap::new()),
+        orb_media: Mutex::new(HashSet::new()),
         sandbox: Mutex::new(None),
         video_bytes: Arc::new(AtomicUsize::new(0)),
         audio: Mutex::new(None),
@@ -620,6 +758,10 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         filter_lists: host.and_then(|h| h.lists_dir.as_deref()).map(rabbithole_engine::net::blocker::user_list_overrides).unwrap_or_default(),
         private: host.is_some_and(|h| h.private),
     });
+    // The font catalog (one scan in the browser, shared by every renderer).
+    if config.system_fonts {
+        let _ = process.out.send(Some(fonts::catalog_message()));
+    }
     let spawn = |name: String, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name).spawn(f).map(|_| ());
     let started = (|| {
         spawn(format!("rabbithole-ipc-write-{pid}"), Box::new(move || writer_loop(channel, out_rx)))?;
@@ -687,6 +829,12 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
         if let ToContent::Settings(settings) = &msg {
             *lock(&entry.settings) = settings.clone();
             process.update_settings(settings);
+        }
+        nav::note_sent(&entry, &msg);
+        match &msg {
+            ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } => entry.begin_navigation(&request.url),
+            ToContent::LoadHtml { url, .. } => entry.begin_navigation(url),
+            _ => {}
         }
         process.send(&ToRenderer::ToTab { tab, epoch, msg });
         if shutdown {
@@ -789,7 +937,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
         return false;
     }
     let Ok(decoded) = from_bytes::<ToBrowser>(&message.payload) else { return false };
-    let mut fds = message.fds;
+    let fds = message.fds;
     match decoded {
         ToBrowser::FromTab { tab, epoch, msg } => {
             if !fds.is_empty() {
@@ -802,6 +950,12 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                         (entry.sink)(tab, epoch, FromContent::Frame(frame));
                     }
                 }
+                FromContent::State(mut state) => {
+                    // The blocker runs here: the count is the browser's.
+                    state.blocked = entry.blocked_here();
+                    *lock(&entry.last_state) = state;
+                    (entry.sink)(tab, epoch, FromContent::State(state));
+                }
                 FromContent::Crashed(text) => {
                     if !entry.crashed.swap(true, Ordering::SeqCst) {
                         (entry.sink)(tab, epoch, FromContent::Crashed(text));
@@ -811,33 +965,20 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             }
         }
         ToBrowser::Frame { tab, epoch, buffer, buffer_len, meta } => {
-            if fds.len() > 1 {
+            if !fds.is_empty() {
                 return false;
             }
             let Some(entry) = process.entry(tab, epoch) else { return true };
             let Ok(len) = usize::try_from(buffer_len) else { return false };
-            let mapped = match fds.pop() {
-                Some(fd) => match SharedBuffer::map_readonly(fd, len) {
-                    Ok(buf) => {
-                        let buf = Arc::new(buf);
-                        let mut buffers = lock(&entry.buffers);
-                        buffers.retain(|(id, _)| *id != buffer);
-                        buffers.push((buffer, buf.clone()));
-                        if buffers.len() > MAX_MAPPED {
-                            buffers.remove(0);
-                        }
-                        buf
-                    }
-                    Err(_) => return false,
-                },
-                None => {
-                    let mut buffers = lock(&entry.buffers);
-                    let Some(at) = buffers.iter().position(|(id, _)| *id == buffer) else { return true };
-                    let item = buffers.remove(at);
-                    buffers.push(item.clone());
-                    item.1
-                }
+            // Only a buffer the browser granted to this very tab: another
+            // tab's id, a freed one and an invented one are all violations.
+            let mapped = match lock(&entry.buffers).iter().find(|(id, _)| *id == buffer) {
+                Some((_, buf)) => buf.clone(),
+                None => return false,
             };
+            if len > mapped.len() {
+                return false;
+            }
             let out = process.out.clone();
             let lease = Arc::new(Lease {
                 buf: mapped,
@@ -865,7 +1006,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             }
         }
         ToBrowser::VideoPicture { tab, epoch, stream, buffer, buffer_len, width, height, seq: _ } => {
-            if fds.len() > 1 {
+            if !fds.is_empty() {
                 return false;
             }
             let Some(entry) = process.entry(tab, epoch) else { return true };
@@ -878,11 +1019,37 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             let release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = out.send(Some(to_bytes(&ToRenderer::VideoRelease { tab, epoch, stream, buffer })));
             });
-            match rx.receive(&process.video_bytes, fds.pop(), buffer, len, (width, height), release) {
+            match rx.receive(buffer, len, (width, height), release) {
                 Ok(true) => (entry.sink)(tab, epoch, FromContent::VideoReady),
                 Ok(false) => {}
                 Err(()) => return false,
             }
+        }
+        ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len } => {
+            if !fds.is_empty() {
+                return false;
+            }
+            let Ok(len) = usize::try_from(len) else { return false };
+            return grant_buffer(process, id, tab, epoch, kind, stream, len);
+        }
+        ToBrowser::FreeBuffer { tab, epoch, kind, stream, buffer } => {
+            if !fds.is_empty() {
+                return false;
+            }
+            let Some(entry) = process.entry(tab, epoch) else { return true };
+            match kind {
+                BUFFER_FRAME => lock(&entry.buffers).retain(|(id, _)| *id != buffer),
+                BUFFER_VIDEO => entry.videos.free(stream, buffer),
+                _ => return false,
+            }
+        }
+        ToBrowser::FontOpen { id, file } => {
+            if !fds.is_empty() {
+                return false;
+            }
+            // `file` indexes the catalog the browser sent; anything else gets
+            // no descriptor. The renderer never names a path.
+            send_granted(process, id, 0, fonts::open(file));
         }
         ToBrowser::AudioData { stream, samples } => {
             let current = lock(&process.audio).clone();
@@ -931,7 +1098,15 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 process.send(&ToRenderer::Reply { id, payload: reply });
             }
         }
-        ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check),
+        ToBrowser::NetTab { id, tab, epoch } => {
+            // Bounded: ids that never start are only remembered up to a cap.
+            let mut tabs = lock(&process.net_tabs);
+            if tabs.len() < 4 * MAX_STREAMS {
+                tabs.insert(id, (tab, epoch));
+            }
+        }
+        ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check, None),
+        ToBrowser::NetStartNav { id, tab, epoch, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check, Some((tab, epoch))),
         ToBrowser::NetAck { id, bytes } => {
             if let Some(stream) = process.stream(id) {
                 let mut state = lock(&stream.state);
@@ -992,6 +1167,70 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
     true
 }
 
+/// Answers `AllocBuffer` / `FontOpen` `id`: the descriptor is attached when
+/// granted. Sent from the reader thread (not through the writer queue, which
+/// carries no descriptors); the channel serializes concurrent senders.
+fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<std::os::fd::OwnedFd>) {
+    use std::os::fd::AsFd;
+    let payload = to_bytes(&ToRenderer::Granted { id, buffer: if fd.is_some() { buffer } else { 0 } });
+    let fds: Vec<_> = fd.iter().map(|fd| fd.as_fd()).collect();
+    // A dead renderer is noticed by the reader.
+    let _ = process.channel.send(KIND_TO_RENDERER, &payload, &fds);
+}
+
+/// `AllocBuffer`: create the buffer here (the browser sizes and seals it),
+/// keep a read-only mapping and hand the renderer the descriptor. False: a
+/// protocol violation (bad kind or size, more buffers than the renderer's
+/// pools hold); an exhausted byte quota or a vanished tab is a refusal (the
+/// renderer paints inline).
+fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> bool {
+    let Some(entry) = process.entry(tab, epoch) else {
+        send_granted(process, id, 0, None);
+        return true;
+    };
+    match kind {
+        BUFFER_FRAME => {
+            if len == 0 || len % 4 != 0 || len > MAX_FRAME_BUFFER {
+                return false;
+            }
+            if lock(&entry.buffers).len() >= MAX_MAPPED {
+                return false;
+            }
+            let entries: Vec<_> = lock(&process.tabs).values().cloned().collect();
+            let held: usize = entries.iter().map(|e| lock(&e.buffers).iter().map(|(_, b)| b.len()).sum::<usize>()).sum();
+            if held.saturating_add(len) > MAX_FRAME_PROCESS_BYTES {
+                send_granted(process, id, 0, None);
+                return true;
+            }
+            let granted = SharedBuffer::create_for_peer(len).ok().and_then(|buf| {
+                let fd = buf.fd().try_clone_to_owned().ok()?;
+                Some((buf, fd))
+            });
+            match granted {
+                Some((buf, fd)) => {
+                    let buffer = next_buffer_id();
+                    lock(&entry.buffers).push((buffer, Arc::new(buf)));
+                    send_granted(process, id, buffer, Some(fd));
+                }
+                None => send_granted(process, id, 0, None),
+            }
+            true
+        }
+        BUFFER_VIDEO => match entry.videos.get_or_create(stream).grant(&process.video_bytes, len) {
+            Ok(Some((buffer, fd))) => {
+                send_granted(process, id, buffer, Some(fd));
+                true
+            }
+            Ok(None) => {
+                send_granted(process, id, 0, None);
+                true
+            }
+            Err(()) => false,
+        },
+        _ => false,
+    }
+}
+
 /// Is every number of the frame usable? (The renderer is not trusted.)
 fn sane(frame: &Frame) -> bool {
     let finite = |(a, b): (f32, f32)| a.is_finite() && b.is_finite();
@@ -1024,18 +1263,23 @@ fn spawn_stream_thread(name: String, f: impl FnOnce() + Send + 'static) -> bool 
 }
 
 /// `NetStart`: run the request on a thread of its own and stream the answer.
-fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has_check: bool) {
+/// `nav`: the tab whose top-level navigation this is (`NetStartNav`).
+fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has_check: bool, nav: Option<(u64, u64)>) {
     let Some(stream) = process.open_stream(id) else {
         process.refuse("network", "too many requests in flight or a reused id");
         process.send(&ToRenderer::NetHead { id, result: Err(FetchError::Other("too many requests in flight".into())) });
         return;
+    };
+    *lock(&stream.tab) = match nav {
+        Some((tab, epoch)) => process.entry(tab, epoch).map(|entry| Arc::new(TabEntryRef { entry, tab, epoch })),
+        None => process.take_net_tab(id),
     };
     let worker = process.clone();
     let runner = stream.clone();
     let started = spawn_stream_thread(format!("rabbithole-net-{id}"), move || {
         let head_sent = std::cell::Cell::new(false);
         let finished = std::cell::Cell::new(false);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| net_run(&worker, id, req, cancellable, has_check, &runner, &head_sent, &finished)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| net_run(&worker, id, req, cancellable, has_check, nav, &runner, &head_sent, &finished)));
         if outcome.is_err() && !finished.get() {
             // A bug in the fetch: tell the renderer instead of leaving it waiting.
             if head_sent.get() {
@@ -1049,6 +1293,45 @@ fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, h
     if !started {
         process.close_stream(id);
         process.send(&ToRenderer::NetHead { id, result: Err(FetchError::Other("could not start a request thread".into())) });
+    }
+}
+
+/// Opaque Response Blocking (`rabbithole_net::orb`) for one response of a
+/// renderer's request, between the fetch and the first message to the renderer:
+/// a blocked response becomes a network error and no head or body byte crosses.
+/// Only a cross-origin no-cors response of an ambiguous type is read ahead (up
+/// to the sniff window); same-origin, CORS and navigation responses pass
+/// untouched and undelayed.
+fn orb_gate(process: &Process, req: &Request, url: &Url, url_list: &[Url], status: u16, headers: &[(String, String)], body: &mut Box<dyn Read + Send>) -> Result<(), FetchError> {
+    use rabbithole_engine::net::orb::{self, GateError, Meta};
+    let initiator = req.initiator.as_ref().or(req.referer.as_ref());
+    // A chain that is somehow empty must not switch the check off.
+    let only = [url.clone()];
+    let url_list = if url_list.is_empty() { &only[..] } else { url_list };
+    let meta = Meta { mode: req.mode, dest: req.dest, initiator, url_list, status, headers };
+    if !orb::applies(&meta) {
+        return Ok(());
+    }
+    let key = url_list.last().map(|u| u.without_fragment().to_string()).unwrap_or_default();
+    let prior = lock(&process.orb_media).contains(&key);
+    let taken = std::mem::replace(body, Box::new(io::empty()));
+    match orb::gate(&meta, taken, prior) {
+        Ok(passed) => {
+            *body = passed.body;
+            if passed.checked && matches!(req.dest, rabbithole_engine::net::Destination::Audio | rabbithole_engine::net::Destination::Video) {
+                let mut seen = lock(&process.orb_media);
+                if seen.len() >= MAX_ORB_MEDIA {
+                    seen.clear();
+                }
+                seen.insert(key);
+            }
+            Ok(())
+        }
+        Err(GateError::Blocked(why)) => {
+            process.refuse("opaque response", why);
+            Err(FetchError::Other(format!("blocked by ORB: {why}")))
+        }
+        Err(GateError::Read(e)) => Err(FetchError::Io(e.to_string())),
     }
 }
 
@@ -1087,29 +1370,42 @@ fn wait_window(process: &Process, stream: &NetStream) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has_check: bool, stream: &Arc<NetStream>, head_sent: &std::cell::Cell<bool>, finished: &std::cell::Cell<bool>) {
+fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has_check: bool, nav: Option<(u64, u64)>, stream: &Arc<NetStream>, head_sent: &std::cell::Cell<bool>, finished: &std::cell::Cell<bool>) {
     let fail = |e: FetchError| {
         head_sent.set(true);
         finished.set(true);
         process.send(&ToRenderer::NetHead { id, result: Err(e) });
     };
-    let plan = match policy::plan_net(req, &process.scope()) {
+    let mut plan = match policy::plan_net(req, &process.scope()) {
         Ok(plan) => plan,
         Err(policy::Refusal(why)) => {
             process.refuse("network", why);
             return fail(FetchError::Other(format!("refused by the browser: {why}")));
         }
     };
-    let page = plan.request.initiator.clone().or_else(|| plan.request.referer.clone()).unwrap_or_else(|| plan.request.url.clone());
-    let fetcher = process.fetcher_for(&page, plan.credentials);
+    // A top-level navigation: a cross-site redirect moves the tab, a
+    // download goes to the download manager (see `nav`).
+    let watch = nav.filter(|_| plan.request.dest == rabbithole_engine::net::Destination::Document).and_then(|(tab, epoch)| nav::watch(process, tab, epoch, &plan.request));
+    plan.request.redirect_handoff = watch.as_ref().and_then(|w| w.handoff());
+    let tab = lock(&stream.tab).clone();
+    let fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
     let check = has_check.then(|| {
         let (process, stream) = (process.clone(), stream.clone());
         // `true` blocks the redirect.
         RedirectCheck(Arc::new(move |url: &Url| !ask_redirect(&process, &stream, id, url)))
     });
-    let response = match (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref()) {
+    let mut response = match (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref()) {
         Ok(response) => response,
-        Err(e) => return fail(e),
+        Err(e) => {
+            if let (FetchError::Blocked(_), Some(t)) = (&e, &tab) {
+                t.entry.report_blocked(t.tab, t.epoch);
+            }
+            let error = match &watch {
+                Some(w) => w.settle(e),
+                None => e,
+            };
+            return fail(error);
+        }
     };
     if lock(&stream.state).cancelled {
         if let Some(abort) = response.abort {
@@ -1117,6 +1413,10 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         }
         finished.set(true);
         return;
+    }
+    if let Some(w) = watch.as_ref().filter(|w| w.is_download(&response)) {
+        w.save(response);
+        return fail(FetchError::Other(loader::DOWNLOAD_TAKEN_MARKER.into()));
     }
     *lock(&stream.abort) = response.abort;
     // A cancel that came between the check above and the line before.
@@ -1126,6 +1426,16 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         }
         finished.set(true);
         return;
+    }
+    let (orb_status, orb_headers) = match &response.raw_head {
+        Some((status, headers)) => (*status, headers.as_slice()),
+        None => (response.status, response.headers.as_slice()),
+    };
+    if let Err(e) = orb_gate(process, &plan.request, &response.url, &response.url_list, orb_status, orb_headers, &mut response.body) {
+        if let Some(abort) = lock(&stream.abort).take() {
+            abort();
+        }
+        return fail(e);
     }
     head_sent.set(true);
     process.send(&ToRenderer::NetHead {
@@ -1174,6 +1484,7 @@ fn start_websocket(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<Str
         process.send(&ToRenderer::WsOpen { id, result: Err("too many connections in flight".into()) });
         return;
     };
+    *lock(&stream.tab) = process.take_net_tab(id);
     let worker = process.clone();
     let runner = stream.clone();
     let started = spawn_stream_thread(format!("rabbithole-ws-{id}"), move || {
@@ -1203,11 +1514,16 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
             return fail(format!("refused by the browser: {why}"));
         }
     };
-    let page = initiator.clone().unwrap_or_else(|| url.clone());
-    let fetcher = process.fetcher_for(&page, credentials);
+    let tab = lock(&stream.tab).clone();
+    let fetcher = process.fetcher_for(tab.as_deref(), credentials);
     let socket = match (LocalNetworkBroker { fetcher }).websocket_connect(&url, &protocols, initiator.as_ref()) {
         Ok(socket) => socket,
-        Err(e) => return fail(e),
+        Err(e) => {
+            if let Some(t) = &tab {
+                t.entry.report_blocked(t.tab, t.epoch);
+            }
+            return fail(e);
+        }
     };
     let (tx, rx) = sync_channel::<Vec<u8>>(256);
     let writer = socket.writer.clone();
@@ -1504,6 +1820,10 @@ pub(crate) mod tests {
         // Renderers sandbox themselves unless a test asks otherwise: do not
         // inherit the switches from the developer's shell.
         cmd.env_remove("RH_SANDBOX").env_remove("RH_SANDBOX_STRICT");
+        // `RH_TEST_SANDBOX_STRICT=1` runs every test renderer with the kill-on-unknown-syscall filter.
+        if std::env::var("RH_TEST_SANDBOX_STRICT").as_deref() == Ok("1") {
+            cmd.env("RH_SANDBOX_STRICT", "1");
+        }
         cmd.args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"]).env("RH_IPC_RENDERER_CHILD", "1").env("RH_IPC_PROBE_ADDR", probe_addr()).stdout(Stdio::null());
         CHILD_ENV.with(|e| {
             for (k, v) in e.borrow().iter() {
@@ -1673,6 +1993,26 @@ pub(crate) mod tests {
 
     fn slot(primary: Option<&str>, keys: &[&str], tabs: usize) -> Slot {
         Slot { primary: primary.map(str::to_string), keys: keys.iter().map(|k| k.to_string()).collect(), tabs }
+    }
+
+    #[test]
+    fn renderer_process_override() {
+        for value in [None, Some(""), Some(" \t"), Some("1"), Some(" 1 ")] {
+            assert_eq!(parse_enabled(value), Ok(true));
+        }
+        assert_eq!(parse_enabled(Some("0")), Ok(false));
+        assert_eq!(parse_enabled(Some(" 0 ")), Ok(false));
+        assert_eq!(parse_enabled(Some("invalid")), Err(()));
+    }
+
+    #[test]
+    fn renderer_processes_in_tests_require_opt_in() {
+        assert!(!enabled());
+        {
+            let _on = Multiprocess::on();
+            assert!(enabled());
+        }
+        assert!(!enabled());
     }
 
     #[test]
@@ -1882,37 +2222,6 @@ pub(crate) mod tests {
         load(&stay, "<!doctype html><title>t</title>");
         assert!(until(&rx_stay, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
         assert!(!gone(shared_pid, 1));
-    }
-
-    #[test]
-    fn a_cross_site_redirect_ends_in_the_target_sites_process() {
-        let target = serve(|_| html_response("<!doctype html><title>landed</title><body>landed</body>"));
-        let origin = serve(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{target}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
-        let start = Url::parse(&format!("http://127.0.0.1:{origin}/")).unwrap();
-        let first_key = sites::key_for_url(&start);
-        assert_eq!(first_key, "http://127.0.0.1");
-        assert_ne!(first_key, sites::key_for_url(&Url::parse(&format!("http://localhost:{target}/")).unwrap()), "loopback names are different sites");
-
-        let t = TestHost::new(ProcessModel::Site, 12);
-        let (h1, rx1) = t.spawn(1, 1, Some(&first_key));
-        h1.send(ToContent::Navigate { request: Request::get(start), push_history: true });
-        let Some(FromContent::Committed { url, push_history, .. }) = until(&rx1, 30, |m| matches!(m, FromContent::Committed { .. })) else { panic!("no commit") };
-        assert_eq!(url.host, "localhost", "the renderer followed the redirect itself");
-        // What the UI does on this commit.
-        let key = sites::commit_swap(Some(&first_key), process_shared(pid_of(&h1)), &url, false, false).expect("the commit is on another site");
-        assert_eq!(key, "http://localhost");
-        let old_pid = pid_of(&h1);
-        let (h2, rx2) = t.spawn(1, 2, Some(&key));
-        drop(h1);
-        h2.send(ToContent::Navigate { request: Request::get(url.clone()), push_history });
-        let Some(FromContent::Committed { url: again, .. }) = until(&rx2, 30, |m| matches!(m, FromContent::Committed { .. })) else { panic!("no second commit") };
-        assert_eq!(again.to_string(), url.to_string());
-        assert_ne!(pid_of(&h2), old_pid);
-        // Loop guard: the second commit does not move again.
-        assert_eq!(sites::commit_swap(Some(&key), false, &again, false, true), None);
-        assert_eq!(sites::commit_swap(Some(&key), false, &again, false, false), None, "and it is on the right site anyway");
-        assert!(has_frame(&rx2));
-        assert!(gone(old_pid, 10));
     }
 
     #[test]
@@ -2148,6 +2457,8 @@ pub(crate) mod tests {
             streams: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
             refused: Mutex::new(HashSet::new()),
+            net_tabs: Mutex::new(HashMap::new()),
+            orb_media: Mutex::new(HashSet::new()),
             sandbox: Mutex::new(None),
             video_bytes: Arc::new(AtomicUsize::new(0)),
             audio: Mutex::new(None),
@@ -2296,15 +2607,18 @@ pub(crate) mod tests {
         let secret = std::env::temp_dir().join(format!("rh-ipc-secret-{}", std::process::id()));
         std::fs::write(&secret, "private").unwrap();
         let file = file_url(&secret).to_string();
-        for url in [file.as_str(), "about:home", "rabbithole://settings", "ws://127.0.0.1/", "data:text/plain,x"] {
-            let result = raw.fetch(10, Request::get(u(url)));
+        // One id per request: the browser frees a stream's id only after its
+        // thread ends, a moment after the answer, and refuses a reused id.
+        for (n, url) in [file.as_str(), "about:home", "rabbithole://settings", "ws://127.0.0.1/", "data:text/plain,x"].into_iter().enumerate() {
+            let result = raw.fetch(10 + n as u64, Request::get(u(url)));
             assert!(matches!(&result, Err(FetchError::Other(m)) if m.contains("refused")), "{url}: {result:?}");
         }
         let mut huge = Request::post(u("http://127.0.0.1:9/"), rabbithole_engine::net::Body { content_type: "x".into(), data: vec![0; policy::MAX_BODY + 1] });
         huge.initiator = Some(u("http://127.0.0.1/"));
-        assert!(raw.fetch(11, huge).is_err());
+        let big = raw.fetch(20, huge);
+        assert!(big.is_err(), "{big:?}");
         // The refusals were logged once per kind and the process lives on.
-        assert!(lock(&process.refused).contains("network"));
+        assert!(lock(&process.refused).contains("network"), "{:?}", lock(&process.refused));
         assert!(matches!(raw.call(12, RpcCall::CookieScript { url: u("http://127.0.0.1/") }), RpcReply::Text(Some(_))));
         let _ = std::fs::remove_file(secret);
     }
@@ -2929,7 +3243,7 @@ pub(crate) mod tests {
         } else {
             assert!(layers.iter().any(|l| l == "seccomp"), "{layers:?}");
         }
-        for attempt in ["file_open", "file_read", "file_create", "read_dir", "urandom", "tcp_connect", "udp_bind", "spawn"] {
+        for attempt in ["file_open", "file_read", "file_create", "read_dir", "urandom", "tcp_connect", "udp_bind", "spawn", "shm_create"] {
             let result = report_of(pid, attempt);
             assert!(result.starts_with("err:"), "{attempt} must fail in a sandboxed renderer, got {result}");
         }
@@ -2953,6 +3267,359 @@ pub(crate) mod tests {
         assert_eq!(report_of(pid_of(&handle), "file_open"), "ok", "the control: without the sandbox the file opens");
         assert_eq!(report_of(pid_of(&handle), "read_dir"), "ok");
         exercise_page(&handle, &rx, rig.port, &local, &jar);
+    }
+
+    // ----------------------------------------- shared memory and system fonts
+
+    /// A tab entry in a rig's process, as `start` would make it.
+    fn add_tab(process: &Arc<Process>, tab: u64, epoch: u64) -> Arc<TabEntry> {
+        let (sink, _rx) = sink();
+        let entry = Arc::new(TabEntry {
+            sink,
+            binding: None,
+            host: None,
+            loader: Mutex::new(Loader::new()),
+            next_download_id: Arc::new(AtomicU64::new(1)),
+            settings: Mutex::new(ContentSettings::new(true, true, false)),
+            busy: Arc::new(AtomicU64::new(0)),
+            buffers: Mutex::new(Vec::new()),
+            videos: VideoStreams::default(),
+            crashed: AtomicBool::new(false),
+            nav: Mutex::default(),
+            top: Mutex::new(None),
+            blocked: Arc::new(AtomicU64::new(0)),
+            blocked_base: AtomicU64::new(0),
+            last_state: Mutex::new(PageState::default()),
+        });
+        lock(&process.tabs).insert((tab, epoch), entry.clone());
+        entry
+    }
+
+    /// The renderer end of a rig, which also reads descriptors.
+    struct Peer {
+        end: Arc<Channel>,
+    }
+
+    impl Peer {
+        fn send(&self, msg: &ToBrowser) {
+            self.end.send(KIND_TO_BROWSER, &to_bytes(msg), &[]).unwrap();
+        }
+
+        fn recv(&self) -> Option<(ToRenderer, Vec<std::os::fd::OwnedFd>)> {
+            let m = self.end.recv().ok()??;
+            Some((decode(&m.payload).ok()?, m.fds))
+        }
+
+        /// `AllocBuffer`; None when refused or the browser dropped the process.
+        fn alloc(&self, id: u64, tab: u64, kind: u8, stream: u32, len: u64) -> Option<(u32, std::os::fd::OwnedFd)> {
+            self.send(&ToBrowser::AllocBuffer { id, tab, epoch: 1, kind, stream, len });
+            let (msg, mut fds) = self.recv()?;
+            match msg {
+                ToRenderer::Granted { id: got, buffer } if got == id => fds.pop().map(|fd| (buffer, fd)),
+                _ => None,
+            }
+        }
+    }
+
+    /// Did the browser drop the process (a protocol violation)?
+    fn dropped(process: &Process) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if process.closing.load(Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn frame_message(tab: u64, buffer: u32, len: u64) -> ToBrowser {
+        ToBrowser::Frame { tab, epoch: 1, buffer, buffer_len: len, meta: Vec::new() }
+    }
+
+    fn rig_with_tabs(tabs: &[u64]) -> (Arc<Process>, Peer, Vec<Arc<TabEntry>>) {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["https://a.test"], false, &cfg);
+        let entries = tabs.iter().map(|t| add_tab(&process, *t, 1)).collect();
+        (process, Peer { end }, entries)
+    }
+
+    #[test]
+    fn the_browser_creates_the_buffers_and_the_renderer_cannot_resize_them() {
+        let (process, peer, entries) = rig_with_tabs(&[1]);
+        let len = 4 * 4096;
+        let (id, fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, len as u64).expect("granted");
+        assert_ne!(id, 0);
+        let mut buf = SharedBuffer::map_readwrite(fd, len).unwrap();
+        // (A resize to the same size is a no-op that Linux accepts.)
+        for size in [0, 4096, len - 4, len + 4096] {
+            // SAFETY: valid descriptor of the granted buffer.
+            let r = unsafe { libc::ftruncate(std::os::fd::AsRawFd::as_raw_fd(&buf.fd()), size as libc::off_t) };
+            assert_ne!(r, 0, "resizing to {size} must fail");
+        }
+        // The browser's read-only mapping is intact and sees the renderer's writes.
+        buf.as_mut_slice_u32()[len / 4 - 1] = 7;
+        let mapped = lock(&entries[0].buffers)[0].1.clone();
+        assert_eq!((mapped.len(), mapped.is_writable(), mapped.as_slice_u32()[len / 4 - 1]), (len, false, 7));
+        // Freeing drops the browser's reference.
+        peer.send(&ToBrowser::FreeBuffer { tab: 1, epoch: 1, kind: BUFFER_FRAME, stream: 0, buffer: id });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&entries[0].buffers).is_empty() {
+            assert!(Instant::now() < deadline, "the buffer was freed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process.closing.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn buffer_requests_are_bounded_and_a_vanished_tab_is_a_refusal() {
+        // A gone tab: refused, not a violation.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        assert!(peer.alloc(1, 99, BUFFER_FRAME, 0, 4096).is_none());
+        assert!(peer.alloc(2, 1, BUFFER_FRAME, 0, 4096).is_some(), "the process lives on");
+        assert!(!process.closing.load(Ordering::SeqCst));
+        // MAX_MAPPED buffers are granted to a tab (one already was), the next is a violation.
+        for i in 1..MAX_MAPPED {
+            assert!(peer.alloc(10 + i as u64, 1, BUFFER_FRAME, 0, 4096).is_some());
+        }
+        let _ = peer.alloc(4, 1, BUFFER_FRAME, 0, 4096);
+        assert!(dropped(&process), "more buffers than a renderer's pool holds");
+        let cases: [(&str, u8, u64); 6] = [
+            ("empty", BUFFER_FRAME, 0),
+            ("not whole pixels", BUFFER_FRAME, 6),
+            ("above the frame limit", BUFFER_FRAME, (MAX_FRAME_BUFFER + 4) as u64),
+            ("unknown kind", 7, 4096),
+            ("video above the picture limit", BUFFER_VIDEO, (MAX_VIDEO_BYTES + 4) as u64),
+            ("video not whole pixels", BUFFER_VIDEO, 6),
+        ];
+        for (name, kind, len) in cases {
+            let (process, peer, _e) = rig_with_tabs(&[1]);
+            let _ = peer.alloc(1, 1, kind, 1, len);
+            assert!(dropped(&process), "{name}");
+        }
+        // A stream holds at most six picture buffers.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        for i in 0..6 {
+            assert!(peer.alloc(i + 1, 1, BUFFER_VIDEO, 1, 4096).is_some());
+        }
+        let _ = peer.alloc(9, 1, BUFFER_VIDEO, 1, 4096);
+        assert!(dropped(&process));
+    }
+
+    #[test]
+    fn frames_may_only_use_buffers_granted_to_their_tab() {
+        // Control: a granted buffer within its length is accepted (a frame
+        // that does not decode is dropped and its buffer given back).
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 8192).unwrap();
+        peer.send(&frame_message(1, id, 8192));
+        match peer.recv() {
+            Some((ToRenderer::Release { tab: 1, buffer, .. }, _)) => assert_eq!(buffer, id),
+            other => panic!("expected the buffer back, got {other:?}"),
+        }
+        assert!(!process.closing.load(Ordering::SeqCst));
+
+        // A buffer id the renderer was never given.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        peer.send(&frame_message(1, 777, 16));
+        assert!(dropped(&process), "unknown id");
+        // A length beyond the buffer.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 4096).unwrap();
+        peer.send(&frame_message(1, id, 8192));
+        assert!(dropped(&process), "length above the buffer");
+        // A buffer granted to another tab.
+        let (process, peer, _e) = rig_with_tabs(&[1, 2]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 4096).unwrap();
+        peer.send(&frame_message(2, id, 4096));
+        assert!(dropped(&process), "another tab's buffer");
+        // A buffer the renderer freed.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 4096).unwrap();
+        peer.send(&ToBrowser::FreeBuffer { tab: 1, epoch: 1, kind: BUFFER_FRAME, stream: 0, buffer: id });
+        peer.send(&frame_message(1, id, 4096));
+        assert!(dropped(&process), "freed id");
+        // A descriptor on a frame (they are never sent that way any more).
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 4096).unwrap();
+        peer.end.send(KIND_TO_BROWSER, &to_bytes(&frame_message(1, id, 4096)), &[std::os::fd::AsFd::as_fd(&fd)]).unwrap();
+        assert!(dropped(&process), "descriptor attached");
+    }
+
+    #[test]
+    fn video_pictures_may_only_use_buffers_granted_to_their_stream() {
+        let picture = |stream: u32, buffer: u32, len: u64| ToBrowser::VideoPicture { tab: 1, epoch: 1, stream, buffer, buffer_len: len, width: 32, height: 32, seq: 1 };
+        let (process, peer, entries) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_VIDEO, 5, 4096).unwrap();
+        peer.send(&picture(5, id, 4096));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entries[0].videos.pictures() == 0 {
+            assert!(Instant::now() < deadline, "the picture was accepted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process.closing.load(Ordering::SeqCst));
+        // Another stream's buffer.
+        peer.send(&picture(6, id, 4096));
+        assert!(dropped(&process), "buffer of another stream");
+        // An invented id, and a length beyond the buffer.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        peer.send(&picture(5, 1234, 4096));
+        assert!(dropped(&process), "unknown id");
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_VIDEO, 5, 4096).unwrap();
+        peer.send(&picture(5, id, 8192));
+        assert!(dropped(&process), "length above the buffer");
+        // A buffer too small for the announced picture.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        let (id, _fd) = peer.alloc(1, 1, BUFFER_VIDEO, 5, 1024).unwrap();
+        peer.send(&picture(5, id, 1024));
+        assert!(dropped(&process), "picture larger than its buffer");
+    }
+
+    #[test]
+    fn font_open_answers_only_for_catalog_files_with_a_read_only_descriptor() {
+        let (process, peer, _e) = rig_with_tabs(&[]);
+        peer.send(&ToBrowser::FontOpen { id: 1, file: u32::MAX });
+        match peer.recv() {
+            Some((ToRenderer::Granted { id: 1, buffer: 0 }, fds)) => assert!(fds.is_empty(), "no descriptor for an index outside the catalog"),
+            other => panic!("{other:?}"),
+        }
+        let count = fonts::file_count();
+        peer.send(&ToBrowser::FontOpen { id: 2, file: count as u32 });
+        assert!(matches!(peer.recv(), Some((ToRenderer::Granted { id: 2, buffer: 0 }, fds)) if fds.is_empty()));
+        if count > 0 {
+            peer.send(&ToBrowser::FontOpen { id: 3, file: 0 });
+            let Some((ToRenderer::Granted { id: 3, .. }, mut fds)) = peer.recv() else { panic!("no answer") };
+            let mut file = std::fs::File::from(fds.pop().expect("a descriptor"));
+            let mut head = [0u8; 4];
+            file.read_exact(&mut head).expect("readable");
+            assert!(file.write_all(b"x").is_err(), "the descriptor is read-only");
+        }
+        assert!(!process.closing.load(Ordering::SeqCst));
+        // A descriptor sent with the request is a violation.
+        let (process, peer, _e) = rig_with_tabs(&[]);
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.end.send(KIND_TO_BROWSER, &to_bytes(&ToBrowser::FontOpen { id: 1, file: 0 }), &[std::os::fd::AsFd::as_fd(&a)]).unwrap();
+        assert!(dropped(&process));
+    }
+
+    /// A tab whose renderer misbehaves as `mode` says (see `renderer::attack`).
+    fn hostile_tab(t: &TestHost, mode: &str, tab: u64, site: &str) -> (ContentHandle, Received) {
+        let _env = ChildEnv::set(&[("RH_TEST_SHM_ATTACK", mode)]);
+        t.spawn(tab, 1, Some(site))
+    }
+
+    const BLUE_PAGE: &str = "<!doctype html><body style=\"margin:0;background:#0000ff\">x</body>";
+
+    fn is_blue(m: &FromContent) -> bool {
+        let blue = Color::rgb(0, 0, 255).to_u32();
+        matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&blue))
+    }
+
+    #[test]
+    fn a_renderer_that_tries_to_resize_its_buffers_fails_and_the_browser_keeps_compositing() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = hostile_tab(&t, "truncate", 1, A);
+        load(&handle, BLUE_PAGE);
+        assert!(until(&rx, 30, is_blue).is_some(), "the frame was composited from the shared buffer");
+        let pid = pid_of(&handle);
+        let granted: usize = report_of(pid, "granted_len").parse().unwrap();
+        assert!(granted >= 320 * 240 * 4);
+        // ("same" is a no-op that Linux accepts.)
+        for size in ["0", "4096", "minus4", "plus"] {
+            let result = report_of(pid, &format!("trunc{size}"));
+            assert!(result.starts_with("err:"), "ftruncate({size}) must fail in the renderer, got {result}");
+        }
+        // The tab keeps working: more frames, from the same (or new) buffers.
+        let green = Color::rgb(0, 255, 0).to_u32();
+        load(&handle, "<!doctype html><body style=\"margin:0;background:#00ff00\">y</body>");
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&green))).is_some());
+        assert_eq!(eval(&handle, &rx, "1+1"), "2");
+    }
+
+    /// The renderer announces a bad buffer: its process is dropped (its tab
+    /// shows the crash page), another site's process is untouched.
+    fn hostile_frame_drops_the_process(mode: &str) {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = hostile_tab(&t, mode, 1, A);
+        let (other, other_rx) = t.spawn(2, 1, Some(B));
+        load(&handle, BLUE_PAGE);
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Crashed(_))).is_some(), "{mode}: the tab crashed");
+        assert!(gone(pid_of(&handle), 10), "{mode}: the process is gone");
+        load(&other, BLUE_PAGE);
+        assert!(until(&other_rx, 30, is_blue).is_some(), "{mode}: the other process still renders");
+    }
+
+    #[test]
+    fn a_frame_in_an_unknown_buffer_drops_the_renderer() {
+        hostile_frame_drops_the_process("unknown_id");
+    }
+
+    #[test]
+    fn a_frame_longer_than_its_buffer_drops_the_renderer() {
+        hostile_frame_drops_the_process("huge_len");
+    }
+
+    #[test]
+    fn a_frame_in_another_tabs_buffer_drops_the_renderer() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (first, rx1) = hostile_tab(&t, "other_tab", 1, A);
+        load(&first, BLUE_PAGE);
+        assert!(until(&rx1, 30, is_blue).is_some(), "the first tab paints from its own buffer");
+        let (second, rx2) = t.spawn(2, 1, Some(A));
+        assert_eq!(pid_of(&first), pid_of(&second), "same site, same process");
+        load(&second, BLUE_PAGE);
+        assert!(until(&rx2, 30, |m| matches!(m, FromContent::Crashed(_))).is_some(), "the tab that used another's buffer crashed");
+        assert!(until(&rx1, 30, |m| matches!(m, FromContent::Crashed(_))).is_some(), "so did the process's other tab");
+        assert!(gone(pid_of(&first), 10));
+        let (third, rx3) = t.spawn(3, 1, Some(B));
+        load(&third, BLUE_PAGE);
+        assert!(until(&rx3, 30, is_blue).is_some(), "the browser is fine");
+    }
+
+    #[test]
+    fn a_sandboxed_renderer_loads_system_fonts_through_descriptors() {
+        let count = fonts::file_count();
+        if count == 0 {
+            eprintln!("no system fonts on this machine: nothing to load");
+            return;
+        }
+        let rig = SelfCheckRig::new("fonts");
+        let font = fonts::path_of(0).unwrap().display().to_string();
+        let mut env = rig.env();
+        env.push(("RH_RENDERER_FONTTEST", "1".into()));
+        env.push(("RH_RENDERER_SELFTEST_FONT", font));
+        // The base profile: without the VideoToolbox rules, which let a macOS
+        // renderer read /System/Library (where the system fonts live).
+        env.push(("RH_SANDBOX_VIDEOTOOLBOX", "0".into()));
+        let _env = ChildEnv::set(&env.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let mut cfg = config(view());
+        cfg.system_fonts = true;
+        let started = Instant::now();
+        let (handle, rx) = t.spawn_with(1, 1, Some(A), cfg);
+        let pid = pid_of(&handle);
+        assert!(!layers_of(&handle).is_empty(), "sandboxed");
+        let direct = report_of(pid, "font_open");
+        assert!(direct.starts_with("err:"), "a font path must not open directly in the sandbox, got {direct}");
+        let tried: usize = report_of(pid, "fonts_tried").parse().unwrap();
+        let failed: usize = report_of(pid, "fonts_failed").parse().unwrap();
+        let failed_names = report_of(pid, "fonts_failed_names");
+        let requests: usize = report_of(pid, "font_requests").parse().unwrap();
+        let max_open: usize = report_of(pid, "font_max_open").parse().unwrap();
+        eprintln!("FONTS catalog files={count}; renderer loaded a face of {}/{tried} families asking the browser for {requests} files (at most {max_open} open at once) in {:?}; not loaded: [{failed_names}]", tried - failed, started.elapsed());
+        // Control: what loads without the sandbox, straight from disk. A face
+        // the font code itself cannot parse fails there too.
+        let (control_tried, control_failed) = renderer::load_families();
+        assert_eq!(tried, control_tried);
+        for name in failed_names.split('|').filter(|n| !n.is_empty()) {
+            assert!(control_failed.iter().any(|c| c == name), "{name} loads without the sandbox but not through the descriptors");
+        }
+        assert!(tried > 0 && failed <= control_failed.len());
+        assert!(requests > 0 && max_open <= 64, "{requests} requests, {max_open} open");
+        // And pages still paint with the catalog installed.
+        load(&handle, BLUE_PAGE);
+        assert!(until(&rx, 30, is_blue).is_some());
     }
 
     // ------------------------------------------------------- video and audio
@@ -3197,5 +3864,571 @@ pub(crate) mod tests {
     fn h264_fails_gracefully_where_the_sandbox_has_no_decoder() {
         let _env = ChildEnv::set(&[("RH_SANDBOX_VIDEOTOOLBOX", "0")]);
         assert_eq!(h264_outcome(), "unsupported");
+    }
+
+    // ----------------------------------------------------- navigations (nav.rs)
+
+    /// One request a test server saw.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Seen {
+        host: String,
+        method: String,
+        path: String,
+        body: String,
+        fetch_dest: Option<String>,
+    }
+
+    /// Serve `respond(request, port)` (a whole HTTP response) on 127.0.0.1 and
+    /// record every request with its method and body. The two "sites" of these
+    /// tests are the host names `127.0.0.1` and `localhost`, which reach the
+    /// same server and have different site keys (the port is not part of it).
+    fn recording_server(respond: impl Fn(&Seen, u16) -> Vec<u8> + Send + Sync + 'static) -> (u16, Arc<Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let (log, respond) = (seen.clone(), Arc::new(respond));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (log, respond) = (log.clone(), respond.clone());
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    let length: usize = header_of(&head, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let mut body = vec![0u8; length];
+                    if stream.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let host = header_of(&head, "host").unwrap_or_default();
+                    let request = Seen {
+                        host: host.split(':').next().unwrap_or("").to_string(),
+                        method: head.split_whitespace().next().unwrap_or("").to_string(),
+                        path: path_of(&head),
+                        body: String::from_utf8_lossy(&body).to_string(),
+                        fetch_dest: header_of(&head, "sec-fetch-dest"),
+                    };
+                    log.lock().unwrap().push(request.clone());
+                    let _ = stream.write_all(&respond(&request, port));
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn redirect(status: u16, location: &str) -> Vec<u8> {
+        format!("HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+    }
+
+    const FORM: &str = "a=1&b=two";
+
+    fn form() -> rabbithole_engine::net::Body {
+        rabbithole_engine::net::Body { content_type: "application/x-www-form-urlencoded".into(), data: FORM.as_bytes().to_vec() }
+    }
+
+    fn count(seen: &Arc<Mutex<Vec<Seen>>>, host: &str, method: &str, path: &str) -> usize {
+        seen.lock().unwrap().iter().filter(|s| s.host == host && s.method == method && s.path == path).count()
+    }
+
+    fn assert_redirect_requests(seen: &Mutex<Vec<Seen>>, final_host: &str, expected: &[(&str, &str, &str, &str)]) {
+        let seen = seen.lock().unwrap();
+        // The final page may queue a favicon on a background thread. Only
+        // its bodyless image GET is optional, even at the same path.
+        let (favicons, requests): (Vec<_>, Vec<_>) = seen.iter().partition(|request| {
+            request.host == final_host
+                && request.method == "GET"
+                && request.path == "/favicon.ico"
+                && request.body.is_empty()
+                && request.fetch_dest.as_deref() == Some("image")
+        });
+        let requests: Vec<_> = requests.iter().map(|request| {
+            (request.host.as_str(), request.method.as_str(), request.path.as_str(), request.body.as_str())
+        }).collect();
+        assert_eq!(requests.as_slice(), expected, "all requests: {seen:?}");
+        assert!(favicons.len() <= 1, "all requests: {seen:?}");
+    }
+
+    /// A server whose `/start` on 127.0.0.1 answers `status` towards
+    /// `localhost:{port}/landing` (a page, whatever the method).
+    fn cross_site_server(status: u16) -> (u16, Arc<Mutex<Vec<Seen>>>) {
+        recording_server(move |r, port| match (r.host.as_str(), r.path.as_str()) {
+            ("127.0.0.1", "/start") => redirect(status, &format!("http://localhost:{port}/landing")),
+            ("localhost", "/landing") => html_response("<!doctype html><title>landed</title><body>landed</body>").into_bytes(),
+            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        })
+    }
+
+    /// Run a top-level navigation of `request` in a renderer for 127.0.0.1 and
+    /// do what the UI does with what the browser sends it: the navigation the
+    /// browser asks for is started in a process for its site. Returns what the
+    /// browser asked for, the PIDs of the two renderers and the final commit.
+    fn follow_cross_site(request: Request, push_history: bool) -> (Request, bool, u32, u32, Url) {
+        let first_key = "http://127.0.0.1";
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h1, rx1) = t.spawn(1, 1, Some(first_key));
+        h1.send(ToContent::Navigate { request, push_history });
+        let mut committed_in_old = false;
+        let moved = until(&rx1, 30, |m| {
+            committed_in_old |= matches!(m, FromContent::Committed { .. });
+            matches!(m, FromContent::Navigate { .. })
+        });
+        let Some(FromContent::Navigate { request: next, push_history: next_push }) = moved else { panic!("the browser did not move the tab") };
+        assert!(!committed_in_old, "nothing committed in the old process");
+        // What the UI does: the swap decision, a handle for the new key, the old one dropped.
+        let key = sites::navigation_swap(Some(first_key), &next.url, true).expect("the target is another site");
+        assert_eq!(key, "http://localhost");
+        let old_pid = pid_of(&h1);
+        let (h2, rx2) = t.spawn(1, 2, Some(&key));
+        drop(h1);
+        h2.send(ToContent::Navigate { request: next.clone(), push_history: next_push });
+        let Some(FromContent::Committed { url, .. }) = until(&rx2, 30, |m| matches!(m, FromContent::Committed { .. })) else { panic!("the target did not commit") };
+        // The old renderer's load ended quietly: no error page, no commit.
+        assert!(until(&rx1, 1, |m| matches!(m, FromContent::Committed { .. })).is_none(), "no page from the old process");
+        (next, next_push, old_pid, pid_of(&h2), url)
+    }
+
+    #[test]
+    fn a_cross_site_redirect_ends_in_the_target_sites_process_without_a_second_request() {
+        let (port, seen) = cross_site_server(302);
+        let (next, push, old_pid, new_pid, url) = follow_cross_site(Request::get(u(&format!("http://127.0.0.1:{port}/start"))), true);
+        assert_eq!((url.host.as_str(), url.path.as_str()), ("localhost", "/landing"));
+        assert_ne!(old_pid, new_pid);
+        assert!(push, "the redirect keeps the history behaviour of the navigation");
+        assert_eq!(next.method, "GET");
+        assert_redirect_requests(&seen, "localhost", &[("127.0.0.1", "GET", "/start", ""), ("localhost", "GET", "/landing", "")]);
+        assert!(gone(old_pid, 10));
+    }
+
+    #[test]
+    fn a_post_redirected_across_sites_with_307_reaches_the_target_once_as_a_post() {
+        let (port, seen) = cross_site_server(307);
+        let (next, _push, _old, _new, url) = follow_cross_site(Request::post(u(&format!("http://127.0.0.1:{port}/start")), form()), false);
+        assert_eq!(url.path, "/landing");
+        assert_eq!(next.method, "POST");
+        assert_eq!(next.body.as_ref().map(|b| b.data.clone()), Some(FORM.as_bytes().to_vec()));
+        assert_redirect_requests(&seen, "localhost", &[("127.0.0.1", "POST", "/start", FORM), ("localhost", "POST", "/landing", FORM)]);
+    }
+
+    #[test]
+    fn a_post_redirected_across_sites_with_308_keeps_method_and_body() {
+        let (port, seen) = cross_site_server(308);
+        let (next, ..) = follow_cross_site(Request::post(u(&format!("http://127.0.0.1:{port}/start")), form()), true);
+        assert_eq!(next.method, "POST");
+        assert_redirect_requests(&seen, "localhost", &[("127.0.0.1", "POST", "/start", FORM), ("localhost", "POST", "/landing", FORM)]);
+    }
+
+    #[test]
+    fn a_post_redirected_across_sites_with_303_becomes_one_get() {
+        let (port, seen) = cross_site_server(303);
+        let (next, _push, _old, _new, url) = follow_cross_site(Request::post(u(&format!("http://127.0.0.1:{port}/start")), form()), true);
+        assert_eq!(url.path, "/landing");
+        assert_eq!((next.method.as_str(), next.body.is_none()), ("GET", true));
+        assert_redirect_requests(&seen, "localhost", &[("127.0.0.1", "POST", "/start", FORM), ("localhost", "GET", "/landing", "")]);
+    }
+
+    #[test]
+    fn a_same_site_redirect_stays_in_the_process() {
+        let (port, seen) = recording_server(|r, port| match r.path.as_str() {
+            "/start" => redirect(302, &format!("http://127.0.0.1:{port}/next")),
+            "/next" => html_response("<!doctype html><title>next</title><body>next</body>").into_bytes(),
+            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        });
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h, rx) = t.spawn(1, 1, Some("http://127.0.0.1"));
+        h.send(ToContent::Navigate { request: Request::get(u(&format!("http://127.0.0.1:{port}/start"))), push_history: true });
+        let mut moved = false;
+        let committed = until(&rx, 30, |m| {
+            moved |= matches!(m, FromContent::Navigate { .. });
+            matches!(m, FromContent::Committed { .. })
+        });
+        let Some(FromContent::Committed { url, .. }) = committed else { panic!("no commit") };
+        assert_eq!(url.path, "/next");
+        assert!(!moved, "no process move");
+        assert_redirect_requests(&seen, "127.0.0.1", &[("127.0.0.1", "GET", "/start", ""), ("127.0.0.1", "GET", "/next", "")]);
+    }
+
+    #[test]
+    fn a_post_navigation_that_is_a_download_is_requested_once_and_saved_by_the_browser() {
+        let payload: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+        let served = payload.clone();
+        let (port, seen) = recording_server(move |_, _| {
+            let mut out = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=\"export.bin\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len()).into_bytes();
+            out.extend_from_slice(&served);
+            out
+        });
+        let dir = std::env::temp_dir().join(format!("rh-ipc-navdownload-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let mut cfg = config(view());
+        cfg.settings.download_dir = dir.clone();
+        let (h, rx) = t.spawn_with(1, 1, Some("http://127.0.0.1"), cfg);
+        h.send(ToContent::Navigate { request: Request::post(u(&format!("http://127.0.0.1:{port}/export")), form()), push_history: true });
+        let mut committed = false;
+        let mut downloading = false;
+        let done = until(&rx, 30, |m| {
+            committed |= matches!(m, FromContent::Committed { .. });
+            downloading |= matches!(m, FromContent::Status(text) if text.starts_with("Downloading"));
+            matches!(m, FromContent::Download(crate::gui::loader::DownloadEvent::Done { .. }))
+        });
+        let Some(FromContent::Download(crate::gui::loader::DownloadEvent::Done { error, .. })) = done else { panic!("no download") };
+        assert_eq!(error, None);
+        assert_eq!(std::fs::read(dir.join("export.bin")).unwrap(), payload, "the file has every byte");
+        // The download thread and the renderer's load are independent: the
+        // renderer reports "Downloading ..." when its fetch ends with the
+        // marker, which can be after the save finished. Wait for it.
+        if !downloading {
+            until(&rx, 10, |m| {
+                committed |= matches!(m, FromContent::Committed { .. });
+                downloading |= matches!(m, FromContent::Status(text) if text.starts_with("Downloading"));
+                downloading
+            });
+        }
+        assert!(!committed, "the renderer showed no page: it received no body");
+        assert!(downloading, "the load ended as a download");
+        // Give a second request time to show up.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(count(&seen, "127.0.0.1", "POST", "/export"), 1, "the server saw one POST");
+        assert_eq!(seen.lock().unwrap().len(), 1, "and nothing else");
+        assert_eq!(seen.lock().unwrap()[0].body, FORM);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_iframe_redirected_across_sites_stays_in_the_parent_process() {
+        let (port, seen) = recording_server(|r, port| match (r.host.as_str(), r.path.as_str()) {
+            ("127.0.0.1", "/page") => html_response("<!doctype html><title>parent</title><body>p<iframe src=\"/frame\" width=\"100\" height=\"50\"></iframe></body>").into_bytes(),
+            ("127.0.0.1", "/frame") => redirect(302, &format!("http://localhost:{port}/inner")),
+            ("localhost", "/inner") => html_response("<!doctype html><title>inner</title><body>inner</body>").into_bytes(),
+            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        });
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h, rx) = t.spawn(1, 1, Some("http://127.0.0.1"));
+        let pid = pid_of(&h);
+        h.send(ToContent::Navigate { request: Request::get(u(&format!("http://127.0.0.1:{port}/page"))), push_history: true });
+        let mut moved = false;
+        let mut commits = 0;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while count(&seen, "localhost", "GET", "/inner") == 0 && Instant::now() < deadline {
+            if let Ok(m) = rx.recv_timeout(Duration::from_millis(100)) {
+                moved |= matches!(m, FromContent::Navigate { .. });
+                commits += matches!(m, FromContent::Committed { .. }) as usize;
+            }
+        }
+        // Let late messages arrive.
+        while let Ok(m) = rx.recv_timeout(Duration::from_millis(500)) {
+            moved |= matches!(m, FromContent::Navigate { .. });
+            commits += matches!(m, FromContent::Committed { .. }) as usize;
+        }
+        assert_eq!(count(&seen, "localhost", "GET", "/inner"), 1, "the frame followed its redirect once");
+        assert_eq!(count(&seen, "127.0.0.1", "GET", "/frame"), 1);
+        assert!(!moved, "an iframe never moves the tab");
+        assert_eq!(commits, 1, "one document committed, the parent");
+        assert_eq!(pid_of(&h), pid);
+    }
+
+    // ------------------------------------------------ ORB and per-tab blocking
+
+    fn respond_with(stream: &mut TcpStream, status: &str, headers: &str, body: &[u8]) {
+        let head = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+    }
+
+    /// One origin of the ORB tests; run it on two ports for two origins.
+    fn orb_server() -> u16 {
+        let png = rabbithole_engine::net::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==").unwrap();
+        serve_conn(move |head, mut stream| match path_of(&head).split('?').next().unwrap_or("") {
+            "/json" => respond(&mut stream, "application/json", "", b"{\"secret\": 1}"),
+            "/json-cors" => respond(&mut stream, "application/json", "Access-Control-Allow-Origin: *\r\n", b"{\"shared\": 1}"),
+            "/html" => respond(&mut stream, "text/html", "", b"<!doctype html><p>private</p>"),
+            "/plain-html" => respond(&mut stream, "text/plain", "", b"  <html><body>private"),
+            "/plain-json" => respond(&mut stream, "text/plain", "", b")]}'\n{\"secret\": 1}"),
+            "/plain-js" => respond(&mut stream, "text/plain", "", b"window.__plain = 1;"),
+            "/nosniff" => respond(&mut stream, "text/plain", "X-Content-Type-Options: nosniff\r\n", b"window.__plain = 1;"),
+            "/js" => respond(&mut stream, "text/javascript", "", b"window.__ok = 1;"),
+            "/css" => respond(&mut stream, "text/css", "", b"body{background:#0000ff}"),
+            "/png" => respond(&mut stream, "image/png", "", &png),
+            "/404" => respond_with(&mut stream, "404 Not Found", "Content-Type: text/html\r\n", b"<html>gone"),
+            "/slow-plain" | "/slow-png" | "/slow-css" => {
+                let path = path_of(&head);
+                let ct = if path.starts_with("/slow-png") {
+                    "image/png"
+                } else if path.starts_with("/slow-css") {
+                    "text/css"
+                } else {
+                    "text/plain"
+                };
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: 20\r\nConnection: close\r\n\r\nabc").as_bytes());
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(1000));
+                let _ = stream.write_all(b"defghijklmnopqrst");
+            }
+            _ => respond(&mut stream, "text/plain", "", b"ok"),
+        })
+    }
+
+    fn element_request(url: &str, dest: Destination, initiator: &str, mode: Option<RequestMode>) -> Request {
+        let mut r = Request::get(u(url)).with_dest(dest);
+        r.initiator = Some(u(initiator));
+        r.mode = mode;
+        if mode == Some(RequestMode::Cors) {
+            // A wildcard `Access-Control-Allow-Origin` needs a request without credentials.
+            r.credentials = CredentialsMode::Omit;
+        }
+        r
+    }
+
+    #[test]
+    fn orb_blocks_cross_origin_no_cors_responses_before_anything_reaches_the_renderer() {
+        let (pa, pb) = (orb_server(), orb_server());
+        let (a, b) = (format!("http://127.0.0.1:{pa}/"), format!("http://127.0.0.1:{pb}"));
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let mut id = 0;
+        // (path, destination, mode, expected: blocked?)
+        let table: &[(&str, Destination, Option<RequestMode>, bool)] = &[
+            ("/json", Destination::Image, None, true),
+            ("/json", Destination::Script, None, true),
+            ("/json", Destination::Empty, Some(RequestMode::NoCors), true),
+            ("/html", Destination::Image, None, true),
+            ("/html", Destination::Style, None, true),
+            ("/plain-html", Destination::Script, None, true),
+            ("/plain-json", Destination::Script, None, true),
+            ("/nosniff", Destination::Script, None, true),
+            ("/404", Destination::Image, None, true),
+            ("/plain-js", Destination::Script, None, false),
+            ("/js", Destination::Script, None, false),
+            ("/css", Destination::Style, None, false),
+            ("/png", Destination::Image, None, false),
+            ("/png", Destination::Empty, Some(RequestMode::NoCors), false),
+            // CORS requests are the CORS check's business, not ORB's.
+            ("/json-cors", Destination::Empty, Some(RequestMode::Cors), false),
+            ("/json", Destination::Empty, Some(RequestMode::Cors), true), // refused by CORS (no header), also an error
+        ];
+        for (path, dest, mode, blocked) in table {
+            id += 1;
+            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1 });
+            let result = raw.fetch(id, element_request(&format!("{b}{path}"), *dest, &a, *mode));
+            assert_eq!(result.is_err(), *blocked, "{path} for {dest:?} {mode:?}: {:?}", result.as_ref().map(|r| r.0.status));
+            if *blocked && *mode != Some(RequestMode::Cors) {
+                let e = result.unwrap_err().to_string();
+                assert!(e.contains("ORB"), "{path}: {e}");
+            }
+            assert!(raw.next(Duration::from_millis(50)).is_none(), "{path}: nothing follows a blocked head (no body bytes)");
+        }
+        // Same origin, and navigations, are never blocked.
+        id += 1;
+        assert!(raw.fetch(id, element_request(&format!("{}json", a), Destination::Image, &a, None)).is_ok(), "same origin");
+        id += 1;
+        let mut nav = element_request(&format!("{b}/html"), Destination::Document, &a, None);
+        nav.mode = Some(RequestMode::Navigate);
+        let (_, body) = raw.fetch(id, nav).expect("a navigation to HTML");
+        assert!(body.starts_with(b"<!doctype html>"));
+        // The first block of the process was logged once.
+        assert!(lock(&process.refused).contains("opaque response"));
+    }
+
+    #[test]
+    fn orb_delays_only_the_responses_it_has_to_read() {
+        let (pa, pb) = (orb_server(), orb_server());
+        let (a, b) = (format!("http://127.0.0.1:{pa}/"), format!("http://127.0.0.1:{pb}"));
+        let (cfg, _jar) = cfg_with_jar();
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let head_after = |id: u64, req: Request| -> Duration {
+            let start = Instant::now();
+            raw.send(&ToBrowser::NetStart { id, req, cancellable: false, has_redirect_check: false });
+            loop {
+                match raw.next(Duration::from_secs(20)).expect("a head") {
+                    ToRenderer::NetHead { id: got, .. } if got == id => break,
+                    _ => {}
+                }
+            }
+            let took = start.elapsed();
+            // Drain: acknowledge until the end.
+            while let Some(m) = raw.next(Duration::from_secs(5)) {
+                match m {
+                    ToRenderer::NetData { id: got, chunk } if got == id => raw.send(&ToBrowser::NetAck { id, bytes: chunk.len() as u32 }),
+                    ToRenderer::NetEnd { id: got, .. } if got == id => break,
+                    _ => {}
+                }
+            }
+            took
+        };
+        // The body stalls after 3 of 20 bytes for a second: a head that waits for
+        // the body shows it.
+        let same = head_after(1, element_request(&format!("{a}slow-plain"), Destination::Script, &a, None));
+        let css = head_after(2, element_request(&format!("{b}/slow-css"), Destination::Style, &a, None));
+        let cors = head_after(3, element_request(&format!("{b}/slow-plain"), Destination::Empty, &a, Some(RequestMode::Cors)));
+        let png = head_after(4, element_request(&format!("{b}/slow-png"), Destination::Image, &a, None));
+        let sniffed = head_after(5, element_request(&format!("{b}/slow-plain"), Destination::Script, &a, None));
+        eprintln!("ORB head latency with a stalled body: same-origin {same:?}, cross-origin css {css:?}, cors {cors:?}, cross-origin image (read ahead) {png:?}, cross-origin text/plain (read ahead) {sniffed:?}");
+        for (name, took) in [("same-origin", same), ("cross-origin css (decided by its head)", css)] {
+            assert!(took < Duration::from_millis(700), "{name} was not delayed: {took:?}");
+        }
+        // The CORS one fails (no header) but must not wait for the body.
+        assert!(cors < Duration::from_millis(700), "cors: {cors:?}");
+        for (name, took) in [("image", png), ("text/plain", sniffed)] {
+            assert!(took >= Duration::from_millis(900), "the cross-origin {name} waited for the sniff window or the end: {took:?}");
+        }
+        // With a prompt server the read-ahead costs nothing visible.
+        let mean = |n: u64, id0: u64, url: &str, init: &str| -> Duration {
+            let start = Instant::now();
+            for i in 0..n {
+                head_after(id0 + i, element_request(url, Destination::Image, init, None));
+            }
+            start.elapsed() / n as u32
+        };
+        let same_fast = mean(20, 100, &format!("{a}png"), &a);
+        let cross_fast = mean(20, 200, &format!("{b}/png"), &a);
+        eprintln!("ORB, prompt server, head to end of body: same-origin {same_fast:?}, cross-origin image {cross_fast:?} per request");
+    }
+
+    #[test]
+    fn a_real_renderer_gets_network_errors_for_blocked_responses_and_everything_else() {
+        let pb = orb_server();
+        let b = format!("http://127.0.0.1:{pb}");
+        let page = format!(
+            "<!doctype html><html><body>\
+             <img src='{b}/json'><img src='{b}/html'><img src='{b}/png'>\
+             <script src='{b}/json'></script><script src='{b}/js'></script>\
+             <script>\
+             fetch('{b}/json',{{mode:'no-cors'}}).then(r=>{{window.__f1='resolved:'+r.type}},e=>{{window.__f1='rejected:'+e.name}});\
+             fetch('{b}/png',{{mode:'no-cors'}}).then(r=>{{window.__f2='resolved:'+r.type}},e=>{{window.__f2='rejected:'+e.name}});\
+             fetch('/json').then(r=>r.text()).then(t=>{{window.__same=t}});\
+             fetch('{b}/json-cors').then(r=>r.text()).then(t=>{{window.__cors=t}});\
+             </script></body></html>"
+        );
+        let served = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = served.clone();
+        let page_port = serve_conn(move |head, mut stream| {
+            let path = path_of(&head);
+            log.lock().unwrap().push(path.clone());
+            if path == "/json" {
+                respond(&mut stream, "application/json", "", b"{\"mine\": 1}");
+            } else {
+                respond(&mut stream, "text/html", "", page.as_bytes());
+            }
+        });
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
+        navigate(&handle, &format!("http://127.0.0.1:{page_port}/"));
+        eval_until(&handle, &rx, "window.__f1", "rejected:TypeError");
+        eval_until(&handle, &rx, "window.__f2", "resolved:opaque");
+        eval_until(&handle, &rx, "window.__same", "mine");
+        eval_until(&handle, &rx, "window.__cors", "shared");
+        eval_until(&handle, &rx, "window.__ok", "1");
+        eval_until(&handle, &rx, "document.images[2].naturalWidth", "1");
+        assert_eq!(eval(&handle, &rx, "document.images[0].naturalWidth"), "0", "the JSON image did not load");
+        assert_eq!(eval(&handle, &rx, "document.images[1].naturalWidth"), "0", "the HTML image did not load");
+        let process = lock(&t.host.procs).first().cloned().expect("a process");
+        assert!(lock(&process.refused).contains("opaque response"), "the browser logged the first block");
+    }
+
+    /// A tab the process hosts, for tests that drive the browser side directly.
+    fn rig_tab(process: &Process, tab: u64, epoch: u64, cfg: &ContentConfig, top: &str) -> (Arc<TabEntry>, Received) {
+        let (sink, rx) = sink();
+        let entry = Arc::new(TabEntry {
+            sink,
+            binding: None,
+            host: None,
+            loader: Mutex::new(cfg.loader.clone()),
+            next_download_id: cfg.next_download_id.clone(),
+            settings: Mutex::new(cfg.settings.clone()),
+            busy: Arc::new(AtomicU64::new(0)),
+            buffers: Mutex::new(Vec::new()),
+            videos: VideoStreams::default(),
+            crashed: AtomicBool::new(false),
+            nav: Mutex::default(),
+            top: Mutex::new(None),
+            blocked: Arc::new(AtomicU64::new(0)),
+            blocked_base: AtomicU64::new(0),
+            last_state: Mutex::new(PageState::default()),
+        });
+        entry.begin_navigation(&u(top));
+        assert!(process.add_tab(tab, epoch, entry.clone()));
+        (entry, rx)
+    }
+
+    #[test]
+    fn the_tracker_exception_and_the_blocked_counter_follow_the_browsers_tab() {
+        // The "tracker" host resolves to the local server (a test domain), so
+        // an exempt request really reaches it.
+        let _ = rabbithole_engine::net::transport::install_test_hosts(&["googlesyndication.com"]);
+        rabbithole_engine::net::blocker::wait_until_ready();
+        let port = serve_conn(|_head, mut stream| respond(&mut stream, "text/javascript", "", b"window.__ad = 1;"));
+        let page = format!("http://127.0.0.1:{port}/");
+        let tracker = format!("http://pagead2.googlesyndication.com:{port}/pagead/js/adsbygoogle.js");
+        let (mut cfg, _jar) = cfg_with_jar();
+        cfg.settings.block_trackers = true;
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (entry, states) = rig_tab(&process, 1, 1, &cfg, &page);
+        let (net, rpc) = renderer::connect_for_tests(end);
+        let tab_fetcher = renderer::tab_fetcher_for_tests(&net, &rpc, 1, 1);
+        let anonymous = renderer::browser_fetcher_for_tests(&net, &rpc);
+        let script = |initiator: &str| element_request(&tracker, Destination::Script, initiator, None);
+        let blocked = |r: Result<_, FetchError>| matches!(r, Err(FetchError::Blocked(_)));
+
+        // Blocked, counted for the tab and reported to the UI.
+        assert!(blocked(tab_fetcher.request(&script(&page)).map(|_| ())), "the tracker is blocked");
+        assert_eq!(entry.blocked_here(), 1);
+        let state = until(&states, 10, |m| matches!(m, FromContent::State(s) if s.blocked == 1));
+        assert!(state.is_some(), "the UI was told the count");
+        assert!(blocked(tab_fetcher.request(&script(&page)).map(|_| ())));
+        assert_eq!(entry.blocked_here(), 2);
+
+        // The exception for the tab's top-level site lets it through, uncounted.
+        lock(&entry.settings).adblock_allowed.insert(rabbithole_engine::net::site_of("127.0.0.1"));
+        let ok = tab_fetcher.request(&script(&page)).expect("an exempt site's tracker request runs");
+        assert_eq!(ok.body, b"window.__ad = 1;");
+        assert_eq!(entry.blocked_here(), 2);
+
+        // A request that names no tab the process has gets no exception.
+        assert!(blocked(anonymous.request(&script(&page)).map(|_| ())), "no tab, no exception");
+        // And the initiator the renderer claims never grants one: with the
+        // exception set for another site only, a claim of that site is ignored.
+        {
+            let mut s = lock(&entry.settings);
+            s.adblock_allowed.clear();
+            s.adblock_allowed.insert("example.test".into());
+        }
+        assert!(blocked(tab_fetcher.request(&script("http://example.test/")).map(|_| ())), "a claimed initiator does not decide");
+
+        // A new top-level navigation starts the count again; the UI sees it.
+        entry.begin_navigation(&u("http://127.0.0.1:1/other"));
+        assert_eq!(entry.blocked_here(), 0);
+        assert!(blocked(tab_fetcher.request(&script(&page)).map(|_| ())));
+        assert_eq!(entry.blocked_here(), 1);
+        // Global off: nothing is blocked.
+        lock(&entry.settings).block_trackers = false;
+        assert!(tab_fetcher.request(&script(&page)).is_ok());
+        assert_eq!(entry.blocked_here(), 1);
+    }
+
+    #[test]
+    fn a_renderers_state_carries_the_browsers_blocked_count_and_navigations_reset_it() {
+        // `FromTab` State from the renderer (always blocked: 0 there) reaches
+        // the UI with the browser's count.
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (entry, states) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        entry.blocked.store(5, Ordering::Relaxed);
+        let raw = Raw::new(end);
+        raw.send(&ToBrowser::FromTab { tab: 1, epoch: 1, msg: FromContent::State(PageState { editing: true, ..PageState::default() }) });
+        let got = until(&states, 10, |m| matches!(m, FromContent::State(_)));
+        let Some(FromContent::State(s)) = got else { panic!("a state") };
+        assert!(s.editing);
+        assert_eq!(s.blocked, 5);
+        entry.begin_navigation(&u("http://127.0.0.1:1/next"));
+        raw.send(&ToBrowser::FromTab { tab: 1, epoch: 1, msg: FromContent::State(PageState::default()) });
+        let Some(FromContent::State(s)) = until(&states, 10, |m| matches!(m, FromContent::State(_))) else { panic!("a state") };
+        assert_eq!(s.blocked, 0);
     }
 }

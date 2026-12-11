@@ -13,6 +13,7 @@ mod android_present;
 #[cfg(not(target_os = "android"))]
 mod appicon;
 pub mod bench;
+pub mod session;
 pub mod chrome;
 pub mod console;
 pub mod content;
@@ -157,6 +158,7 @@ pub const SESSION_SAVE_EVERY: Duration = Duration::from_secs(2);
 /// Run the GUI. `start_urls` empty → restore the last session (or open
 /// the home page).
 pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
+    eprintln!("rabbithole: renderer processes: {}", ipc::mode_description());
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "android")]
     {
@@ -207,7 +209,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     // (which can't update them).
     let lists_dir = if options.private { Profile::locate().dir } else { profile.dir.clone() };
     rabbithole_engine::net::blocker::configure_profile(&lists_dir);
-    // What renderer processes (RH_MULTIPROCESS=1) read from the profile.
+    // What renderer processes read from the profile.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ipc::host::configure(if options.private { None } else { Some(profile.dir.clone()) }, Some(lists_dir.clone()), options.private);
     let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone()));
@@ -1152,8 +1154,16 @@ impl App {
     }
 
     pub(crate) fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
+        if self.close_tab_keep_app(idx) {
+            self.shutdown(event_loop);
+        }
+    }
+
+    /// `close_tab` without the event loop: true when the last tab was closed
+    /// and the caller must shut the app down (`ui-session` has no event loop).
+    pub(crate) fn close_tab_keep_app(&mut self, idx: usize) -> bool {
         if idx >= self.tabs.len() {
-            return;
+            return false;
         }
         self.scrollbar_drag = None;
         // Dropping the tab's handle shuts its content thread down.
@@ -1161,13 +1171,13 @@ impl App {
         self.closed.push(ClosedTab { history: tab.history_strings(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
         self.session_dirty = true;
         if self.tabs.is_empty() {
-            self.shutdown(event_loop);
-            return;
+            return true;
         }
         let new_active = if idx < self.active || (idx == self.active && idx >= self.tabs.len()) { self.active.saturating_sub(1) } else { self.active };
         self.active = new_active.min(self.tabs.len() - 1);
         let a = self.active;
         self.activate_tab(a);
+        false
     }
 
     /// Ctrl+Shift+T: reopen the last closed tab with its history.
@@ -1448,6 +1458,7 @@ impl App {
         let tab = &mut self.tabs[idx];
         tab.generated_docs = 0;
         tab.redirect_swapped = false;
+        tab.nav_not_replayable = !matches!(req.method.as_str(), "GET" | "HEAD");
         tab.restore_scroll = None;
         tab.loading = Some(url.clone());
         tab.load_phase = None;
@@ -1814,12 +1825,16 @@ impl App {
         loader::spawn_resume(self.engine.loader.clone(), url, path, id, control, move |e| sink(0, 0, FromContent::Download(e)));
     }
 
-    /// Site processes: a document committed on a site other than the
-    /// renderer's (a redirect, a navigation the UI did not route). The
-    /// document is dropped with the renderer, and the committed URL is loaded
-    /// again with a GET in the right one, once per navigation. This costs a
-    /// second request until the network is brokered (docs/multiprocess.md).
-    /// True when the commit was swallowed.
+    /// Site processes, last resort: a document committed on a site other than
+    /// the renderer's. Server redirects of top-level navigations never get
+    /// here (the browser moves the tab before anything commits, see
+    /// `ipc::host::nav`); this catches what it cannot intercept (a navigation
+    /// answered by a service worker, a script navigating a named window the
+    /// UI did not route). The document is dropped with the renderer and the
+    /// committed URL is loaded again with a GET in the right one, once per
+    /// navigation: one extra request. A navigation that sent a POST is never
+    /// replayed (that would repeat it, as a GET): its page stays where it is
+    /// and the event is logged. True when the commit was swallowed.
     fn commit_needs_swap(&mut self, idx: usize, url: &Url, push_history: bool) -> bool {
         if !sites::active() {
             return false;
@@ -1833,6 +1848,12 @@ impl App {
             tab.redirect_swapped = false;
             return false;
         };
+        if tab.nav_not_replayable {
+            tab.redirect_swapped = false;
+            crash::event(format_args!("commit on another site tab={idx} {url} -> {key}: not replayed (POST)"));
+            eprintln!("rabbithole: {url} committed outside its site's renderer after a POST: shown in place, not repeated");
+            return false;
+        }
         tab.redirect_swapped = true;
         crash::event(format_args!("commit on another site tab={idx} {url} -> {key}"));
         eprintln!("rabbithole: {url} committed outside its site's renderer: moving to {key}");
@@ -2134,7 +2155,7 @@ impl App {
 
     // ------------------------------------------------------ content events
 
-    fn on_content(&mut self, event_loop: &ActiveEventLoop, tab_id: u64, epoch: u64, msg: FromContent) {
+    fn on_content(&mut self, event_loop: Option<&ActiveEventLoop>, tab_id: u64, epoch: u64, msg: FromContent) {
         // Reserved contexts may outlive their opener or its renderer epoch.
         if let FromContent::OpenContext(id) = msg { self.open_context_tab(id); return; }
         if let FromContent::FocusContext(id) = msg {
@@ -2143,7 +2164,12 @@ impl App {
             return;
         }
         if let FromContent::CloseContext(id) = msg {
-            if let Some(index) = self.context_tab(id) { self.close_tab(index, event_loop); }
+            if let Some(index) = self.context_tab(id) {
+                match event_loop {
+                    Some(event_loop) => self.close_tab(index, event_loop),
+                    None => { self.close_tab_keep_app(index); }
+                }
+            }
             return;
         }
         // Downloads outlive the tab that started them.
@@ -3155,7 +3181,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.toolbar_cache.invalidate();
         }
         match event {
-            UserEvent::Content { tab_id, epoch, msg } => self.on_content(event_loop, tab_id, epoch, msg),
+            UserEvent::Content { tab_id, epoch, msg } => self.on_content(Some(event_loop), tab_id, epoch, msg),
             UserEvent::Task(f) => f(self),
             UserEvent::Intent => {
                 #[cfg(target_os = "android")]

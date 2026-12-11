@@ -412,7 +412,7 @@ pub struct ContentHandle {
     /// When the thread started its current task (`now_ms`), 0 when idle.
     busy: Arc<AtomicU64>,
     window_context: Option<WindowBinding>,
-    /// The renderer process of this tab (`RH_MULTIPROCESS=1`).
+    /// The renderer process of this tab, when running out of process.
     renderer_pid: Option<u32>,
     /// The site key the tab was started with (`ContentConfig::site`).
     site: Option<String>,
@@ -444,8 +444,8 @@ pub(crate) fn spawn_worker_thread(
 }
 
 impl ContentHandle {
-    /// Start a content thread for a tab (or, with `RH_MULTIPROCESS=1`, a
-    /// renderer process that hosts it).
+    /// Start a content thread for a tab in the browser or a renderer process,
+    /// according to the renderer mode.
     pub fn spawn(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if super::ipc::host::enabled() {

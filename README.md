@@ -18,17 +18,14 @@ agents, and as an Android app.
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
 [Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Capture details](docs/wikipedia.capture.json)
 
-> **Security notice.** Everything runs in one process, with no sandbox and no
-> site isolation. The JavaScript and WebAssembly JITs generate native code in
-> that same process, so a bug in any engine is a bug with full user
-> privileges. Do not use RabbitHole for banking, email, password managers or
-> other sensitive accounts. Report security issues through
+> **Security notice.** The GUI on Linux and macOS uses renderer processes by
+> default, grouped by site, with an OS sandbox on supported targets. Windows,
+> Android and launches with `RH_MULTIPROCESS=0` run tabs on threads in the
+> browser process without a renderer sandbox. Cross-site iframes share the
+> parent renderer and the process limit can group different sites.
+> Do not use RabbitHole for banking, email, password managers or other
+> sensitive accounts. Report security issues through
 > [GitHub issues](https://github.com/i234dev/RabbitHoleBrowser/issues).
->
-> An experimental multiprocess mode (`RH_MULTIPROCESS=1`, Linux and macOS
-> only, off by default) runs pages in sandboxed renderer processes, one per
-> site. It is not the default and has known gaps; see
-> [docs/multiprocess.md](docs/multiprocess.md).
 
 ## Why this exists
 
@@ -111,12 +108,12 @@ A Cargo workspace; each stage is its own crate.
 | `app` | The `rabbithole` binary: GUI, CLI and MCP server |
 | `app-android` | Android activity and APK build |
 
-**Threads and processes today.** There is one process. The UI thread owns the
-window and the browser chrome and presents frames. Each tab's engine runs on
-its own content thread, which rasterizes frames taller than the viewport so
-that scrolling does not wait for page scripts. A panic on a content thread is
-reported as a crashed tab; this is not a security boundary. Workers run on
-their own threads.
+The UI thread owns the window and browser chrome and presents frames. Each
+tab runs its engine on a content thread, either in the browser or in a
+renderer process. The engine rasterizes frames taller than the viewport so
+scrolling can use an existing frame while page scripts run. A renderer
+process failure affects the tabs it hosts. The start-up log and
+`about:version` show the selected renderer mode.
 
 ## Deliberate trade-offs of this phase
 
@@ -124,9 +121,6 @@ their own threads.
   pixel-exact against WPT reftests. GPU compositing (textured layers through
   OpenGL/GLES, with the software rasterizer kept for page pixels) is the next
   phase.
-- **Single process.** It is simpler to build and to measure. Multiprocess
-  operation with sandboxing is a later phase and the main blocker for
-  sensitive use.
 - **Baseline JITs only, no optimizing tier.** The JavaScript JIT targets x86-64
   and AArch64, the WebAssembly compiler x86-64. Correctness comes first; an
   optimizing tier follows the security work, because every new tier is also new
@@ -143,7 +137,7 @@ their own threads.
 | 1. Engines and web compatibility | HTML, CSS, layout, JS, Wasm, web APIs | Mostly done | Conformance suites at the levels below and the smoke-site list usable; remaining work is long-tail |
 | 2. Usability | Android app and mobile UI, memory use, media, optional ad blocking | In progress for 0.2.65 | Daily browsing of the smoke sites on both test phones without crashes or memory kills |
 | 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
-| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Experimental on Linux and macOS, off by default (`RH_MULTIPROCESS=1`); Windows and Android not started | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
+| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | On by default on Linux and macOS (`RH_MULTIPROCESS=0` selects thread mode); Windows and Android use threads | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
 | 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Not started | Measured Speedometer speedups over the baseline JIT, plus hardening |
 | 6. Embeddable engine | Public API of the engine | Not started | A stable Rust API to embed the engine in other applications |
 
@@ -176,8 +170,10 @@ committed records.
 
 ## Known limitations
 
-- No process isolation, sandbox or site isolation by default (see the security
-  notice; `RH_MULTIPROCESS=1` is experimental).
+- Cross-site iframes stay in their parent renderer. Embedded sign-in and
+  widgets that depend on third-party cookies or storage may fail. Some
+  popups and navigations switch renderers only after their first commit.
+  See [multiprocess limitations](docs/multiprocess.md#process-model-implemented-now-and-planned).
 - WebGL1 and WebGL2 are experimental software implementations: no
   multisampling (`antialias` is always false), no compressed textures, no
   WebGPU, and Three.js compatibility is not established. See

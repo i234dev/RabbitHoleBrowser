@@ -2,9 +2,10 @@
 //! docs/multiprocess.md, "Frames and shared memory" and "Audio").
 //!
 //! Video: a renderer sends decoded pictures as RGBA in shared buffers
-//! (`ToBrowser::VideoPicture`); each stream keeps the latest one, mapped
-//! read-only, for the UI to composite, and gives a buffer back
-//! (`ToRenderer::VideoRelease`) when its picture is no longer shown.
+//! (`ToBrowser::VideoPicture`) that the browser created for it
+//! (`ToBrowser::AllocBuffer`, see [`VideoRx::grant`]); each stream keeps the
+//! latest picture, mapped read-only, for the UI to composite, and gives a
+//! buffer back (`ToRenderer::VideoRelease`) when its picture is no longer shown.
 //!
 //! Audio: a renderer sends PCM (`ToBrowser::AudioData`) for a stream the
 //! browser opened on a real output device. A thread per stream feeds the
@@ -29,6 +30,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 const MAX_VIDEO_STREAMS: usize = 4;
 /// Mapped picture buffers kept per stream (a renderer uses at most three).
 const MAX_VIDEO_MAPPED: usize = 6;
+/// Picture buffer ids are unique across the browser.
+static NEXT_VIDEO_BUFFER: AtomicU32 = AtomicU32::new(1);
 /// Bytes of mapped video pictures per renderer process.
 pub(super) const MAX_VIDEO_PROCESS_BYTES: usize = 384 * 1024 * 1024;
 
@@ -82,6 +85,14 @@ impl VideoStreams {
         lock(&self.0).iter().map(|(_, rx)| rx.received.load(Ordering::Relaxed)).sum()
     }
 
+    /// The renderer freed `buffer` of `stream`.
+    pub fn free(&self, stream: u32, buffer: u32) {
+        let rx = lock(&self.0).iter().find(|(id, _)| *id == stream).map(|(_, rx)| rx.clone());
+        if let Some(rx) = rx {
+            lock(&rx.buffers).retain(|(id, _)| *id != buffer);
+        }
+    }
+
     pub fn get_or_create(&self, stream: u32) -> Arc<VideoRx> {
         let mut streams = lock(&self.0);
         if let Some(at) = streams.iter().position(|(id, _)| *id == stream) {
@@ -99,34 +110,41 @@ impl VideoStreams {
 }
 
 impl VideoRx {
-    /// A picture arrived in `buffer` (`len` bytes, a descriptor attached the
-    /// first time). Err: a protocol violation. Ok(true): the UI must redraw.
-    pub fn receive(&self, process_bytes: &Arc<AtomicUsize>, fd: Option<OwnedFd>, buffer: u32, len: usize, size: (u32, u32), release: Arc<dyn Fn() + Send + Sync>) -> Result<bool, ()> {
-        let mapped = match fd {
-            Some(fd) => {
-                if process_bytes.load(Ordering::Relaxed).saturating_add(len) > MAX_VIDEO_PROCESS_BYTES {
-                    return Err(());
-                }
-                let buf = SharedBuffer::map_readonly(fd, len).map_err(|_| ())?;
-                process_bytes.fetch_add(buf.len(), Ordering::Relaxed);
-                let mapped = Arc::new(Mapped { buf, counter: process_bytes.clone() });
-                let mut buffers = lock(&self.buffers);
-                buffers.retain(|(id, _)| *id != buffer);
-                buffers.push((buffer, mapped.clone()));
-                if buffers.len() > MAX_VIDEO_MAPPED {
-                    buffers.remove(0);
-                }
-                mapped
-            }
-            None => {
-                let buffers = lock(&self.buffers);
-                // Unknown buffer: nothing to show, nothing to release.
-                let Some((_, mapped)) = buffers.iter().find(|(id, _)| *id == buffer) else { return Ok(false) };
-                mapped.clone()
-            }
+    /// Create a picture buffer of `len` bytes for this stream (the browser
+    /// sizes and seals it, keeps a read-only mapping that counts against
+    /// `process_bytes`) and return its id and the descriptor for the renderer.
+    /// Err: a protocol violation (a size no picture has, or more buffers than
+    /// a renderer uses). Ok(None): refused, the process holds too much.
+    pub fn grant(&self, process_bytes: &Arc<AtomicUsize>, len: usize) -> Result<Option<(u32, OwnedFd)>, ()> {
+        if len == 0 || len % 4 != 0 || len > super::codec::MAX_VIDEO_BYTES {
+            return Err(());
+        }
+        let mut buffers = lock(&self.buffers);
+        if buffers.len() >= MAX_VIDEO_MAPPED {
+            return Err(());
+        }
+        if process_bytes.load(Ordering::Relaxed).saturating_add(len) > MAX_VIDEO_PROCESS_BYTES {
+            return Ok(None);
+        }
+        let Ok(buf) = SharedBuffer::create_for_peer(len) else { return Ok(None) };
+        let Ok(fd) = buf.fd().try_clone_to_owned() else { return Ok(None) };
+        process_bytes.fetch_add(buf.len(), Ordering::Relaxed);
+        let id = NEXT_VIDEO_BUFFER.fetch_add(1, Ordering::Relaxed).max(1);
+        buffers.push((id, Arc::new(Mapped { buf, counter: process_bytes.clone() })));
+        Ok(Some((id, fd)))
+    }
+
+    /// A picture arrived in `buffer` (`len` bytes announced). Err: a protocol
+    /// violation (a buffer this stream was not granted, or a length beyond it).
+    /// Ok(true): the UI must redraw.
+    pub fn receive(&self, buffer: u32, len: usize, size: (u32, u32), release: Arc<dyn Fn() + Send + Sync>) -> Result<bool, ()> {
+        let mapped = {
+            let buffers = lock(&self.buffers);
+            let Some((_, mapped)) = buffers.iter().find(|(id, _)| *id == buffer) else { return Err(()) };
+            mapped.clone()
         };
-        // The announced length is what was mapped, which holds the picture.
-        if mapped.buf.len() < (size.0 as usize) * (size.1 as usize) * 4 {
+        // The picture has to lie inside what the browser created.
+        if len > mapped.buf.len() || mapped.buf.len() < (size.0 as usize) * (size.1 as usize) * 4 {
             return Err(());
         }
         let lease: Arc<dyn PictureSource> = Arc::new(Lease { mapped, release });

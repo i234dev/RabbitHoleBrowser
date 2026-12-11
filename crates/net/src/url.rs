@@ -1598,19 +1598,13 @@ impl fmt::Display for Url {
     }
 }
 
-/// Registrable domain (an approximation of eTLD+1 without the full
-/// public suffix list): `www.bbc.co.uk` -> `bbc.co.uk`.
+/// Registrable domain (eTLD+1) from the embedded Public Suffix List
+/// ([`crate::psl`]): `www.bbc.co.uk` -> `bbc.co.uk`, `a.b.github.io` ->
+/// `b.github.io`. The host is lower-cased and its trailing dot dropped. A
+/// host with no registrable domain (a public suffix itself, a single label,
+/// an IP address, `localhost`) is returned as it is.
 pub fn site_of(host: &str) -> String {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() <= 2 || host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
-        return host;
-    }
-    let n = labels.len();
-    // Two-part public suffixes like co.uk, com.es, com.au.
-    let second = labels[n - 2];
-    let take = if matches!(second, "co" | "com" | "org" | "net" | "gov" | "edu" | "ac" | "gob" | "nom") && labels[n - 1].len() == 2 { 3 } else { 2 };
-    labels[n - take.min(n)..].join(".")
+    crate::psl::registrable_domain(host).unwrap_or_else(|| host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase())
 }
 
 /// The key a document is assigned to for site isolation: `scheme://site`
@@ -1619,8 +1613,8 @@ pub fn site_of(host: &str) -> String {
 /// (`about:`, `data:`, `javascript:`, `blob:`, unknown schemes, hostless
 /// URLs). The caller decides what `opaque:` means: `about:blank` popups stay
 /// with their opener, other opaque documents get a process of their own.
-/// The site part is [`site_of`], an approximation of eTLD+1 without the
-/// public suffix list, so unusual suffixes may merge or split sites.
+/// The site part is [`site_of`], the registrable domain by the Public
+/// Suffix List (ICANN and private sections).
 pub fn site_key(url: &Url) -> String {
     match url.scheme.as_str() {
         "http" | "https" if url.has_host && !url.host.trim_end_matches('.').is_empty() => format!("{}://{}", url.scheme, site_of(&url.host)),
@@ -1643,6 +1637,9 @@ mod tests {
         assert_eq!(k("http://example.test:8080/"), "http://example.test");
         assert_eq!(k("https://www.example.co.uk/"), "https://example.co.uk");
         assert_ne!(k("https://a.co.uk/"), k("https://b.co.uk/"));
+        assert_eq!(k("https://a.b.github.io/"), "https://b.github.io");
+        assert_ne!(k("https://x.github.io/"), k("https://y.github.io/"));
+        assert_eq!(k("https://co.uk/"), "https://co.uk");
         assert_eq!(k("http://127.0.0.1:3000/"), "http://127.0.0.1");
         assert_ne!(k("http://127.0.0.1/"), k("http://127.0.0.2/"));
         assert_eq!(k("http://[::1]:80/"), "http://[::1]");
@@ -1657,6 +1654,24 @@ mod tests {
         assert_eq!(k("HTTPS://WWW.EXAMPLE.TEST/"), "https://example.test");
         assert_eq!(k("https://www.example.test./"), "https://example.test");
         assert_eq!(site_key(&Url::default()), "opaque:");
+    }
+
+    #[test]
+    fn site_of_cases() {
+        assert_eq!(site_of("www.bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(site_of("WWW.Example.COM."), "example.com");
+        assert_eq!(site_of("a.b.github.io"), "b.github.io");
+        assert_eq!(site_of("github.io"), "github.io");
+        assert_eq!(site_of("co.uk"), "co.uk");
+        assert_eq!(site_of("com"), "com");
+        assert_eq!(site_of("intranet"), "intranet");
+        assert_eq!(site_of("a.b.ck"), "a.b.ck");
+        assert_eq!(site_of("b.ck"), "b.ck");
+        assert_eq!(site_of("x.www.ck"), "www.ck");
+        assert_eq!(site_of("127.0.0.1"), "127.0.0.1");
+        assert_eq!(site_of("[::1]"), "[::1]");
+        assert_eq!(site_of("localhost"), "localhost");
+        assert_eq!(site_of("a.b.localhost"), "b.localhost");
     }
 
     #[test]

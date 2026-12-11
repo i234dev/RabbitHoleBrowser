@@ -33,7 +33,7 @@ use rabbithole_engine::{Loader, LocalStorage, StorageBroker};
 use super::child::channel_from_inherited_fd;
 use super::codec::{encode_frame, video_size_ok, VideoInfo};
 use super::policy;
-use super::protocol::{AudioFormat, NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, AUDIO_CHUNK_SAMPLES, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK};
+use super::protocol::{AudioFormat, FontFace, NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, AUDIO_CHUNK_SAMPLES, BUFFER_FRAME, BUFFER_VIDEO, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK};
 use super::shm::SharedBuffer;
 use super::transport::Channel;
 use super::wire::{from_bytes, to_bytes, Encode, Writer};
@@ -100,6 +100,213 @@ impl Rpc {
     }
 }
 
+// ----------------------------------------------- descriptors from the browser
+
+/// Requests whose answer carries a descriptor: shared buffers the browser
+/// creates for this renderer (`AllocBuffer`) and font files (`FontOpen`). The
+/// caller blocks; the reader thread hands the answer over without blocking.
+struct FdLink {
+    out: Out,
+    next: AtomicU64,
+    waiting: Mutex<HashMap<u64, FdWaiter>>,
+}
+
+struct FdWaiter {
+    tx: SyncSender<Option<(u32, OwnedFd)>>,
+    /// The caller gave up. A late grant of a buffer is given back; `(tab,
+    /// epoch, kind, stream)` says which.
+    abandoned: bool,
+    free: Option<(u64, u64, u8, u32)>,
+}
+
+/// How long a buffer or font request waits for the browser.
+const FD_TIMEOUT: Duration = Duration::from_secs(5);
+
+static FD_LINK: OnceLock<Arc<FdLink>> = OnceLock::new();
+
+impl FdLink {
+    /// Send the request `make(id)` and wait for the answer: the id and the
+    /// descriptor, or None when refused or not answered in time.
+    /// `free` names the buffer scope of an `AllocBuffer`, for a late grant.
+    fn request(&self, free: Option<(u64, u64, u8, u32)>, make: impl FnOnce(u64) -> ToBrowser) -> Option<(u32, OwnedFd)> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = sync_channel(1);
+        lock(&self.waiting).insert(id, FdWaiter { tx, abandoned: false, free });
+        self.out.send(&make(id));
+        match rx.recv_timeout(FD_TIMEOUT) {
+            Ok(answer) => answer,
+            Err(_) => {
+                if let Some(w) = lock(&self.waiting).get_mut(&id) {
+                    w.abandoned = true;
+                }
+                None
+            }
+        }
+    }
+
+    /// The browser's answer (`fd` is None when refused).
+    fn granted(&self, id: u64, buffer: u32, fd: Option<OwnedFd>) {
+        let Some(waiter) = lock(&self.waiting).remove(&id) else { return };
+        let answer = fd.map(|fd| (buffer, fd));
+        if waiter.abandoned {
+            self.give_back(waiter.free, answer.as_ref().map(|a| a.0));
+            return;
+        }
+        if let Err(e) = waiter.tx.try_send(answer) {
+            // The caller timed out in the meantime.
+            let answer = match e {
+                std::sync::mpsc::TrySendError::Full(a) | std::sync::mpsc::TrySendError::Disconnected(a) => a,
+            };
+            self.give_back(waiter.free, answer.as_ref().map(|a| a.0));
+        }
+    }
+
+    fn give_back(&self, free: Option<(u64, u64, u8, u32)>, buffer: Option<u32>) {
+        if let (Some((tab, epoch, kind, stream)), Some(buffer)) = (free, buffer) {
+            self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind, stream, buffer });
+        }
+    }
+
+    /// Ask for a shared buffer of `len` bytes and map it read-write.
+    fn alloc(&self, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> Option<(u32, SharedBuffer)> {
+        let (buffer, fd) = self.request(Some((tab, epoch, kind, stream)), |id| ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len: len as u64 })?;
+        match SharedBuffer::map_readwrite(fd, len) {
+            Ok(buf) => Some((buffer, buf)),
+            Err(_) => {
+                self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind, stream, buffer });
+                None
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- fonts
+
+/// Font files this renderer keeps open at most; the least recently used is
+/// closed above it and reopened (asked from the browser again) on demand.
+const MAX_OPEN_FONT_FILES: usize = 64;
+/// Most faces accepted in a font catalog.
+const MAX_CATALOG_FACES: usize = 1 << 17;
+/// Prefix of the opaque path the catalog gives a face: the index of its file.
+const FONT_FILE_PREFIX: &str = "rh-font-file:";
+
+/// Font files by catalog index, opened through the browser.
+struct FontFiles {
+    link: Arc<FdLink>,
+    open: Mutex<VecDeque<(u32, Arc<std::fs::File>)>>,
+}
+
+/// Font files requested from the browser, and the most ever open at once
+/// (diagnostics of the tests).
+#[cfg(test)]
+static FONT_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static FONT_MAX_OPEN: AtomicUsize = AtomicUsize::new(0);
+
+impl FontFiles {
+    fn open(&self, path: &std::path::Path) -> Option<Arc<std::fs::File>> {
+        let file: u32 = path.to_str()?.strip_prefix(FONT_FILE_PREFIX)?.parse().ok()?;
+        {
+            let mut open = lock(&self.open);
+            if let Some(at) = open.iter().position(|(f, _)| *f == file) {
+                let item = open.remove(at)?;
+                open.push_back(item.clone());
+                return Some(item.1);
+            }
+        }
+        #[cfg(test)]
+        FONT_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        let (_, fd) = self.link.request(None, |id| ToBrowser::FontOpen { id, file })?;
+        let file_handle = Arc::new(std::fs::File::from(fd));
+        let mut open = lock(&self.open);
+        open.push_back((file, file_handle.clone()));
+        while open.len() > MAX_OPEN_FONT_FILES {
+            open.pop_front();
+        }
+        #[cfg(test)]
+        FONT_MAX_OPEN.fetch_max(open.len(), Ordering::Relaxed);
+        Some(file_handle)
+    }
+}
+
+/// Install the browser's catalog: faces name their file by index only, and
+/// the data comes through descriptors the browser opens on request.
+fn install_font_catalog(faces: Vec<FontFace>) {
+    let Some(link) = FD_LINK.get().cloned() else { return };
+    let faces = faces
+        .into_iter()
+        .take(MAX_CATALOG_FACES)
+        .map(|f| rabbithole_engine::gfx::font_ext::sysfonts::SystemFace {
+            path: std::path::PathBuf::from(format!("{FONT_FILE_PREFIX}{}", f.file)),
+            index: f.index,
+            family: f.family,
+            full_name: f.full_name,
+            weight: f.weight,
+            italic: f.italic,
+        })
+        .collect();
+    let files = FontFiles { link, open: Mutex::new(VecDeque::new()) };
+    rabbithole_engine::gfx::install_system_font_catalog(faces, Box::new(move |path| files.open(path)));
+    #[cfg(test)]
+    font_check(&link_out());
+}
+
+#[cfg(test)]
+fn link_out() -> Out {
+    FD_LINK.get().expect("link").out.clone()
+}
+
+/// Load a face of up to 150 distinct families of the (installed or scanned)
+/// catalog with a font context of its own, as a tab's thread does: how many
+/// were tried and the names of those that did not load.
+#[cfg(test)]
+pub(super) fn load_families() -> (usize, Vec<String>) {
+    use rabbithole_engine::gfx::{Family, FontContext};
+    let ctx = FontContext::new();
+    ctx.load_system_fonts();
+    let faces = rabbithole_engine::gfx::font_ext::sysfonts::scan_system_fonts();
+    let mut names: HashMap<String, Vec<String>> = HashMap::new();
+    for f in &faces {
+        names.entry(f.family.clone()).or_default().push(f.full_name.clone());
+    }
+    let mut families: Vec<&String> = names.keys().collect();
+    families.sort();
+    let mut failed = Vec::new();
+    let mut tried = 0;
+    for family in families.into_iter().take(150) {
+        tried += 1;
+        let id = ctx.select_family(&[family.clone()], Family::Sans, 400, false);
+        let name = ctx.face_name(id);
+        if !(ctx.is_face_available(id) && names[family].contains(&name) && ctx.measure(id, 16.0, "Hamburgefonts") > 0.0) {
+            failed.push(family.clone());
+        }
+    }
+    (tried, failed)
+}
+
+/// `RH_RENDERER_FONTTEST=1`: [`load_families`] on a thread of its own, reported
+/// as `fonts_tried`, `fonts_failed` (a count), `fonts_failed_names`,
+/// `font_requests` (files asked from the browser) and `font_max_open`.
+#[cfg(test)]
+fn font_check(out: &Out) {
+    if std::env::var("RH_RENDERER_FONTTEST").as_deref() != Ok("1") {
+        return;
+    }
+    let out = out.clone();
+    std::thread::spawn(move || {
+        let (tried, failed) = load_families();
+        out.send(&ToBrowser::TestReport {
+            lines: vec![
+                format!("fonts_tried={tried}"),
+                format!("fonts_failed={}", failed.len()),
+                format!("fonts_failed_names={}", failed.join("|")),
+                format!("font_requests={}", FONT_REQUESTS.load(Ordering::Relaxed)),
+                format!("font_max_open={}", FONT_MAX_OPEN.load(Ordering::Relaxed)),
+            ],
+        });
+    });
+}
+
 /// `document.cookie` lives in the browser. Request cookies never reach the
 /// renderer: the network broker attaches and stores them in the browser, so
 /// the request-header and response calls do nothing here (the browser would
@@ -126,7 +333,7 @@ impl CookieBroker for RemoteCookieBroker {
 fn use_browser(fetcher: &mut rabbithole_engine::net::Fetcher, net: &Arc<Net>, rpc: &Arc<Rpc>) {
     fetcher.cookies = None;
     fetcher.cookie_broker = Some(Arc::new(RemoteCookieBroker(rpc.clone())));
-    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: net.clone(), rpc: rpc.clone() }));
+    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: net.clone(), rpc: rpc.clone(), tab: None }));
 }
 
 /// `localStorage` and IndexedDB live in the browser, per origin. Writes of
@@ -308,6 +515,9 @@ impl Net {
 struct RemoteNetworkBroker {
     net: Arc<Net>,
     rpc: Arc<Rpc>,
+    /// The tab this broker serves (a tab's loader has its own): its
+    /// top-level navigation is sent as `NetStartNav`.
+    tab: Option<(u64, u64)>,
 }
 
 impl NetworkBroker for RemoteNetworkBroker {
@@ -318,7 +528,19 @@ impl NetworkBroker for RemoteNetworkBroker {
         let id = self.net.next_id();
         let stream = Arc::new(Stream { state: Mutex::new(StreamState::default()), cv: Condvar::new(), check: redirect_check.cloned() });
         lock(&self.net.streams).insert(id, stream.clone());
-        self.net.out.send(&ToBrowser::NetStart { id, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() });
+        // Only the top-level navigation of a tab (set by the load thread for
+        // its first request) is a candidate to move or to become a download.
+        let top_level = crate::gui::loader::take_top_level_navigation() && req.dest == rabbithole_engine::net::Destination::Document;
+        match self.tab.filter(|_| top_level) {
+            Some((tab, epoch)) => self.net.out.send(&ToBrowser::NetStartNav { id, tab, epoch, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() }),
+            None => {
+                // Which tab the request belongs to (tracker exception, blocked count).
+                if let Some((tab, epoch)) = self.tab {
+                    self.net.out.send(&ToBrowser::NetTab { id, tab, epoch });
+                }
+                self.net.out.send(&ToBrowser::NetStart { id, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() })
+            }
+        }
         let head = {
             let deadline = std::time::Instant::now() + HEAD_TIMEOUT;
             let mut state = lock(&stream.state);
@@ -361,6 +583,7 @@ impl NetworkBroker for RemoteNetworkBroker {
             content_length: head.content_length,
             kind: head.kind,
             url_list: head.url_list,
+            raw_head: None,
             body: Box::new(RemoteBody { net: self.net.clone(), id, stream, current: Vec::new(), pos: 0, unacked: 0 }),
             abort,
         })
@@ -377,6 +600,9 @@ impl NetworkBroker for RemoteNetworkBroker {
         let id = self.net.next_id();
         let socket = Arc::new(Socket { state: Mutex::new(SocketState::default()), cv: Condvar::new() });
         lock(&self.net.sockets).insert(id, socket.clone());
+        if let Some((tab, epoch)) = self.tab {
+            self.net.out.send(&ToBrowser::NetTab { id, tab, epoch });
+        }
         self.net.out.send(&ToBrowser::WsConnect { id, url: url.clone(), protocols: protocols.to_vec(), initiator: initiator.cloned() });
         let opened = {
             let deadline = std::time::Instant::now() + WS_OPEN_TIMEOUT;
@@ -624,15 +850,12 @@ struct Slot {
     buf: SharedBuffer,
     /// The browser still shows a frame backed by it.
     busy: bool,
-    /// The descriptor went to the browser.
-    sent: bool,
 }
 
-/// The shared buffers of one tab.
+/// The shared buffers of one tab (created by the browser, mapped here).
 #[derive(Default)]
 struct Pool {
     slots: Vec<Slot>,
-    next_id: u32,
 }
 
 /// A buffer is reused for frames of about its size.
@@ -641,36 +864,33 @@ fn fits(len: usize, need: usize) -> bool {
 }
 
 impl Pool {
-    /// Copy `pixels` into a free buffer and mark it busy. Returns the buffer
-    /// id, its length and the descriptor to send the first time.
-    fn put(&mut self, pixels: &[u32]) -> Option<(u32, usize, Option<OwnedFd>)> {
+    /// Free buffers of another size are dropped (their ids are returned: the
+    /// browser frees them too); busy ones go when released.
+    fn trim(&mut self, bytes: usize) -> Vec<u32> {
+        let gone = self.slots.iter().filter(|s| !s.busy && !fits(s.buf.len(), bytes)).map(|s| s.id).collect();
+        self.slots.retain(|s| s.busy || fits(s.buf.len(), bytes));
+        gone
+    }
+
+    fn has_room(&self) -> bool {
+        self.slots.len() < MAX_BUFFERS
+    }
+
+    fn add(&mut self, id: u32, buf: SharedBuffer) {
+        self.slots.push(Slot { id, buf, busy: false });
+    }
+
+    /// Copy `pixels` into a free buffer of fitting size and mark it busy.
+    /// Returns the buffer id and its length; None when no buffer is free.
+    fn put(&mut self, pixels: &[u32]) -> Option<(u32, usize)> {
         let bytes = pixels.len().checked_mul(4)?;
         if bytes == 0 {
             return None;
         }
-        // Free buffers of another size are replaced; busy ones go when released.
-        self.slots.retain(|s| s.busy || fits(s.buf.len(), bytes));
-        let index = match self.slots.iter().position(|s| !s.busy) {
-            Some(i) => i,
-            None if self.slots.len() < MAX_BUFFERS => {
-                let buf = SharedBuffer::create(bytes).ok()?;
-                self.next_id = self.next_id.wrapping_add(1);
-                self.slots.push(Slot { id: self.next_id, buf, busy: false, sent: false });
-                self.slots.len() - 1
-            }
-            None => return None,
-        };
-        let slot = &mut self.slots[index];
+        let slot = self.slots.iter_mut().find(|s| !s.busy && fits(s.buf.len(), bytes))?;
         slot.buf.as_mut_slice_u32()[..pixels.len()].copy_from_slice(pixels);
         slot.busy = true;
-        let fd = if slot.sent {
-            None
-        } else {
-            let fd = slot.buf.fd().try_clone_to_owned().ok()?;
-            slot.sent = true;
-            Some(fd)
-        };
-        Some((slot.id, slot.buf.len(), fd))
+        Some((slot.id, slot.buf.len()))
     }
 
     fn release(&mut self, id: u32) {
@@ -678,6 +898,38 @@ impl Pool {
             slot.busy = false;
         }
     }
+}
+
+/// Put `pixels` into a shared buffer of the tab: a free one, else a new one
+/// the browser creates (one round trip; the pool keeps it for the next
+/// frames). None: paint inline (no buffer free, the browser refused, or it
+/// did not answer).
+fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> Option<(u32, usize)> {
+    let bytes = pixels.len().checked_mul(4).filter(|b| *b > 0)?;
+    {
+        let mut pool = lock(&ctx.pool);
+        for id in pool.trim(bytes) {
+            out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer: id });
+        }
+        if let Some(placed) = pool.put(pixels) {
+            return Some(placed);
+        }
+        if !pool.has_room() {
+            return None;
+        }
+    }
+    // The pool is not locked while we wait: the reader thread releases into it.
+    let link = FD_LINK.get()?;
+    let (id, buf) = link.alloc(tab, epoch, BUFFER_FRAME, 0, bytes)?;
+    #[cfg(test)]
+    attack::on_granted(out, tab, epoch, id, &buf);
+    let mut pool = lock(&ctx.pool);
+    if !pool.has_room() {
+        out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer: id });
+        return None;
+    }
+    pool.add(id, buf);
+    pool.put(pixels)
 }
 
 // ------------------------------------------------------------------- video
@@ -693,8 +945,6 @@ struct VideoSlot {
     buf: SharedBuffer,
     /// The browser still shows (or maps) the picture in it.
     busy: bool,
-    /// The descriptor went to the browser.
-    sent: bool,
 }
 
 impl Drop for VideoSlot {
@@ -710,7 +960,6 @@ struct VideoStream {
     /// The stream number the browser knows the layer's player by.
     stream: u32,
     slots: Vec<VideoSlot>,
-    next_id: u32,
     /// The decoder's serial of the last picture sent.
     sent_serial: Option<u64>,
     seq: u64,
@@ -747,14 +996,20 @@ impl VideoState {
         let (plane, reader) = (plane.clone(), reader.clone());
         let mut st = lock(&self.inner);
         let same = st.layer.as_ref().and_then(|l| l.local_parts()).is_some_and(|(_, _, r)| r.same_player(&reader));
+        let mut dropped = Vec::new();
         if !same {
+            // The old stream's buffers go; the browser frees them too.
+            let old = st.stream;
+            dropped = st.slots.drain(..).map(|s| (old, s.id)).collect::<Vec<_>>();
             st.stream = st.stream.wrapping_add(1).max(1);
             st.sent_serial = None;
-            st.slots.clear();
         }
         let stream = st.stream;
         st.layer = Some(layer);
         drop(st);
+        for (old, buffer) in dropped {
+            out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_VIDEO, stream: old, buffer });
+        }
         if let Some(rx) = lock(&self.pump).take() {
             let weak = Arc::downgrade(self);
             let out = out.clone();
@@ -801,42 +1056,41 @@ impl VideoState {
         if st.sent_serial == Some(serial) {
             return;
         }
-        // Free buffers of another size go; a busy buffer is not touched.
-        st.slots.retain(|s| s.busy || s.buf.len() == bytes);
-        let index = match st.slots.iter().position(|s| !s.busy && s.buf.len() == bytes) {
-            Some(i) => i,
-            None if st.slots.len() < MAX_VIDEO_BUFFERS && VIDEO_BYTES.load(Ordering::Relaxed) + bytes <= VIDEO_BUDGET => {
-                let Ok(buf) = SharedBuffer::create(bytes) else { return };
-                VIDEO_BYTES.fetch_add(bytes, Ordering::Relaxed);
-                st.next_id = st.next_id.wrapping_add(1);
-                let id = st.next_id;
-                st.slots.push(VideoSlot { id, buf, busy: false, sent: false });
-                st.slots.len() - 1
-            }
-            // Every buffer is on screen: skip this picture; the release of one nudges the pump.
-            None => return,
-        };
-        let started = std::time::Instant::now();
         let stream = st.stream;
+        // Free buffers of another size go (the browser frees them too); a busy buffer is not touched.
+        let gone: Vec<u32> = st.slots.iter().filter(|s| !s.busy && s.buf.len() != bytes).map(|s| s.id).collect();
+        st.slots.retain(|s| s.busy || s.buf.len() == bytes);
+        for buffer in gone {
+            out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_VIDEO, stream, buffer });
+        }
+        let mut index = st.slots.iter().position(|s| !s.busy && s.buf.len() == bytes);
+        if index.is_none() {
+            if st.slots.len() >= MAX_VIDEO_BUFFERS || VIDEO_BYTES.load(Ordering::Relaxed) + bytes > VIDEO_BUDGET {
+                // Every buffer is on screen: skip this picture; the release of one nudges the pump.
+                return;
+            }
+            drop(st);
+            // A new buffer is one round trip to the browser, outside the lock.
+            let Some(link) = FD_LINK.get() else { return };
+            let Some((id, buf)) = link.alloc(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
+            st = lock(&self.inner);
+            if st.stream != stream || st.slots.len() >= MAX_VIDEO_BUFFERS || st.sent_serial == Some(serial) {
+                // The stream changed meanwhile (its buffers went with it), or there is no room.
+                drop(st);
+                out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_VIDEO, stream, buffer: id });
+                return;
+            }
+            VIDEO_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            st.slots.push(VideoSlot { id, buf, busy: false });
+            index = Some(st.slots.len() - 1);
+        }
+        let Some(index) = index else { return };
+        let started = std::time::Instant::now();
         let slot = &mut st.slots[index];
         slot.buf.as_mut_bytes()[..bytes].copy_from_slice(&pic.rgba);
         let copy = started.elapsed();
         slot.busy = true;
         let (id, len) = (slot.id, slot.buf.len());
-        let fd = if slot.sent {
-            None
-        } else {
-            match slot.buf.fd().try_clone_to_owned() {
-                Ok(fd) => {
-                    slot.sent = true;
-                    Some(fd)
-                }
-                Err(_) => {
-                    slot.busy = false;
-                    return;
-                }
-            }
-        };
         st.sent_serial = Some(serial);
         st.seq += 1;
         let seq = st.seq;
@@ -846,8 +1100,7 @@ impl VideoState {
             eprintln!("rh_video ipc pictures={} copy_avg_us={:.0} size={}x{}", st.copies, st.copy_ns as f64 / st.copies as f64 / 1000.0, pic.width, pic.height);
         }
         drop(st);
-        let msg = ToBrowser::VideoPicture { tab, epoch, stream, buffer: id, buffer_len: len as u64, width: pic.width, height: pic.height, seq };
-        let _ = out.0.send(Outbound { payload: to_bytes(&msg), fd });
+        out.send(&ToBrowser::VideoPicture { tab, epoch, stream, buffer: id, buffer_len: len as u64, width: pic.width, height: pic.height, seq });
     }
 }
 
@@ -1034,6 +1287,8 @@ impl Proc {
             next_download_id: Arc::new(AtomicU64::new(1)),
         };
         let _ = self.base.set(base);
+        // Shared buffers and font files come from the browser as descriptors.
+        let _ = FD_LINK.set(Arc::new(FdLink { out: self.out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) }));
         // The audio device is the browser's: the mixer of this process sends
         // its PCM there (a sandboxed renderer cannot open a device).
         let link = Arc::new(AudioLink { rpc: self.rpc.clone(), out: self.out.clone(), st: Mutex::new(AudioState::default()), cv: Condvar::new() });
@@ -1053,9 +1308,13 @@ impl Proc {
         let hook: DownloadHook = Arc::new(move |request: Request| out.send(&ToBrowser::Download { tab, epoch, request }));
         let backend: Arc<dyn ContextBackend> = Arc::new(RemoteContexts(self.rpc.clone()));
         let window_context = config.window.take().map(|(id, blank)| WindowBinding::remote(backend, id, blank, tab, epoch));
+        // The tab's own loader: the same network broker, but one that knows
+        // the tab (its top-level navigation is reported as such).
+        let mut loader = base.loader.clone();
+        loader.fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: self.net.clone(), rpc: self.rpc.clone(), tab: Some((tab, epoch)) }));
         let content = ContentConfig {
             window_context,
-            loader: base.loader.clone(),
+            loader,
             settings: config.settings,
             local_storage: base.local_storage.clone(),
             indexed_db: base.indexed_db.clone(),
@@ -1128,17 +1387,19 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     let video = std::mem::take(&mut frame.video).into_iter().next().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
     frame.raster_timing = None;
     let (w, h) = (frame.canvas.width as usize, frame.canvas.height as usize);
-    let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { lock(&ctx.pool).put(&frame.canvas.data) } else { None };
+    let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { put_frame(ctx, out, tab, epoch, &frame.canvas.data) } else { None };
     match placed {
-        Some((buffer, buffer_len, fd)) => {
+        Some((buffer, buffer_len)) => {
             let mut w = Writer::new();
             encode_frame(&frame, &mut w, false);
             match &video {
                 Some(info) => { w.u8(1); info.encode(&mut w); }
                 None => w.u8(0),
             }
+            #[cfg(test)]
+            let (buffer, buffer_len) = attack::on_frame(tab, buffer, buffer_len);
             let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta: w.buf };
-            let _ = out.0.send(Outbound { payload: to_bytes(&msg), fd });
+            out.send(&msg);
         }
         None => out.send(&ToBrowser::FromTab { tab, epoch, msg: FromContent::Frame(frame) }),
     }
@@ -1182,8 +1443,8 @@ pub const EXIT_SANDBOX: i32 = 4;
 /// a renderer that cannot sandbox itself does not run (the browser shows the
 /// crash page); `RH_SANDBOX=0` is the only way to run without.
 fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
-    // System fonts: scanned and read now; later font contexts use this set.
-    rabbithole_engine::gfx::preload_system_fonts();
+    // System fonts need nothing here: the browser sends its catalog after
+    // `Hello` and font files arrive as descriptors when a face is first used.
     // The local time zone and the zone name table.
     rabbithole_js::builtins::intl::preload_time_zones();
     // Random numbers need nothing: `fill_random` uses getrandom/getentropy.
@@ -1298,6 +1559,13 @@ pub fn run() -> i32 {
                     lock(&ctx.pool).release(buffer);
                 }
             }
+            ToRenderer::Granted { id, buffer } => {
+                // A descriptor is attached when granted; any other is closed with the message.
+                if let Some(link) = FD_LINK.get() {
+                    link.granted(id, buffer, message.fds.into_iter().next());
+                }
+            }
+            ToRenderer::FontCatalog { faces } => install_font_catalog(faces),
             ToRenderer::VideoRelease { tab, epoch, stream, buffer } => {
                 let ctx = lock(&proc.tabs).get(&(tab, epoch)).cloned();
                 if let Some(ctx) = ctx {
@@ -1327,7 +1595,13 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
                 link.credit(stream, frames, latency_s);
             }
         }
-        ToRenderer::Hello { .. } | ToRenderer::StartTab { .. } | ToRenderer::ToTab { .. } | ToRenderer::Release { .. } | ToRenderer::VideoRelease { .. } => {}
+        ToRenderer::Hello { .. }
+        | ToRenderer::StartTab { .. }
+        | ToRenderer::ToTab { .. }
+        | ToRenderer::Release { .. }
+        | ToRenderer::VideoRelease { .. }
+        | ToRenderer::Granted { .. }
+        | ToRenderer::FontCatalog { .. } => {}
     }
 }
 
@@ -1366,6 +1640,14 @@ pub(super) fn browser_fetcher_for_tests(net: &Arc<Net>, rpc: &Arc<Rpc>) -> rabbi
     fetcher
 }
 
+/// Like [`browser_fetcher_for_tests`], for requests of tab (`tab`, `epoch`).
+#[cfg(test)]
+pub(super) fn tab_fetcher_for_tests(net: &Arc<Net>, rpc: &Arc<Rpc>, tab: u64, epoch: u64) -> rabbithole_engine::net::Fetcher {
+    let mut fetcher = browser_fetcher_for_tests(net, rpc);
+    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: net.clone(), rpc: rpc.clone(), tab: Some((tab, epoch)) }));
+    fetcher
+}
+
 /// The renderer's storage broker over `rpc`, for tests.
 #[cfg(test)]
 pub(super) fn storage_for_tests(rpc: &Arc<Rpc>) -> Arc<dyn StorageBroker> {
@@ -1374,6 +1656,61 @@ pub(super) fn storage_for_tests(rpc: &Arc<Rpc>) -> Arc<dyn StorageBroker> {
 
 fn queue() -> (Sender<Outbound>, Receiver<Outbound>) {
     channel()
+}
+
+/// Hostile renderer behaviours for the shared memory tests (`RH_TEST_SHM_ATTACK`):
+/// - `truncate`: try to resize every buffer granted (smaller, larger, same
+///   size) and report each result as `trunc<size>=ok` or `trunc<size>=err:<errno>`
+///   (once), then paint normally;
+/// - `unknown_id`: announce frames in a buffer id that was never granted;
+/// - `huge_len`: announce a length beyond the granted buffer;
+/// - `other_tab`: announce a frame in a buffer granted to another tab.
+#[cfg(test)]
+mod attack {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::AtomicBool;
+
+    static GRANTS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+
+    fn mode() -> String {
+        std::env::var("RH_TEST_SHM_ATTACK").unwrap_or_default()
+    }
+
+    /// `ftruncate` is not in the Linux allowlist (nothing in a renderer needs it),
+    /// so under `RH_SANDBOX_STRICT=1` the attempt would kill the process: skip
+    /// it (the seal and the plain `EPERM` are covered by the other tests).
+    fn strict_seccomp() -> bool {
+        cfg!(target_os = "linux") && std::env::var("RH_SANDBOX_STRICT").as_deref() == Ok("1")
+    }
+
+    pub(super) fn on_granted(out: &Out, tab: u64, _epoch: u64, id: u32, buf: &SharedBuffer) {
+        lock(&GRANTS).push((tab, id));
+        if mode() != "truncate" || REPORTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let len = buf.len();
+        let mut lines = vec![format!("granted_len={len}")];
+        for (name, size) in [("0", 0), ("4096", 4096), ("minus4", len - 4), ("same", len), ("plus", len + 4096)] {
+            // SAFETY: valid descriptor of the buffer we were granted.
+            let r = if strict_seccomp() { -1 } else { unsafe { libc::ftruncate(buf.fd().as_raw_fd(), size as libc::off_t) } };
+            lines.push(if r == 0 { format!("trunc{name}=ok") } else { format!("trunc{name}=err:{}", io::Error::last_os_error().raw_os_error().unwrap_or(-1)) });
+        }
+        out.send(&ToBrowser::TestReport { lines });
+    }
+
+    pub(super) fn on_frame(tab: u64, buffer: u32, len: usize) -> (u32, usize) {
+        match mode().as_str() {
+            "unknown_id" => (0x7fff_fff0, len),
+            "huge_len" => (buffer, len + 4096),
+            "other_tab" => match lock(&GRANTS).iter().find(|(t, _)| *t != tab) {
+                Some((_, id)) => (*id, len),
+                None => (buffer, len),
+            },
+            _ => (buffer, len),
+        }
+    }
 }
 
 /// Checks that only test builds run in a renderer (the tests start renderers
@@ -1388,6 +1725,31 @@ mod self_check {
             Ok(_) => format!("{name}=ok"),
             Err(e) => format!("{name}=err:{:?}", e.kind()),
         }
+    }
+
+    /// What the renderer used to do for its own buffers: the browser creates
+    /// them now, so the sandbox must refuse (`memfd_create` on Linux,
+    /// `shm_open` with the old `/rh.` prefix on macOS).
+    fn create_shared_memory() -> io::Result<()> {
+        // SAFETY: NUL-terminated names; a descriptor that is created is closed at once.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            let fd = libc::memfd_create(b"rh-selftest\0".as_ptr() as *const libc::c_char, libc::MFD_CLOEXEC);
+            #[cfg(not(target_os = "linux"))]
+            let fd = {
+                let name = format!("/rh.s.{}\0", std::process::id());
+                let fd = libc::shm_open(name.as_ptr() as *const libc::c_char, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600);
+                if fd >= 0 {
+                    libc::shm_unlink(name.as_ptr() as *const libc::c_char);
+                }
+                fd
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::close(fd);
+        }
+        Ok(())
     }
 
     pub(super) fn run(out: &Out) {
@@ -1420,7 +1782,12 @@ mod self_check {
                 outcome("tcp_connect", addr.parse().map_err(io::Error::other).and_then(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(2)))),
                 outcome("udp_bind", std::net::UdpSocket::bind("127.0.0.1:0")),
                 outcome("spawn", std::process::Command::new("/bin/sh").args(["-c", "true"]).spawn()),
+                outcome("shm_create", create_shared_memory()),
             ];
+            // A system font path must not open directly either (fonts come as descriptors).
+            if let Ok(font) = std::env::var("RH_RENDERER_SELFTEST_FONT") {
+                lines.push(outcome("font_open", std::fs::File::open(font)));
+            }
             // What must keep working without the file system.
             let mut random = [0u8; 16];
             lines.push(outcome("random_bytes", rabbithole_sandbox::random_bytes(&mut random)));
@@ -1434,30 +1801,42 @@ mod self_check {
 mod tests {
     use super::*;
 
+    /// A buffer as the browser grants it: sized and mapped read-write.
+    fn granted(len: usize) -> SharedBuffer {
+        let browser = SharedBuffer::create_for_peer(len).unwrap();
+        SharedBuffer::map_readwrite(browser.fd().try_clone_to_owned().unwrap(), len).unwrap()
+    }
+
     #[test]
     fn pool_reuses_replaces_and_limits_buffers() {
         let mut pool = Pool::default();
         let a = vec![1u32; 100];
-        let (id1, len1, fd1) = pool.put(&a).unwrap();
-        assert_eq!(len1, 400);
-        assert!(fd1.is_some());
-        let (id2, _, fd2) = pool.put(&a).unwrap();
-        let (id3, _, _) = pool.put(&a).unwrap();
-        assert!(fd2.is_some());
-        assert_ne!(id1, id2);
+        assert!(pool.put(&a).is_none(), "no buffer yet: the caller asks the browser for one");
+        assert!(pool.trim(400).is_empty());
+        let mut ids = Vec::new();
+        for id in 1..=3u32 {
+            assert!(pool.has_room());
+            pool.add(id, granted(400));
+            let (got, len) = pool.put(&a).unwrap();
+            assert_eq!((got, len), (id, 400));
+            ids.push(got);
+        }
+        assert!(!pool.has_room());
         assert!(pool.put(&a).is_none(), "all three busy: inline fallback");
-        pool.release(id2);
-        let (again, _, fd) = pool.put(&a).unwrap();
-        assert_eq!(again, id2);
-        assert!(fd.is_none(), "descriptor goes once per buffer");
-        // A much larger frame replaces the free buffers that no longer fit.
-        pool.release(id1);
-        pool.release(id3);
+        pool.release(ids[1]);
+        let (again, _) = pool.put(&a).unwrap();
+        assert_eq!(again, ids[1], "a released buffer is reused");
+        // A much larger frame drops the free buffers that no longer fit (and says which).
+        pool.release(ids[0]);
+        pool.release(ids[2]);
         let big = vec![2u32; 1000];
-        let (big_id, big_len, fd) = pool.put(&big).unwrap();
-        assert_eq!(big_len, 4000);
-        assert!(fd.is_some());
-        assert!(big_id != id1 && big_id != id3);
+        let mut gone = pool.trim(4000);
+        gone.sort();
+        assert_eq!(gone, vec![ids[0], ids[2]]);
+        assert!(pool.put(&big).is_none());
+        pool.add(9, granted(4000));
+        let (big_id, big_len) = pool.put(&big).unwrap();
+        assert_eq!((big_id, big_len), (9, 4000));
         assert!(pool.slots.len() <= MAX_BUFFERS);
     }
 

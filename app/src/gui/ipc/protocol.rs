@@ -71,7 +71,35 @@ pub enum ToRenderer {
     /// stream `stream`; `latency_s` is the device's own latency (written but
     /// not yet heard) at that moment.
     AudioCredit { stream: u32, frames: u32, latency_s: f32 },
+    /// Answer to [`ToBrowser::AllocBuffer`] and [`ToBrowser::FontOpen`] `id`.
+    /// A descriptor is attached when the request was granted: the shared
+    /// buffer the browser created (`buffer` is its id) or the font file opened
+    /// read-only (`buffer` is 0). No descriptor: refused.
+    Granted { id: u64, buffer: u32 },
+    /// The system font catalog, sent once right after `Hello`: the faces of
+    /// the browser's scan with the index of the file each lives in. The
+    /// renderer scans nothing and learns no path; it asks for a file's
+    /// descriptor with [`ToBrowser::FontOpen`].
+    FontCatalog { faces: Vec<FontFace> },
 }
+
+/// One face of the system font catalog (see [`ToRenderer::FontCatalog`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFace {
+    /// Index of the font file in the browser's catalog.
+    pub file: u32,
+    /// Face index inside the file (collections).
+    pub index: u32,
+    pub family: String,
+    pub full_name: String,
+    pub weight: u16,
+    pub italic: bool,
+}
+
+/// `AllocBuffer`/`FreeBuffer` kind: a frame canvas.
+pub const BUFFER_FRAME: u8 = 0;
+/// `AllocBuffer`/`FreeBuffer` kind: a decoded video picture.
+pub const BUFFER_VIDEO: u8 = 1;
 
 /// Bytes of a stream's body the browser sends before it waits for `NetAck`s.
 pub const NET_WINDOW: usize = 8 * 64 * 1024;
@@ -145,6 +173,32 @@ pub enum ToBrowser {
     /// `RpcCall::AudioOpen`), in the device's format. At most
     /// [`AUDIO_CHUNK_SAMPLES`] samples per message.
     AudioData { stream: u32, samples: Vec<f32> },
+    /// Like `NetStart`, for the top-level navigation of tab `(tab, epoch)`
+    /// (never an iframe or a subresource). The browser may answer with a
+    /// `NetHead` error carrying `loader::MOVED_MARKER` (it moved the
+    /// navigation to another process after a cross-site redirect and told the
+    /// UI) or `loader::DOWNLOAD_TAKEN_MARKER` (it took the response over as a
+    /// download); both end the load without an error page. `tab` and `epoch`
+    /// only select a tab of this process: what to do with the navigation is
+    /// decided from what the browser itself sent that tab.
+    NetStartNav { id: u64, tab: u64, epoch: u64, req: Request, cancellable: bool, has_redirect_check: bool },
+    /// The tab (and epoch) the next `NetStart` or `WsConnect` with this `id`
+    /// belongs to; sent just before it. The browser checks the pair against
+    /// the tabs of the process and takes the page's top-level site (tracker
+    /// exception) and the blocked-request counter from the tab it knows.
+    NetTab { id: u64, tab: u64, epoch: u64 },
+    /// Ask for a shared buffer of `len` bytes for frames of the tab
+    /// ([`BUFFER_FRAME`], `stream` 0) or pictures of video stream `stream`
+    /// ([`BUFFER_VIDEO`]). The browser creates and sizes it (sealed against
+    /// shrinking where the OS can), keeps its read-only mapping, and answers
+    /// `Granted` with the descriptor; the renderer maps it read-write.
+    AllocBuffer { id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: u64 },
+    /// The renderer stopped using a buffer it was granted: the browser drops
+    /// its mapping (frames still showing it keep it alive).
+    FreeBuffer { tab: u64, epoch: u64, kind: u8, stream: u32, buffer: u32 },
+    /// Ask for a read-only descriptor of font file `file` of the catalog the
+    /// browser sent. Never a path. The answer is `Granted`.
+    FontOpen { id: u64, file: u32 },
 }
 
 /// Most samples (all channels) of one `AudioData` message.
@@ -252,6 +306,8 @@ impl Encode for ToRenderer {
             ToRenderer::WsData { id, bytes } => { w.tag(10); id.encode(w); w.byte_vec(bytes); }
             ToRenderer::WsClose { id } => { w.tag(11); id.encode(w); }
             ToRenderer::VideoRelease { tab, epoch, stream, buffer } => { w.tag(12); tab.encode(w); epoch.encode(w); stream.encode(w); buffer.encode(w); }
+            ToRenderer::Granted { id, buffer } => { w.tag(14); id.encode(w); buffer.encode(w); }
+            ToRenderer::FontCatalog { faces } => { w.tag(15); faces.encode(w); }
             ToRenderer::AudioCredit { stream, frames, latency_s } => { w.tag(13); stream.encode(w); frames.encode(w); latency_s.encode(w); }
         }
     }
@@ -282,6 +338,8 @@ impl Decode for ToRenderer {
             11 => ToRenderer::WsClose { id: u64::decode(r)? },
             12 => ToRenderer::VideoRelease { tab: u64::decode(r)?, epoch: u64::decode(r)?, stream: u32::decode(r)?, buffer: u32::decode(r)? },
             13 => ToRenderer::AudioCredit { stream: u32::decode(r)?, frames: u32::decode(r)?, latency_s: f32::decode(r)? },
+            14 => ToRenderer::Granted { id: u64::decode(r)?, buffer: u32::decode(r)? },
+            15 => ToRenderer::FontCatalog { faces: Vec::<FontFace>::decode(r)? },
             t => return Err(WireError::Tag("ToRenderer", t)),
         })
     }
@@ -328,6 +386,24 @@ impl Encode for ToBrowser {
                 height.encode(w);
                 seq.encode(w);
             }
+            ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len } => {
+                w.tag(18);
+                id.encode(w);
+                tab.encode(w);
+                epoch.encode(w);
+                kind.encode(w);
+                stream.encode(w);
+                len.encode(w);
+            }
+            ToBrowser::FreeBuffer { tab, epoch, kind, stream, buffer } => {
+                w.tag(19);
+                tab.encode(w);
+                epoch.encode(w);
+                kind.encode(w);
+                stream.encode(w);
+                buffer.encode(w);
+            }
+            ToBrowser::FontOpen { id, file } => { w.tag(20); id.encode(w); file.encode(w); }
             ToBrowser::AudioData { stream, samples } => {
                 w.tag(15);
                 stream.encode(w);
@@ -335,6 +411,16 @@ impl Encode for ToBrowser {
                 w.buf.reserve(samples.len() * 4);
                 for s in samples { w.bytes(&s.to_le_bytes()); }
             }
+            ToBrowser::NetStartNav { id, tab, epoch, req, cancellable, has_redirect_check } => {
+                w.tag(16);
+                id.encode(w);
+                tab.encode(w);
+                epoch.encode(w);
+                req.encode(w);
+                cancellable.encode(w);
+                has_redirect_check.encode(w);
+            }
+            ToBrowser::NetTab { id, tab, epoch } => { w.tag(17); id.encode(w); tab.encode(w); epoch.encode(w); }
         }
     }
 }
@@ -373,8 +459,30 @@ impl Decode for ToBrowser {
                 let raw = r.take(n * 4)?;
                 ToBrowser::AudioData { stream, samples: raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
             }
+            16 => ToBrowser::NetStartNav { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, req: Request::decode(r)?, cancellable: bool::decode(r)?, has_redirect_check: bool::decode(r)? },
+            17 => ToBrowser::NetTab { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)? },
+            18 => ToBrowser::AllocBuffer { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, len: u64::decode(r)? },
+            19 => ToBrowser::FreeBuffer { tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, buffer: u32::decode(r)? },
+            20 => ToBrowser::FontOpen { id: u64::decode(r)?, file: u32::decode(r)? },
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
+    }
+}
+
+impl Encode for FontFace {
+    fn encode(&self, w: &mut Writer) {
+        self.file.encode(w);
+        self.index.encode(w);
+        self.family.encode(w);
+        self.full_name.encode(w);
+        self.weight.encode(w);
+        self.italic.encode(w);
+    }
+}
+
+impl Decode for FontFace {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(FontFace { file: u32::decode(r)?, index: u32::decode(r)?, family: String::decode(r)?, full_name: String::decode(r)?, weight: u16::decode(r)?, italic: bool::decode(r)? })
     }
 }
 
@@ -681,6 +789,7 @@ mod tests {
         let req = Request::get(url("https://a.example.test/")).with_header("x", "y");
         for m in [
             ToBrowser::NetStart { id: 1, req, cancellable: true, has_redirect_check: true },
+            ToBrowser::NetStartNav { id: 2, tab: 3, epoch: 4, req: Request::post(url("https://a.example.test/f"), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: b"x".to_vec() }), cancellable: false, has_redirect_check: false },
             ToBrowser::NetAck { id: 1, bytes: 65536 },
             ToBrowser::NetCancel { id: 1 },
             ToBrowser::RedirectCheckReply { id: 1, allow: false },
@@ -693,12 +802,19 @@ mod tests {
             ToBrowser::VideoPicture { tab: 1, epoch: 2, stream: 3, buffer: 4, buffer_len: 4096, width: 32, height: 8, seq: 9 },
             ToBrowser::AudioData { stream: 1, samples: vec![0.0, -0.5, 1.0, 0.25] },
             ToBrowser::AudioData { stream: 1, samples: Vec::new() },
+            ToBrowser::NetTab { id: 7, tab: 3, epoch: 2 },
+            ToBrowser::AllocBuffer { id: 1, tab: 2, epoch: 3, kind: BUFFER_VIDEO, stream: 4, len: 4096 },
+            ToBrowser::FreeBuffer { tab: 2, epoch: 3, kind: BUFFER_FRAME, stream: 0, buffer: 9 },
+            ToBrowser::FontOpen { id: 8, file: 12 },
         ] {
             same(&m);
         }
         for m in [
             ToRenderer::VideoRelease { tab: 1, epoch: 2, stream: 3, buffer: 4 },
             ToRenderer::AudioCredit { stream: 1, frames: 480, latency_s: 0.02 },
+            ToRenderer::Granted { id: 5, buffer: 7 },
+            ToRenderer::FontCatalog { faces: vec![FontFace { file: 3, index: 1, family: "Example Sans".into(), full_name: "Example Sans Bold".into(), weight: 700, italic: false }] },
+            ToRenderer::FontCatalog { faces: Vec::new() },
             ToRenderer::Reply { id: 3, payload: RpcReply::Audio(Ok(AudioFormat { stream: 1, rate: 48000, channels: 2, name: "null".into(), latency_s: 0.0 })) },
             ToRenderer::Reply { id: 3, payload: RpcReply::Audio(Err("no device".into())) },
         ] {

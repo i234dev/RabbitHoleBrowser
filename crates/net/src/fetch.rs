@@ -353,6 +353,36 @@ impl std::fmt::Debug for RedirectCheck {
     }
 }
 
+/// The next hop of a redirect the browser may take over instead of following.
+pub struct RedirectNext {
+    /// The redirect status (301, 302, 303, 307 or 308).
+    pub status: u16,
+    /// The request the redirect asks for: method and body as the redirect
+    /// rules give them (303, and 301/302 after POST, become a body-less GET;
+    /// 307 and 308 keep method and body), the hop's referrer and referrer
+    /// policy, and the navigation redirect state (Sec-Fetch-Site, SameSite
+    /// chain). The URL keeps the fragment of the Location (or of the
+    /// original request).
+    pub request: Request,
+}
+
+/// Offered every redirect target of a followed redirect, after the redirect
+/// check passed. Returning `true` stops the fetch before the next hop with
+/// an error ("redirect handed off"): the caller takes the request over
+/// (the browser moving a navigation to another process). Only set by the
+/// browser for top-level navigations; it never crosses a process.
+#[derive(Clone)]
+pub struct RedirectHandoff(pub std::sync::Arc<dyn Fn(&RedirectNext) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for RedirectHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedirectHandoff")
+    }
+}
+
+/// The error text of a fetch stopped by a [`RedirectHandoff`].
+pub const REDIRECT_HANDED_OFF: &str = "redirect handed off";
+
 /// A request: method, URL, optional body, extra headers and referer.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -386,6 +416,8 @@ pub struct Request {
     pub priority: Option<Priority>,
     /// Checked for every redirect target (`None`: nothing to check).
     pub redirect_check: Option<RedirectCheck>,
+    /// Offered every redirect target (`None`: the fetch follows them all).
+    pub redirect_handoff: Option<RedirectHandoff>,
 }
 
 impl Request {
@@ -407,6 +439,7 @@ impl Request {
             cache: CacheMode::Default,
             priority: None,
             redirect_check: None,
+            redirect_handoff: None,
         }
     }
     /// Continue a manually followed GET navigation with the same privacy,
@@ -770,6 +803,10 @@ pub struct Fetcher {
     pub block_trackers: bool,
     /// Requests refused by the blocker so far (shared by clones).
     pub blocked_requests: Arc<AtomicU64>,
+    /// Apply Opaque Response Blocking to this fetcher's own responses (see
+    /// [`crate::orb`]). Default: `RH_ORB=1`. The browser process of the
+    /// multiprocess mode applies it itself, per stream, and keeps this off.
+    pub orb: bool,
     /// Connection pools and caches (shared by clones).
     pub net: Arc<NetContext>,
     /// Which identity the request headers present (see [`HeaderProfile`]).
@@ -919,6 +956,7 @@ impl Default for Fetcher {
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             block_trackers: true,
             blocked_requests: Arc::new(AtomicU64::new(0)),
+            orb: crate::orb::enabled_by_env(),
             net: NetContext::shared(),
             header_profile: HeaderProfile::Browser,
             respect_robots: false,
@@ -1163,6 +1201,9 @@ struct Outcome {
     kind: ResponseType,
     url_list: Vec<Url>,
     body_abort: Option<BodyAbort>,
+    /// The real status and headers of an opaque response (which carries none),
+    /// for Opaque Response Blocking; never handed to a page.
+    raw_head: Option<(u16, Vec<(String, String)>)>,
 }
 
 #[derive(Default)]
@@ -1718,6 +1759,25 @@ impl Fetcher {
     /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
     /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules.
     fn run(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
+        let mut out = self.run_hops(req, cancellable)?;
+        if self.orb && self.network_broker.is_none() {
+            let initiator = req.initiator.as_ref().or(req.referer.as_ref());
+            let (status, headers) = match &out.raw_head {
+                Some((s, h)) => (*s, h.as_slice()),
+                None => (out.status, out.headers.as_slice()),
+            };
+            let meta = crate::orb::Meta { mode: req.mode, dest: req.dest, initiator, url_list: &out.url_list, status, headers };
+            match crate::orb::gate(&meta, out.body, false) {
+                Ok(passed) => out.body = passed.body,
+                Err(crate::orb::GateError::Blocked(why)) => return Err(FetchError::Other(format!("blocked by ORB: {why}"))),
+                Err(crate::orb::GateError::Read(e)) => return Err(FetchError::Io(e.to_string())),
+            }
+        }
+        Ok(out)
+    }
+
+    /// `run` without Opaque Response Blocking.
+    fn run_hops(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
         if let Some(broker) = &self.network_broker {
             let r = broker.run(req, cancellable, req.redirect_check.as_ref())?;
             return Ok(Outcome {
@@ -1731,6 +1791,7 @@ impl Fetcher {
                 kind: r.kind,
                 url_list: r.url_list,
                 body_abort: if cancellable { r.abort.map(BodyAbort::new) } else { None },
+                raw_head: r.raw_head,
             });
         }
         if self.block_trackers && crate::blocker::should_block(req) {
@@ -1855,7 +1916,7 @@ impl Fetcher {
                         let kind = if api { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
                         let reason = if kind == ResponseType::OpaqueRedirect { Some(String::new()) } else { hop.reason };
-                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
+                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort, raw_head: None });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -1881,7 +1942,8 @@ impl Fetcher {
                         if let Some(p) = ReferrerPolicy::from_headers(&hop.headers) {
                             policy = p;
                         }
-                        let next = next.without_fragment();
+                        let next_full = next;
+                        let next = next_full.without_fragment();
                         if req.redirect_check.as_ref().is_some_and(|check| (check.0)(&next)) {
                             return Err(FetchError::Other(format!("redirect to {next} blocked by Content Security Policy")));
                         }
@@ -1894,6 +1956,24 @@ impl Fetcher {
                         site = worse_site(site, fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), &next));
                         cookie_ctx.same_site_chain = cookie_ctx.same_site_chain && cookie_ctx.is_same_site(&next);
                         cookie_ctx.safe_method = matches!(method.as_str(), "GET" | "HEAD");
+                        if let Some(handoff) = &req.redirect_handoff {
+                            let mut request = req.clone();
+                            request.method = method.clone();
+                            request.url = next_full;
+                            if request.url.fragment.is_none() {
+                                request.url.fragment = req.url.fragment.clone();
+                            }
+                            request.body = body.clone();
+                            request.headers = author_headers.clone();
+                            request.referer = referrer_source.clone();
+                            request.referrer_policy = policy;
+                            request.navigation_redirect = Some(NavigationRedirectContext { site, same_site_chain: cookie_ctx.same_site_chain });
+                            request.redirect_check = None;
+                            request.redirect_handoff = None;
+                            if (handoff.0)(&RedirectNext { status: hop.status, request }) {
+                                return Err(FetchError::Other(REDIRECT_HANDED_OFF.into()));
+                            }
+                        }
                         url = next;
                         url_list.push(url.clone());
                         continue;
@@ -1908,6 +1988,7 @@ impl Fetcher {
             if matches!(req.dest, Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet) && script_mime_blocked(&hop.headers) {
                 return Err(FetchError::Other(format!("{url}: MIME type not allowed for scripts")));
             }
+            let raw_head = (tainting == ResponseType::Opaque).then(|| (hop.status, hop.headers.clone()));
             let (status, headers, body, kind) = match tainting {
                 ResponseType::Opaque => {
                     let body: Box<dyn Read + Send> = if cancellable && hop.body_abort.is_some() {
@@ -1922,7 +2003,7 @@ impl Fetcher {
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
             let reason = if kind == ResponseType::Opaque { Some(String::new()) } else { hop.reason };
-            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
+            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort, raw_head });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -2038,7 +2119,7 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason } = outcome;
+            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, raw_head: _ } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
@@ -2228,6 +2309,22 @@ fn dest_name(dest: Destination) -> &'static str {
 }
 
 
+impl crate::broker::BrokeredResponse {
+    /// The `Content-Disposition` value and the content type, as the loader
+    /// reads them from a streamed response (see [`StreamedResponse`]).
+    pub fn disposition_and_type(&self) -> (Option<String>, String) {
+        let disposition = self.headers.iter().find(|(name, _)| name == "content-disposition").map(|(_, value)| native_response_value(value).into_owned());
+        (disposition, wire_content_type(&self.headers).0)
+    }
+
+    /// The same response as a [`StreamedResponse`] (what `request_stream`
+    /// builds from the answer of a broker).
+    pub fn into_streamed(self) -> StreamedResponse {
+        let (content_type, charset) = wire_content_type(&self.headers);
+        StreamedResponse { url: self.url, status: self.status, content_type, charset, headers: native_response_headers(self.headers), content_length: self.content_length, reader: self.body, status_text: self.reason }
+    }
+}
+
 impl Fetcher {
     /// The browser side of [`NetworkBroker::run`]: the real redirect loop,
     /// with the outcome as plain data.
@@ -2241,6 +2338,7 @@ impl Fetcher {
             content_length: o.content_length,
             kind: o.kind,
             url_list: o.url_list,
+            raw_head: o.raw_head,
             body: o.body,
             abort: o.body_abort.map(|a| Box::new(move || a.cancel()) as crate::broker::AbortHandle),
         })
@@ -2645,6 +2743,56 @@ mod tests {
         assert!(lines.iter().any(|line| line.as_slice() == b"Last-Event-ID: caf\xc3\xa9\r\n"));
         assert!(lines.iter().any(|line| line.as_slice() == b"X-Raw: \xe9\r\n"));
         assert!(!lines.iter().any(|line| line.starts_with(b"X-Invalid:")));
+    }
+
+    #[test]
+    fn a_redirect_handoff_gets_the_request_the_redirect_rules_give_and_stops_the_fetch() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for (status, method, kept_method, keeps_body) in [(301, "POST", "GET", false), (302, "POST", "GET", false), (303, "PUT", "GET", false), (307, "POST", "POST", true), (308, "POST", "POST", true), (302, "GET", "GET", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut got = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length: usize = text.split("content-length:").nth(1).and_then(|v| v.split("\r\n").next()).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                        if got.len() >= end + 4 + length || n == 0 {
+                            break;
+                        }
+                    }
+                }
+                write!(socket, "HTTP/1.1 {status} Moved\r\nLocation: http://localhost:{port}/next#part\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            });
+            let mut request = Request::new(method, Url::parse(&format!("http://127.0.0.1:{port}/start")).unwrap());
+            if method != "GET" {
+                request.body = Some(Body { content_type: "text/plain".into(), data: b"payload".to_vec() });
+            }
+            let handed: Arc<Mutex<Vec<(u16, Request)>>> = Arc::default();
+            let sink = handed.clone();
+            request.redirect_handoff = Some(RedirectHandoff(Arc::new(move |next| {
+                sink.lock().unwrap().push((next.status, next.request.clone()));
+                true
+            })));
+            let result = Fetcher::default().request(&request);
+            server.join().unwrap();
+            assert!(matches!(&result, Err(FetchError::Other(m)) if m == REDIRECT_HANDED_OFF), "{status}: {result:?}");
+            let handed = handed.lock().unwrap();
+            assert_eq!(handed.len(), 1, "offered once, and the target was never contacted");
+            let (got_status, next) = &handed[0];
+            assert_eq!(*got_status, status);
+            assert_eq!(next.method, kept_method, "{status} {method}");
+            assert_eq!(next.body.is_some(), keeps_body, "{status} {method}");
+            assert_eq!((next.url.host.as_str(), next.url.path.as_str(), next.url.fragment.as_deref()), ("localhost", "/next", Some("part")));
+            assert!(next.navigation_redirect.is_some() && next.redirect_handoff.is_none());
+        }
     }
 
     #[test]

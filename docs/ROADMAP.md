@@ -14,7 +14,7 @@ the README.
 | 1. Engines and web compatibility | Mostly done |
 | 2. Usability | In progress for 0.2.65 |
 | 3. GPU compositing | Design written, milestone 1 in progress |
-| 4. Multiprocess and sandboxing | Experimental on Linux and macOS (off by default) |
+| 4. Multiprocess and sandboxing | Renderer processes on by default on Linux and macOS |
 | 5. Optimizing JIT and JIT hardening | Not started |
 | 6. Embeddable engine | Not started |
 
@@ -189,13 +189,13 @@ gains.
 
 ## Phase 4. Multiprocess and sandboxing
 
-**Status:** experimental on Linux and macOS behind `RH_MULTIPROCESS=1` (off by
-default): site-keyed renderer processes in an OS sandbox (seccomp-bpf and
-Landlock, Seatbelt), with network, cookies, storage, files, video and audio
-brokered by the browser process. By default everything still runs in one
-process, which is the main blocker for sensitive use. Android, Windows and
-out-of-process iframes are not started. See
-[multiprocess.md](multiprocess.md).
+**Status.** Linux and macOS use site-keyed renderer processes by default.
+The OS sandbox uses seccomp-bpf with Landlock where available on Linux
+x86-64 and AArch64, and Seatbelt on macOS. The browser brokers network,
+cookies, storage and files and handles audio output. `RH_MULTIPROCESS=0`
+selects thread mode. Windows and Android use thread mode. Out-of-process
+iframes and earlier routing for some cross-site popups and navigations remain
+open. See [multiprocess.md](multiprocess.md).
 
 Outline:
 

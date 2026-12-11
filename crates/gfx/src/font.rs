@@ -1143,6 +1143,12 @@ impl FontContext {
         self.face(face_idx).metrics.metrics_indexed(glyph, size).advance_width
     }
 
+    /// Can the data of `font` be loaded (false: it resolves to the bundled
+    /// sans, e.g. a system face whose file is unavailable)?
+    pub fn is_face_available(&self, font: FontId) -> bool {
+        self.try_face(font.0).is_some()
+    }
+
     pub fn face_name(&self, font: FontId) -> String {
         let faces = self.faces.borrow();
         faces.get(font.0).or(faces.first()).map(|s| s.name.clone()).unwrap_or_default()

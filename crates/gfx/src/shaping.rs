@@ -84,85 +84,58 @@ impl ShapingState {
     }
 }
 
-/// Font files opened ahead of time by [`preload_system_fonts`], by path, with
-/// their size. Once set it is the only source: a face whose file is not in it
-/// is unavailable (a sandboxed process cannot open files), so no later call
-/// touches the path names.
+/// Opens font file `path` of the installed catalog (see
+/// [`install_system_font_catalog`]); the process may not be able to open paths.
 #[cfg(unix)]
-static PRELOADED: std::sync::OnceLock<std::collections::HashMap<std::path::PathBuf, (std::fs::File, u64)>> = std::sync::OnceLock::new();
-#[cfg(not(unix))]
-static PRELOADED: std::sync::OnceLock<std::collections::HashMap<std::path::PathBuf, ()>> = std::sync::OnceLock::new();
+type FontOpener = Box<dyn Fn(&std::path::Path) -> Option<Arc<std::fs::File>> + Send + Sync>;
 
-/// Most font files [`preload_system_fonts`] keeps open (descriptors are
-/// limited: 256 by default on macOS).
-const PRELOAD_FILES: usize = 96;
+#[cfg(unix)]
+static FONT_OPENER: std::sync::OnceLock<FontOpener> = std::sync::OnceLock::new();
 
-/// Scan the system fonts and open their files, once, for a process that is
-/// about to lose access to the file system (a sandboxed renderer). Descriptors
-/// opened before the sandbox keep working inside it, so the data is still read
-/// on demand (`pread`), only for the faces pages use, as without the preload.
-/// Later [`FontContext::load_system_fonts`](crate::font::FontContext::load_system_fonts)
-/// calls in the process use the scan and these files and never open a path.
-/// Files of the families the generic font names and script fallbacks resolve
-/// to come first; at most `RH_FONT_PRELOAD_FILES` (default 96) files are kept
-/// and faces of the others are unavailable (pages fall back to the bundled
-/// fonts). Returns (faces available, files opened). A second call does nothing.
-pub fn preload_system_fonts() -> (usize, usize) {
-    #[cfg(not(unix))]
-    {
-        (0, 0)
+/// Install the system font catalog of a process that cannot scan or open
+/// font files itself (a sandboxed renderer): `faces` are what
+/// [`FontContext::load_system_fonts`](crate::font::FontContext::load_system_fonts)
+/// registers instead of scanning the directories, and `open` returns the
+/// file of a face's `path` (opaque to this crate: whatever the catalog uses to
+/// name the file) when its data is first needed. The caller bounds and
+/// reopens descriptors as it sees fit; the data is read on demand with
+/// `pread`, only for the faces pages use. Must run before the first scan;
+/// returns false (and changes nothing) when a catalog is already installed.
+#[cfg(unix)]
+pub fn install_system_font_catalog(faces: Vec<crate::font_ext::sysfonts::SystemFace>, open: FontOpener) -> bool {
+    if FONT_OPENER.set(open).is_err() {
+        return false;
     }
-    #[cfg(unix)]
-    {
-        let mut report = (0, 0);
-        PRELOADED.get_or_init(|| {
-            let max = std::env::var("RH_FONT_PRELOAD_FILES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(PRELOAD_FILES);
-            let mut faces = crate::font_ext::sysfonts::scan_system_fonts();
-            let wanted = crate::font_ext::priority_families();
-            // Stable: the scan order is kept within each class.
-            faces.sort_by_key(|f| !wanted.contains(&f.family.to_ascii_lowercase()));
-            let mut files = std::collections::HashMap::new();
-            let mut usable = 0;
-            for f in &faces {
-                if files.contains_key(&f.path) {
-                    usable += 1;
-                    continue;
-                }
-                if files.len() >= max {
-                    continue;
-                }
-                if let Ok(file) = std::fs::File::open(&f.path) {
-                    if let Ok(len) = file.metadata().map(|m| m.len()) {
-                        files.insert(f.path.clone(), (file, len));
-                        usable += 1;
-                    }
-                }
-            }
-            report = (usable, files.len());
-            files
-        });
-        report
-    }
+    crate::font_ext::sysfonts::install_catalog(faces)
 }
 
-/// Face bytes of a file opened by [`preload_system_fonts`], read with `pread`.
+/// Face bytes of a catalog file, read with `pread`.
 #[cfg(unix)]
-fn preloaded_face_bytes(path: &std::path::Path, index: u32) -> Option<Vec<u8>> {
+fn opened_face_bytes(path: &std::path::Path, index: u32) -> Option<Vec<u8>> {
     use std::os::unix::fs::FileExt;
-    let (file, len) = PRELOADED.get()?.get(path)?;
-    if *len > 512 * 1024 * 1024 {
-        return None;
+    let file = FONT_OPENER.get()?(path)?;
+    // No `metadata()`: it uses `statx`, which a seccomp filter may refuse
+    // (EPERM, not handled by std). Read with `pread` until the end instead.
+    let mut data = Vec::new();
+    let mut chunk = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read_at(&mut chunk, data.len() as u64).ok()?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if data.len() > 512 * 1024 * 1024 {
+            return None;
+        }
     }
-    let mut data = vec![0u8; *len as usize];
-    file.read_exact_at(&mut data, 0).ok()?;
     crate::font_ext::sfnt::extract_face(&data, index)
 }
 
 /// SFNT bytes of a system font face, shared by every thread of the process
 /// (each tab's content thread has its own font context; reading the files
 /// once per thread multiplied big CJK / emoji faces). Entries are weak: the
-/// memory goes when the last user drops it. With [`preload_system_fonts`]
-/// done, only the files it opened are used.
+/// memory goes when the last user drops it. With a catalog installed
+/// ([`install_system_font_catalog`]) files come only from its opener.
 fn shared_face_bytes(path: &std::path::Path, index: u32) -> Option<Arc<Vec<u8>>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, Weak};
@@ -174,10 +147,14 @@ fn shared_face_bytes(path: &std::path::Path, index: u32) -> Option<Arc<Vec<u8>>>
     }
     // Read outside the lock; a racing thread may read it too, the later
     // insert simply replaces the entry.
-    let face = if PRELOADED.get().is_some() {
+    #[cfg(unix)]
+    let installed = FONT_OPENER.get().is_some();
+    #[cfg(not(unix))]
+    let installed = false;
+    let face = if installed {
         #[cfg(unix)]
         {
-            preloaded_face_bytes(path, index)?
+            opened_face_bytes(path, index)?
         }
         #[cfg(not(unix))]
         {

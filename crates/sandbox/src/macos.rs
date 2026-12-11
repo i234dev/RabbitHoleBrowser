@@ -19,8 +19,8 @@ extern "C" {
 /// - process-info on itself and sysctl reads (thread count, page size, CPU
 ///   count, time zone-free system info);
 /// - signals to itself (abort, panic);
-/// - POSIX shared memory limited to our frame buffer names (`/rh.` prefix,
-///   see app/src/gui/ipc/shm.rs: created and unlinked right away);
+/// - no `ipc-posix-shm`: the browser creates every shared buffer and passes the
+///   descriptor, which maps without a rule (a renderer cannot create or open one);
 /// - dynamic-code-generation for the JIT (`MAP_JIT` mappings).
 ///
 /// H.264 decodes through VideoToolbox, which needs more ([`VIDEOTOOLBOX`]);
@@ -32,7 +32,6 @@ const PROFILE: &str = "\
 (allow process-info* (target self))
 (allow sysctl-read)
 (allow signal (target self))
-(allow ipc-posix-shm (ipc-posix-name-prefix \"/rh.\"))
 (allow dynamic-code-generation)
 ";
 

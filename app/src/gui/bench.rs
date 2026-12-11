@@ -9,7 +9,7 @@
 //! worst of those steps. `--until JS` stops early once the expression is
 //! true (polled every 500 ms, `--seconds` is the limit), `--eval JS` prints
 //! `eval: <result>` at the end, `--size WxH` sets the window. `--shot` saves the last frame's canvas as a PNG;
-//! with `RH_MULTIPROCESS=1` the tab runs in a renderer process and the
+//! when the tab runs in a renderer process, the
 //! report adds its pid, resident memory and frame delivery times.
 
 use std::sync::atomic::AtomicU64;
@@ -90,8 +90,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
         system_fonts: true,
         console_to_stderr: std::env::var_os("RH_BENCH_CONSOLE").is_some(),
         download: None,
-        // The process key the page's site gets with RH_MULTIPROCESS=1 (the
-        // browser's site policy applies to it); unused in thread mode.
+        // The process key for the page's site, used by the browser's site policy.
         site: Some(super::ipc::sites::key_for_url(&url)),
     };
     let start = Instant::now();
@@ -223,7 +222,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     let top: Vec<String> = top.iter().take(8).map(|d| format!("{:.0}", d.as_secs_f64() * 1000.0)).collect();
     println!("longest busy periods (ms): {}", top.join(" "));
     if let Some(pid) = handle.renderer_pid() {
-        println!("mode: renderer process (RH_MULTIPROCESS=1), pid {pid}");
+        println!("mode: renderer process, pid {pid}");
         match handle.sandbox_layers() {
             Some(layers) if layers.is_empty() => println!("sandbox: none (RH_SANDBOX=0 or unsupported)"),
             Some(layers) => println!("sandbox: {}", layers.join("+")),
