@@ -6,14 +6,17 @@
 //! stop a finger from scrolling, and a busy content thread must not delay
 //! every finger move.
 
+#[cfg(any(target_os = "android", test))]
+pub(super) mod gesture;
+
 /// The path a touch drag or fling takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TouchRoute {
     /// The viewport scrolls on the UI side.
     #[default]
     Page,
-    /// An inner scroll container scrolls on the content thread
-    /// (`ToContent::TouchScroll`), chaining to the page at its end.
+    /// An inner scroll container scrolls on the content thread and can
+    /// return steps to the viewport when it reaches an edge.
     Content,
     /// A popup (dropdown, menu) under the finger takes the desktop
     /// wheel path.

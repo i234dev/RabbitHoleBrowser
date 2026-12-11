@@ -175,6 +175,14 @@ pub enum ToContent {
     /// (x, y) scrolls by (dx, dy) CSS px, or `ScrollBy` goes back to the
     /// UI when it cannot move.
     TouchScroll { x: f32, y: f32, dx: f32, dy: f32 },
+    /// The UI owns one touch drag and its following fling under this ID.
+    BeginScrollGesture { id: u64 },
+    /// Hit point and scroll delta in CSS pixels, in the same space as TouchScroll.
+    ScrollGestureDelta { id: u64, x: f32, y: f32, dx: f32, dy: f32 },
+    /// All input and momentum for this gesture have finished.
+    EndScrollGesture { id: u64 },
+    /// Drop any pending snap when the gesture is interrupted.
+    CancelScrollGesture { id: u64 },
     Key(KeyInput),
     /// Text typed through the IME.
     Text(String),
@@ -327,6 +335,10 @@ pub enum FromContent {
     ScrollTo { x: f32, y: f32 },
     /// A wheel or key scroll the page did not consume.
     ScrollBy { dx: f32, dy: f32 },
+    /// The content scroller passed this part of a gesture back to the viewport.
+    ScrollGestureRemainder { id: u64, dx: f32, dy: f32 },
+    /// All remainder messages for this gesture precede its acknowledgement.
+    ScrollGestureClosed { id: u64 },
     /// Go back (-1) or forward (1) in the tab's history (Backspace).
     History(isize),
     ContextMenu { link: Option<Url>, image: Option<Url>, has_selection: bool },

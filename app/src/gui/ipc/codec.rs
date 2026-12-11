@@ -1030,6 +1030,17 @@ impl Encode for ToContent {
             ToContent::TraverseSameDocument(url) => { w.tag(4); url.encode(w); }
             ToContent::Stop => w.tag(5),
             ToContent::ExitFullscreen => w.tag(39),
+            ToContent::BeginScrollGesture { id } => { w.tag(40); id.encode(w); }
+            ToContent::ScrollGestureDelta { id, x, y, dx, dy } => {
+                w.tag(41);
+                id.encode(w);
+                x.encode(w);
+                y.encode(w);
+                dx.encode(w);
+                dy.encode(w);
+            }
+            ToContent::EndScrollGesture { id } => { w.tag(42); id.encode(w); }
+            ToContent::CancelScrollGesture { id } => { w.tag(43); id.encode(w); }
             ToContent::TrimMemory => w.tag(6),
             ToContent::Settle => w.tag(7),
             ToContent::MemReport(label) => { w.tag(8); label.encode(w); }
@@ -1163,6 +1174,16 @@ impl Decode for ToContent {
             37 => ToContent::Shutdown,
             38 => ToContent::Crash,
             39 => ToContent::ExitFullscreen,
+            40 => ToContent::BeginScrollGesture { id: u64::decode(r)? },
+            41 => ToContent::ScrollGestureDelta {
+                id: u64::decode(r)?,
+                x: f32::decode(r)?,
+                y: f32::decode(r)?,
+                dx: f32::decode(r)?,
+                dy: f32::decode(r)?,
+            },
+            42 => ToContent::EndScrollGesture { id: u64::decode(r)? },
+            43 => ToContent::CancelScrollGesture { id: u64::decode(r)? },
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1209,6 +1230,8 @@ impl Encode for FromContent {
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
+            FromContent::ScrollGestureRemainder { id, dx, dy } => { w.tag(35); id.encode(w); dx.encode(w); dy.encode(w); }
+            FromContent::ScrollGestureClosed { id } => { w.tag(36); id.encode(w); }
         }
     }
 }
@@ -1251,6 +1274,8 @@ impl Decode for FromContent {
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
+            35 => FromContent::ScrollGestureRemainder { id: u64::decode(r)?, dx: f32::decode(r)?, dy: f32::decode(r)? },
+            36 => FromContent::ScrollGestureClosed { id: u64::decode(r)? },
             t => return Err(WireError::Tag("FromContent", t)),
         })
     }
@@ -1306,11 +1331,13 @@ mod tests {
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
+            T::BeginScrollGesture { .. } => 40, T::ScrollGestureDelta { .. } => 41,
+            T::EndScrollGesture { .. } => 42, T::CancelScrollGesture { .. } => 43,
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = 40;
+    const TO_COUNT: usize = 44;
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1325,9 +1352,10 @@ mod tests {
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
             F::ShortcutLinks(_) => 34,
+            F::ScrollGestureRemainder { .. } => 35, F::ScrollGestureClosed { .. } => 36,
         }
     }
-    const FROM_COUNT: usize = 35;
+    const FROM_COUNT: usize = 37;
 
     fn to_samples() -> Vec<ToContent> {
         use ToContent as T;
@@ -1370,6 +1398,10 @@ mod tests {
             T::InspectAt { x: 10.0, y: 20.0 },
             T::SaveUrl(url("https://example.test/file.bin")),
             T::Shutdown, T::Crash, T::ExitFullscreen,
+            T::BeginScrollGesture { id: 0x100000001 },
+            T::ScrollGestureDelta { id: 0x100000001, x: 10.5, y: 120.0, dx: -0.5, dy: 37.25 },
+            T::EndScrollGesture { id: 0x100000001 },
+            T::CancelScrollGesture { id: 0x100000002 },
         ]
     }
 
@@ -1453,6 +1485,8 @@ mod tests {
                 page: url("https://example.test/"), title: "t".into(), manifest: Some(url("https://example.test/m.json")),
                 icons: vec![IconCandidate { url: url("https://example.test/i.png"), size: Some(192) }, IconCandidate { url: url("https://example.test/j.png"), size: None }],
             }),
+            F::ScrollGestureRemainder { id: 0x100000001, dx: -0.5, dy: 13.25 },
+            F::ScrollGestureClosed { id: 0x100000001 },
         ]
     }
 

@@ -16,6 +16,7 @@ use winit::platform::android::activity::AndroidApp;
 
 use super::content::ToContent;
 use super::crash;
+use super::touch::gesture::{experimental_route, viewport_step, Fling, GestureOwner, ScrollGestures};
 use super::touch::{self, touch_route, TouchRoute};
 use super::{App, UiFocus};
 
@@ -51,10 +52,6 @@ pub fn normalize_key(event: &mut KeyEvent) {
 const TOUCH_SLOP: f32 = 8.0;
 /// Holding still this long opens the context menu.
 const LONG_PRESS: Duration = Duration::from_millis(550);
-/// Fling velocity decay time constant.
-const FLING_TAU: f32 = 0.33;
-/// Flings slower than this (physical px/s) stop.
-const FLING_MIN: f32 = 40.0;
 
 /// One finger on the screen.
 #[derive(Debug, Clone, Copy)]
@@ -78,12 +75,14 @@ pub struct TouchState {
     clicking: bool,
     /// Recent drag samples (time, dx, dy) for the fling velocity.
     samples: Vec<(Instant, f32, f32)>,
-    /// Active fling: velocity (physical px/s) and last tick.
-    fling: Option<((f32, f32), Instant)>,
+    fling: Option<Fling>,
+    scroll_snap: bool,
+    gestures: ScrollGestures,
+    /// The winit touch bound to the tagged drag, including its finishing fling.
+    gesture_finger: Option<u64>,
     /// The page scroll position the current drag or fling drives (CSS
-    /// px), or None when `route` is not the page. Kept here rather than
-    /// derived from the tab: the content thread echoes positions that lag
-    /// behind a fast finger.
+    /// px). Also tracks the latest applied remainder of a content gesture.
+    /// The content thread can echo a position that lags behind a fast finger.
     page_pos: Option<(f32, f32)>,
     /// Where the current drag or fling scrolls.
     route: TouchRoute,
@@ -94,6 +93,16 @@ pub struct TouchState {
     tapped: Option<Instant>,
     /// Content rect last seen (to notice inset changes).
     rect: Option<(i32, i32, i32, i32)>,
+}
+
+impl TouchState {
+    pub(crate) fn new() -> Self {
+        Self {
+            scroll_snap: super::memlog::system_property("debug.rabbithole.scrollsnap") == "1"
+                && std::env::var_os("RH_RENDERER_EXE").is_none(),
+            ..Self::default()
+        }
+    }
 }
 
 /// The part of the window not covered by system bars or the soft
@@ -141,6 +150,7 @@ impl App {
                 if self.touch.finger.is_some() {
                     return; // second finger: ignored (no pinch zoom yet)
                 }
+                self.cancel_touch_gesture();
                 self.touch.fling = None;
                 self.touch.samples.clear();
                 self.scroll_anim = None;
@@ -167,6 +177,9 @@ impl App {
                         self.touch.samples.push((now, dx, dy));
                         self.touch.samples.retain(|s| now.duration_since(s.0) < Duration::from_millis(100));
                         self.drag_by(f.start, dx, dy);
+                        if self.touch.finger.is_none() {
+                            return; // the gesture lost its owner
+                        }
                     }
                 }
                 f.last = pos;
@@ -189,15 +202,16 @@ impl App {
                             let span = now.duration_since(first.0).as_secs_f32().max(0.016);
                             let (sx, sy) = recent.iter().fold((0.0, 0.0), |a, s| (a.0 + s.1, a.1 + s.2));
                             let v = (sx / span, sy / span);
-                            if v.0.hypot(v.1) > FLING_MIN * 4.0 {
+                            if let Some(fling) = Fling::start(v, now) {
                                 crash::event(format_args!("fling start v={:.0},{:.0} route={}", v.0, v.1, self.touch.route.name()));
-                                self.touch.fling = Some((v, now));
+                                self.touch.fling = Some(fling);
                                 self.touch.finger = None;
                                 self.cursor = f.start;
                             }
                         }
                     }
                     self.touch.samples.clear();
+                    self.finish_touch_gesture();
                     return;
                 }
                 // A tap: a full left click where the finger went down.
@@ -213,6 +227,10 @@ impl App {
                 self.request_redraw();
             }
             TouchPhase::Cancelled => {
+                if self.touch.gestures.is_pending() && self.touch.gesture_finger != Some(touch.id) {
+                    return;
+                }
+                self.cancel_touch_gesture();
                 self.touch.finger = None;
                 self.touch.samples.clear();
                 self.clear_touch_hover();
@@ -235,12 +253,24 @@ impl App {
         let route = touch_route(over_popup, over_container);
         self.touch.route = route;
         self.touch.page_pos = (route == TouchRoute::Page && css.is_some()).then_some(scroll);
+        if experimental_route(self.touch.scroll_snap, route, on_page, vertical) {
+            if let Some(owner) = self.touch_gesture_owner() {
+                let id = self.touch.gestures.begin(owner);
+                self.touch.gesture_finger = self.touch.finger.map(|finger| finger.id);
+                self.send_active(ToContent::BeginScrollGesture { id });
+            }
+        }
         log::info!("touch drag route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name());
         crash::event(format_args!("drag start route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name()));
     }
 
     /// Move the content under the finger by (dx, dy) physical px.
     fn drag_by(&mut self, at: PhysicalPosition<f64>, dx: f32, dy: f32) {
+        // A tagged gesture keeps using the worker queue after its first
+        // remainder. Otherwise a new step could overtake a pending one.
+        if self.touch.route == TouchRoute::Content {
+            return self.touch_scroll_at(at, dx, dy);
+        }
         let Some((x, y)) = self.touch.page_pos else {
             return match self.touch.route {
                 TouchRoute::Popup => self.wheel_at(at, dx, dy),
@@ -253,7 +283,7 @@ impl App {
         let (mx, my) = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
         // A viewport locked with `overflow: hidden` does not follow the finger.
         let (lx, ly) = (tab.state.scroll_lock_x, tab.state.scroll_lock_y);
-        let next = (if lx { x } else { (x - dx / s).clamp(0.0, mx.max(0.0)) }, if ly { y } else { (y - dy / s).clamp(0.0, my.max(0.0)) });
+        let next = viewport_step((x, y), (-dx / s, -dy / s), (mx, my), (lx, ly));
         self.touch.page_pos = Some(next);
         self.set_scroll(next.0, next.1);
     }
@@ -265,7 +295,78 @@ impl App {
         let Some(css) = self.to_css(at) else { return };
         let s = self.page_scale();
         self.scroll_anim = None;
-        self.send_active(ToContent::TouchScroll { x: css.0, y: css.1, dx: -dx / s, dy: -dy / s });
+        let (x, y, dx, dy) = (css.0, css.1, -dx / s, -dy / s);
+        if !self.touch.gestures.is_pending() {
+            self.send_active(ToContent::TouchScroll { x, y, dx, dy });
+        } else if let Some(id) = self.touch.gestures.delta_id(self.touch_gesture_owner()) {
+            self.send_active(ToContent::ScrollGestureDelta { id, x, y, dx, dy });
+        } else {
+            self.cancel_touch_gesture();
+        }
+    }
+
+    fn touch_gesture_owner(&self) -> Option<GestureOwner> {
+        let tab = self.tab()?;
+        Some(GestureOwner { tab: tab.id, epoch: tab.content.as_ref()?.epoch })
+    }
+
+    /// Terminal messages go to the renderer that started the gesture.
+    fn send_touch_terminal(&self, owner: GestureOwner, message: ToContent) {
+        let Some(index) = self.tab_index(owner.tab) else { return };
+        if let Some(content) = self.tabs[index].content.as_ref().filter(|content| content.epoch == owner.epoch) {
+            content.send(message);
+        }
+    }
+
+    fn finish_touch_gesture(&mut self) {
+        if let Some((owner, id)) = self.touch.gestures.end_if_stopped(self.touch.fling.is_some()) {
+            self.send_touch_terminal(owner, ToContent::EndScrollGesture { id });
+        }
+    }
+
+    pub(crate) fn cancel_touch_gesture(&mut self) {
+        if !self.touch.gestures.is_pending() {
+            return;
+        }
+        let terminal = self.touch.gestures.cancel();
+        self.touch.gesture_finger = None;
+        self.touch.finger = None;
+        self.touch.fling = None;
+        self.touch.samples.clear();
+        self.touch.page_pos = None;
+        self.touch.route = TouchRoute::Page;
+        if let Some((owner, id)) = terminal {
+            self.send_touch_terminal(owner, ToContent::CancelScrollGesture { id });
+        }
+    }
+
+    pub(crate) fn touch_scroll_remainder(&mut self, owner: GestureOwner, id: u64, dx: f32, dy: f32) {
+        if !self.touch.gestures.accepts_remainder(self.touch_gesture_owner(), owner, id) {
+            return;
+        }
+        let Some(tab) = self.tab() else { return };
+        let locked = (tab.state.scroll_lock_x, tab.state.scroll_lock_y);
+        self.apply_touch_remainder(dx, dy, locked);
+    }
+
+    pub(crate) fn touch_gesture_closed(&mut self, owner: GestureOwner, id: u64) {
+        let active = self.touch_gesture_owner();
+        self.touch.gestures.closed(active, owner, id);
+        if !self.touch.gestures.is_pending() {
+            self.touch.gesture_finger = None;
+        }
+    }
+
+    fn apply_touch_remainder(&mut self, dx: f32, dy: f32, locked: (bool, bool)) -> bool {
+        let vp = self.css_viewport();
+        let Some(tab) = self.tab() else { return false };
+        let scroll = self.touch.page_pos.unwrap_or(tab.scroll);
+        let maximum = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
+        let next = viewport_step(scroll, (dx, dy), maximum, locked);
+        self.scroll_anim = None;
+        self.touch.page_pos = Some(next);
+        self.set_scroll(next.0, next.1);
+        true
     }
 
     /// The content thread handed back the part of a touch step that an
@@ -276,20 +377,15 @@ impl App {
     /// step was applied here.
     pub(crate) fn chain_touch_scroll(&mut self, dx: f32, dy: f32) -> bool {
         let active = self.touch.finger.is_some_and(|f| f.dragging) || self.touch.fling.is_some();
-        if !touch::chains_to_page(self.touch.route, active) {
+        if self.touch.gestures.is_pending() || !touch::chains_to_page(self.touch.route, active) {
             return false;
         }
         // A step still in flight after the latch continues from where the
         // page is going, not from the (lagging) tab position.
-        let Some(scroll) = self.touch.page_pos.or(self.tab().map(|t| t.scroll)) else { return false };
-        self.scroll_anim = None;
+        if !self.apply_touch_remainder(dx, dy, (false, false)) {
+            return false;
+        }
         self.touch.route = TouchRoute::Page;
-        let (x, y) = (scroll.0 + dx, scroll.1 + dy);
-        let vp = self.css_viewport();
-        let Some(tab) = self.tab() else { return false };
-        let next = (x.clamp(0.0, tab.max_scroll_x(vp.width).max(0.0)), y.clamp(0.0, tab.max_scroll(vp.height).max(0.0)));
-        self.touch.page_pos = Some(next);
-        self.set_scroll(next.0, next.1);
         crash::event(format_args!("touch chained to page"));
         true
     }
@@ -307,17 +403,15 @@ impl App {
     pub(crate) fn tick_touch(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         super::crash_native::persist_events(false);
-        if let Some(((vx, vy), last)) = self.touch.fling {
-            let dt = now.duration_since(last).as_secs_f32().min(0.05);
-            if dt > 0.0 {
-                let decay = (-dt / FLING_TAU).exp();
-                let (nvx, nvy) = (vx * decay, vy * decay);
-                let at = self.cursor;
-                let before = self.touch.page_pos;
-                self.drag_by(at, vx * dt, vy * dt);
-                // Stop at the page edges.
-                let stuck = before.is_some() && before == self.touch.page_pos;
-                self.touch.fling = if stuck || nvx.hypot(nvy) < FLING_MIN { None } else { Some(((nvx, nvy), now)) };
+        if let Some(((dx, dy), next)) = self.touch.fling.and_then(|fling| fling.step(now)) {
+            let before = self.touch.page_pos;
+            self.drag_by(self.cursor, dx, dy);
+            // Only a UI-side step can report a page edge synchronously.
+            let stuck = self.touch.route == TouchRoute::Page && before.is_some() && before == self.touch.page_pos;
+            // A lost owner can cancel during the delta send.
+            if self.touch.fling.is_some() {
+                self.touch.fling = if stuck { None } else { next };
+                self.finish_touch_gesture();
             }
         }
         if let Some(mut f) = self.touch.finger {
