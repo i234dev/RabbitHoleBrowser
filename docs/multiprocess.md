@@ -6,7 +6,7 @@ the variable unset, empty or invalid, the platform default applies. Windows
 and Android always use thread mode. The GUI start-up log and `about:version`
 show the selected mode. `ui-session` reports the same selection, and
 `ui-bench` reports the renderer PID and applied sandbox layers when available.
-See [Milestones](#milestones) and the [process model](#process-model-implemented-now-and-planned).
+See [Milestones](#milestones) and the [process model](#process-model).
 
 This document describes where RabbitHole is going, what each step changes in
 the code, and what each step does not protect against. File paths are relative

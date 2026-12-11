@@ -9,7 +9,7 @@ Chromium, WebKit, Gecko or system webview. It runs as a desktop browser on
 Linux, macOS and Windows, as a command line tool, as an MCP server for LLM
 agents, and as an Android app.
 
-[Download RabbitHole 0.2.66 for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.66).
+[Download the latest release for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/latest).
 
 ![about:home rendered by RabbitHole](docs/about-home.png)
 
@@ -18,7 +18,7 @@ agents, and as an Android app.
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
 [Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Capture details](docs/wikipedia.capture.json)
 
-> **Security notice.** The GUI on Linux and macOS uses renderer processes by
+> **Security notice.** Starting with 0.2.67, the GUI on Linux and macOS uses renderer processes by
 > default, grouped by site, with an OS sandbox on supported targets. Windows,
 > Android and launches with `RH_MULTIPROCESS=0` run tabs on threads in the
 > browser process without a renderer sandbox. Cross-site iframes share the
@@ -130,7 +130,7 @@ process failure affects the tabs it hosts. The start-up log and
   `AMediaCodec` on Android), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.66)
+## Status (v0.2.67)
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
@@ -174,7 +174,7 @@ committed records.
 - Cross-site iframes stay in their parent renderer. Embedded sign-in and
   widgets that depend on third-party cookies or storage may fail. Some
   popups and navigations switch renderers only after their first commit.
-  See [multiprocess limitations](docs/multiprocess.md#process-model-implemented-now-and-planned).
+  See [multiprocess limitations](docs/multiprocess.md#process-model).
 - WebGL1 and WebGL2 are experimental software implementations: no
   multisampling (`antialias` is always false), no compressed textures, no
   WebGPU, and Three.js compatibility is not established. See

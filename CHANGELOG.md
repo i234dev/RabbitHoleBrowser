@@ -6,6 +6,14 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.67
+
+The Linux and macOS GUI starts tabs in renderer processes by default.
+Set `RH_MULTIPROCESS=0` to use threads. Windows and Android continue
+to use threads. The startup log and `about:version` identify the selected
+mode. Cross-site iframes share their parent renderer, and the renderer
+limit can group different sites. [Process model](docs/multiprocess.md#process-model)
+
 ## 0.2.66
 
 Android scrolling reuses previously painted pixels, including on pages with
