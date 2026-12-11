@@ -19,8 +19,10 @@ fn load(engine: &mut Engine, html: &str) -> Page {
     engine.load_html(html, url, Viewport { width: 800.0, height: 600.0 })
 }
 
-fn counter(engine: &Engine, page: &mut Page, name: &str) -> u32 {
-    engine.eval_in_page(page, name).trim_matches(['\'', '"']).parse().unwrap()
+fn timer_gaps(engine: &Engine, page: &mut Page) -> (f64, f64) {
+    let gaps = engine.eval_in_page(page, "String(maxGap(beats)) + ',' + String(maxGap(grandchildBeats))");
+    let (parent, grandchild) = gaps.trim_matches(['\'', '"']).split_once(',').unwrap();
+    (parent.parse().unwrap(), grandchild.parse().unwrap())
 }
 
 fn escape_attr(src: &str) -> String {
@@ -39,40 +41,62 @@ fn a_hogging_cross_origin_frame_does_not_starve_the_parent() {
     let html = format!(
         r#"<!doctype html><iframe sandbox="allow-scripts" srcdoc="{child}"></iframe>
         <script>
-        window.beats = 0;
-        window.grandchildBeats = 0;
-        setInterval(() => window.beats++, 20);
-        addEventListener("message", event => {{ if (event.data === "beat") window.grandchildBeats++; }});
+        const beats = [];
+        const grandchildBeats = [];
+        setInterval(() => beats.push(performance.now()), 20);
+        addEventListener("message", event => {{
+            if (event.data === "beat") grandchildBeats.push(performance.now());
+        }});
+        function maxGap(times) {{
+            let previous = window.measureFrom;
+            let largest = 0;
+            for (const time of times) {{
+                if (time < window.measureFrom || time > window.measureUntil) continue;
+                largest = Math.max(largest, time - previous);
+                previous = time;
+            }}
+            // Count silence at both edges. An empty stream spans the entire window.
+            return Math.max(largest, window.measureUntil - previous);
+        }}
         </script>"#
     );
     let mut page = load(&mut engine, &html);
+    let warmup = Duration::from_secs(10);
+    let measurement = Duration::from_secs(4);
+    let _ = engine.eval_in_page(&mut page, &format!(
+        "window.measureFrom = performance.now() + {}; window.measureUntil = window.measureFrom + {};",
+        warmup.as_millis(),
+        measurement.as_millis()
+    ));
     let start = Instant::now();
+    let end = start + warmup + measurement;
     let mut late_worst = Duration::ZERO;
     let mut worst = Duration::ZERO;
     let mut ticks = 0;
-    while start.elapsed() < Duration::from_secs(14) {
+    while let Some(remaining) = end.checked_duration_since(Instant::now()) {
         let due = page.next_script_due().expect("the page has repeating timers");
         let wait_ms = due - engine.start.elapsed().as_secs_f64() * 1000.0;
         if wait_ms > 0.0 {
-            std::thread::sleep(Duration::from_secs_f64(wait_ms / 1000.0));
+            std::thread::sleep(Duration::from_secs_f64(wait_ms / 1000.0).min(remaining));
+        }
+        if Instant::now() >= end {
+            break;
         }
         let t = Instant::now();
         engine.tick(&mut page);
         ticks += 1;
         let spent = t.elapsed();
         worst = worst.max(spent);
-        if start.elapsed() > Duration::from_secs(10) {
+        if start.elapsed() >= warmup {
             late_worst = late_worst.max(spent);
         }
     }
-    let beats = counter(&engine, &mut page, "window.beats");
-    let grandchild_beats = counter(&engine, &mut page, "window.grandchildBeats");
-    eprintln!("beats={beats} grandchild beats={grandchild_beats} ticks={ticks} worst tick={worst:?} late worst tick={late_worst:?}");
-    // Unthrottled, the frame's 3 s tasks leave the parent a handful of
-    // timer runs in 14 s.
-    assert!(beats >= 150, "the parent's timers starved: {beats} runs");
-    assert!(grandchild_beats >= 80, "the grandchild's timers or messages starved: {grandchild_beats} runs");
+    let (parent_gap, grandchild_gap) = timer_gaps(&engine, &mut page);
+    eprintln!("parent longest pause={parent_gap:.1} ms grandchild longest pause={grandchild_gap:.1} ms ticks={ticks} worst tick={worst:?} late worst tick={late_worst:?}");
+    // Both streams should keep progressing after the iframe has been throttled.
+    let limit = Duration::from_millis(900);
+    assert!(parent_gap < limit.as_millis() as f64, "the parent's timers starved for {parent_gap:.1} ms");
+    assert!(grandchild_gap < limit.as_millis() as f64, "the grandchild's timers or messages starved for {grandchild_gap:.1} ms");
     assert!(ticks < 1500, "an overdue task caused repeated wakeups: {ticks} ticks");
-    // Once the frame's budget has shrunk, no tick holds the thread long.
-    assert!(late_worst < Duration::from_millis(900), "a tick still blocked for {late_worst:?}");
+    assert!(late_worst < limit, "a tick still blocked for {late_worst:?}");
 }
