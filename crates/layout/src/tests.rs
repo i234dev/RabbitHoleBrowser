@@ -70,6 +70,16 @@ impl Fixture {
         build_display_list(&t, &ctx)
     }
 
+    /// The display list with the elements `ids` promoted to animated runs.
+    fn display_list_promoting(&self, ids: &[&str]) -> crate::DisplayList {
+        let images = HashMap::new();
+        let bgs = HashMap::new();
+        let ctx = self.ctx(&images, &bgs);
+        let t = layout(&ctx);
+        let promoted: std::collections::HashSet<_> = ids.iter().map(|i| self.doc.element_by_id(i).unwrap()).collect();
+        crate::build_display_list_promoting(&t, &ctx, None, None, &promoted)
+    }
+
     fn find<'t>(&self, tree: &'t LayoutTree, tag: &str) -> Vec<&'t LayoutBox> {
         let mut out = Vec::new();
         fn walk<'t>(b: &'t LayoutBox, doc: &Document, tag: &str, out: &mut Vec<&'t LayoutBox>) {
@@ -2461,4 +2471,98 @@ fn a_wide_blur_filter_under_a_page_scale_stays_fast_and_in_bounds() {
     let mid = canvas.data[(3000 * w + 1000) as usize];
     assert!(((mid >> 8) & 0xff) as i32 - 128 <= 4 && (mid >> 16) & 0xff <= 4, "{mid:06x}");
     assert!(took.as_millis() < 3000, "{took:?}");
+}
+
+const ANIMATED_CSS: &str = "body{margin:0} #above{height:30px;background:blue} #a{position:relative;width:50px;height:50px;background:red;transform:translateX(10px);opacity:.5} #below{position:relative;z-index:2;height:30px;background:green}";
+
+#[test]
+fn promoted_elements_are_recorded_as_animated_runs() {
+    let fx = Fixture::new("<div id=above></div><div id=a></div><div id=below></div>", ANIMATED_CSS);
+    let plain = fx.display_list();
+    assert!(plain.animated.is_empty());
+    let list = fx.display_list_promoting(&["a"]);
+    assert_eq!(list.animated.len(), 1);
+    let run = list.animated[0];
+    assert_eq!(run.node, fx.doc.element_by_id("a").unwrap());
+    assert_eq!(run.start, run.transform);
+    assert!(matches!(list.items[run.start], DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 10.0, 0.0])));
+    assert!(matches!(list.items[run.end - 1], DisplayItem::PopTransform));
+    assert!(matches!(list.items[run.layer], DisplayItem::PushLayer(_)));
+    assert_eq!(run.values(&list.items), Some(([1.0, 0.0, 0.0, 1.0, 10.0, 0.0], 0.5)));
+    // The neutral painting has no transform and full opacity.
+    let neutral = run.neutral_items(&list.items);
+    assert!(matches!(neutral[0], DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])));
+    assert!(matches!(neutral[run.pop_layer - run.start], DisplayItem::PopLayer(o) if o == 1.0));
+    assert_eq!(neutral.len(), run.end - run.start);
+}
+
+#[test]
+fn promoted_elements_keep_their_shape_at_identity_and_full_opacity() {
+    let css = "body{margin:0} #a{position:relative;width:50px;height:50px;background:red}";
+    let fx = Fixture::new("<div id=a></div>", css);
+    let list = fx.display_list_promoting(&["a"]);
+    assert_eq!(list.animated.len(), 1, "no transform and opacity 1 still make a run");
+    assert_eq!(list.animated[0].values(&list.items), Some(([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0)));
+    // Fully transparent: still painted (and hit-testable) inside its group.
+    let fx = Fixture::new("<div id=a></div>", &format!("{css} #a{{opacity:0}}"));
+    let list = fx.display_list_promoting(&["a"]);
+    assert_eq!(list.animated[0].values(&list.items).map(|v| v.1), Some(0.0));
+    assert!(fx.display_list().items.len() < list.items.len());
+}
+
+#[test]
+fn only_simple_elements_are_promoted() {
+    for extra in ["filter:blur(2px)", "mix-blend-mode:multiply", "clip-path:circle(20px)", "backdrop-filter:blur(2px)", "position:sticky;top:0"] {
+        let fx = Fixture::new("<div id=a></div>", &format!("body{{margin:0}} #a{{width:50px;height:50px;background:red;{extra}}}"));
+        assert!(fx.display_list_promoting(&["a"]).animated.is_empty(), "{extra}");
+    }
+}
+
+#[test]
+fn layer_plan_gives_an_animated_run_its_own_layer() {
+    use crate::LayerKind::{Animated, Scroll};
+    let fx = Fixture::new("<div id=above></div><div id=a></div><div id=below></div>", ANIMATED_CSS);
+    let list = fx.display_list_promoting(&["a"]);
+    let plan = list.layer_plan().unwrap();
+    assert_eq!(layer_kinds(&plan), [Animated(0), Scroll]);
+    let run = list.animated[0];
+    assert_eq!(plan.base, run.start);
+    assert_eq!(plan.layers[0].1, run.start..run.end);
+    assert_eq!(plan.layers[1].1.end, list.items.len());
+    assert!(list.plan_is_scroll_independent(&plan));
+    // Without promotion there is nothing to split.
+    assert_eq!(fx.display_list().layer_plan(), Err("no-layers"));
+}
+
+#[test]
+fn animation_only_changes_are_recognized() {
+    let html = "<div id=above></div><div id=a></div><div id=below></div>";
+    let before = Fixture::new(html, ANIMATED_CSS).display_list_promoting(&["a"]);
+    let moved = ANIMATED_CSS.replace("translateX(10px)", "translateX(40px) rotate(3deg)").replace("opacity:.5", "opacity:.25");
+    let after = Fixture::new(html, &moved).display_list_promoting(&["a"]);
+    assert!(after.same_but_animation(&before));
+    assert!(before.same_but_animation(&before));
+    // Anything else differs: another color, size or a changed shape.
+    let recolored = ANIMATED_CSS.replace("background:green", "background:black");
+    assert!(!Fixture::new(html, &recolored).display_list_promoting(&["a"]).same_but_animation(&before));
+    let taller = ANIMATED_CSS.replace("width:50px;height:50px", "width:50px;height:60px");
+    assert!(!Fixture::new(html, &taller).display_list_promoting(&["a"]).same_but_animation(&before));
+    let unpromoted = Fixture::new(html, ANIMATED_CSS).display_list();
+    assert!(!unpromoted.same_but_animation(&before));
+}
+
+#[test]
+fn scroll_independent_plans_exclude_nested_fixed_and_backdrops() {
+    // A fixed header and a sticky heading are layers: the base does not move.
+    let fx = Fixture::new("<header></header><section><h2>S</h2></section><main></main>",
+        "body{margin:0} header{position:fixed;top:0;width:100%;height:20px} section{height:500px} h2{position:sticky;top:0;height:20px;margin:0} main{height:2000px}");
+    let list = fx.display_list();
+    let plan = list.layer_plan().unwrap();
+    assert!(list.plan_is_scroll_independent(&plan));
+    // A fixed layer that blends with the page keeps a snapshot of it.
+    let fx = Fixture::new("<main></main><header></header>",
+        "body{margin:0} main{height:2000px} header{position:fixed;top:0;width:100%;height:20px;backdrop-filter:blur(4px)}");
+    let list = fx.display_list();
+    let plan = list.layer_plan().unwrap();
+    assert!(!list.plan_is_scroll_independent(&plan));
 }

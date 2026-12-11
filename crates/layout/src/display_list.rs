@@ -202,6 +202,9 @@ pub struct DisplayList {
     /// Bounds of `position: fixed` boxes (viewport coordinates): what must
     /// be repainted when the page scrolls under them.
     pub fixed_bounds: Vec<Rect>,
+    /// Elements built for a compositor that animates their transform and
+    /// opacity (see [`AnimatedRun`]); empty unless the build promoted some.
+    pub animated: Vec<AnimatedRun>,
     /// The (non-collapsed) document selection this list paints.
     pub selection: Option<rabbithole_dom::SelectionRange>,
     /// [`rabbithole_dom::Document::custom_highlights_key`] when built.
@@ -235,11 +238,12 @@ impl DisplayList {
             .filter(|(_, p)| p.port.is_none()).map(|(n, p)| (p.item, n)).collect();
         starts.sort_unstable();
         let sticky_at = |i: usize| starts.binary_search_by_key(&i, |s| s.0).ok().map(|k| starts[k].1);
+        let animated_at = |i: usize| self.animated.iter().position(|r| r.start == i);
         // First top-level fixed group or sticky box.
         let mut depth = 0usize;
         let mut base = None;
         for (i, item) in self.items.iter().enumerate() {
-            if depth == 0 && (matches!(item, PushFixed) || sticky_at(i).is_some()) {
+            if depth == 0 && (matches!(item, PushFixed) || sticky_at(i).is_some() || animated_at(i).is_some()) {
                 base = Some(i);
                 break;
             }
@@ -249,7 +253,7 @@ impl DisplayList {
                 _ => {}
             }
         }
-        let base = base.ok_or(if self.fixed_bounds.is_empty() { "no-layers" } else { "nested-fixed" })?;
+        let base = base.ok_or(if self.fixed_bounds.is_empty() && self.animated.is_empty() { "no-layers" } else { "nested-fixed" })?;
         let mut layers: Vec<(LayerKind, std::ops::Range<usize>)> = Vec::new();
         let mut open: Option<LayerKind> = None;
         let (mut depth, mut fixed) = (0usize, 0usize);
@@ -257,7 +261,7 @@ impl DisplayList {
             if depth == 0 && fixed == 0 && open != Some(LayerKind::Fixed) {
                 let kind = match item {
                     PushFixed => Some(LayerKind::Fixed),
-                    _ => sticky_at(i).map(LayerKind::Sticky),
+                    _ => sticky_at(i).map(LayerKind::Sticky).or_else(|| animated_at(i).map(LayerKind::Animated)),
                 };
                 let kind = kind.unwrap_or(LayerKind::Scroll);
                 // Adjacent fixed groups share a layer.
@@ -295,7 +299,7 @@ impl DisplayList {
             let last = layers.last_mut().expect("a layer is open");
             last.1.end = i + 1;
             // A group is complete when its scope closes.
-            if depth == 0 && fixed == 0 && matches!(open, Some(LayerKind::Fixed | LayerKind::Sticky(_))) {
+            if depth == 0 && fixed == 0 && matches!(open, Some(LayerKind::Fixed | LayerKind::Sticky(_) | LayerKind::Animated(_))) {
                 open = None;
             }
         }
@@ -303,6 +307,91 @@ impl DisplayList {
         // Each layer costs a raster and a composite per frame.
         if layers.len() > LayerPlan::MAX_LAYERS { return Err("too-many-layers"); }
         Ok(LayerPlan { base, layers })
+    }
+
+    /// Is this list the same as `old` except for the matrices and opacities
+    /// of its [`AnimatedRun`]s (and the displacements of sticky boxes,
+    /// which a compositor positions by itself)? Then a frame painted from
+    /// `old` only needs new layer properties. Anything the item comparison
+    /// cannot vouch for counts as a difference.
+    pub fn same_but_animation(&self, old: &DisplayList) -> bool {
+        use DisplayItem::*;
+        if self.items.len() != old.items.len()
+            || self.animated != old.animated
+            || self.sticky != old.sticky
+            || self.fixed_bounds != old.fixed_bounds
+            || self.selection != old.selection
+            || self.highlights_key != old.highlights_key
+        {
+            return false;
+        }
+        let mut skip: Vec<usize> = self.animated.iter().flat_map(|r| [r.transform, r.pop_layer]).chain(self.sticky.iter().filter(|p| p.port.is_none()).map(|p| p.item)).collect();
+        skip.sort_unstable();
+        let mut next = skip.iter().copied().peekable();
+        for (i, (a, b)) in old.items.iter().zip(&self.items).enumerate() {
+            while next.next_if(|&k| k < i).is_some() {}
+            if next.peek() == Some(&i) {
+                if !matches!((a, b), (PushTransform(_), PushTransform(_)) | (PopLayer(_), PopLayer(_))) {
+                    return false;
+                }
+                continue;
+            }
+            match b {
+                Image { image, .. } | ImageTiled { image, .. } if image.is_animated() => return false,
+                _ if !crate::damage::item_eq(a, b) => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Does the page canvas (`items[..plan.base]`) paint the same pixels at
+    /// any page scroll? True when every fixed group and every page-scrolled
+    /// sticky box of the list starts a layer of `plan` that the compositor
+    /// positions by itself, and no layer snapshots the pixels below it.
+    /// (Fixed backgrounds, which rebuild the list on scroll, are not
+    /// visible here: see [`crate::LayoutTree::depends_on_page_scroll`].)
+    pub fn plan_is_scroll_independent(&self, plan: &LayerPlan) -> bool {
+        if plan.layers.iter().any(|l| matches!(l.0, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_))) {
+            return false;
+        }
+        // Every sticky box is the start of a layer (not nested in another).
+        let sticky = self.sticky.iter().filter(|p| p.port.is_none()).count();
+        if plan.layers.iter().filter(|l| matches!(l.0, LayerKind::Sticky(_))).count() != sticky {
+            return false;
+        }
+        // Fixed groups only as top-level layer starts, never wrapped in an
+        // effect group or inside the base.
+        let (mut depth, mut fixed) = (0usize, 0usize);
+        for (i, item) in self.items.iter().enumerate() {
+            match item {
+                DisplayItem::PushFixed => {
+                    if i < plan.base || depth != 0 || fixed != 0 {
+                        return false;
+                    }
+                    fixed += 1;
+                }
+                DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
+                DisplayItem::PushClip(_) | DisplayItem::PushClipRounded(..) | DisplayItem::PushClipPath { .. } | DisplayItem::PushTransform(_) | DisplayItem::PushLayer(_) => depth += 1,
+                DisplayItem::PopClip | DisplayItem::PopTransform | DisplayItem::PopLayer(_) => depth = depth.saturating_sub(1),
+                other => {
+                    if Self::nested_has_fixed(other) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// A group item (filter, blend, isolation, 3D) holds a fixed scope.
+    fn nested_has_fixed(item: &DisplayItem) -> bool {
+        let any = |items: &[DisplayItem]| items.iter().any(|i| matches!(i, DisplayItem::PushFixed) || Self::nested_has_fixed(i));
+        match item {
+            DisplayItem::Filtered { items, .. } | DisplayItem::Blended { items, .. } | DisplayItem::Isolated { items, .. } => any(items),
+            DisplayItem::Transform3d(g) => any(&g.items),
+            _ => false,
+        }
     }
 }
 
@@ -323,6 +412,9 @@ pub enum LayerKind {
     /// A sticky box that filters or blends with what is below it: like
     /// [`LayerKind::FixedBackdrop`], over a snapshot of the page below.
     StickyBackdrop(usize),
+    /// An element whose transform and opacity the compositor animates
+    /// (index into [`DisplayList::animated`]), painted without them.
+    Animated(usize),
 }
 
 /// See [`DisplayList::layer_plan`].
@@ -336,6 +428,41 @@ pub struct LayerPlan {
 
 impl LayerPlan {
     pub const MAX_LAYERS: usize = 16;
+}
+
+/// An element whose own transform and opacity a compositor animates: its
+/// stacking context is a top-level run of the list
+/// (`items[start..end]`, from its `PushTransform` to the matching
+/// `PopTransform`), with a group around its painting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnimatedRun {
+    pub node: NodeId,
+    pub start: usize,
+    pub end: usize,
+    /// Index of its own `PushTransform` (the same as `start`).
+    pub transform: usize,
+    /// Indices of its group's `PushLayer` and `PopLayer(opacity)`.
+    pub layer: usize,
+    pub pop_layer: usize,
+}
+
+impl AnimatedRun {
+    /// The element's matrix (document coordinates) and opacity in `items`.
+    pub fn values(&self, items: &[DisplayItem]) -> Option<([f32; 6], f32)> {
+        match (items.get(self.transform), items.get(self.pop_layer)) {
+            (Some(DisplayItem::PushTransform(m)), Some(DisplayItem::PopLayer(o))) => Some((*m, *o)),
+            _ => None,
+        }
+    }
+
+    /// `items[start..end]` painted with an identity transform and full
+    /// opacity: what the compositor rasterizes once.
+    pub fn neutral_items(&self, items: &[DisplayItem]) -> Vec<DisplayItem> {
+        let mut out = items[self.start..self.end].to_vec();
+        out[self.transform - self.start] = DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        out[self.pop_layer - self.start] = DisplayItem::PopLayer(1.0);
+        out
+    }
 }
 
 /// Where a sticky box's displacement lives in the list.
@@ -523,6 +650,15 @@ impl DisplayList {
 }
 
 pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>) -> DisplayList {
+    build_promoting(tree, ctx, highlights, filter_resources, None)
+}
+
+/// [`build`], recording in [`DisplayList::animated`] the elements of
+/// `promoted` whose stacking context is simple enough for a compositor to
+/// move and fade on its own (no filter, mask, blend mode, clip or 3D
+/// transform, nothing fixed or sticky inside). Their transform and group
+/// are always emitted, so the list keeps its shape while they animate.
+pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, promoted: Option<&std::collections::HashSet<NodeId>>) -> DisplayList {
     let mut list = DisplayList::default();
     // The selection and custom highlights (nothing to do, and no
     // per-fragment cost, without them).
@@ -636,6 +772,7 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         any_inline_opacity,
         any_inline_outline,
         sel,
+        promoted,
     };
     p.paint_stacking_context(root, bounds);
     for (node, b) in top_layer {
@@ -643,7 +780,30 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
     }
     let hits = std::mem::take(&mut p.hits);
     list.hits = hits;
+    list.validate_animated();
     list
+}
+
+impl DisplayList {
+    /// Keep only the runs whose items still have the recorded shape (an
+    /// enclosing group may have moved items around).
+    fn validate_animated(&mut self) {
+        if self.animated.is_empty() {
+            return;
+        }
+        let items = &self.items;
+        self.animated.retain(|r| {
+            r.start == r.transform
+                && r.end <= items.len()
+                && r.start < r.layer
+                && r.layer < r.pop_layer
+                && r.pop_layer + 1 < r.end
+                && matches!(items[r.start], DisplayItem::PushTransform(_))
+                && matches!(items[r.end - 1], DisplayItem::PopTransform)
+                && matches!(items[r.layer], DisplayItem::PushLayer(_))
+                && matches!(items[r.pop_layer], DisplayItem::PopLayer(_))
+        });
+    }
 }
 
 /// The outer edge of an outline of width `w` drawn `off` outside `rect`
@@ -656,6 +816,8 @@ fn outline_rect(rect: Rect, w: f32, off: f32) -> Rect {
 
 struct Painter<'l, 't, 'a> {
     list: &'l mut DisplayList,
+    /// Elements to record as [`AnimatedRun`]s.
+    promoted: Option<&'l std::collections::HashSet<NodeId>>,
     /// While painting an inline element with opacity as a group: only its
     /// fragments (and floats) are painted.
     inline_group: Option<NodeId>,
@@ -1001,6 +1163,21 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let sticky_start = self.list.sticky.len();
         let mut pushed_transform = false;
         let sticky = root.style.position == rabbithole_style::Position::Sticky;
+        // A compositor animates this element's transform and opacity.
+        let promote = self.promoted.is_some_and(|p| root.node.is_some_and(|n| p.contains(&n)))
+            && root.pseudo.is_none()
+            && !std::ptr::eq(root, self.root)
+            && !sticky
+            && sdx == 0.0
+            && sdy == 0.0
+            && root.wm_transform.is_none()
+            && root.style.filters.is_empty()
+            && root.style.backdrop_filters.is_empty()
+            && root.style.mix_blend_mode == 0
+            && root.style.clip_rect.is_none()
+            && root.style.clip_path.is_none()
+            && !root.style.has_motion_path()
+            && !root.style.mask_layers.iter().any(|l| !matches!(l.image, rabbithole_style::BackgroundImage::None));
         if sdx != 0.0 || sdy != 0.0 || sticky {
             // Sticky boxes always get the wrapper so scrolling can patch it.
             self.list.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, sdx, sdy]));
@@ -1107,6 +1284,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if singular {
             self.list.items.truncate(start);
             self.list.sticky.truncate(sticky_start);
+            self.forget_runs(start);
             self.scope = saved_scope;
             self.bounds = saved_bounds;
             self.flipped = saved_flip;
@@ -1116,6 +1294,10 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             return;
         }
+        // Promoted: always a transform, so the list keeps its shape.
+        let promote = promote && group3d.is_none();
+        let matrix = if promote && matrix.is_none() { Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]) } else { matrix };
+        let run_transform = self.list.items.len();
         if let Some(m) = matrix {
             self.list.push(DisplayItem::PushTransform(m));
             let inverse = crate::tree::invert_matrix(m);
@@ -1159,12 +1341,13 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         };
         let opacity = root.style.opacity.clamp(0.0, 1.0);
         let layer = opacity < 1.0 || root.style.mix_blend_mode != 0;
-        if layer && opacity <= 0.0 {
+        if layer && opacity <= 0.0 && !promote {
             // Invisible but still hit-testable (transparent overlays,
             // styled file inputs, ...): record hits, drop the paint.
             self.paint_stacking_context_inner(root);
             self.list.items.truncate(start);
             self.list.sticky.truncate(sticky_start);
+            self.forget_runs(start);
             self.scope = saved_scope;
             self.bounds = saved_bounds;
             self.flipped = saved_flip;
@@ -1198,7 +1381,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // Other blended boxes (without masks) paint into an offscreen
         // group composited with exact alpha (antialiased edges blend).
         let blend_group = root.style.mix_blend_mode != 0 && !blend_outside && mask.is_none() && self.list.sticky.len() == sticky_start;
-        let layer = (layer || mask.is_some()) && !(blend_outside && opacity >= 1.0 && mask.is_none()) && !blend_group;
+        let layer = (layer || mask.is_some() || promote) && !(blend_outside && opacity >= 1.0 && mask.is_none()) && !blend_group;
+        let layer_at = self.list.items.len();
         if layer {
             self.list.push(DisplayItem::PushLayer(root.subtree_bounds()));
         }
@@ -1212,6 +1396,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let url_filters = crate::filter::resolve_urls(root, &root.style.filters, self.ctx, &self.list.items[filter_start.0..], self.filter_resources);
         if !root.style.filters.is_empty() && self.list.sticky.len() == filter_start.1 && !matches!(url_filters, Some(None)) {
             let items: Vec<DisplayItem> = self.list.items.drain(filter_start.0..).collect();
+            self.forget_runs(filter_start.0);
             let e = crate::filter::spread(&root.style.filters);
             let mut b = root.subtree_bounds();
             // 3D-transformed descendants may project far outside the boxes.
@@ -1237,6 +1422,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             && self.blends > blends_before
         {
             let items: Vec<DisplayItem> = self.list.items.drain(filter_start.0..).collect();
+            self.forget_runs(filter_start.0);
             let mut bounds = root.subtree_bounds();
             if let Some(x) = crate::paint3d::extent(items.iter()) {
                 bounds = bounds.union(&x);
@@ -1245,11 +1431,13 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             // Its blends need no outer isolation.
             self.blends = blends_before;
         }
+        let mask_none = mask.is_none();
         if let Some(items) = mask {
             self.list.push(DisplayItem::LayerMask(items));
         }
         if blend_group && self.list.sticky.len() == filter_start.1 {
             let items: Vec<DisplayItem> = self.list.items.drain(filter_start.0..).collect();
+            self.forget_runs(filter_start.0);
             let mut bounds = root.subtree_bounds();
             if let Some(x) = crate::paint3d::extent(items.iter()) {
                 bounds = bounds.union(&x);
@@ -1260,6 +1448,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.list.push(DisplayItem::LayerBlend(root.style.mix_blend_mode));
             self.blends += 1;
         }
+        let pop_at = self.list.items.len();
         if layer {
             self.list.push(DisplayItem::PopLayer(opacity));
         }
@@ -1274,12 +1463,19 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             // not patched on scroll inside a 3D group).
             self.list.sticky.truncate(sticky_start);
             g.items = self.list.items.drain(start..).collect();
+            self.forget_runs(start);
             if blend_outside {
                 g.blend = root.style.mix_blend_mode;
             }
             self.list.push(DisplayItem::Transform3d(Box::new(g)));
         }
         self.pop_wrappers(pushed_matrix, pushed_transform);
+        if promote && layer && pushed_matrix && !pushed_transform && !clipped && !rect_clipped && mask_none && self.list.sticky.len() == sticky_start && run_transform == start {
+            let fixed_inside = self.list.items[start..].iter().any(|i| matches!(i, DisplayItem::PushFixed) || DisplayList::nested_has_fixed(i));
+            if let (Some(node), false) = (root.node, fixed_inside) {
+                self.list.animated.push(AnimatedRun { node, start, end: self.list.items.len(), transform: run_transform, layer: layer_at, pop_layer: pop_at });
+            }
+        }
         if let Some(o) = saved_snap {
             self.snap_origin = o;
         }
@@ -1288,6 +1484,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.flipped = saved_flip;
         self.wm_bg = saved_wm_bg;
         self.wm_m = saved_wm_m;
+    }
+
+    /// Items from `from` on were removed or regrouped: runs recorded in
+    /// them no longer point at their items.
+    fn forget_runs(&mut self, from: usize) {
+        if !self.list.animated.is_empty() {
+            self.list.animated.retain(|r| r.start < from);
+        }
     }
 
     /// Push the `clip-path` of `b` (paint clip + hit scope); false when it
@@ -1905,6 +2109,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.hits.svg_roots.truncate(svgs);
         self.hits.scopes.truncate(scopes);
         self.scope = scope;
+        self.forget_runs(start);
         self.list
             .items
             .drain(start..)
@@ -2989,6 +3194,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if opacity <= 0.0 {
             // Invisible: keep the hits, drop the paint.
             self.list.items.truncate(start);
+            self.forget_runs(start);
             return;
         }
         self.list.push(DisplayItem::PopLayer(opacity));

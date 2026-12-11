@@ -1094,6 +1094,32 @@ impl Engine {
         page.scroll_anchor = page.layout.scroll_anchor(page.page_scroll, &page.doc, &page.styles, focused);
     }
 
+    /// A compositor shows promotable animated elements as layers (see
+    /// `AnimationState::promote_layers`): the display list is rebuilt when
+    /// this changes.
+    pub fn set_compositor_layers(&self, page: &mut Page, on: bool) {
+        if page.anim.promote_layers != on {
+            page.anim.promote_layers = on;
+            page.incr.dl_dirty = true;
+        }
+    }
+
+    /// Does the canvas last marked painted still show the display list,
+    /// except for the matrices and opacities of animated runs (see
+    /// [`rabbithole_layout::DisplayList::same_but_animation`])? Only then
+    /// can a compositor follow the page with new layer properties.
+    pub fn only_animation_changed(&self, page: &mut Page) -> bool {
+        self.present(page);
+        if page.incr.video_frame_pending {
+            return false;
+        }
+        match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
+            (CanvasSync::Current(_), _) => true,
+            (CanvasSync::Stale(_), Some(prev)) => page.display_list.same_but_animation(prev),
+            _ => false,
+        }
+    }
+
     /// Rebuild the display list if layout or paint inputs changed.
     pub fn flush_display_list(&self, page: &mut Page) {
         self.flush_layout(page);

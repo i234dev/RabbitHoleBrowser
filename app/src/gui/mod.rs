@@ -13,6 +13,7 @@ mod android_present;
 #[cfg(not(target_os = "android"))]
 mod appicon;
 pub mod bench;
+pub mod composite_bench;
 pub mod chrome;
 pub mod console;
 pub mod content;
@@ -32,6 +33,7 @@ pub mod omnibox;
 pub mod pages;
 pub mod reader_page;
 pub mod pdf;
+mod gpu;
 mod render;
 pub mod smooth;
 pub mod memlog;
@@ -263,6 +265,12 @@ pub struct App {
     pub(crate) scrollbar_drag: Option<interact::ScrollbarDrag>,
     pub(crate) window: Option<Rc<Window>>,
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    /// The GPU presenter (`RH_GPU_COMPOSITE=1`); replaces `surface` while it works.
+    pub(crate) gpu: Option<gpu::Presenter>,
+    /// The window chrome changed since the GPU path last painted it.
+    pub(crate) chrome_dirty: std::cell::Cell<bool>,
+    /// What the last GPU chrome pass found (overlay ink in the page area, canvas size).
+    pub(crate) gpu_chrome: (bool, (u32, u32)),
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
     /// Pixels of the mobile toolbar and bottom bar, reused while nothing they show changed.
@@ -421,6 +429,9 @@ impl App {
             scrollbar_drag: None,
             window: None,
             surface: None,
+            gpu: None,
+            chrome_dirty: std::cell::Cell::new(true),
+            gpu_chrome: (false, (0, 0)),
             sink,
             canvas: Canvas::new(1, 1),
             toolbar_cache: Default::default(),
@@ -647,6 +658,15 @@ impl App {
     }
 
     pub(crate) fn request_redraw(&self) {
+        self.chrome_dirty.set(true);
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// Redraw because only the page changed (new layer properties): the
+    /// GPU path then reuses the chrome it painted last time.
+    pub(crate) fn request_page_redraw(&self) {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -807,7 +827,57 @@ impl App {
             download: None,
             site,
         };
-        Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
+        let handle = ContentHandle::spawn(tab_id, epoch, config, self.sink.clone());
+        if self.gpu.is_some() {
+            handle.send(ToContent::Compositor(true));
+        }
+        Some(handle)
+    }
+
+    /// Is there anything to draw into (a softbuffer surface or the GPU
+    /// presenter)?
+    pub(crate) fn has_surface(&self) -> bool {
+        self.surface.is_some() || self.gpu.is_some()
+    }
+
+    /// Start the GPU presenter for `window` when it was asked for. On
+    /// success every tab's content thread is told the compositor is on.
+    fn start_gpu(&mut self, window: &Rc<Window>) -> bool {
+        if !gpu::requested() {
+            return false;
+        }
+        let size = window.inner_size();
+        match gpu::Presenter::new(window, (size.width, size.height)) {
+            Ok(p) => {
+                gpu::log(&format!("presenter active ({})", p.description));
+                self.gpu = Some(p);
+                for tab in &self.tabs {
+                    tab.send(ToContent::Compositor(true));
+                }
+                true
+            }
+            Err(e) => {
+                gpu::log(&format!("unavailable, using the software presenter: {e}"));
+                false
+            }
+        }
+    }
+
+    /// The GPU presenter failed: go back to softbuffer and software
+    /// compositing in the content threads.
+    pub(crate) fn drop_gpu(&mut self, why: &str) {
+        gpu::log(&format!("presenter dropped: {why}"));
+        self.gpu = None;
+        for tab in &self.tabs {
+            tab.send(ToContent::Compositor(false));
+        }
+        if let Some(window) = self.window.clone() {
+            match softbuffer::Context::new(window.clone()).and_then(|c| softbuffer::Surface::new(&c, window.clone())) {
+                Ok(s) => self.surface = Some(s),
+                Err(e) => log_error(&format!("could not recreate the surface: {e}")),
+            }
+        }
+        self.request_redraw();
     }
 
     /// Replace a tab's content thread (it stopped responding): the old
@@ -1007,7 +1077,7 @@ impl App {
 
     /// Android: the app is out of view: no native window or the activity is stopped.
     pub(crate) fn is_backgrounded(&self) -> bool {
-        self.surface.is_none() || self.hidden
+        !self.has_surface() || self.hidden
     }
 
     /// The app went out of view (window destroyed or activity stopped;
@@ -1048,7 +1118,7 @@ impl App {
     /// Waits until both the window and the activity are back.
     #[cfg(target_os = "android")]
     fn enter_foreground(&mut self) {
-        if !self.in_background || self.hidden || self.surface.is_none() {
+        if !self.in_background || self.hidden || !self.has_surface() {
             return;
         }
         self.in_background = false;
@@ -2161,6 +2231,12 @@ impl App {
                     self.request_redraw();
                 }
             }
+            FromContent::LayerProps { seq, props } => {
+                if let Some(frame) = self.tabs[idx].frame.as_mut().filter(|f| f.seq == seq) {
+                    frame.layer_props = props;
+                    if active { self.request_page_redraw(); }
+                }
+            }
             FromContent::Frame(frame) => {
                 if active {
                     self.stats.scroll.frame_arrived(frame.scroll.1);
@@ -3058,10 +3134,12 @@ impl ApplicationHandler<UserEvent> for App {
         // Android destroys the native window whenever the app goes to the
         // background: a new surface is made for the same window.
         #[cfg(target_os = "android")]
-        if let (Some(window), None) = (self.window.clone(), self.surface.as_ref()) {
-            match softbuffer::Context::new(window.clone()).and_then(|c| softbuffer::Surface::new(&c, window.clone())) {
-                Ok(s) => self.surface = Some(s),
-                Err(e) => log_error(&format!("could not recreate the surface: {e}")),
+        if let (Some(window), None, None) = (self.window.clone(), self.surface.as_ref(), self.gpu.as_ref()) {
+            if !self.start_gpu(&window) {
+                match softbuffer::Context::new(window.clone()).and_then(|c| softbuffer::Surface::new(&c, window.clone())) {
+                    Ok(s) => self.surface = Some(s),
+                    Err(e) => log_error(&format!("could not recreate the surface: {e}")),
+                }
             }
             self.enter_foreground();
             self.request_redraw();
@@ -3087,20 +3165,22 @@ impl ApplicationHandler<UserEvent> for App {
         };
         #[cfg(not(target_os = "android"))]
         appicon::set_dock_icon();
-        let context = match softbuffer::Context::new(window.clone()) {
-            Ok(c) => c,
-            Err(e) => {
-                log_error(&format!("could not create graphics context: {e}"));
-                event_loop.exit();
-                return;
-            }
-        };
-        match softbuffer::Surface::new(&context, window.clone()) {
-            Ok(s) => self.surface = Some(s),
-            Err(e) => {
-                log_error(&format!("could not create surface: {e}"));
-                event_loop.exit();
-                return;
+        if !self.start_gpu(&window) {
+            let context = match softbuffer::Context::new(window.clone()) {
+                Ok(c) => c,
+                Err(e) => {
+                    log_error(&format!("could not create graphics context: {e}"));
+                    event_loop.exit();
+                    return;
+                }
+            };
+            match softbuffer::Surface::new(&context, window.clone()) {
+                Ok(s) => self.surface = Some(s),
+                Err(e) => {
+                    log_error(&format!("could not create surface: {e}"));
+                    event_loop.exit();
+                    return;
+                }
             }
         }
         // On Android this would pop the soft keyboard up: it is shown when
@@ -3119,6 +3199,7 @@ impl ApplicationHandler<UserEvent> for App {
     #[cfg(target_os = "android")]
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.surface = None;
+        self.gpu = None;
         self.enter_background("app suspended, surface lost");
     }
 

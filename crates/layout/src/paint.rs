@@ -703,6 +703,29 @@ impl RasterForeground {
     }
 }
 
+/// Compositor properties of a [`PageLayer`]: an affine transform
+/// (`[a, b, c, d, e, f]`, device px, mapping the layer's own pixel
+/// coordinates to the same space, applied after its motion offset) and an
+/// opacity. Only the GPU compositor applies them; a content thread sends
+/// values other than the identity only while the compositor is active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerProps {
+    pub transform: [f32; 6],
+    pub opacity: f32,
+}
+
+impl Default for LayerProps {
+    fn default() -> Self {
+        Self { transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], opacity: 1.0 }
+    }
+}
+
+impl LayerProps {
+    pub fn is_identity(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// How a [`PageLayer`] moves while the UI scrolls ahead of a repaint.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LayerMotion {
@@ -964,6 +987,12 @@ impl PageLayer {
 
     pub fn is_empty(&self) -> bool {
         self.bands.is_empty()
+    }
+
+    /// The occupied bands: (rect in the layer's own device pixels, row
+    /// width, premultiplied ARGB rows).
+    pub fn band_pixels(&self) -> impl Iterator<Item = (Rect, usize, &[u32])> + '_ {
+        self.bands.iter().map(|(r, f)| (*r, f.width, f.pixels.as_slice()))
     }
 
     /// Where the layer's top-left corner goes (device px) when the page is
