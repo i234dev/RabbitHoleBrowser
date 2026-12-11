@@ -202,7 +202,8 @@ struct Transaction {
     owner: Ticket,
     scope: BTreeSet<String>,
     write: bool,
-    started: bool,
+    /// Once started, the transaction reads these immutable scoped payloads.
+    pinned: Option<Stores>,
 }
 
 #[derive(Debug)]
@@ -594,16 +595,30 @@ fn connection_reply(realm: &mut Realm, reply: ConnectionState) -> Value {
     }
 }
 
-fn start_transaction(db: &mut Database, owner: Ticket, ticket: Ticket) -> Option<Committed> {
-    let index = db.transactions.iter().position(|tx| tx.id == ticket && tx.owner == owner)?;
+#[derive(Debug, PartialEq, Eq)]
+enum TransactionStart {
+    Started,
+    Queued,
+    Cancelled,
+}
+
+fn start_transaction(db: &mut Database, owner: Ticket, ticket: Ticket) -> TransactionStart {
+    let Some(index) = db.transactions.iter().position(|tx| tx.id == ticket && tx.owner == owner)
+    else { return TransactionStart::Cancelled; };
     let tx = &db.transactions[index];
+    if tx.pinned.is_some() { return TransactionStart::Started; }
     let earlier_conflicts = db.transactions.iter().take(index)
         .any(|earlier| (tx.write || earlier.write) && !tx.scope.is_disjoint(&earlier.scope));
-    if earlier_conflicts { return None; }
+    if earlier_conflicts { return TransactionStart::Queued; }
     let records = tx.scope.iter().filter_map(|name| db.committed.stores.get(name)
-        .map(|data| (name.clone(), data.clone()))).collect();
-    db.transactions[index].started = true;
-    Some(Committed { version: db.committed.version, stores: records })
+        .map(|data| (name.clone(), Arc::clone(data)))).collect();
+    db.transactions[index].pinned = Some(records);
+    TransactionStart::Started
+}
+
+fn read_transaction_store(db: &Database, owner: Ticket, ticket: Ticket, name: &str) -> Option<Arc<str>> {
+    let tx = db.transactions.iter().find(|tx| tx.id == ticket && tx.owner == owner)?;
+    tx.pinned.as_ref()?.get(name).cloned()
 }
 
 pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -673,7 +688,7 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
             let id = state.ticket();
             if let Some(db) = state.databases.get_mut(&key) {
                 if db.connections.get(&ticket) == Some(&owner) {
-                    db.transactions.push_back(Transaction { id, owner, scope: tx_scope, write, started: false });
+                    db.transactions.push_back(Transaction { id, owner, scope: tx_scope, write, pinned: None });
                     return Ok(number(id));
                 }
             }
@@ -681,24 +696,33 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
         }
         "startTx" => {
             let Some(db) = state.databases.get_mut(&key) else { return Ok(Value::Undefined); };
-            if !db.transactions.iter().any(|tx| tx.id == ticket && tx.owner == owner) { return Ok(Value::Undefined); }
-            let Some(committed) = start_transaction(db, owner, ticket)
-                else { return Ok(Value::Null); };
-            Ok(snapshot(realm, &committed))
+            Ok(match start_transaction(db, owner, ticket) {
+                TransactionStart::Started => Value::Bool(true),
+                TransactionStart::Queued => Value::Null,
+                TransactionStart::Cancelled => Value::Undefined,
+            })
+        }
+        "readStore" => {
+            let name = string(realm, &arg(args, 3))?;
+            let data = state.databases.get(&key)
+                .and_then(|db| read_transaction_store(db, owner, ticket, &name));
+            drop(state);
+            Ok(data.as_deref().map(Value::str).unwrap_or(Value::Undefined))
         }
         "commitTx" => {
             let records = stores(realm, &arg(args, 3))?;
-            if let Some(db) = state.databases.get(&key) {
-                if let Some(tx) = db.transactions.iter().find(|tx| tx.id == ticket && tx.owner == owner && tx.started && tx.write) {
-                    if records.keys().eq(tx.scope.iter()) {
-                        let mut committed = db.committed.clone();
-                        committed.stores.extend(records);
-                        persist(realm, &mut state, &key, committed)?;
-                        return Ok(Value::Bool(true));
-                    }
-                }
+            let Some(db) = state.databases.get(&key) else { return Ok(Value::Bool(false)); };
+            let can_commit = db.transactions.iter().any(|tx| {
+                tx.id == ticket && tx.owner == owner && tx.pinned.is_some() && tx.write
+                    && records.keys().all(|name| tx.scope.contains(name))
+            });
+            if !can_commit { return Ok(Value::Bool(false)); }
+            if !records.is_empty() {
+                let mut committed = db.committed.clone();
+                committed.stores.extend(records);
+                persist(realm, &mut state, &key, committed)?;
             }
-            Ok(Value::Bool(false))
+            Ok(Value::Bool(true))
         }
         "finishTx" => {
             if let Some(db) = state.databases.get_mut(&key) {
@@ -722,4 +746,51 @@ fn persist(realm: &mut Realm, registry: &mut Registry, key: &(String, String), d
     }
     registry.databases.get_mut(key).expect("validated database ticket").committed = data;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexeddb_pins_an_owned_transaction_scope_at_first_start() {
+        let original: Arc<str> = Arc::from("original");
+        let updated: Arc<str> = Arc::from("updated");
+        let mut db = Database {
+            committed: Committed {
+                version: 1,
+                stores: Stores::from([
+                    ("in scope".into(), Arc::clone(&original)),
+                    ("out of scope".into(), Arc::from("unrelated")),
+                ]),
+            },
+            ..Database::default()
+        };
+        let scope = BTreeSet::from(["in scope".to_owned()]);
+        db.transactions.push_back(Transaction {
+            id: 3, owner: 1, scope: scope.clone(), write: true, pinned: None,
+        });
+        db.transactions.push_back(Transaction {
+            id: 4, owner: 2, scope, write: false, pinned: None,
+        });
+
+        assert_eq!(start_transaction(&mut db, 1, 3), TransactionStart::Started);
+        assert_eq!(start_transaction(&mut db, 2, 4), TransactionStart::Queued);
+        assert_eq!(start_transaction(&mut db, 2, 3), TransactionStart::Cancelled);
+        assert!(read_transaction_store(&db, 2, 4, "in scope").is_none());
+        assert!(read_transaction_store(&db, 2, 3, "in scope").is_none());
+        assert!(read_transaction_store(&db, 1, 3, "out of scope").is_none());
+
+        db.committed.stores.insert("in scope".into(), Arc::clone(&updated));
+        assert_eq!(start_transaction(&mut db, 1, 3), TransactionStart::Started);
+        let pinned = read_transaction_store(&db, 1, 3, "in scope").unwrap();
+        assert!(Arc::ptr_eq(&pinned, &original));
+
+        db.transactions.pop_front();
+        assert_eq!(start_transaction(&mut db, 1, 3), TransactionStart::Cancelled);
+        assert!(read_transaction_store(&db, 1, 3, "in scope").is_none());
+        assert_eq!(start_transaction(&mut db, 2, 4), TransactionStart::Started);
+        let pinned = read_transaction_store(&db, 2, 4, "in scope").unwrap();
+        assert!(Arc::ptr_eq(&pinned, &updated));
+    }
 }

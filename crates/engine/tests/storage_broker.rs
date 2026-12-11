@@ -217,6 +217,7 @@ impl StorageBroker for MemoryBroker {
         self.idb.lock().unwrap().iter().filter(|((o, _), _)| o == origin).map(|((_, n), b)| (n.clone(), b.clone())).collect()
     }
     fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> std::io::Result<()> {
+        self.calls.lock().unwrap().push(format!("idb_save {origin}"));
         self.idb.lock().unwrap().insert((origin.into(), name.into()), snapshot);
         Ok(())
     }
@@ -242,6 +243,51 @@ fn renderer_side_needs_no_files_and_loads_each_origin_once() {
     let calls = memory.calls.lock().unwrap();
     assert_eq!(calls.iter().filter(|call| call.starts_with("local_load")).count(), 1);
     assert_eq!(calls.iter().filter(|call| call.starts_with("idb_load")).count(), 1);
+}
+
+#[test]
+fn indexed_db_only_persists_transactions_that_write_and_preserves_untouched_stores() {
+    let memory = Arc::new(MemoryBroker::default());
+    let broker: Arc<dyn StorageBroker> = memory.clone();
+    {
+        let mut engine = brokered(&broker);
+        let mut page = page(&mut engine, A);
+        engine.eval_in_page(&mut page, r#"
+          var done = false;
+          const open = indexedDB.open('partial', 1);
+          open.onupgradeneeded = () => {
+            open.result.createObjectStore('cold').put('keep', 1);
+            open.result.createObjectStore('hot');
+          };
+          open.onsuccess = () => {
+            const db = open.result;
+            const scope = ['hot', 'cold'];
+            const readOnlyWork = db.transaction(scope, 'readwrite');
+            readOnlyWork.objectStore('cold').get(1);
+            const write = db.transaction(scope, 'readwrite');
+            write.objectStore('hot').put('committed', 1);
+            const rollback = db.transaction(scope, 'readwrite');
+            rollback.objectStore('hot').put('rolled back', 1).onsuccess = () => rollback.abort();
+            rollback.onabort = () => { db.close(); done = true; };
+          };
+        "#);
+        wait(&engine, &mut page, "done === true");
+    }
+    assert_eq!(memory.calls.lock().unwrap().iter().filter(|call| call.starts_with("idb_save ")).count(), 2);
+
+    let mut restarted = brokered(&broker);
+    let mut page = page(&mut restarted, A);
+    restarted.eval_in_page(&mut page, r#"
+      var values;
+      const open = indexedDB.open('partial');
+      open.onsuccess = () => {
+        const tx = open.result.transaction(['cold', 'hot']);
+        const cold = tx.objectStore('cold').get(1);
+        const hot = tx.objectStore('hot').get(1);
+        tx.oncomplete = () => { values = [cold.result, hot.result].join(); open.result.close(); };
+      };
+    "#);
+    wait(&restarted, &mut page, "values === 'keep,committed'");
 }
 
 const ORIGIN_A: &str = "http://a.example.test";
