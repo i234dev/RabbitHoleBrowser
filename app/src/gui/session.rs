@@ -17,7 +17,7 @@
 //! click-text TEXT      (script click on the first link or button with that text)
 //! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
 //! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
-//! expect-process-key KEY   (skipped without RH_MULTIPROCESS=1; a trailing * is a prefix)
+//! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
 //! ```
 //!
@@ -490,7 +490,7 @@ impl Session {
         let mut out = String::new();
         out += "---- ui-session summary ----\n";
         out += &format!("commands: {} ok, {} failed\n", s.ok, s.failed);
-        out += &format!("mode: {}\n", if sites::active() { "RH_MULTIPROCESS=1 (renderer processes)" } else { "threads" });
+        out += &format!("mode: renderer processes: {}\n", super::ipc::mode_description());
         out += &format!("renderer processes started: {} {:?}\n", s.pids.len(), s.pids);
         out += &format!("process swaps: {}\n", s.swaps);
         out += &format!("crashes: {}\n", s.crashes);

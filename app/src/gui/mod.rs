@@ -153,6 +153,7 @@ pub const SESSION_SAVE_EVERY: Duration = Duration::from_secs(2);
 /// Run the GUI. `start_urls` empty → restore the last session (or open
 /// the home page).
 pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
+    eprintln!("rabbithole: renderer processes: {}", ipc::mode_description());
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "android")]
     {
@@ -192,7 +193,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     // window reads the real profile's lists but never writes them.
     let lists_dir = if options.private { Profile::locate().dir } else { profile.dir.clone() };
     rabbithole_engine::net::blocker::init(&lists_dir);
-    // What renderer processes (RH_MULTIPROCESS=1) read from the profile.
+    // What renderer processes read from the profile.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ipc::host::configure(if options.private { None } else { Some(profile.dir.clone()) }, Some(lists_dir.clone()), options.private);
     let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone()));

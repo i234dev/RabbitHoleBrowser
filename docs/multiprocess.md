@@ -1,18 +1,18 @@
 # Multiprocess architecture and sandboxing
 
-Status (2026-12-10, branch `security-065`): milestones 1 and 2 are implemented
-for Linux and macOS behind `RH_MULTIPROCESS=1`, which is off by default. With
-the variable unset everything still runs in one process, as the README security
-notice says. Android and Windows have no renderer processes yet. See
-[Milestones](#milestones) for what each step contains and
-[Process model: implemented now and planned](#process-model-implemented-now-and-planned)
-for the current behaviour.
+The GUI on Linux and macOS uses renderer processes by default. Set `RH_MULTIPROCESS=0`
+for thread mode, or `RH_MULTIPROCESS=1` to select processes explicitly. With
+the variable unset, empty or invalid, the platform default applies. Windows
+and Android always use thread mode. The GUI start-up log and `about:version`
+show the selected mode. `ui-session` reports the same selection, and
+`ui-bench` reports the renderer PID and applied sandbox layers when available.
+See [Milestones](#milestones) and the [process model](#process-model-implemented-now-and-planned).
 
 This document describes where RabbitHole is going, what each step changes in
 the code, and what each step does not protect against. File paths are relative
 to the repository root.
 
-## Today (single process)
+## Thread mode
 
 - The UI (winit window, tab strip, omnibox, settings, history, bookmarks,
   downloads list, crash reports) runs on the main thread: `app/src/gui/mod.rs`.
@@ -140,9 +140,9 @@ messages from the old one ignored). Swap points:
 - Server redirects to another site: the browser sees the redirect before
   anything commits (the network is brokered) and moves the tab first, see
   "Redirects" below.
-- `about:blank` popups and same-site `window.open` stay in the opener's
-  renderer; cross-site popups get the target site's renderer and talk to the
-  opener through the browser-side registry (as today, with IPC in between).
+- Popups start in the opener's renderer. A first cross-site `window.open`
+  can commit there and move to the target renderer only after the commit
+  check. The popup and opener talk through the browser-side registry.
 
 **Cross-site iframes.** In milestones 1 and 2 an iframe renders in its
 parent's process, whatever its site (`crates/engine/src/frames.rs` builds the
@@ -163,10 +163,9 @@ background renderers are terminated and their tabs reloaded when shown.
 
 ### Process model: implemented now and planned
 
-Implemented in milestone 1 (`RH_MULTIPROCESS=1`; with the flag off nothing
-here applies):
+When renderer processes are enabled:
 
-- **Selection.** `RH_PROCESS_MODEL=site` (the default with the flag on) or
+- **Selection.** `RH_PROCESS_MODEL=site` (the default) or
   `per-tab`, read once (`ipc::host::process_model`). The browser starts a
   tab's renderer for a key (`ContentConfig::site`): `site_key(url)` for
   `http`, `https` and `file` documents (all local files share `file://`),
@@ -284,9 +283,8 @@ Not implemented yet:
   sandbox exist (see their sections).
 - The shared-process fallback weakens isolation by design when more than the
   limit's worth of sites are open.
-- The tests start renderers from the test binary; no test drives the
-  `App`-level swap with a window (the decisions are pure functions with unit
-  tests, the host side has process tests).
+- `ui-session` drives the real `App` headlessly, including cross-site swaps
+  and popups. Its session checks do not exercise a native window and compositor.
 
 ### Utility processes (later)
 
@@ -493,7 +491,7 @@ running, so two tabs in one renderer cannot deadlock each other):
   owns. A renderer can only act for tabs the browser placed in it.
 - `document.cookie` get and set (milestone 1 cookie broker, below).
 - localStorage load/set/clear and IndexedDB load/save/delete, per origin (see
-  [Brokers and the strict site policy](#brokers-and-the-strict-site-policy-implemented-rh_multiprocess1)).
+  [Brokers and the strict site policy](#brokers-and-the-strict-site-policy)).
   Cache Storage stays in the renderer.
 - Sync XHR: in milestone 2 it is a normal brokered fetch whose caller waits.
 
@@ -524,7 +522,7 @@ The browser never blocks on a renderer.
 | DOM, style, layout, paint, JS, wasm, JITs | renderer | renderer (sandboxed) |
 | Navigation and subresource fetches | renderer (own `Fetcher`, memory HTTP cache) | browser, brokered |
 | Cookies | browser, brokered (`CookieStore` trait in `crates/net`) | browser |
-| localStorage, IndexedDB | renderer, in memory, seeded read-only from the profile; not persisted (replaced by the broker below) | browser, brokered per origin (implemented, `RH_MULTIPROCESS=1`) |
+| localStorage, IndexedDB | renderer, in memory, seeded read-only from the profile; not persisted (replaced by the broker below) | browser, brokered per origin |
 | Cache Storage | renderer, in memory | renderer, in memory (not brokered) |
 | HTTP disk cache | browser only (renderers use memory caches) | browser |
 | Ad blocker | renderer (loads the bundled and profile lists at start) | browser (network side); cosmetic filtering stays in the renderer |
@@ -579,7 +577,7 @@ are read by the browser and only for top-level `file:` documents the user
 opened. WebRTC data channels stay disabled in sandboxed renderers until UDP is
 brokered.
 
-### Brokers and the strict site policy (implemented, `RH_MULTIPROCESS=1`)
+### Brokers and the strict site policy
 
 In multiprocess mode the renderer does no network, cookie, file or storage-file
 access of its own. After `Hello` it calls `transport::forbid_direct_network()`,
@@ -727,7 +725,7 @@ silicon it uses `MAP_JIT` with per-thread `pthread_jit_write_protect_np`.
 
 ## Sandbox per platform
 
-**State (milestone 2, desktop).** Every renderer process (`RH_MULTIPROCESS=1`)
+**State (milestone 2, desktop).** On supported targets each renderer process
 enters the OS sandbox in `renderer::run`, on the main thread, right after
 `Hello` and before any other thread of the process exists and before any tab
 starts: first the warm-up below, then `forbid_direct_network()`, then
@@ -747,7 +745,7 @@ one fails and that a page still loads, runs a JIT-hot loop, stores
 Environment: `RH_SANDBOX=0` runs the renderer unsandboxed (logged once by the
 renderer, empty layer list); `RH_SANDBOX_STRICT=1` makes the Linux filter kill
 the process on a syscall outside the allowlist instead of returning `EPERM`.
-Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
+Thread mode has no renderer sandbox.
 
 **Warm-up** (everything that later needs the file system, done before entering):
 
@@ -768,7 +766,7 @@ Thread mode (`RH_MULTIPROCESS` unset) has no sandbox and is unchanged.
   generic families are not preloaded, so the first paint of a page costs one
   round trip per font file it uses. Without the catalog (the browser's first
   tab had system fonts off) a sandboxed renderer has no system fonts and pages
-  use the bundled ones. Thread mode (no `RH_MULTIPROCESS`) scans and reads
+  use the bundled ones. Thread mode scans and reads
   lazily from disk as before.
 - Time zones: `rabbithole_js::builtins::intl::preload_time_zones()` loads the
   local zone (`TZ`, `/etc/localtime`) and the zone name table. A zone looked up
@@ -905,8 +903,8 @@ renderer gets its own 128 keys.
 
 ## Milestones
 
-1. **Out-of-process renderer behind a flag** (`RH_MULTIPROCESS=1`, default
-   off), Linux and macOS. Renderer mode in the same binary, the codec, socket
+1. **Out-of-process renderer** (initially opt-in), Linux and macOS.
+   Renderer mode in the same binary, the codec, socket
    framing, frame shared memory, remote `ContentHandle`, remote `WindowHost`,
    downloads in the browser, cookie broker, crash → crash page, per-tab
    processes then site-keyed reuse with swaps. *Done (2026-12-10).*
@@ -914,24 +912,21 @@ renderer gets its own 128 keys.
    Seatbelt; network, cookies, storage, files and downloads through the
    browser with the strict site policy; video pictures and audio carried to the
    browser; tests that a sandboxed renderer cannot open a file or a socket.
-   *Done (2026-12-10); Linux validated in GitHub CI only (ubuntu-24.04
-   runners), macOS on an Apple M5.*
+   *Implemented (2026-12-10).* Historical checks include Linux x86-64 on
+   WSL2 and macOS on an Apple M5.
 3. **Android**: isolated-process renderer services, memory policy.
 4. **Windows**: named pipes, restricted token, job object, AppContainer.
 5. **Out-of-process iframes** (removes the credential and storage loss of
    cross-site iframes described in the strict policy).
-6. **Default on**, after measurements on all platforms, then drop the README
-   security notice to what is still true.
-
-With the flag off nothing changes: `ContentHandle::spawn` starts a thread as
-today.
+6. **Default on for Linux and macOS**, with an opt-out for thread mode.
+   Cross-platform validation of this change is pending.
 
 ## Measurements
 
-Each row gives the date, machine, build profile, page and conditions. All
-rows are single runs (not averaged) of `ui-bench --seconds 8` with
-`RH_MULTIPROCESS=1`, per-tab processes, 1200x800 window, synthetic pages served
-from 127.0.0.1; partial and historical until repeated on more machines.
+The following legacy results predate the change of default. The page
+and scroll rows are single runs of `ui-bench --seconds 8` in a 1200x800
+viewport with per-tab renderers (`RH_MULTIPROCESS=1`) and synthetic pages
+served from 127.0.0.1. The media rows list their own conditions.
 
 | Measure | Value | Conditions |
 |---|---|---|
@@ -941,7 +936,6 @@ from 127.0.0.1; partial and historical until repeated on more machines.
 | Sandboxed renderer RSS after 8 s | 102.1 / 81.4 / 105.2 MB (unsandboxed `RH_SANDBOX=0`: 91.0 / 80.8 / 105.2 MB) | 2026-12-10, Apple M5 Mac, release, Seatbelt; synthetic pages from 127.0.0.1: text+images (`/text`), cookie+localStorage+fetch (`/state`), 60 images and text (`/long`); `ui-bench --seconds 8`, system fonts on |
 | Sandboxed first frame from spawn | 41 / 44 / 52 ms (unsandboxed: 38 / 39 / 41 ms; thread mode: 32 / 31 / 38 ms) | same runs |
 | Sandboxed scroll sent to the frame painted for it | mean 11.5 / 17.0 / 8.5 ms, p95 17.2 / 17.9 / 21.0 ms (n=4 / 2 / 27; unsandboxed mean 15.5 / 13.6 / 8.1 ms) | same runs, browser clock; the `/text` and `/state` pages are short, so few scrolls |
-
 | Video pictures sent to the browser | 960 pictures in 8 s (64x48 H.264 clip, sandboxed; 660 unsandboxed on a second run); copy into the shared buffer 0-1 us per picture | 2026-12-10, Apple M5 Mac, release, `RH_MEDIA_STATS=1` (the renderer prints every 60 pictures), `ui-bench --seconds 8`, local clip served from 127.0.0.1, single run |
 | Copy of one 1920x1080 RGBA picture into a reused shared buffer | 0.29 ms (8.3 MB, 200 repetitions) | 2026-12-10, Apple M5 Mac, test profile (`timing_video_picture_copy`), memory-to-memory only, no decoder |
 | Renderer RSS after 8 s with video | 216 MB sandboxed with H.264 (VideoToolbox), 244 MB unsandboxed; 87 MB sandboxed with the VP9 clip (82 MB on the audio page) | same runs |
@@ -958,6 +952,9 @@ screenshots of the sandboxed and thread-mode runs of all three pages are
 identical pixel for pixel (system fonts included). Linux has not been measured.
 
 ### Measurements of 2026-12-10: Speedometer and startup
+
+These are historical `security-065` measurements from before the change of
+default. `RH_MULTIPROCESS` unset selected thread mode in the binaries measured.
 
 Machine: Apple M5 Mac, macOS 27.2.1 (26B131). Release profile with
 `CARGO_PROFILE_RELEASE_STRIP=false`, `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`,
@@ -983,7 +980,7 @@ iteration (one of A, one of B; see below), so 28 paired rounds are used.
 | B against A, per round (score, + is faster) | mean +0.04 %, sd 0.45 | min -0.62 %, max +1.46 % | same; no difference outside the noise |
 | Subtests that moved most (median of paired ratios) | TodoMVC-jQuery -0.55 %, React-Redux -0.23 %, WebComponents -0.19 % | Preact-Complex-DOM +0.67 %, TipTap +0.55 %, Lit-Complex-DOM +0.48 % | all within the spread of single rounds |
 
-Conclusion: no measurable engine cost with `RH_MULTIPROCESS` unset.
+The paired runs show no measurable engine cost for block S in `shot`.
 
 Hangs seen: in 30 rounds the `shot` harness stalled once on each side (B in
 round 9 of the first series, A in round 4 of the second): the page loads
@@ -1032,7 +1029,35 @@ buffer and the IPC state; one run each, not decomposed). RSS of 1, 2 and 4
 renderers was not measured: `ui-bench` opens a single tab, and driving several
 sites needs the GUI.
 
-## Status of this document
+### Partial security-067 measurements of 2026-12-10
 
-Written 2026-12-09 for 0.2.65 (branch `security-065`). Sections describing
-milestones that have not shipped describe a design, not current behaviour.
+Before the default was switched, the S2 `ui-session` checks exercised public
+pages on an Apple M5 Mac in release builds, with one tab per script, in thread
+mode and with `RH_MULTIPROCESS=1` and Seatbelt. Peak RSS was sampled with `ps`
+every second, with one run per page and mode. The S2 report records these
+builds at the W5 stage without an exact revision for the RSS runs.
+
+| Page or flow | Thread peak RSS | Renderer mode peak RSS |
+|---|---:|---:|
+| Public encyclopedia article | 456 MB | 577 MB |
+| Video site, EU consent screen | 1152 MB | 1450 MB |
+| Code hosting, home, repository and sign-in form | 1082 MB | 1142 MB |
+| English-language daily newspaper | 571 MB | 454 MB |
+| Public search home page | 924 MB | 979 MB |
+
+The browser process peaked at 72–322 MB in renderer mode. Screenshot
+differences between modes were 0.00–0.14 % on the desktop scripts and
+0.38 % on the video site's consent page. The video element was never reached,
+the sign-in form was left unsubmitted, and an automated-traffic block stopped
+the search in both modes. The S2 report records no crashes in those runs.
+RSS for multiple tabs is unmeasured in this corpus.
+
+The S2 ORB checks for `0bf57e44` used `rh-wpt` debug on Linux x86-64 (WSL2),
+WPT `831baf28d`, `--wptserve -j 4` and thread mode. In a single run per
+setting, switching `RH_ORB=0` to `RH_ORB=1` changed `fetch/orb` from 135/174
+to 156/174 and `fetch/corb` from 46/77 to 73/77. These counts cover only
+those two WPT directories on the pre-default ORB implementation.
+
+Paired `shot` runs against the previous engine baseline, a same-build
+`ui-bench` comparison of thread mode and renderer mode, and start-up and
+RSS measurements for the final default-on revision are pending.

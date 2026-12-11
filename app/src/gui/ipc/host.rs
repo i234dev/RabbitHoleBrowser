@@ -1,4 +1,4 @@
-//! The browser side of out-of-process renderers (`RH_MULTIPROCESS=1`): starts
+//! The browser side of out-of-process renderers: starts
 //! a renderer process for a tab, forwards the UI's messages to it, hands its
 //! messages to the tab's sink, answers its calls and turns its death into a
 //! crash report. See docs/multiprocess.md.
@@ -133,14 +133,42 @@ impl Drop for Multiprocess {
     }
 }
 
-/// Is `RH_MULTIPROCESS=1` set? Read once.
+/// A missing or invalid override preserves the platform's default.
+fn parse_enabled(value: Option<&str>) -> Result<bool, ()> {
+    match value.map(str::trim) {
+        None | Some("") | Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(_) => Err(()),
+    }
+}
+
+/// Tabs use processes on Linux and macOS unless the user selects thread mode.
+/// Unit tests opt into processes on the calling thread with a guard.
 pub fn enabled() -> bool {
     #[cfg(test)]
-    if let Some(forced) = FORCED.with(|f| f.get()) {
-        return forced;
+    return FORCED.with(|f| f.get()).unwrap_or(false);
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            parse_enabled(std::env::var("RH_MULTIPROCESS").ok().as_deref()).unwrap_or_else(|()| {
+                eprintln!("rabbithole: invalid RH_MULTIPROCESS value (expected 0 or 1), using renderer processes");
+                true
+            })
+        })
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RH_MULTIPROCESS").is_ok_and(|v| v == "1"))
+}
+
+/// Describe the renderer mode selected for this launch.
+pub(super) fn mode_description() -> String {
+    if !enabled() {
+        return "Off (tabs run on threads in the browser process)".into();
+    }
+    let model = match process_model() {
+        ProcessModel::Site => "grouped by site",
+        ProcessModel::PerTab => "one per tab",
+    };
+    format!("On ({model})")
 }
 
 /// How tabs map to renderer processes (`RH_PROCESS_MODEL`).
@@ -174,7 +202,7 @@ pub fn process_model() -> ProcessModel {
     *MODEL.get_or_init(|| parse_model(std::env::var("RH_PROCESS_MODEL").ok().as_deref()))
 }
 
-/// Renderer processes with the site model: `RH_MULTIPROCESS=1` and not `per-tab`.
+/// Renderer processes with the site model: enabled and not `per-tab`.
 pub fn site_mode() -> bool {
     #[cfg(test)]
     if let Some(host) = HOST_FOR_TESTS.with(|h| h.borrow().clone()) {
@@ -1965,6 +1993,26 @@ pub(crate) mod tests {
 
     fn slot(primary: Option<&str>, keys: &[&str], tabs: usize) -> Slot {
         Slot { primary: primary.map(str::to_string), keys: keys.iter().map(|k| k.to_string()).collect(), tabs }
+    }
+
+    #[test]
+    fn renderer_process_override() {
+        for value in [None, Some(""), Some(" \t"), Some("1"), Some(" 1 ")] {
+            assert_eq!(parse_enabled(value), Ok(true));
+        }
+        assert_eq!(parse_enabled(Some("0")), Ok(false));
+        assert_eq!(parse_enabled(Some(" 0 ")), Ok(false));
+        assert_eq!(parse_enabled(Some("invalid")), Err(()));
+    }
+
+    #[test]
+    fn renderer_processes_in_tests_require_opt_in() {
+        assert!(!enabled());
+        {
+            let _on = Multiprocess::on();
+            assert!(enabled());
+        }
+        assert!(!enabled());
     }
 
     #[test]

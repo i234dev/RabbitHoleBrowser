@@ -1,5 +1,5 @@
-//! Which renderer process a document belongs in (`RH_MULTIPROCESS=1` with the
-//! site process model). Pure decisions, no processes: the browser (`gui/mod.rs`)
+//! Which renderer process a document belongs in under the site process model.
+//! Pure decisions, no processes: the browser (`gui/mod.rs`)
 //! asks these before it sends a navigation to a tab and when a document
 //! commits, and `host` uses the keys to share processes. See
 //! docs/multiprocess.md ("Process model").
@@ -13,8 +13,7 @@ pub const INTERNAL: &str = "internal:";
 /// Each of them gets a process of its own, which is never shared.
 pub const OPAQUE: &str = "opaque:";
 
-/// Are tabs sharing renderer processes by site (`RH_MULTIPROCESS=1`, not
-/// `RH_PROCESS_MODEL=per-tab`)? False in thread mode, where nothing here applies.
+/// Are renderer processes enabled and grouped by site?
 pub fn active() -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     return super::host::site_mode();

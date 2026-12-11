@@ -91,8 +91,7 @@ fn main() -> ExitCode {
     if let Some(mb) = std::env::var("RH_ALLOC_TRAP_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
         rabbithole_js::alloc::trap_large_allocations(mb << 20);
     }
-    // A renderer process of RH_MULTIPROCESS=1: match first, before any
-    // other setup, GUI or thread starts.
+    // Match the internal renderer entry point before GUI setup or thread starts.
     if std::env::args().nth(1).as_deref() == Some("--renderer") {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return gui::ipc::renderer::main();
