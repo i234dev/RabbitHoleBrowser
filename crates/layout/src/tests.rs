@@ -744,6 +744,38 @@ fn scroll_container_offsets_children() {
 }
 
 #[test]
+fn scroll_container_under_follows_the_shadow_host() {
+    let fixture = Fixture::new(
+        "<div id=scroller style='height:100px;overflow:auto'><div><template shadowrootmode=open>
+            <div id=hit style='height:400px'></div>
+        </template></div></div>",
+        "body { margin: 0 }",
+    );
+    let tree = fixture.layout();
+    let point = (20.0, 40.0);
+    let hit = tree.node_at(point.0, point.1).expect("shadow descendant hit");
+    assert_eq!(fixture.doc.attr(hit, "id"), Some("hit"));
+    let scroller = tree.scroll_container_under(&fixture.doc, point, point).expect("scroller outside shadow tree");
+    assert_eq!(fixture.doc.attr(scroller.node, "id"), Some("scroller"));
+}
+
+#[test]
+fn scroll_container_under_follows_the_assigned_slot() {
+    let fixture = Fixture::new(
+        "<div><div id=hit style='height:400px'></div><template shadowrootmode=open>
+            <div id=scroller style='height:100px;overflow:auto'><slot></slot></div>
+        </template></div>",
+        "body { margin: 0 }",
+    );
+    let tree = fixture.layout();
+    let point = (20.0, 40.0);
+    let hit = tree.node_at(point.0, point.1).expect("slotted descendant hit");
+    assert_eq!(fixture.doc.attr(hit, "id"), Some("hit"));
+    let scroller = tree.scroll_container_under(&fixture.doc, point, point).expect("scroller in shadow tree");
+    assert_eq!(fixture.doc.attr(scroller.node, "id"), Some("scroller"));
+}
+
+#[test]
 fn z_index_order() {
     let html = "<div id=p style='position:relative;background:#010101'><div id=n style='position:absolute;z-index:-1;width:10px;height:10px;background:#020202'></div><p>text</p></div>";
     let fx = Fixture::new(html, "");
