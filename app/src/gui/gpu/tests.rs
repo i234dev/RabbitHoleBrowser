@@ -11,7 +11,7 @@ use rabbithole_engine::layout::paint::{LayerMotion, LayerProps, PageLayer};
 use super::backend::{Backend, Quad, TextureId};
 use super::compositor::{Compositor, Scene};
 use super::plan::IRect;
-use super::selftest::{canvas, frame, scene, solid_layer, sticky, area, WIN};
+use super::selftest::{canvas, frame, picture, scene, solid_layer, stream, sticky, video_cases, video_frame, plane, area, WIN};
 use crate::gui::content::{Frame, Pixels};
 
 #[derive(Default)]
@@ -201,5 +201,60 @@ fn gl_composite_matches_the_software_path() {
         Ok(gpu) => eprintln!("GL readback test passed on {gpu}"),
         Err(e) if e.starts_with("no GL context") => eprintln!("skipping the GL readback test: {e}"),
         Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn video_pictures_upload_only_when_they_change() {
+    let chrome = vec![0u32; (WIN.0 * WIN.1) as usize];
+    let size = (64, 36);
+    let a = stream(64, 36, 1);
+    let b = stream(64, 36, 2);
+    let f = video_frame(vec![(plane(Rect::new(40.0, 10.0, 64.0, 36.0), size), size, a.clone()), (plane(Rect::new(200.0, 120.0, 128.0, 72.0), size), size, b.clone())]);
+    let mut c = mock(4096);
+    c.render(&scene(&chrome, Some(&f), 0.0)).unwrap();
+    assert_eq!(c.stats.video_uploads, 2);
+    assert_eq!(c.stats.soft_frames, 0, "no CPU composition of the page");
+    let drawn = c.backend.quads.len();
+    // The same pictures (any number of redraws, a scroll-free frame clone): nothing uploaded.
+    let g = f.clone();
+    for _ in 0..3 {
+        c.render(&scene(&chrome, Some(&g), 0.0)).unwrap();
+    }
+    assert_eq!(c.stats.video_uploads, 2);
+    assert_eq!(c.backend.quads.len(), drawn, "the cached textures are drawn again");
+    assert_eq!(c.stats.video_bytes, (64 * 36 + 128 * 72) as u64 * 4);
+    // A new picture of one stream uploads that video only.
+    a.set(picture(64, 36, 9), (64, 36));
+    c.render(&scene(&chrome, Some(&g), 0.0)).unwrap();
+    assert_eq!(c.stats.video_uploads, 3);
+    // Another scroll than the frame's: no video drawn, nothing uploaded.
+    let live = c.backend.live.len();
+    c.render(&scene(&chrome, Some(&g), 30.0)).unwrap();
+    assert_eq!(c.stats.video_uploads, 3);
+    assert_eq!(c.backend.live.len(), live);
+    // Back at the frame's scroll: the textures are still current.
+    c.render(&scene(&chrome, Some(&g), 0.0)).unwrap();
+    assert_eq!(c.stats.video_uploads, 3);
+    // A frame without video gives the textures back.
+    let plain = frame(canvas(400, 600), Vec::new(), Vec::new());
+    c.render(&scene(&chrome, Some(&plain), 0.0)).unwrap();
+    let mut fresh = mock(4096);
+    fresh.render(&scene(&chrome, Some(&plain), 0.0)).unwrap();
+    assert_eq!(c.backend.live.len(), fresh.backend.live.len(), "the video textures were deleted");
+}
+
+#[test]
+fn planes_that_read_the_backdrop_use_the_cpu_page() {
+    let chrome = vec![0u32; (WIN.0 * WIN.1) as usize];
+    let mut c = mock(4096);
+    for (name, f, scroll, soft) in video_cases() {
+        let before = c.stats;
+        c.render(&scene(&chrome, Some(&f), scroll)).unwrap();
+        assert_eq!(c.stats.video_soft_fallbacks - before.video_soft_fallbacks, soft as u64, "{name}");
+        assert_eq!(c.stats.soft_frames - before.soft_frames, soft as u64, "{name}");
+        if soft {
+            assert_eq!(c.stats.video_uploads, before.video_uploads, "{name}");
+        }
     }
 }

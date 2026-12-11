@@ -1,0 +1,146 @@
+//! Video layers as textures. `Frame::present` composites each video onto
+//! the window canvas after the page and its layers, only while the frame
+//! is shown at the scroll and scale it was painted for. Here the same
+//! `VideoPlane::composite` code runs into a small scratch canvas the size
+//! of the visible video, which is uploaded to a per-video texture only when
+//! the picture (or the plane, or the placement) changed, and drawn opaque
+//! after the layers. Planes that read what is under them (a
+//! `backdrop-filter` box or a filter on a group over the video) are left to
+//! the software path for the whole page area.
+
+use rabbithole_engine::gfx::{Canvas, Color, Rect};
+use rabbithole_engine::layout::paint::VideoPlane;
+use rabbithole_engine::script::{perf::{self, Counter}, FrameTiming};
+
+use super::backend::{Backend, Quad, TextureId};
+use super::compositor::{Scene, Stats};
+use super::plan::IRect;
+use crate::gui::content::{Frame, PictureKey};
+
+/// Does a plane of `frame` need the page composited on the CPU?
+pub(super) fn needs_soft(frame: &Frame) -> bool {
+    frame.video.iter().any(|v| !v.plane().backdrops().is_empty() || v.plane().group_filter().is_some())
+}
+
+/// What a slot's texture was made from.
+struct Shown {
+    key: PictureKey,
+    plane: VideoPlane,
+    area: Rect,
+    scroll: (f32, f32),
+    scale: f32,
+    /// Where the texture is drawn (device px).
+    at: IRect,
+    /// Did the plane draw anything (it refuses invalid pictures)?
+    drawn: bool,
+}
+
+#[derive(Default)]
+struct Slot {
+    tex: Option<(TextureId, (u32, u32))>,
+    shown: Option<Shown>,
+}
+
+/// The per-video textures of the frame being shown (by position in
+/// `Frame::video`) and the scratch canvas they are composited in.
+#[derive(Default)]
+pub(super) struct VideoTextures {
+    slots: Vec<Slot>,
+    scratch: Option<Canvas>,
+}
+
+impl VideoTextures {
+    /// Drop every texture.
+    pub fn release<B: Backend>(&mut self, backend: &mut B) {
+        for slot in self.slots.drain(..) {
+            if let Some((tex, _)) = slot.tex {
+                backend.delete_texture(tex);
+            }
+        }
+    }
+
+    /// Draw the frame's videos (the page, canvas and layers, is already
+    /// drawn). Returns the timing of the last picture drawn, like
+    /// `Frame::present`.
+    pub fn draw<B: Backend>(&mut self, backend: &mut B, stats: &mut Stats, scene: &Scene, frame: &Frame, window: IRect) -> Result<Option<FrameTiming>, String> {
+        // Slots of videos that are gone lose their textures.
+        while self.slots.len() > frame.video.len() {
+            if let Some((tex, _)) = self.slots.pop().and_then(|s| s.tex) {
+                backend.delete_texture(tex);
+            }
+        }
+        while self.slots.len() < frame.video.len() {
+            self.slots.push(Slot::default());
+        }
+        // Like the software path: nothing at another scroll or zoom.
+        if scene.scroll != frame.scroll || scene.scale != frame.scale {
+            return Ok(None);
+        }
+        let mut timing = None;
+        for (layer, slot) in frame.video.iter().zip(self.slots.iter_mut()) {
+            let Some(pic) = layer.picture() else {
+                slot.shown = None;
+                continue;
+            };
+            let plane = layer.plane();
+            let same = slot.tex.is_some()
+                && slot.shown.as_ref().is_some_and(|s| {
+                    s.key.same(&pic.key) && s.plane.same_as(plane) && s.area == scene.area && s.scroll == scene.scroll && s.scale == scene.scale
+                });
+            if !same {
+                let vis = IRect::covering(plane.visible_rect(scene.area)).intersect(&window);
+                let mut drawn = false;
+                if !vis.is_empty() {
+                    let size = (vis.w as u32, vis.h as u32);
+                    let mut scratch = match self.scratch.take().filter(|c| (c.width, c.height) == size) {
+                        Some(mut c) => {
+                            c.clear(Color::BLACK);
+                            c
+                        }
+                        None => Canvas::new(size.0, size.1),
+                    };
+                    perf::add(Counter::VideoLayers, 1);
+                    {
+                        let _t = perf::timer(Counter::VideoLayerNs);
+                        if let Some(rgba) = pic.rgba() {
+                            drawn = plane.composite_shifted(&mut scratch, rgba, pic.size, scene.area, scene.scroll, scene.scale, (-vis.x as f32, -vis.y as f32));
+                        }
+                    }
+                    if drawn {
+                        if slot.tex.is_some_and(|(_, s)| s != size) {
+                            if let Some((old, _)) = slot.tex.take() {
+                                backend.delete_texture(old);
+                            }
+                        }
+                        let tex = match slot.tex {
+                            Some((tex, _)) => tex,
+                            None => {
+                                let tex = backend.create_texture(size.0, size.1)?;
+                                slot.tex = Some((tex, size));
+                                tex
+                            }
+                        };
+                        backend.upload(tex, 0, 0, size.0, size.1, &scratch.data, size.0 as usize);
+                        stats.video_uploads += 1;
+                        stats.video_bytes += size.0 as u64 * size.1 as u64 * 4;
+                        stats.bytes += size.0 as u64 * size.1 as u64 * 4;
+                    }
+                    self.scratch = Some(scratch);
+                }
+                slot.shown = Some(Shown { key: pic.key.clone(), plane: plane.clone(), area: scene.area, scroll: scene.scroll, scale: scene.scale, at: vis, drawn });
+            }
+            let Some(shown) = slot.shown.as_ref().filter(|s| s.drawn) else { continue };
+            let Some((tex, _)) = slot.tex else { continue };
+            let at = shown.at;
+            backend.draw(&Quad {
+                texture: tex,
+                corners: [[at.x as f32, at.y as f32], [at.right() as f32, at.y as f32], [at.x as f32, at.bottom() as f32], [at.right() as f32, at.bottom() as f32]],
+                opacity: 1.0,
+                opaque: true,
+                smooth: false,
+            });
+            timing = pic.timing.clone().or(timing);
+        }
+        Ok(timing)
+    }
+}

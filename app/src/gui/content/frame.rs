@@ -101,6 +101,31 @@ impl VideoLayer {
         self.pending.store(false, Ordering::Release);
     }
 
+    /// The plane this layer composites.
+    pub(crate) fn plane(&self) -> &VideoPlane {
+        &self.plane
+    }
+
+    /// The picture `present` would composite now (and the same side
+    /// effects: the next picture may request a redraw again). None when
+    /// there is none or it is not the size the plane was built for.
+    pub(crate) fn picture(&self) -> Option<Picture> {
+        match &self.source {
+            VideoSource::Local { reader, .. } => {
+                self.pending.store(false, Ordering::Release);
+                let (serial, pic) = reader.current()?;
+                if (pic.width, pic.height) != self.size { return None; }
+                Some(Picture { key: PictureKey::Local(reader.clone(), serial), size: self.size, timing: pic.timing, bytes: PictureBytes::Local(pic.rgba) })
+            }
+            VideoSource::Remote(video) => {
+                video.pending.store(false, Ordering::Release);
+                let (picture, size) = video.current()?;
+                if size != self.size { return None; }
+                Some(Picture { key: PictureKey::Remote(Arc::downgrade(&picture)), size, timing: None, bytes: PictureBytes::Remote(picture) })
+            }
+        }
+    }
+
     fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<FrameTiming> {
         match &self.source {
             VideoSource::Local { reader, .. } => {
@@ -131,6 +156,54 @@ impl VideoLayer {
 }
 
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
+
+/// Which picture of which stream a [`Picture`] is, to tell a new one from
+/// the one already uploaded.
+#[derive(Clone)]
+pub(crate) enum PictureKey {
+    /// The decoder's picture serial (the reader tells the player).
+    Local(VideoReader, u64),
+    /// The shared memory of the picture (a weak reference keeps its address
+    /// from being reused while this key lives, without keeping the lease).
+    Remote(std::sync::Weak<dyn PictureSource>),
+}
+
+impl PictureKey {
+    pub(crate) fn same(&self, other: &PictureKey) -> bool {
+        match (self, other) {
+            (PictureKey::Local(a, x), PictureKey::Local(b, y)) => x == y && a.same_player(b),
+            (PictureKey::Remote(a), PictureKey::Remote(b)) => std::sync::Weak::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+enum PictureBytes {
+    Local(Arc<Vec<u8>>),
+    Remote(Arc<dyn PictureSource>),
+}
+
+/// A video layer's current picture.
+pub(crate) struct Picture {
+    pub key: PictureKey,
+    pub size: (u32, u32),
+    /// The decoder's timing record (local pictures only).
+    pub timing: Option<FrameTiming>,
+    bytes: PictureBytes,
+}
+
+impl Picture {
+    /// Straight RGBA, `width * height * 4` bytes.
+    pub fn rgba(&self) -> Option<&[u8]> {
+        match &self.bytes {
+            PictureBytes::Local(v) => Some(v.as_slice()),
+            PictureBytes::Remote(p) => {
+                let len = (self.size.0 as usize).checked_mul(self.size.1 as usize)?.checked_mul(4)?;
+                p.bytes().get(..len)
+            }
+        }
+    }
+}
 
 /// Device pixels (0x00RRGGBB, row-major). Unlike a `Canvas` this can
 /// cross threads.

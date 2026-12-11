@@ -12,6 +12,7 @@ mod context;
 mod gl;
 mod overlay;
 pub mod plan;
+mod video;
 pub mod selftest;
 
 #[cfg(test)]

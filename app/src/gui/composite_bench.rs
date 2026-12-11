@@ -272,7 +272,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "null".into()
     };
     let gpu_stats = match stats {
-        Some(s) => format!("{{\"tile_uploads\":{},\"layer_uploads\":{},\"chrome_rows\":{},\"soft_frames\":{},\"tiles_skipped\":{},\"uploaded_mb\":{:.1}}}", s.tile_uploads, s.layer_uploads, s.chrome_rows, s.soft_frames, s.tiles_skipped, s.bytes as f64 / 1e6),
+        Some(s) => format!("{{\"tile_uploads\":{},\"layer_uploads\":{},\"chrome_rows\":{},\"soft_frames\":{},\"tiles_skipped\":{},\"video_uploads\":{},\"video_bytes\":{},\"video_soft_fallbacks\":{},\"uploaded_mb\":{:.1}}}", s.tile_uploads, s.layer_uploads, s.chrome_rows, s.soft_frames, s.tiles_skipped, s.video_uploads, s.video_bytes, s.video_soft_fallbacks, s.bytes as f64 / 1e6),
         None => "null".into(),
     };
     let json = format!(

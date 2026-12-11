@@ -14,6 +14,7 @@ use rabbithole_engine::layout::paint::PageLayer;
 use rabbithole_engine::script::FrameTiming;
 
 use super::backend::{Backend, Quad, TextureId};
+use super::video::{self, VideoTextures};
 use super::plan::{bounds_of, dirty_runs, is_pixel_exact, layer_corners, plan_tiles, IRect, TileSpec, TILE};
 use crate::gui::content::{Frame, Pixels};
 
@@ -52,6 +53,12 @@ pub struct Stats {
     /// Tiles of a new canvas identical to the previous one (not re-uploaded).
     pub tiles_skipped: u64,
     pub bytes: u64,
+    /// Video pictures composited and uploaded (also counted in `bytes`).
+    pub video_uploads: u64,
+    pub video_bytes: u64,
+    /// Frames whose planes read what is under them (backdrop or group
+    /// filter): the page area was composited on the CPU.
+    pub video_soft_fallbacks: u64,
 }
 
 struct TileSet {
@@ -91,6 +98,7 @@ pub struct Compositor<B: Backend> {
     chrome: Option<ChromeTex>,
     soft: Option<SoftTex>,
     soft_canvas: Canvas,
+    video: VideoTextures,
 }
 
 /// Do two canvases of the same size hold the same pixels in `spec`?
@@ -112,7 +120,7 @@ fn rect_corners(x: f32, y: f32, w: f32, h: f32) -> [[f32; 2]; 4] {
 
 impl<B: Backend> Compositor<B> {
     pub fn new(backend: B) -> Self {
-        Compositor { backend, stats: Stats::default(), tileset: None, layers: HashMap::new(), chrome: None, soft: None, soft_canvas: Canvas::new(1, 1) }
+        Compositor { backend, stats: Stats::default(), tileset: None, layers: HashMap::new(), chrome: None, soft: None, soft_canvas: Canvas::new(1, 1), video: VideoTextures::default() }
     }
 
     /// Number of cached layer entries (tests).
@@ -181,12 +189,15 @@ impl<B: Backend> Compositor<B> {
     /// `area`, which is the scissor).
     fn page(&mut self, scene: &Scene, area: IRect) -> Result<Option<(FrameTiming, &'static str)>, String> {
         let Some(frame) = scene.frame else {
+            self.video.release(&mut self.backend);
             self.backend.fill(area, rgba(scene.page_bg));
             return Ok(None);
         };
         let bg = if frame.background.a > 0 { Color { a: 255, ..frame.background } } else { Color::WHITE };
         self.backend.fill(area, rgba(bg));
-        if !frame.video.is_empty() {
+        if video::needs_soft(frame) {
+            self.stats.video_soft_fallbacks += 1;
+            self.video.release(&mut self.backend);
             return self.soft_page(scene, frame, area);
         }
         let place = frame.placement(scene.area, scene.scroll, scene.scale);
@@ -232,6 +243,16 @@ impl<B: Backend> Compositor<B> {
                     }
                 }
             }
+        }
+        // Videos go over the layers (as in `Frame::present`).
+        let window = IRect::new(0, 0, scene.window.0 as i32, scene.window.1 as i32);
+        let picture = self.video.draw(&mut self.backend, &mut self.stats, scene, frame, window)?;
+        if !frame.video.is_empty() {
+            let s = self.stats;
+            super::trace("video", || format!("videos={} uploads={} bytes={} soft_fallbacks={}", frame.video.len(), s.video_uploads, s.video_bytes, s.video_soft_fallbacks));
+        }
+        if let Some(timing) = picture {
+            return Ok(Some((timing, "layer")));
         }
         if scene.scroll == frame.scroll && scene.scale == frame.scale {
             return Ok(frame.raster_timing.clone().map(|t| (t, "content")));

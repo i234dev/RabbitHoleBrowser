@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::display_list::StickyPatch;
-use rabbithole_engine::layout::paint::{LayerMotion, LayerProps, PageLayer};
+use rabbithole_engine::layout::paint::{LayerMotion, LayerProps, PageLayer, RasterForeground, VideoBackdrop, VideoPlane};
+use rabbithole_engine::style::computed::FilterOp;
 use rabbithole_engine::style::computed::{Edges, Length};
 
 use super::compositor::Scene;
 use super::plan::IRect;
 use super::Backend;
-use crate::gui::content::{Frame, Pixels};
+use crate::gui::content::{Frame, PictureSource, Pixels, RemoteVideo, VideoLayer};
 
 pub(super) const WIN: (u32, u32) = (400, 300);
 
@@ -88,6 +89,169 @@ fn max_diff(gl: &[u32], soft: &Canvas, rect: IRect) -> (u32, usize) {
     (max, over)
 }
 
+/// Straight RGBA of a `w` x `h` picture (a gradient, so scaling shows).
+pub(super) struct TestPicture(pub Vec<u8>);
+
+impl PictureSource for TestPicture {
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+pub(super) fn picture(w: u32, h: u32, seed: u32) -> Arc<dyn PictureSource> {
+    let mut v = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            v.extend_from_slice(&[(x * 255 / w.max(1)) as u8 ^ seed as u8, (y * 255 / h.max(1)) as u8, ((x + y) * 7 + seed * 31) as u8, 255]);
+        }
+    }
+    Arc::new(TestPicture(v))
+}
+
+/// A video stream showing a `w` x `h` picture.
+pub(super) fn stream(w: u32, h: u32, seed: u32) -> Arc<RemoteVideo> {
+    let v = Arc::new(RemoteVideo::new());
+    v.set(picture(w, h, seed), (w, h));
+    v
+}
+
+/// A plane drawing `dest` (CSS px = device px at scale 1, relative to the
+/// page area) from a `size` picture with `device_clip` = the rounded-out dest.
+pub(super) fn plane(dest: Rect, size: (u32, u32)) -> VideoPlane {
+    let clip = Rect::new(dest.x.floor(), dest.y.floor(), dest.right().ceil() - dest.x.floor(), dest.bottom().ceil() - dest.y.floor());
+    // The pixels the picture covers only partly show the page colour.
+    let (w, h) = (clip.w as u32, clip.h as u32);
+    let mut edges = Vec::new();
+    for y in 0..h {
+        let py = clip.y + y as f32;
+        if py < dest.y || py + 1.0 > dest.bottom() {
+            edges.extend((0..w).map(|x| (x, y, 0x00_3366_99)));
+        } else {
+            if clip.x < dest.x {
+                edges.push((0, y, 0x00_3366_99));
+            }
+            if clip.right() > dest.right() && (w > 1 || clip.x >= dest.x) {
+                edges.push((w - 1, y, 0x00_3366_99));
+            }
+        }
+    }
+    VideoPlane::from_parts(dest, Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32), clip, false, None, edges, Vec::new(), clip, 0.0, Vec::new(), None)
+}
+
+fn rebuild(p: &VideoPlane, f: impl FnOnce(&VideoPlane) -> VideoPlane) -> VideoPlane {
+    f(p)
+}
+
+/// `plane` with an irregular clip: the four corners cut by `r` px.
+fn rounded(p: &VideoPlane, r: u32) -> VideoPlane {
+    let clip = p.device_clip();
+    let (w, h) = (clip.w as u32, clip.h as u32);
+    let mut out = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (r as i32 - 1 - x.min(w - 1 - x) as i32).max(0) as f32;
+            let dy = (r as i32 - 1 - y.min(h - 1 - y) as i32).max(0) as f32;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d > 0.0 {
+                let coverage = (255.0 - (d / r as f32 * 255.0 * 1.4).min(255.0)).clamp(0.0, 254.0) as u8;
+                out.push((x, y, 0x00_eeee_ee, coverage));
+            }
+        }
+    }
+    rebuild(p, |p| VideoPlane::from_parts(p.dest, p.src, p.clip, p.pixelated, None, p.edges().to_vec(), out, clip, p.raster_offset_y(), Vec::new(), None))
+}
+
+/// `plane` with ink over it: a translucent bar and an opaque block.
+fn with_foreground(p: &VideoPlane) -> VideoPlane {
+    let clip = p.device_clip();
+    let (w, h) = (clip.w as usize, clip.h as usize);
+    let mut px = vec![0u32; w * h];
+    for y in h * 3 / 4..h {
+        px[y * w..(y + 1) * w].fill(0x80_4040_40);
+    }
+    for y in 5..20.min(h) {
+        px[y * w + 6..y * w + 30.min(w)].fill(0xff_f0f0_20);
+    }
+    let fg = RasterForeground::from_parts(w, px).expect("whole rows");
+    rebuild(p, |p| VideoPlane::from_parts(p.dest, p.src, p.clip, p.pixelated, Some(Arc::new(fg)), p.edges().to_vec(), p.clipped().to_vec(), clip, p.raster_offset_y(), Vec::new(), None))
+}
+
+/// `plane` with a `backdrop-filter` box over it.
+fn with_backdrop(p: &VideoPlane) -> VideoPlane {
+    let backdrop = VideoBackdrop { rect: Rect::new(10.0, 10.0, 50.0, 30.0), radii: [(0.0, 0.0); 4], filters: vec![FilterOp::Brightness(0.5)] };
+    rebuild(p, |p| VideoPlane::from_parts(p.dest, p.src, p.clip, p.pixelated, None, p.edges().to_vec(), p.clipped().to_vec(), p.device_clip(), p.raster_offset_y(), vec![backdrop], None))
+}
+
+/// A frame (canvas, a fixed layer partly under the videos) showing `videos`.
+pub(super) fn video_frame(videos: Vec<(VideoPlane, (u32, u32), Arc<RemoteVideo>)>) -> Frame {
+    let fixed = solid_layer(100, 40, LayerMotion::Fixed, Color::rgb(255, 0, 0));
+    let mut f = frame(canvas(400, 700), vec![fixed], Vec::new());
+    f.video = videos.into_iter().map(|(p, size, v)| VideoLayer::remote(p, size, v)).collect();
+    f
+}
+
+/// Named cases for the video comparison: (name, frame, page scroll, must
+/// use the CPU fallback).
+pub(super) fn video_cases() -> Vec<(&'static str, Frame, f32, bool)> {
+    let size = (64, 36);
+    let plain = plane(Rect::new(40.0, 10.0, 64.0, 36.0), size);
+    let scaled = plane(Rect::new(20.0, 60.0, 192.0, 108.0), size);
+    let fractional = plane(Rect::new(30.5, 20.25, 101.5, 57.5), size);
+    let shared = stream(64, 36, 1);
+    let mut cases = vec![
+        ("plain", video_frame(vec![(plain.clone(), size, shared.clone())]), 0.0, false),
+        ("scaled", video_frame(vec![(scaled.clone(), size, stream(64, 36, 2))]), 0.0, false),
+        ("fractional edges", video_frame(vec![(fractional, size, stream(64, 36, 3))]), 0.0, false),
+        ("rounded clip", video_frame(vec![(rounded(&scaled, 14), size, stream(64, 36, 4))]), 0.0, false),
+        ("foreground", video_frame(vec![(with_foreground(&scaled), size, stream(64, 36, 5))]), 0.0, false),
+        ("partly outside right", video_frame(vec![(plane(Rect::new(300.0, 100.0, 192.0, 108.0), size), size, stream(64, 36, 6))]), 0.0, false),
+        ("partly above and left", video_frame(vec![(plane(Rect::new(-60.0, -30.0, 192.0, 108.0), size), size, stream(64, 36, 7))]), 0.0, false),
+        ("two videos", video_frame(vec![(plain.clone(), size, shared.clone()), (plane(Rect::new(200.0, 120.0, 128.0, 72.0), size), size, stream(64, 36, 8))]), 0.0, false),
+    ];
+    // A video of an iframe: the child's plane mapped into the owner's raster.
+    let child = with_foreground(&plane(Rect::new(10.0, 10.0, 64.0, 36.0), size));
+    let in_frame = child.in_frame((0.0, 0.0), (50.0, 90.0), (0.0, 0.0), 0.0, 1.0);
+    cases.push(("iframe", video_frame(vec![(in_frame, size, stream(64, 36, 9))]), 0.0, false));
+    // Scrolled away from the frame's scroll: software draws no video.
+    cases.push(("scrolled", video_frame(vec![(scaled, size, stream(64, 36, 10))]), 40.0, false));
+    cases.push(("backdrop", video_frame(vec![(with_backdrop(&plain), size, stream(64, 36, 11))]), 0.0, true));
+    cases
+}
+
+fn video_checks(comp: &mut super::Compositor<super::GlBackend>, window: &Canvas, chrome_color: Color) -> Result<(), String> {
+    let rect = IRect::covering(area());
+    for (name, f, scroll, soft) in video_cases() {
+        let before = comp.stats;
+        comp.render(&scene(&window.data, Some(&f), scroll))?;
+        let gl = comp.backend.read_pixels(rect);
+        let mut want = Canvas::new(WIN.0, WIN.1);
+        want.clear(chrome_color);
+        f.present(&mut want, area(), (0.0, scroll), 1.0);
+        let (max, over) = max_diff(&gl, &want, rect);
+        if max != 0 || over != 0 {
+            return Err(format!("video case {name}: max channel diff {max}, {over} pixels differ"));
+        }
+        let fell_back = comp.stats.video_soft_fallbacks - before.video_soft_fallbacks;
+        if fell_back != soft as u64 {
+            return Err(format!("video case {name}: {fell_back} CPU fallbacks, expected {}", soft as u64));
+        }
+        let shown = f.video.len() as u64 * (!soft && scroll == 0.0) as u64;
+        if comp.stats.video_uploads - before.video_uploads != shown {
+            return Err(format!("video case {name}: {} uploads, expected {shown}", comp.stats.video_uploads - before.video_uploads));
+        }
+        // The same picture again: nothing uploaded, same pixels.
+        let uploads = comp.stats.video_uploads;
+        comp.render(&scene(&window.data, Some(&f), scroll))?;
+        if comp.stats.video_uploads != uploads {
+            return Err(format!("video case {name}: an unchanged picture was uploaded again"));
+        }
+        if comp.backend.read_pixels(rect) != gl {
+            return Err(format!("video case {name}: the cached texture drew different pixels"));
+        }
+    }
+    Ok(())
+}
+
 /// Ok(renderer description) when every comparison is within 2 per channel.
 pub fn gl_readback() -> Result<String, String> {
     let mut comp = super::offscreen(WIN).map_err(|e| format!("no GL context: {e}"))?;
@@ -158,5 +322,6 @@ pub fn gl_readback() -> Result<String, String> {
     if ((((got >> 8) & 255) as f32) - want).abs() > 2.0 {
         return Err(format!("overlay row: got {got:x} below {below:x}"));
     }
+    video_checks(&mut comp, &window, chrome_color)?;
     Ok(description)
 }

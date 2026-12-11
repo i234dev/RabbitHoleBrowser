@@ -120,9 +120,11 @@ scissor rectangle.
   the `softbuffer` surface, tell the content threads that the compositor
   is gone (they go back to painting animations and scroll-dependent pages
   in software).
-- Frames the compositor does not handle yet (a video plane in milestone 1)
-  are composited by `Frame::present` on the CPU for the page area, and that
-  area is uploaded as one texture.
+- Frames with a video plane that reads what is under it (a
+  `backdrop-filter` box or a group `filter` over the video) are composited
+  by `Frame::present` on the CPU for the page area, and that area is
+  uploaded as one texture (see "Video planes" below). Every other video is
+  a texture of its own.
 
 ### Android
 
@@ -179,8 +181,9 @@ contexts, `compositor.rs`, `overlay.rs`), window integration in
   the page area. Cost per frame in GPU mode: one page-area fill, one
   clipped overlay pass and one scan of the area; the window rows that
   changed since the last upload are uploaded.
-- Frames with a video plane are composited by `Frame::present` into a
-  scratch canvas and the page area is uploaded as one texture.
+- Frames with a video plane that needs the CPU page (see "Video planes")
+  are composited by `Frame::present` into a scratch canvas and the page
+  area is uploaded as one texture.
 - Failure: GL init errors fall back to `softbuffer` (logged once as
   `rh_gpu ...`); an out-of-memory or lost context, or a failed swap, drops
   the presenter, recreates the `softbuffer` surface and sends
@@ -188,6 +191,61 @@ contexts, `compositor.rs`, `overlay.rs`), window integration in
 - `rabbithole composite-bench <URL> [--gpu] [--seconds N] [--check-every N] [--anim]`
   measures the presenters headlessly (offscreen GL); it does not include
   the CPU chrome painting, which is the same canvas in both modes.
+
+## Video planes
+
+Code: `app/src/gui/gpu/video.rs`, a hook in `Compositor::page`,
+`VideoLayer::picture` in `content/frame.rs`, `VideoPlane::composite_shifted`
+and `VideoPlane::same_as` in `crates/layout/src/paint.rs`.
+
+Software reference: `Frame::present` draws the canvas, then the layers, then
+each video with `VideoPlane::composite`, and only when the shown scroll and
+scale equal the frame's own. The GPU path reproduces that order and that
+condition: videos are drawn after the layers (above fixed layers) and not at
+all while the page is scrolled away from the frame's scroll.
+
+- Each `VideoLayer` of the frame (by position in `Frame::video`) has a slot:
+  one texture the size of the visible video (`device_clip` moved into the
+  area, intersected with the area and the window) and the scratch canvas it
+  is composited in.
+- The same CPU code produces the pixels: `composite_shifted` computes the
+  geometry in the area's coordinates exactly as `composite` does and then
+  moves it by whole pixels onto the scratch canvas, so scaling, fractional
+  edges, rounded clips and the foreground (ink painted over the video) are
+  the software result. The scratch canvas is uploaded and drawn opaque.
+- Upload only on change: a new picture (the decoder's serial plus the
+  player for local videos, the shared memory of the picture for videos of
+  renderer processes), a different plane (`same_as`: geometry and the same
+  or equal captured pixels and foreground), a different area, scroll or
+  scale, or no texture yet. Otherwise the cached texture is drawn again.
+  Videos in iframes are ordinary planes (`VideoPlane::in_frame`).
+- The picture of a frame at another scroll is not touched; textures of
+  videos that left the frame, or of a frame without video, are deleted.
+- Falls back to `soft_page` for the whole page area when a plane reads the
+  destination: `backdrops()` non-empty (a `backdrop-filter` box over the
+  video) or `group_filter()` set. Counted in `video_soft_fallbacks`.
+- `Frame::present` timing semantics are kept: the picture's `FrameTiming`
+  is returned with "layer", so the video stats keep working. The wake path
+  (`FromContent::VideoReady`) redraws the page only (`request_page_redraw`),
+  so the GPU path reuses the painted chrome and does not run `recover_alpha`
+  again, unless the stats overlay (Ctrl+Shift+U) is open.
+- Counters: `video_uploads`, `video_bytes` (also in `bytes`) and
+  `video_soft_fallbacks` in the compositor stats, in the
+  `composite-bench` JSON and in the `RH_GPU_TRACE` line
+  (`trace video: videos=.. uploads=.. bytes=.. soft_fallbacks=..`, at most
+  once a second).
+- Limits: a plane whose picture the software refuses (invalid size, a
+  failed `composite`) draws nothing, like the software path. Pixels of the
+  visible rectangle that the plane neither covers nor lists in its captured
+  edges would be black instead of the page canvas (planes built by the
+  rasterizer list them).
+- Tests: `gpu/tests.rs` (recording backend: an unchanged picture uploads
+  nothing, a new one uploads only its video, textures are deleted, the
+  backdrop plane takes the CPU page) and `selftest.rs` (GL readback against
+  `Frame::present`, maximum channel difference 0, for a plain, scaled,
+  fractional-edge, rounded, foreground, partly outside, two-video, iframe,
+  scrolled and backdrop plane). The GL readback runs through
+  `composite-bench --selftest` on macOS.
 
 ## Status
 

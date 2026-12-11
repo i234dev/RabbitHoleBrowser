@@ -19,6 +19,7 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use frame::{Picture, PictureKey};
 pub use frame::{Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVideo, VideoLayer};
 
 use std::path::PathBuf;

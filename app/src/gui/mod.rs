@@ -2228,7 +2228,9 @@ impl App {
             FromContent::VideoReady => {
                 if active {
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsVideo, 1);
-                    self.request_redraw();
+                    // A new picture changes the page only: the GPU path
+                    // keeps its chrome unless the stats overlay is up.
+                    if self.show_stats { self.request_redraw() } else { self.request_page_redraw() }
                 }
             }
             FromContent::LayerProps { seq, props } => {
