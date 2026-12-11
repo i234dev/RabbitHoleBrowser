@@ -1486,54 +1486,18 @@ impl StyleEngine {
     /// [`StyleEngine::update`]. Returns false when the engine cannot follow
     /// (the caller must build a new one).
     pub fn set_sheets(&mut self, author: &[Stylesheet]) -> bool {
-        self.update_sheets(author, None)
-    }
-
-    /// Update the sheets in place, using the document to find the subjects of
-    /// rules newly inserted into its stylesheet list.
-    pub fn set_sheets_for_document(&mut self, author: &[Stylesheet], doc: &Document) -> bool {
-        self.update_sheets(author, Some(doc))
-    }
-
-    fn update_sheets(&mut self, author: &[Stylesheet], doc: Option<&Document>) -> bool {
         if !self.ready || author.iter().any(|s| s.source_id == 0) {
             return false;
         }
         let doc_sources = author.iter().filter(|s| s.shadow_scopes.is_empty()).map(|s| s.source_id);
-        // Document sheets inserted among the old ones (a `<style>` added by
-        // a script): only the elements their rules can style are restyled.
-        let mut inserted = None;
         if !doc_sources.eq(self.index.doc_sources.iter().copied()) {
-            match doc.and_then(|doc| self.index.insert_doc_sheets(author, &self.env).map(|ins| (ins, doc))) {
-                Some(ins) => inserted = Some(ins),
-                None => return false,
-            }
+            return false;
         }
         // Shared styles are keyed by rule index addresses and positions.
         self.share.clear();
         let old = std::mem::take(&mut self.index.root_sources);
         let added = self.index.rebuild_shadow(author, &self.env);
-        if let Some((ins, doc)) = inserted {
-            match ins.appended_from {
-                Some(first) => {
-                    self.inval.add_groups(&self.index, &added);
-                    for r in self.index.doc.rules[first..].iter() {
-                        self.inval.add_rule(r);
-                    }
-                }
-                None => {
-                    // Rule indices changed: the dependencies are recorded again.
-                    self.inval = InvalidationMap::build(&self.index);
-                    self.has_cache.clear();
-                }
-            }
-            if !ins.features.is_empty() {
-                self.forced.extend(doc.descendants(Document::ROOT)
-                    .filter(|&n| doc.element(n).is_some_and(|el| ins.features.may_match(el))));
-            }
-        } else {
-            self.inval.add_groups(&self.index, &added);
-        }
+        self.inval.add_groups(&self.index, &added);
         for (root, list) in &self.index.root_sources {
             if old.get(root) != Some(list) {
                 self.pending_roots.push(*root);

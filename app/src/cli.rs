@@ -3,11 +3,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rabbithole_engine::net::{blocker, CookieJar, Request, Url};
-use rabbithole_engine::{Engine, EngineError, Loaded, Page, Viewport};
+use rabbithole_engine::net::{CookieJar, Request, Url};
+use rabbithole_engine::{Engine, Loaded, Page, Viewport};
 
-use crate::profile::{blocking_for, AdblockSites, Profile};
-use crate::settings::Settings;
+use crate::profile::Profile;
 
 /// Whether CLI sessions identify as RabbitHoleBot (`--bot`) instead of the
 /// default standard browser identity shared with the GUI.
@@ -58,8 +57,6 @@ pub struct Session {
     pub engine: Engine,
     pub profile: Profile,
     pub cookies: Arc<Mutex<CookieJar>>,
-    block_trackers: bool,
-    adblock_sites: AdblockSites,
     /// How long to let timers run after load (ms) so script-rendered
     /// content settles.
     pub wait_ms: u64,
@@ -93,10 +90,6 @@ impl Session {
         let cookies = profile.load_cookies();
         let mut engine = if system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.loader.fetcher.cookies = Some(cookies.clone());
-        let block_trackers = Settings::load(&profile.settings_path()).block_trackers;
-        let adblock_sites = AdblockSites::load(&profile.adblock_sites_path());
-        engine.loader.fetcher.block_trackers = block_trackers;
-        blocker::configure_profile(&profile.dir);
         // Same standard browser identity as the GUI unless `--bot` asked
         // for the RabbitHoleBot identity (which also respects robots.txt).
         if BOT.load(std::sync::atomic::Ordering::Relaxed) {
@@ -106,7 +99,7 @@ impl Session {
             }
         }
         profile.configure_web_storage(&mut engine);
-        Session { engine, profile, cookies, block_trackers, adblock_sites, wait_ms: 1000, verbose: false }
+        Session { engine, profile, cookies, wait_ms: 1000, verbose: false }
     }
 
     /// Apply `--no-js` / `--wait` / `--verbose`.
@@ -122,21 +115,9 @@ impl Session {
         self.profile.save_cookies(&self.cookies);
     }
 
-    fn load_top_level(&mut self, req: &Request, viewport: Viewport) -> Result<Loaded, EngineError> {
-        let blocking = blocking_for(self.block_trackers, &self.adblock_sites.sites, &req.url);
-        if self.engine.loader.fetcher.block_trackers != blocking {
-            self.engine.loader.clear_image_cache();
-        }
-        self.engine.loader.fetcher.block_trackers = blocking;
-        if blocking && req.url.is_http() {
-            blocker::wait_until_ready();
-        }
-        self.engine.loader.load_request(req, viewport)
-    }
-
     /// Load a page with an arbitrary request; downloads are an error here.
     pub fn load_request(&mut self, req: &Request, viewport: Viewport) -> Result<Page, String> {
-        let loaded = self.load_top_level(req, viewport).map_err(|e| e.to_string())?;
+        let loaded = self.engine.loader.load_request(req, viewport).map_err(|e| e.to_string())?;
         let mut page = match loaded {
             Loaded::Page(p) => self.engine.build_page(p, viewport),
             Loaded::Download(s) => return Err(format!("{} is a download ({}), not a page", s.url, s.content_type)),
@@ -153,7 +134,7 @@ impl Session {
                 eprintln!("[cli] following page navigation to {}", nav.request.url);
             }
             self.flush_console(&mut page);
-            match self.load_top_level(&nav.request, viewport).map_err(|e| e.to_string())? {
+            match self.engine.loader.load_request(&nav.request, viewport).map_err(|e| e.to_string())? {
                 Loaded::Page(p) => page = self.engine.build_page(p, viewport),
                 Loaded::Download(s) => return Err(format!("{} is a download ({}), not a page", s.url, s.content_type)),
             }
@@ -596,7 +577,7 @@ pub fn consent(args: &[String]) -> Result<(), String> {
                     } else {
                         lines.push(format!("navigates to {} {}", req.method, req.url));
                     }
-                    match session.load_top_level(&req, viewport) {
+                    match session.engine.loader.load_request(&req, viewport) {
                         Ok(Loaded::Page(p)) => {
                             page = session.engine.build_page(p, viewport);
                             let _ = crate::scripting::settle(&session.engine, &mut page, session.wait_ms);

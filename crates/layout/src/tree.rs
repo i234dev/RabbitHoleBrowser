@@ -1632,8 +1632,8 @@ impl LayoutTree {
 
     /// The scroll container a touch at `view` (viewport coordinates; `doc`
     /// is the same point in document coordinates) scrolls: the nearest
-    /// scrollable ancestor of the topmost element under the point in the
-    /// flat tree. Unlike [`Self::scroll_container_at_view`] this
+    /// scrollable ancestor of the topmost element under the point, as a
+    /// browser finds it. Unlike [`Self::scroll_container_at_view`] this
     /// respects stacking (z-index of fixed boxes, `pointer-events`), so a
     /// container painted under another box is not picked.
     pub fn scroll_container_under(&self, document: &rabbithole_dom::Document, doc: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
@@ -1656,7 +1656,7 @@ impl LayoutTree {
                     }
                 }
             }
-            node = document.flat_parent(node)?;
+            node = document.parent(node)?;
         }
     }
 

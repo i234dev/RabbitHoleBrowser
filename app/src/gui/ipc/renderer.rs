@@ -1018,8 +1018,8 @@ struct Proc {
 
 impl Proc {
     fn hello(&self, filter_lists: Vec<(String, String)>, _private: bool) {
-        // Cosmetic filtering uses the bundled lists and the browser's newer
-        // copies when a tab enables blocking (no profile file is read).
+        // Cosmetic filtering needs the filter engine here: the bundled lists
+        // plus the browser's newer copies (no profile file is read).
         rabbithole_engine::net::blocker::set_list_overrides(filter_lists);
         let mut loader = Loader::new();
         // Network, cookies, the HTTP cache and the blocker are the browser's.

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use rabbithole_engine::layout::paint::{PageLayer, VideoPlane};
+use rabbithole_engine::layout::paint::{LayerProps, PageLayer, VideoPlane};
 use rabbithole_engine::script::{perf::{self, Counter}, FrameTiming, VideoReader};
 
 /// Where a video layer's pictures come from.
@@ -101,6 +101,31 @@ impl VideoLayer {
         self.pending.store(false, Ordering::Release);
     }
 
+    /// The plane this layer composites.
+    pub(crate) fn plane(&self) -> &VideoPlane {
+        &self.plane
+    }
+
+    /// The picture `present` would composite now (and the same side
+    /// effects: the next picture may request a redraw again). None when
+    /// there is none or it is not the size the plane was built for.
+    pub(crate) fn picture(&self) -> Option<Picture> {
+        match &self.source {
+            VideoSource::Local { reader, .. } => {
+                self.pending.store(false, Ordering::Release);
+                let (serial, pic) = reader.current()?;
+                if (pic.width, pic.height) != self.size { return None; }
+                Some(Picture { key: PictureKey::Local(reader.clone(), serial), size: self.size, timing: pic.timing, bytes: PictureBytes::Local(pic.rgba) })
+            }
+            VideoSource::Remote(video) => {
+                video.pending.store(false, Ordering::Release);
+                let (picture, size) = video.current()?;
+                if size != self.size { return None; }
+                Some(Picture { key: PictureKey::Remote(Arc::downgrade(&picture)), size, timing: None, bytes: PictureBytes::Remote(picture) })
+            }
+        }
+    }
+
     fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<FrameTiming> {
         match &self.source {
             VideoSource::Local { reader, .. } => {
@@ -131,6 +156,54 @@ impl VideoLayer {
 }
 
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
+
+/// Which picture of which stream a [`Picture`] is, to tell a new one from
+/// the one already uploaded.
+#[derive(Clone)]
+pub(crate) enum PictureKey {
+    /// The decoder's picture serial (the reader tells the player).
+    Local(VideoReader, u64),
+    /// The shared memory of the picture (a weak reference keeps its address
+    /// from being reused while this key lives, without keeping the lease).
+    Remote(std::sync::Weak<dyn PictureSource>),
+}
+
+impl PictureKey {
+    pub(crate) fn same(&self, other: &PictureKey) -> bool {
+        match (self, other) {
+            (PictureKey::Local(a, x), PictureKey::Local(b, y)) => x == y && a.same_player(b),
+            (PictureKey::Remote(a), PictureKey::Remote(b)) => std::sync::Weak::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+enum PictureBytes {
+    Local(Arc<Vec<u8>>),
+    Remote(Arc<dyn PictureSource>),
+}
+
+/// A video layer's current picture.
+pub(crate) struct Picture {
+    pub key: PictureKey,
+    pub size: (u32, u32),
+    /// The decoder's timing record (local pictures only).
+    pub timing: Option<FrameTiming>,
+    bytes: PictureBytes,
+}
+
+impl Picture {
+    /// Straight RGBA, `width * height * 4` bytes.
+    pub fn rgba(&self) -> Option<&[u8]> {
+        match &self.bytes {
+            PictureBytes::Local(v) => Some(v.as_slice()),
+            PictureBytes::Remote(p) => {
+                let len = (self.size.0 as usize).checked_mul(self.size.1 as usize)?.checked_mul(4)?;
+                p.bytes().get(..len)
+            }
+        }
+    }
+}
 
 /// Device pixels (0x00RRGGBB, row-major). Unlike a `Canvas` this can
 /// cross threads.
@@ -211,6 +284,9 @@ pub struct Frame {
     /// Fixed and sticky content, and what is painted above it, composited
     /// over the canvas in order (each moves its own way while scrolling).
     pub layers: Vec<Arc<PageLayer>>,
+    /// Compositor properties of `layers` (same order; empty or shorter
+    /// means the identity). Updated by `FromContent::LayerProps`.
+    pub layer_props: Vec<LayerProps>,
     pub raster_timing: Option<FrameTiming>,
     /// Pixels (device px).
     pub canvas: Arc<Pixels>,
@@ -251,39 +327,42 @@ impl Frame {
         Rect::new(self.origin.0, self.origin.1, self.canvas.width as f32 / self.scale, self.canvas.height as f32 / self.scale)
     }
 
-    /// Scale the frame is shown at and where its canvas' top-left corner
-    /// lands in the window (device px).
-    fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> (f32, f32, f32) {
+    /// Where the canvas and the layers go when the frame is shown at
+    /// `scroll` in `area` (device px). Shared by `present` and the GPU
+    /// compositor so that both land on the same pixels.
+    pub fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> Placement {
         // A zoom change is shown at the old scale until the repaint.
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let x = area.x + ((self.origin.0 - scroll.0) * s).round();
         let y = area.y + ((self.origin.1 - scroll.1) * s).round();
-        (s, x, y)
+        let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
+        Placement {
+            scale: s,
+            x,
+            y,
+            canvas: ((x as i32) as f32, (y as i32) as f32),
+            painted: ((painted.0 as i32) as f32, (painted.1 as i32) as f32),
+        }
     }
 
     /// Will `present` overwrite every pixel of `area` with frame pixels in a
     /// `width` x `height` window (so nothing needs to be cleared under it)?
     pub fn covers_area(&self, width: u32, height: u32, area: Rect, scroll: (f32, f32), scale: f32) -> bool {
-        let (_, x, y) = self.placement(area, scroll, scale);
-        covers(width, height, &self.canvas, x as i32, y as i32, area)
+        let place = self.placement(area, scroll, scale);
+        covers(width, height, &self.canvas, place.x as i32, place.y as i32, area)
     }
 
     /// Paint the part of the frame visible at `scroll` into `area` of
     /// `dst` (device px): the frame shifted by the scroll difference, the
     /// page background where it has no pixels.
     pub fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
-        let (s, x, y) = self.placement(area, scroll, scale);
-        if !covers(dst.width, dst.height, &self.canvas, x as i32, y as i32, area) {
+        let place = self.placement(area, scroll, scale);
+        if !covers(dst.width, dst.height, &self.canvas, place.x as i32, place.y as i32, area) {
             dst.fill_rect(area, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
         }
-        blit_clipped(dst, &self.canvas, x as i32, y as i32, area);
-        if !self.layers.is_empty() {
-            let canvas = ((x as i32) as f32, (y as i32) as f32);
-            let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
-            let painted = ((painted.0 as i32) as f32, (painted.1 as i32) as f32);
-            for layer in &self.layers {
-                layer.paint(dst, area, layer.position(area, canvas, painted, scroll, s));
-            }
+        blit_clipped(dst, &self.canvas, place.x as i32, place.y as i32, area);
+        for layer in &self.layers {
+            layer.paint(dst, area, layer.position(area, place.canvas, place.painted, scroll, place.scale));
         }
         if scroll == self.scroll && scale == self.scale {
             let mut timing = None;
@@ -318,6 +397,20 @@ impl Frame {
     pub fn scroll_container_at_axis(&self, css: (f32, f32), scroll: (f32, f32), vertical: bool) -> bool {
         container_at(&self.scroll_containers, css, scroll, Some(vertical))
     }
+}
+
+/// Where a frame's canvas and layers are drawn (see [`Frame::placement`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    /// Scale the frame is shown at.
+    pub scale: f32,
+    /// Canvas top-left corner (whole device px).
+    pub x: f32,
+    pub y: f32,
+    /// The same, truncated to integers (what layers are placed from).
+    pub canvas: (f32, f32),
+    /// Where the canvas went at the frame's own scroll.
+    pub painted: (f32, f32),
 }
 
 /// (document rect, fixed, can scroll x, can scroll y).
@@ -425,7 +518,7 @@ mod tests {
             scroll: (0.0, 60.0),
             content: (2.0, 1000.0),
             background: Color::WHITE,
-            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+            layers: Vec::new(), layer_props: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         let mut dst = Canvas::new(2, 20);
         // Scrolled to 70: the frame row 20 (doc y=70) is at the top.
@@ -448,7 +541,7 @@ mod tests {
             scroll: (0.0, 0.0),
             content: (2.0, 1000.0),
             background: Color::rgb(1, 2, 3),
-            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+            layers: Vec::new(), layer_props: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         // A fractional area whose whole pixels the frame covers: stale pixels
         // inside are overwritten without the (slow) background fill.

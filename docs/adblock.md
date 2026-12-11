@@ -88,8 +88,9 @@ Frame and iframe loads are checked as `$subdocument`. Redirect hops are not
 re-checked. A blocked request fails with `FetchError::Blocked(host)`
 ("blocked ad/tracker host: ..."); `Fetcher::blocked_requests` counts them.
 
-The browser starts building the engine on a background thread when it
-applies an enabled blocking setting. Until it is ready, the old small domain list
+The engine is built on first use on a background thread
+(`rabbithole_adblock::start_background_load`, started by the first
+cross-origin subresource check). Until it is ready, the old small domain list
 (`fetch::is_tracker_host`) is used as a fallback, so the first navigation
 never waits for the parse (how long it takes: see "Measurements");
 command-line tools that must not use the fallback call
@@ -120,12 +121,11 @@ selector can apply to the host. It is skipped for non-http(s) pages and when blo
 * `rabbithole_net::blocker::download_lists(&fetcher, profile_dir)` downloads
   both lists from easylist.to with the given fetcher (blocking: call it on a
   worker thread), validates them (`[Adblock` header, `! Version:`, at least
-  1000 lines), and saves them atomically under `<profile_dir>/filters/`. If
-  the engine is already loaded, it rebuilds it with the selected lists.
-* `rabbithole_net::blocker::configure_profile(profile_dir)` registers the
-  list directory at startup. The first build uses any newer downloaded
-  copies. `preload` starts the build when the setting is enabled, so the first
-  navigation can proceed while the lists are parsed.
+  1000 lines), saves them atomically under `<profile_dir>/filters/` and
+  rebuilds the engine.
+* `rabbithole_net::blocker::init(profile_dir)` is what the app calls at
+  start-up: on a background thread it runs `load_user_lists` and then
+  `preload`, so the first navigation is never blocked on the parse.
 * `rabbithole_net::blocker::list_status(profile_dir)` returns, per list, the
   version in use, its source (`bundled` or `downloaded YYYY-MM-DD`, the date
   being the downloaded file's modification time) and the rule counts from
@@ -133,14 +133,7 @@ selector can apply to the host. It is skipped for non-http(s) pages and when blo
 
 ## User interface
 
-* **Global switch.** Blocking is off by default for new profiles and
-  existing profiles without a saved setting. A saved choice is kept.
-  Enable blocking under Privacy in `about:settings` or from the main menu.
-  Headless page commands such as `rabbithole screenshot` use the same
-  profile setting, lists and site exceptions. They wait for the full lists
-  before a web navigation with blocking enabled. The standalone `shot`
-  example, agent sessions and library callers have their own settings.
-* **Per-site switch.** When blocking is on, web pages have a menu entry, "Ads &
+* **Per-site switch.** On web pages the main menu has one entry, "Ads &
   trackers: blocked on this site (N)" or "Ads & trackers: allowed on this
   site". N is the number of requests this tab has blocked since its last
   top-level navigation (each tab's fetcher has a counter of its own; the
@@ -161,8 +154,7 @@ selector can apply to the host. It is skipped for non-http(s) pages and when blo
   decision made for the requested URL until the next navigation; the global
   setting off always wins.
 * **`about:settings`, "Filter lists".** One line per list (name, version,
-  source, and rule count when blocking is enabled and the engine is ready),
-  an "Update lists now" link (`rabbithole://adblock/update`:
+  source, rule count), an "Update lists now" link (`rabbithole://adblock/update`:
   `download_lists` on a worker thread, then a notice with each list's new
   version or the reason it failed; not available in private windows) and the
   allowlisted sites, each with a "remove" link.

@@ -29,6 +29,8 @@ rabbithole-js.workspace = true
 rabbithole-tls.workspace = true
 winit = { version = "0.30", features = ["android-native-activity"] }
 softbuffer = "0.4"
+glow = "0.16"
+glutin = { version = "0.32", default-features = false, features = ["egl"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 dirs = "6"
 miniz_oxide = "0.8"

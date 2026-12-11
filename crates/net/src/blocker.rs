@@ -17,7 +17,7 @@ pub fn preload() {
     rabbithole_adblock::start_background_load();
 }
 
-/// Is the full filter engine built? Starts loading it if needed.
+/// Is the full filter engine built (not just the fallback list)?
 pub fn engine_ready() -> bool {
     rabbithole_adblock::engine().is_some()
 }
@@ -110,8 +110,8 @@ pub(crate) fn should_block_websocket(url: &Url, initiator: Option<&Url>) -> bool
 }
 
 /// Download the bundled lists' current versions with `fetcher`, validate
-/// them and install them under `<profile_dir>/filters/`. If the engine is
-/// loaded, it is rebuilt from the selected lists. Returns each `! Version:` or
+/// them and install them under `<profile_dir>/filters/`; the process-wide
+/// engine is rebuilt from them. Returns, per list, its new `! Version:` or
 /// the reason it was not updated. Blocking: run it on a worker thread.
 pub fn download_lists(
     fetcher: &Fetcher,
@@ -138,9 +138,15 @@ pub fn download_lists(
         .collect()
 }
 
-/// Register the directory for newer downloaded lists before the first build.
-pub fn configure_profile(profile_dir: &Path) {
-    rabbithole_adblock::configure_profile(profile_dir);
+/// Start-up wiring: on a background thread, prefer newer downloaded lists
+/// from `<profile_dir>/filters/` and build the engine, so the first
+/// navigation never waits for it (requests meanwhile use the fallback list).
+pub fn init(profile_dir: &Path) {
+    let dir = profile_dir.to_path_buf();
+    let _ = std::thread::Builder::new().name("adblock-startup".into()).spawn(move || {
+        rabbithole_adblock::load_user_lists(&dir);
+        preload();
+    });
 }
 
 /// The newer user copies of the filter lists in `<profile_dir>/filters/` as
@@ -150,10 +156,11 @@ pub fn user_list_overrides(profile_dir: &Path) -> Vec<(String, String)> {
     rabbithole_adblock::user_list_overrides(profile_dir)
 }
 
-/// Use these list texts (and the bundled lists) when the filter engine is
-/// first built, without reading the profile.
+/// Build the filter engine from these list texts (and the bundled lists)
+/// instead of reading the profile, then start building it in the background.
 pub fn set_list_overrides(lists: Vec<(String, String)>) {
     rabbithole_adblock::set_list_overrides(lists);
+    preload();
 }
 
 /// One filter list as shown in the settings page.
@@ -164,7 +171,8 @@ pub struct ListInfo {
     pub version: String,
     /// `"bundled"` or `"downloaded YYYY-MM-DD"`.
     pub source: String,
-    /// Network and cosmetic rules counted by the loaded engine, if any.
+    /// Network and cosmetic rules the engine applies (None while the engine
+    /// is still being built).
     pub rules: Option<usize>,
     /// Lines the engine skipped as unsupported.
     pub unsupported: Option<usize>,
@@ -189,7 +197,7 @@ pub fn civil_date(secs: u64) -> String {
 /// own selection) and what the engine made of it. Reads and decompresses
 /// the lists: call it when the settings page is built, not per frame.
 pub fn list_status(profile_dir: &Path) -> Vec<ListInfo> {
-    let engine = rabbithole_adblock::loaded_engine();
+    let engine = rabbithole_adblock::engine();
     let dir = rabbithole_adblock::filters_dir(profile_dir);
     rabbithole_adblock::LISTS
         .iter()
