@@ -1291,7 +1291,14 @@ impl App {
                 let home = self.settings.homepage.clone();
                 return self.navigate_tab(idx, &home, true);
             }
-            Key::Named(NamedKey::BrowserBack) => return self.back_action(),
+            // A held Back key repeats: one press leaves one step (fullscreen,
+            // popup or history entry), never two.
+            Key::Named(NamedKey::BrowserBack) => {
+                if event.repeat {
+                    return;
+                }
+                return self.back_action();
+            }
             Key::Named(NamedKey::BrowserForward) => return self.go_history(1),
             Key::Named(NamedKey::BrowserRefresh) => return self.reload(false),
             Key::Character(c) if alt && c.to_lowercase() == "d" => return self.focus_url_field(),

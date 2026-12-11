@@ -146,6 +146,13 @@ impl VideoReader {
         VideoReader(Weak::new())
     }
 
+    /// A reader of a player of its own (it never has a picture), for tests
+    /// of embedders that follow a player swap.
+    #[doc(hidden)]
+    pub fn distinct_for_tests() -> VideoReader {
+        Player::new(PlayerSource::Bytes { data: Vec::new(), mime: String::new() }).video_reader()
+    }
+
     /// Do both readers look at the same player?
     pub fn same_player(&self, other: &VideoReader) -> bool {
         Weak::ptr_eq(&self.0, &other.0)

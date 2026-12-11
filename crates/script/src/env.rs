@@ -196,7 +196,10 @@ pub trait HostEnv {
     fn trace_video_frame(&mut self, _node: NodeId, _timing: crate::FrameTiming) {}
     /// The embedder composites pictures of this size for the video `node`
     /// itself: the page needs no copy of them.
-    fn video_layered(&mut self, _node: NodeId, _width: u32, _height: u32) -> bool {
+    /// `reader` is the player the picture comes from: a layer built for
+    /// another player (the page swapped the media behind the element) does
+    /// not count.
+    fn video_layered(&mut self, _node: NodeId, _width: u32, _height: u32, _reader: &crate::VideoReader) -> bool {
         false
     }
     /// The video `node` is within (or near) the area being shown, so its

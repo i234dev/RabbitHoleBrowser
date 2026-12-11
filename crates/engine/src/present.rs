@@ -197,6 +197,12 @@ impl Page {
 
     pub(crate) fn track_video(&mut self, node: NodeId, reader: rabbithole_script::VideoReader) {
         if let Some(source) = self.video_sources.iter_mut().find(|s| s.node == node) {
+            if !source.reader.same_player(&reader) {
+                // Another player behind the element: the layer delivered
+                // with the last frame follows the old one until the next paint.
+                source.layered = None;
+                source.resync = false;
+            }
             source.reader = reader;
         } else {
             self.video_sources.push(VideoSource { node, reader, geometry: None, timing: None, layered: None, resync: false });
@@ -219,8 +225,15 @@ impl Page {
 
     /// Does the embedder composite pictures of this size for `node` itself?
     /// Then a new picture needs neither a copy into the page nor a repaint.
-    pub fn video_layered(&self, node: NodeId, size: (u32, u32)) -> bool {
-        rabbithole_script::perf::fast_path() && self.video_sources.iter().any(|s| s.node == node && s.layered == Some(size))
+    /// The layer reads `reader`'s player: when the page swapped the media
+    /// behind the element, the layer follows the old player and the new
+    /// player's pictures must be copied (which retargets the source).
+    pub fn video_layered(&self, node: NodeId, size: (u32, u32), reader: &rabbithole_script::VideoReader) -> bool {
+        if !rabbithole_script::perf::fast_path() { return false; }
+        let Some(s) = self.video_sources.iter().find(|s| s.node == node && s.layered == Some(size)) else { return false };
+        if s.reader.same_player(reader) { return true; }
+        rabbithole_script::perf::note_layer_reject("layer-player-changed");
+        false
     }
 
     /// The frame being delivered has no video layers (they are off, or an
@@ -686,7 +699,7 @@ mod video_tests {
         let planes = page.video_planes_in_raster(view(), scale, 0.0);
         assert_eq!(planes.len(), 1, "one plane for the frame's video");
         let node = child_at(&mut page, depth).doc.element_by_id("v").unwrap();
-        assert!(child_at(&mut page, depth).video_layered(node, (8, 6)), "the frame's source is layered");
+        assert!(child_at(&mut page, depth).video_layered(node, (8, 6), &rabbithole_script::VideoReader::detached()), "the frame's source is layered");
         let (plane, _, size) = &planes[0];
         let area = Rect::new(0.0, 0.0, actual.width as f32, actual.height as f32);
         let next = Image::new(8, 6, picture(219));
@@ -699,7 +712,7 @@ mod video_tests {
         assert_eq!(wrong, 0, "pixels differ from a full repaint (scale {scale})");
         // Without layers the pictures are copied again.
         page.clear_video_layers();
-        assert!(!child_at(&mut page, depth).video_layered(node, (8, 6)));
+        assert!(!child_at(&mut page, depth).video_layered(node, (8, 6), &rabbithole_script::VideoReader::detached()));
     }
 
     fn assert_frame_rejected(html: &str, scale: f32, depth: usize, setup: &dyn Fn(&Engine, &mut Page)) {
@@ -707,7 +720,7 @@ mod video_tests {
         engine.present(&mut page);
         assert!(page.video_planes_in_raster(view(), scale, 0.0).is_empty());
         let node = child_at(&mut page, depth).doc.element_by_id("v").unwrap();
-        assert!(!child_at(&mut page, depth).video_layered(node, (8, 6)), "an unplaced video keeps copying pictures");
+        assert!(!child_at(&mut page, depth).video_layered(node, (8, 6), &rabbithole_script::VideoReader::detached()), "an unplaced video keeps copying pictures");
     }
 
     const CHILD: &str = "<style>*{margin:0}body{background:#cde}video{display:block;margin:10px 0 0 12px;width:40px;height:30px}</style><video id=v></video>";
@@ -717,6 +730,44 @@ mod video_tests {
     }
 
     const NOTHING: &dyn Fn(&Engine, &mut Page) = &|_, _| {};
+
+    /// The page swaps the media behind a layered video (an ad gives way to
+    /// the content: a new player, same node and size): the layer follows the
+    /// old player, so the new one's pictures must be copied and the next
+    /// layer delivered carries the new reader. Also with a size change.
+    fn assert_player_swap(depth: usize, new_size: (u32, u32)) {
+        let html = page_with_frame("margin:8px 0 0 14px;width:120px;height:80px", CHILD, "", "");
+        let (engine, mut page) = frame_scene(&html, 1.0, depth, 0, NOTHING);
+        let node = child_at(&mut page, depth).doc.element_by_id("v").unwrap();
+        let a = rabbithole_script::VideoReader::distinct_for_tests();
+        let b = rabbithole_script::VideoReader::distinct_for_tests();
+        assert!(!a.same_player(&b));
+        child_at(&mut page, depth).track_video(node, a.clone());
+        engine.replace_video_frame(child_at(&mut page, depth), node, 8, 6, picture(1));
+        for _ in 0..3 { engine.sync_dirty_frames(&mut page); engine.present(&mut page); }
+        let planes = page.video_planes_in_raster(view(), 1.0, 0.0);
+        assert_eq!(planes.len(), 1);
+        assert!(planes[0].1.same_player(&a), "the layer reads player A");
+        assert!(child_at(&mut page, depth).video_layered(node, (8, 6), &a));
+        assert!(!child_at(&mut page, depth).video_layered(node, (8, 6), &b), "B's pictures are not covered by A's layer");
+        // What media_frame does for B's first picture: copy it.
+        child_at(&mut page, depth).track_video(node, b.clone());
+        let rgba = (0..new_size.0 * new_size.1).flat_map(|i| [i as u8, 7, 9, 255]).collect();
+        engine.replace_video_frame(child_at(&mut page, depth), node, new_size.0, new_size.1, rgba);
+        assert!(!child_at(&mut page, depth).video_layered(node, (8, 6), &a), "the stale layer is dropped");
+        for _ in 0..3 { engine.sync_dirty_frames(&mut page); engine.present(&mut page); }
+        let planes = page.video_planes_in_raster(view(), 1.0, 0.0);
+        assert_eq!(planes.len(), 1, "the next paint delivers a layer again");
+        assert!(planes[0].1.same_player(&b), "the new layer reads player B");
+        assert_eq!(planes[0].2, new_size);
+        assert!(child_at(&mut page, depth).video_layered(node, new_size, &b));
+    }
+
+    #[test]
+    fn a_player_swap_in_a_frame_retargets_the_layer() {
+        assert_player_swap(1, (8, 6));
+        assert_player_swap(1, (16, 12));
+    }
 
     #[test]
     fn a_video_in_a_same_origin_frame_is_a_layer() {

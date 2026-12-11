@@ -307,7 +307,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     if !closed {
-                        return Err(self.err("Unterminated comment"));
+                        return Err(self.err("Invalid or unexpected token"));
                     }
                 }
                 '<' if self.html_comments && self.src[self.pos..].starts_with("<!--") => {
@@ -873,7 +873,7 @@ impl<'a> Lexer<'a> {
                 self.pos = i;
             }
             let Some(c) = self.peek_char() else {
-                return Err(self.err("Unterminated string literal"));
+                return Err(self.err("Invalid or unexpected token"));
             };
             match c {
                 '\\' => {
@@ -885,7 +885,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
-                '\n' | '\r' => return Err(self.err("Unterminated string literal")),
+                '\n' | '\r' => return Err(self.err("Invalid or unexpected token")),
                 c if c == quote => {
                     self.pos += 1;
                     return Ok(TokenKind::Str(out));
@@ -1077,19 +1077,19 @@ impl<'a> Lexer<'a> {
         let pat_start = self.pos;
         loop {
             let Some(c) = self.peek_char() else {
-                return Err(self.err("Unterminated regular expression"));
+                return Err(self.err("Invalid regular expression: missing /"));
             };
             if is_line_terminator(c) {
-                return Err(self.err("Unterminated regular expression"));
+                return Err(self.err("Invalid regular expression: missing /"));
             }
             self.pos += c.len_utf8();
             match c {
                 '\\' => {
                     let Some(n) = self.peek_char() else {
-                        return Err(self.err("Unterminated regular expression"));
+                        return Err(self.err("Invalid regular expression: missing /"));
                     };
                     if is_line_terminator(n) {
-                        return Err(self.err("Unterminated regular expression"));
+                        return Err(self.err("Invalid regular expression: missing /"));
                     }
                     self.pos += n.len_utf8();
                 }

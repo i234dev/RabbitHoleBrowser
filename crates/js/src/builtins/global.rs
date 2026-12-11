@@ -394,7 +394,8 @@ fn eval(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let program = match crate::parser::parse_program_in(&src, false, &Default::default()) {
         Ok(p) => p,
         Err(e) => {
-            let msg = format!("{} (eval:{}:{})", e.message, e.line, e.column);
+            // (V8 reports no position in the message of an eval SyntaxError.)
+            let msg = e.message.clone();
             return Err(realm.new_error("SyntaxError", &msg));
         }
     };

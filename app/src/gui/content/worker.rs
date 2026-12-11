@@ -2138,7 +2138,10 @@ impl Worker {
             return None;
         }
         let visible = if page.state.focused == Some(n) { page.state.focus_visible } else { page.focus_should_be_visible(n) };
-        visible.then_some(n)
+        // A page that turned its focus outline off (`outline: none`, as
+        // players do for the element they focus with a script) shows none.
+        let outlined = page.styles.get(n).is_none_or(|s| s.outline_auto || s.outline_style != rabbithole_engine::style::computed::BorderStyle::None);
+        (visible && outlined).then_some(n)
     }
 
     /// Selection, find highlights, focus ring and caret.
