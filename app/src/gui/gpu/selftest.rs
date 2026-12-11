@@ -11,7 +11,9 @@ use rabbithole_engine::layout::display_list::StickyPatch;
 use rabbithole_engine::layout::paint::{LayerMotion, LayerProps, PageLayer};
 use rabbithole_engine::style::computed::{Edges, Length};
 
-use super::compositor::Scene;
+use super::compositor::{Compositor, Scene};
+use super::plan::{GpuConfig, TextureStrategy, UploadMode};
+use super::GlBackend;
 use super::plan::IRect;
 use super::Backend;
 use crate::gui::content::{Frame, Pixels};
@@ -88,10 +90,39 @@ fn max_diff(gl: &[u32], soft: &Canvas, rect: IRect) -> (u32, usize) {
     (max, over)
 }
 
-/// Ok(renderer description) when every comparison is within 2 per channel.
+/// Every strategy combination (and an upload through pixel buffers), at
+/// the real texture limit and with the limit forced down to 512 so the
+/// canvas has to be split.
+fn configs() -> Vec<GpuConfig> {
+    let mut v = Vec::new();
+    for textures in [TextureStrategy::Tiles, TextureStrategy::Big, TextureStrategy::Array] {
+        for atlas in [false, true] {
+            v.push(GpuConfig { textures, atlas, upload: UploadMode::Direct });
+        }
+        v.push(GpuConfig { textures, atlas: true, upload: UploadMode::Pbo });
+    }
+    v
+}
+
+/// Ok(renderer description) when every comparison is within 2 per channel,
+/// for every texture strategy.
 pub fn gl_readback() -> Result<String, String> {
     let mut comp = super::offscreen(WIN).map_err(|e| format!("no GL context: {e}"))?;
     let description = comp.backend.description.clone();
+    for limit in [None, Some(512)] {
+        if let Some(n) = limit {
+            comp.backend.limit_texture_size(n);
+        }
+        for cfg in configs() {
+            comp.set_config(cfg);
+            check(&mut comp).map_err(|e| format!("{} (texture limit {limit:?}): {e}", cfg.label()))?;
+        }
+    }
+    Ok(description)
+}
+
+/// Compare the compositor with `Frame::present` on synthetic frames.
+fn check(comp: &mut Compositor<GlBackend>) -> Result<(), String> {
     let chrome_color = Color::rgb(0xf1, 0xf3, 0xf4);
     let mut window = Canvas::new(WIN.0, WIN.1);
     window.clear(chrome_color);
@@ -101,8 +132,8 @@ pub fn gl_readback() -> Result<String, String> {
     let faint = Arc::new(PageLayer::from_paint(400, 40, LayerMotion::Fixed, |c| c.fill_rect(Rect::new(20.0, 10.0, 200.0, 20.0), Color::rgba(0, 0, 255, 100))));
     let stuck = solid_layer(100, 130, sticky(10.0), Color::rgba(10, 120, 10, 255));
     let scrolling = solid_layer(80, 25, LayerMotion::Scroll, Color::rgba(250, 200, 0, 255));
-    let f = frame(canvas(400, 700), vec![scrolling, fixed, faint, stuck], Vec::new());
-    for scroll in [0.0f32, 37.0, 120.0, 260.0] {
+    let f = frame(canvas(400, 1100), vec![scrolling, fixed, faint.clone(), stuck.clone()], Vec::new());
+    for scroll in [0.0f32, 37.0, 120.0, 260.0, 400.0, 700.0] {
         comp.render(&scene(&window.data, Some(&f), scroll))?;
         let gl = comp.backend.read_pixels(rect);
         let mut soft = Canvas::new(WIN.0, WIN.1);
@@ -116,12 +147,12 @@ pub fn gl_readback() -> Result<String, String> {
     // Layer properties: a 50% translated layer over the plain canvas.
     let solid = solid_layer(100, 40, LayerMotion::Fixed, Color::rgba(200, 40, 40, 255));
     let props = LayerProps { transform: [1.0, 0.0, 0.0, 1.0, 10.0, 5.0], opacity: 0.5 };
-    let g = frame(canvas(400, 700), vec![solid], vec![props]);
+    let g = frame(canvas(400, 1100), vec![solid], vec![props]);
     comp.render(&scene(&window.data, Some(&g), 0.0))?;
     let gl = comp.backend.read_pixels(rect);
     let mut base = Canvas::new(WIN.0, WIN.1);
     base.clear(chrome_color);
-    frame(canvas(400, 700), Vec::new(), Vec::new()).present(&mut base, area(), (0.0, 0.0), 1.0);
+    frame(canvas(400, 1100), Vec::new(), Vec::new()).present(&mut base, area(), (0.0, 0.0), 1.0);
     // Expected: source-over of (200, 40, 40) at 50% on the canvas.
     let mut over = 0;
     for y in 0..rect.h as usize {
@@ -142,6 +173,28 @@ pub fn gl_readback() -> Result<String, String> {
     if over != 0 {
         return Err(format!("{over} channels off by more than 2 with a translated 50% layer"));
     }
+    // A new canvas with a few rows changed (dirty row uploads), and a
+    // different set of layers (atlas space freed and reused).
+    let mut changed = (*canvas(400, 1100)).clone();
+    let crate::gui::content::PixelData::Owned(v) = &mut changed.data else { unreachable!() };
+    for row in [30usize, 31, 600, 1000] {
+        for px in &mut v[row * 400 + 10..row * 400 + 300] {
+            *px ^= 0x00ff_00ff;
+        }
+    }
+    let extra = solid_layer(90, 35, LayerMotion::Fixed, Color::rgba(30, 30, 200, 255));
+    let h = frame(Arc::new(changed), vec![stuck, extra, faint], Vec::new());
+    for scroll in [0.0f32, 10.0, 500.0, 800.0] {
+        comp.render(&scene(&window.data, Some(&h), scroll))?;
+        let gl = comp.backend.read_pixels(rect);
+        let mut soft = Canvas::new(WIN.0, WIN.1);
+        soft.clear(chrome_color);
+        h.present(&mut soft, area(), (0.0, scroll), 1.0);
+        let (max, over) = max_diff(&gl, &soft, rect);
+        if max > 2 || over != 0 {
+            return Err(format!("changed canvas, scroll {scroll}: max channel diff {max}, {over} pixels over 2"));
+        }
+    }
     // Overlay alpha from the chrome canvas: 50% black over the page.
     let mut overlay = window.data.clone();
     for p in overlay.iter_mut().skip(100 * WIN.0 as usize).take(WIN.0 as usize) {
@@ -158,5 +211,5 @@ pub fn gl_readback() -> Result<String, String> {
     if ((((got >> 8) & 255) as f32) - want).abs() > 2.0 {
         return Err(format!("overlay row: got {got:x} below {below:x}"));
     }
-    Ok(description)
+    Ok(())
 }

@@ -265,6 +265,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     cpu.sort_by(|a, b| a.total_cmp(b));
     let after_first = first_frame_at.map(|(t, c)| (t.elapsed().as_secs_f64(), process_cpu_ms() - c));
     let stats = compositor.as_ref().map(|c| c.stats);
+    let strategy = compositor.as_ref().map(|c| c.config().label()).unwrap_or_default();
     let opt_f = |v: Option<f64>| v.map(|v| format!("{v:.3}")).unwrap_or_else(|| "null".into());
     let check = if opt.gpu && opt.check_every.is_some() {
         format!("{{\"checks\":{},\"max_channel_diff\":{},\"fraction_over_2\":{:.6}}}", diff.checks, diff.max, if diff.pixels > 0 { diff.over2 as f64 / diff.pixels as f64 } else { 0.0 })
@@ -272,7 +273,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "null".into()
     };
     let gpu_stats = match stats {
-        Some(s) => format!("{{\"tile_uploads\":{},\"layer_uploads\":{},\"chrome_rows\":{},\"soft_frames\":{},\"tiles_skipped\":{},\"uploaded_mb\":{:.1}}}", s.tile_uploads, s.layer_uploads, s.chrome_rows, s.soft_frames, s.tiles_skipped, s.bytes as f64 / 1e6),
+        Some(s) => format!("{{\"tile_uploads\":{},\"layer_uploads\":{},\"chrome_rows\":{},\"soft_frames\":{},\"tiles_skipped\":{},\"upload_calls\":{},\"atlas_bands\":{},\"uploaded_mb\":{:.1},\"strategy\":\"{}\"}}", s.tile_uploads, s.layer_uploads, s.chrome_rows, s.soft_frames, s.tiles_skipped, s.upload_calls, s.atlas_bands, s.bytes as f64 / 1e6, strategy),
         None => "null".into(),
     };
     let json = format!(

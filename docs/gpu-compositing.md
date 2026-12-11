@@ -133,6 +133,64 @@ cannot read an environment variable set by the user, Android reads the
 system property `debug.rabbithole.gpu_composite` (settable with
 `adb shell setprop`) as well.
 
+## Texture strategies (gpu-066)
+
+On Mali (S8 Mali-G71, A50 Mali-G72) texture binding changes cost more than
+the pixels, so the way pixels reach the GPU is selectable at run time. The
+choice is read once: `RH_GPU_TEXTURES=tiles|big|array`, `RH_GPU_ATLAS=0|1`,
+`RH_GPU_UPLOAD=direct|pbo`; on Android the system properties
+`debug.rabbithole.gpu_textures`, `debug.rabbithole.gpu_atlas` and
+`debug.rabbithole.gpu_upload` (set with `setprop`, then restart the app).
+Unknown values keep the default. The parsing and the pure planning
+(row-run diffing, array slice size, atlas packing, mean/p95) live in
+`gpu/plan.rs` with unit tests; `gpu/config.rs` reads the variables.
+
+- `tiles`: the 512 x 512 tile path of gpu-065, one texture, bind and draw per
+  visible tile. A new canvas of the same size is compared tile by tile and
+  only the changed tiles are uploaded whole.
+- `big`: one texture per canvas, as large as `GL_MAX_TEXTURE_SIZE` allows
+  (capped at 16384); a larger canvas is cut into slices of that size. A new
+  canvas of the same size is compared row by row inside each slice and only
+  the runs of changed rows (runs closer than 8 rows are joined) are sent with
+  `glTexSubImage2D`. One draw per visible slice, normally one.
+- `array`: one `GL_TEXTURE_2D_ARRAY` (GLES 3.0 / GL 3.3) with one layer per
+  512 px slice (slices grow if the canvas needs more than
+  `GL_MAX_ARRAY_TEXTURE_LAYERS` layers); one bind, one draw per visible
+  slice with the layer as a uniform (no instancing). Same row-run updates as
+  `big`. A second shader program samples `sampler2DArray`.
+- Atlas (`RH_GPU_ATLAS=1`, independent of the canvas strategy): layer bands of
+  at most 2048 px wide, 512 px tall and 1 Mpx are packed into shared
+  2048 x 2048 textures (shelf packer with deallocation, `plan::AtlasPacker`);
+  bigger bands keep their own texture. A layer that disappears gives its
+  rectangle back; a page that becomes empty is deleted when another exists.
+- Quads carry a source rectangle (`Quad::src`) and a layer; the fragment
+  shader clamps the coordinate half a texel inside that rectangle, which is
+  `CLAMP_TO_EDGE` for a sub-rectangle, so bilinear layers do not bleed into
+  their neighbours. Filtering comes from two sampler objects (nearest,
+  linear) because one atlas texture serves both kinds of layer. The backend
+  also skips redundant texture binds.
+- `RH_GPU_UPLOAD=pbo`: uploads go through a pixel unpack buffer that is
+  re-specified (orphaned) at each upload, two buffers in turn. `direct` is
+  `glTexSubImage` from client memory.
+
+Instrumentation: with `RH_GPU_TRACE=1` (property `debug.rabbithole.gpu_trace`)
+the compositor logs once a second `rh_gpu trace compose: <config> frames=N
+compose_ms=mean/p95 upload_ms=mean/p95(max) bytes=mean/p95 binds=mean/p95
+draws=mean/p95 swap_ms=mean/p95`. `compose` is `render()` from its start until
+just before `present` (CPU time, includes the uploads); `upload` is the time
+spent inside the upload calls; `binds` counts the `glBindTexture` calls made
+by draws (a texture that is already bound is not bound again) and `draws`
+every draw call including fills; `swap` is `present()`.
+
+Correctness: `composite-bench --selftest` compares the compositor with
+`Frame::present` for every combination (3 strategies, atlas off, on, and on with
+pixel buffers) both with the real texture limit and with the limit forced to
+512 px (canvas slices, atlas pages of 512), on frames with fixed, sticky and
+scrolling layers, layer properties, a canvas whose rows changed between
+frames, a changed layer set and an overlay. Unit tests with a recording
+backend (`gpu/tests.rs`) check draw/bind counts, row-run uploads, slicing
+below the texture limit, array layer sizing, atlas sharing and reuse.
+
 ## Milestones
 
 1. GPU presenter for scroll, fixed/sticky layers and transform/opacity

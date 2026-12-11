@@ -8,6 +8,7 @@
 
 mod backend;
 mod compositor;
+mod config;
 mod context;
 mod gl;
 mod overlay;
@@ -23,6 +24,7 @@ use rabbithole_engine::gfx::Canvas;
 use winit::window::Window;
 
 pub use backend::Backend;
+pub use config::config;
 pub use compositor::{Compositor, Scene};
 pub use gl::GlBackend;
 pub use overlay::recover_alpha;

@@ -8,15 +8,19 @@ use std::sync::Arc;
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::paint::{LayerMotion, LayerProps, PageLayer};
 
-use super::backend::{Backend, Quad, TextureId};
+use super::backend::{Backend, DrawCounts, Quad, TextureId};
 use super::compositor::{Compositor, Scene};
-use super::plan::IRect;
+use super::plan::{GpuConfig, IRect, TextureStrategy, UploadMode};
 use super::selftest::{canvas, frame, scene, solid_layer, sticky, area, WIN};
 use crate::gui::content::{Frame, Pixels};
 
 #[derive(Default)]
 struct Mock {
     max: u32,
+    layers: u32,
+    arrays: HashSet<u32>,
+    /// (texture, layer, x, y, w, h) of every upload.
+    uploads: Vec<(u32, u32, u32, u32, u32, u32)>,
     next: u32,
     live: HashSet<u32>,
     quads: Vec<Quad>,
@@ -28,16 +32,26 @@ impl Backend for Mock {
     fn max_texture_size(&self) -> u32 {
         self.max
     }
+    fn max_array_layers(&self) -> u32 {
+        self.layers
+    }
     fn create_texture(&mut self, w: u32, h: u32) -> Result<TextureId, String> {
         assert!(w <= self.max && h <= self.max, "texture {w}x{h} over the maximum");
         self.next += 1;
         self.live.insert(self.next);
         Ok(self.next)
     }
-    fn upload(&mut self, tex: TextureId, _x: u32, _y: u32, w: u32, h: u32, pixels: &[u32], stride: usize) {
+    fn create_array(&mut self, w: u32, h: u32, layers: u32) -> Result<TextureId, String> {
+        assert!(w <= self.max && h <= self.max && layers <= self.layers, "array {w}x{h}x{layers} over the limits");
+        let id = self.create_texture(w, h)?;
+        self.arrays.insert(id);
+        Ok(id)
+    }
+    fn upload(&mut self, tex: TextureId, layer: u32, x: u32, y: u32, w: u32, h: u32, pixels: &[u32], stride: usize) {
         assert!(self.live.contains(&tex));
+        assert!(layer == 0 || self.arrays.contains(&tex));
         assert!(pixels.len() >= (h as usize - 1) * stride + w as usize);
-        let _ = (w, h);
+        self.uploads.push((tex, layer, x, y, w, h));
     }
     fn delete_texture(&mut self, tex: TextureId) {
         assert!(self.live.remove(&tex));
@@ -62,10 +76,41 @@ impl Backend for Mock {
         self.presents += 1;
         Ok(())
     }
+    fn take_counts(&mut self) -> DrawCounts {
+        let mut binds = 0;
+        let mut last = None;
+        for q in &self.quads {
+            if last != Some(q.texture) {
+                binds += 1;
+                last = Some(q.texture);
+            }
+        }
+        DrawCounts { binds, draws: (self.quads.len() + self.fills.len()) as u32 }
+    }
 }
 
+const TILES: GpuConfig = GpuConfig::DEFAULT;
+
 fn mock(max: u32) -> Compositor<Mock> {
-    Compositor::new(Mock { max, ..Default::default() })
+    mock_with(max, TILES)
+}
+
+fn mock_with(max: u32, cfg: GpuConfig) -> Compositor<Mock> {
+    Compositor::with_config(Mock { max, layers: 64, ..Default::default() }, cfg)
+}
+
+fn cfg(textures: TextureStrategy, atlas: bool) -> GpuConfig {
+    GpuConfig { textures, atlas, upload: UploadMode::Direct }
+}
+
+/// `canvas(w, h)` with `rows` changed.
+fn canvas_with_rows_changed(w: u32, h: u32, rows: &[u32]) -> Arc<Pixels> {
+    let mut c = (*canvas(w, h)).clone();
+    let crate::gui::content::PixelData::Owned(v) = &mut c.data else { unreachable!() };
+    for &r in rows {
+        v[(r * w + 3) as usize] ^= 0xff;
+    }
+    Arc::new(c)
 }
 
 #[test]
@@ -202,4 +247,143 @@ fn gl_composite_matches_the_software_path() {
         Err(e) if e.starts_with("no GL context") => eprintln!("skipping the GL readback test: {e}"),
         Err(e) => panic!("{e}"),
     }
+}
+
+fn chrome() -> Vec<u32> {
+    vec![0u32; (WIN.0 * WIN.1) as usize]
+}
+
+/// The quads of the canvas (after the chrome quad, before the layers).
+fn canvas_quads(c: &Compositor<Mock>, layers: usize) -> Vec<Quad> {
+    let q = &c.backend.quads;
+    q[1..q.len() - layers].to_vec()
+}
+
+#[test]
+fn big_strategy_is_one_texture_and_one_draw() {
+    let chrome = chrome();
+    let f = frame(canvas(400, 600), Vec::new(), Vec::new());
+    let mut c = mock_with(4096, cfg(TextureStrategy::Big, false));
+    c.render(&scene(&chrome, Some(&f), 0.0)).unwrap();
+    assert_eq!(canvas_quads(&c, 0).len(), 1);
+    assert!(canvas_quads(&c, 0)[0].src.is_none());
+    assert_eq!(c.stats.tile_uploads, 1);
+    assert_eq!(c.take_trace_counts().draws, 3, "chrome, page fill, canvas");
+    // A new canvas with two small changes: the same texture, two row runs.
+    let live = c.backend.live.len();
+    let before = c.backend.uploads.len();
+    let g = frame(canvas_with_rows_changed(400, 600, &[100, 101, 500]), Vec::new(), Vec::new());
+    c.render(&scene(&chrome, Some(&g), 0.0)).unwrap();
+    let ups = &c.backend.uploads[before..];
+    assert_eq!(ups.len(), 2, "{ups:?}");
+    assert_eq!((ups[0].3, ups[0].5), (100, 2));
+    assert_eq!((ups[1].3, ups[1].5), (500, 1));
+    assert!(ups.iter().all(|u| u.2 == 0 && u.4 == 400));
+    assert_eq!(c.backend.live.len(), live, "textures reused");
+    assert_eq!(c.stats.tile_uploads, 2);
+    // The same pixels again: nothing is uploaded.
+    let n = c.backend.uploads.len();
+    c.render(&scene(&chrome, Some(&frame(canvas_with_rows_changed(400, 600, &[100, 101, 500]), Vec::new(), Vec::new())), 0.0)).unwrap();
+    assert_eq!(c.backend.uploads.len(), n);
+    assert_eq!(c.stats.tiles_skipped, 1);
+}
+
+#[test]
+fn big_strategy_splits_only_above_the_texture_limit() {
+    let chrome = chrome();
+    let f = frame(canvas(400, 1100), Vec::new(), Vec::new());
+    let mut c = mock_with(512, cfg(TextureStrategy::Big, false));
+    c.render(&scene(&chrome, Some(&f), 400.0)).unwrap();
+    // Slices of 512, 512 and 76 rows; the page area shows rows 400..650.
+    assert_eq!(c.stats.tile_uploads, 3);
+    assert_eq!(canvas_quads(&c, 0).len(), 2, "only the two slices on screen are drawn");
+    let mut c = mock_with(2048, cfg(TextureStrategy::Big, false));
+    c.render(&scene(&chrome, Some(&f), 400.0)).unwrap();
+    assert_eq!(c.stats.tile_uploads, 1);
+}
+
+#[test]
+fn array_strategy_binds_one_texture_for_all_slices() {
+    let chrome = chrome();
+    let f = frame(canvas(400, 1100), Vec::new(), Vec::new());
+    let mut c = mock_with(4096, cfg(TextureStrategy::Array, false));
+    c.render(&scene(&chrome, Some(&f), 400.0)).unwrap();
+    assert_eq!(c.backend.arrays.len(), 1);
+    let quads = canvas_quads(&c, 0);
+    assert_eq!(quads.len(), 2);
+    assert_eq!(quads[0].texture, quads[1].texture);
+    assert_eq!((quads[0].layer, quads[1].layer), (0, 1));
+    assert_eq!(quads[1].src, Some(IRect::new(0, 0, 400, 512)));
+    assert_eq!(c.take_trace_counts().binds, 2, "chrome and the array");
+    // Only the layer holding the changed row is updated.
+    let before = c.backend.uploads.len();
+    let g = frame(canvas_with_rows_changed(400, 1100, &[600]), Vec::new(), Vec::new());
+    c.render(&scene(&chrome, Some(&g), 400.0)).unwrap();
+    let ups = &c.backend.uploads[before..];
+    assert_eq!(ups.len(), 1);
+    assert_eq!((ups[0].1, ups[0].3, ups[0].5), (1, 600 - 512, 1));
+    // Few layers allowed: slices grow instead.
+    let mut few = Compositor::with_config(Mock { max: 4096, layers: 2, ..Default::default() }, cfg(TextureStrategy::Array, false));
+    few.render(&scene(&chrome, Some(&f), 0.0)).unwrap();
+    assert_eq!(few.stats.tile_uploads, 2);
+    // No array support: tiles.
+    let mut none = Compositor::with_config(Mock { max: 4096, layers: 0, ..Default::default() }, cfg(TextureStrategy::Array, false));
+    none.render(&scene(&chrome, Some(&f), 0.0)).unwrap();
+    assert!(none.backend.arrays.is_empty());
+    assert_eq!(none.stats.tile_uploads, 3);
+}
+
+#[test]
+fn atlas_shares_one_texture_between_small_layers() {
+    let chrome = chrome();
+    let a = solid_layer(100, 20, LayerMotion::Fixed, Color::rgb(255, 0, 0));
+    let b = solid_layer(60, 200, LayerMotion::Scroll, Color::rgb(0, 255, 0));
+    let d = solid_layer(100, 130, sticky(0.0), Color::rgb(0, 0, 255));
+    let px = canvas(400, 600);
+    let f = frame(px.clone(), vec![a.clone(), b.clone(), d.clone()], Vec::new());
+    let mut c = mock_with(4096, cfg(TextureStrategy::Big, true));
+    c.render(&scene(&chrome, Some(&f), 0.0)).unwrap();
+    let layer_quads: Vec<Quad> = c.backend.quads[c.backend.quads.len() - 3..].to_vec();
+    assert!(layer_quads.iter().all(|q| q.texture == layer_quads[0].texture));
+    let srcs: Vec<IRect> = layer_quads.iter().map(|q| q.src.expect("atlas rectangle")).collect();
+    for (i, x) in srcs.iter().enumerate() {
+        for y in &srcs[i + 1..] {
+            assert!(x.intersect(y).is_empty(), "{x:?} overlaps {y:?}");
+        }
+    }
+    assert_eq!(c.stats.atlas_bands, 3);
+    assert_eq!(c.take_trace_counts().binds, 3, "chrome, canvas, atlas");
+    // Without the atlas every layer binds its own texture.
+    let mut plain = mock_with(4096, cfg(TextureStrategy::Big, false));
+    plain.render(&scene(&chrome, Some(&f), 0.0)).unwrap();
+    assert_eq!(plain.take_trace_counts().binds, 5);
+    // A layer that goes away gives its space back; a new one reuses it.
+    let live = c.backend.live.len();
+    let e = solid_layer(100, 20, LayerMotion::Fixed, Color::rgb(9, 9, 9));
+    let g = frame(px.clone(), vec![e, b.clone(), d.clone()], Vec::new());
+    c.render(&scene(&chrome, Some(&g), 0.0)).unwrap();
+    assert_eq!(c.backend.live.len(), live, "no extra texture");
+    let e2 = solid_layer(100, 20, LayerMotion::Fixed, Color::rgb(8, 8, 8));
+    let g2 = frame(px.clone(), vec![e2, b.clone(), d.clone()], Vec::new());
+    c.render(&scene(&chrome, Some(&g2), 0.0)).unwrap();
+    assert_eq!(c.backend.live.len(), live);
+    assert_eq!(c.backend.quads[c.backend.quads.len() - 3].src, Some(srcs[0]), "the freed rectangle is reused");
+    // A big layer keeps its own texture.
+    let big = solid_layer(400, 600, LayerMotion::Fixed, Color::rgb(1, 2, 3));
+    let h = frame(px, vec![big], Vec::new());
+    c.render(&scene(&chrome, Some(&h), 0.0)).unwrap();
+    assert!(c.backend.quads.last().unwrap().src.is_none());
+}
+
+#[test]
+fn changing_the_strategy_drops_the_textures() {
+    let chrome = chrome();
+    let layer = solid_layer(100, 20, LayerMotion::Fixed, Color::rgb(255, 0, 0));
+    let f = frame(canvas(400, 600), vec![layer], Vec::new());
+    let mut c = mock_with(4096, cfg(TextureStrategy::Array, true));
+    c.render(&scene(&chrome, Some(&f), 0.0)).unwrap();
+    c.set_config(TILES);
+    assert_eq!(c.backend.live.len(), 1, "only the chrome texture is left");
+    c.render(&scene(&chrome, Some(&f), 0.0)).unwrap();
+    assert_eq!(c.stats.tile_uploads, 2 + 2);
 }

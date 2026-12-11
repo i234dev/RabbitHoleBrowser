@@ -3,7 +3,7 @@
 
 use glow::HasContext;
 
-use super::backend::{Backend, Quad, TextureId};
+use super::backend::{Backend, DrawCounts, Quad, TextureId};
 use super::plan::IRect;
 
 /// What the backend needs from the window system.
@@ -29,20 +29,32 @@ impl SurfaceOps for NoSurface {
 const VERTEX: &str = r#"
 uniform vec2 u_corner[4];
 uniform vec2 u_target;
+uniform vec4 u_src;      // shown part of the texture: x, y, w, h in texels
+uniform vec2 u_texsize;
 out vec2 v_uv;
 void main() {
     int i = gl_VertexID;
-    v_uv = vec2(float(i & 1), float(i >> 1));
+    v_uv = (u_src.xy + vec2(float(i & 1), float(i >> 1)) * u_src.zw) / u_texsize;
     vec2 p = u_corner[i];
     gl_Position = vec4(p.x / u_target.x * 2.0 - 1.0, 1.0 - p.y / u_target.y * 2.0, 0.0, 1.0);
 }
 "#;
 
 // Pixels are uploaded as RGBA bytes of the little-endian u32 ARGB values
-// (so the texture's r channel holds blue); `.bgra` puts them right.
+// (so the texture's r channel holds blue); `.bgra` puts them right. The
+// coordinate is clamped to the shown rectangle (u_clamp, normalized and
+// half a texel inside it), which is CLAMP_TO_EDGE for a sub-rectangle of
+// an atlas or of an array layer. The array program is the same source
+// with ARRAY defined.
 const FRAGMENT: &str = r#"
+#ifdef ARRAY
+uniform sampler2DArray u_tex;
+#else
 uniform sampler2D u_tex;
+#endif
 uniform vec4 u_color;
+uniform vec4 u_clamp;
+uniform float u_layer;
 uniform float u_opacity;
 uniform int u_mode; // 0 premultiplied texture, 1 opaque texture, 2 solid colour
 in vec2 v_uv;
@@ -52,16 +64,79 @@ void main() {
     if (u_mode == 2) {
         c = u_color;
     } else {
-        c = texture(u_tex, v_uv).bgra;
+        vec2 uv = clamp(v_uv, u_clamp.xy, u_clamp.zw);
+#ifdef ARRAY
+        c = texture(u_tex, vec3(uv, u_layer)).bgra;
+#else
+        c = texture(u_tex, uv).bgra;
+#endif
         if (u_mode == 1) c.a = 1.0;
     }
     o_color = c * u_opacity;
 }
 "#;
 
+/// A linked program and its uniform locations.
+struct Prog {
+    program: glow::Program,
+    u_corner: Option<glow::UniformLocation>,
+    u_target: Option<glow::UniformLocation>,
+    u_color: Option<glow::UniformLocation>,
+    u_opacity: Option<glow::UniformLocation>,
+    u_mode: Option<glow::UniformLocation>,
+    u_src: Option<glow::UniformLocation>,
+    u_texsize: Option<glow::UniformLocation>,
+    u_clamp: Option<glow::UniformLocation>,
+    u_layer: Option<glow::UniformLocation>,
+}
+
+unsafe fn build_program(gl: &glow::Context, header: &str, defines: &str) -> Result<Prog, String> {
+    let program = gl.create_program()?;
+    let mut shaders = Vec::new();
+    for (kind, source) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
+        let shader = gl.create_shader(kind)?;
+        gl.shader_source(shader, &format!("{header}{defines}{source}"));
+        gl.compile_shader(shader);
+        if !gl.get_shader_compile_status(shader) {
+            let log = gl.get_shader_info_log(shader);
+            return Err(format!("shader compile failed: {log}"));
+        }
+        gl.attach_shader(program, shader);
+        shaders.push(shader);
+    }
+    gl.link_program(program);
+    if !gl.get_program_link_status(program) {
+        return Err(format!("shader link failed: {}", gl.get_program_info_log(program)));
+    }
+    for s in shaders {
+        gl.detach_shader(program, s);
+        gl.delete_shader(s);
+    }
+    let loc = |name: &str| gl.get_uniform_location(program, name);
+    gl.use_program(Some(program));
+    let u_tex = gl.get_uniform_location(program, "u_tex");
+    gl.uniform_1_i32(u_tex.as_ref(), 0);
+    let prog = Prog {
+        program,
+        u_corner: loc("u_corner"),
+        u_target: loc("u_target"),
+        u_color: loc("u_color"),
+        u_opacity: loc("u_opacity"),
+        u_mode: loc("u_mode"),
+        u_src: loc("u_src"),
+        u_texsize: loc("u_texsize"),
+        u_clamp: loc("u_clamp"),
+        u_layer: loc("u_layer"),
+    };
+    gl.uniform_2_f32(prog.u_texsize.as_ref(), 1.0, 1.0);
+    Ok(prog)
+}
+
 struct Tex {
     raw: glow::Texture,
-    smooth: bool,
+    /// `TEXTURE_2D` or `TEXTURE_2D_ARRAY`.
+    target: u32,
+    size: (u32, u32),
 }
 
 struct Offscreen {
@@ -73,16 +148,24 @@ struct Offscreen {
 pub struct GlBackend {
     gl: glow::Context,
     surface: Box<dyn SurfaceOps>,
-    program: glow::Program,
+    header: &'static str,
+    /// The 2D program, and the array program once an array exists.
+    prog: Prog,
+    array_prog: Option<Prog>,
+    use_array_prog: bool,
     vao: glow::VertexArray,
-    u_corner: Option<glow::UniformLocation>,
-    u_target: Option<glow::UniformLocation>,
-    u_color: Option<glow::UniformLocation>,
-    u_opacity: Option<glow::UniformLocation>,
-    u_mode: Option<glow::UniformLocation>,
+    nearest: glow::Sampler,
+    linear: glow::Sampler,
+    smooth: Option<bool>,
+    bound: Option<(u32, glow::Texture)>,
+    counts: DrawCounts,
+    pbo: bool,
+    pbos: [Option<glow::Buffer>; 2],
+    pbo_next: usize,
     textures: Vec<Option<Tex>>,
     free: Vec<u32>,
     max_texture: u32,
+    max_layers: u32,
     target: (u32, u32),
     offset: (i32, i32),
     scissor: Option<IRect>,
@@ -112,47 +195,39 @@ impl GlBackend {
                 return Err(format!("OpenGL {}.{} is too old (3.3 needed)", v.major, v.minor));
             };
             let description = format!("{} / {}", gl.get_parameter_string(glow::VERSION), gl.get_parameter_string(glow::RENDERER));
-            let program = gl.create_program()?;
-            let mut shaders = Vec::new();
-            for (kind, source) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
-                let shader = gl.create_shader(kind)?;
-                gl.shader_source(shader, &format!("{header}{source}"));
-                gl.compile_shader(shader);
-                if !gl.get_shader_compile_status(shader) {
-                    let log = gl.get_shader_info_log(shader);
-                    return Err(format!("shader compile failed: {log}"));
-                }
-                gl.attach_shader(program, shader);
-                shaders.push(shader);
-            }
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) {
-                return Err(format!("shader link failed: {}", gl.get_program_info_log(program)));
-            }
-            for s in shaders {
-                gl.detach_shader(program, s);
-                gl.delete_shader(s);
-            }
+            let prog = build_program(&gl, header, "")?;
             let vao = gl.create_vertex_array()?;
-            let loc = |name: &str| gl.get_uniform_location(program, name);
-            let (u_corner, u_target, u_color, u_opacity, u_mode) = (loc("u_corner"), loc("u_target"), loc("u_color"), loc("u_opacity"), loc("u_mode"));
-            gl.use_program(Some(program));
-            let u_tex = gl.get_uniform_location(program, "u_tex");
-            gl.uniform_1_i32(u_tex.as_ref(), 0);
+            let mk_sampler = |filter: u32| -> Result<glow::Sampler, String> {
+                let sm = gl.create_sampler()?;
+                gl.sampler_parameter_i32(sm, glow::TEXTURE_MIN_FILTER, filter as i32);
+                gl.sampler_parameter_i32(sm, glow::TEXTURE_MAG_FILTER, filter as i32);
+                gl.sampler_parameter_i32(sm, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                gl.sampler_parameter_i32(sm, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                Ok(sm)
+            };
+            let (nearest, linear) = (mk_sampler(glow::NEAREST)?, mk_sampler(glow::LINEAR)?);
             let max_texture = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(1) as u32;
+            let gl_layers = gl.get_parameter_i32(glow::MAX_ARRAY_TEXTURE_LAYERS).max(0) as u32;
             Ok(GlBackend {
                 gl,
                 surface,
-                program,
+                header,
+                prog,
+                array_prog: None,
+                use_array_prog: false,
                 vao,
-                u_corner,
-                u_target,
-                u_color,
-                u_opacity,
-                u_mode,
+                nearest,
+                linear,
+                smooth: None,
+                bound: None,
+                counts: DrawCounts::default(),
+                pbo: false,
+                pbos: [None, None],
+                pbo_next: 0,
                 textures: Vec::new(),
                 free: Vec::new(),
                 max_texture,
+                max_layers: gl_layers,
                 target: (1, 1),
                 offset: (0, 0),
                 scissor: None,
@@ -196,6 +271,7 @@ impl GlBackend {
             return Err(format!("offscreen framebuffer incomplete (0x{status:x})"));
         }
         self.offscreen = Some(Offscreen { fbo, tex, size: (w, h) });
+        self.bound = None;
         Ok(())
     }
 
@@ -215,20 +291,83 @@ impl GlBackend {
         }
     }
 
-    unsafe fn draw_corners(&self, corners: &[[f32; 2]; 4]) {
+    /// The program for 2D (`false`) or array (`true`) textures, selected.
+    unsafe fn select_prog(&mut self, array: bool) {
+        self.use_array_prog = array;
+        let p = self.cur();
+        self.gl.use_program(Some(p.program));
+        self.gl.uniform_2_f32(p.u_target.as_ref(), self.target.0 as f32, self.target.1 as f32);
+    }
+
+    fn cur(&self) -> &Prog {
+        if self.use_array_prog {
+            self.array_prog.as_ref().unwrap_or(&self.prog)
+        } else {
+            &self.prog
+        }
+    }
+
+    unsafe fn draw_corners(&mut self, corners: &[[f32; 2]; 4]) {
         let mut flat = [0f32; 8];
         for (i, c) in corners.iter().enumerate() {
             flat[i * 2] = c[0] + self.offset.0 as f32;
             flat[i * 2 + 1] = c[1] + self.offset.1 as f32;
         }
-        self.gl.uniform_2_f32_slice(self.u_corner.as_ref(), &flat);
+        self.gl.uniform_2_f32_slice(self.cur().u_corner.as_ref(), &flat);
         self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        self.counts.draws += 1;
+    }
+
+    /// Bind `id` to unit 0 unless it already is. `true` when a bind was
+    /// issued.
+    unsafe fn bind(&mut self, id: TextureId) -> bool {
+        let t = self.tex(id);
+        let key = (t.target, t.raw);
+        if self.bound == Some(key) {
+            return false;
+        }
+        self.gl.bind_texture(key.0, Some(key.1));
+        self.bound = Some(key);
+        true
+    }
+
+    /// Pixel buffer to stream `len` bytes through (orphaned each time).
+    unsafe fn pbo_for(&mut self) -> Result<glow::Buffer, String> {
+        let i = self.pbo_next;
+        self.pbo_next = (i + 1) % self.pbos.len();
+        if self.pbos[i].is_none() {
+            self.pbos[i] = Some(self.gl.create_buffer()?);
+        }
+        Ok(self.pbos[i].expect("created"))
+    }
+
+    /// Replace a limit used by the harness tests: pretend the largest
+    /// texture is at most `n` px.
+    pub fn limit_texture_size(&mut self, n: u32) {
+        self.max_texture = self.max_texture.min(n.max(1));
+    }
+
+    fn new_texture(&mut self, tex: Tex) -> TextureId {
+        match self.free.pop() {
+            Some(i) => {
+                self.textures[i as usize] = Some(tex);
+                i
+            }
+            None => {
+                self.textures.push(Some(tex));
+                (self.textures.len() - 1) as u32
+            }
+        }
     }
 }
 
 impl Backend for GlBackend {
     fn max_texture_size(&self) -> u32 {
         self.max_texture
+    }
+
+    fn max_array_layers(&self) -> u32 {
+        self.max_layers
     }
 
     fn create_texture(&mut self, w: u32, h: u32) -> Result<TextureId, String> {
@@ -239,43 +378,72 @@ impl Backend for GlBackend {
             let gl = &self.gl;
             let raw = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(raw));
+            // Filtering and wrapping come from the samplers.
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
             gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-            let tex = Tex { raw, smooth: false };
-            Ok(match self.free.pop() {
-                Some(i) => {
-                    self.textures[i as usize] = Some(tex);
-                    i
-                }
-                None => {
-                    self.textures.push(Some(tex));
-                    (self.textures.len() - 1) as u32
-                }
-            })
+            self.bound = Some((glow::TEXTURE_2D, raw));
+            Ok(self.new_texture(Tex { raw, target: glow::TEXTURE_2D, size: (w, h) }))
         }
     }
 
-    fn upload(&mut self, id: TextureId, x: u32, y: u32, w: u32, h: u32, pixels: &[u32], stride: usize) {
+    fn create_array(&mut self, w: u32, h: u32, layers: u32) -> Result<TextureId, String> {
+        if w == 0 || h == 0 || layers == 0 || w > self.max_texture || h > self.max_texture || layers > self.max_layers {
+            return Err(format!("texture array {w}x{h}x{layers} is outside the limits ({} px, {} layers)", self.max_texture, self.max_layers));
+        }
+        unsafe {
+            if self.array_prog.is_none() {
+                self.array_prog = Some(build_program(&self.gl, self.header, "#define ARRAY 1\n")?);
+            }
+            let gl = &self.gl;
+            let raw = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(raw));
+            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            gl.tex_image_3d(glow::TEXTURE_2D_ARRAY, 0, glow::RGBA8 as i32, w as i32, h as i32, layers as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            self.bound = Some((glow::TEXTURE_2D_ARRAY, raw));
+            Ok(self.new_texture(Tex { raw, target: glow::TEXTURE_2D_ARRAY, size: (w, h) }))
+        }
+    }
+
+    fn upload(&mut self, id: TextureId, layer: u32, x: u32, y: u32, w: u32, h: u32, pixels: &[u32], stride: usize) {
         if w == 0 || h == 0 {
             return;
         }
-        assert!(stride >= w as usize && pixels.len() >= (h as usize - 1) * stride + w as usize, "upload outside its rows");
-        let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr() as *const u8, pixels.len() * 4) };
+        let needed = (h as usize - 1) * stride + w as usize;
+        assert!(stride >= w as usize && pixels.len() >= needed, "upload outside its rows");
+        // SAFETY: `pixels` is a live slice; the byte view covers exactly its first `needed` u32s.
+        let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr() as *const u8, needed * 4) };
         unsafe {
+            self.bind(id);
+            let (target, raw) = self.bound.expect("bound");
+            let _ = raw;
+            let pbo = if self.pbo { self.pbo_for().ok() } else { None };
             let gl = &self.gl;
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.tex(id).raw));
+            if let Some(buf) = pbo {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buf));
+                gl.buffer_data_u8_slice(glow::PIXEL_UNPACK_BUFFER, bytes, glow::STREAM_DRAW);
+            }
+            let data = if pbo.is_some() { glow::PixelUnpackData::BufferOffset(0) } else { glow::PixelUnpackData::Slice(Some(bytes)) };
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, stride as i32);
-            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)));
+            if target == glow::TEXTURE_2D_ARRAY {
+                gl.tex_sub_image_3d(target, 0, x as i32, y as i32, layer as i32, w as i32, h as i32, 1, glow::RGBA, glow::UNSIGNED_BYTE, data);
+            } else {
+                gl.tex_sub_image_2d(target, 0, x as i32, y as i32, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, data);
+            }
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            if pbo.is_some() {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            }
         }
     }
 
     fn delete_texture(&mut self, id: TextureId) {
         if let Some(t) = self.textures.get_mut(id as usize).and_then(Option::take) {
             unsafe { self.gl.delete_texture(t.raw) };
+            if self.bound.is_some_and(|(_, r)| r == t.raw) {
+                self.bound = None;
+            }
             self.free.push(id);
         }
     }
@@ -288,6 +456,8 @@ impl Backend for GlBackend {
             self.target = (width, height);
             self.offset = offset;
             self.scissor = None;
+            self.use_array_prog = false;
+            self.smooth = None;
             let gl = &self.gl;
             self.bind_target();
             gl.viewport(0, 0, width as i32, height as i32);
@@ -297,10 +467,9 @@ impl Backend for GlBackend {
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-            gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
-            gl.uniform_2_f32(self.u_target.as_ref(), width as f32, height as f32);
             gl.active_texture(glow::TEXTURE0);
+            self.select_prog(false);
         }
     }
 
@@ -312,28 +481,47 @@ impl Backend for GlBackend {
     fn fill(&mut self, rect: IRect, rgba: [f32; 4]) {
         let (x0, y0, x1, y1) = (rect.x as f32, rect.y as f32, rect.right() as f32, rect.bottom() as f32);
         unsafe {
+            if self.use_array_prog {
+                self.select_prog(false);
+            }
+            let p = self.cur();
             let gl = &self.gl;
-            gl.uniform_1_i32(self.u_mode.as_ref(), 2);
-            gl.uniform_4_f32(self.u_color.as_ref(), rgba[0], rgba[1], rgba[2], rgba[3]);
-            gl.uniform_1_f32(self.u_opacity.as_ref(), 1.0);
+            gl.uniform_1_i32(p.u_mode.as_ref(), 2);
+            gl.uniform_4_f32(p.u_color.as_ref(), rgba[0], rgba[1], rgba[2], rgba[3]);
+            gl.uniform_1_f32(p.u_opacity.as_ref(), 1.0);
             self.draw_corners(&[[x0, y0], [x1, y0], [x0, y1], [x1, y1]]);
         }
     }
 
     fn draw(&mut self, q: &Quad) {
         unsafe {
-            let smooth = q.smooth;
-            let tex = self.textures[q.texture as usize].as_mut().expect("live texture");
-            let gl = &self.gl;
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex.raw));
-            if tex.smooth != smooth {
-                let f = if smooth { glow::LINEAR } else { glow::NEAREST } as i32;
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, f);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, f);
-                tex.smooth = smooth;
+            let (target, size) = {
+                let t = self.tex(q.texture);
+                (t.target, t.size)
+            };
+            let array = target == glow::TEXTURE_2D_ARRAY;
+            if array != self.use_array_prog {
+                self.select_prog(array);
             }
-            gl.uniform_1_i32(self.u_mode.as_ref(), q.opaque as i32);
-            gl.uniform_1_f32(self.u_opacity.as_ref(), q.opacity);
+            if self.bind(q.texture) {
+                self.counts.binds += 1;
+            }
+            if self.smooth != Some(q.smooth) {
+                self.gl.bind_sampler(0, Some(if q.smooth { self.linear } else { self.nearest }));
+                self.smooth = Some(q.smooth);
+            }
+            let src = q.src.unwrap_or(IRect::new(0, 0, size.0 as i32, size.1 as i32));
+            let (tw, th) = (size.0 as f32, size.1 as f32);
+            let p = self.cur();
+            let gl = &self.gl;
+            gl.uniform_1_i32(p.u_mode.as_ref(), q.opaque as i32);
+            gl.uniform_1_f32(p.u_opacity.as_ref(), q.opacity);
+            gl.uniform_4_f32(p.u_src.as_ref(), src.x as f32, src.y as f32, src.w as f32, src.h as f32);
+            gl.uniform_2_f32(p.u_texsize.as_ref(), tw, th);
+            gl.uniform_4_f32(p.u_clamp.as_ref(), (src.x as f32 + 0.5) / tw, (src.y as f32 + 0.5) / th, (src.right() as f32 - 0.5) / tw, (src.bottom() as f32 - 0.5) / th);
+            if array {
+                gl.uniform_1_f32(p.u_layer.as_ref(), q.layer as f32);
+            }
             self.draw_corners(&q.corners);
         }
     }
@@ -385,6 +573,14 @@ impl Backend for GlBackend {
         }
         self.surface.swap()
     }
+
+    fn take_counts(&mut self) -> DrawCounts {
+        std::mem::take(&mut self.counts)
+    }
+
+    fn set_pbo_uploads(&mut self, on: bool) {
+        self.pbo = on;
+    }
 }
 
 impl Drop for GlBackend {
@@ -398,7 +594,15 @@ impl Drop for GlBackend {
                 self.gl.delete_texture(o.tex);
             }
             self.gl.delete_vertex_array(self.vao);
-            self.gl.delete_program(self.program);
+            self.gl.delete_program(self.prog.program);
+            if let Some(p) = self.array_prog.take() {
+                self.gl.delete_program(p.program);
+            }
+            self.gl.delete_sampler(self.nearest);
+            self.gl.delete_sampler(self.linear);
+            for b in self.pbos.iter_mut().filter_map(Option::take) {
+                self.gl.delete_buffer(b);
+            }
         }
     }
 }

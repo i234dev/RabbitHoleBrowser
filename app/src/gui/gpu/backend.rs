@@ -4,7 +4,7 @@
 
 use super::plan::IRect;
 
-/// A texture owned by a backend.
+/// A texture (or texture array) owned by a backend.
 pub type TextureId = u32;
 
 /// A textured quad. Textures hold `u32` ARGB pixels (premultiplied, or
@@ -12,6 +12,11 @@ pub type TextureId = u32;
 #[derive(Debug, Clone, Copy)]
 pub struct Quad {
     pub texture: TextureId,
+    /// Layer of a texture array (0 for plain textures).
+    pub layer: u32,
+    /// The part of the texture (or of the layer) the quad shows, in
+    /// texels; `None` is all of it. Sampling never leaves this rectangle.
+    pub src: Option<IRect>,
     /// Top-left, top-right, bottom-left, bottom-right in device px
     /// (origin at the top-left of the target).
     pub corners: [[f32; 2]; 4],
@@ -24,14 +29,33 @@ pub struct Quad {
     pub smooth: bool,
 }
 
+impl Quad {
+    /// A quad of a whole plain texture.
+    pub fn new(texture: TextureId, corners: [[f32; 2]; 4], opacity: f32, opaque: bool, smooth: bool) -> Quad {
+        Quad { texture, layer: 0, src: None, corners, opacity, opaque, smooth }
+    }
+}
+
+/// Texture binds and draw calls since the last [`Backend::take_counts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrawCounts {
+    pub binds: u32,
+    pub draws: u32,
+}
+
 pub trait Backend {
     /// Largest texture edge.
     fn max_texture_size(&self) -> u32;
+    /// Most layers of a texture array; 0 when arrays are not supported.
+    fn max_array_layers(&self) -> u32;
     /// A `w` x `h` texture with undefined contents.
     fn create_texture(&mut self, w: u32, h: u32) -> Result<TextureId, String>;
-    /// Replace the `w` x `h` rectangle at (`x`, `y`) with rows of `pixels`
-    /// (`stride` pixels apart).
-    fn upload(&mut self, tex: TextureId, x: u32, y: u32, w: u32, h: u32, pixels: &[u32], stride: usize);
+    /// A texture array of `layers` layers of `w` x `h`, undefined contents.
+    fn create_array(&mut self, w: u32, h: u32, layers: u32) -> Result<TextureId, String>;
+    /// Replace the `w` x `h` rectangle at (`x`, `y`) of layer `layer` (0
+    /// for a plain texture) with rows of `pixels` (`stride` pixels apart).
+    #[allow(clippy::too_many_arguments)]
+    fn upload(&mut self, tex: TextureId, layer: u32, x: u32, y: u32, w: u32, h: u32, pixels: &[u32], stride: usize);
     fn delete_texture(&mut self, tex: TextureId);
     /// Start drawing into a `width` x `height` target. `offset` shifts
     /// everything drawn (Android's status bar inset). `clear` is an
@@ -48,4 +72,9 @@ pub trait Backend {
     fn finish(&mut self);
     /// Show the frame. An error means the presenter is no longer usable.
     fn present(&mut self) -> Result<(), String>;
+    /// Counters for the instrumentation; reset by the call.
+    fn take_counts(&mut self) -> DrawCounts;
+    /// Upload through a pixel buffer (`true`) or directly. Backends
+    /// without the option ignore it.
+    fn set_pbo_uploads(&mut self, _on: bool) {}
 }
