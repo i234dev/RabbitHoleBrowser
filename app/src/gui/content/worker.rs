@@ -94,6 +94,27 @@ struct SettlePending {
 }
 
 /// Messages that mean the user is interacting.
+/// Slow-task log (`debug.rabbithole.slowlog`): note that a content-thread
+/// task of `kind` that started at `since` has ended, and print the lines
+/// the engine collected meanwhile (long callbacks, forced layouts,
+/// watchdog stops). One relaxed atomic load when the log is off.
+fn slow_task(kind: &str, since: Instant) {
+    use rabbithole_engine::script::slowlog;
+    if !slowlog::enabled() {
+        return;
+    }
+    slowlog::note(&format!("task {kind}"), since.elapsed());
+    for line in slowlog::take() {
+        scrollstats::slow(&line);
+    }
+}
+
+/// Name of a UI message for the slow-task log (the variant, without its fields).
+fn message_kind(msg: &ToContent) -> String {
+    let text = format!("{msg:?}");
+    text.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("message").to_string()
+}
+
 fn is_user_input(m: &ToContent) -> bool {
     matches!(
         m,
@@ -477,9 +498,18 @@ impl Worker {
                         if is_user_input(&msg) {
                             self.last_input = Instant::now();
                         }
-                        self.handle(msg)
+                        let kind = rabbithole_engine::script::slowlog::enabled().then(|| message_kind(&msg));
+                        let t = Instant::now();
+                        self.handle(msg);
+                        if let Some(kind) = kind {
+                            slow_task(&kind, t);
+                        }
                     }
-                    Inbox::Load { generation, result } => self.on_load(generation, result),
+                    Inbox::Load { generation, result } => {
+                        let t = Instant::now();
+                        self.on_load(generation, result);
+                        slow_task("load", t);
+                    }
                 }
                 if self.quit {
                     return;
@@ -490,7 +520,9 @@ impl Worker {
             self.flush_scroll_event();
             let t2 = Instant::now();
             if self.running_scripts.is_some() && t1 - t0 < SCRIPT_SLICE {
+                let t = Instant::now();
                 self.continue_scripts();
+                slow_task("page scripts", t);
             }
             // After a long stretch of event handlers or scripts, paint and
             // send a frame first: due timers run at the start of the next
@@ -731,11 +763,10 @@ impl Worker {
             return;
         }
         let st = if self.active { scrollstats::start() } else { None };
+        let t = Instant::now();
         let out = self.engine.tick(page);
         self.apply_outcome(out);
-        for line in rabbithole_engine::script::slowlog::take() {
-            crate::gui::memlog::log_line(&format!("rh-slow {line}"));
-        }
+        slow_task("tick", t);
         if st.is_some() {
             scrollstats::count(Stat::TickN);
         }
@@ -814,15 +845,16 @@ impl Worker {
             // what their callbacks change is in the frame painted now.
             if let Some(page) = self.page.as_mut() {
                 let st = scrollstats::start();
+                let t = Instant::now();
                 let out = self.engine.update_rendering(page);
                 self.apply_outcome(out);
                 scrollstats::end(Stat::RenderUs, st);
-                for line in rabbithole_engine::script::slowlog::take() {
-                    crate::gui::memlog::log_line(&format!("rh-slow {line}"));
-                }
+                slow_task("update_rendering", t);
             }
             if self.page.is_some() {
+                let t = Instant::now();
                 self.paint();
+                slow_task("paint", t);
             }
         }
     }

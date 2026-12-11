@@ -1709,6 +1709,9 @@ impl Realm {
     /// Diagnostics: the innermost frames when the watchdog stops a script.
     #[cold]
     fn trace_watchdog(&self, kind: &str) {
+        if !crate::watchdog_trace::enabled() {
+            return;
+        }
         let frames: Vec<String> = self
             .frames
             .iter()

@@ -113,25 +113,48 @@ pub use env::{FormSubmissionValue, HostEnv};
 pub use host::{NodeRef, SessionChange, TargetKey};
 pub use rabbithole_js::exclude_from_watchdog;
 
-/// Diagnostics for long content-thread tasks (`rh-slow` lines in logcat).
+/// Diagnostics for long content-thread tasks (`rh-slow` lines in logcat,
+/// see [`slowlog`]). Free when off: one relaxed atomic load.
 macro_rules! timed {
     ($name:expr, $e:expr) => {{
-        let t = std::time::Instant::now();
-        let r = $e;
-        if t.elapsed().as_millis() >= 100 {
-            slowlog::push(format!("{} {:.0}ms", $name, t.elapsed().as_secs_f64() * 1000.0));
+        if slowlog::enabled() {
+            let t = std::time::Instant::now();
+            let r = $e;
+            slowlog::note($name, t.elapsed());
+            r
+        } else {
+            $e
         }
-        r
     }};
 }
 
+/// Slow-task log: when switched on by the embedder (`debug.rabbithole.slowlog`
+/// on Android, `RH_SLOW_LOG` elsewhere), every script task, fetch delivery,
+/// style or layout flush that takes at least [`slowlog::THRESHOLD`] leaves one
+/// line, and so does every watchdog stop (with the innermost JavaScript
+/// frames). The embedder takes the lines with [`slowlog::take`] after each
+/// content-thread turn.
 pub mod slowlog {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::sync::Mutex;
+    use std::time::Duration;
+    /// Tasks at least this long are logged.
+    pub const THRESHOLD: Duration = Duration::from_millis(250);
+    static ON: AtomicBool = AtomicBool::new(false);
     /// Forced style+layout runs inside script (count, microseconds).
-    pub static FORCED_N: AtomicU64 = AtomicU64::new(0);
-    pub static FORCED_US: AtomicU64 = AtomicU64::new(0);
+    static FORCED_N: AtomicU64 = AtomicU64::new(0);
+    static FORCED_US: AtomicU64 = AtomicU64::new(0);
     static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Whether the log is on.
+    #[inline]
+    pub fn enabled() -> bool {
+        ON.load(Relaxed)
+    }
+    /// Switch the log on or off.
+    pub fn set_enabled(on: bool) {
+        ON.store(on, Relaxed);
+        rabbithole_js::watchdog_trace::set_enabled(on);
+    }
     /// Record a line (bounded).
     pub fn push(line: String) {
         if let Ok(mut l) = LINES.lock() {
@@ -140,11 +163,24 @@ pub mod slowlog {
             }
         }
     }
+    /// Record `what` took `spent` when that reaches the threshold.
+    pub fn note(what: &str, spent: Duration) {
+        if spent >= THRESHOLD {
+            push(format!("{what} {:.0}ms", spent.as_secs_f64() * 1000.0));
+        }
+    }
     /// Take the recorded lines.
     pub fn take() -> Vec<String> {
         let mut v = rabbithole_js::watchdog_trace::take();
         v.extend(LINES.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default());
         v
+    }
+    /// A forced style+layout inside script took `spent`.
+    pub fn forced_layout(spent: Duration) {
+        if enabled() {
+            FORCED_N.fetch_add(1, Relaxed);
+            FORCED_US.fetch_add(spent.as_micros() as u64, Relaxed);
+        }
     }
     /// (count, microseconds) of forced layouts so far.
     pub fn forced() -> (u64, u64) {
@@ -1187,16 +1223,8 @@ impl ScriptHost {
             let slice_end = realm.wall_deadline().map(|deadline| deadline.min(slice_end)).unwrap_or(slice_end);
             state().borrow_mut().last_tick = now_ms;
             realm.begin_task();
-            let sf_t = std::time::Instant::now();
-            let mut ran = node::run_ready_script_fetches(realm);
-            if sf_t.elapsed().as_millis() >= 100 {
-                slowlog::push(format!("run_ready_script_fetches {:.0}ms", sf_t.elapsed().as_secs_f64() * 1000.0));
-            }
-            let f_t = std::time::Instant::now();
-            ran |= fetch::run_ready_fetches(realm);
-            if f_t.elapsed().as_millis() >= 100 {
-                slowlog::push(format!("run_ready_fetches {:.0}ms", f_t.elapsed().as_secs_f64() * 1000.0));
-            }
+            let mut ran = timed!("run_ready_script_fetches", node::run_ready_script_fetches(realm));
+            ran |= timed!("run_ready_fetches", fetch::run_ready_fetches(realm));
             ran |= indexed_db::deliver_notices(realm);
             // Timers due, in order of due time then id.
             loop {
@@ -1250,11 +1278,7 @@ impl ScriptHost {
                         host::unroot_value(realm, a);
                     }
                 }
-                let jobs_t = std::time::Instant::now();
-                realm.run_jobs();
-                if jobs_t.elapsed().as_millis() >= 100 {
-                    slowlog::push(format!("run_jobs after timer {:.0}ms", jobs_t.elapsed().as_secs_f64() * 1000.0));
-                }
+                timed!("run_jobs(timer)", realm.run_jobs());
                 frames::checkpoint();
             }
             // Animation frames (~60 Hz).

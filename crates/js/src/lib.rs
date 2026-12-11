@@ -53,17 +53,30 @@ pub mod stack;
 pub mod regs;
 pub mod sampler;
 
-/// Where the watchdog stopped scripts (diagnostics, taken by the embedder).
+/// Where the watchdog stopped scripts (diagnostics, taken by the embedder;
+/// recorded only while switched on).
 pub mod watchdog_trace {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::Mutex;
+    static ON: AtomicBool = AtomicBool::new(false);
     static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    pub fn push(line: String) {
+    /// Switch the trace on or off.
+    pub fn set_enabled(on: bool) {
+        ON.store(on, Relaxed);
+    }
+    /// Whether the trace is on.
+    #[inline]
+    pub fn enabled() -> bool {
+        ON.load(Relaxed)
+    }
+    pub(crate) fn push(line: String) {
         if let Ok(mut l) = LINES.lock() {
             if l.len() < 32 {
                 l.push(line);
             }
         }
     }
+    /// Take the recorded lines.
     pub fn take() -> Vec<String> {
         LINES.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
     }

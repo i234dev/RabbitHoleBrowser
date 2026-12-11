@@ -1767,14 +1767,15 @@ pub(crate) fn resolve_url(href: &str) -> Option<rabbithole_net::Url> {
 
 /// Call `f` and route an exception to the error log instead of propagating.
 pub(crate) fn call_logged(realm: &mut Realm, f: &Value, this: Value, args: &[Value], context: &str) -> Value {
-    let started = std::time::Instant::now();
-    let forced0 = crate::slowlog::forced();
+    let slow = crate::slowlog::enabled().then(|| (std::time::Instant::now(), crate::slowlog::forced()));
     let result = realm.call(f.clone(), this, args);
-    let spent = started.elapsed();
-    if spent.as_millis() >= 100 {
-        let forced1 = crate::slowlog::forced();
-        let name = f.as_object().map(|id| realm.function_name(id).to_string()).unwrap_or_default();
-        crate::slowlog::push(format!("callback {context} fn={name:?} {:.0}ms forced_layout={}/{:.0}ms", spent.as_secs_f64() * 1000.0, forced1.0 - forced0.0, (forced1.1 - forced0.1) as f64 / 1000.0));
+    if let Some((started, forced0)) = slow {
+        let spent = started.elapsed();
+        if spent >= crate::slowlog::THRESHOLD {
+            let forced1 = crate::slowlog::forced();
+            let name = f.as_object().map(|id| realm.function_name(id).to_string()).unwrap_or_default();
+            crate::slowlog::push(format!("callback {context} fn={name:?} {:.0}ms forced_layout={}/{:.0}ms", spent.as_secs_f64() * 1000.0, forced1.0 - forced0.0, (forced1.1 - forced0.1) as f64 / 1000.0));
+        }
     }
     match result {
         Ok(v) => v,

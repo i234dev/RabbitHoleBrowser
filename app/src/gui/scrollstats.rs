@@ -48,6 +48,29 @@ pub fn refresh() {
     }
     LAST_CHECK_MS.store(now, Relaxed);
     ON.store(read_switch(), Relaxed);
+    rabbithole_engine::script::slowlog::set_enabled(read_slowlog_switch());
+}
+
+/// Slow-task log switch: `adb shell setprop debug.rabbithole.slowlog 1`
+/// (same refresh as the statistics) or `RH_SLOW_LOG=1`. A content-thread
+/// task of 250 ms or more leaves one `rh-slow` line with its kind, and so
+/// does every script watchdog stop, with the innermost JavaScript frames.
+#[cfg(target_os = "android")]
+fn read_slowlog_switch() -> bool {
+    crate::gui::memlog::system_property("debug.rabbithole.slowlog") == "1"
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_slowlog_switch() -> bool {
+    std::env::var_os("RH_SLOW_LOG").is_some()
+}
+
+/// One line of the slow-task log.
+pub fn slow(line: &str) {
+    #[cfg(target_os = "android")]
+    log::info!("rh-slow {line}");
+    #[cfg(not(target_os = "android"))]
+    eprintln!("rh-slow {line}");
 }
 
 #[cfg(target_os = "android")]

@@ -100,6 +100,63 @@ pub struct ScriptState {
     scrollend_event_pending: bool,
     /// A style update found that this focused element no longer renders.
     pub(crate) focus_fixup_pending: Option<NodeId>,
+    /// How much this (frame) document's tasks held up the content thread.
+    pub(crate) hog: FrameHog,
+}
+
+/// A tick of a frame at least this long counts as hogging the content
+/// thread (a watchdog stop always does).
+pub(crate) const HOG_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+/// Strikes are forgotten after this long without a new one.
+const HOG_FORGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// At most this long between two ticks of a frame that hogged.
+const HOG_MAX_DEFER_MS: f64 = 3000.0;
+
+/// Throttling state of a frame document whose ticks run long, as browsers
+/// do with CPU-hogging frames: after a hog the frame's tasks run with a
+/// smaller watchdog budget (1 s after one strike, 250 ms after two or more)
+/// and its next tick waits four times as long as the hog took (at most 3 s),
+/// so the content thread keeps painting and answering input.
+#[derive(Default)]
+pub(crate) struct FrameHog {
+    strikes: u32,
+    last: Option<std::time::Instant>,
+    /// Engine clock (ms) before which the frame's tick does not run again.
+    defer_until: f64,
+}
+
+impl FrameHog {
+    fn strikes(&self) -> u32 {
+        match self.last {
+            Some(t) if t.elapsed() < HOG_FORGET => self.strikes,
+            _ => 0,
+        }
+    }
+
+    /// Watchdog budget for the frame's tasks, when it is not the default.
+    pub(crate) fn task_budget(&self) -> Option<std::time::Duration> {
+        match self.strikes() {
+            0 => None,
+            1 => Some(std::time::Duration::from_secs(1)),
+            _ => Some(std::time::Duration::from_millis(250)),
+        }
+    }
+
+    /// A tick of the frame took `spent` (`aborted`: the watchdog stopped a
+    /// task in it) and ended at `now_ms` on the engine clock.
+    pub(crate) fn record(&mut self, spent: std::time::Duration, aborted: bool, now_ms: f64) {
+        if spent < HOG_TICK && !aborted {
+            return;
+        }
+        self.strikes = (self.strikes() + 1).min(8);
+        self.last = Some(std::time::Instant::now());
+        self.defer_until = now_ms + (spent.as_secs_f64() * 4000.0).min(HOG_MAX_DEFER_MS);
+    }
+
+    /// The frame's tick must wait until this engine time (ms), if it hogged.
+    pub(crate) fn deferred_until(&self) -> Option<f64> {
+        (self.strikes() > 0).then_some(self.defer_until)
+    }
 }
 
 impl ScriptState {
@@ -699,8 +756,7 @@ impl HostEnv for EngineEnv<'_> {
             }
             // The browser's own work does not count against the script.
             rabbithole_script::exclude_from_watchdog(t.elapsed());
-            rabbithole_script::slowlog::FORCED_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            rabbithole_script::slowlog::FORCED_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            rabbithole_script::slowlog::forced_layout(t.elapsed());
             if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
                 eprintln!("[layout] forced restyle+layout {:?}", t.elapsed());
             }
@@ -2141,10 +2197,14 @@ impl Engine {
 
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
         self.deliver_resource_timings(page);
+        let slow = rabbithole_script::slowlog::enabled();
         let phase_start = std::time::Instant::now();
         let mut phase_at = phase_start;
         let mut phases = String::new();
         let mut mark = |name: &str, phases: &mut String| {
+            if !slow {
+                return;
+            }
             let ms = phase_at.elapsed().as_secs_f64() * 1000.0;
             if ms >= 20.0 {
                 phases.push_str(&format!(" {name}={ms:.0}"));
@@ -2234,9 +2294,8 @@ impl Engine {
             }
         }
         mark("rest", &mut phases);
-        let total = phase_start.elapsed().as_secs_f64() * 1000.0;
-        if total >= 150.0 {
-            rabbithole_script::slowlog::push(format!("tick {total:.0}ms:{phases}"));
+        if slow && phase_start.elapsed() >= rabbithole_script::slowlog::THRESHOLD {
+            rabbithole_script::slowlog::push(format!("tick{} {:.0}ms:{phases}", if page.frame_depth > 0 { "(frame)" } else { "" }, phase_start.elapsed().as_secs_f64() * 1000.0));
         }
         out.relayout |= images_changed || img_out.relayout;
         if out.navigation.is_none() {
@@ -2749,6 +2808,12 @@ impl Page {
         }
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {
             due = Some(due.map_or(async_due, |d| d.min(async_due)));
+        }
+        // A frame that hogged the content thread waits before its next tick.
+        if self.frame_depth > 0 {
+            if let (Some(until), Some(d)) = (self.script.hog.deferred_until(), due) {
+                due = Some(d.max(until));
+            }
         }
         let frames = if crate::frames::mail_pending() { Some(0.0) } else { self.frames_next_due() };
         if let Some(f) = frames {

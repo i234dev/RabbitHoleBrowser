@@ -1753,8 +1753,11 @@ impl Engine {
             }
             let now = self.start.elapsed().as_secs_f64() * 1000.0 + 0.5;
             let run = page.frames.children[i].page.as_ref().map(|child| child.next_script_due().map(|d| d <= now).unwrap_or(false) || !child.frames.children.is_empty()).unwrap_or(false);
+            // A frame that hogged the content thread waits (its own timers
+            // are pushed back by `next_script_due`; this covers the rest).
+            let run = run && page.frames.children[i].page.as_ref().is_some_and(|child| child.script.hog.deferred_until().is_none_or(|until| until <= now));
             if run {
-                if let Some(o) = self.with_child(page, i, |child| self.tick(child)) {
+                if let Some(o) = self.with_child(page, i, |child| self.tick_throttled(child)) {
                     let Some(index) = page.frames.index_after_callback(i, id) else { continue };
                     i = index;
                     let frame = &mut page.frames.children[i];
@@ -1798,6 +1801,35 @@ impl Engine {
         }
         if self.paint_frames(page) {
             out.relayout = true;
+        }
+        out
+    }
+
+    /// Tick a frame document and account for how long it took: a frame
+    /// whose ticks run long gets a smaller task budget and ticks less often
+    /// (see [`crate::scripting::FrameHog`]). The page's own budget is
+    /// restored afterwards (same-origin frames share its realm).
+    fn tick_throttled(&self, child: &mut Page) -> ScriptOutcome {
+        let started = std::time::Instant::now();
+        let aborts = child.script.watchdog_abort_count();
+        let saved = child.script.hog.task_budget().and_then(|budget| {
+            let realm = child.script.host.as_mut()?.realm();
+            let previous = realm.task_budget?;
+            realm.set_task_budget(Some(previous.min(budget)));
+            Some(previous)
+        });
+        let out = self.tick(child);
+        if let Some(previous) = saved {
+            if let Some(host) = child.script.host.as_mut() {
+                host.realm().set_task_budget(Some(previous));
+            }
+        }
+        let spent = started.elapsed();
+        let aborted = child.script.watchdog_abort_count() > aborts;
+        let now_ms = self.start.elapsed().as_secs_f64() * 1000.0;
+        child.script.hog.record(spent, aborted, now_ms);
+        if rabbithole_script::slowlog::enabled() && (aborted || spent >= crate::scripting::HOG_TICK) {
+            rabbithole_script::slowlog::push(format!("frame hog {} {:.0}ms aborted={aborted} depth={}", child.url, spent.as_secs_f64() * 1000.0, child.frame_depth));
         }
         out
     }
