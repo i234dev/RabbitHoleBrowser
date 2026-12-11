@@ -21,6 +21,13 @@ Air M5. In 12 UI pairs on the same candidate, renderer processes scored
 median 6.5 ms to first-frame time and 19.64 MiB to combined RSS with a
 single local tab. [Measurement and conditions](docs/benchmarks/speedometer-2026-12-11-v0.2.67.md)
 
+IndexedDB opens stores on demand and sends changed store data between
+renderer and browser, with revision checks for concurrent writers. The
+disk format stays RHIDB v1 and snapshots are replaced atomically.
+
+Android's startup crash notice expires after 24 hours. Older reports
+remain available in `about:crashes`.
+
 ## 0.2.66
 
 Android scrolling reuses previously painted pixels, including on pages with
