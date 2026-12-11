@@ -1247,7 +1247,12 @@ impl App {
         }
         crash::event(format_args!("tab discarded {idx}"));
         memlog::log_line(&format!("discard tab {idx} active={}", idx == self.active));
-        tab.restore_scroll = Some(tab.scroll).filter(|s| *s != (0.0, 0.0));
+        // Remember where the page was. The tab has no document now, so its
+        // scroll is zero (a stale non-zero value would look like a manual
+        // scroll and cancel the restore when the page reloads). A discard
+        // before an earlier restore finished keeps that restore.
+        let at = std::mem::take(&mut tab.scroll);
+        tab.restore_scroll = Some(at).filter(|s| *s != (0.0, 0.0)).or(tab.restore_scroll);
         tab.content = None; // dropping the handle shuts the thread down
         tab.discarded = true;
         tab.frame = None;
@@ -2017,11 +2022,13 @@ impl App {
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let Some((x, y)) = tab.restore_scroll else { return };
         if tab.scroll != (0.0, 0.0) {
+            memlog::log_line(&format!("restore scroll cancelled: scrolled to {:?}", tab.scroll));
             tab.restore_scroll = None;
             return;
         }
         if last || (y <= tab.max_scroll(vp.height) + 0.5 && x <= tab.max_scroll_x(vp.width) + 0.5) {
             tab.restore_scroll = None;
+            memlog::log_line(&format!("restore scroll to ({x}, {y}) last={last}"));
             self.set_scroll_now(x, y);
         }
     }
@@ -3112,8 +3119,17 @@ impl ApplicationHandler<UserEvent> for App {
         crash_native::persist_events(true);
         let no_surface = self.is_backgrounded();
         self.release_memory(no_surface);
+        // Turning the screen off must not reload the page: the active tab
+        // goes only when the process is still very large after the release
+        // (the system kills the biggest process first).
         if no_surface {
-            self.discard_active_in_background("memory warning");
+            let ram = memlog::total_ram_kb().unwrap_or(4 << 20) as usize * 1024;
+            let (used, _) = memlog::heap_in_use();
+            if used > ram / 4 {
+                self.discard_active_in_background("memory warning");
+            } else {
+                memlog::log_line(&format!("memory warning: keeping the active tab heap_used={}", memlog::fmt_mb(used)));
+            }
         }
     }
 

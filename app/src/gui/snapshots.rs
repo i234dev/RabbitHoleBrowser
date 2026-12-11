@@ -372,6 +372,13 @@ fn session_restore_loads_only_the_active_tab() {
     app.tabs[1].scroll = (0.0, 300.0);
     app.discard_tab(1);
     assert_eq!(app.tabs[1].restore_scroll, Some((0.0, 300.0)));
+    // The discarded tab has no document: its scroll is zero, so the reload
+    // cannot mistake it for a manual scroll, and a second discard before
+    // the reload finished keeps the pending restore.
+    assert_eq!(app.tabs[1].scroll, (0.0, 0.0));
+    app.tabs[1].discarded = false;
+    app.discard_tab(1);
+    assert_eq!(app.tabs[1].restore_scroll, Some((0.0, 300.0)));
     assert!(app.tabs[1].discarded && app.tabs[1].content.is_none() && app.tabs[1].loading.is_none());
     assert_eq!(app.current_session().tabs.len(), 3);
     let _ = std::fs::remove_dir_all(&dir);
