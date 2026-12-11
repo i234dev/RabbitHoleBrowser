@@ -2571,7 +2571,7 @@ impl Engine {
     /// (painting and handling input in between keeps the page responsive
     /// while a long list of scripts runs).
     pub fn start_page_load_scripts(&self, page: &mut Page) {
-        if self.scripting && (!page.scripts.is_empty() || has_inline_handlers(&page.doc) || page.script.service_worker_client.is_some()) {
+        if self.scripting && (!page.scripts.is_empty() || has_inline_handlers(&page.doc) || has_media_elements(&page.doc) || page.script.service_worker_client.is_some()) {
             self.begin_page_scripts(page);
         }
     }
@@ -3453,6 +3453,13 @@ fn has_inline_handlers(doc: &Document) -> bool {
             .map(|e| e.attrs.iter().any(|(k, _)| k.len() > 2 && k.starts_with("on")))
             .unwrap_or(false)
     })
+}
+
+/// Does the document hold an `<audio>` or `<video>` element? Playback and
+/// the native controls are driven by the media bindings, so such pages need
+/// a script host even without scripts of their own.
+fn has_media_elements(doc: &Document) -> bool {
+    doc.descendants(Document::ROOT).any(|n| doc.element(n).is_some_and(|e| e.tag == "audio" || e.tag == "video"))
 }
 
 /// Is the node inside a `<noscript>` element?

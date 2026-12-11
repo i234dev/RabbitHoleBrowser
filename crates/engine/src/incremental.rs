@@ -106,6 +106,9 @@ pub struct IncrementalState {
     images_seen: HashMap<NodeId, usize>,
     bg_seen: Vec<(String, usize)>,
     scroll_seen: HashMap<NodeId, (f32, f32)>,
+    /// Native media controls state the display list was built with
+    /// (as bit patterns: the duration is often NaN).
+    media_ui_seen: HashMap<NodeId, [u64; 6]>,
     viewport_seen: (f32, f32),
     /// Cached "painting depends on page scroll" for the current layout.
     scroll_dep: Option<bool>,
@@ -978,6 +981,19 @@ impl Engine {
             }
             incr.scroll_seen = scroll_offsets.clone();
             incr.layout_dirty = true;
+        }
+        // Native media controls paint what the media bindings last reported:
+        // not a style or layout input, so a change repaints on its own.
+        if !doc.media_ui.is_empty() || !incr.media_ui_seen.is_empty() {
+            let now: HashMap<NodeId, [u64; 6]> = doc
+                .media_ui
+                .iter()
+                .map(|(n, u)| (*n, [u.paused as u64, u.time.to_bits(), u.duration.to_bits(), u.muted as u64, u.volume.to_bits(), u.buffered_end.to_bits()]))
+                .collect();
+            if now != incr.media_ui_seen {
+                incr.media_ui_seen = now;
+                incr.dl_dirty = true;
+            }
         }
         if incr.viewport_seen != (viewport.width, viewport.height) {
             incr.viewport_seen = (viewport.width, viewport.height);
