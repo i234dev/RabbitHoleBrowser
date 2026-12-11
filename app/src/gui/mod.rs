@@ -326,6 +326,8 @@ pub struct App {
     pub(crate) page_fullscreen: bool,
     /// The orientation applied for the fullscreen page (Android).
     pub(crate) page_orientation: content::OrientationLock,
+    /// When Back last asked the page to leave fullscreen.
+    pub(crate) fullscreen_exit_sent: Option<Instant>,
     pub(crate) settings: Settings,
     /// The operating system prefers dark colours.
     pub(crate) os_dark: bool,
@@ -462,6 +464,7 @@ impl App {
             fullscreen: false,
             page_fullscreen: false,
             page_orientation: content::OrientationLock::None,
+            fullscreen_exit_sent: None,
             settings,
             os_dark: false,
             dark: false,
@@ -1074,6 +1077,7 @@ impl App {
             self.save_prompt.is_some(),
             self.ui_focus,
             self.tab().is_some_and(|t| t.index > 0),
+            self.fullscreen_exit_sent.is_some_and(|t| t.elapsed() < FULLSCREEN_BACK_GRACE),
         );
         log::info!("back_action {step:?} index={:?} history={:?}", self.tab().map(|t| t.index), self.tab().map(|t| t.history.len()));
         match step {
@@ -1081,6 +1085,7 @@ impl App {
             // `fullscreenchange`, as with `document.exitFullscreen()`); the
             // key does not reach the history.
             BackStep::ExitFullscreen => {
+                self.fullscreen_exit_sent = Some(Instant::now());
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.send(ToContent::ExitFullscreen);
                 }
@@ -1097,6 +1102,7 @@ impl App {
                 self.sync_url_field();
                 self.request_redraw();
             }
+            BackStep::Ignore => {}
             BackStep::History => self.go_history(-1),
             BackStep::Background => {
                 #[cfg(target_os = "android")]
@@ -3359,11 +3365,13 @@ pub(crate) enum BackStep {
     SavePrompt,
     CloseFind,
     FocusPage,
+    /// The press repeats the one that just left fullscreen.
+    Ignore,
     History,
     Background,
 }
 
-pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, focus: UiFocus, can_go_back: bool) -> BackStep {
+pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, focus: UiFocus, can_go_back: bool, fullscreen_just_left: bool) -> BackStep {
     if page_fullscreen {
         BackStep::ExitFullscreen
     } else if popup {
@@ -3374,12 +3382,19 @@ pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, f
         BackStep::CloseFind
     } else if focus != UiFocus::Page {
         BackStep::FocusPage
+    } else if fullscreen_just_left {
+        BackStep::Ignore
     } else if can_go_back {
         BackStep::History
     } else {
         BackStep::Background
     }
 }
+
+/// A second Back this soon after the one that left fullscreen is the same
+/// press arriving twice (key repeat, key plus gesture): it must not also
+/// go back in history.
+const FULLSCREEN_BACK_GRACE: std::time::Duration = std::time::Duration::from_millis(700);
 
 #[cfg(test)]
 mod back_step_tests {
@@ -3388,16 +3403,24 @@ mod back_step_tests {
     #[test]
     fn fullscreen_takes_the_back_press_before_anything_else() {
         // Even with history to go back to, a popup or a prompt open.
-        assert_eq!(back_step(true, true, true, UiFocus::Page, true), BackStep::ExitFullscreen);
-        assert_eq!(back_step(true, false, false, UiFocus::Page, true), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, true, true, UiFocus::Page, true, false), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, false, false, UiFocus::Page, true, false), BackStep::ExitFullscreen);
     }
 
     #[test]
     fn without_fullscreen_back_goes_through_the_layers() {
-        assert_eq!(back_step(false, true, false, UiFocus::Page, true), BackStep::ClosePopups);
-        assert_eq!(back_step(false, false, true, UiFocus::Page, true), BackStep::SavePrompt);
-        assert_eq!(back_step(false, false, false, UiFocus::Find, true), BackStep::CloseFind);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, true), BackStep::History);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, false), BackStep::Background);
+        assert_eq!(back_step(false, true, false, UiFocus::Page, true, false), BackStep::ClosePopups);
+        assert_eq!(back_step(false, false, true, UiFocus::Page, true, false), BackStep::SavePrompt);
+        assert_eq!(back_step(false, false, false, UiFocus::Find, true, false), BackStep::CloseFind);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, false), BackStep::History);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, false), BackStep::Background);
+    }
+
+    #[test]
+    fn a_second_back_right_after_leaving_fullscreen_does_not_reach_the_history() {
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, true), BackStep::Ignore);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, true), BackStep::Ignore);
+        // Still fullscreen (the page has not answered yet): the exit is sent again.
+        assert_eq!(back_step(true, false, false, UiFocus::Page, true, true), BackStep::ExitFullscreen);
     }
 }
