@@ -580,17 +580,22 @@ fn tee_stderr() {
 
 #[cfg(test)]
 mod tests {
+    use super::js_string;
+
+    #[test]
+    fn js_strings_are_escaped() {
+        assert_eq!(js_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_tests {
     use super::*;
     use crate::gui::ipc::host::tests::TestHost;
     use crate::gui::ipc::host::ProcessModel;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
-
-    #[test]
-    fn js_strings_are_escaped() {
-        assert_eq!(js_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
-    }
 
     /// Requests the test server saw: (method, path, body).
     type Log = Arc<Mutex<Vec<(String, String, String)>>>;
