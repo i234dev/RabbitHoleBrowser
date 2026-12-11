@@ -1434,3 +1434,79 @@ fn hover_inside_has_checks_only_possible_subjects() {
     // (The first move hovers the list from nothing: its rows are checked.)
     assert!(costs.iter().skip(1).all(|&c| c < 120), "restyled per hover move: {costs:?}");
 }
+
+/// A `<style>` element inserted among the document's sheets restyles the
+/// elements its rules can style, not the whole document, and the result
+/// equals a full computation (cascade order against the existing sheets
+/// included).
+#[test]
+fn inserted_document_sheets_restyle_incrementally() {
+    let (engine, mut page) = load(
+        r#"<html><head><style id="first">.a { color: red } #b { margin-left: 3px } p { padding: 1px }</style></head><body>
+        <div id="host"><span class="a x" id="s1">one</span></div>
+        <p id="b" class="a">two</p><p id="c" data-k="1">three</p><div id="d"><em id="e">four</em></div>
+        </body></html>"#,
+    );
+    check(&engine, &mut page, "initial");
+    let head = page.doc.head().unwrap();
+    let full_before = page.incr.stats.style_full;
+    let add = |page: &mut Page, css: &str, before: Option<NodeId>| {
+        let st = page.doc.create_element("style", vec![]);
+        let t = page.doc.create_text(css);
+        page.doc.append_child(st, t);
+        page.doc.insert_before(head, st, before);
+        st
+    };
+    // Appended: a class, an id, an attribute, a descendant selector, `:not()`.
+    add(&mut page, ".a { color: blue } [data-k] { margin-top: 7px } #d > em { font-size: 30px } p:not(.a) { padding: 9px }", None);
+    check(&engine, &mut page, "appended sheet");
+    let c = id(&page, "c");
+    assert!(format!("{:?}", page.styles.get(c).unwrap().padding.top).contains('9'), "new rule applies");
+    // Inserted before the existing sheet: its `.a` rule must lose to the later one.
+    let first = page.doc.element_by_id("first").unwrap();
+    add(&mut page, ".a { color: green; margin-bottom: 5px } #b { margin-left: 50px }", Some(first));
+    check(&engine, &mut page, "sheet inserted before another");
+    // A sheet edited in place (CSSOM `insertRule` / `deleteRule` rewrite its text).
+    let first_text = page.doc.first_child(first).unwrap();
+    page.doc.set_char_data(first_text, ".a { color: red } .x { text-decoration: underline } #b { margin-left: 3px } p { padding: 1px }");
+    check(&engine, &mut page, "rule inserted into an existing sheet");
+    page.doc.set_char_data(first_text, ".a { color: red } #b { margin-left: 3px } p { padding: 2px }");
+    check(&engine, &mut page, "rule removed and another changed");
+    assert_eq!(page.incr.stats.style_full, full_before, "edited sheets restyle incrementally");
+    // A sheet with a rule that cannot be tied to its subject falls back to a full restyle.
+    add(&mut page, "* { outline-width: 2px } :is(.a, em) { text-indent: 4px }", None);
+    check(&engine, &mut page, "universal rule");
+    assert!(page.incr.stats.style_full > full_before, "universal subjects restyle everything");
+    let full_mid = page.incr.stats.style_full;
+    // Later class changes follow the new rules' dependencies.
+    add(&mut page, ".on > .x:hover, .on .a { border-top-width: 3px }", None);
+    check(&engine, &mut page, "sheet with a descendant dependency");
+    let host = id(&page, "host");
+    page.doc.set_attr(host, "class", Some("on"));
+    check(&engine, &mut page, "class change on an ancestor of a styled element");
+    page.doc.set_attr(host, "class", None);
+    check(&engine, &mut page, "class removed again");
+    assert_eq!(page.incr.stats.style_full, full_mid, "plain sheets restyle incrementally");
+}
+
+/// Document sheets inserted by a script keep shadow trees right.
+#[test]
+fn inserted_document_sheet_next_to_shadow_trees() {
+    let (engine, mut page) = load(
+        r#"<html><head><style>x-card { display: block }</style></head><body>
+        <x-card id="c1"><span class="light" slot="title">t</span></x-card><x-card id="c2"><b class="light">b</b></x-card>
+        </body></html>"#,
+    );
+    let (c1, c2) = (id(&page, "c1"), id(&page, "c2"));
+    build_shadow(&mut page, c1);
+    build_shadow(&mut page, c2);
+    check(&engine, &mut page, "shadow roots");
+    let head = page.doc.head().unwrap();
+    for css in [".light { color: red }", "x-card { margin: 3px } x-card::part(p) { color: blue }", "x-card:hover { color: green }", ".light { font-weight: bold }"] {
+        let st = page.doc.create_element("style", vec![]);
+        let t = page.doc.create_text(css);
+        page.doc.append_child(st, t);
+        page.doc.append_child(head, st);
+        check(&engine, &mut page, css);
+    }
+}

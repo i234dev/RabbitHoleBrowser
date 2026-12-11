@@ -588,7 +588,7 @@ impl Engine {
                 page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
                 // Only shadow-root sheets changed (components attached or
                 // adopted sheets): keep the engine, restyle those hosts.
-                if !page.incr.style.as_mut().is_some_and(|se| se.set_sheets(&page.sheets)) {
+                if !page.incr.style.as_mut().is_some_and(|se| se.set_sheets(&page.sheets, &page.doc)) {
                     page.incr.style = None;
                 }
             }

@@ -745,6 +745,14 @@ impl StateDeps {
     }
 }
 
+/// The elements of the document tree that rules whose subjects have one of
+/// `features` can style.
+fn elements_with_features(doc: &Document, features: &[crate::cascade::DocRuleFeature]) -> Vec<NodeId> {
+    doc.descendants(Document::ROOT)
+        .filter(|&n| doc.element(n).is_some_and(|el| features.iter().any(|f| f.may_match(el))))
+        .collect()
+}
+
 /// Per-element restyle flags.
 const N_SELF: u8 = 1;
 const N_SUBTREE: u8 = 2;
@@ -1485,19 +1493,44 @@ impl StyleEngine {
     /// the hosts of the affected shadow roots are restyled by the next
     /// [`StyleEngine::update`]. Returns false when the engine cannot follow
     /// (the caller must build a new one).
-    pub fn set_sheets(&mut self, author: &[Stylesheet]) -> bool {
+    pub fn set_sheets(&mut self, author: &[Stylesheet], doc: &Document) -> bool {
         if !self.ready || author.iter().any(|s| s.source_id == 0) {
             return false;
         }
         let doc_sources = author.iter().filter(|s| s.shadow_scopes.is_empty()).map(|s| s.source_id);
+        // Document sheets inserted among the old ones (a `<style>` added by
+        // a script): only the elements their rules can style are restyled.
+        let mut inserted = None;
         if !doc_sources.eq(self.index.doc_sources.iter().copied()) {
-            return false;
+            match self.index.insert_doc_sheets(author, &self.env) {
+                Some(ins) => inserted = Some(ins),
+                None => return false,
+            }
         }
         // Shared styles are keyed by rule index addresses and positions.
         self.share.clear();
         let old = std::mem::take(&mut self.index.root_sources);
         let added = self.index.rebuild_shadow(author, &self.env);
-        self.inval.add_groups(&self.index, &added);
+        if let Some(ins) = inserted {
+            match ins.appended_from {
+                Some(first) => {
+                    self.inval.add_groups(&self.index, &added);
+                    for r in self.index.doc.rules[first..].iter() {
+                        self.inval.add_rule(r);
+                    }
+                }
+                None => {
+                    // Rule indices changed: the dependencies are recorded again.
+                    self.inval = InvalidationMap::build(&self.index);
+                    if self.inval.has_has {
+                        self.has_cache.clear();
+                    }
+                }
+            }
+            self.forced.extend(elements_with_features(doc, &ins.features));
+        } else {
+            self.inval.add_groups(&self.index, &added);
+        }
         for (root, list) in &self.index.root_sources {
             if old.get(root) != Some(list) {
                 self.pending_roots.push(*root);

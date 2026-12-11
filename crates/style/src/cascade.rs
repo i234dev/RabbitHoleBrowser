@@ -161,6 +161,72 @@ pub(crate) struct RuleIndex {
     functions: HashMap<String, (u32, std::sync::Arc<FunctionRule>)>,
 }
 
+/// What [`ScopeIndex::insert_doc_sheets`] changed.
+pub(crate) struct InsertedSheets {
+    /// The subject of every new rule has one of these.
+    pub(crate) features: Vec<DocRuleFeature>,
+    /// The new rules are `doc.rules[n..]` and the old ones kept their
+    /// indices (`None`: the document index was built again).
+    pub(crate) appended_from: Option<usize>,
+}
+
+/// Add the features the subject of `style` must have (one of them) to
+/// `out`; false when the rule styles something other than its subject
+/// element or has no such feature.
+fn style_rule_features(style: &StyleRule, out: &mut Vec<DocRuleFeature>) -> bool {
+    if style.layer.is_some() || style.container.is_some() || style.scopes.is_some() {
+        return false;
+    }
+    for sel in &style.selectors {
+        if is_slotted_selector(sel) || is_part_selector(sel) || is_host_selector(sel) || rabbithole_css::selector::may_match_host(sel) {
+            return false;
+        }
+        match sel.compounds.last().and_then(DocRuleFeature::of) {
+            Some(f) => out.extend(f),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// A feature the subject element of a rule must have (its most selective
+/// simple selector), for finding the elements a new rule can style.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum DocRuleFeature {
+    Id(String),
+    Class(String),
+    Tag(String),
+    Attr(String),
+}
+
+impl DocRuleFeature {
+    /// The subject of a rule has at least one of these.
+    fn of(c: &Compound) -> Option<Vec<DocRuleFeature>> {
+        Some(
+            subject_cover(c, 0)?
+                .into_iter()
+                .map(|k| match k {
+                    SubjectKey::Id(v) => DocRuleFeature::Id(v.to_ascii_lowercase()),
+                    SubjectKey::Class(v) => DocRuleFeature::Class(v.to_ascii_lowercase()),
+                    SubjectKey::Tag(v) => DocRuleFeature::Tag(v.to_ascii_lowercase()),
+                    SubjectKey::Attr(v) => DocRuleFeature::Attr(v.to_ascii_lowercase()),
+                })
+                .collect(),
+        )
+    }
+
+    /// Could `el` be styled by a rule whose subject has this feature?
+    /// (A superset: ASCII case-insensitive.)
+    pub(crate) fn may_match(&self, el: &rabbithole_dom::ElementData) -> bool {
+        match self {
+            DocRuleFeature::Id(id) => el.id().is_some_and(|v| v.eq_ignore_ascii_case(id)),
+            DocRuleFeature::Class(c) => el.attr("class").is_some_and(|v| v.split_ascii_whitespace().any(|v| v.eq_ignore_ascii_case(c))),
+            DocRuleFeature::Tag(t) => el.tag.eq_ignore_ascii_case(t),
+            DocRuleFeature::Attr(a) => el.attrs.iter().any(|(n, _)| n.eq_ignore_ascii_case(a)),
+        }
+    }
+}
+
 /// Every matching subject must have at least one of these keys. A missing
 /// cover means the universal bucket is required; never intersect alternatives
 /// in :is()/nesting lists or borrow features from their ancestor compounds.
@@ -342,6 +408,9 @@ pub(crate) struct ScopeIndex {
     /// Source ids of the document-level sheets, in order (see
     /// [`Stylesheet::source_id`]).
     pub(crate) doc_sources: Vec<u64>,
+    /// The parsed rules of those sheets (for telling what an edited sheet
+    /// changed).
+    doc_rules: Vec<std::sync::Arc<Vec<Rule>>>,
     /// Source ids of the sheets of each shadow root.
     pub(crate) root_sources: HashMap<NodeId, Vec<u64>>,
     /// Shadow group (by source ids) -> index into `shadow`.
@@ -353,8 +422,9 @@ pub(crate) struct ScopeIndex {
 }
 
 impl ScopeIndex {
-    /// Index the UA sheet plus the active rules of `author` for `env`.
-    pub(crate) fn build(author: &[Stylesheet], env: &MediaEnv) -> ScopeIndex {
+    /// Index the document-level sheets of `author` (plus the UA sheet) for
+    /// `env`: the rule index and the source ids of the sheets in order.
+    fn build_doc(author: &[Stylesheet], env: &MediaEnv) -> (RuleIndex, Vec<u64>, Vec<std::sync::Arc<Vec<Rule>>>) {
         let mut ua_rules = Vec::new();
         ua_sheet().active_rules(env, &mut ua_rules);
         // Layer order: first appearance in document order.
@@ -372,20 +442,110 @@ impl ScopeIndex {
         let mut doc = RuleIndex::default();
         doc.add_sheet(&ua_rules, true, None, &layers, 0);
         let mut doc_sources = Vec::new();
+        let mut doc_rules = Vec::new();
         for sheet in author {
             if sheet.shadow_scopes.is_empty() {
                 let (rules, functions) = active_author_rules(sheet, env);
                 doc.add_sheet(&rules, false, sheet.base_url.as_deref().map(Rc::from), &layers, sheet_no(author, sheet));
                 doc.add_functions(functions, &layers, sheet_no(author, sheet));
                 doc_sources.push(sheet.source_id);
+                doc_rules.push(sheet.rules.clone());
             }
         }
+        (doc, doc_sources, doc_rules)
+    }
+
+    /// Index the UA sheet plus the active rules of `author` for `env`.
+    pub(crate) fn build(author: &[Stylesheet], env: &MediaEnv) -> ScopeIndex {
+        let mut ua_rules = Vec::new();
+        ua_sheet().active_rules(env, &mut ua_rules);
+        let (doc, doc_sources, doc_rules) = Self::build_doc(author, env);
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
-        ua_only.add_sheet(&ua_rules, true, None, &layers, 0);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, registrations: crate::registered::build(author, env) };
+        ua_only.add_sheet(&ua_rules, true, None, &HashMap::new(), 0);
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
+    }
+
+    /// Index the document-level sheets of `author` again, when `author`
+    /// only has sheets inserted among the ones the index was built with, or
+    /// one sheet edited (rules inserted, removed or replaced), and the rules
+    /// that are new or gone are plain style rules that style their subject
+    /// element (no layers, scopes, container queries, custom functions,
+    /// `:host` / `::part()` / `::slotted()` subjects, or universal
+    /// subjects). Returns the features the subjects of those rules must
+    /// have, or `None` (nothing changed) when the index would have to be
+    /// built from scratch.
+    pub(crate) fn insert_doc_sheets(&mut self, author: &[Stylesheet], env: &MediaEnv) -> Option<InsertedSheets> {
+        let doc_sheets: Vec<&Stylesheet> = author.iter().filter(|s| s.shadow_scopes.is_empty()).collect();
+        let new_sources: Vec<u64> = doc_sheets.iter().map(|s| s.source_id).collect();
+        // (The same source twice cannot be told apart: build again.)
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        if !new_sources.iter().all(|s| seen.insert(*s)) {
+            return None;
+        }
+        let mut features = Vec::new();
+        let mut old = self.doc_sources.iter().copied().peekable();
+        let mut added: Vec<&Stylesheet> = Vec::new();
+        for sheet in &doc_sheets {
+            if old.peek() == Some(&sheet.source_id) {
+                old.next();
+            } else {
+                added.push(sheet);
+            }
+        }
+        if old.peek().is_none() && !added.is_empty() && new_sources.len() == self.doc_sources.len() + added.len() {
+            // Sheets inserted.
+            for sheet in added {
+                let mut plain = true;
+                sheet.visit_active_rules(env, &mut |rule| match rule {
+                    Rule::Style(style) => plain &= style_rule_features(style, &mut features),
+                    _ => plain = false,
+                });
+                if !plain {
+                    return None;
+                }
+            }
+            if new_sources.starts_with(&self.doc_sources) {
+                // After every old sheet: the new rules are added at the end
+                // of the index (rule order is source order).
+                let first_new = self.doc.rules.len();
+                for sheet in doc_sheets.iter().skip(self.doc_sources.len()) {
+                    let (rules, _) = active_author_rules(sheet, env);
+                    self.doc.add_sheet(&rules, false, sheet.base_url.as_deref().map(Rc::from), &HashMap::new(), sheet_no(author, sheet));
+                    self.doc_rules.push(sheet.rules.clone());
+                }
+                self.doc_sources = new_sources;
+                return Some(InsertedSheets { features, appended_from: Some(first_new) });
+            }
+        } else if new_sources.len() == self.doc_sources.len() {
+            // One sheet edited in place: what its old and new rules do not
+            // share.
+            let mut differing = (0..new_sources.len()).filter(|&i| new_sources[i] != self.doc_sources[i]);
+            let i = differing.next()?;
+            if differing.next().is_some() || doc_sheets[i].base_url.is_some() {
+                return None;
+            }
+            let (old_rules, new_rules) = (&self.doc_rules[i], &doc_sheets[i].rules);
+            let same = |a: &Rule, b: &Rule| format!("{a:?}") == format!("{b:?}");
+            let common_head = old_rules.iter().zip(new_rules.iter()).take_while(|(a, b)| same(a, b)).count();
+            let common_tail = old_rules[common_head..].iter().rev().zip(new_rules[common_head..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
+            let changed = old_rules[common_head..old_rules.len() - common_tail].iter().chain(new_rules[common_head..new_rules.len() - common_tail].iter());
+            for rule in changed {
+                match rule {
+                    Rule::Style(style) if style_rule_features(style, &mut features) => {}
+                    _ => return None,
+                }
+            }
+        } else {
+            return None;
+        }
+        let (doc, doc_sources, doc_rules) = Self::build_doc(author, env);
+        self.doc = doc;
+        self.doc_sources = doc_sources;
+        self.doc_rules = doc_rules;
+        Some(InsertedSheets { features, appended_from: None })
     }
 
     /// Re-index the shadow-root scoped sheets of `author` (the
