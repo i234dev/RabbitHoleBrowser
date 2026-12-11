@@ -123,9 +123,66 @@ public class MainActivity extends NativeActivity {
         });
     }
 
-    /** Lock the orientation (an ActivityInfo.SCREEN_ORIENTATION_* value; -1: unspecified). */
+    /** The orientation in effect before a page locked one (valid while a page lock is active). */
+    private boolean orientationLocked;
+    private int savedOrientation = -1;
+    private int savedRotation;
+    private final Runnable releaseToSensor = () -> {
+        if (!orientationLocked) {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        }
+    };
+
+    /**
+     * Lock the orientation a fullscreen page asked for (an
+     * ActivityInfo.SCREEN_ORIENTATION_* value), or release it (-1). The
+     * state before the first lock is saved and restored at the release:
+     * when it was automatic, the rotation the screen had is applied right
+     * away (a phone lying flat gives the sensor nothing to rotate to) and
+     * the sensor takes over a moment later.
+     */
     public void setOrientation(int orientation) {
-        runOnUiThread(() -> setRequestedOrientation(orientation));
+        runOnUiThread(() -> {
+            getWindow().getDecorView().removeCallbacks(releaseToSensor);
+            if (orientation != -1) {
+                if (!orientationLocked) {
+                    orientationLocked = true;
+                    savedOrientation = getRequestedOrientation();
+                    savedRotation = getWindowManager().getDefaultDisplay().getRotation();
+                }
+                setRequestedOrientation(orientation);
+                return;
+            }
+            if (!orientationLocked) {
+                return;
+            }
+            orientationLocked = false;
+            int saved = savedOrientation;
+            boolean automatic = saved == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    || saved == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER
+                    || saved == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                    || saved == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR
+                    || saved == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
+            if (!automatic) {
+                setRequestedOrientation(saved);
+                return;
+            }
+            int fixed;
+            switch (savedRotation) {
+                case android.view.Surface.ROTATION_90: fixed = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE; break;
+                case android.view.Surface.ROTATION_180: fixed = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT; break;
+                case android.view.Surface.ROTATION_270: fixed = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE; break;
+                default: fixed = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT; break;
+            }
+            setRequestedOrientation(fixed);
+            getWindow().getDecorView().postDelayed(releaseToSensor, 1200);
+            if (saved != android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+                // Re-apply the saved automatic mode (not plain unspecified) after the turn.
+                getWindow().getDecorView().postDelayed(() -> {
+                    if (!orientationLocked) setRequestedOrientation(saved);
+                }, 1300);
+            }
+        });
     }
 
     /** Send the app to the background (called by the native side). */

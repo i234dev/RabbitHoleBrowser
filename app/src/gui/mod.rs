@@ -1068,37 +1068,41 @@ impl App {
     /// Back key or gesture: close the open popup or overlay, else go back
     /// in history, else (Android) send the app to the background.
     pub(crate) fn back_action(&mut self) {
-        // Back leaves a page's fullscreen first (the page sees
-        // `fullscreenchange`, as with `document.exitFullscreen()`).
-        if self.page_fullscreen {
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                tab.send(ToContent::ExitFullscreen);
+        let step = back_step(
+            self.page_fullscreen,
+            self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some(),
+            self.save_prompt.is_some(),
+            self.ui_focus,
+            self.tab().is_some_and(|t| t.index > 0),
+        );
+        log::info!("back_action {step:?} index={:?} history={:?}", self.tab().map(|t| t.index), self.tab().map(|t| t.history.len()));
+        match step {
+            // Back leaves a page's fullscreen first (the page sees
+            // `fullscreenchange`, as with `document.exitFullscreen()`); the
+            // key does not reach the history.
+            BackStep::ExitFullscreen => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.send(ToContent::ExitFullscreen);
+                }
             }
-            return;
+            BackStep::ClosePopups => {
+                self.close_popups();
+                self.request_redraw();
+            }
+            BackStep::SavePrompt => self.answer_save_prompt(false),
+            BackStep::CloseFind => self.close_find(),
+            BackStep::FocusPage => {
+                self.ui_focus = UiFocus::Page;
+                self.close_popups();
+                self.sync_url_field();
+                self.request_redraw();
+            }
+            BackStep::History => self.go_history(-1),
+            BackStep::Background => {
+                #[cfg(target_os = "android")]
+                android::move_task_to_back();
+            }
         }
-        if self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some() {
-            self.close_popups();
-            self.request_redraw();
-            return;
-        }
-        if self.save_prompt.is_some() {
-            return self.answer_save_prompt(false);
-        }
-        if self.ui_focus == UiFocus::Find {
-            return self.close_find();
-        }
-        if self.ui_focus != UiFocus::Page {
-            self.ui_focus = UiFocus::Page;
-            self.close_popups();
-            self.sync_url_field();
-            self.request_redraw();
-            return;
-        }
-        if self.tab().is_some_and(|t| t.index > 0) {
-            return self.go_history(-1);
-        }
-        #[cfg(target_os = "android")]
-        android::move_task_to_back();
     }
 
     /// In the background the active tab is discarded as well (it reloads
@@ -1886,6 +1890,7 @@ impl App {
     pub(crate) fn go_history_tab(&mut self, idx: usize, delta: isize) {
         let Some(tab) = self.tabs.get(idx) else { return };
         let target = tab.index as isize + delta;
+        log::info!("go_history_tab idx={idx} delta={delta} index={} len={}", tab.index, tab.history.len());
         if target < 0 || target as usize >= tab.history.len() {
             return;
         }
@@ -3299,6 +3304,7 @@ impl App {
             return;
         }
         let changed = on != self.page_fullscreen;
+        log::info!("sync_page_fullscreen on={on} orientation={orientation:?}");
         self.page_fullscreen = on;
         self.page_orientation = orientation;
         #[cfg(target_os = "android")]
@@ -3343,4 +3349,55 @@ fn log_error(msg: &str) {
     #[cfg(target_os = "android")]
     log::error!("{msg}");
     eprintln!("rabbithole: {msg}");
+}
+
+/// What one Back press does, in order of priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackStep {
+    ExitFullscreen,
+    ClosePopups,
+    SavePrompt,
+    CloseFind,
+    FocusPage,
+    History,
+    Background,
+}
+
+pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, focus: UiFocus, can_go_back: bool) -> BackStep {
+    if page_fullscreen {
+        BackStep::ExitFullscreen
+    } else if popup {
+        BackStep::ClosePopups
+    } else if save_prompt {
+        BackStep::SavePrompt
+    } else if focus == UiFocus::Find {
+        BackStep::CloseFind
+    } else if focus != UiFocus::Page {
+        BackStep::FocusPage
+    } else if can_go_back {
+        BackStep::History
+    } else {
+        BackStep::Background
+    }
+}
+
+#[cfg(test)]
+mod back_step_tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_takes_the_back_press_before_anything_else() {
+        // Even with history to go back to, a popup or a prompt open.
+        assert_eq!(back_step(true, true, true, UiFocus::Page, true), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, false, false, UiFocus::Page, true), BackStep::ExitFullscreen);
+    }
+
+    #[test]
+    fn without_fullscreen_back_goes_through_the_layers() {
+        assert_eq!(back_step(false, true, false, UiFocus::Page, true), BackStep::ClosePopups);
+        assert_eq!(back_step(false, false, true, UiFocus::Page, true), BackStep::SavePrompt);
+        assert_eq!(back_step(false, false, false, UiFocus::Find, true), BackStep::CloseFind);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true), BackStep::History);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false), BackStep::Background);
+    }
 }
