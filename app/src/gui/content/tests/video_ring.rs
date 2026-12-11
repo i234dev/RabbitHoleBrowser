@@ -87,6 +87,19 @@ fn keyboard_focus_ring_over_a_video_rejects_the_layer() {
 }
 
 #[test]
+fn a_focus_outline_the_page_turned_off_paints_no_ring_and_keeps_the_layer() {
+    // Players focus an element holding the video by script and set
+    // `outline: none` on it: nothing is painted over the video.
+    let page = BUTTON_PAGE.replace("button{display:block", "button{outline:none;display:block");
+    let (h, rx, first) = started(&page, false);
+    assert_eq!(first.video.len(), 1);
+    tab(&h);
+    assert!(active_id(&h, &rx).contains('b'), "Tab focused the button");
+    let last = settle(&rx, Duration::from_millis(700), Duration::from_secs(5)).unwrap_or(first);
+    assert_eq!(last.video.len(), 1, "no ring is painted, so the video keeps its layer");
+}
+
+#[test]
 fn a_focused_iframe_with_a_video_keeps_the_layer() {
     let child = "<style>*{margin:0}video{display:block;width:320px;height:180px}</style><video id=v></video>";
     let page = format!("<style>*{{margin:0}}iframe{{display:block;border:0;width:300px;height:200px}}</style><iframe id=f srcdoc=\"{}\"></iframe>", escape(child));
