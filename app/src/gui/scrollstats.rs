@@ -11,6 +11,8 @@
 //! frame painted at or past that position (mean/p95/count; `unans` = messages
 //! that never got such a frame within 1.5 s, normal when the canvas is reused),
 //! `stall` the longest UI event handler and its kind.
+//! `cb_top`/`cb_bottom` count redraws that reached past each corresponding
+//! painted edge. A redraw can contribute to both counts.
 //!
 //! Content side (period sums, ms): `full`/`part` paints, `paint` total (sum/worst), of
 //! which `layout` (display list flush), `base` (canvas raster), `layers`,
@@ -19,6 +21,8 @@
 //! image installs (count/ms, included in `tick`). The rest of `paint`:
 //! `present` (child frames), `plan` (fixed/sticky layer planning), `tail`
 //! (overlays, scroll containers, video planes and the frame struct).
+//! Within `base`, `base_shift` measures movement of reused rows, and
+//! `base_replay` measures clearing and repainting `base_pixels` device pixels.
 //!
 //! UI redraw split (`ui ...`, ms per redraw): `clear` canvas clear, `frame`
 //! page composition (base blit, layers, video), `chrome` scrollbar, bars and
@@ -102,8 +106,11 @@ pub enum C {
     UiTabBarUs,
     UiToolbarUs,
     UiToolbarHits,
+    BaseShiftUs,
+    BaseReplayUs,
+    BasePaintPixels,
 }
-const NC: usize = 25;
+const NC: usize = C::BasePaintPixels as usize + 1;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static VALUES: [AtomicU64; NC] = [ZERO; NC];
@@ -129,6 +136,13 @@ pub fn end_paint(t: Option<Instant>) {
         let us = t.elapsed().as_micros() as u64;
         VALUES[C::PaintUs as usize].fetch_add(us, Relaxed);
         VALUES[C::PaintMaxUs as usize].fetch_max(us, Relaxed);
+    }
+}
+
+pub fn end_base_replay(t: Option<Instant>, pixels: u64) {
+    if let Some(t) = t {
+        end(C::BaseReplayUs, Some(t));
+        VALUES[C::BasePaintPixels as usize].fetch_add(pixels, Relaxed);
     }
 }
 
@@ -161,6 +175,8 @@ pub struct ScrollStats {
     frames: Vec<f32>,
     cb_frames: u32,
     cb_max_px: f32,
+    cb_top: u32,
+    cb_bottom: u32,
     lat: Vec<f32>,
     unanswered: u32,
     pending: VecDeque<(Instant, f32, bool)>,
@@ -176,6 +192,8 @@ impl ScrollStats {
             frames: Vec::new(),
             cb_frames: 0,
             cb_max_px: 0.0,
+            cb_top: 0,
+            cb_bottom: 0,
             lat: Vec::new(),
             unanswered: 0,
             pending: VecDeque::new(),
@@ -219,17 +237,19 @@ impl ScrollStats {
 
     /// A window redraw took `ms`; the viewport lacked `missing_px` device px
     /// of painted canvas.
-    pub fn redraw(&mut self, ms: f32, missing_px: f32) {
+    pub fn redraw(&mut self, ms: f32, (top, bottom): (f32, f32)) {
         if !on() {
             return;
         }
         if self.frames.len() < 2048 {
             self.frames.push(ms);
         }
-        if missing_px > 0.5 {
+        if top + bottom > 0.5 {
             self.cb_frames += 1;
-            self.cb_max_px = self.cb_max_px.max(missing_px);
+            self.cb_max_px = self.cb_max_px.max(top + bottom);
         }
+        self.cb_top += u32::from(top > 0.5);
+        self.cb_bottom += u32::from(bottom > 0.5);
     }
 
     /// A UI event handler ran for `ms`.
@@ -290,6 +310,8 @@ impl ScrollStats {
         let n = self.frames.len().max(1) as f32;
         let per = |c: C| take(c) as f32 / 1000.0 / n;
         let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiChromeUs), per(C::UiLockUs), per(C::UiCopyUs), per(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits));
+        let line = format!("{line} | cb_top={} cb_bottom={} base_shift={:.1} base_replay={:.1} base_pixels={}",
+            self.cb_top, self.cb_bottom, ms(C::BaseShiftUs), ms(C::BaseReplayUs), take(C::BasePaintPixels));
         log_line(&line);
         self.reset();
     }
@@ -300,10 +322,12 @@ impl ScrollStats {
         self.frames.clear();
         self.cb_frames = 0;
         self.cb_max_px = 0.0;
+        self.cb_top = 0;
+        self.cb_bottom = 0;
         self.lat.clear();
         self.unanswered = 0;
         self.stall = (0.0, "");
-        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits] {
+        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::BaseShiftUs, C::BaseReplayUs, C::BasePaintPixels] {
             take(c);
         }
         rabbithole_engine::IMAGE_INSTALLS.store(0, Relaxed);

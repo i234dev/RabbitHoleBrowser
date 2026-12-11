@@ -298,14 +298,14 @@ impl Frame {
         None
     }
 
-    /// Device px of a viewport `vh` CSS px tall at vertical `scroll` that the
-    /// frame's canvas does not cover (page edges do not count).
-    pub fn missing_px(&self, vh: f32, scroll: f32, scale: f32) -> f32 {
+    /// Distance in device px past each vertical edge of painted coverage
+    /// (top, bottom) for this viewport. The document edges do not count.
+    pub fn vertical_gaps(&self, vh: f32, scroll: f32, scale: f32) -> (f32, f32) {
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let top = if self.origin.1 <= 0.0 { 0.0 } else { (self.origin.1 - scroll).max(0.0) };
         let covered_bottom = self.origin.1 + self.canvas.height as f32 / s;
         let bottom = if covered_bottom >= self.content.1 - 0.5 { 0.0 } else { (scroll + vh - covered_bottom).max(0.0) };
-        (top + bottom) * s
+        (top * s, bottom * s)
     }
 
     /// Is a wheel at viewport point `css` (CSS px) over a scroll container?
@@ -436,6 +436,32 @@ mod tests {
         f.present(&mut dst, Rect::new(0.0, 0.0, 2.0, 20.0), (0.0, 140.0), 1.0);
         assert_eq!(dst.data[0], 90);
         assert_eq!(dst.data[19 * 2], Color::WHITE.to_u32());
+    }
+
+    #[test]
+    fn vertical_gaps_track_both_edges_at_fractional_scale() {
+        let mut frame = Frame {
+            seq: 1,
+            canvas: Arc::new(Pixels { width: 2, height: 100, data: vec![0; 200].into() }),
+            origin: (0.0, 50.0),
+            scale: 1.25,
+            scroll: (0.0, 50.0),
+            content: (2.0, 130.0),
+            background: Color::WHITE,
+            layers: Vec::new(),
+            video: Vec::new(),
+            raster_timing: None,
+            scroll_containers: Arc::new(Vec::new()),
+        };
+        assert_eq!(frame.vertical_gaps(20.0, 45.0, 1.25), (6.25, 0.0));
+        assert_eq!(frame.vertical_gaps(80.0, 50.0, 1.25), (0.0, 0.0));
+        assert_eq!(frame.vertical_gaps(20.0, 115.0, 1.25), (0.0, 0.0));
+        frame.content.1 = 250.0;
+        // A pending scale change still presents this frame at its old scale.
+        assert_eq!(frame.vertical_gaps(20.0, 115.0, 1.5), (0.0, 6.25));
+        assert_eq!(frame.vertical_gaps(95.0, 45.0, 1.25), (6.25, 12.5));
+        frame.origin.1 = 0.0;
+        assert_eq!(frame.vertical_gaps(20.0, -5.0, 1.25), (0.0, 0.0));
     }
 
     #[test]

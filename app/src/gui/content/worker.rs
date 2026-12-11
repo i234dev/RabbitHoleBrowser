@@ -1836,7 +1836,9 @@ impl Worker {
             let mut cv = c.canvas;
             match damage {
                 Some(damage) => {
+                    let shift_t = scrollstats::start();
                     shift_rows(&mut cv, dy);
+                    scrollstats::end(Stat::BaseShiftUs, shift_t);
                     // Damage (CSS px relative to the old origin) → device px now.
                     let mut regions: Vec<Rect> = damage.iter().map(|r| Rect::new(r.x * s, (r.y + old_damage_origin.1 - origin.1) * s, r.w * s, r.h * s)).collect();
                     if dy > 0 {
@@ -1853,6 +1855,7 @@ impl Worker {
                         .collect();
                     let area: f32 = regions.iter().map(|r| r.w * r.h).sum();
                     if area <= 0.6 * w as f32 * h as f32 {
+                        let replay_t = scrollstats::start();
                         for r in &regions {
                             cv.push_clip(*r);
                             cv.fill_rect(*r, Color::WHITE);
@@ -1865,6 +1868,7 @@ impl Worker {
                             paint_items_region(&page.display_list.items[..base_end], &mut cv, &page.fonts, origin.0, origin.1, css, fixed_origin);
                             cv.pop_transform();
                         }
+                        scrollstats::end_base_replay(replay_t, area as u64);
                         scrollstats::count(Stat::Partial);
                         self.paint_stats.partial += 1;
                         self.paint_stats.partial_area += area as u64;
@@ -1887,6 +1891,7 @@ impl Worker {
             Some(c) => c,
             None => {
                 let mut cv = spare.unwrap_or_else(|| Canvas::new(w, h));
+                let replay_t = scrollstats::start();
                 cv.clear(Color::WHITE);
                 if background.a > 0 {
                     cv.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background);
@@ -1896,6 +1901,7 @@ impl Worker {
                 cv.push_transform([s, 0.0, 0.0, s, 0.0, 0.0]);
                 paint_items(&page.display_list.items[..base_end], &mut cv, &page.fonts, origin.0, origin.1, raster_view, fixed_origin);
                 cv.pop_transform();
+                scrollstats::end_base_replay(replay_t, u64::from(w) * u64::from(h));
                 scrollstats::count(Stat::Full);
                 self.paint_stats.full += 1;
                 cv

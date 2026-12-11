@@ -562,12 +562,11 @@ impl App {
         self.tabs.iter().map(|t| t.pinned).collect()
     }
 
-    /// Device pixels per CSS pixel for the active tab.
-    /// Device px of the viewport the last frame does not paint (scroll stats).
-    fn missing_page_px(&self) -> f32 {
-        let Some(tab) = self.tabs.get(self.active) else { return 0.0 };
-        let Some(frame) = tab.frame.as_ref() else { return 0.0 };
-        frame.missing_px(self.css_viewport().height, tab.scroll.1, self.page_scale())
+    /// Distance past the last painted canvas on either vertical edge.
+    fn page_gaps_px(&self) -> (f32, f32) {
+        let Some(tab) = self.tabs.get(self.active) else { return (0.0, 0.0) };
+        let Some(frame) = tab.frame.as_ref() else { return (0.0, 0.0) };
+        frame.vertical_gaps(self.css_viewport().height, tab.scroll.1, self.page_scale())
     }
 
     pub(crate) fn page_scale(&self) -> f32 {
@@ -3271,8 +3270,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.tick_scroll();
                 self.redraw();
                 if scrollstats::on() {
-                    let missing = self.missing_page_px();
-                    self.stats.scroll.redraw(t.elapsed().as_secs_f32() * 1000.0, missing);
+                    let gaps = self.page_gaps_px();
+                    self.stats.scroll.redraw(t.elapsed().as_secs_f32() * 1000.0, gaps);
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
