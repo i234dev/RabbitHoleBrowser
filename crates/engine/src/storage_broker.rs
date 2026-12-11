@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rabbithole_script::{IndexedDbRegistry, StorageBroker};
+use rabbithole_script::{IdbChange, IdbChangeReply, IndexedDbRegistry, StorageBroker};
 
 use crate::LocalStorage;
 
@@ -72,6 +72,12 @@ impl StorageBroker for FileStorageBroker {
 
     fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> io::Result<()> {
         self.indexed_db.store_snapshot(origin, name, &snapshot)
+    }
+
+    fn supports_idb_changes(&self) -> bool { true }
+
+    fn idb_change(&self, origin: &str, name: &str, revision: u64, change: IdbChange) -> io::Result<IdbChangeReply> {
+        self.indexed_db.apply_change(origin, name, revision, change)
     }
 
     fn idb_delete(&self, origin: &str, name: &str) -> io::Result<()> {

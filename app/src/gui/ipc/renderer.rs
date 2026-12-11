@@ -363,6 +363,17 @@ impl StorageBroker for RemoteStorageBroker {
     fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> io::Result<()> {
         done(self.0.call(0, 0, RpcCall::IdbSave { origin: origin.to_string(), name: name.to_string(), snapshot }))
     }
+    fn supports_idb_changes(&self) -> bool { true }
+    fn idb_change(&self, origin: &str, name: &str, revision: u64, change: rabbithole_engine::IdbChange) -> io::Result<rabbithole_engine::IdbChangeReply> {
+        match self.0.call(0, 0, RpcCall::IdbChange { origin: origin.into(), name: name.into(), revision, change }) {
+            RpcReply::IdbChange(Ok(result)) => Ok(result),
+            RpcReply::IdbChange(Err((kind, message))) => {
+                let kind = match kind { 1 => io::ErrorKind::StorageFull, 2 => io::ErrorKind::WouldBlock, _ => io::ErrorKind::Other };
+                Err(io::Error::new(kind, message))
+            }
+            _ => Err(io::Error::other("unexpected IndexedDB broker reply")),
+        }
+    }
     fn idb_delete(&self, origin: &str, name: &str) -> io::Result<()> {
         done(self.0.call(0, 0, RpcCall::IdbDelete { origin: origin.to_string(), name: name.to_string() }))
     }
