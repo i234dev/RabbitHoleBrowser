@@ -102,6 +102,75 @@ pub struct FontFace {
     pub italic: bool,
 }
 
+#[cfg(target_os = "macos")]
+pub const KIND_PIXEL_CHUNK: u8 = 3;
+
+/// Route, two u32 lengths, the wire byte-vector length, and one chunk.
+#[cfg(target_os = "macos")]
+pub const MAX_PIXEL_MESSAGE: usize = 8 + 8 + 1 + 4 + 4 + 4 + 4 + 8 + super::pixel_chunks::MAX_CHUNK;
+
+#[cfg(target_os = "macos")]
+pub struct PixelChunk<'a> {
+    pub route: PixelRoute,
+    pub total: u32,
+    pub offset: u32,
+    pub data: &'a [u8],
+}
+
+#[cfg(target_os = "macos")]
+impl Encode for PixelChunk<'_> {
+    fn encode(&self, w: &mut Writer) {
+        self.route.encode(w);
+        self.total.encode(w);
+        self.offset.encode(w);
+        w.byte_vec(self.data);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> PixelChunk<'a> {
+    pub fn from_payload(payload: &'a [u8]) -> Result<Self, WireError> {
+        let mut r = Reader::new(payload);
+        let route = PixelRoute::decode(&mut r)?;
+        let total = r.u32()?;
+        let offset = r.u32()?;
+        let n = r.len(1)?;
+        if n == 0 || n > super::pixel_chunks::MAX_CHUNK || n != r.remaining() {
+            return Err(WireError::Length(n as u64));
+        }
+        Ok(Self { route, total, offset, data: r.take(n)? })
+    }
+}
+
+/// A credit is scoped to one tab, epoch and image stream.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+pub struct PixelRoute {
+    pub tab: u64,
+    pub epoch: u64,
+    pub kind: u8,
+    pub stream: u32,
+    pub buffer: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl Encode for PixelRoute {
+    fn encode(&self, w: &mut Writer) {
+        self.tab.encode(w);
+        self.epoch.encode(w);
+        self.kind.encode(w);
+        self.stream.encode(w);
+        self.buffer.encode(w);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Decode for PixelRoute {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(Self { tab: r.u64()?, epoch: r.u64()?, kind: r.u8()?, stream: r.u32()?, buffer: r.u32()? })
+    }
+}
+
 /// `AllocBuffer`/`FreeBuffer` kind: a frame canvas.
 pub const BUFFER_FRAME: u8 = 0;
 /// `AllocBuffer`/`FreeBuffer` kind: a decoded video picture.
@@ -436,7 +505,7 @@ impl Encode for ToBrowser {
 impl Decode for ToBrowser {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         Ok(match r.tag()? {
-            0 => ToBrowser::FromTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: FromContent::decode(r)? },
+            0 => ToBrowser::FromTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: super::codec::decode_content_message(r, !cfg!(target_os = "macos"))? },
             1 => ToBrowser::Frame { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)?, buffer_len: u64::decode(r)?, meta: r.byte_vec()? },
             2 => ToBrowser::Busy { tab: u64::decode(r)?, epoch: u64::decode(r)?, since_ms_ago: Option::<u64>::decode(r)? },
             3 => ToBrowser::Call { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, call: RpcCall::decode(r)? },

@@ -212,6 +212,10 @@ impl Channel {
             return Err(invalid("announced payload exceeds the limit"));
         }
         let kind = header[4];
+        #[cfg(target_os = "macos")]
+        if kind == super::protocol::KIND_PIXEL_CHUNK && len > super::protocol::MAX_PIXEL_MESSAGE {
+            return Err(invalid("pixel chunk exceeds the image message limit"));
+        }
         // Grow with the data that really arrives: a hostile length that is
         // within the cap but never delivered must not pin 64 MiB.
         let mut payload: Vec<u8> = Vec::with_capacity(len.min(1 << 20));

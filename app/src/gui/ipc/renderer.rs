@@ -57,9 +57,26 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Queue of messages to the browser.
 #[derive(Clone)]
-pub(super) struct Out(Sender<Outbound>);
+pub(super) struct Out(Sender<Outbound>, #[cfg(target_os = "macos")] Arc<Channel>);
 
 impl Out {
+    /// Write one chunk at a time. Socket backpressure limits producer memory
+    /// independently of the ordinary asynchronous control-message queue.
+    #[cfg(target_os = "macos")]
+    fn send_pixels(&self, route: super::protocol::PixelRoute, bytes: &[u8]) -> bool {
+        let Ok(total) = u32::try_from(bytes.len()) else { return false };
+        let mut offset = 0;
+        for data in bytes.chunks(super::pixel_chunks::MAX_CHUNK) {
+            let msg = super::protocol::PixelChunk { route, total, offset, data };
+            if self.1.send(super::protocol::KIND_PIXEL_CHUNK, &to_bytes(&msg), &[]).is_err() {
+                self.1.shutdown();
+                return false;
+            }
+            offset += data.len() as u32;
+        }
+        true
+    }
+
     fn send(&self, msg: &ToBrowser) {
         let _ = self.0.send(Outbound { payload: to_bytes(msg), fd: None });
     }
@@ -112,7 +129,7 @@ struct FdLink {
 }
 
 struct FdWaiter {
-    tx: SyncSender<Option<(u32, OwnedFd)>>,
+    tx: SyncSender<Option<(u32, Option<OwnedFd>)>>,
     /// The caller gave up. A late grant of a buffer is given back; `(tab,
     /// epoch, kind, stream)` says which.
     abandoned: bool,
@@ -128,7 +145,7 @@ impl FdLink {
     /// Send the request `make(id)` and wait for the answer: the id and the
     /// descriptor, or None when refused or not answered in time.
     /// `free` names the buffer scope of an `AllocBuffer`, for a late grant.
-    fn request(&self, free: Option<(u64, u64, u8, u32)>, make: impl FnOnce(u64) -> ToBrowser) -> Option<(u32, OwnedFd)> {
+    fn request(&self, free: Option<(u64, u64, u8, u32)>, make: impl FnOnce(u64) -> ToBrowser) -> Option<(u32, Option<OwnedFd>)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = sync_channel(1);
         lock(&self.waiting).insert(id, FdWaiter { tx, abandoned: false, free });
@@ -147,7 +164,12 @@ impl FdLink {
     /// The browser's answer (`fd` is None when refused).
     fn granted(&self, id: u64, buffer: u32, fd: Option<OwnedFd>) {
         let Some(waiter) = lock(&self.waiting).remove(&id) else { return };
-        let answer = fd.map(|fd| (buffer, fd));
+        let accepted = if cfg!(target_os = "macos") && waiter.free.is_some() {
+            buffer != 0 && fd.is_none()
+        } else {
+            fd.is_some()
+        };
+        let answer = accepted.then_some((buffer, fd));
         if waiter.abandoned {
             self.give_back(waiter.free, answer.as_ref().map(|a| a.0));
             return;
@@ -168,9 +190,16 @@ impl FdLink {
     }
 
     /// Ask for a shared buffer of `len` bytes and map it read-write.
+    #[cfg(target_os = "macos")]
+    fn credit(&self, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> Option<u32> {
+        let (buffer, _) = self.request(Some((tab, epoch, kind, stream)), |id| ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len: len as u64 })?;
+        Some(buffer)
+    }
+
+    #[cfg(target_os = "linux")]
     fn alloc(&self, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> Option<(u32, SharedBuffer)> {
         let (buffer, fd) = self.request(Some((tab, epoch, kind, stream)), |id| ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len: len as u64 })?;
-        match SharedBuffer::map_readwrite(fd, len) {
+        match SharedBuffer::map_readwrite(fd?, len) {
             Ok(buf) => Some((buffer, buf)),
             Err(_) => {
                 self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind, stream, buffer });
@@ -217,7 +246,7 @@ impl FontFiles {
         #[cfg(test)]
         FONT_REQUESTS.fetch_add(1, Ordering::Relaxed);
         let (_, fd) = self.link.request(None, |id| ToBrowser::FontOpen { id, file })?;
-        let file_handle = Arc::new(std::fs::File::from(fd));
+        let file_handle = Arc::new(std::fs::File::from(fd?));
         let mut open = lock(&self.open);
         open.push_back((file, file_handle.clone()));
         while open.len() > MAX_OPEN_FONT_FILES {
@@ -915,6 +944,7 @@ impl Pool {
 /// the browser creates (one round trip; the pool keeps it for the next
 /// frames). None: paint inline (no buffer free, the browser refused, or it
 /// did not answer).
+#[cfg(target_os = "linux")]
 fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> Option<(u32, usize)> {
     let bytes = pixels.len().checked_mul(4).filter(|b| *b > 0)?;
     {
@@ -943,6 +973,67 @@ fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> O
     pool.put(pixels)
 }
 
+#[cfg(target_os = "macos")]
+struct FrameCredit {
+    id: u32,
+    capacity: usize,
+    busy: bool,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct FrameCredits {
+    slots: Mutex<Vec<FrameCredit>>,
+    released: Condvar,
+}
+
+#[cfg(target_os = "macos")]
+impl FrameCredits {
+    fn release(&self, id: u32) {
+        if let Some(slot) = lock(&self.slots).iter_mut().find(|s| s.id == id) {
+            slot.busy = false;
+        }
+        self.released.notify_one();
+    }
+
+    fn acquire(&self, out: &Out, tab: u64, epoch: u64, bytes: usize) -> Option<u32> {
+        let mut slots = lock(&self.slots);
+        let deadline = std::time::Instant::now() + FD_TIMEOUT;
+        loop {
+            slots.retain(|s| {
+                if s.busy || fits(s.capacity, bytes) { return true; }
+                out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer: s.id });
+                false
+            });
+            if let Some(slot) = slots.iter_mut().find(|s| !s.busy) {
+                slot.busy = true;
+                return Some(slot.id);
+            }
+            if slots.len() < MAX_BUFFERS { break; }
+            let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+            let (next, _) = self.released.wait_timeout(slots, remaining).unwrap_or_else(|e| e.into_inner());
+            slots = next;
+        }
+        drop(slots);
+        // Only this tab's content worker acquires credits. Its IPC reader
+        // can still deliver releases while the browser grants a new slot.
+        let id = FD_LINK.get()?.credit(tab, epoch, BUFFER_FRAME, 0, bytes)?;
+        lock(&self.slots).push(FrameCredit { id, capacity: bytes, busy: true });
+        Some(id)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> Option<(u32, usize)> {
+    let len = pixels.len().checked_mul(4).filter(|n| *n > 0)?;
+    let buffer = ctx.frame_credits.acquire(out, tab, epoch, len)?;
+    let route = super::protocol::PixelRoute { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer };
+    // SAFETY: pixels is an initialized u32 slice, and len is its exact byte
+    // length. The immutable view is used on this thread before returning.
+    let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), len) };
+    out.send_pixels(route, bytes).then_some((buffer, len))
+}
+
 // ------------------------------------------------------------------- video
 
 /// Most shared buffers per video stream.
@@ -953,14 +1044,26 @@ static VIDEO_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct VideoSlot {
     id: u32,
+    #[cfg(target_os = "linux")]
     buf: SharedBuffer,
+    #[cfg(target_os = "macos")]
+    capacity: usize,
     /// The browser still shows (or maps) the picture in it.
     busy: bool,
 }
 
+impl VideoSlot {
+    fn len(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        { self.buf.len() }
+        #[cfg(target_os = "macos")]
+        { self.capacity }
+    }
+}
+
 impl Drop for VideoSlot {
     fn drop(&mut self) {
-        VIDEO_BYTES.fetch_sub(self.buf.len(), Ordering::Relaxed);
+        VIDEO_BYTES.fetch_sub(self.len(), Ordering::Relaxed);
     }
 }
 
@@ -983,6 +1086,10 @@ struct VideoStream {
 /// through shared memory. A thread started with the first video frame does
 /// the copies, so the decoder and the worker never wait for them.
 struct VideoState {
+    // A stream change queues its frees after the last in-flight picture.
+    // The IPC reader only needs inner to acknowledge returned slots.
+    #[cfg(target_os = "macos")]
+    sending: Mutex<()>,
     inner: Mutex<VideoStream>,
     wake: SyncSender<()>,
     pump: Mutex<Option<Receiver<()>>>,
@@ -991,7 +1098,7 @@ struct VideoState {
 impl VideoState {
     fn new() -> Arc<VideoState> {
         let (wake, rx) = sync_channel(1);
-        Arc::new(VideoState { inner: Mutex::new(VideoStream::default()), wake, pump: Mutex::new(Some(rx)) })
+        Arc::new(VideoState { #[cfg(target_os = "macos")] sending: Mutex::new(()), inner: Mutex::new(VideoStream::default()), wake, pump: Mutex::new(Some(rx)) })
     }
 
     fn nudge(&self) {
@@ -1000,6 +1107,8 @@ impl VideoState {
 
     /// The frame being sent has `layer`: remember it and describe it for the browser.
     fn attach(self: &Arc<Self>, layer: VideoLayer, out: &Out, tab: u64, epoch: u64) -> Option<VideoInfo> {
+        #[cfg(target_os = "macos")]
+        let _sending = lock(&self.sending);
         let (plane, size, reader) = layer.local_parts()?;
         if !video_size_ok(size.0, size.1) {
             return None;
@@ -1050,6 +1159,8 @@ impl VideoState {
 
     /// Send the decoder's current picture if the browser does not have it.
     fn send_current(&self, out: &Out, tab: u64, epoch: u64) {
+        #[cfg(target_os = "macos")]
+        let _sending = lock(&self.sending);
         let reader = {
             let st = lock(&self.inner);
             let Some(layer) = &st.layer else { return };
@@ -1069,12 +1180,12 @@ impl VideoState {
         }
         let stream = st.stream;
         // Free buffers of another size go (the browser frees them too); a busy buffer is not touched.
-        let gone: Vec<u32> = st.slots.iter().filter(|s| !s.busy && s.buf.len() != bytes).map(|s| s.id).collect();
-        st.slots.retain(|s| s.busy || s.buf.len() == bytes);
+        let gone: Vec<u32> = st.slots.iter().filter(|s| !s.busy && s.len() != bytes).map(|s| s.id).collect();
+        st.slots.retain(|s| s.busy || s.len() == bytes);
         for buffer in gone {
             out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_VIDEO, stream, buffer });
         }
-        let mut index = st.slots.iter().position(|s| !s.busy && s.buf.len() == bytes);
+        let mut index = st.slots.iter().position(|s| !s.busy && s.len() == bytes);
         if index.is_none() {
             if st.slots.len() >= MAX_VIDEO_BUFFERS || VIDEO_BYTES.load(Ordering::Relaxed) + bytes > VIDEO_BUDGET {
                 // Every buffer is on screen: skip this picture; the release of one nudges the pump.
@@ -1083,6 +1194,9 @@ impl VideoState {
             drop(st);
             // A new buffer is one round trip to the browser, outside the lock.
             let Some(link) = FD_LINK.get() else { return };
+            #[cfg(target_os = "macos")]
+            let Some(id) = link.credit(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
+            #[cfg(target_os = "linux")]
             let Some((id, buf)) = link.alloc(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
             st = lock(&self.inner);
             if st.stream != stream || st.slots.len() >= MAX_VIDEO_BUFFERS || st.sent_serial == Some(serial) {
@@ -1092,16 +1206,17 @@ impl VideoState {
                 return;
             }
             VIDEO_BYTES.fetch_add(bytes, Ordering::Relaxed);
-            st.slots.push(VideoSlot { id, buf, busy: false });
+            st.slots.push(VideoSlot { id, #[cfg(target_os = "linux")] buf, #[cfg(target_os = "macos")] capacity: bytes, busy: false });
             index = Some(st.slots.len() - 1);
         }
         let Some(index) = index else { return };
         let started = std::time::Instant::now();
         let slot = &mut st.slots[index];
+        #[cfg(target_os = "linux")]
         slot.buf.as_mut_bytes()[..bytes].copy_from_slice(&pic.rgba);
         let copy = started.elapsed();
         slot.busy = true;
-        let (id, len) = (slot.id, slot.buf.len());
+        let (id, len) = (slot.id, slot.len());
         st.sent_serial = Some(serial);
         st.seq += 1;
         let seq = st.seq;
@@ -1111,6 +1226,11 @@ impl VideoState {
             eprintln!("rh_video ipc pictures={} copy_avg_us={:.0} size={}x{}", st.copies, st.copy_ns as f64 / st.copies as f64 / 1000.0, pic.width, pic.height);
         }
         drop(st);
+        #[cfg(target_os = "macos")]
+        {
+            let route = super::protocol::PixelRoute { tab, epoch, kind: BUFFER_VIDEO, stream, buffer: id };
+            if !out.send_pixels(route, &pic.rgba) { return; }
+        }
         out.send(&ToBrowser::VideoPicture { tab, epoch, stream, buffer: id, buffer_len: len as u64, width: pic.width, height: pic.height, seq });
     }
 }
@@ -1257,7 +1377,10 @@ impl Drop for RemoteAudioOutput {
 
 struct TabCtx {
     inbox: Sender<Inbox>,
+    #[cfg(target_os = "linux")]
     pool: Mutex<Pool>,
+    #[cfg(target_os = "macos")]
+    frame_credits: FrameCredits,
     busy: Arc<AtomicU64>,
     last_busy: AtomicU64,
     video: Arc<VideoState>,
@@ -1339,7 +1462,7 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), pool: Mutex::new(Pool::default()), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(target_os = "linux")] pool: Mutex::new(Pool::default()), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1412,7 +1535,10 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
             let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta: w.buf };
             out.send(&msg);
         }
+        #[cfg(target_os = "linux")]
         None => out.send(&ToBrowser::FromTab { tab, epoch, msg: FromContent::Frame(frame) }),
+        #[cfg(target_os = "macos")]
+        None => {}
     }
 }
 
@@ -1513,7 +1639,7 @@ pub fn run() -> i32 {
         }
     };
     let (tx, rx) = queue();
-    let out = Out(tx);
+    let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
     let proc = Arc::new(Proc {
         out: out.clone(),
         rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) }),
@@ -1567,7 +1693,10 @@ pub fn run() -> i32 {
             ToRenderer::ToTab { tab, epoch, msg } => proc.to_tab(tab, epoch, msg),
             ToRenderer::Release { tab, epoch, buffer } => {
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
+                    #[cfg(target_os = "linux")]
                     lock(&ctx.pool).release(buffer);
+                    #[cfg(target_os = "macos")]
+                    ctx.frame_credits.release(buffer);
                 }
             }
             ToRenderer::Granted { id, buffer } => {
@@ -1622,7 +1751,7 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
 #[cfg(test)]
 pub(super) fn connect_for_tests(channel: Arc<Channel>) -> (Arc<Net>, Arc<Rpc>) {
     let (tx, rx) = queue();
-    let out = Out(tx);
+    let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
     let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) });
     let net = Arc::new(Net::new(out));
     {

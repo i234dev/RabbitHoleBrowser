@@ -12,13 +12,17 @@
 //! device and returns credits as it consumes the data.
 
 use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::protocol::{AudioFormat, RpcReply, ToRenderer, AUDIO_QUEUE_SECS};
+#[cfg(target_os = "linux")]
 use super::shm::SharedBuffer;
+#[cfg(target_os = "macos")]
+use super::pixel_chunks::{ChunkBudget, ChunkGrant, FramePixels, VideoPixels};
 use super::wire::to_bytes;
 use crate::gui::content::{PictureSource, RemoteVideo};
 
@@ -37,11 +41,13 @@ pub(super) const MAX_VIDEO_PROCESS_BYTES: usize = 384 * 1024 * 1024;
 
 /// A mapped picture buffer; it counts against the process's video bytes
 /// until the last reference is gone.
+#[cfg(target_os = "linux")]
 struct Mapped {
     buf: SharedBuffer,
     counter: Arc<AtomicUsize>,
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Mapped {
     fn drop(&mut self) {
         self.counter.fetch_sub(self.buf.len(), Ordering::Relaxed);
@@ -49,27 +55,67 @@ impl Drop for Mapped {
 }
 
 /// The picture shown by a stream; dropping it returns the buffer.
+#[cfg(target_os = "linux")]
 struct Lease {
     mapped: Arc<Mapped>,
     release: Arc<dyn Fn() + Send + Sync>,
 }
 
+#[cfg(target_os = "linux")]
 impl PictureSource for Lease {
     fn bytes(&self) -> &[u8] {
         self.mapped.buf.as_bytes()
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Lease {
     fn drop(&mut self) {
         (self.release)();
     }
 }
 
+// Sending Release can immediately make the producer reuse the same credit.
+// Rust drops fields in declaration order: first return the storage to the
+// grant, then notify the renderer that the credit is available again.
+#[cfg(target_os = "macos")]
+pub(super) struct DisplayLease<T> {
+    image: T,
+    _release: ReturnCredit,
+}
+
+#[cfg(target_os = "macos")]
+struct ReturnCredit(Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(target_os = "macos")]
+impl Drop for ReturnCredit {
+    fn drop(&mut self) { (self.0)(); }
+}
+
+#[cfg(target_os = "macos")]
+impl<T> DisplayLease<T> {
+    pub fn new(image: T, release: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self { image, _release: ReturnCredit(release) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::gui::content::PixelSource for DisplayLease<FramePixels> {
+    fn pixels(&self) -> &[u32] { self.image.as_slice() }
+}
+
+#[cfg(target_os = "macos")]
+impl PictureSource for DisplayLease<VideoPixels> {
+    fn bytes(&self) -> &[u8] { self.image.as_slice() }
+}
+
 /// One video stream of a tab.
 pub(super) struct VideoRx {
     pub remote: Arc<RemoteVideo>,
+    #[cfg(target_os = "linux")]
     buffers: Mutex<Vec<(u32, Arc<Mapped>)>>,
+    #[cfg(target_os = "macos")]
+    buffers: Mutex<Vec<(u32, ChunkGrant<u8>)>>,
     /// Pictures received (diagnostics and tests).
     received: AtomicUsize,
 }
@@ -91,6 +137,14 @@ impl VideoStreams {
         if let Some(rx) = rx {
             lock(&rx.buffers).retain(|(id, _)| *id != buffer);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn push_chunk(&self, stream: u32, buffer: u32, total: usize, offset: usize, data: &[u8]) -> bool {
+        let streams = lock(&self.0);
+        let Some((_, rx)) = streams.iter().find(|(id, _)| *id == stream) else { return false };
+        let mut buffers = lock(&rx.buffers);
+        buffers.iter_mut().find(|(id, _)| *id == buffer).is_some_and(|(_, grant)| grant.push(total, offset, data))
     }
 
     pub fn get_or_create(&self, stream: u32) -> Arc<VideoRx> {
@@ -115,6 +169,7 @@ impl VideoRx {
     /// `process_bytes`) and return its id and the descriptor for the renderer.
     /// Err: a protocol violation (a size no picture has, or more buffers than
     /// a renderer uses). Ok(None): refused, the process holds too much.
+    #[cfg(target_os = "linux")]
     pub fn grant(&self, process_bytes: &Arc<AtomicUsize>, len: usize) -> Result<Option<(u32, OwnedFd)>, ()> {
         if len == 0 || len % 4 != 0 || len > super::codec::MAX_VIDEO_BYTES {
             return Err(());
@@ -134,9 +189,34 @@ impl VideoRx {
         Ok(Some((id, fd)))
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn grant_credit(&self, budget: &ChunkBudget, len: usize) -> Result<Option<u32>, ()> {
+        if len == 0 || len % 4 != 0 || len > super::codec::MAX_VIDEO_BYTES { return Err(()); }
+        let mut buffers = lock(&self.buffers);
+        if buffers.len() >= MAX_VIDEO_MAPPED { return Err(()); }
+        let Some(grant) = ChunkGrant::new(budget, len) else { return Ok(None) };
+        let id = NEXT_VIDEO_BUFFER.fetch_add(1, Ordering::Relaxed).max(1);
+        buffers.push((id, grant));
+        Ok(Some(id))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn receive(&self, buffer: u32, len: usize, size: (u32, u32), release: Arc<dyn Fn() + Send + Sync>) -> Result<bool, ()> {
+        let bytes = (size.0 as usize).checked_mul(size.1 as usize).and_then(|n| n.checked_mul(4)).ok_or(())?;
+        if len != bytes { return Err(()); }
+        let mut buffers = lock(&self.buffers);
+        let (_, grant) = buffers.iter_mut().find(|(id, _)| *id == buffer).ok_or(())?;
+        let image = grant.finish(len).ok_or(())?;
+        drop(buffers);
+        let picture = Arc::new(DisplayLease::new(image, release));
+        self.received.fetch_add(1, Ordering::Relaxed);
+        Ok(self.remote.set(picture, size))
+    }
+
     /// A picture arrived in `buffer` (`len` bytes announced). Err: a protocol
     /// violation (a buffer this stream was not granted, or a length beyond it).
     /// Ok(true): the UI must redraw.
+    #[cfg(target_os = "linux")]
     pub fn receive(&self, buffer: u32, len: usize, size: (u32, u32), release: Arc<dyn Fn() + Send + Sync>) -> Result<bool, ()> {
         let mapped = {
             let buffers = lock(&self.buffers);

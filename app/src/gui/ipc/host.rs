@@ -40,12 +40,19 @@ use rabbithole_engine::script::WindowHost;
 use rabbithole_engine::{FileStorageBroker, Loader, LocalStorage, StorageBroker};
 
 use super::child::{describe_exit, renderer_command, spawn_with_channel};
-use super::codec::{decode_frame_with, video_size_ok, VideoInfo, MAX_VIDEO_BYTES};
+use super::codec::{video_size_ok, VideoInfo, MAX_VIDEO_BYTES};
+#[cfg(target_os = "linux")]
+use super::codec::decode_frame_with;
+#[cfg(target_os = "macos")]
+use super::codec::decode_chunked_frame as decode_frame_with;
+#[cfg(target_os = "macos")]
+use super::pixel_chunks::{ChunkBudget, ChunkGrant};
 use super::media::{open_audio, AudioStream, VideoStreams};
 use super::policy::{self, Scope};
 use super::sites;
 use super::fonts;
 use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, BUFFER_FRAME, BUFFER_VIDEO, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK, NET_WINDOW};
+#[cfg(any(target_os = "linux", test))]
 use super::shm::SharedBuffer;
 use super::transport::{Channel, Message};
 use super::wire::{from_bytes, to_bytes, Decode, Reader, WireError};
@@ -219,17 +226,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A mapped frame buffer: the pixels of frames built on it, returned to the
 /// renderer when the last of them is dropped.
+#[cfg(target_os = "linux")]
 struct Lease {
     buf: Arc<SharedBuffer>,
     release: Box<dyn Fn() + Send + Sync>,
 }
 
+#[cfg(target_os = "linux")]
 impl PixelSource for Lease {
     fn pixels(&self) -> &[u32] {
         self.buf.as_slice_u32()
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Lease {
     fn drop(&mut self) {
         (self.release)();
@@ -246,7 +256,10 @@ struct TabEntry {
     busy: Arc<AtomicU64>,
     /// Frame buffers the browser created for this tab (read-only mappings),
     /// by id, until the renderer frees them.
+    #[cfg(target_os = "linux")]
     buffers: Mutex<Vec<(u32, Arc<SharedBuffer>)>>,
+    #[cfg(target_os = "macos")]
+    buffers: Mutex<Vec<(u32, ChunkGrant<u32>)>>,
     /// The video streams the renderer sends pictures for.
     videos: VideoStreams,
     /// A `Crashed` message was already delivered for this tab.
@@ -337,7 +350,12 @@ struct Process {
     /// empty list: it runs without a sandbox).
     sandbox: Mutex<Option<Vec<String>>>,
     /// Bytes of mapped video pictures (see `media::MAX_VIDEO_PROCESS_BYTES`).
+    #[cfg(target_os = "linux")]
     video_bytes: Arc<AtomicUsize>,
+    #[cfg(target_os = "macos")]
+    frame_bytes: ChunkBudget,
+    #[cfg(target_os = "macos")]
+    video_bytes: ChunkBudget,
     /// The audio output opened for this renderer, if any.
     audio: Mutex<Option<Arc<AudioStream>>>,
     /// What a test build's renderer self-check reported.
@@ -748,7 +766,12 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         net_tabs: Mutex::new(HashMap::new()),
         orb_media: Mutex::new(HashSet::new()),
         sandbox: Mutex::new(None),
+        #[cfg(target_os = "linux")]
         video_bytes: Arc::new(AtomicUsize::new(0)),
+        #[cfg(target_os = "macos")]
+        frame_bytes: ChunkBudget::new(MAX_FRAME_PROCESS_BYTES),
+        #[cfg(target_os = "macos")]
+        video_bytes: ChunkBudget::new(super::media::MAX_VIDEO_PROCESS_BYTES),
         audio: Mutex::new(None),
         #[cfg(test)]
         reports: Mutex::new(Vec::new()),
@@ -933,6 +956,22 @@ fn reap(process: &Process) -> Option<std::process::ExitStatus> {
 
 /// Handles one message; false on a protocol violation.
 fn handle_message(process: &Arc<Process>, message: Message) -> bool {
+    #[cfg(target_os = "macos")]
+    if message.kind == super::protocol::KIND_PIXEL_CHUNK {
+        if !message.fds.is_empty() { return false; }
+        let Ok(chunk) = super::protocol::PixelChunk::from_payload(&message.payload) else { return false };
+        let route = chunk.route;
+        let Some(entry) = process.entry(route.tab, route.epoch) else { return true };
+        let total = chunk.total as usize;
+        let offset = chunk.offset as usize;
+        return match route.kind {
+            BUFFER_FRAME if route.stream == 0 => lock(&entry.buffers).iter_mut()
+                .find(|(id, _)| *id == route.buffer)
+                .is_some_and(|(_, grant)| grant.push(total, offset, chunk.data)),
+            BUFFER_VIDEO => entry.videos.push_chunk(route.stream, route.buffer, total, offset, chunk.data),
+            _ => false,
+        };
+    }
     if message.kind != KIND_TO_BROWSER {
         return false;
     }
@@ -972,23 +1011,31 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             let Ok(len) = usize::try_from(buffer_len) else { return false };
             // Only a buffer the browser granted to this very tab: another
             // tab's id, a freed one and an invented one are all violations.
-            let mapped = match lock(&entry.buffers).iter().find(|(id, _)| *id == buffer) {
-                Some((_, buf)) => buf.clone(),
-                None => return false,
-            };
-            if len > mapped.len() {
-                return false;
-            }
             let out = process.out.clone();
-            let lease = Arc::new(Lease {
-                buf: mapped,
-                release: Box::new(move || {
-                    let _ = out.send(Some(to_bytes(&ToRenderer::Release { tab, epoch, buffer })));
-                }),
-            });
+            let release = move || {
+                let _ = out.send(Some(to_bytes(&ToRenderer::Release { tab, epoch, buffer })));
+            };
+            #[cfg(target_os = "linux")]
+            let lease = {
+                let mapped = match lock(&entry.buffers).iter().find(|(id, _)| *id == buffer) {
+                    Some((_, buf)) => buf.clone(),
+                    None => return false,
+                };
+                if len > mapped.len() { return false; }
+                Arc::new(Lease { buf: mapped, release: Box::new(release) })
+            };
+            #[cfg(target_os = "macos")]
+            let lease = {
+                let mut slots = lock(&entry.buffers);
+                let Some((_, grant)) = slots.iter_mut().find(|(id, _)| *id == buffer) else { return false };
+                let Some(image) = grant.finish(len) else { return false };
+                Arc::new(super::media::DisplayLease::new(image, Arc::new(release)))
+            };
             let mut reader = Reader::new(&meta);
             let frame = decode_frame_with(&mut reader, |width, height| {
                 let pixels = (width as usize).checked_mul(height as usize)?;
+                #[cfg(target_os = "macos")]
+                if pixels.checked_mul(4)? != len { return None; }
                 Some(Arc::new(Pixels { width, height, data: PixelData::shared(lease.clone(), pixels) }))
             });
             // After the frame: whether it shows a video, and where.
@@ -1183,6 +1230,7 @@ fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<std::os::fd:
 /// protocol violation (bad kind or size, more buffers than the renderer's
 /// pools hold); an exhausted byte quota or a vanished tab is a refusal (the
 /// renderer paints inline).
+#[cfg(target_os = "linux")]
 fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> bool {
     let Some(entry) = process.entry(tab, epoch) else {
         send_granted(process, id, 0, None);
@@ -1229,6 +1277,36 @@ fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8,
         },
         _ => false,
     }
+}
+
+/// A macOS credit names browser-owned storage. Image grants carry no
+/// descriptor; font descriptors still use the separate FontOpen response.
+#[cfg(target_os = "macos")]
+fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> bool {
+    let buffer = if let Some(entry) = process.entry(tab, epoch) {
+        match kind {
+            BUFFER_FRAME if stream == 0 => {
+                if len == 0 || len % 4 != 0 || len > MAX_FRAME_BUFFER { return false; }
+                let mut slots = lock(&entry.buffers);
+                if slots.len() >= MAX_MAPPED { return false; }
+                ChunkGrant::new(&process.frame_bytes, len).map(|grant| {
+                    let buffer = next_buffer_id();
+                    slots.push((buffer, grant));
+                    buffer
+                })
+            }
+            BUFFER_VIDEO => match entry.videos.get_or_create(stream).grant_credit(&process.video_bytes, len) {
+                Ok(buffer) => buffer,
+                Err(()) => return false,
+            },
+            _ => return false,
+        }
+    } else {
+        None
+    };
+    let reply = to_bytes(&ToRenderer::Granted { id, buffer: buffer.unwrap_or(0) });
+    let _ = process.channel.send(KIND_TO_RENDERER, &reply, &[]);
+    true
 }
 
 /// Is every number of the frame usable? (The renderer is not trusted.)
@@ -2475,7 +2553,12 @@ pub(crate) mod tests {
             net_tabs: Mutex::new(HashMap::new()),
             orb_media: Mutex::new(HashSet::new()),
             sandbox: Mutex::new(None),
+            #[cfg(target_os = "linux")]
             video_bytes: Arc::new(AtomicUsize::new(0)),
+            #[cfg(target_os = "macos")]
+            frame_bytes: ChunkBudget::new(MAX_FRAME_PROCESS_BYTES),
+            #[cfg(target_os = "macos")]
+            video_bytes: ChunkBudget::new(super::media::MAX_VIDEO_PROCESS_BYTES),
             audio: Mutex::new(None),
             #[cfg(test)]
             reports: Mutex::new(Vec::new()),
