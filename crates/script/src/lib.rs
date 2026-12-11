@@ -29,7 +29,7 @@ mod host;
 mod indexed_db;
 pub use indexed_db::IndexedDbRegistry;
 mod storage_broker;
-pub use storage_broker::StorageBroker;
+pub use storage_broker::{IdbChange, IdbChangeReply, StorageBroker};
 mod misc;
 mod modules;
 mod live;

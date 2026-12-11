@@ -63,7 +63,7 @@ pub use rabbithole_script::js::realm::LIVE_REALMS;
 /// Freeing the JS heaps of replaced pages in slices (see `rabbithole_js::heap`).
 pub use rabbithole_script::js::heap::{defer_teardown, take_teardown_stats, teardown_finish, teardown_pending, teardown_step, TeardownStats};
 pub use images::{choose_candidate, eval_sizes, media_matches, parse_srcset, select_image, ImageChoice, ImageInfo, SrcCandidate};
-pub use rabbithole_script::StorageBroker;
+pub use rabbithole_script::{IdbChange, IdbChangeReply, StorageBroker};
 pub use storage_broker::FileStorageBroker;
 pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState};
 

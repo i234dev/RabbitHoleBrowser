@@ -12,6 +12,23 @@
 
 use std::io;
 
+/// A conditional operation on one database in the browser's live registry.
+#[derive(Clone, Debug)]
+pub enum IdbChange {
+    Check,
+    Replace(Vec<u8>),
+    Stores(Vec<(String, String)>),
+    Delete,
+}
+
+/// Revisions are scoped to a live broker. Zero denotes an absent database.
+/// A generation changes on a schema replacement, deletion or recreation.
+#[derive(Debug)]
+pub enum IdbChangeReply {
+    Applied { generation: u64, revision: u64 },
+    Stale { generation: u64, revision: u64, snapshot: Vec<u8> },
+}
+
 pub trait StorageBroker: Send + Sync {
     /// All `localStorage` entries of `origin`.
     fn local_load(&self, origin: &str) -> Vec<(String, String)>;
@@ -26,6 +43,12 @@ pub trait StorageBroker: Send + Sync {
     /// Persist one database snapshot. The broker validates the bytes and that
     /// they belong to `(origin, name)`.
     fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> io::Result<()>;
+    /// Legacy brokers receive complete snapshots. A broker opting in must
+    /// compare the revision and persist the change under the same lock.
+    fn supports_idb_changes(&self) -> bool { false }
+    fn idb_change(&self, _origin: &str, _name: &str, _revision: u64, _change: IdbChange) -> io::Result<IdbChangeReply> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
     /// Delete one database.
     fn idb_delete(&self, origin: &str, name: &str) -> io::Result<()>;
 }
