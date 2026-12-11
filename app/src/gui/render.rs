@@ -10,6 +10,9 @@ use super::omnibox::{security_of, Security, SuggestionKind};
 use super::scrollstats::{self, C as Stat};
 use super::{App, UiFocus};
 
+/// Largest window edge (px) the UI paints; larger values are error codes of a destroyed window.
+const MAX_SURFACE_EDGE: u32 = 32768;
+
 impl App {
     /// Paint everything and present the frame. The page is the last frame
     /// from the tab's content thread, shifted to the current scroll.
@@ -28,6 +31,13 @@ impl App {
         let full = size;
         let (Some(nw), Some(nh)) = (NonZeroU32::new(full.width), NonZeroU32::new(full.height)) else { return };
         if w == 0 || h == 0 || self.hidden {
+            return;
+        }
+        // A native window that is gone reports a negative error code as its
+        // size (-19 as u32 on Android right after the screen came back):
+        // the software surface refuses to resize to it, the GPU path must
+        // not paint canvases of that size either.
+        if full.width > MAX_SURFACE_EDGE || full.height > MAX_SURFACE_EDGE || w > MAX_SURFACE_EDGE || h > MAX_SURFACE_EDGE {
             return;
         }
         if self.gpu.is_some() {

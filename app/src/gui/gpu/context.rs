@@ -5,7 +5,7 @@
 use std::num::NonZeroU32;
 
 use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
-use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentContext, NotCurrentGlContext, PossiblyCurrentContext, Version};
+use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentContext, NotCurrentGlContext, PossiblyCurrentContext, PossiblyCurrentGlContext, Version};
 use glutin::display::{Display, DisplayApiPreference, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -59,18 +59,32 @@ fn load(display: &Display) -> glow::Context {
 
 struct WindowGl {
     context: PossiblyCurrentContext,
-    surface: Surface<WindowSurface>,
+    /// None once released.
+    surface: Option<Surface<WindowSurface>>,
 }
 
 impl SurfaceOps for WindowGl {
     fn resize(&mut self, width: u32, height: u32) {
-        if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
-            self.surface.resize(&self.context, w, h);
+        if let (Some(w), Some(h), Some(s)) = (NonZeroU32::new(width), NonZeroU32::new(height), &self.surface) {
+            s.resize(&self.context, w, h);
         }
     }
 
     fn swap(&mut self) -> Result<(), String> {
-        self.surface.swap_buffers(&self.context).map_err(err)
+        let s = self.surface.as_ref().ok_or("no surface")?;
+        s.swap_buffers(&self.context).map_err(err)
+    }
+
+    fn make_current(&mut self) -> Result<(), String> {
+        let s = self.surface.as_ref().ok_or("no surface")?;
+        self.context.make_current(s).map_err(err)
+    }
+
+    fn release(&mut self) {
+        // The context is destroyed (by its drop) only once it is no longer
+        // current, and the EGL surface before the native window goes.
+        let _ = self.context.make_not_current_in_place();
+        self.surface = None;
     }
 }
 
@@ -90,7 +104,7 @@ pub fn create_for_window(window: &Window, size: (u32, u32)) -> Result<GlBackend,
         eprintln!("rh_gpu could not enable vsync: {e}");
     }
     let gl = load(&display);
-    GlBackend::new(gl, Box::new(WindowGl { context, surface }), None)
+    GlBackend::new(gl, Box::new(WindowGl { context, surface: Some(surface) }), None)
 }
 
 fn headless_display() -> RawDisplayHandle {

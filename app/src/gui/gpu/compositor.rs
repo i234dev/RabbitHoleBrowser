@@ -149,8 +149,21 @@ impl<B: Backend> Compositor<B> {
             }
             b.set_scissor(None);
         }
-        self.backend.present()?;
+        if let Err(e) = self.backend.present() {
+            // The textures may be gone with the context.
+            self.invalidate();
+            return Err(e);
+        }
         Ok(timing)
+    }
+
+    /// Forget every cached texture without deleting it (the context that
+    /// owned them is lost): the next frame uploads everything again.
+    pub fn invalidate(&mut self) {
+        self.tileset = None;
+        self.layers.clear();
+        self.chrome = None;
+        self.soft = None;
     }
 
     fn upload_chrome(&mut self, pixels: &[u32], size: (u32, u32)) -> Result<(), String> {
