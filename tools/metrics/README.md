@@ -52,7 +52,9 @@ measured on 2026-11-21 on source `0935148c`, with the corrected multiple-referen
 rule; the [0.1.43 run](../../docs/benchmarks/wpt-css-2026-11-21-v0.1.43.md), the [0.1.42 run](../../docs/benchmarks/wpt-css-2026-11-21-v0.1.42.md), the [0.1.41 run](../../docs/benchmarks/wpt-css-2026-11-21-v0.1.41.md), the [0.1.40 run](../../docs/benchmarks/wpt-css-2026-11-21-v0.1.40.md), the [0.1.39 run](../../docs/benchmarks/wpt-css-2026-11-20-v0.1.39.md), the [0.1.38 run](../../docs/benchmarks/wpt-css-2026-11-20-v0.1.38.md), the [0.1.37 run](../../docs/benchmarks/wpt-css-2026-11-19-v0.1.37.md), the [0.1.36 run](../../docs/benchmarks/wpt-css-2026-11-19-v0.1.36.md) on `89d437d` and the earlier runs on `1cf6c03` ([0.1.35](../../docs/benchmarks/wpt-css-2026-11-19.md)) and
 `68a3dd7` ([18 November](../../docs/benchmarks/wpt-css-2026-11-18.md)) stay as measured.
 The full WPT total uses the [0.2.56 browser-manifest run](../../docs/benchmarks/wpt-2026-11-29-v0.2.56.md)
-on source `51dc6a1c`. The later Trusted Types follow-up has its own recorded scope.
+on source `51dc6a1c`. The later Trusted Types follow-up has its own recorded scope. The additional
+Mac WPT row uses the [0.2.66 candidate measurement](../../docs/benchmarks/wpt-2026-12-11-v0.2.66.md)
+of `4e9a3f86` against `b926a44f`.
 
 Historical records remain unchanged: [test262 on cc90](../../docs/benchmarks/test262-2026-11-14.json),
 [Speedometer on 0.1.11](../../docs/benchmarks/speedometer-2026-11-14-v0.1.11.md),

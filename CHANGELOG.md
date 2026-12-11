@@ -32,8 +32,9 @@ a swipe, slow rendering and occasional blank areas on Reddit feeds, and the
 appearance of the pseudo-elements of checkboxes and radio inputs with
 `appearance: none`.
 
-Document stylesheet insertion can restyle only matching elements. On a
-12,022-node synthetic feed in three paired runs on the Dell WSL2 host,
+Inserting a document stylesheet can limit restyling to elements that could
+match the new selectors. On a 12,022-node synthetic feed in three paired
+runs on the Dell WSL2 host,
 inserting a sheet with no matches went from 129.6 to 11.7 ms. Editing an
 existing sheet took 129.2 and 130.8 ms. [Measurement and conditions](docs/benchmarks/document-sheet-insertion-2026-12-11.md)
 
@@ -44,6 +45,14 @@ and more incomplete frames during fast forward scrolling.
 Speedometer 3.1 on a MacBook Air M5 on 11 December measured candidate
 `4e9a3f86` against `b926a44f` at a median pair ratio of 0.9940
 (20 pairs, range 0.9883–1.0023). [Measurement and conditions](docs/benchmarks/speedometer-2026-12-11-v0.2.66.md)
+
+The full macOS WPT testharness run on 11 December covered 38,242 pages per
+revision. Candidate `4e9a3f86` passed 2,049,900 of 2,167,720 counted cases
+and `b926a44f` passed 2,049,859 of 2,167,726. [WPT run and fullscreen follow-up](docs/benchmarks/wpt-2026-12-11-v0.2.66.md)
+
+Directed Mac reruns found a service-worker performance-timing timeout
+and an intermittent media track cloning failure. Four historical
+fullscreen checks fail because the video element exposes WebKit aliases.
 
 ## 0.2.65
 

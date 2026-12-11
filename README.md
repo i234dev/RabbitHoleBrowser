@@ -156,6 +156,7 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 |---|---|---|---|
 | test262 | 99.99 % (46,060 / 46,064 run) | 2026-11-30, 0.2.57 candidate `5ab2d9b4` | Corpus `2e58f87`, profile ci, 8 workers, interpreter and forced JIT. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WPT testharness | 94.6 % of subtests (2,049,634 / 2,167,309; 38,242 pages) | 2026-12-06, 0.2.64 candidate `16687e91` | WPT `831baf28`, native manifest, wptserve-only variants excluded, i7-12700H under WSL2. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-2026-12-06-v0.2.64.md). 0.2.65 against 0.2.64 on a MacBook Air M5 (macOS, 10 December): 2,049,734 vs 2,049,740 subtests, losses explained. [Record](docs/benchmarks/wpt-2026-12-10-v0.2.65.md) |
+| WPT testharness on macOS | 94.6% (2,049,900 / 2,167,720 counted cases); base 2,049,859 / 2,167,726 | 2026-12-11, `4e9a3f86` vs `b926a44f` | WPT `831baf28`, 38,242 pages per revision, MacBook Air M5, profile ci, four workers per run, 5 s timeout and 15 s for long tests. [Record](docs/benchmarks/wpt-2026-12-11-v0.2.66.md) |
 | WPT CSS reftests | 87.0 % (17,066 / 19,627) | 2026-11-30, `5ab2d9b4` | WPT `831baf28`, 8 workers, automatic mouse actions. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-11-30, `5ab2d9b4` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebGL Khronos conformance | `conformance` 80,708 / 80,881 subtests; `conformance2` 256,925 / 257,004; 1,696 of 1,891 pages without failures, 97 pages not finishing in 30 s | 2026-12-03, 0.2.61 `83d3dfa1` | KhronosGroup/WebGL `39443210`, deqp excluded, MacBook Air M5. Subtest counts are not conformance; Three.js compatibility is not established. [Record](docs/webgl.md#conformance-record) |
@@ -190,6 +191,9 @@ committed records.
 - On Android, a swipe can leave YouTube Shorts on the same video. Long
   YouTube videos can stop when the player requires attestation. Some Reddit
   feeds scroll slowly or show blank areas.
+- One service-worker performance-timing test times out in the 0.2.66
+  candidate, and a media track loading test can fail intermittently.
+  [WPT record](docs/benchmarks/wpt-2026-12-11-v0.2.66.md)
 - Complex sign-in flows (for example Google Account) have layout and
   interaction gaps.
 - WebRTC: data channels only, with no camera, microphone or media tracks.
