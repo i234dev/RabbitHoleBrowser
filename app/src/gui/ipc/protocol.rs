@@ -18,6 +18,7 @@ use crate::gui::content::{ContentSettings, FromContent, ToContent, ViewSize};
 /// Maximum snapshot in a stale-state reply. The encoded envelope adds the
 /// ToRenderer tag, call ID, RpcReply and Result tags, IdbChangeReply tag,
 /// generation, revision and byte vector length. Its size is tested below.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const IDB_SNAPSHOT_REPLY_LIMIT: usize = super::transport::MAX_PAYLOAD - (4 + 8 + 4 + 4 + 4 + 8 + 8 + 8);
 
 /// Channel kind byte of [`ToRenderer`] messages.
@@ -821,10 +822,21 @@ mod tests {
         let receipt = to_bytes(&ToRenderer::Reply { id: 1, payload: RpcReply::IdbChange(Ok(
             IdbChangeReply::Applied { generation: 1, revision: 2 },
         )) }).len();
-        let stale_overhead = to_bytes(&ToRenderer::Reply { id: 1, payload: RpcReply::IdbChange(Ok(
-            IdbChangeReply::Stale { generation: 1, revision: 2, snapshot: Vec::new() },
-        )) }).len();
-        assert_eq!(IDB_SNAPSHOT_REPLY_LIMIT + stale_overhead, super::super::transport::MAX_PAYLOAD);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let stale_overhead = to_bytes(&ToRenderer::Reply {
+                id: 1,
+                payload: RpcReply::IdbChange(Ok(IdbChangeReply::Stale {
+                    generation: 1,
+                    revision: 2,
+                    snapshot: Vec::new(),
+                })),
+            }).len();
+            assert_eq!(
+                IDB_SNAPSHOT_REPLY_LIMIT + stale_overhead,
+                super::super::transport::MAX_PAYLOAD,
+            );
+        }
         assert!(edit < 1_200 && check < 128 && receipt < 64);
         eprintln!("idb wire envelope bytes: whole={whole} edit={edit} check={check} receipt={receipt}");
     }
