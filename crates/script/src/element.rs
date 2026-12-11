@@ -4829,7 +4829,7 @@ pub(crate) fn fullscreen_elements(realm: &mut Realm, _: Value, args: &[Value]) -
     Ok(realm.new_array_value(values))
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Screen orientation the page asked for while it is fullscreen
     /// (`screen.orientation.lock`), as the API's keyword; read by the
     /// embedder (Android turns it into the activity's orientation).

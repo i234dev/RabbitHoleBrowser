@@ -1301,7 +1301,7 @@ pub fn paint_items_region(items: &[DisplayItem], canvas: &mut Canvas, fonts: &Fo
     canvas.pop_clip();
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static ITEM_PROFILE: std::cell::RefCell<Option<ItemProfile>> = const { std::cell::RefCell::new(None) };
 }
 
