@@ -136,7 +136,7 @@ RH-AGENT-001 runs per arm before publishing performance claims.
 **Status:** in progress for 0.2.65.
 
 **Exit criteria:** daily browsing of the smoke sites on both Android test
-phones without crashes or memory kills.
+phones without crashes or memory kills; ad blocking on by default.
 
 ### Smoke sites and builds
 
@@ -158,7 +158,7 @@ coverage alongside compatibility work.
 - Android app and mobile UI, checked on two real phones.
 - Memory reduction: allocator page decommit and discarding of background tabs.
 - Crash reports.
-- [Ad and tracker blocking](adblock.md) is available in Settings and off by default.
+- Ad blocking: planned for this phase, not implemented yet.
 
 Next: finish these items, then run the smoke list on both phones and record the
 result with its date and revision.

@@ -2043,6 +2043,7 @@ pub(crate) mod tests {
             seq: 1,
             video: Vec::new(),
             layers: Vec::new(),
+            layer_props: Vec::new(),
             raster_timing: None,
             canvas: Arc::new(Pixels::default()),
             origin: (0.0, 0.0),

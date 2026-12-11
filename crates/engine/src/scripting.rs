@@ -100,63 +100,6 @@ pub struct ScriptState {
     scrollend_event_pending: bool,
     /// A style update found that this focused element no longer renders.
     pub(crate) focus_fixup_pending: Option<NodeId>,
-    /// Tracks long scheduled script work in this frame.
-    hog: FrameHog,
-}
-
-/// A tick of a frame at least this long counts as hogging the content
-/// thread (a watchdog stop always does).
-const HOG_TICK: std::time::Duration = std::time::Duration::from_millis(250);
-/// Strikes are forgotten after this long without a new one.
-const HOG_FORGET: std::time::Duration = std::time::Duration::from_secs(30);
-/// At most this long between two ticks of a frame that hogged.
-const HOG_MAX_DEFER_MS: f64 = 3000.0;
-
-/// Throttling state for a frame whose scheduled script work runs long.
-/// After a strike the frame's tasks run with a
-/// smaller watchdog budget (1 s after one strike, 250 ms after two or more)
-/// and its next tick waits four times as long as the hog took (at most 3 s),
-/// so the content thread keeps painting and answering input.
-#[derive(Default)]
-struct FrameHog {
-    strikes: u32,
-    last: Option<std::time::Instant>,
-    /// Engine clock (ms) before which the frame's tick does not run again.
-    defer_until: f64,
-}
-
-impl FrameHog {
-    fn strikes(&self) -> u32 {
-        match self.last {
-            Some(t) if t.elapsed() < HOG_FORGET => self.strikes,
-            _ => 0,
-        }
-    }
-
-    /// Watchdog budget for the frame's tasks, when it is not the default.
-    fn task_budget(&self) -> Option<std::time::Duration> {
-        match self.strikes() {
-            0 => None,
-            1 => Some(std::time::Duration::from_secs(1)),
-            _ => Some(std::time::Duration::from_millis(250)),
-        }
-    }
-
-    /// A tick of the frame took `spent` (`aborted`: the watchdog stopped a
-    /// task in it) and ended at `now_ms` on the engine clock.
-    fn record(&mut self, spent: std::time::Duration, aborted: bool, now_ms: f64) {
-        if spent < HOG_TICK && !aborted {
-            return;
-        }
-        self.strikes = (self.strikes() + 1).min(8);
-        self.last = Some(std::time::Instant::now());
-        self.defer_until = now_ms + (spent.as_secs_f64() * 4000.0).min(HOG_MAX_DEFER_MS);
-    }
-
-    /// The frame's tick must wait until this engine time (ms), if it hogged.
-    fn deferred_until(&self) -> Option<f64> {
-        (self.strikes() > 0).then_some(self.defer_until)
-    }
 }
 
 impl ScriptState {
@@ -2316,22 +2259,10 @@ impl Engine {
     }
 
     fn tick_scripts(&self, page: &mut Page) -> ScriptOutcome {
-        let started = std::time::Instant::now();
-        let now = started.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
-        if page.script.hog.deferred_until().is_some_and(|until| now < until) {
-            return ScriptOutcome::default();
-        }
         let Some(mut host) = page.script.host.take() else {
             return ScriptOutcome::default();
         };
-        let is_frame = page.frame_depth > 0;
-        let aborts = if is_frame { host.watchdog_abort_count() } else { 0 };
-        let saved_budget = page.script.hog.task_budget().and_then(|budget| {
-            let realm = host.realm();
-            let previous = realm.task_budget?;
-            realm.set_task_budget(Some(previous.min(budget)));
-            Some(previous)
-        });
+        let now = self.start.elapsed().as_secs_f64() * 1000.0;
         {
             let mut env = EngineEnv { engine: self, page };
             // run_timers gives every callback its own watchdog budget and
@@ -2347,15 +2278,6 @@ impl Engine {
                 host.run_jobs(&mut env);
             }
             host.realm().set_deadline(None);
-        }
-        if let Some(previous) = saved_budget {
-            host.realm().set_task_budget(Some(previous));
-        }
-        if is_frame {
-            let finished = std::time::Instant::now();
-            let aborted = host.watchdog_abort_count() > aborts;
-            let now_ms = finished.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
-            page.script.hog.record(finished.saturating_duration_since(started), aborted, now_ms);
         }
         page.script.host = Some(host);
         self.settle(page, false)
@@ -2786,9 +2708,7 @@ impl Page {
 
     /// Earliest time (engine ms) a timer or animation frame is due.
     pub fn next_script_due(&self) -> Option<f64> {
-        let scripts = self.script.host.as_ref().and_then(|h| h.next_due()).map(|due| {
-            self.script.hog.deferred_until().map_or(due, |until| due.max(until))
-        });
+        let scripts = self.script.host.as_ref().and_then(|h| h.next_due());
         let mut due = match (scripts, self.image_due()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

@@ -476,6 +476,27 @@ impl VideoPlane {
         None
     }
 
+    /// Do both planes composite the same pixels (equal geometry and the
+    /// same or equal captured page pixels and foreground)?
+    pub fn same_as(&self, other: &VideoPlane) -> bool {
+        use std::sync::Arc;
+        self.dest == other.dest && self.src == other.src && self.clip == other.clip && self.pixelated == other.pixelated
+            && self.device_clip == other.device_clip && self.raster_offset_y == other.raster_offset_y
+            && (Arc::ptr_eq(&self.edges, &other.edges) || self.edges == other.edges)
+            && (Arc::ptr_eq(&self.clipped, &other.clipped) || self.clipped == other.clipped)
+            && (Arc::ptr_eq(&self.backdrops, &other.backdrops) || self.backdrops == other.backdrops)
+            && match (&self.foreground, &other.foreground) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+            && match (&self.group, &other.group) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
     /// The `filter` of a group that contains the video, if any.
     pub fn group_filter(&self) -> Option<&VideoGroupFilter> { self.group.as_deref() }
 
@@ -529,10 +550,30 @@ impl VideoPlane {
     /// the background before blending fractional edges of the new picture.
     pub fn composite(&self, canvas: &mut Canvas, pixels: &[u8], size: (u32, u32),
         area: Rect, scroll: (f32, f32), scale: f32) -> bool {
+        self.composite_shifted(canvas, pixels, size, area, scroll, scale, (0.0, 0.0))
+    }
+
+    /// The device rectangle [`VideoPlane::composite`] draws into for `area`
+    /// (the visible part of the video), before any shift.
+    pub fn visible_rect(&self, area: Rect) -> Rect {
+        self.device_clip.translate(area.x, area.y).intersect(&area)
+    }
+
+    /// [`VideoPlane::composite`] with everything moved by `shift` device px
+    /// after the geometry is computed in `area`'s coordinates. Compositing
+    /// into a scratch canvas whose top-left is `visible_rect(area)` takes
+    /// `shift = (-visible.x, -visible.y)` and draws the same pixels the
+    /// window canvas gets (whole-pixel shifts keep the positions exact).
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_shifted(&self, canvas: &mut Canvas, pixels: &[u8], size: (u32, u32),
+        area: Rect, scroll: (f32, f32), scale: f32, shift: (f32, f32)) -> bool {
         let dest = Rect::new(area.x + (self.dest.x - scroll.0) * scale,
-            area.y + (self.dest.y - (scroll.1 + self.raster_offset_y)) * scale, self.dest.w * scale, self.dest.h * scale);
+            area.y + (self.dest.y - (scroll.1 + self.raster_offset_y)) * scale, self.dest.w * scale, self.dest.h * scale)
+            .translate(shift.0, shift.1);
         let clip = self.device_clip.translate(area.x, area.y);
-        let visible = clip.intersect(&area);
+        let visible = clip.intersect(&area).translate(shift.0, shift.1);
+        let clip = clip.translate(shift.0, shift.1);
+        let area = area.translate(shift.0, shift.1);
         let drawn = canvas.composite_video_with_background(pixels, size, self.src, dest, visible,
             self.pixelated, |canvas| {
                 let v = visible.intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
@@ -700,6 +741,29 @@ impl RasterForeground {
                 *out = (channel(16) << 16) | (channel(8) << 8) | channel(0);
             }
         }
+    }
+}
+
+/// Compositor properties of a [`PageLayer`]: an affine transform
+/// (`[a, b, c, d, e, f]`, device px, mapping the layer's own pixel
+/// coordinates to the same space, applied after its motion offset) and an
+/// opacity. Only the GPU compositor applies them; a content thread sends
+/// values other than the identity only while the compositor is active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerProps {
+    pub transform: [f32; 6],
+    pub opacity: f32,
+}
+
+impl Default for LayerProps {
+    fn default() -> Self {
+        Self { transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], opacity: 1.0 }
+    }
+}
+
+impl LayerProps {
+    pub fn is_identity(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -964,6 +1028,12 @@ impl PageLayer {
 
     pub fn is_empty(&self) -> bool {
         self.bands.is_empty()
+    }
+
+    /// The occupied bands: (rect in the layer's own device pixels, row
+    /// width, premultiplied ARGB rows).
+    pub fn band_pixels(&self) -> impl Iterator<Item = (Rect, usize, &[u32])> + '_ {
+        self.bands.iter().map(|(r, f)| (*r, f.width, f.pixels.as_slice()))
     }
 
     /// Where the layer's top-left corner goes (device px) when the page is
@@ -1301,7 +1371,7 @@ pub fn paint_items_region(items: &[DisplayItem], canvas: &mut Canvas, fonts: &Fo
     canvas.pop_clip();
 }
 
-rabbithole_tls::thread_local! {
+thread_local! {
     static ITEM_PROFILE: std::cell::RefCell<Option<ItemProfile>> = const { std::cell::RefCell::new(None) };
 }
 

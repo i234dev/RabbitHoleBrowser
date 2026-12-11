@@ -43,6 +43,8 @@ USAGE:
     rabbithole agent [options] [-c CMD]... Agent tools from the shell (REPL on stdin without -c;
                                            --script FILE replays commands, --replay FILE.json checks a test)
     rabbithole ui-bench <URL> [--legacy]   Measure UI-thread stalls while a page loads (developer tool)
+    rabbithole composite-bench <URL> [--gpu] [--seconds N] [--check-every N] [--anim | --selftest]
+                                           Compare the software and GPU presenters headlessly (developer tool)
     rabbithole --help | --version
 
 SCREENSHOT OPTIONS:
@@ -116,7 +118,7 @@ fn main() -> ExitCode {
     // Headless subcommands use the standard browser identity (like the
     // GUI); `--bot` opts into the RabbitHoleBot identity + robots.txt.
     const HEADLESS: &[&str] = &["screenshot", "text", "reader", "links", "dump", "cookies", "js", "click"];
-    if args.first().map(|a| HEADLESS.contains(&a.as_str()) || a == "diff" || a == "ui-bench").unwrap_or(false) {
+    if args.first().map(|a| HEADLESS.contains(&a.as_str()) || a == "diff" || a == "ui-bench" || a == "composite-bench").unwrap_or(false) {
         // `--browser-headers` is the (now default) legacy spelling.
         args.retain(|a| a != "--browser-headers");
         if let Some(i) = args.iter().position(|a| a == "--bot") {
@@ -199,6 +201,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("mcp") => mcp::serve(&args[1..]),
         Some("agent") => cli::agent(&args[1..]),
         Some("ui-bench") => gui::bench::run(&args[1..]),
+        Some("composite-bench") => gui::composite_bench::run(&args[1..]),
         Some(url) if url.starts_with('-') => Err(format!("unknown option `{url}` (try --help)")),
         Some(_) => gui::run(args.to_vec(), gui::GuiOptions::default()),
     }
