@@ -81,9 +81,18 @@ fn keyboard_focus_ring_over_a_video_rejects_the_layer() {
     let (h, rx, first) = started(BUTTON_PAGE, false);
     assert_eq!(first.video.len(), 1);
     tab(&h);
+    wait_for(&rx, 1, Duration::from_secs(20), |msg| {
+        matches!(msg, FromContent::State(state) if state.focused)
+    }).expect("Tab reported focus");
+    // The worker reports focus before painting. Receive that paint before
+    // sending Eval, whose reply wait consumes other queued messages.
+    let Some((_, FromContent::Frame(focused_frame))) = wait_for(&rx, 1, Duration::from_secs(20), |msg| {
+        matches!(msg, FromContent::Frame(frame) if frame.seq > first.seq)
+    }) else {
+        panic!("no new frame after Tab reported focus");
+    };
     assert!(active_id(&h, &rx).contains('b'), "Tab focused the button");
-    let last = settle(&rx, Duration::from_millis(700), Duration::from_secs(5)).expect("a frame with the ring");
-    assert!(last.video.is_empty(), "the ring is painted over the video: no layer");
+    assert!(focused_frame.video.is_empty(), "the ring is painted over the video: no layer");
 }
 
 #[test]
