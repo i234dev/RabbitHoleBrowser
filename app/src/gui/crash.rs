@@ -34,6 +34,8 @@ pub const SLOT_BYTES: usize = 120;
 pub const URL_BYTES: usize = 512;
 /// Crash reports kept in the crash directory.
 pub const KEEP_REPORTS: usize = 5;
+/// Maximum age of an unread report eligible for the startup banner.
+const BANNER_AGE_SECS: u64 = 24 * 60 * 60;
 
 // ------------------------------------------------------------ static buffer
 
@@ -594,6 +596,41 @@ impl CrashDir {
         self.list().into_iter().filter(|f| f.unread).collect()
     }
 
+    /// Name of the newest unread report less than 24 hours old at startup.
+    pub fn banner_report(&self, now: u64) -> Option<String> {
+        let oldest_secs = now.saturating_sub(BANNER_AGE_SECS - 1);
+        let oldest = utc_stamp(oldest_secs);
+        let newest = utc_stamp(now);
+        self.unread()
+            .into_iter()
+            .filter(|f| f.kind != "note")
+            .filter_map(|f| {
+                // Imports and appends can update mtime, so compare the dates in the names.
+                let (stamp, _) = f.name.strip_prefix("crash-")?.rsplit_once('-')?;
+                let stamp = if f.kind == "native" {
+                    let secs = stamp.parse().ok()?;
+                    if !(oldest_secs..=now).contains(&secs) {
+                        return None;
+                    }
+                    utc_stamp(secs)
+                } else {
+                    // A 24-hour window covers at most the two dates of its bounds.
+                    if !(oldest.as_str()..=newest.as_str()).contains(&stamp)
+                        || (&stamp[..8] != &oldest[..8] && &stamp[..8] != &newest[..8])
+                        || &stamp[9..11] > "23"
+                        || &stamp[11..13] > "59"
+                        || &stamp[13..15] > "59"
+                    {
+                        return None;
+                    }
+                    stamp.to_string()
+                };
+                Some((stamp, f.name))
+            })
+            .max()
+            .map(|(_, name)| name)
+    }
+
     /// The text of a report (None for an invalid or missing name).
     pub fn read(&self, name: &str) -> Option<String> {
         if !is_crash_name(name) {
@@ -727,7 +764,7 @@ impl CrashDir {
     }
 
     /// Is there a native or panic report written at or after `start`
-    /// (unix secs)? It already raised the banner for that session.
+    /// (unix secs)? It already accounts for that session's crash.
     pub fn has_crash_report_since(&self, start: u64) -> bool {
         let from = UNIX_EPOCH + Duration::from_secs(start);
         self.list().iter().any(|f| matches!(f.kind, "native" | "panic") && f.modified >= from)
@@ -867,7 +904,7 @@ pub struct ExitRecord {
 /// What to do with an exit record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// Unread report: the "closed unexpectedly" bar.
+    /// Unread report eligible for the "closed unexpectedly" bar.
     Banner,
     /// Quiet note, listed in `about:crashes` only.
     Note,
@@ -1314,6 +1351,91 @@ mod tests {
         assert!(dir.unread().is_empty());
         dir.delete_all();
         assert!(dir.list().is_empty());
+    }
+
+    #[test]
+    fn startup_banner_expires_native_and_utc_reports_at_one_day() {
+        let occurred = 1_796_652_189;
+        for (kind, name) in [
+            ("native", "crash-1796652189-native.txt"),
+            ("panic", "crash-20261207-140309-panic.txt"),
+        ] {
+            let dir = CrashDir::new(temp(kind));
+            std::fs::write(dir.path().join(name), kind).unwrap();
+            assert_eq!(dir.banner_report(occurred - 1), None);
+            assert_eq!(dir.banner_report(occurred).as_deref(), Some(name));
+            assert_eq!(dir.banner_report(occurred + BANNER_AGE_SECS - 1).as_deref(), Some(name));
+            assert_eq!(dir.banner_report(occurred + BANNER_AGE_SECS), None);
+            assert_eq!(dir.banner_report(occurred + BANNER_AGE_SECS + 1), None);
+            assert_eq!(dir.read(name).as_deref(), Some(kind));
+            assert!(dir.list()[0].unread);
+        }
+    }
+
+    #[test]
+    fn importing_or_extending_an_old_report_does_not_restore_its_banner() {
+        let dir = CrashDir::new(temp("banner-old-exit"));
+        let now = 1_796_652_189;
+        let old_exit = now - BANNER_AGE_SECS;
+        let record = ExitRecord { ts_ms: old_exit as i64 * 1000, ..rec(10, 4, 100) };
+        let names = run_startup(&dir, None, &[record], "");
+        let [exit] = names.as_slice() else { panic!("expected one imported exit report") };
+        assert_eq!(exit, &format!("crash-{}-exit.txt", utc_stamp(old_exit)));
+        set_mtime(&dir, exit, now);
+
+        let native = format!("crash-{}-native.txt", old_exit - 1);
+        assert!(dir.write_report(&native, "native", false));
+        assert!(dir.append(&native, " with exit details"));
+        set_mtime(&dir, &native, now);
+
+        assert_eq!(dir.banner_report(now), None);
+        assert_eq!(dir.unread().len(), 2);
+        assert!(dir.read(exit).unwrap().contains("reason: CRASH"));
+        assert_eq!(dir.read(&native).as_deref(), Some("native with exit details"));
+    }
+
+    #[test]
+    fn startup_banner_ignores_read_reports_and_quiet_notes() {
+        let dir = CrashDir::new(temp("banner-read"));
+        let now = 1_798_804_800; // 2027-01-01 12:00:00 UTC
+        let stamp = utc_stamp(now);
+        assert!(dir.write_report(&format!("crash-{stamp}-exit.txt"), "already read", true));
+        assert!(dir.write_report(&format!("crash-{stamp}-note.txt"), "quiet note", false));
+        assert_eq!(dir.banner_report(now), None);
+
+        // A five-digit year can sort inside this window's UTC strings.
+        assert!(dir.write_report("crash-577239782400-native.txt", "far future", false));
+        assert_eq!(dir.banner_report(now), None);
+        assert_eq!(dir.list().len(), 3);
+    }
+
+    #[test]
+    fn banner_copy_keeps_the_startup_selection() {
+        use super::super::snapshots::{headless_app, lock};
+
+        let _lock = lock();
+        let dir = CrashDir::new(temp("banner-copy"));
+        let now = 1_796_652_189;
+        let occurred = now - BANNER_AGE_SECS + 2;
+        let selected = format!("crash-{}-panic.txt", utc_stamp(occurred));
+        let older = format!("crash-{}-native.txt", occurred - 1);
+        assert!(dir.write_report(&selected, "original banner", false));
+        assert!(dir.write_report(&older, "old native report", false));
+        set_mtime(&dir, &selected, now - 1);
+        set_mtime(&dir, &older, now);
+
+        let mut app = headless_app("crash-banner-copy");
+        app.clipboard_test = Some(Ok(Vec::new()));
+        app.crash_banner = dir.banner_report(now);
+        assert_eq!(app.crash_banner.as_deref(), Some(selected.as_str()));
+        assert!(app.crash_bar().is_some());
+
+        assert_eq!(dir.banner_report(now + 2), None);
+        let later = format!("crash-{}-native.txt", now + 2);
+        assert!(dir.write_report(&later, "new native report", false));
+        assert_eq!(dir.banner_report(now + 2).as_deref(), Some(later.as_str()));
+        app.copy_banner_report(&dir);
+        assert_eq!(app.clipboard_test, Some(Ok(vec!["original banner".to_string()])));
     }
 
     #[test]
