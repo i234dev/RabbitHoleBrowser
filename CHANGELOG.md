@@ -13,20 +13,26 @@ three frame buffers are busy, a tab can request a fourth for a canvas
 of up to 16 MiB within the existing process budget. The browser owns
 the image storage and waits for a complete frame before displaying it.
 
-On 12 December 2026, candidate `8b67afbc` scored 0.25% lower than
-0.2.66 (`df2518e5`) in 20 alternating pairs of Speedometer 3.1
-(`1386415be8fe`) on a MacBook Air M5, using the default UI modes,
-JIT and three iterations at 1280 × 900. On the same Mac, earlier
-candidate `cee38b13` passed 94.5649% of WPT testharness cases versus
-94.5707% for 0.2.66 across 38,242 pages each, corpus `831baf28`,
-Cargo `ci` with four workers per revision.
+On 12 December 2026, we compared `bec13e66` with 0.2.66 (`df2518e5`)
+on a MacBook Air M5 running macOS 27.2.1 on AC power. The default UI
+scored 0.32% lower on Speedometer 3.1 (`1386415be8fe`). The median
+score ratio was 0.99675 across 20 alternating pairs of three iterations
+at 1280 × 900, using ARM64 release builds with JIT enabled.
+
+On the same Mac, `bec13e66` passed 2,049,798 of 2,167,450 WPT cases
+(94.5719%). The 0.2.66 build passed 2,049,792 of 2,167,448 (94.5717%).
+Each revision ran 38,242 pages of corpus `831baf28` with Cargo profile
+`ci`, four workers and a 5 s base timeout. Five pages with fewer passes
+on the candidate showed intermittent results on repeat runs.
 [Measurements and conditions](docs/benchmarks/desktop-2026-12-12-v0.2.67.md)
 
 The Linux and macOS GUI starts tabs in renderer processes by default.
 Set `RH_MULTIPROCESS=0` to use threads. Windows and Android continue
 to use threads. The startup log and `about:version` identify the selected
 mode. Cross-site iframes share their parent renderer, and the renderer
-limit can group different sites. [Process model](docs/multiprocess.md#process-model)
+limit can group different sites. Popups start in the opener’s process.
+Site isolation is incomplete. The cross-site response filter implements
+a CORB-like denylist and covers only part of ORB. [Process model](docs/multiprocess.md#process-model)
 
 On 11 December 2026, integrated candidate `785110c1` scored 0.52% lower than the
 0.2.65 baseline in 20 paired headless Speedometer 3.1 runs on a MacBook
