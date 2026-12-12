@@ -25,7 +25,7 @@ pub const MOVED_MARKER: &str = "navigation moved to another process";
 /// ends as a download, and nothing is requested again.
 pub const DOWNLOAD_TAKEN_MARKER: &str = "navigation taken over as a download";
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Set on a load thread while it runs a top-level navigation: the first
     /// request it makes through a renderer's network broker is that
     /// navigation, which the browser may move to another process or take as
