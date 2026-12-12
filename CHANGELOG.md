@@ -8,6 +8,20 @@ historical and are not refreshed.
 
 ## 0.2.67
 
+On macOS, the renderer sends each frame from the IPC writer. When
+three frame buffers are busy, a tab can request a fourth for a canvas
+of up to 16 MiB within the existing process budget. The browser owns
+the image storage and waits for a complete frame before displaying it.
+
+On 12 December 2026, candidate `8b67afbc` scored 0.25% lower than
+0.2.66 (`df2518e5`) in 20 alternating pairs of Speedometer 3.1
+(`1386415be8fe`) on a MacBook Air M5, using the default UI modes,
+JIT and three iterations at 1280 × 900. On the same Mac, earlier
+candidate `cee38b13` passed 94.5649% of WPT testharness cases versus
+94.5707% for 0.2.66 across 38,242 pages each, corpus `831baf28`,
+Cargo `ci` with four workers per revision.
+[Measurements and conditions](docs/benchmarks/desktop-2026-12-12-v0.2.67.md)
+
 The Linux and macOS GUI starts tabs in renderer processes by default.
 Set `RH_MULTIPROCESS=0` to use threads. Windows and Android continue
 to use threads. The startup log and `about:version` identify the selected
