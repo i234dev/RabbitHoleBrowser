@@ -228,7 +228,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
             Some(layers) => println!("sandbox: {}", layers.join("+")),
             None => println!("sandbox: not reported"),
         }
-        match renderer_rss_kb(pid) {
+        match super::session::rss_kb(pid) {
             Some(kb) => println!("renderer RSS after the run: {:.1} MB", kb as f64 / 1024.0),
             None => println!("renderer RSS after the run: unavailable"),
         }
@@ -262,12 +262,6 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
         }
     }
     Ok(())
-}
-
-/// Resident set size of a process in KiB (`ps`, macOS and Linux).
-fn renderer_rss_kb(pid: u32) -> Option<u64> {
-    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 /// Save the canvas of a frame as a PNG.

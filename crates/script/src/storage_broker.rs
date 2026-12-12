@@ -20,6 +20,10 @@ pub enum IdbStoreUpdate {
     Splice { start: u64, end: u64, value: String },
 }
 
+/// Upper bounds on a renderer transaction's serialized store names.
+pub const IDB_SCOPE_COUNT_LIMIT: usize = 4096;
+pub const IDB_SCOPE_BYTES_LIMIT: usize = 1024 * 1024;
+
 /// A conditional operation on one database in the browser's live registry.
 #[derive(Clone, Debug)]
 pub enum IdbChange {
@@ -27,12 +31,17 @@ pub enum IdbChange {
     Replace(Vec<u8>),
     Stores(Vec<(String, IdbStoreUpdate)>),
     Delete,
+    Queue { connection: u64, generation: u64, version: u64, write: bool, scope: Vec<String> },
+    Start { connection: u64, ticket: u64 },
+    Finish { connection: u64, ticket: u64 },
+    Commit { connection: u64, ticket: u64, stores: Vec<(String, IdbStoreUpdate)> },
 }
 
 /// Revisions are scoped to a live broker. Zero denotes an absent database.
 /// A generation changes on a schema replacement, deletion or recreation.
 #[derive(Debug)]
 pub enum IdbChangeReply {
+    Ticket { ticket: u64, started: bool },
     Applied { generation: u64, revision: u64 },
     Stale { generation: u64, revision: u64, snapshot: Vec<u8> },
 }
@@ -53,6 +62,7 @@ pub trait StorageBroker: Send + Sync {
     fn idb_save(&self, origin: &str, name: &str, snapshot: Vec<u8>) -> io::Result<()>;
     /// Legacy brokers receive complete snapshots. A broker opting in must
     /// compare the revision and persist the change under the same lock.
+    fn supports_idb_transactions(&self) -> bool { false }
     fn supports_idb_changes(&self) -> bool { false }
     fn idb_change(&self, _origin: &str, _name: &str, _revision: u64, _change: IdbChange) -> io::Result<IdbChangeReply> {
         Err(io::Error::from(io::ErrorKind::Unsupported))

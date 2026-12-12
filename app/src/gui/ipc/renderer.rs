@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
-use std::os::fd::OwnedFd;
+use super::OwnedFd;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
@@ -97,19 +97,50 @@ fn send_pixels(channel: &Channel, route: PixelRoute, bytes: &[u8]) -> bool {
 pub(super) struct Rpc {
     out: Out,
     next: AtomicU64,
-    waiting: Mutex<HashMap<u64, SyncSender<RpcReply>>>,
+    // None once the reader exits. Registration and disconnect share this
+    // lock so a concurrent caller can never wait on a closed channel.
+    waiting: Mutex<Option<HashMap<u64, SyncSender<RpcReply>>>>,
+}
+
+struct RpcReader<'a>(&'a Rpc);
+
+impl Drop for RpcReader<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.waiting).take();
+    }
 }
 
 impl Rpc {
-    /// Run `call` in the browser and wait for the answer (`None` when the
-    /// browser does not answer in time).
+    /// A timeout cannot distinguish a slow durable commit from a failed
+    /// write. It could also strand a queue ticket before its ID arrives.
+    /// Wait for the browser's reply or disconnection on these operations.
     fn call(&self, tab: u64, epoch: u64, call: RpcCall) -> RpcReply {
+        let idb = matches!(call, RpcCall::IdbChange { .. });
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let payload = to_bytes(&ToBrowser::Call { id, tab, epoch, call });
+        if payload.len() > super::transport::MAX_PAYLOAD {
+            return if idb {
+                RpcReply::IdbChange(Err((1, "IndexedDB call exceeds the message limit".into())))
+            } else {
+                RpcReply::None
+            };
+        }
         let (tx, rx) = sync_channel(1);
-        lock(&self.waiting).insert(id, tx);
-        self.out.send(&ToBrowser::Call { id, tab, epoch, call });
-        let reply = rx.recv_timeout(CALL_TIMEOUT).unwrap_or(RpcReply::None);
-        lock(&self.waiting).remove(&id);
+        {
+            let mut waiting = lock(&self.waiting);
+            let Some(calls) = waiting.as_mut() else { return RpcReply::None };
+            calls.insert(id, tx);
+        }
+        let reply = if self.out.0.send(Outbound::Control(payload)).is_err() {
+            RpcReply::None
+        } else if idb {
+            rx.recv().unwrap_or(RpcReply::None)
+        } else {
+            rx.recv_timeout(CALL_TIMEOUT).unwrap_or(RpcReply::None)
+        };
+        if let Some(calls) = lock(&self.waiting).as_mut() {
+            calls.remove(&id);
+        }
         reply
     }
 
@@ -120,7 +151,7 @@ impl Rpc {
     }
 
     fn reply(&self, id: u64, payload: RpcReply) {
-        if let Some(tx) = lock(&self.waiting).remove(&id) {
+        if let Some(tx) = lock(&self.waiting).as_mut().and_then(|calls| calls.remove(&id)) {
             let _ = tx.try_send(payload);
         }
     }
@@ -225,7 +256,7 @@ impl FdLink {
         Some(buffer)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn alloc(&self, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> Option<(u32, SharedBuffer)> {
         let (buffer, fd) = self.request(Some((tab, epoch, kind, stream)), |id| ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len: len as u64 })?;
         match SharedBuffer::map_readwrite(fd?, len) {
@@ -422,7 +453,21 @@ impl StorageBroker for RemoteStorageBroker {
         done(self.0.call(0, 0, RpcCall::IdbSave { origin: origin.to_string(), name: name.to_string(), snapshot }))
     }
     fn supports_idb_changes(&self) -> bool { true }
+    fn supports_idb_transactions(&self) -> bool { true }
     fn idb_change(&self, origin: &str, name: &str, revision: u64, change: rabbithole_engine::IdbChange) -> io::Result<rabbithole_engine::IdbChangeReply> {
+        use rabbithole_engine::script::{IdbChange, IDB_SCOPE_BYTES_LIMIT, IDB_SCOPE_COUNT_LIMIT};
+        // A legitimate oversized web request must not trigger a protocol
+        // violation and disconnect every tab in this renderer.
+        let fits = match &change {
+            IdbChange::Queue { scope, .. } => scope.len() <= IDB_SCOPE_COUNT_LIMIT
+                && scope.iter().map(String::len).sum::<usize>() <= IDB_SCOPE_BYTES_LIMIT,
+            IdbChange::Commit { stores, .. } | IdbChange::Stores(stores) => stores.len() <= IDB_SCOPE_COUNT_LIMIT
+                && stores.iter().map(|(name, _)| name.len()).sum::<usize>() <= IDB_SCOPE_BYTES_LIMIT,
+            _ => true,
+        };
+        if !fits {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "IndexedDB transaction scope too large"));
+        }
         match self.0.call(0, 0, RpcCall::IdbChange { origin: origin.into(), name: name.into(), revision, change }) {
             RpcReply::IdbChange(Ok(result)) => Ok(result),
             RpcReply::IdbChange(Err((kind, message))) => {
@@ -973,7 +1018,7 @@ impl Pool {
 /// the browser creates (one round trip; the pool keeps it for the next
 /// frames). None: paint inline (no buffer free, the browser refused, or it
 /// did not answer).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> Option<(u32, usize)> {
     let bytes = pixels.len().checked_mul(4).filter(|b| *b > 0)?;
     {
@@ -991,7 +1036,7 @@ fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> O
     // The pool is not locked while we wait: the reader thread releases into it.
     let link = FD_LINK.get()?;
     let (id, buf) = link.alloc(tab, epoch, BUFFER_FRAME, 0, bytes)?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     attack::on_granted(out, tab, epoch, id, &buf);
     let mut pool = lock(&ctx.pool);
     if !pool.has_room() {
@@ -1083,7 +1128,7 @@ static VIDEO_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct VideoSlot {
     id: u32,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     buf: SharedBuffer,
     #[cfg(target_os = "macos")]
     capacity: usize,
@@ -1093,7 +1138,7 @@ struct VideoSlot {
 
 impl VideoSlot {
     fn len(&self) -> usize {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         { self.buf.len() }
         #[cfg(target_os = "macos")]
         { self.capacity }
@@ -1246,7 +1291,7 @@ impl VideoState {
             let Some(link) = FD_LINK.get() else { return };
             #[cfg(target_os = "macos")]
             let Some(id) = link.credit(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let Some((id, buf)) = link.alloc(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
             st = lock(&self.inner);
             if st.stream != stream || st.slots.len() >= MAX_VIDEO_BUFFERS || st.sent_serial == Some(serial) {
@@ -1256,22 +1301,22 @@ impl VideoState {
                 return;
             }
             VIDEO_BYTES.fetch_add(bytes, Ordering::Relaxed);
-            st.slots.push(VideoSlot { id, #[cfg(target_os = "linux")] buf, #[cfg(target_os = "macos")] capacity: bytes, busy: false });
+            st.slots.push(VideoSlot { id, #[cfg(any(target_os = "linux", windows))] buf, #[cfg(target_os = "macos")] capacity: bytes, busy: false });
             index = Some(st.slots.len() - 1);
         }
         let Some(index) = index else { return };
         let started = std::time::Instant::now();
         let slot = &mut st.slots[index];
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         slot.buf.as_mut_bytes()[..bytes].copy_from_slice(&pic.rgba);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let copy = started.elapsed();
         slot.busy = true;
         let (id, len) = (slot.id, slot.len());
         st.sent_serial = Some(serial);
         st.seq += 1;
         let seq = st.seq;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         st.record_copy(copy, pic.width, pic.height, "copy_avg_us");
         drop(st);
         #[cfg(target_os = "macos")]
@@ -1426,7 +1471,7 @@ impl Drop for RemoteAudioOutput {
 
 struct TabCtx {
     inbox: Sender<Inbox>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pool: Mutex<Pool>,
     #[cfg(target_os = "macos")]
     frame_credits: FrameCredits,
@@ -1511,7 +1556,7 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(target_os = "linux")] pool: Mutex::new(Pool::default()), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", windows))] pool: Mutex::new(Pool::default()), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1590,12 +1635,12 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { put_frame(ctx, out, tab, epoch, &frame.canvas.data) } else { None };
     match placed {
         Some((buffer, buffer_len)) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let meta = frame_metadata(&frame, video.as_ref());
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             let (buffer, buffer_len) = attack::on_frame(tab, buffer, buffer_len);
             let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             out.send(&msg);
             #[cfg(target_os = "macos")]
             {
@@ -1605,7 +1650,7 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
                 let _ = out.0.send(Outbound::Frame { route, canvas: frame.canvas, payload: to_bytes(&msg) });
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         None => out.send(&ToBrowser::FromTab { tab, epoch, msg: FromContent::Frame(frame) }),
         #[cfg(target_os = "macos")]
         None => {}
@@ -1628,13 +1673,15 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
                 payload
             }
         };
-        if let Err(e) = channel.send(KIND_TO_BROWSER, &payload, &[]) {
-            // Too large for the channel (an inline frame): drop it; any
-            // other error means the browser is gone and the reader exits.
-            if e.kind() != std::io::ErrorKind::InvalidInput {
-                return;
-            }
-            eprintln!("rabbithole renderer: dropped a message: {e}");
+        if payload.len() > super::transport::MAX_PAYLOAD {
+            // Inline frames can exceed the channel limit. RPCs are checked
+            // before enqueueing, so dropping a frame cannot orphan a waiter.
+            eprintln!("rabbithole renderer: dropped an oversized message");
+            continue;
+        }
+        if channel.send(KIND_TO_BROWSER, &payload, &[]).is_err() {
+            channel.shutdown();
+            return;
         }
     }
 }
@@ -1668,6 +1715,12 @@ fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
     // The local time zone and the zone name table.
     rabbithole_js::builtins::intl::preload_time_zones();
     // Random numbers need nothing: `fill_random` uses getrandom/getentropy.
+    #[cfg(windows)]
+    let layers = super::child::check_sandbox().map_err(|e| {
+        eprintln!("rabbithole renderer: invalid Windows sandbox: {e}");
+        EXIT_SANDBOX
+    })?;
+    #[cfg(unix)]
     let layers = match rabbithole_sandbox::enter_renderer_sandbox() {
         Ok(rabbithole_sandbox::Status::Applied { layers }) => {
             layers.into_iter().map(str::to_string).collect()
@@ -1725,7 +1778,7 @@ pub fn run() -> i32 {
     let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
     let proc = Arc::new(Proc {
         out: out.clone(),
-        rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) }),
+        rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())) }),
         net: Arc::new(Net::new(out.clone())),
         tabs: Mutex::new(HashMap::new()),
         base: OnceLock::new(),
@@ -1734,6 +1787,7 @@ pub fn run() -> i32 {
     // (below, on `Hello`), so that the whole process is covered even where a
     // Landlock domain only reaches threads created after it. Until then
     // messages for the browser wait in the queue.
+    let _reader = RpcReader(&proc.rpc);
     let mut pending_threads = Some(rx);
     loop {
         let message = match channel.recv() {
@@ -1766,7 +1820,7 @@ pub fn run() -> i32 {
                     if let Err(code) = start_threads(&proc, &channel, rx) {
                         return code;
                     }
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     self_check::run(&proc.out);
                 }
             }
@@ -1776,7 +1830,7 @@ pub fn run() -> i32 {
             ToRenderer::ToTab { tab, epoch, msg } => proc.to_tab(tab, epoch, msg),
             ToRenderer::Release { tab, epoch, buffer } => {
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows))]
                     lock(&ctx.pool).release(buffer);
                     #[cfg(target_os = "macos")]
                     ctx.frame_credits.release(buffer);
@@ -1835,7 +1889,7 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
 pub(super) fn connect_for_tests(channel: Arc<Channel>) -> (Arc<Net>, Arc<Rpc>) {
     let (tx, rx) = queue();
     let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
-    let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) });
+    let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())) });
     let net = Arc::new(Net::new(out));
     {
         let channel = channel.clone();
@@ -1844,6 +1898,7 @@ pub(super) fn connect_for_tests(channel: Arc<Channel>) -> (Arc<Net>, Arc<Rpc>) {
     {
         let (rpc, net) = (rpc.clone(), net.clone());
         std::thread::spawn(move || {
+            let _reader = RpcReader(&rpc);
             while let Ok(Some(message)) = channel.recv() {
                 if let Ok(msg) = from_bytes::<ToRenderer>(&message.payload) {
                     deliver(&rpc, &net, msg);
@@ -1887,7 +1942,7 @@ fn queue() -> (Sender<Outbound>, Receiver<Outbound>) {
 /// - `unknown_id`: announce frames in a buffer id that was never granted;
 /// - `huge_len`: announce a length beyond the granted buffer;
 /// - `other_tab`: announce a frame in a buffer granted to another tab.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod attack {
     use super::*;
     #[cfg(target_os = "linux")]
@@ -1949,7 +2004,7 @@ mod attack {
 /// Checks that only test builds run in a renderer (the tests start renderers
 /// from the test binary), reported to the browser as `TestReport` lines
 /// `name=ok` or `name=err:<kind>`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod self_check {
     use super::*;
 
@@ -2033,6 +2088,27 @@ mod self_check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_db_calls_wake_on_disconnect() {
+        let (browser, end) = Channel::pair().unwrap();
+        let (_net, rpc) = connect_for_tests(Arc::new(end));
+        let storage = storage_for_tests(&rpc);
+        let (tx, rx) = channel();
+        let caller = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let result = storage.idb_change("o", "d", 0, rabbithole_engine::IdbChange::Check);
+                tx.send(result.is_err()).unwrap();
+            }
+        });
+        // The first call is in flight. The second begins after disconnection.
+        assert!(browser.recv().unwrap().is_some());
+        browser.shutdown();
+        for _ in 0..2 {
+            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        caller.join().unwrap();
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

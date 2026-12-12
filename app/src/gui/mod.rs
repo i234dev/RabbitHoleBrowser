@@ -210,7 +210,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     let lists_dir = if options.private { Profile::locate().dir } else { profile.dir.clone() };
     rabbithole_engine::net::blocker::configure_profile(&lists_dir);
     // What renderer processes read from the profile.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     ipc::host::configure(if options.private { None } else { Some(profile.dir.clone()) }, Some(lists_dir.clone()), options.private);
     let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone()));
     app.lists_dir = lists_dir;

@@ -118,7 +118,7 @@ impl Session {
         let profile = Profile::at(&dir);
         if real {
             rabbithole_engine::net::blocker::configure_profile(&dir);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             super::ipc::host::configure(Some(dir.clone()), Some(dir.clone()), false);
         }
         let (tx, rx) = channel::<Msg>();
@@ -529,8 +529,30 @@ fn js_string(text: &str) -> String {
     out
 }
 
+/// Current working set in KiB. As with RSS this includes shared pages.
+#[cfg(windows)]
+pub(super) fn rss_kb(pid: u32) -> Option<u64> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: this is an optional sample of a process we launched. The handle
+    // remains alive until the call completes and the output has the given size.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() { return None; }
+        let process = OwnedHandle::from_raw_handle(handle);
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let size = std::mem::size_of_val(&counters) as u32;
+        counters.cb = size;
+        (K32GetProcessMemoryInfo(process.as_raw_handle(), &mut counters, size) != 0)
+            .then_some(counters.WorkingSetSize as u64 / 1024)
+    }
+}
+
 /// Resident set size of a process in KiB (`ps`, macOS and Linux).
-fn rss_kb(pid: u32) -> Option<u64> {
+#[cfg(not(windows))]
+pub(super) fn rss_kb(pid: u32) -> Option<u64> {
     let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }

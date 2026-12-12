@@ -3,7 +3,8 @@
 The GUI on Linux and macOS uses renderer processes by default. Set `RH_MULTIPROCESS=0`
 for thread mode, or `RH_MULTIPROCESS=1` to select processes explicitly. With
 the variable unset, empty or invalid, the platform default applies. Windows
-and Android always use thread mode. The GUI start-up log and `about:version`
+defaults to threads and exposes an experimental opt-in via
+`RH_MULTIPROCESS=1`. Android always uses threads. The GUI start-up log and `about:version`
 show the selected mode. `ui-session` reports the same selection, and
 `ui-bench` reports the renderer PID and applied sandbox layers when available.
 See [Milestones](#milestones) and the [process model](#process-model).
@@ -301,13 +302,15 @@ Not implemented yet:
 |---|---|---|
 | Linux | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
 | macOS | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
-| Windows (later) | anonymous named pipe pair, handle inherited | `DuplicateHandle` into the child |
+| Windows (experimental) | local duplex named pipe, client handle inherited | `DuplicateHandle` into the child only |
 | Android (later) | bound service; `ParcelFileDescriptor` of a socketpair passed over Binder once, then the same stream protocol | `SCM_RIGHTS` on the socket |
 
-One socket per renderer process. The browser keeps a writer thread (draining
+One channel per renderer process. The browser keeps a writer thread (draining
 an mpsc queue) and a reader thread per renderer. Messages are framed as
 `u32 length + u8 kind + payload`, with a 64 MiB ceiling for control messages.
-macOS uses a separate message kind with pixel fragments limited to 64 KiB. The child is started with `std::process::Command` on
+On Windows the header adds a u64 for a child-local handle, zero when absent.
+The browser rejects any inbound handle. macOS uses a separate message kind
+with pixel fragments limited to 64 KiB. On Unix the child is started with `std::process::Command` on
 `std::env::current_exe()`, argument `--renderer`, with the socket duplicated to
 fd 3 in `pre_exec`; on Linux `PR_SET_PDEATHSIG(SIGKILL)` makes it die with the
 browser, and on every platform a renderer exits when its socket reaches EOF.
@@ -466,7 +469,7 @@ running, so two tabs in one renderer cannot deadlock each other):
   existing `RendererWindowHost` checks for the (tab, epoch) the connection
   owns. A renderer can only act for tabs the browser placed in it.
 - `document.cookie` get and set (milestone 1 cookie broker, below).
-- localStorage load/set/clear and IndexedDB load/save/delete, per origin (see
+- localStorage load/set/clear and IndexedDB catalog and conditional transactions, per origin (see
   [Brokers and the strict site policy](#brokers-and-the-strict-site-policy)).
   Cache Storage stays in the renderer.
 - Sync XHR: in milestone 2 it is a normal brokered fetch whose caller waits.
@@ -602,7 +605,7 @@ functions, unit tested) to every request before running it.
   slow server).
 - `ReadFile { url }` (an RPC answered from a thread): `file:` only.
 - `localStorage` and IndexedDB: `LocalLoad`, `LocalSet`, `LocalClear`,
-  `IdbLoad`, `IdbSave`, `IdbDelete` against `FileStorageBroker::shared` over
+  `IdbLoad` and `IdbChange` against `FileStorageBroker::shared` over
   the App's own `LocalStorage` and `IndexedDbRegistry` (private windows have
   their own). `LocalSet`/`LocalClear` are not waited for; the channel keeps them
   in order with later calls. The browser writes `localStorage` to the profile
@@ -614,6 +617,53 @@ functions, unit tested) to every request before running it.
 - `Hello` carries no paths: only the newer user copies of the filter lists
   (for cosmetic filtering, built on top of the bundled lists) and the private
   flag.
+
+**IndexedDB transactions.** The browser authorizes the origin on each call.
+Each process owns an independent session in the profile registry. The browser
+issues a ticket bound to that session, the renderer connection number, database
+generation, version, mode and scope. Direct tabs and renderers use a common
+queue. Overlapping transactions wait in order when one writes. Readers and
+disjoint writers can run concurrently. A scope is limited to 4,096 store
+names and 1 MiB of serialized names. The queue also has per-session limits
+within each database.
+
+At start, the registry pins immutable store values. The renderer refreshes its
+revision before using them. Commits send only dirty stores or the changed
+UTF-8 ranges. The browser checks membership, revision, transport limit and
+origin quota under the registry lock and persists before acknowledging.
+A revision change outside the pinned scope allows one retry. Replaying a
+committed ticket before Finish returns its existing receipt without rewriting
+data. Finishing, aborting, destroying the realm or disconnecting the process
+releases reservations. A lost connection requires reopening to inspect the
+durable state. Receipts do not survive disconnection. Storage calls for
+conditional changes wait for a reply or channel closure, so a stalled browser
+can delay the calling thread.
+
+The IPC host refuses legacy unconditional writes. Schema changes still use
+conditional snapshots. Replacement requires an increasing version and no live
+transactions. An upgrade racing another process can fail. The browser does not
+yet distribute all `versionchange` and `blocked` events across processes.
+
+**Experimental segmented storage.** On Unix a test launch with an absolute,
+explicit `RABBITHOLE_PROFILE` and `RH_IDB_SEGMENTS_TEST=1` uses the separate
+`indexed-db-segment-test` directory. Use a disposable profile. The normal
+`indexed-db` directory remains untouched by this experiment. For migration
+tests, place a copy of a closed RHIDB v1 test directory at that separate path.
+The first successful write to each database replaces its canonical file
+with a checksummed RHIDB v2 manifest. It references immutable per-store
+segments by SHA-256. A changed store is written in full, even for a small
+record edit. IPC snapshots retain the v1 encoding.
+
+Publication requires a directory sync after the segments and before the
+atomic manifest replacement. A failed barrier leaves the prior manifest
+intact. A sync failure after replacement retains obsolete segments until
+recovery. The next open checks all manifests and segment lengths and hashes
+under the profile lock before collecting orphan files. Readers pin data in
+memory and need no disk segments after commit. This mode requires directory
+sync support. Older browsers reject v2 manifests and can fall back to
+in-memory storage. There is no automatic conversion back to v1. Disable the
+test flag to select the original directory again. Changes in the test
+directory remain isolated.
 
 **Site policy.** A renderer process has a set of site keys (its own, plus those
 that joined because of `RH_RENDERER_LIMIT`). With the `site` process model:
@@ -853,14 +903,32 @@ are appended (the video decoder Mach service, read of `/System/Library`,
 profile"); `RH_SANDBOX_VIDEOTOOLBOX=0` leaves them out. A failure to apply the
 profile aborts the renderer (it does not run unsandboxed).
 
-### Windows (later milestone)
+### Windows (experimental)
 
-The renderer is started with a restricted token (deny-only SIDs, low integrity
-level) inside a job object (no child processes, no desktop switching, UI
-restrictions), ideally in an AppContainer with no capabilities, and with
-`PROCESS_MITIGATION_DYNAMIC_CODE_POLICY` *off* (the JIT needs it) but
-`ProhibitDynamicCode` replaced by the W^X discipline the JIT already has.
-Handles (pipe, sections) are duplicated into the child explicitly.
+The browser launches the same executable with `--renderer` using a restricted
+primary token, a fresh less privileged AppContainer (LPAC) with no capabilities,
+Win32k system calls disabled and a single-process job that terminates the child
+when closed. The job and handle list are applied at process creation. The
+browser verifies the suspended child before resuming it. The renderer checks
+the restrictions again before accepting messages. A failed launch reports a
+crashed tab. The Windows path has no unsandboxed retry or `RH_SANDBOX=0` mode.
+
+The only explicitly inherited handle is the client end of the pipe. A renderer
+asks the browser for fonts by catalog index and for frame and video sections by
+size. The browser maps sections read-only and sends handles limited to mapping
+data. It copies pixels into a private display buffer before exposing them as
+immutable slices. A grant has at most one live display lease. The copies are
+charged separately, up to 1,152 MiB per renderer in addition to the existing
+frame and video budgets. This is not a bound on total process memory.
+
+Validation needs a Windows host. The executable and its dependencies must be
+accessible to the LPAC. The launcher leaves file permissions unchanged.
+AppContainer permissions can still allow some system and package resources.
+The negative test covers a private file, a direct loopback connection and
+starting another process. The `windows_renderer` integration test checks the
+real UI session, brokered loopback navigation, HTTP-only cookies and storage
+across site changes. `ui-session` samples the working set when printing tabs.
+`ui-bench` reports a final sample. Both include shared pages.
 
 ### Android (later milestone)
 
@@ -890,7 +958,8 @@ renderer gets its own 128 keys.
    *Implemented (2026-12-10).* Historical checks include Linux x86-64 on
    WSL2 and macOS on an Apple M5.
 3. **Android**: isolated-process renderer services, memory policy.
-4. **Windows**: named pipes, restricted token, job object, AppContainer.
+4. **Windows**: experimental named pipes, restricted token, job object and
+   AppContainer. Native validation and performance measurements pending.
 5. **Out-of-process iframes** (removes the credential and storage loss of
    cross-site iframes described in the strict policy).
 6. **Default on for Linux and macOS**, with an opt-out for thread mode.

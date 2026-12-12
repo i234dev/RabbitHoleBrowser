@@ -29,7 +29,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Child;
+#[cfg(windows)]
+use super::child::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -37,11 +40,11 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::net::{AbortHandle, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
 use rabbithole_engine::script::WindowHost;
-use rabbithole_engine::{FileStorageBroker, Loader, LocalStorage, StorageBroker};
+use rabbithole_engine::{FileStorageBroker, IdbChange, Loader, LocalStorage, StorageBroker};
 
 use super::child::{describe_exit, renderer_command, spawn_with_channel};
 use super::codec::{video_size_ok, VideoInfo, MAX_VIDEO_BYTES};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use super::codec::decode_frame_with;
 #[cfg(target_os = "macos")]
 use super::codec::decode_chunked_frame as decode_frame_with;
@@ -52,12 +55,12 @@ use super::policy::{self, Scope};
 use super::sites;
 use super::fonts;
 use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, BUFFER_FRAME, BUFFER_VIDEO, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK, NET_WINDOW};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use super::shm::SharedBuffer;
 use super::transport::{Channel, Message};
 use super::wire::{from_bytes, to_bytes, Decode, Reader, WireError};
 use crate::gui::browsing_context::WindowBinding;
-use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromContent, Inbox, PageState, PixelData, PixelSource, Pixels, Sink, ToContent, VideoLayer};
+use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromContent, Inbox, PageState, PixelData, Pixels, Sink, ToContent, VideoLayer};
 use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
@@ -141,10 +144,21 @@ impl Drop for Multiprocess {
 /// A missing or invalid override preserves the platform's default.
 fn parse_enabled(value: Option<&str>) -> Result<bool, ()> {
     match value.map(str::trim) {
-        None | Some("") | Some("1") => Ok(true),
+        None | Some("") => Ok(!cfg!(windows)),
+        Some("1") => Ok(true),
         Some("0") => Ok(false),
         Some(_) => Err(()),
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_requires_an_explicit_renderer_opt_in() {
+    assert_eq!(parse_enabled(None), Ok(false));
+    assert_eq!(parse_enabled(Some("")), Ok(false));
+    assert_eq!(parse_enabled(Some("0")), Ok(false));
+    assert_eq!(parse_enabled(Some("1")), Ok(true));
+    assert_eq!(parse_enabled(Some("yes")), Err(()));
 }
 
 /// Tabs use processes on Linux and macOS unless the user selects thread mode.
@@ -157,8 +171,8 @@ pub fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             parse_enabled(std::env::var("RH_MULTIPROCESS").ok().as_deref()).unwrap_or_else(|()| {
-                eprintln!("rabbithole: invalid RH_MULTIPROCESS value (expected 0 or 1), using renderer processes");
-                true
+                eprintln!("rabbithole: invalid RH_MULTIPROCESS value (expected 0 or 1), using the platform default");
+                !cfg!(windows)
             })
         })
     }
@@ -231,7 +245,7 @@ struct Lease {
 }
 
 #[cfg(target_os = "linux")]
-impl PixelSource for Lease {
+impl crate::gui::content::PixelSource for Lease {
     fn pixels(&self) -> &[u32] {
         self.buf.as_slice_u32()
     }
@@ -254,7 +268,7 @@ struct TabEntry {
     busy: Arc<AtomicU64>,
     /// Frame buffers the browser created for this tab (read-only mappings),
     /// by id, until the renderer frees them.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     buffers: Mutex<Vec<(u32, Arc<SharedBuffer>)>>,
     #[cfg(target_os = "macos")]
     buffers: Mutex<Vec<(u32, ChunkGrant<u32>)>>,
@@ -348,8 +362,10 @@ struct Process {
     /// empty list: it runs without a sandbox).
     sandbox: Mutex<Option<Vec<String>>>,
     /// Bytes of mapped video pictures (see `media::MAX_VIDEO_PROCESS_BYTES`).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     video_bytes: Arc<AtomicUsize>,
+    #[cfg(windows)]
+    snapshots: super::shm::SnapshotBudget,
     #[cfg(target_os = "macos")]
     frame_bytes: ChunkBudget,
     #[cfg(target_os = "macos")]
@@ -738,6 +754,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     let (channel, child_end) = Channel::pair_for_child()?;
     let channel = Arc::new(channel);
     let child = spawn_with_channel(renderer_command()?, child_end)?;
+    #[cfg(windows)]
+    channel.set_child(std::os::windows::io::AsHandle::as_handle(&child))?;
     let pid = child.id();
     let (out, out_rx) = channel_of();
     let process = Arc::new(Process {
@@ -764,8 +782,10 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         net_tabs: Mutex::new(HashMap::new()),
         orb_media: Mutex::new(HashSet::new()),
         sandbox: Mutex::new(None),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         video_bytes: Arc::new(AtomicUsize::new(0)),
+        #[cfg(windows)]
+        snapshots: super::shm::SnapshotBudget::new(MAX_FRAME_PROCESS_BYTES + super::media::MAX_VIDEO_PROCESS_BYTES),
         #[cfg(target_os = "macos")]
         frame_bytes: ChunkBudget::new(MAX_FRAME_PROCESS_BYTES),
         #[cfg(target_os = "macos")]
@@ -829,8 +849,9 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Option<Vec<u8>>>) {
     for msg in rx {
         let Some(payload) = msg else { break };
         if !dead && channel.send(KIND_TO_RENDERER, &payload, &[]).is_err() {
-            // The reader sees the same failure and reports the crash; keep
-            // draining so the queue does not grow.
+            // Wake both readers even for a local send failure. Otherwise a
+            // renderer waiting on a durable commit could wait indefinitely.
+            channel.shutdown();
             dead = true;
         }
     }
@@ -903,6 +924,9 @@ fn reader_loop(process: Arc<Process>) {
         let _tabs = lock(&process.tabs);
         process.closing.store(true, Ordering::SeqCst);
     }
+    // The process may still be referenced by network workers. Release its
+    // transaction slots as soon as the last inbound RPC has been handled.
+    process.storage.release_idb_transactions();
     let _ = process.out.send(None);
     if let Some(audio) = lock(&process.audio).take() {
         audio.close();
@@ -975,7 +999,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
     }
     #[cfg(target_os = "macos")]
     let Ok(decoded) = ToBrowser::from_renderer_payload(&message.payload) else { return false };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let Ok(decoded) = from_bytes::<ToBrowser>(&message.payload) else { return false };
     let fds = message.fds;
     match decoded {
@@ -1016,14 +1040,20 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             let release = move || {
                 let _ = out.send(Some(to_bytes(&ToRenderer::Release { tab, epoch, buffer })));
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let lease = {
                 let mapped = match lock(&entry.buffers).iter().find(|(id, _)| *id == buffer) {
                     Some((_, buf)) => buf.clone(),
                     None => return false,
                 };
                 if len > mapped.len() { return false; }
-                Arc::new(Lease { buf: mapped, release: Box::new(release) })
+                #[cfg(target_os = "linux")]
+                { Arc::new(Lease { buf: mapped, release: Box::new(release) }) }
+                #[cfg(windows)]
+                {
+                    let Some(image) = mapped.snapshot(len, &process.snapshots) else { return false };
+                    Arc::new(super::media::DisplayLease::new(image, Arc::new(release)))
+                }
             };
             #[cfg(target_os = "macos")]
             let lease = {
@@ -1037,6 +1067,8 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 let pixels = (width as usize).checked_mul(height as usize)?;
                 #[cfg(target_os = "macos")]
                 if pixels.checked_mul(4)? != len { return None; }
+                #[cfg(windows)]
+                if pixels.checked_mul(4)? > len { return None; }
                 Some(Arc::new(Pixels { width, height, data: PixelData::shared(lease.clone(), pixels) }))
             });
             // After the frame: whether it shows a video, and where.
@@ -1067,7 +1099,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             let release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = out.send(Some(to_bytes(&ToRenderer::VideoRelease { tab, epoch, stream, buffer })));
             });
-            match rx.receive(buffer, len, (width, height), release) {
+            match rx.receive(buffer, len, (width, height), release, #[cfg(windows)] &process.snapshots) {
                 Ok(true) => (entry.sink)(tab, epoch, FromContent::VideoReady),
                 Ok(false) => {}
                 Err(()) => return false,
@@ -1218,9 +1250,15 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
 /// Answers `AllocBuffer` / `FontOpen` `id`: the descriptor is attached when
 /// granted. Sent from the reader thread (not through the writer queue, which
 /// carries no descriptors); the channel serializes concurrent senders.
-fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<std::os::fd::OwnedFd>) {
+fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<super::OwnedFd>) {
+    #[cfg(unix)]
     use std::os::fd::AsFd;
+    #[cfg(windows)]
+    use std::os::windows::io::AsHandle;
     let payload = to_bytes(&ToRenderer::Granted { id, buffer: if fd.is_some() { buffer } else { 0 } });
+    #[cfg(windows)]
+    let fds: Vec<_> = fd.iter().map(|fd| fd.as_handle()).collect();
+    #[cfg(unix)]
     let fds: Vec<_> = fd.iter().map(|fd| fd.as_fd()).collect();
     // A dead renderer is noticed by the reader.
     let _ = process.channel.send(KIND_TO_RENDERER, &payload, &fds);
@@ -1231,7 +1269,7 @@ fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<std::os::fd:
 /// protocol violation (bad kind or size, more buffers than the renderer's
 /// pools hold); an exhausted byte quota or a vanished tab is a refusal (the
 /// renderer paints inline).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> bool {
     let Some(entry) = process.entry(tab, epoch) else {
         send_granted(process, id, 0, None);
@@ -1767,16 +1805,19 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
             }
             RpcReply::Snapshots(process.storage.idb_load(&origin))
         }
-        RpcCall::IdbSave { origin, name, snapshot } => {
-            if !policy::allow_storage_origin(&origin, &scope) || name.len() > policy::MAX_IDB_NAME {
-                process.refuse("storage", "an origin of another site");
-                return RpcReply::Done(Err("refused by the browser".into()));
-            }
-            RpcReply::Done(process.storage.idb_save(&origin, &name, snapshot).map_err(|e| e.to_string()))
+        // A renderer cannot replace or erase the profile through the old
+        // unconditional snapshot calls, even for an authorized origin.
+        RpcCall::IdbSave { .. } | RpcCall::IdbDelete { .. } => {
+            process.refuse("storage", "unconditional IndexedDB write");
+            RpcReply::Done(Err("refused by the browser".into()))
         }
         RpcCall::IdbChange { origin, name, revision, change } => {
             if !policy::allow_storage_origin(&origin, &scope) || name.len() > policy::MAX_IDB_NAME {
                 process.refuse("storage", "an origin of another site");
+                return RpcReply::IdbChange(Err((0, "refused by the browser".into())));
+            }
+            if matches!(change, IdbChange::Stores(_)) {
+                process.refuse("storage", "IndexedDB write without a transaction");
                 return RpcReply::IdbChange(Err((0, "refused by the browser".into())));
             }
             RpcReply::IdbChange(process.storage.idb_change_with_snapshot_limit(&origin, &name, revision, change,
@@ -1788,13 +1829,6 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
                 };
                 (kind, error.to_string())
             }))
-        }
-        RpcCall::IdbDelete { origin, name } => {
-            if !policy::allow_storage_origin(&origin, &scope) || name.len() > policy::MAX_IDB_NAME {
-                process.refuse("storage", "an origin of another site");
-                return RpcReply::Done(Err("refused by the browser".into()));
-            }
-            RpcReply::Done(process.storage.idb_delete(&origin, &name).map_err(|e| e.to_string()))
         }
         // Answered on a thread of its own by `handle_message`.
         RpcCall::ReadFile { .. } => RpcReply::None,
@@ -1845,7 +1879,7 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use crate::gui::content::{ContentHandle, ViewSize};
@@ -2803,7 +2837,7 @@ pub(crate) mod tests {
         assert_eq!(local.get("http://localhost:1", "planted"), None);
         assert_eq!(local.get("http://localhost:1", "theirs").as_deref(), Some("secret"), "a foreign clear changes nothing");
         drop(local);
-        // IndexedDB: foreign origins are refused, own ones reach the snapshot checks.
+        // IndexedDB: legacy writes are refused for both foreign and own origins.
         let done = |reply: RpcReply| match reply {
             RpcReply::Done(r) => r,
             other => panic!("{other:?}"),
@@ -2811,9 +2845,68 @@ pub(crate) mod tests {
         let refused = Err("refused by the browser".to_string());
         assert_eq!(done(raw.call(5, RpcCall::IdbSave { origin: "http://localhost:1".into(), name: "\"d\"".into(), snapshot: vec![1, 2, 3] })), refused);
         let own = done(raw.call(6, RpcCall::IdbSave { origin: "http://127.0.0.1:1".into(), name: "\"d\"".into(), snapshot: vec![1, 2, 3] }));
-        assert!(own.is_err() && own != refused, "{own:?}");
+        assert_eq!(own, refused);
         assert!(matches!(raw.call(7, RpcCall::IdbLoad { origin: "http://localhost:1".into() }), RpcReply::Snapshots(s) if s.is_empty()));
         assert_eq!(done(raw.call(8, RpcCall::IdbDelete { origin: "http://localhost:1".into(), name: "\"d\"".into() })), refused);
+        let own = "http://127.0.0.1:1";
+        let other = "http://localhost:1";
+        assert_eq!(done(raw.call(9, RpcCall::IdbDelete { origin: own.into(), name: "\"d\"".into() })), refused);
+        let idb = |id, origin: &str, change| {
+            match raw.call(id, RpcCall::IdbChange { origin: origin.into(), name: "\"d\"".into(), revision: 0, change }) {
+                RpcReply::IdbChange(result) => result,
+                other => panic!("{other:?}"),
+            }
+        };
+        let denied = (0, "refused by the browser".to_owned());
+        assert_eq!(idb(10, other, IdbChange::Check).unwrap_err(), denied);
+        assert!(idb(11, own, IdbChange::Check).is_ok());
+        let invalid = idb(12, own, IdbChange::Replace(vec![1, 2, 3])).unwrap_err();
+        assert_ne!(invalid, denied, "authorized snapshot reaches validation");
+        assert_eq!(idb(13, own, IdbChange::Stores(Vec::new())).unwrap_err(), denied);
+        let queue = IdbChange::Queue {
+            connection: 1, generation: 1, version: 1, write: true, scope: vec!["a".into()],
+        };
+        assert_eq!(idb(14, other, queue).unwrap_err(), denied);
+    }
+
+    #[test]
+    fn indexed_db_releases_transaction_on_channel_loss() {
+        use rabbithole_engine::IdbChangeReply::{Applied, Ticket};
+        let (cfg, _jar) = cfg_with_jar();
+        let (first, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let a = Raw::new(end);
+        let (_second, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let b = Raw::new(end);
+        let origin = "http://127.0.0.1:1";
+        let name = "\"d\"";
+        let call = |renderer: &Raw, id, revision, change| {
+            match renderer.call(id, RpcCall::IdbChange { origin: origin.into(), name: name.into(), revision, change }) {
+                RpcReply::IdbChange(result) => result,
+                other => panic!("{other:?}"),
+            }
+        };
+        // One RHIDB v1 store, opaque to the browser.
+        let mut data = b"RHIDB\0\x01".to_vec();
+        data.extend(to_bytes(&((origin.to_owned(), name.to_owned()), (1u64, 1u64), ("a".to_owned(), "x".to_owned()))));
+        let Applied { generation, revision } = call(&a, 1, 0, IdbChange::Replace(data)).unwrap() else { panic!() };
+        let queue = IdbChange::Queue {
+            connection: 1, generation, version: 1, write: true, scope: vec!["a".into()],
+        };
+        let Ticket { ticket: owner, .. } = call(&a, 2, revision, queue.clone()).unwrap() else { panic!() };
+        let start = |ticket| IdbChange::Start { connection: 1, ticket };
+        assert!(matches!(call(&a, 3, revision, start(owner)), Ok(Ticket { started: true, .. })));
+        // A renderer's connection ID is local to that renderer.
+        assert!(call(&b, 1, revision, start(owner)).is_err());
+        let Ticket { ticket: waiting, .. } = call(&b, 2, revision, queue).unwrap() else { panic!() };
+        assert!(matches!(call(&b, 3, revision, start(waiting)), Ok(Ticket { started: false, .. })));
+        a.chan.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !first.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(first.exited.load(Ordering::SeqCst));
+        assert!(matches!(call(&b, 4, revision, start(waiting)), Ok(Ticket { started: true, .. })));
+        b.chan.shutdown();
     }
 
     #[test]

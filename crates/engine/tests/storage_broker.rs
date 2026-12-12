@@ -291,7 +291,7 @@ fn indexed_db_only_persists_transactions_that_write_and_preserves_untouched_stor
 }
 
 #[test]
-fn indexed_db_broker_rebases_disjoint_writers_and_aborts_a_changed_read_scope() {
+fn indexed_db_broker_rebases_disjoint_writers_and_queues_a_conflicting_reader() {
     let scratch = Scratch::new();
     let broker: Arc<dyn StorageBroker> = file_broker(&scratch.0);
     let mut first = brokered(&broker);
@@ -299,7 +299,7 @@ fn indexed_db_broker_rebases_disjoint_writers_and_aborts_a_changed_read_scope() 
     let mut a = page(&mut first, A);
     let mut b = page(&mut second, A);
     let setup = r#"
-        var db, result;
+        var db, result, observed;
         const open = indexedDB.open('concurrent', 1);
         open.onupgradeneeded = () => {
           open.result.createObjectStore('left').put('initial', 1);
@@ -309,7 +309,10 @@ fn indexed_db_broker_rebases_disjoint_writers_and_aborts_a_changed_read_scope() 
         function write(scope, store, value) {
           result = 'pending';
           const tx = db.transaction(scope, 'readwrite');
-          for (const name of scope) tx.objectStore(name).get(1);
+          for (const name of scope) {
+            const read = tx.objectStore(name).get(1);
+            if (name === 'left') read.onsuccess = () => { observed = read.result; };
+          }
           tx.objectStore(store).put(value, 1);
           tx.oncomplete = () => { result = 'complete'; };
           tx.onabort = () => { result = tx.error.name; };
@@ -328,10 +331,10 @@ fn indexed_db_broker_rebases_disjoint_writers_and_aborts_a_changed_read_scope() 
     wait(&second, &mut b, "result === 'complete'");
 
     first.eval_in_page(&mut a, "write(['left'], 'left', 'three')");
-    second.eval_in_page(&mut b, "write(['left','right'], 'right', 'discard')");
+    second.eval_in_page(&mut b, "write(['left','right'], 'right', 'queued')");
     wait(&first, &mut a, "result === 'complete'");
-    wait(&second, &mut b, "result === 'AbortError'");
-    // A fresh transaction on the previously stale connection can commit.
+    wait(&second, &mut b, "result === 'complete' && observed === 'three'");
+    // A subsequent transaction can reuse the connection.
     second.eval_in_page(&mut b, "write(['right'], 'right', 'four')");
     wait(&second, &mut b, "result === 'complete'");
     drop((a, b, first, second, broker));
@@ -367,7 +370,8 @@ fn indexed_db_stale_writer_cannot_replace_a_recreated_database() {
     wait(&first, &mut a, "!!db");
     first.eval_in_page(&mut a, r#"
         const tx = db.transaction('values', 'readwrite');
-        tx.objectStore('values').put('from the retired connection', 1);
+        tx.objectStore('values').put('before delete', 1);
+        tx.oncomplete = () => { outcome = 'complete'; };
         tx.onabort = () => { outcome = tx.error && tx.error.name; };
     "#);
 
@@ -380,8 +384,16 @@ fn indexed_db_stale_writer_cannot_replace_a_recreated_database() {
           open.onsuccess = () => { open.result.close(); rebuilt = true; };
         };
     "#);
+    for _ in 0..4 { second.tick(&mut b); }
+    assert_eq!(second.eval_in_page(&mut b, "rebuilt"), "false");
+    wait(&first, &mut a, "outcome === 'complete'");
     wait(&second, &mut b, "rebuilt");
-    wait(&first, &mut a, "outcome === 'AbortError'");
+    first.eval_in_page(&mut a, r#"
+        try {
+            db.transaction('values', 'readwrite').objectStore('values').put('stale', 1);
+        } catch (e) { outcome = e.name; }
+    "#);
+    wait(&first, &mut a, "outcome === 'InvalidStateError'");
     wait(&first, &mut a, "connectionClosed");
     second.eval_in_page(&mut b, r#"
         const check = indexedDB.open('recreated', 1);
@@ -517,8 +529,10 @@ fn indexed_db_saved_through_the_broker_is_visible_to_a_direct_engine_and_on_disk
       const request = indexedDB.open('notes');
       request.onsuccess = () => {
         const db = request.result; version = db.version;
-        const get = db.transaction('records').objectStore('records').count();
-        get.onsuccess = () => { count = get.result; db.close(); };
+        // The request succeeds before its transaction releases the read reservation.
+        const tx = db.transaction('records');
+        const get = tx.objectStore('records').count();
+        tx.oncomplete = () => { count = get.result; db.close(); };
       };
     "#);
     wait(&tab, &mut tab_page, "count === 2 && version === 3");
@@ -576,4 +590,107 @@ fn broker_rejects_snapshots_that_do_not_match_the_call_or_are_malformed() {
     assert_eq!(idb_files(&shared.dir.join("indexed-db")), before);
     // A valid snapshot for the right (origin, name) is still accepted.
     shared.broker.idb_save(ORIGIN_A, "\"notes\"", good).unwrap();
+}
+
+#[test]
+fn indexed_db_two_renderers_and_direct_tab_serialize_writes_and_release_aborts() {
+    let shared = shared();
+    let another: Arc<dyn StorageBroker> = Arc::new(FileStorageBroker::shared(
+        shared.local.clone(), shared.registry.clone(),
+    ));
+    let mut first = brokered(&shared.broker);
+    let mut second = brokered(&another);
+    let mut tab = direct(&shared);
+    let mut a = page(&mut first, A);
+    let mut b = page(&mut second, A);
+    let mut local = page(&mut tab, A);
+    let setup = r#"
+        var db, outcome;
+        const open = indexedDB.open('serial', 1);
+        open.onupgradeneeded = () => {
+          const rows = open.result.createObjectStore('rows', {autoIncrement:true});
+          rows.createIndex('byName', 'name', {unique:true});
+          open.result.createObjectStore('other', {autoIncrement:true});
+        };
+        open.onsuccess = () => { db = open.result; };
+        function add(store, name, abort) {
+          outcome = 'pending';
+          const tx = db.transaction(store, 'readwrite');
+          const request = tx.objectStore(store).add({name});
+          if (abort) request.onsuccess = () => tx.abort();
+          tx.oncomplete = () => { outcome = request.result; };
+          tx.onabort = () => { outcome = 'abort'; };
+        }
+    "#;
+    for (engine, page) in [(&mut first, &mut a), (&mut second, &mut b), (&mut tab, &mut local)] {
+        engine.eval_in_page(page, setup);
+        wait(engine, page, "!!db");
+    }
+
+    first.eval_in_page(&mut a, "add('rows', 'first', false)");
+    tab.eval_in_page(&mut local, "add('rows', 'second', true)");
+    second.eval_in_page(&mut b, "add('other', 'independent', false)");
+    wait(&second, &mut b, "outcome === 1");
+    second.eval_in_page(&mut b, "add('rows', 'second', false)");
+    wait(&first, &mut a, "outcome === 1");
+    wait(&tab, &mut local, "outcome === 'abort'");
+    wait(&second, &mut b, "outcome === 2");
+    tab.eval_in_page(&mut local, r#"
+        const tx = db.transaction('rows');
+        const index = tx.objectStore('rows').index('byName');
+        const firstKey = index.getKey('first');
+        const secondKey = index.getKey('second');
+        tx.oncomplete = () => { outcome = [firstKey.result, secondKey.result].join(); };
+    "#);
+    wait(&tab, &mut local, "outcome === '1,2'");
+}
+
+#[cfg(unix)]
+#[test]
+fn indexed_db_segmented_broker_migrates_a_v1_store_and_reopens_after_restart() {
+    let dir = Scratch::new();
+    let path = dir.0.join("indexed-db");
+    {
+        let broker: Arc<dyn StorageBroker> = file_broker(&dir.0);
+        let mut engine = brokered(&broker);
+        let mut p = page(&mut engine, A);
+        engine.eval_in_page(&mut p, IDB_WRITE);
+        wait(&engine, &mut p, "finished === true");
+    }
+    let before = idb_files(&path);
+    assert_eq!(before.len(), 1);
+    assert!(before.values().all(|v| v.starts_with(b"RHIDB\0\x01")));
+    {
+        let registry = IndexedDbRegistry::open_segmented(path.clone()).unwrap();
+        let broker: Arc<dyn StorageBroker> = Arc::new(FileStorageBroker::shared(Default::default(), registry));
+        let mut engine = brokered(&broker);
+        let mut p = page(&mut engine, A);
+        engine.eval_in_page(&mut p, r#"
+          var db, outcome;
+          const open = indexedDB.open('notes');
+          open.onsuccess = () => { db = open.result; };
+        "#);
+        wait(&engine, &mut p, "!!db");
+        assert_eq!(before, idb_files(&path));
+        engine.eval_in_page(&mut p, r#"
+          const tx = db.transaction('records', 'readwrite');
+          const add = tx.objectStore('records').add({name: 'three'});
+          tx.oncomplete = () => { db.close(); outcome = add.result; };
+        "#);
+        wait(&engine, &mut p, "outcome === 3");
+        assert!(idb_files(&path).values().all(|v| v.starts_with(b"RHIDB\0\x02")));
+    }
+    let broker: Arc<dyn StorageBroker> = file_broker(&dir.0);
+    let mut engine = brokered(&broker);
+    let mut p = page(&mut engine, A);
+    engine.eval_in_page(&mut p, r#"
+        var names;
+        const open = indexedDB.open('notes');
+        open.onsuccess = () => {
+          const tx = open.result.transaction('records');
+          const all = tx.objectStore('records').getAll();
+          tx.oncomplete = () => { names = all.result.map(row => row.name).join(); open.result.close(); };
+        };
+    "#);
+    wait(&engine, &mut p, "names === 'one,two,three'");
 }
