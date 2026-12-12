@@ -217,7 +217,11 @@ impl FdLink {
     /// Ask for a descriptor-free image credit of `len` bytes.
     #[cfg(target_os = "macos")]
     fn credit(&self, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> Option<u32> {
-        let (buffer, _) = self.request(Some((tab, epoch, kind, stream)), |id| ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len: len as u64 })?;
+        let (buffer, _fd) = self.request(Some((tab, epoch, kind, stream)), |id| ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len: len as u64 })?;
+        #[cfg(test)]
+        if kind == BUFFER_FRAME {
+            attack::on_credit(&self.out, tab, buffer, len, _fd.is_some());
+        }
         Some(buffer)
     }
 
@@ -1878,15 +1882,15 @@ fn queue() -> (Sender<Outbound>, Receiver<Outbound>) {
 }
 
 /// Hostile renderer behaviours for the shared memory tests (`RH_TEST_SHM_ATTACK`):
-/// - `truncate`: try to resize every buffer granted (smaller, larger, same
-///   size) and report each result as `trunc<size>=ok` or `trunc<size>=err:<errno>`
-///   (once), then paint normally;
+/// - `truncate`: on Linux try to resize the first granted buffer, on macOS
+///   report whether a descriptor arrived with the first frame credit;
 /// - `unknown_id`: announce frames in a buffer id that was never granted;
 /// - `huge_len`: announce a length beyond the granted buffer;
 /// - `other_tab`: announce a frame in a buffer granted to another tab.
 #[cfg(test)]
 mod attack {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd;
     use std::sync::atomic::AtomicBool;
 
@@ -1900,10 +1904,20 @@ mod attack {
     /// `ftruncate` is not in the Linux allowlist (nothing in a renderer needs it),
     /// so under `RH_SANDBOX_STRICT=1` the attempt would kill the process: skip
     /// it (the seal and the plain `EPERM` are covered by the other tests).
+    #[cfg(target_os = "linux")]
     fn strict_seccomp() -> bool {
         cfg!(target_os = "linux") && std::env::var("RH_SANDBOX_STRICT").as_deref() == Ok("1")
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn on_credit(out: &Out, tab: u64, id: u32, len: usize, has_fd: bool) {
+        lock(&GRANTS).push((tab, id));
+        if mode() == "truncate" && !REPORTED.swap(true, Ordering::SeqCst) {
+            out.send(&ToBrowser::TestReport { lines: vec![format!("granted_len={len}"), format!("granted_fd={has_fd}")] });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn on_granted(out: &Out, tab: u64, _epoch: u64, id: u32, buf: &SharedBuffer) {
         lock(&GRANTS).push((tab, id));
         if mode() != "truncate" || REPORTED.swap(true, Ordering::SeqCst) {

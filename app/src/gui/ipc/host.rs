@@ -3674,11 +3674,16 @@ pub(crate) mod tests {
         let t = TestHost::new(ProcessModel::Site, 12);
         let (handle, rx) = hostile_tab(&t, "truncate", 1, A);
         load(&handle, BLUE_PAGE);
-        assert!(until(&rx, 30, is_blue).is_some(), "the frame was composited from the shared buffer");
+        assert!(until(&rx, 30, is_blue).is_some(), "the first frame was composited");
         let pid = pid_of(&handle);
         let granted: usize = report_of(pid, "granted_len").parse().unwrap();
         assert!(granted >= 320 * 240 * 4);
+        // On macOS only the browser owns the image storage. The renderer
+        // must never receive a descriptor it could use to resize it.
+        #[cfg(target_os = "macos")]
+        assert_eq!(report_of(pid, "granted_fd"), "false");
         // ("same" is a no-op that Linux accepts.)
+        #[cfg(target_os = "linux")]
         for size in ["0", "4096", "minus4", "plus"] {
             let result = report_of(pid, &format!("trunc{size}"));
             assert!(result.starts_with("err:"), "ftruncate({size}) must fail in the renderer, got {result}");

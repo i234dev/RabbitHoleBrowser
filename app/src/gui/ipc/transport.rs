@@ -358,15 +358,18 @@ mod tests {
 
     #[test]
     fn round_trip_sizes() {
+        use super::super::protocol::{KIND_TO_BROWSER, KIND_TO_RENDERER};
         let (a, b) = Channel::pair().unwrap();
-        // 9 MiB exceeds the socket buffer: sender and receiver must overlap.
+        // 9 MiB exceeds the socket buffer. Use an ordinary message for
+        // this transfer because pixel chunks have a smaller size limit.
+        let cases = [(KIND_TO_RENDERER, 0), (KIND_TO_BROWSER, 17), (KIND_TO_BROWSER, 9 * 1024 * 1024)];
         let t = std::thread::spawn(move || {
-            for (kind, len) in [(1u8, 0usize), (2, 17), (3, 9 * 1024 * 1024)] {
+            for (kind, len) in cases {
                 a.send(kind, &pattern(len), &[]).unwrap();
             }
             a
         });
-        for (kind, len) in [(1u8, 0usize), (2, 17), (3, 9 * 1024 * 1024)] {
+        for (kind, len) in cases {
             let m = b.recv().unwrap().unwrap();
             assert_eq!(m.kind, kind);
             assert_eq!(m.payload, pattern(len));
@@ -420,6 +423,25 @@ mod tests {
     fn raw_pair() -> (Channel, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
         (Channel::from_stream(a).unwrap(), b)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pixel_message_limit_is_enforced_at_the_header() {
+        use super::super::protocol::{KIND_PIXEL_CHUNK, MAX_PIXEL_MESSAGE};
+        let (a, b) = Channel::pair().unwrap();
+        let t = std::thread::spawn(move || a.send(KIND_PIXEL_CHUNK, &pattern(MAX_PIXEL_MESSAGE), &[]).unwrap());
+        let msg = b.recv().unwrap().unwrap();
+        assert_eq!(msg.kind, KIND_PIXEL_CHUNK);
+        assert_eq!(msg.payload, pattern(MAX_PIXEL_MESSAGE));
+        t.join().unwrap();
+
+        let (ch, mut raw) = raw_pair();
+        let mut header = ((MAX_PIXEL_MESSAGE + 1) as u32).to_le_bytes().to_vec();
+        header.push(KIND_PIXEL_CHUNK);
+        raw.write_all(&header).unwrap();
+        drop(raw);
+        assert_eq!(ch.recv().unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
