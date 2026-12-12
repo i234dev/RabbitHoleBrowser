@@ -171,6 +171,9 @@ impl Decode for PixelRoute {
     }
 }
 
+/// Maximum number of frame grants the browser allows for a tab.
+pub(super) const MAX_FRAME_GRANTS: usize = 4;
+
 /// `AllocBuffer`/`FreeBuffer` kind: a frame canvas.
 pub const BUFFER_FRAME: u8 = 0;
 /// `AllocBuffer`/`FreeBuffer` kind: a decoded video picture.

@@ -342,7 +342,7 @@ Types that are not plain data today and how they cross:
 
 A frame canvas can cover up to twice the viewport height. At 1200×800 its
 pixel data can reach about 7.7 MB. The browser authorizes frame storage per
-tab and document epoch with a reusable buffer ID. A renderer keeps up to
+tab and document epoch with a reusable buffer ID. A renderer normally rotates
 three frame buffers per tab. The browser caps a single frame buffer at
 256 MiB and the frame storage reserved by each renderer at 768 MiB.
 
@@ -352,7 +352,10 @@ three frame buffers per tab. The browser caps a single frame buffer at
   shared buffer is available.
 - On macOS, the browser reserves its own storage before granting a buffer ID.
   The content worker queues its immutable canvas with the credit and frame
-  metadata. The renderer's IPC writer sends ordered fragments of at most
+  metadata. When all three slots are busy, a canvas of up to 16 MiB can
+  request a fourth credit within the same process budget. If the browser
+  declines, the worker waits for an existing slot to become available.
+  The renderer's IPC writer sends ordered fragments of at most
   64 KiB before the frame metadata. A queued frame occupies its credit until
   the compositor releases it. The socket pair requests 256 KiB of buffering
   in the renderer-to-browser direction to reduce wakeups during a transfer.

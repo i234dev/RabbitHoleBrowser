@@ -64,9 +64,7 @@ mod nav;
 
 /// After this long a renderer that has not exited is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
-/// Frame buffers granted to one tab at once (the renderer rotates at most
-/// three; a fourth is a protocol violation).
-const MAX_MAPPED: usize = 4;
+const MAX_MAPPED: usize = super::protocol::MAX_FRAME_GRANTS;
 /// Largest frame buffer granted (256 MiB: 8192 x 8192 pixels).
 const MAX_FRAME_BUFFER: usize = 256 * 1024 * 1024;
 /// Frame buffers granted to one renderer process, all tabs together; more is

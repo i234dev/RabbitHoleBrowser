@@ -1010,6 +1010,11 @@ impl FrameCredits {
     }
 
     fn acquire(&self, out: &Out, tab: u64, epoch: u64, bytes: usize) -> Option<u32> {
+        // The compositor can still hold the previous image while two new
+        // frames are in flight. Use the last permitted credit on demand
+        // for modest canvases only. Larger frames keep the usual rotation.
+        const BURST_MAX_BYTES: usize = 16 * 1024 * 1024;
+        let mut limit = if bytes <= BURST_MAX_BYTES { super::protocol::MAX_FRAME_GRANTS } else { MAX_BUFFERS };
         let mut slots = lock(&self.slots);
         let deadline = std::time::Instant::now() + FD_TIMEOUT;
         loop {
@@ -1022,17 +1027,26 @@ impl FrameCredits {
                 slot.busy = true;
                 return Some(slot.id);
             }
-            if slots.len() < MAX_BUFFERS { break; }
+            if slots.len() < limit {
+                // Only this tab's worker acquires credits. Its IPC reader
+                // can still deliver releases while we wait for the grant.
+                let extra = slots.len() >= MAX_BUFFERS;
+                drop(slots);
+                if let Some(id) = FD_LINK.get()?.credit(tab, epoch, BUFFER_FRAME, 0, bytes) {
+                    lock(&self.slots).push(FrameCredit { id, capacity: bytes, busy: true });
+                    return Some(id);
+                }
+                if !extra { return None; }
+                // The process budget may be full. Recheck the existing
+                // slots before sleeping in case a release raced the reply.
+                limit = MAX_BUFFERS;
+                slots = lock(&self.slots);
+                continue;
+            }
             let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
             let (next, _) = self.released.wait_timeout(slots, remaining).unwrap_or_else(|e| e.into_inner());
             slots = next;
         }
-        drop(slots);
-        // Only this tab's content worker acquires credits. Its IPC reader
-        // can still deliver releases while the browser grants a new slot.
-        let id = FD_LINK.get()?.credit(tab, epoch, BUFFER_FRAME, 0, bytes)?;
-        lock(&self.slots).push(FrameCredit { id, capacity: bytes, busy: true });
-        Some(id)
     }
 }
 
