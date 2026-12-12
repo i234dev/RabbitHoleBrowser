@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::net::{AbortHandle, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
 use rabbithole_engine::script::WindowHost;
-use rabbithole_engine::{FileStorageBroker, Loader, LocalStorage, StorageBroker};
+use rabbithole_engine::{FileStorageBroker, IdbChange, Loader, LocalStorage, StorageBroker};
 
 use super::child::{describe_exit, renderer_command, spawn_with_channel};
 use super::codec::{video_size_ok, VideoInfo, MAX_VIDEO_BYTES};
@@ -829,8 +829,9 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Option<Vec<u8>>>) {
     for msg in rx {
         let Some(payload) = msg else { break };
         if !dead && channel.send(KIND_TO_RENDERER, &payload, &[]).is_err() {
-            // The reader sees the same failure and reports the crash; keep
-            // draining so the queue does not grow.
+            // Wake both readers even for a local send failure. Otherwise a
+            // renderer waiting on a durable commit could wait indefinitely.
+            channel.shutdown();
             dead = true;
         }
     }
@@ -903,6 +904,9 @@ fn reader_loop(process: Arc<Process>) {
         let _tabs = lock(&process.tabs);
         process.closing.store(true, Ordering::SeqCst);
     }
+    // The process may still be referenced by network workers. Release its
+    // transaction slots as soon as the last inbound RPC has been handled.
+    process.storage.release_idb_transactions();
     let _ = process.out.send(None);
     if let Some(audio) = lock(&process.audio).take() {
         audio.close();
@@ -1767,16 +1771,19 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
             }
             RpcReply::Snapshots(process.storage.idb_load(&origin))
         }
-        RpcCall::IdbSave { origin, name, snapshot } => {
-            if !policy::allow_storage_origin(&origin, &scope) || name.len() > policy::MAX_IDB_NAME {
-                process.refuse("storage", "an origin of another site");
-                return RpcReply::Done(Err("refused by the browser".into()));
-            }
-            RpcReply::Done(process.storage.idb_save(&origin, &name, snapshot).map_err(|e| e.to_string()))
+        // A renderer cannot replace or erase the profile through the old
+        // unconditional snapshot calls, even for an authorized origin.
+        RpcCall::IdbSave { .. } | RpcCall::IdbDelete { .. } => {
+            process.refuse("storage", "unconditional IndexedDB write");
+            RpcReply::Done(Err("refused by the browser".into()))
         }
         RpcCall::IdbChange { origin, name, revision, change } => {
             if !policy::allow_storage_origin(&origin, &scope) || name.len() > policy::MAX_IDB_NAME {
                 process.refuse("storage", "an origin of another site");
+                return RpcReply::IdbChange(Err((0, "refused by the browser".into())));
+            }
+            if matches!(change, IdbChange::Stores(_)) {
+                process.refuse("storage", "IndexedDB write without a transaction");
                 return RpcReply::IdbChange(Err((0, "refused by the browser".into())));
             }
             RpcReply::IdbChange(process.storage.idb_change_with_snapshot_limit(&origin, &name, revision, change,
@@ -1788,13 +1795,6 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
                 };
                 (kind, error.to_string())
             }))
-        }
-        RpcCall::IdbDelete { origin, name } => {
-            if !policy::allow_storage_origin(&origin, &scope) || name.len() > policy::MAX_IDB_NAME {
-                process.refuse("storage", "an origin of another site");
-                return RpcReply::Done(Err("refused by the browser".into()));
-            }
-            RpcReply::Done(process.storage.idb_delete(&origin, &name).map_err(|e| e.to_string()))
         }
         // Answered on a thread of its own by `handle_message`.
         RpcCall::ReadFile { .. } => RpcReply::None,
@@ -2803,7 +2803,7 @@ pub(crate) mod tests {
         assert_eq!(local.get("http://localhost:1", "planted"), None);
         assert_eq!(local.get("http://localhost:1", "theirs").as_deref(), Some("secret"), "a foreign clear changes nothing");
         drop(local);
-        // IndexedDB: foreign origins are refused, own ones reach the snapshot checks.
+        // IndexedDB: legacy writes are refused for both foreign and own origins.
         let done = |reply: RpcReply| match reply {
             RpcReply::Done(r) => r,
             other => panic!("{other:?}"),
@@ -2811,9 +2811,68 @@ pub(crate) mod tests {
         let refused = Err("refused by the browser".to_string());
         assert_eq!(done(raw.call(5, RpcCall::IdbSave { origin: "http://localhost:1".into(), name: "\"d\"".into(), snapshot: vec![1, 2, 3] })), refused);
         let own = done(raw.call(6, RpcCall::IdbSave { origin: "http://127.0.0.1:1".into(), name: "\"d\"".into(), snapshot: vec![1, 2, 3] }));
-        assert!(own.is_err() && own != refused, "{own:?}");
+        assert_eq!(own, refused);
         assert!(matches!(raw.call(7, RpcCall::IdbLoad { origin: "http://localhost:1".into() }), RpcReply::Snapshots(s) if s.is_empty()));
         assert_eq!(done(raw.call(8, RpcCall::IdbDelete { origin: "http://localhost:1".into(), name: "\"d\"".into() })), refused);
+        let own = "http://127.0.0.1:1";
+        let other = "http://localhost:1";
+        assert_eq!(done(raw.call(9, RpcCall::IdbDelete { origin: own.into(), name: "\"d\"".into() })), refused);
+        let idb = |id, origin: &str, change| {
+            match raw.call(id, RpcCall::IdbChange { origin: origin.into(), name: "\"d\"".into(), revision: 0, change }) {
+                RpcReply::IdbChange(result) => result,
+                other => panic!("{other:?}"),
+            }
+        };
+        let denied = (0, "refused by the browser".to_owned());
+        assert_eq!(idb(10, other, IdbChange::Check).unwrap_err(), denied);
+        assert!(idb(11, own, IdbChange::Check).is_ok());
+        let invalid = idb(12, own, IdbChange::Replace(vec![1, 2, 3])).unwrap_err();
+        assert_ne!(invalid, denied, "authorized snapshot reaches validation");
+        assert_eq!(idb(13, own, IdbChange::Stores(Vec::new())).unwrap_err(), denied);
+        let queue = IdbChange::Queue {
+            connection: 1, generation: 1, version: 1, write: true, scope: vec!["a".into()],
+        };
+        assert_eq!(idb(14, other, queue).unwrap_err(), denied);
+    }
+
+    #[test]
+    fn indexed_db_releases_transaction_on_channel_loss() {
+        use rabbithole_engine::IdbChangeReply::{Applied, Ticket};
+        let (cfg, _jar) = cfg_with_jar();
+        let (first, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let a = Raw::new(end);
+        let (_second, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let b = Raw::new(end);
+        let origin = "http://127.0.0.1:1";
+        let name = "\"d\"";
+        let call = |renderer: &Raw, id, revision, change| {
+            match renderer.call(id, RpcCall::IdbChange { origin: origin.into(), name: name.into(), revision, change }) {
+                RpcReply::IdbChange(result) => result,
+                other => panic!("{other:?}"),
+            }
+        };
+        // One RHIDB v1 store, opaque to the browser.
+        let mut data = b"RHIDB\0\x01".to_vec();
+        data.extend(to_bytes(&((origin.to_owned(), name.to_owned()), (1u64, 1u64), ("a".to_owned(), "x".to_owned()))));
+        let Applied { generation, revision } = call(&a, 1, 0, IdbChange::Replace(data)).unwrap() else { panic!() };
+        let queue = IdbChange::Queue {
+            connection: 1, generation, version: 1, write: true, scope: vec!["a".into()],
+        };
+        let Ticket { ticket: owner, .. } = call(&a, 2, revision, queue.clone()).unwrap() else { panic!() };
+        let start = |ticket| IdbChange::Start { connection: 1, ticket };
+        assert!(matches!(call(&a, 3, revision, start(owner)), Ok(Ticket { started: true, .. })));
+        // A renderer's connection ID is local to that renderer.
+        assert!(call(&b, 1, revision, start(owner)).is_err());
+        let Ticket { ticket: waiting, .. } = call(&b, 2, revision, queue).unwrap() else { panic!() };
+        assert!(matches!(call(&b, 3, revision, start(waiting)), Ok(Ticket { started: false, .. })));
+        a.chan.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !first.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(first.exited.load(Ordering::SeqCst));
+        assert!(matches!(call(&b, 4, revision, start(waiting)), Ok(Ticket { started: true, .. })));
+        b.chan.shutdown();
     }
 
     #[test]

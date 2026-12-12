@@ -9,7 +9,10 @@
 //! the commit and keeps all image storage in the browser.
 
 use rabbithole_engine::net::{CookieContext, FetchError, Request, Response, ResponseType, Url};
-use rabbithole_engine::script::{IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest};
+use rabbithole_engine::script::{
+    IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest,
+    IDB_SCOPE_BYTES_LIMIT, IDB_SCOPE_COUNT_LIMIT,
+};
 
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::gui::browsing_context::BlankOrigin;
@@ -738,8 +741,51 @@ impl Encode for IdbChange {
             Self::Replace(bytes) => { w.tag(1); w.byte_vec(bytes); }
             Self::Stores(stores) => { w.tag(2); stores.encode(w); }
             Self::Delete => w.tag(3),
+            Self::Queue { connection, generation, version, write, scope } => {
+                w.tag(4);
+                w.u64(*connection);
+                w.u64(*generation);
+                w.u64(*version);
+                write.encode(w);
+                scope.encode(w);
+            }
+            Self::Start { connection, ticket } => { w.tag(5); w.u64(*connection); w.u64(*ticket); }
+            Self::Finish { connection, ticket } => { w.tag(6); w.u64(*connection); w.u64(*ticket); }
+            Self::Commit { connection, ticket, stores } => {
+                w.tag(7);
+                w.u64(*connection);
+                w.u64(*ticket);
+                stores.encode(w);
+            }
         }
     }
+}
+
+// Check the aggregate name budget before allocating each string. A scope entry
+// contains a name length alone at minimum. A store update also requires a tag
+// and at least one value length.
+fn idb_entries<T>(
+    r: &mut Reader,
+    min_size: usize,
+    mut entry: impl FnMut(String, &mut Reader) -> Result<T, WireError>,
+) -> Result<Vec<T>, WireError> {
+    let count = r.len(min_size)?;
+    if count > IDB_SCOPE_COUNT_LIMIT {
+        return Err(WireError::Length(count as u64));
+    }
+    let mut budget = IDB_SCOPE_BYTES_LIMIT;
+    let mut entries = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        let n = r.len(1)?;
+        budget = budget.checked_sub(n).ok_or(WireError::Length(n as u64))?;
+        let name = std::str::from_utf8(r.take(n)?).map_err(|_| WireError::Invalid("utf-8"))?;
+        entries.push(entry(name.to_owned(), r)?);
+    }
+    Ok(entries)
+}
+
+fn idb_updates(r: &mut Reader) -> Result<Vec<(String, IdbStoreUpdate)>, WireError> {
+    idb_entries(r, 20, |name, r| Ok((name, IdbStoreUpdate::decode(r)?)))
 }
 
 impl Decode for IdbChange {
@@ -747,13 +793,18 @@ impl Decode for IdbChange {
         Ok(match r.tag()? {
             0 => Self::Check,
             1 => Self::Replace(r.byte_vec()?),
-            2 => {
-                let count = r.len(17)?;
-                let mut stores = Vec::with_capacity(count.min(64));
-                for _ in 0..count { stores.push((String::decode(r)?, IdbStoreUpdate::decode(r)?)); }
-                Self::Stores(stores)
-            }
+            2 => Self::Stores(idb_updates(r)?),
             3 => Self::Delete,
+            4 => Self::Queue {
+                connection: r.u64()?,
+                generation: r.u64()?,
+                version: r.u64()?,
+                write: bool::decode(r)?,
+                scope: idb_entries(r, 8, |name, _| Ok(name))?,
+            },
+            5 => Self::Start { connection: r.u64()?, ticket: r.u64()? },
+            6 => Self::Finish { connection: r.u64()?, ticket: r.u64()? },
+            7 => Self::Commit { connection: r.u64()?, ticket: r.u64()?, stores: idb_updates(r)? },
             tag => return Err(WireError::Tag("IdbChange", tag)),
         })
     }
@@ -762,6 +813,7 @@ impl Decode for IdbChange {
 impl Encode for IdbChangeReply {
     fn encode(&self, w: &mut Writer) {
         match self {
+            Self::Ticket { ticket, started } => { w.tag(2); w.u64(*ticket); started.encode(w); }
             Self::Applied { generation, revision } => { w.tag(0); w.u64(*generation); w.u64(*revision); }
             Self::Stale { generation, revision, snapshot } => {
                 w.tag(1); w.u64(*generation); w.u64(*revision); w.byte_vec(snapshot);
@@ -775,6 +827,7 @@ impl Decode for IdbChangeReply {
         Ok(match r.tag()? {
             0 => Self::Applied { generation: r.u64()?, revision: r.u64()? },
             1 => Self::Stale { generation: r.u64()?, revision: r.u64()?, snapshot: r.byte_vec()? },
+            2 => Self::Ticket { ticket: r.u64()?, started: bool::decode(r)? },
             tag => return Err(WireError::Tag("IdbChangeReply", tag)),
         })
     }
@@ -898,9 +951,13 @@ mod tests {
         let whole = call_bytes(RpcCall::IdbSave {
             origin: origin.clone(), name: name.clone(), snapshot: vec![0; 275_919],
         });
-        let edit = conditional(IdbChange::Stores(vec![(
-            r#""store0""#.into(), IdbStoreUpdate::Splice { start: 1200, end: 2224, value: "p".repeat(1024) },
-        )]));
+        let edit = conditional(IdbChange::Commit {
+            connection: 1,
+            ticket: 2,
+            stores: vec![(r#""store0""#.into(), IdbStoreUpdate::Splice {
+                start: 1200, end: 2224, value: "p".repeat(1024),
+            })],
+        });
         let check = conditional(IdbChange::Check);
         let receipt = to_bytes(&ToRenderer::Reply { id: 1, payload: RpcReply::IdbChange(Ok(
             IdbChangeReply::Applied { generation: 1, revision: 2 },
@@ -922,6 +979,52 @@ mod tests {
         }
         assert!(edit < 1_200 && check < 128 && receipt < 64);
         eprintln!("idb wire envelope bytes: whole={whole} edit={edit} check={check} receipt={receipt}");
+    }
+
+    #[test]
+    fn indexed_db_transaction_messages_round_trip() {
+        for started in [false, true] {
+            same(&RpcReply::IdbChange(Ok(IdbChangeReply::Ticket { ticket: 73, started })));
+        }
+        for change in [
+            IdbChange::Queue {
+                connection: 5, generation: 7, version: 3, write: true, scope: vec!["a".into(), "猫".into()],
+            },
+            IdbChange::Start { connection: 5, ticket: 73 },
+            IdbChange::Finish { connection: 5, ticket: 73 },
+            IdbChange::Commit {
+                connection: 5,
+                ticket: 73,
+                stores: vec![
+                    ("a".into(), IdbStoreUpdate::Replace("x".into())),
+                    ("猫".into(), IdbStoreUpdate::Splice { start: 0, end: 1, value: "b".into() }),
+                ],
+            },
+        ] {
+            same(&RpcCall::IdbChange { origin: "o".into(), name: "db".into(), revision: 12, change });
+        }
+    }
+
+    #[test]
+    fn indexed_db_scope_limits_apply_to_queue_and_commit() {
+        let check = |scope: Vec<String>, allowed: bool| {
+            let stores = scope.iter().map(|name| (name.clone(), IdbStoreUpdate::Replace(String::new()))).collect();
+            for change in [
+                IdbChange::Queue { connection: 1, generation: 2, version: 1, write: true, scope },
+                IdbChange::Commit { connection: 1, ticket: 3, stores },
+            ] {
+                let result = from_bytes::<IdbChange>(&to_bytes(&change));
+                if allowed {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(result, Err(WireError::Length(_))));
+                }
+            }
+        };
+        check((0..IDB_SCOPE_COUNT_LIMIT).map(|i| i.to_string()).collect(), true);
+        check((0..=IDB_SCOPE_COUNT_LIMIT).map(|i| i.to_string()).collect(), false);
+        check(vec!["猫".into(), "a".repeat(IDB_SCOPE_BYTES_LIMIT - 3)], true);
+        check(vec!["猫".into(), "a".repeat(IDB_SCOPE_BYTES_LIMIT - 2)], false);
     }
 
     #[test]

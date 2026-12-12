@@ -69,6 +69,7 @@ impl Registry {
                 revision,
                 snapshot,
             } => self.install_snapshot(key, generation, revision, &snapshot)?,
+            IdbChangeReply::Ticket { .. } => return Err(stale_transaction()),
             IdbChangeReply::Applied { revision: 0, .. } => self.install_snapshot(key, 0, 0, &[])?,
             IdbChangeReply::Applied { .. } => {}
         }
@@ -99,102 +100,128 @@ impl IndexedDbRegistry {
         change: IdbChange,
         snapshot_limit: usize,
     ) -> io::Result<IdbChangeReply> {
-        let key = (origin.to_owned(), name.to_owned());
-        let check_size = |size| {
-            if size > snapshot_limit {
-                Err(io::Error::new(
-                    io::ErrorKind::StorageFull,
-                    "IndexedDB snapshot exceeds the broker message limit",
-                ))
-            } else {
-                Ok(())
-            }
-        };
         let mut registry = self.0.lock().unwrap();
-        if matches!(registry.backend, Some(Backend::Broker(_))) {
-            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        apply_locked(
+            &mut registry,
+            (origin.to_owned(), name.to_owned()),
+            expected,
+            change,
+            snapshot_limit,
+            false,
+        )
+    }
+}
+
+pub(super) fn apply_locked(
+    registry: &mut Registry,
+    key: (String, String),
+    expected: u64,
+    change: IdbChange,
+    snapshot_limit: usize,
+    reserved: bool,
+) -> io::Result<IdbChangeReply> {
+    let (origin, name) = (&key.0, &key.1);
+    let check_size = |size| {
+        if size > snapshot_limit {
+            Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "IndexedDB snapshot exceeds the broker message limit",
+            ))
+        } else {
+            Ok(())
         }
-        let db = registry
-            .databases
-            .get(&key)
-            .filter(|db| db.committed.version != 0);
-        let (generation, revision) = db.map_or((0, 0), |db| (db.generation, db.revision));
-        if expected != revision {
-            if let Some(db) = db {
-                check_size(db.committed.bytes(origin, name))?;
-            }
-            return Ok(IdbChangeReply::Stale {
-                generation,
-                revision,
-                snapshot: db.map_or_else(Vec::new, |db| encode_snapshot(&key, &db.committed)),
-            });
+    };
+    if matches!(registry.backend, Some(Backend::Broker(_))) {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let db = registry
+        .databases
+        .get(&key)
+        .filter(|db| db.committed.version != 0);
+    let (generation, revision) = db.map_or((0, 0), |db| (db.generation, db.revision));
+    if expected != revision {
+        if let Some(db) = db {
+            check_size(db.committed.bytes(origin, name))?;
         }
-        if registry.databases.get(&key).is_some_and(|db| {
-            let upgrading = db
-                .opens
-                .front()
-                .is_some_and(|op| op.upgrade_connection.is_some());
-            match &change {
-                IdbChange::Stores(_) => upgrading,
-                IdbChange::Replace(_) | IdbChange::Delete => {
-                    !db.connections.is_empty() || upgrading
-                }
-                IdbChange::Check => false,
-            }
-        }) {
-            return Err(stale_transaction());
-        }
-        let (generation, revision) = match change {
-            IdbChange::Check => (generation, revision),
-            IdbChange::Replace(bytes) => {
-                check_size(bytes.len())?;
-                let committed = validated_snapshot(&key, &bytes)?;
-                store_authoritative(&mut registry, &key, committed, true)?
-            }
-            IdbChange::Stores(stores) => {
-                let db = db.ok_or_else(invalid_snapshot)?;
-                if stores.is_empty() || stores.len() > db.committed.stores.len() {
-                    return Err(invalid_snapshot());
-                }
-                let mut seen = BTreeSet::new();
-                let mut committed = db.committed.clone();
-                let mut payload_bytes = 0usize;
-                for (name, value) in stores {
-                    payload_bytes = payload_bytes
-                        .saturating_add(name.len())
-                        .saturating_add(value.payload_len());
-                    if payload_bytes > MAX_ORIGIN_BYTES {
-                        return Err(invalid_snapshot());
-                    }
-                    if !seen.insert(name.clone()) {
-                        return Err(invalid_snapshot());
-                    }
-                    let slot = committed
-                        .stores
-                        .get_mut(&name)
-                        .ok_or_else(invalid_snapshot)?;
-                    *slot = value.apply(slot)?;
-                }
-                check_size(committed.bytes(origin, name))?;
-                store_authoritative(&mut registry, &key, committed, false)?
-            }
-            IdbChange::Delete => {
-                if let Some(backend) = &registry.backend {
-                    backend.erase(&key)?;
-                }
-                if let Some(db) = registry.databases.get_mut(&key) {
-                    db.committed = Committed::default();
-                    db.generation = 0;
-                    db.revision = 0;
-                }
-                (0, 0)
-            }
-        };
-        Ok(IdbChangeReply::Applied {
+        return Ok(IdbChangeReply::Stale {
             generation,
             revision,
-        })
+            snapshot: db.map_or_else(Vec::new, |db| encode_snapshot(&key, &db.committed)),
+        });
     }
+    if registry.databases.get(&key).is_some_and(|db| {
+        let upgrading = db
+            .opens
+            .front()
+            .is_some_and(|op| op.upgrade_connection.is_some());
+        match &change {
+            IdbChange::Stores(_) => upgrading || (!reserved && !db.transactions.is_empty()),
+            IdbChange::Replace(_) | IdbChange::Delete => {
+                !db.connections.is_empty() || !db.transactions.is_empty() || upgrading
+            }
+            IdbChange::Check => false,
+            _ => true,
+        }
+    }) {
+        return Err(stale_transaction());
+    }
+    let (generation, revision) = match change {
+        IdbChange::Check => (generation, revision),
+        IdbChange::Queue { .. }
+        | IdbChange::Start { .. }
+        | IdbChange::Finish { .. }
+        | IdbChange::Commit { .. } => return Err(stale_transaction()),
+        IdbChange::Replace(bytes) => {
+            check_size(bytes.len())?;
+            let committed = validated_snapshot(&key, &bytes)?;
+            if db.is_some_and(|db| committed.version <= db.committed.version) {
+                return Err(stale_transaction());
+            }
+            store_authoritative(registry, &key, committed, true)?
+        }
+        IdbChange::Stores(stores) => {
+            let db = db.ok_or_else(invalid_snapshot)?;
+            if stores.is_empty() || stores.len() > db.committed.stores.len() {
+                return Err(invalid_snapshot());
+            }
+            let mut seen = BTreeSet::new();
+            let mut committed = db.committed.clone();
+            let mut payload_bytes = 0usize;
+            for (name, value) in stores {
+                payload_bytes = payload_bytes
+                    .saturating_add(name.len())
+                    .saturating_add(value.payload_len());
+                if payload_bytes > MAX_ORIGIN_BYTES {
+                    return Err(invalid_snapshot());
+                }
+                if !seen.insert(name.clone()) {
+                    return Err(invalid_snapshot());
+                }
+                let slot = committed
+                    .stores
+                    .get_mut(&name)
+                    .ok_or_else(invalid_snapshot)?;
+                *slot = value.apply(slot)?;
+            }
+            check_size(committed.bytes(origin, name))?;
+            store_authoritative(registry, &key, committed, false)?
+        }
+        IdbChange::Delete => {
+            if let Some(backend) = &registry.backend {
+                backend.erase(&key)?;
+            }
+            if let Some(db) = registry.databases.get_mut(&key) {
+                db.committed = Committed::default();
+                db.generation = 0;
+                db.revision = 0;
+            }
+            (0, 0)
+        }
+    };
+    Ok(IdbChangeReply::Applied {
+        generation,
+        revision,
+    })
 }
 
 fn validate_quota(registry: &Registry, key: &(String, String), data: &Committed) -> io::Result<()> {
@@ -277,7 +304,7 @@ pub(super) fn persist_schema(
             db.revision = revision;
             Ok(())
         }
-        IdbChangeReply::Stale { .. } => Err(stale_transaction()),
+        IdbChangeReply::Stale { .. } | IdbChangeReply::Ticket { .. } => Err(stale_transaction()),
     }
 }
 
@@ -286,6 +313,7 @@ pub(super) fn persist_changes(
     key: &(String, String),
     pinned: &Stores,
     changes: &Stores,
+    reservation: Option<(u64, u64)>,
 ) -> io::Result<()> {
     let broker = registry.change_broker();
     let original_generation = registry.databases[key].generation;
@@ -313,7 +341,16 @@ pub(super) fn persist_changes(
             .iter()
             .map(|(name, data)| (name.clone(), IdbStoreUpdate::between(&pinned[name], data)))
             .collect();
-        match broker.idb_change(&key.0, &key.1, db.revision, IdbChange::Stores(stores))? {
+        let change = match reservation {
+            Some((connection, ticket)) => IdbChange::Commit {
+                connection,
+                ticket,
+                stores,
+            },
+            None => IdbChange::Stores(stores),
+        };
+        match broker.idb_change(&key.0, &key.1, db.revision, change)? {
+            IdbChangeReply::Ticket { .. } => return Err(stale_transaction()),
             IdbChangeReply::Applied {
                 generation,
                 revision,

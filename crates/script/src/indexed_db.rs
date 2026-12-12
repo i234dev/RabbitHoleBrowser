@@ -13,6 +13,11 @@ use rabbithole_js::{JsResult, Realm, Value, V};
 
 mod changes;
 mod store_update;
+mod tickets;
+pub use tickets::IdbSession;
+use tickets::{Lease, Reservation};
+#[cfg(unix)]
+mod segments;
 
 use changes::{persist_changes, persist_schema, stale_transaction, storage_error, store_authoritative};
 use crate::{IdbChange, IdbChangeReply};
@@ -91,6 +96,8 @@ impl Backend {
 struct Disk {
     dir: PathBuf,
     _lock: File,
+    #[cfg(unix)]
+    segments: segments::Segments,
 }
 
 impl Disk {
@@ -99,7 +106,11 @@ impl Disk {
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .open(dir.join(".lock"))?;
         lock.try_lock()?;
-        Ok(Self { dir, _lock: lock })
+        Ok(Self {
+            dir, _lock: lock,
+            #[cfg(unix)]
+            segments: segments::Segments::default(),
+        })
     }
 
     fn path(&self, key: &(String, String)) -> PathBuf {
@@ -123,17 +134,25 @@ impl Disk {
             let path = file.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("idb") { continue; }
             if !file.file_type()?.is_file() { return Err(invalid_snapshot()); }
-            let bytes = std::fs::read(&path)?;
-            let (key, committed) = read_snapshot(&bytes)?;
+            #[cfg(unix)]
+            let (key, committed) = self.read_database(&path)?;
+            #[cfg(not(unix))]
+            let (key, committed) = read_snapshot(&std::fs::read(&path)?)?;
             if self.path(&key) != path { return Err(invalid_snapshot()); }
             if committed.version != 0 {
                 databases.insert(key, Database { committed, ..Database::default() });
             }
         }
+        #[cfg(unix)]
+        self.recover_segments()?;
         Ok(databases)
     }
 
     fn save(&self, key: &(String, String), data: &Committed) -> io::Result<()> {
+        #[cfg(unix)]
+        if self.segments.uses_manifest(&self.path(key)) {
+            return self.save_segments(key, data);
+        }
         rabbithole_net::storage_io::atomic_write(&self.path(key), |file| {
             let mut out = BufWriter::with_capacity(8 * 1024, file);
             write_snapshot(&mut out, key, data)?;
@@ -149,7 +168,7 @@ fn encode_snapshot(key: &(String, String), data: &Committed) -> Vec<u8> {
     out
 }
 
-/// The `.idb` bytes of one database, shared by the file and broker paths.
+/// The RHIDB v1 bytes of one database, also used on the broker path.
 fn write_snapshot(out: &mut impl Write, key: &(String, String), data: &Committed) -> io::Result<()> {
     out.write_all(STORAGE_HEADER)?;
     write_string(out, &key.0)?;
@@ -228,6 +247,7 @@ struct Transaction {
     generation: u64,
     /// Once started, the transaction reads these immutable scoped payloads.
     pinned: Option<Stores>,
+    remote: Option<Reservation>,
 }
 
 #[derive(Debug)]
@@ -288,7 +308,20 @@ impl IndexedDbRegistry {
     /// Open the databases associated with one browser profile. A second process
     /// cannot write a stale copy of the same profile while this registry is live.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
-        let disk = Disk::open(dir)?;
+        Self::from_disk(Disk::open(dir)?)
+    }
+
+    /// Opt in to per-store segments on an experimental Unix profile. The first
+    /// write to each database replaces its v1 file with a v2 manifest. Older
+    /// readers will then reject the profile, even if a database is deleted.
+    #[cfg(unix)]
+    pub fn open_segmented(dir: PathBuf) -> io::Result<Self> {
+        let mut disk = Disk::open(dir)?;
+        disk.segments.enabled = true;
+        Self::from_disk(disk)
+    }
+
+    fn from_disk(disk: Disk) -> io::Result<Self> {
         let mut databases = disk.load()?;
         let mut registry = Registry { backend: Some(Backend::Disk(disk)), ..Registry::default() };
         for db in databases.values_mut() {
@@ -315,7 +348,7 @@ impl IndexedDbRegistry {
     pub fn quota(&self) -> usize { MAX_ORIGIN_BYTES }
 
     /// Committed databases of `origin` as `(name, snapshot bytes)` in the
-    /// on-disk `.idb` format, from the in-memory state (which is what a
+    /// RHIDB v1 format, from the in-memory state (which is what a
     /// non-brokered tab sees). For serving a sandboxed renderer.
     pub fn snapshots(&self, origin: &str) -> Vec<(String, Vec<u8>)> {
         let mut registry = self.0.lock().unwrap();
@@ -337,6 +370,9 @@ impl IndexedDbRegistry {
         let committed = validated_snapshot(&key, snapshot)?;
         let mut registry = self.0.lock().unwrap();
         registry.ensure_origin(origin);
+        if registry.databases.get(&key).is_some_and(|db| !db.transactions.is_empty()) {
+            return Err(stale_transaction());
+        }
         store_authoritative(&mut registry, &key, committed, true)?;
         Ok(())
     }
@@ -346,6 +382,9 @@ impl IndexedDbRegistry {
         let key = (origin.to_string(), name.to_string());
         let mut registry = self.0.lock().unwrap();
         registry.ensure_origin(origin);
+        if registry.databases.get(&key).is_some_and(|db| !db.transactions.is_empty()) {
+            return Err(stale_transaction());
+        }
         if let Some(backend) = &registry.backend {
             backend.erase(&key)?;
         }
@@ -591,13 +630,30 @@ fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticke
         }
         return ConnectionState::Wait;
     }
+    if !db.transactions.is_empty() { return ConnectionState::Wait; }
     if op.deleting {
         let empty = Committed::default();
         let removed = if let Some(broker) = change_broker {
-            broker.idb_change(&key.0, &key.1, db.revision, IdbChange::Delete).and_then(|reply| match reply {
-                IdbChangeReply::Applied { .. } => Ok(()),
-                IdbChangeReply::Stale { .. } => Err(stale_transaction()),
-            })
+            match broker.idb_change(&key.0, &key.1, db.revision, IdbChange::Delete) {
+                Ok(IdbChangeReply::Applied { .. }) => Ok(()),
+                // A writer may finish while deletion waits. Retry only within
+                // the same generation, never against a recreated database.
+                Ok(IdbChangeReply::Stale { generation, revision, snapshot })
+                    if broker.supports_idb_transactions() && generation == db.generation && revision > db.revision =>
+                {
+                    if let Ok(data) = validated_snapshot(key, &snapshot) {
+                        db.committed = data;
+                        db.revision = revision;
+                        return ConnectionState::Wait;
+                    }
+                    Err(invalid_snapshot())
+                }
+                Ok(_) => Err(stale_transaction()),
+                Err(error) if broker.supports_idb_transactions() && error.kind() == io::ErrorKind::WouldBlock => {
+                    return ConnectionState::Wait;
+                }
+                Err(error) => Err(error),
+            }
         } else {
             registry.backend.as_ref().map_or(Ok(()), |backend| backend.erase(key))
         };
@@ -735,9 +791,19 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
             let tx_scope = scope(realm, &arg(args, 3))?;
             let write = matches!(arg(args, 4).v(), V::Bool(true));
             let id = state.ticket();
+            let broker = state.change_broker().filter(|b| b.supports_idb_transactions());
             if let Some(db) = state.databases.get_mut(&key) {
                 if db.connections.get(&ticket) == Some(&owner) {
-                    db.transactions.push_back(Transaction { id, owner, scope: tx_scope, write, generation: 0, pinned: None });
+                    let remote = if let Some(broker) = broker {
+                        match Lease::acquire(broker, &key, db, ticket, write, &tx_scope) {
+                            Ok(lease) => Some(Reservation::Renderer(lease)),
+                            Err(_) => {
+                                let _ = state.refresh(&key);
+                                return Ok(Value::Null);
+                            }
+                        }
+                    } else { None };
+                    db.transactions.push_back(Transaction { id, owner, scope: tx_scope, write, generation: 0, pinned: None, remote });
                     return Ok(number(id));
                 }
             }
@@ -745,7 +811,21 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
         }
         "startTx" => {
             let Some(db) = state.databases.get_mut(&key) else { return Ok(Value::Undefined); };
-            let previously_started = db.transactions.iter().any(|tx| tx.owner == owner && tx.id == ticket && tx.pinned.is_some());
+            let Some(tx) = db.transactions.iter().find(|tx| tx.owner == owner && tx.id == ticket)
+                else { return Ok(Value::Undefined); };
+            let previously_started = tx.pinned.is_some();
+            if !previously_started {
+                if let Some(Reservation::Renderer(lease)) = &tx.remote {
+                    match lease.start() {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(Value::Null),
+                        Err(_) => {
+                            let _ = state.refresh(&key);
+                            return Ok(Value::Undefined);
+                        }
+                    }
+                }
+            }
             let mut start = start_transaction(db, owner, ticket);
             if start == TransactionStart::Started && !previously_started && state.change_broker().is_some() {
                 let revision = state.databases[&key].revision;
@@ -779,7 +859,16 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
             if !records.keys().all(|name| pinned.contains_key(name)) { return Ok(Value::Bool(false)); }
             if !records.is_empty() {
                 let pinned = pinned.clone();
-                persist_changes(&mut state, &key, &pinned, &records).map_err(|error| storage_error(realm, error))?;
+                let reservation = match &tx.remote {
+                    Some(Reservation::Renderer(lease)) => Some((lease.connection, lease.ticket)),
+                    _ => None,
+                };
+                if let Err(error) = persist_changes(&mut state, &key, &pinned, &records, reservation) {
+                    if reservation.is_some() && error.kind() == io::ErrorKind::WouldBlock {
+                        let _ = state.refresh(&key);
+                    }
+                    return Err(storage_error(realm, error));
+                }
             }
             Ok(Value::Bool(true))
         }
@@ -873,10 +962,10 @@ mod tests {
         };
         let scope = BTreeSet::from(["in scope".to_owned()]);
         db.transactions.push_back(Transaction {
-            id: 3, owner: 1, scope: scope.clone(), write: true, generation: 0, pinned: None,
+            id: 3, owner: 1, scope: scope.clone(), write: true, generation: 0, pinned: None, remote: None,
         });
         db.transactions.push_back(Transaction {
-            id: 4, owner: 2, scope, write: false, generation: 0, pinned: None,
+            id: 4, owner: 2, scope, write: false, generation: 0, pinned: None, remote: None,
         });
 
         assert_eq!(start_transaction(&mut db, 1, 3), TransactionStart::Started);

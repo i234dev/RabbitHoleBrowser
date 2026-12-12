@@ -97,19 +97,50 @@ fn send_pixels(channel: &Channel, route: PixelRoute, bytes: &[u8]) -> bool {
 pub(super) struct Rpc {
     out: Out,
     next: AtomicU64,
-    waiting: Mutex<HashMap<u64, SyncSender<RpcReply>>>,
+    // None once the reader exits. Registration and disconnect share this
+    // lock so a concurrent caller can never wait on a closed channel.
+    waiting: Mutex<Option<HashMap<u64, SyncSender<RpcReply>>>>,
+}
+
+struct RpcReader<'a>(&'a Rpc);
+
+impl Drop for RpcReader<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.waiting).take();
+    }
 }
 
 impl Rpc {
-    /// Run `call` in the browser and wait for the answer (`None` when the
-    /// browser does not answer in time).
+    /// A timeout cannot distinguish a slow durable commit from a failed
+    /// write. It could also strand a queue ticket before its ID arrives.
+    /// Wait for the browser's reply or disconnection on these operations.
     fn call(&self, tab: u64, epoch: u64, call: RpcCall) -> RpcReply {
+        let idb = matches!(call, RpcCall::IdbChange { .. });
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let payload = to_bytes(&ToBrowser::Call { id, tab, epoch, call });
+        if payload.len() > super::transport::MAX_PAYLOAD {
+            return if idb {
+                RpcReply::IdbChange(Err((1, "IndexedDB call exceeds the message limit".into())))
+            } else {
+                RpcReply::None
+            };
+        }
         let (tx, rx) = sync_channel(1);
-        lock(&self.waiting).insert(id, tx);
-        self.out.send(&ToBrowser::Call { id, tab, epoch, call });
-        let reply = rx.recv_timeout(CALL_TIMEOUT).unwrap_or(RpcReply::None);
-        lock(&self.waiting).remove(&id);
+        {
+            let mut waiting = lock(&self.waiting);
+            let Some(calls) = waiting.as_mut() else { return RpcReply::None };
+            calls.insert(id, tx);
+        }
+        let reply = if self.out.0.send(Outbound::Control(payload)).is_err() {
+            RpcReply::None
+        } else if idb {
+            rx.recv().unwrap_or(RpcReply::None)
+        } else {
+            rx.recv_timeout(CALL_TIMEOUT).unwrap_or(RpcReply::None)
+        };
+        if let Some(calls) = lock(&self.waiting).as_mut() {
+            calls.remove(&id);
+        }
         reply
     }
 
@@ -120,7 +151,7 @@ impl Rpc {
     }
 
     fn reply(&self, id: u64, payload: RpcReply) {
-        if let Some(tx) = lock(&self.waiting).remove(&id) {
+        if let Some(tx) = lock(&self.waiting).as_mut().and_then(|calls| calls.remove(&id)) {
             let _ = tx.try_send(payload);
         }
     }
@@ -422,7 +453,21 @@ impl StorageBroker for RemoteStorageBroker {
         done(self.0.call(0, 0, RpcCall::IdbSave { origin: origin.to_string(), name: name.to_string(), snapshot }))
     }
     fn supports_idb_changes(&self) -> bool { true }
+    fn supports_idb_transactions(&self) -> bool { true }
     fn idb_change(&self, origin: &str, name: &str, revision: u64, change: rabbithole_engine::IdbChange) -> io::Result<rabbithole_engine::IdbChangeReply> {
+        use rabbithole_engine::script::{IdbChange, IDB_SCOPE_BYTES_LIMIT, IDB_SCOPE_COUNT_LIMIT};
+        // A legitimate oversized web request must not trigger a protocol
+        // violation and disconnect every tab in this renderer.
+        let fits = match &change {
+            IdbChange::Queue { scope, .. } => scope.len() <= IDB_SCOPE_COUNT_LIMIT
+                && scope.iter().map(String::len).sum::<usize>() <= IDB_SCOPE_BYTES_LIMIT,
+            IdbChange::Commit { stores, .. } | IdbChange::Stores(stores) => stores.len() <= IDB_SCOPE_COUNT_LIMIT
+                && stores.iter().map(|(name, _)| name.len()).sum::<usize>() <= IDB_SCOPE_BYTES_LIMIT,
+            _ => true,
+        };
+        if !fits {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "IndexedDB transaction scope too large"));
+        }
         match self.0.call(0, 0, RpcCall::IdbChange { origin: origin.into(), name: name.into(), revision, change }) {
             RpcReply::IdbChange(Ok(result)) => Ok(result),
             RpcReply::IdbChange(Err((kind, message))) => {
@@ -1628,13 +1673,15 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
                 payload
             }
         };
-        if let Err(e) = channel.send(KIND_TO_BROWSER, &payload, &[]) {
-            // Too large for the channel (an inline frame): drop it; any
-            // other error means the browser is gone and the reader exits.
-            if e.kind() != std::io::ErrorKind::InvalidInput {
-                return;
-            }
-            eprintln!("rabbithole renderer: dropped a message: {e}");
+        if payload.len() > super::transport::MAX_PAYLOAD {
+            // Inline frames can exceed the channel limit. RPCs are checked
+            // before enqueueing, so dropping a frame cannot orphan a waiter.
+            eprintln!("rabbithole renderer: dropped an oversized message");
+            continue;
+        }
+        if channel.send(KIND_TO_BROWSER, &payload, &[]).is_err() {
+            channel.shutdown();
+            return;
         }
     }
 }
@@ -1725,7 +1772,7 @@ pub fn run() -> i32 {
     let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
     let proc = Arc::new(Proc {
         out: out.clone(),
-        rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) }),
+        rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())) }),
         net: Arc::new(Net::new(out.clone())),
         tabs: Mutex::new(HashMap::new()),
         base: OnceLock::new(),
@@ -1734,6 +1781,7 @@ pub fn run() -> i32 {
     // (below, on `Hello`), so that the whole process is covered even where a
     // Landlock domain only reaches threads created after it. Until then
     // messages for the browser wait in the queue.
+    let _reader = RpcReader(&proc.rpc);
     let mut pending_threads = Some(rx);
     loop {
         let message = match channel.recv() {
@@ -1835,7 +1883,7 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
 pub(super) fn connect_for_tests(channel: Arc<Channel>) -> (Arc<Net>, Arc<Rpc>) {
     let (tx, rx) = queue();
     let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
-    let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) });
+    let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())) });
     let net = Arc::new(Net::new(out));
     {
         let channel = channel.clone();
@@ -1844,6 +1892,7 @@ pub(super) fn connect_for_tests(channel: Arc<Channel>) -> (Arc<Net>, Arc<Rpc>) {
     {
         let (rpc, net) = (rpc.clone(), net.clone());
         std::thread::spawn(move || {
+            let _reader = RpcReader(&rpc);
             while let Ok(Some(message)) = channel.recv() {
                 if let Ok(msg) = from_bytes::<ToRenderer>(&message.payload) {
                     deliver(&rpc, &net, msg);
@@ -2033,6 +2082,27 @@ mod self_check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_db_calls_wake_on_disconnect() {
+        let (browser, end) = Channel::pair().unwrap();
+        let (_net, rpc) = connect_for_tests(Arc::new(end));
+        let storage = storage_for_tests(&rpc);
+        let (tx, rx) = channel();
+        let caller = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let result = storage.idb_change("o", "d", 0, rabbithole_engine::IdbChange::Check);
+                tx.send(result.is_err()).unwrap();
+            }
+        });
+        // The first call is in flight. The second begins after disconnection.
+        assert!(browser.recv().unwrap().is_some());
+        browser.shutdown();
+        for _ in 0..2 {
+            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        caller.join().unwrap();
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

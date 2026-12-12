@@ -33,12 +33,13 @@ use crate::LocalStorage;
 pub struct FileStorageBroker {
     local: Arc<Mutex<LocalStorage>>,
     indexed_db: IndexedDbRegistry,
+    idb_session: rabbithole_script::IdbSession,
 }
 
 impl FileStorageBroker {
     /// Wrap the browser's existing `localStorage` area and IndexedDB registry.
     pub fn shared(local: Arc<Mutex<LocalStorage>>, indexed_db: IndexedDbRegistry) -> Self {
-        Self { local, indexed_db }
+        Self { local, idb_session: indexed_db.session(), indexed_db }
     }
 
     /// Load `local_storage_file` and open (and lock) `indexed_db_dir` as a
@@ -50,7 +51,12 @@ impl FileStorageBroker {
     /// Commit only states the renderer can receive again on a revision mismatch.
     pub fn idb_change_with_snapshot_limit(&self, origin: &str, name: &str, revision: u64,
         change: IdbChange, limit: usize) -> io::Result<IdbChangeReply> {
-        self.indexed_db.apply_change_with_snapshot_limit(origin, name, revision, change, limit)
+        self.idb_session.apply_change_with_snapshot_limit(origin, name, revision, change, limit)
+    }
+
+    /// Release queued and active tickets even when another thread still holds the process.
+    pub fn release_idb_transactions(&self) {
+        self.idb_session.disconnect();
     }
 
     /// Write any `localStorage` change that is not on disk yet.
@@ -80,10 +86,11 @@ impl StorageBroker for FileStorageBroker {
         self.indexed_db.store_snapshot(origin, name, &snapshot)
     }
 
+    fn supports_idb_transactions(&self) -> bool { true }
     fn supports_idb_changes(&self) -> bool { true }
 
     fn idb_change(&self, origin: &str, name: &str, revision: u64, change: IdbChange) -> io::Result<IdbChangeReply> {
-        self.indexed_db.apply_change(origin, name, revision, change)
+        self.idb_change_with_snapshot_limit(origin, name, revision, change, usize::MAX)
     }
 
     fn idb_delete(&self, origin: &str, name: &str) -> io::Result<()> {

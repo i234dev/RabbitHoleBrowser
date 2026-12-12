@@ -83,7 +83,11 @@ impl Profile {
     /// IndexedDB directory leaves the engine's isolated memory store intact.
     pub fn configure_web_storage(&self, engine: &mut rabbithole_engine::Engine) {
         engine.set_local_storage_path(self.local_storage_path());
-        if let Err(error) = engine.set_indexed_db_storage_path(self.dir.join("indexed-db")) {
+        let segmented = cfg!(unix)
+            && std::env::var("RH_IDB_SEGMENTS_TEST").as_deref() == Ok("1")
+            && self.dir.is_absolute()
+            && std::env::var_os("RABBITHOLE_PROFILE").as_deref() == Some(self.dir.as_os_str());
+        if let Err(error) = self.configure_indexed_db(engine, segmented) {
             eprintln!("RabbitHole IndexedDB profile storage: {error}");
         }
         let cache = rabbithole_engine::script::CacheStorage::open(self.dir.join("cache-storage.bin"));
@@ -92,6 +96,24 @@ impl Profile {
         }) {
             eprintln!("RabbitHole Cache Storage profile: {error}");
         }
+    }
+
+    fn configure_indexed_db(&self, engine: &mut rabbithole_engine::Engine, segmented: bool) -> std::io::Result<()> {
+        // Keep experimental files in a separate directory even if an existing
+        // profile is explicitly selected. Private windows never match it.
+        #[cfg(not(unix))]
+        let _ = segmented;
+        #[cfg(unix)]
+        if segmented {
+            let path = self.dir.join("indexed-db-segment-test");
+            std::fs::create_dir_all(&path)?;
+            if !std::fs::symlink_metadata(&path)?.is_dir() {
+                return Err(std::io::Error::other("expected an isolated IndexedDB test directory"));
+            }
+            engine.indexed_db = rabbithole_engine::script::IndexedDbRegistry::open_segmented(path)?;
+            return Ok(());
+        }
+        engine.set_indexed_db_storage_path(self.dir.join("indexed-db"))
     }
 
     /// Load the persisted cookie jar (empty when missing).
@@ -361,6 +383,27 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn indexed_db_segment_test_profile_is_isolated() {
+        use rabbithole_engine::script::IndexedDbRegistry;
+        let dir = std::env::temp_dir().join(format!("rh-segment-profile-{}-{}", std::process::id(), now_secs()));
+        std::fs::create_dir(&dir).unwrap();
+        let profile = Profile::at(&dir);
+        let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
+        profile.configure_indexed_db(&mut engine, true).unwrap();
+        let test_dir = dir.join("indexed-db-segment-test");
+        assert!(IndexedDbRegistry::open(test_dir.clone()).is_err());
+        assert!(!dir.join("indexed-db").exists());
+        drop(engine);
+        let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
+        profile.configure_indexed_db(&mut engine, false).unwrap();
+        assert!(IndexedDbRegistry::open(test_dir).is_ok());
+        assert!(IndexedDbRegistry::open(dir.join("indexed-db")).is_err());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn previous_run_from_marker_text() {
