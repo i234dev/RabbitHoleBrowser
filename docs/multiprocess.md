@@ -351,9 +351,12 @@ three frame buffers per tab. The browser caps a single frame buffer at
   presents directly from it. The renderer can send a frame inline when no
   shared buffer is available.
 - On macOS, the browser reserves its own storage before granting a buffer ID.
-  The renderer writes ordered fragments of at most 64 KiB over the existing
-  socket. Socket backpressure limits the data awaiting delivery. The browser
-  presents only an assembled image whose byte length matches its dimensions.
+  The content worker queues its immutable canvas with the credit and frame
+  metadata. The renderer's IPC writer sends ordered fragments of at most
+  64 KiB before the frame metadata. A queued frame occupies its credit until
+  the compositor releases it. The socket pair requests 256 KiB of buffering
+  in the renderer-to-browser direction to reduce wakeups during a transfer.
+  The browser presents only complete images whose size matches their dimensions.
   When the renderer cannot obtain a credit, it leaves the previous frame on
   screen until a new one is ready.
 

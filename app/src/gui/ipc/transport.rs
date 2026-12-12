@@ -2,8 +2,8 @@
 //! descriptor passing (`SCM_RIGHTS`). See docs/multiprocess.md ("Transport").
 //!
 //! Wire format: `u32 length (LE) + u8 kind + payload`. File descriptors travel
-//! as ancillary data attached to the header bytes of the same message. Frame
-//! pixels never go through here: they use [`super::shm`].
+//! as ancillary data attached to the header bytes of the same message.
+//! macOS sends credited pixel chunks here. Linux uses [`super::shm`].
 //!
 //! The peer may be hostile: an announced length above [`MAX_PAYLOAD`] is an
 //! error before any allocation, payload memory grows only as bytes actually
@@ -101,8 +101,10 @@ impl Channel {
     /// A channel for the parent and the raw child end to hand to
     /// [`super::child::spawn_with_channel`].
     pub fn pair_for_child() -> io::Result<(Channel, OwnedFd)> {
-        let (a, b) = UnixStream::pair()?;
-        Ok((Channel::from_stream(a)?, OwnedFd::from(b)))
+        let (browser, renderer) = UnixStream::pair()?;
+        #[cfg(target_os = "macos")]
+        tune_pixel_stream(&browser, &renderer);
+        Ok((Channel::from_stream(browser)?, OwnedFd::from(renderer)))
     }
 
     /// Shuts the socket down in both directions: a thread blocked in `recv`
@@ -233,6 +235,27 @@ impl Channel {
             }
         }
         Ok(Some(Message { kind, payload, fds }))
+    }
+}
+
+/// Darwin's default local stream buffers can be smaller than one pixel
+/// fragment. Give the renderer-to-browser direction space for several
+/// fragments so a single send need not wake the reader repeatedly.
+#[cfg(target_os = "macos")]
+fn tune_pixel_stream(browser: &UnixStream, renderer: &UnixStream) {
+    let size: libc::c_int = (4 * super::pixel_chunks::MAX_CHUNK) as libc::c_int;
+    for (socket, option) in [(browser, libc::SO_RCVBUF), (renderer, libc::SO_SNDBUF)] {
+        // SAFETY: socket is live and size is a c_int with the stated length.
+        // Tuning is optional. A smaller system limit still supports the wire format.
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                std::ptr::addr_of!(size).cast(),
+                mem::size_of_val(&size) as libc::socklen_t,
+            );
+        }
     }
 }
 
