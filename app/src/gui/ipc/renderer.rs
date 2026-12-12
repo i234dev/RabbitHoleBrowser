@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
-use std::os::fd::OwnedFd;
+use super::OwnedFd;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
@@ -225,7 +225,7 @@ impl FdLink {
         Some(buffer)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn alloc(&self, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> Option<(u32, SharedBuffer)> {
         let (buffer, fd) = self.request(Some((tab, epoch, kind, stream)), |id| ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len: len as u64 })?;
         match SharedBuffer::map_readwrite(fd?, len) {
@@ -973,7 +973,7 @@ impl Pool {
 /// the browser creates (one round trip; the pool keeps it for the next
 /// frames). None: paint inline (no buffer free, the browser refused, or it
 /// did not answer).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> Option<(u32, usize)> {
     let bytes = pixels.len().checked_mul(4).filter(|b| *b > 0)?;
     {
@@ -991,7 +991,7 @@ fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> O
     // The pool is not locked while we wait: the reader thread releases into it.
     let link = FD_LINK.get()?;
     let (id, buf) = link.alloc(tab, epoch, BUFFER_FRAME, 0, bytes)?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     attack::on_granted(out, tab, epoch, id, &buf);
     let mut pool = lock(&ctx.pool);
     if !pool.has_room() {
@@ -1083,7 +1083,7 @@ static VIDEO_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct VideoSlot {
     id: u32,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     buf: SharedBuffer,
     #[cfg(target_os = "macos")]
     capacity: usize,
@@ -1093,7 +1093,7 @@ struct VideoSlot {
 
 impl VideoSlot {
     fn len(&self) -> usize {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         { self.buf.len() }
         #[cfg(target_os = "macos")]
         { self.capacity }
@@ -1246,7 +1246,7 @@ impl VideoState {
             let Some(link) = FD_LINK.get() else { return };
             #[cfg(target_os = "macos")]
             let Some(id) = link.credit(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let Some((id, buf)) = link.alloc(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
             st = lock(&self.inner);
             if st.stream != stream || st.slots.len() >= MAX_VIDEO_BUFFERS || st.sent_serial == Some(serial) {
@@ -1256,22 +1256,22 @@ impl VideoState {
                 return;
             }
             VIDEO_BYTES.fetch_add(bytes, Ordering::Relaxed);
-            st.slots.push(VideoSlot { id, #[cfg(target_os = "linux")] buf, #[cfg(target_os = "macos")] capacity: bytes, busy: false });
+            st.slots.push(VideoSlot { id, #[cfg(any(target_os = "linux", windows))] buf, #[cfg(target_os = "macos")] capacity: bytes, busy: false });
             index = Some(st.slots.len() - 1);
         }
         let Some(index) = index else { return };
         let started = std::time::Instant::now();
         let slot = &mut st.slots[index];
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         slot.buf.as_mut_bytes()[..bytes].copy_from_slice(&pic.rgba);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let copy = started.elapsed();
         slot.busy = true;
         let (id, len) = (slot.id, slot.len());
         st.sent_serial = Some(serial);
         st.seq += 1;
         let seq = st.seq;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         st.record_copy(copy, pic.width, pic.height, "copy_avg_us");
         drop(st);
         #[cfg(target_os = "macos")]
@@ -1426,7 +1426,7 @@ impl Drop for RemoteAudioOutput {
 
 struct TabCtx {
     inbox: Sender<Inbox>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pool: Mutex<Pool>,
     #[cfg(target_os = "macos")]
     frame_credits: FrameCredits,
@@ -1511,7 +1511,7 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(target_os = "linux")] pool: Mutex::new(Pool::default()), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", windows))] pool: Mutex::new(Pool::default()), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1590,12 +1590,12 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { put_frame(ctx, out, tab, epoch, &frame.canvas.data) } else { None };
     match placed {
         Some((buffer, buffer_len)) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let meta = frame_metadata(&frame, video.as_ref());
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             let (buffer, buffer_len) = attack::on_frame(tab, buffer, buffer_len);
             let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             out.send(&msg);
             #[cfg(target_os = "macos")]
             {
@@ -1605,7 +1605,7 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
                 let _ = out.0.send(Outbound::Frame { route, canvas: frame.canvas, payload: to_bytes(&msg) });
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         None => out.send(&ToBrowser::FromTab { tab, epoch, msg: FromContent::Frame(frame) }),
         #[cfg(target_os = "macos")]
         None => {}
@@ -1668,6 +1668,12 @@ fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
     // The local time zone and the zone name table.
     rabbithole_js::builtins::intl::preload_time_zones();
     // Random numbers need nothing: `fill_random` uses getrandom/getentropy.
+    #[cfg(windows)]
+    let layers = super::child::check_sandbox().map_err(|e| {
+        eprintln!("rabbithole renderer: invalid Windows sandbox: {e}");
+        EXIT_SANDBOX
+    })?;
+    #[cfg(unix)]
     let layers = match rabbithole_sandbox::enter_renderer_sandbox() {
         Ok(rabbithole_sandbox::Status::Applied { layers }) => {
             layers.into_iter().map(str::to_string).collect()
@@ -1766,7 +1772,7 @@ pub fn run() -> i32 {
                     if let Err(code) = start_threads(&proc, &channel, rx) {
                         return code;
                     }
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     self_check::run(&proc.out);
                 }
             }
@@ -1776,7 +1782,7 @@ pub fn run() -> i32 {
             ToRenderer::ToTab { tab, epoch, msg } => proc.to_tab(tab, epoch, msg),
             ToRenderer::Release { tab, epoch, buffer } => {
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows))]
                     lock(&ctx.pool).release(buffer);
                     #[cfg(target_os = "macos")]
                     ctx.frame_credits.release(buffer);
@@ -1887,7 +1893,7 @@ fn queue() -> (Sender<Outbound>, Receiver<Outbound>) {
 /// - `unknown_id`: announce frames in a buffer id that was never granted;
 /// - `huge_len`: announce a length beyond the granted buffer;
 /// - `other_tab`: announce a frame in a buffer granted to another tab.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod attack {
     use super::*;
     #[cfg(target_os = "linux")]
@@ -1949,7 +1955,7 @@ mod attack {
 /// Checks that only test builds run in a renderer (the tests start renderers
 /// from the test binary), reported to the browser as `TestReport` lines
 /// `name=ok` or `name=err:<kind>`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod self_check {
     use super::*;
 

@@ -29,7 +29,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Child;
+#[cfg(windows)]
+use super::child::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -41,7 +44,7 @@ use rabbithole_engine::{FileStorageBroker, Loader, LocalStorage, StorageBroker};
 
 use super::child::{describe_exit, renderer_command, spawn_with_channel};
 use super::codec::{video_size_ok, VideoInfo, MAX_VIDEO_BYTES};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use super::codec::decode_frame_with;
 #[cfg(target_os = "macos")]
 use super::codec::decode_chunked_frame as decode_frame_with;
@@ -52,12 +55,12 @@ use super::policy::{self, Scope};
 use super::sites;
 use super::fonts;
 use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, BUFFER_FRAME, BUFFER_VIDEO, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK, NET_WINDOW};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use super::shm::SharedBuffer;
 use super::transport::{Channel, Message};
 use super::wire::{from_bytes, to_bytes, Decode, Reader, WireError};
 use crate::gui::browsing_context::WindowBinding;
-use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromContent, Inbox, PageState, PixelData, PixelSource, Pixels, Sink, ToContent, VideoLayer};
+use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromContent, Inbox, PageState, PixelData, Pixels, Sink, ToContent, VideoLayer};
 use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
@@ -141,10 +144,21 @@ impl Drop for Multiprocess {
 /// A missing or invalid override preserves the platform's default.
 fn parse_enabled(value: Option<&str>) -> Result<bool, ()> {
     match value.map(str::trim) {
-        None | Some("") | Some("1") => Ok(true),
+        None | Some("") => Ok(!cfg!(windows)),
+        Some("1") => Ok(true),
         Some("0") => Ok(false),
         Some(_) => Err(()),
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_requires_an_explicit_renderer_opt_in() {
+    assert_eq!(parse_enabled(None), Ok(false));
+    assert_eq!(parse_enabled(Some("")), Ok(false));
+    assert_eq!(parse_enabled(Some("0")), Ok(false));
+    assert_eq!(parse_enabled(Some("1")), Ok(true));
+    assert_eq!(parse_enabled(Some("yes")), Err(()));
 }
 
 /// Tabs use processes on Linux and macOS unless the user selects thread mode.
@@ -157,8 +171,8 @@ pub fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             parse_enabled(std::env::var("RH_MULTIPROCESS").ok().as_deref()).unwrap_or_else(|()| {
-                eprintln!("rabbithole: invalid RH_MULTIPROCESS value (expected 0 or 1), using renderer processes");
-                true
+                eprintln!("rabbithole: invalid RH_MULTIPROCESS value (expected 0 or 1), using the platform default");
+                !cfg!(windows)
             })
         })
     }
@@ -231,7 +245,7 @@ struct Lease {
 }
 
 #[cfg(target_os = "linux")]
-impl PixelSource for Lease {
+impl crate::gui::content::PixelSource for Lease {
     fn pixels(&self) -> &[u32] {
         self.buf.as_slice_u32()
     }
@@ -254,7 +268,7 @@ struct TabEntry {
     busy: Arc<AtomicU64>,
     /// Frame buffers the browser created for this tab (read-only mappings),
     /// by id, until the renderer frees them.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     buffers: Mutex<Vec<(u32, Arc<SharedBuffer>)>>,
     #[cfg(target_os = "macos")]
     buffers: Mutex<Vec<(u32, ChunkGrant<u32>)>>,
@@ -348,8 +362,10 @@ struct Process {
     /// empty list: it runs without a sandbox).
     sandbox: Mutex<Option<Vec<String>>>,
     /// Bytes of mapped video pictures (see `media::MAX_VIDEO_PROCESS_BYTES`).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     video_bytes: Arc<AtomicUsize>,
+    #[cfg(windows)]
+    snapshots: super::shm::SnapshotBudget,
     #[cfg(target_os = "macos")]
     frame_bytes: ChunkBudget,
     #[cfg(target_os = "macos")]
@@ -738,6 +754,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     let (channel, child_end) = Channel::pair_for_child()?;
     let channel = Arc::new(channel);
     let child = spawn_with_channel(renderer_command()?, child_end)?;
+    #[cfg(windows)]
+    channel.set_child(std::os::windows::io::AsHandle::as_handle(&child))?;
     let pid = child.id();
     let (out, out_rx) = channel_of();
     let process = Arc::new(Process {
@@ -764,8 +782,10 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         net_tabs: Mutex::new(HashMap::new()),
         orb_media: Mutex::new(HashSet::new()),
         sandbox: Mutex::new(None),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         video_bytes: Arc::new(AtomicUsize::new(0)),
+        #[cfg(windows)]
+        snapshots: super::shm::SnapshotBudget::new(MAX_FRAME_PROCESS_BYTES + super::media::MAX_VIDEO_PROCESS_BYTES),
         #[cfg(target_os = "macos")]
         frame_bytes: ChunkBudget::new(MAX_FRAME_PROCESS_BYTES),
         #[cfg(target_os = "macos")]
@@ -975,7 +995,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
     }
     #[cfg(target_os = "macos")]
     let Ok(decoded) = ToBrowser::from_renderer_payload(&message.payload) else { return false };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let Ok(decoded) = from_bytes::<ToBrowser>(&message.payload) else { return false };
     let fds = message.fds;
     match decoded {
@@ -1016,14 +1036,20 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             let release = move || {
                 let _ = out.send(Some(to_bytes(&ToRenderer::Release { tab, epoch, buffer })));
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let lease = {
                 let mapped = match lock(&entry.buffers).iter().find(|(id, _)| *id == buffer) {
                     Some((_, buf)) => buf.clone(),
                     None => return false,
                 };
                 if len > mapped.len() { return false; }
-                Arc::new(Lease { buf: mapped, release: Box::new(release) })
+                #[cfg(target_os = "linux")]
+                { Arc::new(Lease { buf: mapped, release: Box::new(release) }) }
+                #[cfg(windows)]
+                {
+                    let Some(image) = mapped.snapshot(len, &process.snapshots) else { return false };
+                    Arc::new(super::media::DisplayLease::new(image, Arc::new(release)))
+                }
             };
             #[cfg(target_os = "macos")]
             let lease = {
@@ -1037,6 +1063,8 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 let pixels = (width as usize).checked_mul(height as usize)?;
                 #[cfg(target_os = "macos")]
                 if pixels.checked_mul(4)? != len { return None; }
+                #[cfg(windows)]
+                if pixels.checked_mul(4)? > len { return None; }
                 Some(Arc::new(Pixels { width, height, data: PixelData::shared(lease.clone(), pixels) }))
             });
             // After the frame: whether it shows a video, and where.
@@ -1067,7 +1095,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             let release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = out.send(Some(to_bytes(&ToRenderer::VideoRelease { tab, epoch, stream, buffer })));
             });
-            match rx.receive(buffer, len, (width, height), release) {
+            match rx.receive(buffer, len, (width, height), release, #[cfg(windows)] &process.snapshots) {
                 Ok(true) => (entry.sink)(tab, epoch, FromContent::VideoReady),
                 Ok(false) => {}
                 Err(()) => return false,
@@ -1218,9 +1246,15 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
 /// Answers `AllocBuffer` / `FontOpen` `id`: the descriptor is attached when
 /// granted. Sent from the reader thread (not through the writer queue, which
 /// carries no descriptors); the channel serializes concurrent senders.
-fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<std::os::fd::OwnedFd>) {
+fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<super::OwnedFd>) {
+    #[cfg(unix)]
     use std::os::fd::AsFd;
+    #[cfg(windows)]
+    use std::os::windows::io::AsHandle;
     let payload = to_bytes(&ToRenderer::Granted { id, buffer: if fd.is_some() { buffer } else { 0 } });
+    #[cfg(windows)]
+    let fds: Vec<_> = fd.iter().map(|fd| fd.as_handle()).collect();
+    #[cfg(unix)]
     let fds: Vec<_> = fd.iter().map(|fd| fd.as_fd()).collect();
     // A dead renderer is noticed by the reader.
     let _ = process.channel.send(KIND_TO_RENDERER, &payload, &fds);
@@ -1231,7 +1265,7 @@ fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<std::os::fd:
 /// protocol violation (bad kind or size, more buffers than the renderer's
 /// pools hold); an exhausted byte quota or a vanished tab is a refusal (the
 /// renderer paints inline).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> bool {
     let Some(entry) = process.entry(tab, epoch) else {
         send_granted(process, id, 0, None);
@@ -1845,7 +1879,7 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use crate::gui::content::{ContentHandle, ViewSize};

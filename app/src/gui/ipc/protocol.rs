@@ -18,7 +18,7 @@ use crate::gui::content::{ContentSettings, FromContent, ToContent, ViewSize};
 /// Maximum snapshot in a stale-state reply. The encoded envelope adds the
 /// ToRenderer tag, call ID, RpcReply and Result tags, IdbChangeReply tag,
 /// generation, revision and byte vector length. Its size is tested below.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub const IDB_SNAPSHOT_REPLY_LIMIT: usize = super::transport::MAX_PAYLOAD - (4 + 8 + 4 + 4 + 4 + 8 + 8 + 8);
 
 /// Channel kind byte of [`ToRenderer`] messages.
@@ -905,7 +905,7 @@ mod tests {
         let receipt = to_bytes(&ToRenderer::Reply { id: 1, payload: RpcReply::IdbChange(Ok(
             IdbChangeReply::Applied { generation: 1, revision: 2 },
         )) }).len();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let stale_overhead = to_bytes(&ToRenderer::Reply {
                 id: 1,

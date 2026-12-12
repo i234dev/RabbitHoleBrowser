@@ -18,7 +18,7 @@ pub mod raster;
 pub mod stroke;
 mod shaping;
 pub mod color_glyph;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use shaping::install_system_font_catalog;
 pub use shaping::{DecorationMetrics, FontFeature, MetricOverrides, ShapeFeatures, LANGUAGE_TAG};
 

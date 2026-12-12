@@ -93,9 +93,9 @@ fn main() -> ExitCode {
     }
     // Match the internal renderer entry point before GUI setup or thread starts.
     if std::env::args().nth(1).as_deref() == Some("--renderer") {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         return gui::ipc::renderer::main();
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             eprintln!("rabbithole: renderer processes are not supported on this platform");
             return ExitCode::FAILURE;

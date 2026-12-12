@@ -51,7 +51,7 @@ impl Drop for TopLevelGuard {
 
 /// Is the request this thread makes now the top-level navigation of its
 /// load? True once per load.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub fn take_top_level_navigation() -> bool {
     TOP_LEVEL_NAVIGATION.with(|f| f.replace(false))
 }

@@ -8,7 +8,7 @@
 //! read-only, and never names a path.
 
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
+use super::OwnedFd;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -57,13 +57,13 @@ pub(super) fn catalog_message() -> Vec<u8> {
 }
 
 /// Files in the catalog.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn file_count() -> usize {
     catalog().paths.len()
 }
 
 /// The path of catalog file `file`, for tests that check what a sandbox refuses.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn path_of(file: u32) -> Option<PathBuf> {
     catalog().paths.get(file as usize).cloned()
 }
@@ -81,7 +81,7 @@ pub(super) fn open(file: u32) -> Option<OwnedFd> {
     Some(OwnedFd::from(f))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
