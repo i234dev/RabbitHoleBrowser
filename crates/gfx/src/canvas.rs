@@ -622,6 +622,54 @@ impl<'a> From<&'a Image> for Samples<'a> {
     }
 }
 
+/// Source weights shared by every pixel in a column or row during a modest
+/// box reduction. Wider footprints continue through the general sampler.
+pub(crate) struct BoxTaps {
+    first: usize,
+    count: usize,
+    weights: [f32; 4],
+}
+
+impl BoxTaps {
+    pub fn new(lo: f32, hi: f32, limit: u32) -> Option<Self> {
+        let first = lo.floor().max(0.0) as u32;
+        let end = (hi.ceil() as u32).min(limit);
+        let count = end.checked_sub(first)? as usize;
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let mut weights = [0.0; 4];
+        for (i, weight) in weights[..count].iter_mut().enumerate() {
+            *weight = span_coverage((first + i as u32) as f32, lo, hi);
+        }
+        Some(Self { first: first as usize, count, weights })
+    }
+}
+
+/// Keep the same row-major premultiplied sums as the general box sampler.
+pub(crate) fn sample_prepared_box(image: Samples<'_>, column: &BoxTaps, row: &BoxTaps) -> [f32; 4] {
+    let mut rgba = [0.0; 4];
+    let mut total = 0.0;
+    for (dy, &wy) in row.weights[..row.count].iter().enumerate() {
+        let start = ((row.first + dy) * image.width as usize + column.first) * 4;
+        let pixels = &image.pixels[start..start + column.count * 4];
+        for (pixel, &wx) in pixels.chunks_exact(4).zip(&column.weights[..column.count]) {
+            let weight = wx * wy;
+            let alpha = pixel[3] as f32 * weight;
+            for k in 0..3 {
+                rgba[k] += pixel[k] as f32 * alpha;
+            }
+            rgba[3] += alpha;
+            total += weight;
+        }
+    }
+    let a = rgba[3];
+    if total <= 0.0 || a <= 0.0 {
+        return [0.0; 4];
+    }
+    [rgba[0] / a, rgba[1] / a, rgba[2] / a, a / total]
+}
+
 /// Average of the source pixels covering [u0,u1)×[v0,v1) (premultiplied
 /// average so transparent pixels don't bleed colour). Returns straight RGBA
 /// as f32 0..255.
