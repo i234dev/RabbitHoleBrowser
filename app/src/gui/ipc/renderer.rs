@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
@@ -34,6 +34,10 @@ use super::child::channel_from_inherited_fd;
 use super::codec::{encode_frame, video_size_ok, VideoInfo};
 use super::policy;
 use super::protocol::{AudioFormat, FontFace, NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, AUDIO_CHUNK_SAMPLES, BUFFER_FRAME, BUFFER_VIDEO, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK};
+#[cfg(target_os = "macos")]
+use super::protocol::PixelRoute;
+#[cfg(target_os = "macos")]
+use crate::gui::content::Pixels;
 use super::shm::SharedBuffer;
 use super::transport::Channel;
 use super::wire::{from_bytes, to_bytes, Encode, Writer};
@@ -46,9 +50,12 @@ const MAX_BUFFERS: usize = 3;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One channel message waiting for the writer thread.
-struct Outbound {
-    payload: Vec<u8>,
-    fd: Option<OwnedFd>,
+enum Outbound {
+    Control(Vec<u8>),
+    /// Only a granted, busy slot can hold a queued canvas. Its credit
+    /// stays occupied through delivery and until the compositor releases it.
+    #[cfg(target_os = "macos")]
+    Frame { route: PixelRoute, canvas: Arc<Pixels>, payload: Vec<u8> },
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -60,26 +67,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) struct Out(Sender<Outbound>, #[cfg(target_os = "macos")] Arc<Channel>);
 
 impl Out {
-    /// Write one chunk at a time. Socket backpressure limits producer memory
-    /// independently of the ordinary asynchronous control-message queue.
-    #[cfg(target_os = "macos")]
-    fn send_pixels(&self, route: super::protocol::PixelRoute, bytes: &[u8]) -> bool {
-        let Ok(total) = u32::try_from(bytes.len()) else { return false };
-        let mut offset = 0;
-        for data in bytes.chunks(super::pixel_chunks::MAX_CHUNK) {
-            let msg = super::protocol::PixelChunk { route, total, offset, data };
-            if self.1.send(super::protocol::KIND_PIXEL_CHUNK, &to_bytes(&msg), &[]).is_err() {
-                self.1.shutdown();
-                return false;
-            }
-            offset += data.len() as u32;
-        }
-        true
-    }
-
     fn send(&self, msg: &ToBrowser) {
-        let _ = self.0.send(Outbound { payload: to_bytes(msg), fd: None });
+        let _ = self.0.send(Outbound::Control(to_bytes(msg)));
     }
+}
+
+/// Stream one image with a single reusable staging buffer. The socket
+/// applies backpressure to the writer (or to the video pump).
+#[cfg(target_os = "macos")]
+fn send_pixels(channel: &Channel, route: PixelRoute, bytes: &[u8]) -> bool {
+    let Ok(total) = u32::try_from(bytes.len()) else { return false };
+    let mut writer = Writer { buf: Vec::with_capacity(super::protocol::MAX_PIXEL_MESSAGE) };
+    let mut offset = 0;
+    for data in bytes.chunks(super::pixel_chunks::MAX_CHUNK) {
+        writer.buf.clear();
+        super::protocol::PixelChunk { route, total, offset, data }.encode(&mut writer);
+        if channel.send(super::protocol::KIND_PIXEL_CHUNK, &writer.buf, &[]).is_err() {
+            channel.shutdown();
+            return false;
+        }
+        offset += data.len() as u32;
+    }
+    true
 }
 
 // ------------------------------------------------------------------- calls
@@ -1031,11 +1040,7 @@ impl FrameCredits {
 fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> Option<(u32, usize)> {
     let len = pixels.len().checked_mul(4).filter(|n| *n > 0)?;
     let buffer = ctx.frame_credits.acquire(out, tab, epoch, len)?;
-    let route = super::protocol::PixelRoute { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer };
-    // SAFETY: pixels is an initialized u32 slice, and len is its exact byte
-    // length. The immutable view is used on this thread before returning.
-    let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), len) };
-    out.send_pixels(route, bytes).then_some((buffer, len))
+    Some((buffer, len))
 }
 
 // ------------------------------------------------------------------- video
@@ -1242,7 +1247,7 @@ impl VideoState {
         #[cfg(target_os = "macos")]
         {
             let route = super::protocol::PixelRoute { tab, epoch, kind: BUFFER_VIDEO, stream, buffer: id };
-            if !out.send_pixels(route, &pic.rgba) { return; }
+            if !send_pixels(&out.1, route, &pic.rgba) { return; }
             lock(&self.inner).record_copy(started.elapsed(), pic.width, pic.height, "send_avg_us");
         }
         out.send(&ToBrowser::VideoPicture { tab, epoch, stream, buffer: id, buffer_len: len as u64, width: pic.width, height: pic.height, seq });
@@ -1536,8 +1541,7 @@ fn frame_metadata(frame: &Frame, video: Option<&VideoInfo>) -> Vec<u8> {
     w.buf
 }
 
-/// Send a frame: pixels into a free shared buffer when there is one, else
-/// inline (correct, slower).
+/// Reserve the frame storage before handing the result to the writer.
 fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     // The browser composites the video: it gets the plane with the frame and
     // the pictures through the video pump.
@@ -1561,7 +1565,15 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
             #[cfg(test)]
             let (buffer, buffer_len) = attack::on_frame(tab, buffer, buffer_len);
             let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta };
+            #[cfg(target_os = "linux")]
             out.send(&msg);
+            #[cfg(target_os = "macos")]
+            {
+                let route = PixelRoute { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer };
+                // Move the existing immutable raster. The writer emits the
+                // chunks and commit in FIFO order with other tab messages.
+                let _ = out.0.send(Outbound::Frame { route, canvas: frame.canvas, payload: to_bytes(&msg) });
+            }
         }
         #[cfg(target_os = "linux")]
         None => out.send(&ToBrowser::FromTab { tab, epoch, msg: FromContent::Frame(frame) }),
@@ -1572,8 +1584,21 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
 
 fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
     for msg in rx {
-        let fds: Vec<_> = msg.fd.iter().map(|fd| fd.as_fd()).collect();
-        if let Err(e) = channel.send(KIND_TO_BROWSER, &msg.payload, &fds) {
+        let payload = match msg {
+            Outbound::Control(payload) => payload,
+            #[cfg(target_os = "macos")]
+            Outbound::Frame { route, canvas, payload } => {
+                let pixels: &[u32] = &canvas.data;
+                // SAFETY: the initialized u32 slice is immutable and its
+                // owning canvas stays live until send_pixels returns.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), std::mem::size_of_val(pixels))
+                };
+                if !send_pixels(&channel, route, bytes) { return; }
+                payload
+            }
+        };
+        if let Err(e) = channel.send(KIND_TO_BROWSER, &payload, &[]) {
             // Too large for the channel (an inline frame): drop it; any
             // other error means the browser is gone and the reader exits.
             if e.kind() != std::io::ErrorKind::InvalidInput {
