@@ -2586,7 +2586,7 @@ pub(crate) mod tests {
             #[cfg(target_os = "macos")]
             frame_bytes: ChunkBudget::new(MAX_FRAME_PROCESS_BYTES),
             #[cfg(target_os = "macos")]
-            video_bytes: ChunkBudget::new(super::media::MAX_VIDEO_PROCESS_BYTES),
+            video_bytes: ChunkBudget::new(crate::gui::ipc::media::MAX_VIDEO_PROCESS_BYTES),
             audio: Mutex::new(None),
             #[cfg(test)]
             reports: Mutex::new(Vec::new()),
@@ -3436,12 +3436,23 @@ pub(crate) mod tests {
             Some((decode(&m.payload).ok()?, m.fds))
         }
 
+        #[cfg(target_os = "macos")]
+        fn send_pixels(&self, kind: u8, stream: u32, buffer: u32, data: &[u8]) {
+            use crate::gui::ipc::protocol::{PixelChunk, PixelRoute, KIND_PIXEL_CHUNK};
+            let route = PixelRoute { tab: 1, epoch: 1, kind, stream, buffer };
+            let chunk = PixelChunk { route, total: data.len() as u32, offset: 0, data };
+            self.end.send(KIND_PIXEL_CHUNK, &to_bytes(&chunk), &[]).unwrap();
+        }
+
         /// `AllocBuffer`; None when refused or the browser dropped the process.
-        fn alloc(&self, id: u64, tab: u64, kind: u8, stream: u32, len: u64) -> Option<(u32, std::os::fd::OwnedFd)> {
+        fn alloc(&self, id: u64, tab: u64, kind: u8, stream: u32, len: u64) -> Option<(u32, Option<std::os::fd::OwnedFd>)> {
             self.send(&ToBrowser::AllocBuffer { id, tab, epoch: 1, kind, stream, len });
             let (msg, mut fds) = self.recv()?;
             match msg {
-                ToRenderer::Granted { id: got, buffer } if got == id => fds.pop().map(|fd| (buffer, fd)),
+                ToRenderer::Granted { id: got, buffer } if got == id && buffer != 0 => {
+                    assert_eq!(fds.len(), usize::from(cfg!(target_os = "linux")));
+                    Some((buffer, fds.pop()))
+                }
                 _ => None,
             }
         }
@@ -3476,17 +3487,28 @@ pub(crate) mod tests {
         let len = 4 * 4096;
         let (id, fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, len as u64).expect("granted");
         assert_ne!(id, 0);
-        let mut buf = SharedBuffer::map_readwrite(fd, len).unwrap();
-        // (A resize to the same size is a no-op that Linux accepts.)
-        for size in [0, 4096, len - 4, len + 4096] {
-            // SAFETY: valid descriptor of the granted buffer.
-            let r = unsafe { libc::ftruncate(std::os::fd::AsRawFd::as_raw_fd(&buf.fd()), size as libc::off_t) };
-            assert_ne!(r, 0, "resizing to {size} must fail");
+        #[cfg(target_os = "linux")]
+        {
+            let mut buf = SharedBuffer::map_readwrite(fd.expect("Linux mapping"), len).unwrap();
+            // (A resize to the same size is a no-op that Linux accepts.)
+            for size in [0, 4096, len - 4, len + 4096] {
+                // SAFETY: valid descriptor of the granted buffer.
+                let r = unsafe { libc::ftruncate(std::os::fd::AsRawFd::as_raw_fd(&buf.fd()), size as libc::off_t) };
+                assert_ne!(r, 0, "resizing to {size} must fail");
+            }
+            // The browser's read-only mapping is intact and sees the renderer's writes.
+            buf.as_mut_slice_u32()[len / 4 - 1] = 7;
+            let mapped = lock(&entries[0].buffers)[0].1.clone();
+            assert_eq!((mapped.len(), mapped.is_writable(), mapped.as_slice_u32()[len / 4 - 1]), (len, false, 7));
         }
-        // The browser's read-only mapping is intact and sees the renderer's writes.
-        buf.as_mut_slice_u32()[len / 4 - 1] = 7;
-        let mapped = lock(&entries[0].buffers)[0].1.clone();
-        assert_eq!((mapped.len(), mapped.is_writable(), mapped.as_slice_u32()[len / 4 - 1]), (len, false, 7));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(fd.is_none(), "the renderer gets only a credit");
+            let slots = lock(&entries[0].buffers);
+            assert_eq!(slots.len(), 1);
+            assert_eq!((slots[0].0, slots[0].1.len()), (id, len));
+            assert_eq!(process.frame_bytes.used(), len);
+        }
         // Freeing drops the browser's reference.
         peer.send(&ToBrowser::FreeBuffer { tab: 1, epoch: 1, kind: BUFFER_FRAME, stream: 0, buffer: id });
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3538,6 +3560,8 @@ pub(crate) mod tests {
         // that does not decode is dropped and its buffer given back).
         let (process, peer, _e) = rig_with_tabs(&[1]);
         let (id, _fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 8192).unwrap();
+        #[cfg(target_os = "macos")]
+        peer.send_pixels(BUFFER_FRAME, 0, id, &[0; 8192]);
         peer.send(&frame_message(1, id, 8192));
         match peer.recv() {
             Some((ToRenderer::Release { tab: 1, buffer, .. }, _)) => assert_eq!(buffer, id),
@@ -3568,6 +3592,7 @@ pub(crate) mod tests {
         // A descriptor on a frame (they are never sent that way any more).
         let (process, peer, _e) = rig_with_tabs(&[1]);
         let (id, fd) = peer.alloc(1, 1, BUFFER_FRAME, 0, 4096).unwrap();
+        let fd = fd.unwrap_or_else(|| std::fs::File::open("/dev/null").unwrap().into());
         peer.end.send(KIND_TO_BROWSER, &to_bytes(&frame_message(1, id, 4096)), &[std::os::fd::AsFd::as_fd(&fd)]).unwrap();
         assert!(dropped(&process), "descriptor attached");
     }
@@ -3577,6 +3602,8 @@ pub(crate) mod tests {
         let picture = |stream: u32, buffer: u32, len: u64| ToBrowser::VideoPicture { tab: 1, epoch: 1, stream, buffer, buffer_len: len, width: 32, height: 32, seq: 1 };
         let (process, peer, entries) = rig_with_tabs(&[1]);
         let (id, _fd) = peer.alloc(1, 1, BUFFER_VIDEO, 5, 4096).unwrap();
+        #[cfg(target_os = "macos")]
+        peer.send_pixels(BUFFER_VIDEO, 5, id, &[0; 4096]);
         peer.send(&picture(5, id, 4096));
         let deadline = Instant::now() + Duration::from_secs(5);
         while entries[0].videos.pictures() == 0 {
