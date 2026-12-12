@@ -157,7 +157,16 @@ impl FdLink {
     fn request(&self, free: Option<(u64, u64, u8, u32)>, make: impl FnOnce(u64) -> ToBrowser) -> Option<(u32, Option<OwnedFd>)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = sync_channel(1);
-        lock(&self.waiting).insert(id, FdWaiter { tx, abandoned: false, free });
+        {
+            let mut waiting = lock(&self.waiting);
+            // A timed-out request can still consume the last frame slot.
+            // Wait for its reply to be accounted for before asking again.
+            #[cfg(target_os = "macos")]
+            if matches!(free, Some((_, _, BUFFER_FRAME, 0))) && waiting.values().any(|w| w.abandoned && w.free == free) {
+                return None;
+            }
+            waiting.insert(id, FdWaiter { tx, abandoned: false, free });
+        }
         self.out.send(&make(id));
         match rx.recv_timeout(FD_TIMEOUT) {
             Ok(answer) => answer,
@@ -176,7 +185,10 @@ impl FdLink {
 
     /// The browser's answer (`fd` is None when refused).
     fn granted(&self, id: u64, buffer: u32, fd: Option<OwnedFd>) {
-        let Some(waiter) = lock(&self.waiting).remove(&id) else { return };
+        // Keep removal and queueing a late return ordered with respect to
+        // new requests. Both sends below are non-blocking.
+        let mut waiting = lock(&self.waiting);
+        let Some(waiter) = waiting.remove(&id) else { return };
         let accepted = if cfg!(target_os = "macos") && waiter.free.is_some() {
             buffer != 0 && fd.is_none()
         } else {
@@ -2007,6 +2019,35 @@ mod self_check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_late_frame_credit_is_returned_before_a_retry() {
+        let (channel_end, _other) = Channel::pair().unwrap();
+        let (out, rx) = channel();
+        let link = FdLink {
+            out: Out(out, Arc::new(channel_end)),
+            next: AtomicU64::new(1),
+            waiting: Mutex::new(HashMap::new()),
+        };
+        let (tx, _) = sync_channel(1);
+        let free = Some((1, 2, BUFFER_FRAME, 0));
+        lock(&link.waiting).insert(1, FdWaiter { tx, abandoned: true, free });
+        assert_eq!(link.credit(1, 2, BUFFER_FRAME, 0, 4096), None);
+        assert!(rx.try_recv().is_err());
+        link.granted(1, 4, None);
+        std::thread::scope(|scope| {
+            let retry = scope.spawn(|| link.credit(1, 2, BUFFER_FRAME, 0, 4096));
+            let next = || {
+                let Outbound::Control(data) = rx.recv_timeout(FD_TIMEOUT).unwrap() else { panic!("expected control") };
+                from_bytes::<ToBrowser>(&data).unwrap()
+            };
+            assert!(matches!(next(), ToBrowser::FreeBuffer { tab: 1, epoch: 2, kind: BUFFER_FRAME, stream: 0, buffer: 4 }));
+            let ToBrowser::AllocBuffer { id, .. } = next() else { panic!("expected a new frame request") };
+            link.granted(id, 5, None);
+            assert_eq!(retry.join().unwrap(), Some(5));
+        });
+    }
 
     /// A buffer as the browser grants it: sized and mapped read-write.
     fn granted(len: usize) -> SharedBuffer {

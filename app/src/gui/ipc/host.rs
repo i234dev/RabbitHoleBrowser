@@ -2318,6 +2318,33 @@ pub(crate) mod tests {
         assert!(!gone(shared_pid, 1));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn four_live_frames_reuse_only_the_released_canvas() {
+        let (handle, rx) = start(config(view()));
+        let pixel = |frame: &Frame| frame.canvas.data[5 * frame.canvas.width as usize + 200];
+        let color = |red| Color::rgb(red, 0, 0).to_u32();
+        let receive = |red| {
+            let frame = until(&rx, 15, |m| matches!(m, FromContent::Frame(f) if pixel(f) == color(red)));
+            let Some(FromContent::Frame(frame)) = frame else { panic!("missing frame {red}") };
+            frame
+        };
+        load(&handle, "<!doctype html><body style='margin:0;background:#f00'></body>");
+        let first = receive(255);
+        let paint = |red| {
+            handle.send(ToContent::Eval(format!("document.body.style.background='rgb({red},0,0)'")));
+            receive(red)
+        };
+        let second = paint(200);
+        let third = paint(150);
+        let fourth = paint(100);
+        let released = second.canvas.data.as_ptr();
+        drop(second);
+        let fifth = paint(50);
+        assert_eq!(fifth.canvas.data.as_ptr(), released);
+        assert_eq!([pixel(&first), pixel(&third), pixel(&fourth)], [color(255), color(150), color(100)]);
+    }
+
     #[test]
     fn frames_arrive_through_shared_memory() {
         let (handle, rx) = start(config(view()));
