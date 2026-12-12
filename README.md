@@ -11,12 +11,12 @@ agents, and as an Android app.
 
 [Download the latest release for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/latest).
 
-![about:home rendered by RabbitHole](docs/about-home.png)
+![RabbitHole 0.2.67 rendering its about:home page](docs/about-home.png)
 
 ![Wikipedia's Web browser article rendered by RabbitHole](docs/wikipedia.png)
 
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
-[Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Capture details](docs/wikipedia.capture.json)
+[Home page capture](docs/about-home.capture.json) · [Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Wikipedia capture](docs/wikipedia.capture.json)
 
 > **Security notice.** Starting with 0.2.67, the GUI on Linux and macOS uses renderer processes by
 > default, grouped by site, with an OS sandbox on supported targets. Windows,

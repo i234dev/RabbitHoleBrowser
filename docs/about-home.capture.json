@@ -1,17 +1,17 @@
 {
-  "browser_version": "0.2.59",
-  "source_revision_before_documentation_commit": "cd170b57755188469b2518aef381edc5b0357473",
-  "binary": "CI artifact browser-ubuntu-latest-cd170b57755188469b2518aef381edc5b0357473 (run 46947522979) on Dell WSL2 x86-64",
+  "browser_version": "0.2.67",
+  "source_revision_before_documentation_commit": "f73241ab44e936612a9f91230fef62b51b8c2fd5",
+  "binary": "RabbitHole on Dell WSL2 Linux x86-64, cargo build --release --locked",
   "profile": "release",
   "jit": "on (default)",
-  "binary_sha256": "0daf5bfa30ecb004f3a5d1709f4bfa731fae47a2d0fd0342965b61f8cc64bac3",
+  "binary_sha256": "349ec513eddb42cdca3ef7330f403be032bac683a0f83d1a10da3da2632b6e07",
   "performance_measurement": false,
   "scope": "Internal about:home screenshot. Metrics retain their recorded revisions, dates and test conditions.",
-  "visual_review": "The 0.2.59 badge and the test262, CSS, DOM and historical full WPT rows are readable.",
+  "visual_review": "The 0.2.67 badge, official links and dated WPT results through the Mac M5 row are visible.",
   "viewport_css_px": [
     1100,
-    780
+    902
   ],
-  "captured_utc": "2026-12-02T19:48:17+00:00",
-  "png_sha256": "6484684b8cae6306f676aa41d14ae5dca3a843f6887f6cdaf0af4523a80f3233"
+  "captured_utc": "2026-12-12T08:57:57+00:00",
+  "png_sha256": "576efa4124f37db805d1cbbd317946b280fbf60273d6308b43cf620d05dfc2cf"
 }
