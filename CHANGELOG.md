@@ -27,9 +27,13 @@ content security policy for each importer, including object URLs and
 redirects during parallel module downloads. Scripts inserted with object
 URLs also honor integrity metadata.
 
-Client rectangles for sticky elements and their descendants now include
-their displacement inside the viewport or a scrolling container. The
-`ui-session` test driver can capture a page immediately after a wheel event
+Sticky elements and their descendants now report their displaced positions
+to scripts. Nested sticky boxes account for their parents' movement. The
+renderer resolves CSS math expressions in sticky insets before sending
+layers to the browser so headers stay in place between frames. Linux and
+Windows reclaim a shared frame slot if the message cannot be queued.
+
+The `ui-session` test driver can capture a page immediately after a wheel event
 and again after the renderer responds. On Windows it reports browser
 refusal log lines and rejected renderer messages separately.
 

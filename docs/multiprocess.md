@@ -356,6 +356,10 @@ three frame buffers per tab. The browser caps a single frame buffer at
   the renderer its descriptor. The browser keeps a read-only mapping and
   presents directly from it. The renderer can send a frame inline when no
   shared buffer is available.
+- On Windows, the browser creates a section, maps it read-only and grants
+  the renderer a handle for writing pixels. The browser copies each
+  accepted frame into private storage before presenting it. See the
+  [Windows process model](#windows-experimental) for the copy budget.
 - On macOS, the browser reserves its own storage before granting a buffer ID.
   The content worker queues its immutable canvas with the credit and frame
   metadata. When all three slots are busy, a canvas of up to 16 MiB can
@@ -374,6 +378,13 @@ buffer can serve another frame of a fitting size. Closing a tab discards its
 incomplete transfers. Layer bands and other bounded frame metadata travel
 with the frame. Video uses the same platform-specific storage transport with
 its own allocation budget.
+
+On Linux and Windows the renderer encodes the shared frame header and
+metadata into one message. If the entire message exceeds the 64 MiB limit
+or the outgoing queue is closed, the renderer returns its slot locally.
+There is no compositor acknowledgement for a discarded message. Sticky
+layers resolve CSS math insets against their viewport before transmission
+because expression indices are local to the renderer.
 
 ### Video and audio across processes
 
