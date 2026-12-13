@@ -647,9 +647,18 @@ impl LayoutBox {
     /// The margin box a sticky box keeps within its containing block:
     /// auto margins (resolved to absorb free space) count as zero.
     pub fn sticky_margin_rect(&self) -> Rect {
+        self.sticky_margin_rect_for(self.margin_rect().w)
+    }
+
+    pub(crate) fn sticky_margin_rect_for(&self, cb_width: f32) -> Rect {
         let m = &self.style.margin;
-        let side = |l: &rabbithole_style::Length, used: f32| if l.is_auto() { 0.0 } else { used };
-        let (t, r, b, l) = (side(&m.top, self.margin.top), side(&m.right, self.margin.right), side(&m.bottom, self.margin.bottom), side(&m.left, self.margin.left));
+        // Block width resolution can assign the unused space to the end
+        // margin (the left one in RTL). That space is available for sticky
+        // movement. Only the CSS margins constrain the sticky position.
+        let l = m.left.resolve_or_zero(cb_width);
+        let r = m.right.resolve_or_zero(cb_width);
+        let t = if m.top.is_auto() { 0.0 } else { self.margin.top };
+        let b = if m.bottom.is_auto() { 0.0 } else { self.margin.bottom };
         Rect::new(self.rect.x - l, self.rect.y - t, self.rect.w + l + r, self.rect.h + t + b)
     }
 
@@ -838,7 +847,7 @@ impl LayoutBox {
         if self.style.position != Position::Sticky {
             return (0.0, 0.0);
         }
-        sticky_offset_for(&self.style.inset, self.rect, self.sticky_margin_rect(), scrollport, cb)
+        sticky_offset_for(&self.style.inset, self.rect, self.sticky_margin_rect_for(cb.w), scrollport, cb)
     }
 }
 

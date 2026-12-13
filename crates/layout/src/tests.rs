@@ -701,6 +701,44 @@ fn sticky_box_follows_scroll() {
 }
 
 #[test]
+fn sticky_horizontal_movement_uses_css_margins_in_paint_and_scroll_updates() {
+    let mut fx = Fixture::new(
+        "<section><div></div></section><aside></aside>",
+        "body{margin:0} section{width:900px} aside{width:1800px;height:1px}
+         div{position:sticky;left:8px;width:80px;height:20px;margin-right:10%;background:red}",
+    );
+    fx.page_scroll = (80.0, 0.0);
+    let mut list = fx.display_list();
+    let patch = list.sticky[0];
+    assert_eq!(patch.inset.left, rabbithole_style::Length::Px(8.0));
+    // The width solver has 820px to distribute, but only 90px of it is
+    // a CSS margin. The box can therefore travel 730px before it stops.
+    assert_eq!(patch.margin_rect.w, 170.0);
+    let translation = |list: &crate::DisplayList| match &list.items[patch.item] {
+        DisplayItem::PushTransform(m) => m[4],
+        _ => panic!("missing sticky transform"),
+    };
+    assert_eq!(translation(&list), 88.0);
+    list.update_page_scroll((900.0, 0.0), (800.0, 600.0));
+    assert_eq!(translation(&list), 730.0);
+    list.update_page_scroll((20.0, 0.0), (800.0, 600.0));
+    assert_eq!(translation(&list), 28.0);
+}
+
+#[test]
+fn sticky_horizontal_movement_ignores_free_space_on_the_left_in_rtl() {
+    let fx = Fixture::new(
+        "<section><div></div></section>",
+        "body{margin:0} section{direction:rtl;width:900px}
+         div{position:sticky;right:8px;width:80px;height:20px;margin-left:12px;background:red}",
+    );
+    let patch = fx.display_list().sticky[0];
+    assert_eq!(patch.margin_rect.w, 92.0);
+    let (dx, _) = patch.offset(Rect::new(0.0, 0.0, 800.0, 600.0));
+    assert_eq!(patch.border_rect.right() + dx, 792.0);
+}
+
+#[test]
 fn fixed_box_in_fixed_layer() {
     let html = "<div style='height:2000px'>tall</div><div id=f style='position:fixed;bottom:0;left:0;width:100px;height:30px;background:#123456'>f</div>";
     let fx = Fixture::new(html, "");
