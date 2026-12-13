@@ -680,6 +680,33 @@ fn word_break_and_overflow_wrap() {
 }
 
 #[test]
+fn nested_sticky_scroll_updates_match_a_fresh_display_list_and_hits() {
+    let mut fx = Fixture::new(
+        "<div id=before></div><div id=group><div id=outer><div id=middle><div id=inner></div></div></div></div>",
+        "*{margin:0;padding:0}body{height:2000px}#before,#group{height:200px}
+         #outer,#middle,#inner{position:sticky}#outer{top:50px;height:100px}
+         #middle{top:60px;height:50px}#inner{top:65px;height:20px}",
+    );
+    let mut list = fx.display_list();
+    let inner = fx.doc.element_by_id("inner").unwrap();
+    let shifts = |list: &crate::DisplayList| list.sticky.iter().map(|p| match &list.items[p.item] {
+        DisplayItem::PushTransform(m) => m[5],
+        _ => panic!("missing sticky translation"),
+    }).collect::<Vec<_>>();
+    for (y, expected) in [(145., [0., 5., 5.]), (200., [50., 10., 5.]), (300., [100., 50., 15.]), (0., [0., 0., 0.])] {
+        fx.page_scroll = (0., y);
+        list.update_page_scroll(fx.page_scroll, (800., 600.));
+        let rebuilt = fx.display_list();
+        for candidate in [&list, &rebuilt] {
+            assert_eq!(shifts(candidate), expected, "scroll {y}");
+            let top = 200. - y + expected.iter().sum::<f32>();
+            assert_eq!(candidate.hits.hit_test(20., top + 1., fx.page_scroll), Some(inner));
+            assert_ne!(candidate.hits.hit_test(20., top + 21., fx.page_scroll), Some(inner));
+        }
+    }
+}
+
+#[test]
 fn sticky_box_follows_scroll() {
     let html = "<div style='height:3000px'><div id=s style='position:sticky;top:10px;height:20px'>sticky</div><p>after</p></div>";
     let mut fx = Fixture::new(html, "");

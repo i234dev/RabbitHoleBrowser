@@ -820,6 +820,32 @@ fn fixed_groups_around_scrolling_content_stay_in_place() {
 }
 
 #[test]
+fn nested_sticky_layer_repaints_when_the_inner_offset_changes() {
+    let (sink, rx) = sink();
+    let h = ContentHandle::spawn(1, 1, config(ViewSize::new(400, 300, 1.0)), sink);
+    h.send(ToContent::SetActive(true));
+    load(&h, "<style>*{margin:0;padding:0}body{height:2000px}#before,#group{height:200px}\
+        #outer{position:sticky;top:50px;height:100px;background:#336}\
+        #inner{position:sticky;top:60px;height:50px;background:#c00}</style>\
+        <div id=before></div><div id=group><div id=outer><div id=inner></div></div></div>");
+    let red = Color::rgb(204, 0, 0).to_u32();
+    let top = |f: &Frame, y: f32| {
+        let pixels = shown(f, y, 400, 300, 1.0);
+        (0..300).find(|&r| pixels[r * 400 + 200] == red)
+    };
+    let mut previous = frame_at(&rx, 0.0);
+    for (y, expected) in [(145., 60), (200., 60), (220., 60), (300., 50), (100., 100)] {
+        // While both boxes remain stuck the previous layer can be reused.
+        if y == 220. { assert_eq!(top(&previous, y), Some(expected)); }
+        h.send(ToContent::Scroll { x: 0.0, y });
+        let next = frame_at(&rx, y);
+        assert_eq!(motions(&next), ["sticky"]);
+        assert_eq!(top(&next, y), Some(expected), "scroll {y}");
+        previous = next;
+    }
+}
+
+#[test]
 fn sticky_header_stays_in_place_until_its_container_ends() {
     let (sink, rx) = sink();
     let h = ContentHandle::spawn(1, 1, config(ViewSize::new(400, 300, 1.25)), sink.clone());

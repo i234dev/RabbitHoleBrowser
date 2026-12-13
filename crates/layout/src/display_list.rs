@@ -374,9 +374,13 @@ impl DisplayList {
             if p.port.is_some() {
                 continue;
             }
-            let (dx, dy) = p.offset(port);
+            // Parents precede children in paint order. Their accumulated
+            // displacement puts the viewport in the child's local space.
+            let HitScope::Sticky { ancestor, .. } = self.hits.scopes[p.scope as usize].scope else { continue };
+            let (x, y) = self.hits.sticky_total(ancestor);
+            let (dx, dy) = p.offset(port.translate(-x, -y));
             self.items[p.item] = DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, dx, dy]);
-            self.hits.scopes[p.scope as usize].scope = HitScope::Transform(Some([1.0, 0.0, 0.0, 1.0, -dx, -dy]));
+            self.hits.scopes[p.scope as usize].scope = HitScope::Sticky { ancestor, delta: (dx, dy), total: (x + dx, y + dy) };
         }
     }
 }
@@ -389,6 +393,9 @@ pub enum HitScope {
     /// Maps parent coordinates into local ones (the *inverse* of the
     /// paint transform); `None` for a singular transform (nothing hits).
     Transform(Option<Matrix>),
+    /// Local sticky translation for hit testing, and the total through
+    /// this scope for nested sticky boxes sharing the same scrollport.
+    Sticky { ancestor: Option<u32>, delta: (f32, f32), total: (f32, f32) },
     /// Contents are in viewport coordinates (`position: fixed`).
     Fixed,
     /// Points outside the clip shape `HitList::shapes[i]` miss.
@@ -424,6 +431,13 @@ pub struct HitList {
 }
 
 impl HitList {
+    fn sticky_total(&self, ancestor: Option<u32>) -> (f32, f32) {
+        match ancestor.map(|i| self.scopes[i as usize].scope) {
+            Some(HitScope::Sticky { total, .. }) => total,
+            _ => (0.0, 0.0),
+        }
+    }
+
     /// Topmost element at viewport point `(vx, vy)` with the page scrolled
     /// by `page_scroll` (document = viewport + scroll, except inside the
     /// fixed layer).
@@ -506,6 +520,7 @@ impl HitList {
                 }
             }
             HitScope::Transform(m) => m.map(|m| crate::tree::map_point(m, x, y)),
+            HitScope::Sticky { delta, .. } => Some((x - delta.0, y - delta.1)),
             HitScope::Shape(i) => {
                 let (poly, rule) = &self.shapes[i as usize];
                 crate::clip_path::contains(poly, *rule, x, y).then_some((x, y))
@@ -617,6 +632,7 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         sticky_scrollport: Rect::new(ctx.page_scroll.0, ctx.page_scroll.1, ctx.viewport_width, ctx.viewport_height),
         nested_port: false,
         collecting_scroller: None,
+        page_sticky: None,
         flow_cb: Rect::default(),
         hits: HitList::default(),
         scope: None,
@@ -692,6 +708,8 @@ struct Painter<'l, 't, 'a> {
     /// Innermost scroll container encountered while collecting descendants
     /// for the current stacking context. A clip alone never establishes one.
     collecting_scroller: Option<&'t LayoutBox>,
+    /// Nearest sticky hit scope whose offset follows the page scroll.
+    page_sticky: Option<u32>,
     /// While collecting deferred boxes: the containing block content rect
     /// of in-flow boxes inside an anonymous block (its parent's: anonymous
     /// blocks form no containing block).
@@ -1010,7 +1028,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if sdx != 0.0 || sdy != 0.0 || sticky {
             // Sticky boxes always get the wrapper so scrolling can patch it.
             self.list.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, sdx, sdy]));
-            self.push_scope(HitScope::Transform(Some([1.0, 0.0, 0.0, 1.0, -sdx, -sdy])));
+            let ancestor = if self.nested_port { None } else { self.page_sticky };
+            let (x, y) = self.hits.sticky_total(ancestor);
+            self.push_scope(HitScope::Sticky { ancestor, delta: (sdx, sdy), total: (x + sdx, y + sdy) });
             pushed_transform = true;
             // No culling inside a sticky box: its offset changes with
             // scrolling, which patches the wrapper without rebuilding the
@@ -1029,6 +1049,18 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 });
             }
         }
+        // Descendants are painted inside this box's translation. A new
+        // scroll container or fixed context overrides the inherited port.
+        let sticky_scope = self.scope.filter(|_| sticky);
+        let paint_inner = |p: &mut Self| {
+            let saved = (p.sticky_scrollport, p.page_sticky);
+            if let Some(scope) = sticky_scope {
+                p.sticky_scrollport = p.sticky_scrollport.translate(-sdx, -sdy);
+                if !p.nested_port { p.page_sticky = Some(scope); }
+            }
+            p.paint_stacking_context_inner(root);
+            (p.sticky_scrollport, p.page_sticky) = saved;
+        };
         let mut pushed_matrix = false;
         let saved_flip = self.flipped;
         let saved_wm_bg = self.wm_bg.take();
@@ -1168,7 +1200,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if layer && opacity <= 0.0 {
             // Invisible but still hit-testable (transparent overlays,
             // styled file inputs, ...): record hits, drop the paint.
-            self.paint_stacking_context_inner(root);
+            paint_inner(self);
             self.list.items.truncate(start);
             self.list.sticky.truncate(sticky_start);
             self.scope = saved_scope;
@@ -1211,7 +1243,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let filter_start = (self.list.items.len(), self.list.sticky.len());
         let blends_before = self.blends;
         self.split_clips = split;
-        self.paint_stacking_context_inner(root);
+        paint_inner(self);
         // `filter`: the painted items move into a filtered group (not
         // around sticky descendants, whose items are patched in place).
         // A `url()` that names no `<filter>` disables the whole list.

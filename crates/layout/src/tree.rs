@@ -1537,7 +1537,7 @@ impl LayoutTree {
                 }
             }
             if escaping.is_none() && style.position == Position::Sticky {
-                let (x, y) = self.sticky_displacement(doc, n, scroll, true);
+                let (x, y) = self.sticky_offset_in_document(doc, n, scroll);
                 dx += x;
                 dy += y;
             }
@@ -1554,10 +1554,6 @@ impl LayoutTree {
     /// Displacement of this sticky box in physical document coordinates.
     /// A CSSOM read can follow layout before a display list has been built.
     pub fn sticky_offset_in_document(&self, doc: &rabbithole_dom::Document, node: NodeId, scroll: (f32, f32)) -> (f32, f32) {
-        self.sticky_displacement(doc, node, scroll, false)
-    }
-
-    fn sticky_displacement(&self, doc: &rabbithole_dom::Document, node: NodeId, scroll: (f32, f32), relative: bool) -> (f32, f32) {
         let Some(path) = guided_path(&self.root, doc, node) else { return (0.0, 0.0) };
         let viewport = Rect::new(scroll.0, scroll.1, self.viewport.0, self.viewport.1);
         let mut port = viewport;
@@ -1567,7 +1563,7 @@ impl LayoutTree {
         for index in path {
             // An inner sticky offset is relative to its already displaced
             // ancestor. An intervening scrollport sets its own origin below.
-            if relative && b.style.position == Position::Sticky {
+            if b.style.position == Position::Sticky {
                 let (x, y) = b.sticky_offset(port, cb);
                 port = port.translate(-x, -y);
             }

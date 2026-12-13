@@ -237,7 +237,9 @@ fn sticky_offsets_respect_margins_and_an_already_stuck_parent() {
         const outer = document.getElementById('outer'), inner = document.getElementById('inner');
         const sample = y => {
             port.scrollTop = y;
-            return [group.offsetTop, outer.offsetTop, inner.offsetTop].join(',');
+            return [group.offsetTop, outer.offsetTop, inner.offsetTop,
+                outer.getBoundingClientRect().top, inner.getBoundingClientRect().top,
+                inner.getClientRects()[0].top].join(',');
         };
         const nested = [100, 145, 200, 300].map(sample).join('|');
         outer.style.margin = '15px';
@@ -247,7 +249,7 @@ fn sticky_offsets_respect_margins_and_an_already_stuck_parent() {
     // The inner box can stick first. Once both are stuck only the 10px
     // difference remains, until the containing block limits each box.
     // Margins constrain the endpoints but do not change the sticky inset.
-    assert_eq!(result, "100,200,0|100,200,5|100,250,10|100,300,50|215,250,285");
+    assert_eq!(result, "100,200,0,100,100,100|100,200,5,55,60,60|100,250,10,50,60,60|100,300,50,0,50,50|215,250,285");
 }
 
 #[test]
