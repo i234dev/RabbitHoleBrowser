@@ -274,6 +274,7 @@
   // ------------------------------------------------- load / resource selection
   function abortLoad(el, s) {
     s.gen++;
+    s.selecting = false;
     s.sources = null;
     s.fallbackSources = [];
     s.currentSource = null;
@@ -332,10 +333,12 @@
 
   function selectResource(el, s) {
     s.networkState = NETWORK_NO_SOURCE;
+    s.selecting = true;
     const gen = s.gen;
     // Await a stable state.
     queueMicrotask(() => {
       if (s.gen !== gen) return;
+      s.selecting = false;
       let mode = null;
       if (s.srcObject) mode = 'object';
       else if (el.hasAttribute('src')) mode = 'attribute';
@@ -638,7 +641,9 @@
       if (el.hasAttribute('src') || s.networkState !== NETWORK_EMPTY) loadAlgorithm(el);
     } else if (what === 'source') {
       if (s.networkState === NETWORK_EMPTY) loadAlgorithm(el);
-      else if (s.networkState === NETWORK_NO_SOURCE && !s.id && !s.ms) {
+      // Children inserted before the selection microtask runs are already
+      // in its snapshot. Starting a second fetch here also duplicates errors.
+      else if (s.networkState === NETWORK_NO_SOURCE && !s.selecting && !s.id && !s.ms) {
         s.sources = Array.from(el.children).filter((c) => c.localName === 'source');
         s.fallbackSources = [];
         s.networkState = NETWORK_LOADING;

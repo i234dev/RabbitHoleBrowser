@@ -80,6 +80,16 @@ fn fragmented_video_without_header_duration_uses_packet_end() {
 }
 
 #[test]
+fn fragmented_audio_uses_packet_end_instead_of_zero_duration() {
+    null_env();
+    let data = include_bytes!("../../tests/fixtures/tone-frag.m4a").to_vec();
+    let p = Player::new(PlayerSource::Bytes { data, mime: "audio/mp4".into() });
+    let st = wait_for(&p, 10.0, "fragment duration", |s| s.duration.is_finite() || s.error.is_some());
+    assert!(st.error.is_none() && st.has_audio && st.duration > 0.1, "{st:?}");
+    assert_eq!(st.seekable, vec![(0.0, st.duration)]);
+}
+
+#[test]
 fn unsupported_bytes_report_error() {
     null_env();
     let p = Player::new(PlayerSource::Bytes { data: b"this is not media at all, just text".repeat(20), mime: "text/plain".into() });

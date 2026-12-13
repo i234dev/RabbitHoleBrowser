@@ -303,7 +303,10 @@ impl Player {
             let st = self.shared.status();
             (st.seeking, st.duration)
         };
-        let t = if seeking { self.shared.ctl().seek.unwrap_or_else(|| self.shared.time()) } else { self.shared.time() };
+        // The worker may have consumed the target without finishing the seek.
+        // Release the control lock before reading the clock, which takes it too.
+        let target = if seeking { self.shared.ctl().seek } else { None };
+        let t = target.unwrap_or_else(|| self.shared.time());
         let t = t.max(0.0);
         if d.is_finite() {
             t.min(d)
@@ -533,14 +536,12 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             }
         }
     }
-    // A fragmented MP4 may have an empty initialization segment with a
-    // placeholder duration of zero. For video without an audio clock,
-    // learn the end from the presentation timestamps at EOF. Otherwise
-    // a short file can immediately end or spin in a zero-duration loop.
-    let infer_video_duration = decoder.is_none() && vtx.is_some() && (duration.is_nan() || duration == 0.0);
-    if infer_video_duration {
+    // A fragmented MP4 can declare a zero duration in its empty init
+    // segment. Measure the end at EOF, using audio when it owns the clock.
+    if duration == 0.0 {
         duration = f64::NAN;
     }
+    let infer_video_duration = decoder.is_none() && vtx.is_some() && duration.is_nan();
     let mut video_end = 0.0f64;
     // Like browsers without a codec: a resource whose tracks cannot be
     // decoded at all (e.g. an H.264-only MP4 where H.264 is unavailable)
@@ -617,8 +618,8 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             }
         }
         if eof && !video_end_sent {
-            if infer_video_duration {
-                duration = video_end;
+            if duration.is_nan() {
+                duration = if decoder.is_some() { shared.sink.queued_end().max(last_pos) } else { video_end };
                 let mut st = shared.status();
                 st.duration = duration;
                 if duration > 0.0 {
@@ -702,11 +703,6 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                 eof = true;
                 dirty = true;
                 shared.sink.set_eos(true);
-                if duration.is_nan() && decoder.is_some() {
-                    // Learnt at the end of the stream.
-                    duration = shared.sink.queued_end();
-                    shared.status().duration = duration;
-                }
                 if shared.status().seeking {
                     finish_seek(shared);
                 }

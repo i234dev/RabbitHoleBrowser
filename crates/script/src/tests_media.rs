@@ -297,6 +297,30 @@ fn video_prefers_later_h264_source_over_vp9() {
 }
 
 #[test]
+fn inserting_siblings_before_selection_rejects_an_unsupported_source_once() {
+    null_audio();
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    run(&mut env, &mut host, &format!(r#"{WAV_JS}
+        const el = document.createElement('video');
+        el.muted = true;
+        window.errors = 0;
+        window.loaded = false;
+        const bad = document.createElement('source');
+        bad.src = 'data:video/unknown,unsupported';
+        bad.type = 'video/unknown';
+        bad.addEventListener('error', () => errors++);
+        const next = document.createElement('source');
+        next.src = URL.createObjectURL(new Blob([wav(0.1, 8000)], {{ type: 'audio/wav' }}));
+        el.addEventListener('loadedmetadata', () => {{ loaded = true; }});
+        el.appendChild(bad);
+        el.appendChild(next);
+        document.body.append(el);
+    "#));
+    let out = pump(&mut env, &mut host, 10.0, "loaded && errors", "[loaded,errors].join('|')");
+    assert_eq!(out.trim_matches('\''), "true|1", "{out}");
+}
+
+#[test]
 fn video_keeps_earlier_webm_when_preferred_mp4_fails_to_open() {
     let vp9 = include_bytes!("../../media/tests/fixtures/blue-vp9.webm");
     let out = video_with_sources(&[
