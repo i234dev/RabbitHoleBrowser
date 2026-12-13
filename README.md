@@ -185,8 +185,8 @@ committed records.
   multisampling (`antialias` is always false), no compressed textures, no
   WebGPU, and Three.js compatibility is not established. See
   [docs/webgl.md](docs/webgl.md).
-- No H.264 decoding on Linux. HE-AAC plays as its AAC-LC core (no SBR/PS)
-  on every platform.
+- Linux has no H.264 decoder. On Windows the sandbox can prevent the system
+  H.264 decoder from loading. HE-AAC plays as its AAC-LC core (no SBR/PS).
 - Memory use on heavy pages is high; reducing it is part of the current phase,
   especially on Android. On a 4 GB phone with more than a hundred tabs, a
   heavy page can stay blank for minutes while the app is short of memory.

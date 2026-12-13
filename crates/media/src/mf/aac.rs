@@ -26,7 +26,7 @@ pub struct MfAacDecoder {
 impl MfAacDecoder {
     /// `asc`: the AudioSpecificConfig; `rate` / `channels` from the container.
     pub fn new(asc: &[u8], rate: u32, channels: u32) -> Option<MfAacDecoder> {
-        com_init();
+        com_init()?;
         let api = api()?;
         let mut p: *mut c_void = std::ptr::null_mut();
         // SAFETY: COM calls on live interfaces with valid out pointers.

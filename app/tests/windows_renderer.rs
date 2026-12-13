@@ -405,3 +405,21 @@ fn cache_storage_and_indexeddb_survive_renderer_replacement() {
         }
     });
 }
+
+#[test]
+fn probing_system_codecs_keeps_the_sandboxed_tab_alive() {
+    with_server(|addr| {
+        let pids = session_pids(&format!(
+            r#"open http://{addr}/set
+wait-load 20
+expect-eval document.title start
+eval window.video=document.createElement('video')
+expect-eval ['', 'probably'].includes(video.canPlayType('video/mp4; codecs="avc1.42E01E"')) true
+expect-eval video.canPlayType('video/webm; codecs="vp9"') probably
+expect-eval video.canPlayType('video/webm; codecs="av01.0.04M.08"') probably
+expect-eval document.title start
+tabs"#
+        ));
+        assert_eq!(pids.len(), 1);
+    });
+}

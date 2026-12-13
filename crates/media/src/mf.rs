@@ -5,6 +5,7 @@
 //! unsupported); the COM interfaces are declared by hand.
 
 use crate::video::{h264_to_annexb, avcc_parameter_sets, h264_sps_dimensions, nv12_to_rgba, Matrix, VideoDecoder, VideoFrame};
+use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use windows_sys::core::{GUID, HRESULT};
@@ -23,6 +24,8 @@ const MF_VIDEO_FORMAT_NV12: GUID = GUID::from_u128(0x3231564e_0000_0010_8000_00a
 
 const MF_LOW_LATENCY: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
 const MF_VERSION: u32 = 0x0002_0070;
+// Media Foundation only receives demuxed samples. Networking belongs to the browser.
+const MFSTARTUP_NOSOCKET: u32 = 1;
 const MFT_MESSAGE_COMMAND_DRAIN: u32 = 1;
 const MFT_MESSAGE_NOTIFY_END_OF_STREAM: u32 = 0x1000_0002;
 const MFT_MESSAGE_COMMAND_FLUSH: u32 = 0;
@@ -51,13 +54,12 @@ fn api() -> Option<&'static Api> {
         // SAFETY: loading a system DLL and resolving documented exports
         // with their documented signatures; the library is never unloaded.
         unsafe {
-            let lib = libloading::Library::new("mfplat.dll").ok()?;
+            let lib = Library::load_with_flags("mfplat.dll", LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
             let startup: StartupFn = *lib.get::<StartupFn>(b"MFStartup\0").ok()?;
             let create_media_type: CreateFn = *lib.get::<CreateFn>(b"MFCreateMediaType\0").ok()?;
             let create_sample: CreateFn = *lib.get::<CreateFn>(b"MFCreateSample\0").ok()?;
             let create_memory_buffer: CreateBufferFn = *lib.get::<CreateBufferFn>(b"MFCreateMemoryBuffer\0").ok()?;
-            com_init();
-            if startup(MF_VERSION, 0) < 0 {
+            if startup(MF_VERSION, MFSTARTUP_NOSOCKET) < 0 {
                 return None;
             }
             std::mem::forget(lib);
@@ -67,12 +69,21 @@ fn api() -> Option<&'static Api> {
     .as_ref()
 }
 
-fn com_init() {
-    // SAFETY: plain COM initialization; S_FALSE / RPC_E_CHANGED_MODE are
-    // fine (COM is usable on this thread either way).
-    unsafe {
-        let _ = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
-    }
+/// A renderer under Win32k lockdown may be unable to load OLE32. Calling
+/// the delayed import directly would raise a fatal loader exception before
+/// the decoder can report that it is unavailable. Probe first and keep the
+/// module alive for the lifetime of the COM interfaces.
+fn com_init() -> Option<()> {
+    static OLE: OnceLock<Option<Library>> = OnceLock::new();
+    OLE.get_or_init(|| {
+        // SAFETY: resolve only the operating system library in System32.
+        unsafe { Library::load_with_flags("ole32.dll", LOAD_LIBRARY_SEARCH_SYSTEM32).ok() }
+    })
+    .as_ref()?;
+    // SAFETY: reserved argument is null. A pre-existing apartment is usable.
+    let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+    const RPC_E_CHANGED_MODE: HRESULT = 0x80010106u32 as i32;
+    (hr >= 0 || hr == RPC_E_CHANGED_MODE).then_some(())
 }
 
 /// Is the H.264 decoder MFT available? (Checked once, on a helper thread
@@ -191,7 +202,7 @@ pub struct MfH264Decoder {
 
 impl MfH264Decoder {
     pub fn new(avcc: &[u8]) -> Option<MfH264Decoder> {
-        com_init();
+        com_init()?;
         let api = api()?;
         let t = create_transform()?;
         // SAFETY: COM calls on live interfaces with valid out pointers.

@@ -154,7 +154,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
                         until_reached = Some(start.elapsed());
                     }
                 }
-                FromContent::Crashed(why) => println!("tab crashed: {why}"),
+                FromContent::Crashed(why) => return Err(format!("tab crashed: {why}")),
                 _ => {}
             }
         }
@@ -208,6 +208,8 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
                     skip -= 1;
                 }
                 Ok((_, FromContent::EvalResult(r))) => final_eval = Some(r),
+                Ok((_, FromContent::Crashed(why))) => return Err(format!("tab crashed: {why}")),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("tab disconnected during evaluation".into()),
                 _ => {}
             }
         }

@@ -16,6 +16,10 @@ system's decoder for H.264. It bundles no H.264 decoder. Status as of 0.2.65
 - H.264 is reported by `canPlayType` and `MediaSource.isTypeSupported` only
   when the platform decoder could be created at run time (a probe runs once
   per process). Without it, `avc1` is answered as unsupported.
+- In the Windows multiprocess build, Win32k lockdown can prevent OLE32 or
+  Media Foundation from loading inside the renderer. The H.264 probe and
+  platform AAC fallback then report no decoder. VP9, AV1 and the software
+  audio decoders remain available. The browser does not relax the sandbox.
 - `canPlayType` and `<source>` selection are honest: VP8, VP9 and AV1 are
   reported as playable on every platform, since they are decoded in software.
   Among several typed `<source>` children, a VP8/VP9/AV1 (or codec-less WebM)
