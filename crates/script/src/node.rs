@@ -1056,14 +1056,6 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         return;
     }
     let (source, url) = match src {
-        Some(s) if s.starts_with("blob:") => match crate::fetch::do_fetch(&s, "GET", &[], &[]) {
-            Ok(r) => (String::from_utf8_lossy(&r.body).into_owned(), s),
-            Err(_) => {
-                state().borrow_mut().pending_script_events.push((n, "error"));
-                schedule_script_events(realm);
-                return;
-            }
-        },
         Some(s) => {
             let Some(url) = resolve_url(&s) else {
                 state().borrow_mut().pending_script_events.push((n, "error"));
@@ -1084,14 +1076,20 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             let policy = attribute.unwrap_or(document_policy);
             let (redirect_check, guard) = script_redirect_check(n, sync);
             let integrity = script_integrity(n);
-            let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer).with_referrer_policy(policy).with_redirect_check(redirect_check);
-            // Like browsers, download injected scripts without blocking the
-            // inserting script; they run when the download completes.
-            if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
-                state().borrow_mut().pending_script_fetches.push((n, url.to_string(), is_module, rx, guard, integrity));
-                return;
-            }
-            let resp = with_env(|env| env.fetch(req));
+            // Object URLs are local, but still need the element's CSP,
+            // integrity and module MIME checks before evaluating an entry.
+            let resp = if url.scheme == "blob" {
+                crate::fetch::blob_url_response(&url.to_string()).ok_or_else(|| "Unknown blob URL".to_string())
+            } else {
+                let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer).with_referrer_policy(policy).with_redirect_check(redirect_check);
+                // Like browsers, download injected scripts without blocking the
+                // inserting script; they run when the download completes.
+                if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
+                    state().borrow_mut().pending_script_fetches.push((n, url.to_string(), is_module, rx, guard, integrity));
+                    return;
+                }
+                with_env(|env| env.fetch(req))
+            };
             let redirect_blocked = report_redirects(realm, n, sync, guard.as_ref());
             match resp {
                 _ if redirect_blocked == Some(true) => {
@@ -1109,6 +1107,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                     schedule_script_events(realm);
                     return;
                 }
+                Ok(r) if r.status < 400 && !is_module && url.scheme == "blob" => (String::from_utf8_lossy(&r.body).into_owned(), url.to_string()),
                 Ok(r) if r.status < 400 && !is_module => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), url.to_string()),
                 Ok(r) if r.status < 400 && crate::modules::module_script_text(&r).is_some() => {
                     (crate::modules::module_script_text(&r).unwrap_or_default(), url.to_string())

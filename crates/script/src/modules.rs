@@ -380,7 +380,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
         Some(blocked) => blocked,
         None => crate::csp::blocks_module(realm, directive, u, nonce.as_deref(), redirected),
     };
-    if url.scheme != "blob" && graph_check(realm, &url, false) {
+    if graph_check(realm, &url, false) {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
         if !realm.is_dynamic_module_load() {
             host::log("error", &msg);
@@ -543,7 +543,7 @@ pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value
             return Ok(Value::Null);
         }
         let local = url.scheme == "blob";
-        if !local && crate::csp::blocks(realm, "script-src-elem", &url, false, None) {
+        if crate::csp::blocks(realm, "script-src-elem", &url, false, None) {
             return Ok(Value::Null);
         }
         let key = url.to_string();

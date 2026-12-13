@@ -1206,6 +1206,70 @@ fn module_entry_cached_from_a_nonce_does_not_authorize_another_importer() {
 }
 
 #[test]
+fn blob_module_policy_applies_to_script_elements_imports_and_worklets() {
+    for (policy, expected) in [("'self'", "0 error blocked blocked"), ("blob:", "1 load loaded loaded")] {
+        let html = format!(r#"<head><meta http-equiv="Content-Security-Policy" content="script-src {policy}"></head><body></body>"#);
+        let (mut env, mut host) = setup(&html);
+        run(&mut env, &mut host, r#"
+            globalThis.loads = 0;
+            const url = URL.createObjectURL(new Blob(['globalThis.loads += 1;'], {type: 'text/javascript'}));
+            const script = document.createElement('script');
+            script.type = 'module';
+            script.src = url;
+            script.onload = () => globalThis.tagResult = 'load';
+            script.onerror = () => globalThis.tagResult = 'error';
+            document.body.appendChild(script);
+            import(url).then(() => globalThis.importResult = 'loaded', () => globalThis.importResult = 'blocked');
+            CSS.paintWorklet.addModule(url).then(() => globalThis.workletResult = 'loaded', () => globalThis.workletResult = 'blocked');
+        "#);
+        drain_timers(&mut env, &mut host, 1100.0);
+        assert_eq!(run(&mut env, &mut host, "console.log(loads, tagResult, importResult, workletResult)"), [expected], "{policy}");
+    }
+}
+
+#[test]
+fn blob_module_cached_from_a_nonce_checks_the_next_importer() {
+    let html = r#"<head><meta http-equiv="Content-Security-Policy" content="script-src 'nonce-ok'"></head><body></body>"#;
+    let (mut env, mut host) = setup(html);
+    let out = run(&mut env, &mut host, r#"
+        const url = URL.createObjectURL(new Blob(['globalThis.loaded = true;'], {type: 'text/javascript'}));
+        const script = document.createElement('script');
+        script.type = 'module';
+        script.setAttribute('nonce', 'ok');
+        script.src = url;
+        document.body.appendChild(script);
+        console.log(url);
+    "#);
+    assert_eq!(run(&mut env, &mut host, "console.log(globalThis.loaded)"), ["true"]);
+    let (_, result) = run_module(&mut env, &mut host, &format!("import '{}';", out[0]));
+    assert!(result.unwrap_err().contains("Content Security Policy"));
+}
+
+#[test]
+fn blob_module_elements_check_integrity_and_mime_before_caching() {
+    // A local script with no declared type keeps the existing local URL behavior.
+    for (mime, integrity, expected) in [
+        ("", "", "1 load"),
+        ("text/plain", "", "0 error"),
+        ("text/javascript", "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "0 error"),
+        ("text/javascript", "sha256-JtiA8lrcW1ofF/5iSz33+j3/INucoJHQ9AkD4gbW3hI=", "1 load"),
+    ] {
+        let (mut env, mut host) = setup("<body></body>");
+        let out = run(&mut env, &mut host, &format!(r#"
+            globalThis.loads = 0;
+            const script = document.createElement('script');
+            script.type = 'module';
+            script.src = URL.createObjectURL(new Blob(['globalThis.loads += 1;'], {{type: '{mime}'}}));
+            script.setAttribute('integrity', '{integrity}');
+            script.onload = () => console.log(loads, 'load');
+            script.onerror = () => console.log(loads, 'error');
+            document.body.appendChild(script);
+        "#));
+        assert_eq!(out, [expected], "{mime} {integrity}");
+    }
+}
+
+#[test]
 fn module_script_with_relative_imports() {
     let (mut env, mut host) = setup("<div id=out></div>");
     env.fetches.insert("https://example.test/dir/lib/util.js".into(), (200, "text/javascript".into(), "import { x } from '../shared.js'; export const greet = n => 'hi ' + n + ' ' + x; export default 7;".into()));
