@@ -718,7 +718,14 @@ impl ScriptHost {
         realm
     }
 
-    /// Evaluate a classic script or module. Errors are logged and returned.
+    /// Evaluate a fetched module after the caller has checked the script's
+    /// policy. Imports in this realm share the entry's record.
+    pub fn run_external_module(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
+        self.own_realm().begin_task_with(script_budget(source.len()));
+        self.enter(env, |realm| modules::run_module_script(realm, source, url, true))
+    }
+
+    /// Evaluate a classic script or inline module. Errors are logged and returned.
     ///
     /// Modules are compiled with `url` as their URL, linked (dependencies
     /// fetched synchronously through [`HostEnv::fetch`], bare specifiers
@@ -727,7 +734,7 @@ impl ScriptHost {
     pub fn run_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, is_module: bool) -> Result<(), String> {
         self.own_realm().begin_task_with(script_budget(source.len()));
         if is_module {
-            return self.enter(env, |realm| modules::run_module_script(realm, source, url));
+            return self.enter(env, |realm| modules::run_module_script(realm, source, url, false));
         }
         self.enter(env, |realm| {
             let r = realm.exec(source, url);

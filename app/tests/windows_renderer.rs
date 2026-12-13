@@ -49,7 +49,29 @@ fn respond(mut stream: TcpStream) {
         let _ = stream.write_all(data);
         return;
     }
-    let (headers, page) = if request.starts_with("get /set ") {
+    if request.starts_with("get /entry.js ") || request.starts_with("get /part.js ") {
+        let code = if request.starts_with("get /part.js ") {
+            "export { token } from './entry.js';"
+        } else {
+            r#"export const token = {};
+            window.starts = (window.starts || 0) + 1;
+            if (window.starts === 1) {
+                import('./part.js').then(part => {
+                    window.same = part.token === token;
+                    const script = document.createElement('script');
+                    script.type = 'module';
+                    script.src = './entry.js';
+                    script.onload = () => window.finished = true;
+                    document.head.appendChild(script);
+                });
+            }"#
+        };
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{code}", code.len());
+        return;
+    }
+    let (headers, page) = if request.starts_with("get /module-page ") {
+        ("", "<!doctype html><script type=module src='/entry.js'></script><body>module test")
+    } else if request.starts_with("get /set ") {
         ("Set-Cookie: session=broker; Path=/; HttpOnly\r\n", "<title>start</title><body>first")
     } else if request.starts_with("get /read ") && request.lines().any(|l| l.trim() == "cookie: session=broker") {
         ("", "<title>cookie</title><body>second")
@@ -207,6 +229,19 @@ tabs"
         ));
         assert_eq!(pids.len(), 2);
         assert_ne!(pids[0], pids[1]);
+    });
+}
+
+#[test]
+fn external_module_runs_once_across_import_and_script_insertion_in_a_renderer() {
+    with_server(|addr| {
+        let url = format!("http://{addr}/module-page");
+        let args = ["ui-bench", &url, "--seconds", "12", "--until", "window.finished===true", "--eval", "[window.starts,window.same].join('|')"];
+        let report = run_browser(&args, None, Some("1"));
+        assert!(report.contains(&format!("sandbox: {SANDBOX}")), "{report}");
+        assert!(!report.contains("tab crashed:"), "{report}");
+        assert!(report.contains("until: reached after "), "{report}");
+        assert!(report.contains("eval: '1|true'"), "{report}");
     });
 }
 

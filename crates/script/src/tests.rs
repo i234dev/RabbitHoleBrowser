@@ -1154,6 +1154,58 @@ fn run_module(env: &mut MockEnv, host: &mut ScriptHost, src: &str) -> (Vec<Strin
 }
 
 #[test]
+fn external_module_entry_is_shared_by_cycles_dynamic_imports_and_repeated_tags() {
+    let (mut env, mut host) = setup("<body></body>");
+    let entry = "https://example.test/dir/entry.js";
+    // Only the dependencies have responses. Fetching the entry again would fail.
+    for (name, body) in [
+        ("cycle", "import { key } from './entry.js'; export const check = value => value === key;"),
+        ("part", "export { key } from './entry.js';"),
+    ] {
+        env.fetches.insert(format!("https://example.test/dir/{name}.js"), (200, "text/javascript".into(), body.into()));
+    }
+    let source = r#"
+        import { check } from './cycle.js';
+        export const key = {};
+        globalThis.loads = (globalThis.loads || 0) + 1;
+        globalThis.staticMatch = check(key);
+        import('./part.js').then(m => globalThis.dynamicMatch = m.key === key);
+    "#;
+    for _ in 0..2 {
+        host.run_external_module(&mut env, source, entry).unwrap();
+    }
+    let out = run(&mut env, &mut host, "console.log(loads, staticMatch, dynamicMatch)");
+    assert_eq!(out, ["1 true true"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
+fn module_entry_keys_keep_inline_scripts_queries_and_documents_separate() {
+    for _ in 0..2 {
+        let (mut env, mut host) = setup("<body></body>");
+        for suffix in ["?a", "?b", "?a"] {
+            let url = format!("https://example.test/dir/bundle.js{suffix}");
+            host.run_external_module(&mut env, "globalThis.n = (globalThis.n || 0) + 1;", &url).unwrap();
+        }
+        run_module(&mut env, &mut host, "globalThis.n += 10;").1.unwrap();
+        run_module(&mut env, &mut host, "globalThis.n += 100;").1.unwrap();
+        assert_eq!(run(&mut env, &mut host, "console.log(n)"), ["112"]);
+    }
+}
+
+#[test]
+fn module_entry_cached_from_a_nonce_does_not_authorize_another_importer() {
+    let html = r#"<head><meta http-equiv="Content-Security-Policy" content="script-src 'nonce-ok'">
+        <script type="module" src="./entry.js" nonce="ok"></script></head>"#;
+    let (mut env, mut host) = setup(html);
+    let entry = "https://example.test/dir/entry.js";
+    host.note_script_nonce(entry, find(&env, "script"), &env.doc);
+    host.run_external_module(&mut env, "export const key = {};", entry).unwrap();
+    let (_, result) = run_module(&mut env, &mut host, "import './entry.js';");
+    assert!(result.unwrap_err().contains("Content Security Policy"));
+}
+
+#[test]
 fn module_script_with_relative_imports() {
     let (mut env, mut host) = setup("<div id=out></div>");
     env.fetches.insert("https://example.test/dir/lib/util.js".into(), (200, "text/javascript".into(), "import { x } from '../shared.js'; export const greet = n => 'hi ' + n + ' ' + x; export default 7;".into()));

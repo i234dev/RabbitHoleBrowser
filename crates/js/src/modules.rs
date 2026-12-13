@@ -1173,6 +1173,12 @@ impl Realm {
     /// console. Returns the evaluation promise.
     pub fn run_module(&mut self, source: &str, url: &str) -> JsResult<Value> {
         let id = self.compile_module(source, url)?;
+        self.run_compiled_module(id)
+    }
+
+    /// Run an entry record that the host has already put in its module map.
+    /// Cycles can resolve to this record as soon as linking starts.
+    pub fn run_compiled_module(&mut self, id: ModuleId) -> JsResult<Value> {
         self.link_module(id)?;
         let p = self.evaluate_module(id)?;
         if let V::Object(pid) = p.v() {
@@ -1182,7 +1188,10 @@ impl Realm {
             };
             match state {
                 PromiseState::Rejected => return Err(value),
-                PromiseState::Pending => perform_then_native(self, pid, ignore_settlement, report_module_error, Value::str(url)),
+                PromiseState::Pending => {
+                    let url = Value::str(self.module_url(id));
+                    perform_then_native(self, pid, ignore_settlement, report_module_error, url)
+                }
                 PromiseState::Fulfilled => {}
             }
         }

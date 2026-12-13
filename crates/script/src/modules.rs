@@ -366,9 +366,6 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
         ModuleKind::JavaScript => key.clone(),
         _ => format!("{}\u{0}{key}", ty.unwrap_or_default()),
     };
-    if let Some(id) = state().borrow().modules.cache.get(&map_key) {
-        return Ok(*id);
-    }
     // Content Security Policy before the request, by the module's type:
     // JSON and text modules are connect-src requests, CSS modules
     // style-src-elem ones.
@@ -389,6 +386,11 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
             host::log("error", &msg);
         }
         return Err(realm.throw_type_error(&msg));
+    }
+    // A cached entry may have been authorized by a different script nonce.
+    // Check this import's policy before returning its record.
+    if let Some(id) = state().borrow().modules.cache.get(&map_key) {
+        return Ok(*id);
     }
     if let Some(n) = &nonce {
         crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &key, n);
@@ -609,8 +611,8 @@ fn module_request(url: &Url, referer: Url, kind: ModuleKind) -> rabbithole_net::
 }
 
 /// Start background requests for the dependencies of the module at
-/// `referrer` (the entry module is not in the loader cache: look it up
-/// among the newest records).
+/// `referrer`. Inline modules have no cache key, so look them up among the
+/// newest records.
 fn prefetch_requests_of(realm: &mut Realm, referrer: &str) {
     let cached = state().borrow().modules.cache.get(referrer).copied();
     let id = cached.or_else(|| {
@@ -760,7 +762,7 @@ fn import_meta_resolve(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRes
 
 /// While evaluating a module, document.write with no parser insertion
 /// point may not open a replacement document.
-pub(crate) fn during_module_script<T>(run: impl FnOnce() -> T) -> T {
+fn during_module_script<T>(run: impl FnOnce() -> T) -> T {
     let state = host::state();
     let saved = std::mem::replace(&mut state.borrow_mut().running_module_script, true);
     let result = run();
@@ -768,12 +770,33 @@ pub(crate) fn during_module_script<T>(run: impl FnOnce() -> T) -> T {
     result
 }
 
+/// External entries and their imports share one record per URL. Register
+/// the entry before linking so even a back edge in a static graph sees it.
+/// Inline scripts can share a base URL while having independent source.
+pub(crate) fn evaluate_entry(realm: &mut Realm, source: &str, url: &str, external: bool) -> JsResult<Value> {
+    during_module_script(|| {
+        if !external {
+            return realm.run_module(source, url);
+        }
+        let cached = state().borrow().modules.cache.get(url).copied();
+        let id = match cached {
+            Some(id) => id,
+            None => {
+                let id = realm.compile_module(source, url)?;
+                state().borrow_mut().modules.cache.insert(url.to_string(), id);
+                id
+            }
+        };
+        realm.run_compiled_module(id)
+    })
+}
+
 /// Run a top-level module script: compile with its URL, link (fetching
 /// dependencies), evaluate and drain jobs. Errors are logged.
-pub(crate) fn run_module_script(realm: &mut Realm, source: &str, url: &str) -> Result<(), String> {
+pub(crate) fn run_module_script(realm: &mut Realm, source: &str, url: &str, external: bool) -> Result<(), String> {
     collect_import_maps(realm);
     state().borrow_mut().modules.fetch_failed = false;
-    let r = during_module_script(|| realm.run_module(source, url));
+    let r = evaluate_entry(realm, source, url, external);
     realm.run_jobs();
     match r {
         Ok(_) => Ok(()),

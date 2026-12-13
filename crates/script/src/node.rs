@@ -1150,7 +1150,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     }
     state().borrow_mut().modules.fetch_failed = false;
     let r = if is_module {
-        crate::modules::during_module_script(|| realm.eval_module(&source, &url))
+        crate::modules::evaluate_entry(realm, &source, &url, external)
     } else {
         realm.eval(&source, &url)
     };
@@ -1308,7 +1308,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                 realm.begin_task_with(crate::script_budget(source.len()));
                 state().borrow_mut().modules.fetch_failed = false;
                 let r = if is_module {
-                    crate::modules::during_module_script(|| realm.eval_module(&source, &url))
+                    crate::modules::evaluate_entry(realm, &source, &url, true)
                 } else {
                     realm.eval(&source, &url)
                 };

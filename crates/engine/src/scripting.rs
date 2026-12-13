@@ -1968,7 +1968,11 @@ impl Engine {
             if script.node != Document::ROOT {
                 host.note_script_nonce(&name, script.node, &env.page.doc);
             }
-            let _ = host.run_script(env, &script.source, &name, script.is_module);
+            if script.is_module && script.url.is_some() {
+                let _ = host.run_external_module(env, &script.source, &name);
+            } else {
+                let _ = host.run_script(env, &script.source, &name, script.is_module);
+            }
         }
         host.set_current_script(None);
         host.run_jobs(env);

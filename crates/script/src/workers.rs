@@ -529,7 +529,11 @@ impl ScriptHost {
             if graph_checked {
                 host.set_worker_graph_csp(graph_csp);
             }
-            let _ = host.run_script(&mut wenv, &source, &source_url, module);
+            if module {
+                let _ = host.run_external_module(&mut wenv, &source, &source_url);
+            } else {
+                let _ = host.run_script(&mut wenv, &source, &source_url, false);
+            }
             let graph_violations = if graph_checked { host.set_worker_graph_csp(None) } else { Vec::new() };
             host.run_jobs(&mut wenv);
             (host, graph_violations)
