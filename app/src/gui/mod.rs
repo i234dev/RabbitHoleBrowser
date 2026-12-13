@@ -222,6 +222,11 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         app.launch_url = launch_url;
     }
     let result = event_loop.run_app(&mut app).map_err(|e| format!("event loop error: {e}"));
+    #[cfg(windows)]
+    {
+        app.tabs.clear();
+        ipc::host::shutdown_renderers();
+    }
     app.cleanup_private_profile();
     result
 }
@@ -818,25 +823,31 @@ impl App {
     /// thread is abandoned and exits when its task ends.
     pub(crate) fn restart_content(&mut self, idx: usize, reason: &str) {
         let Some(tab) = self.tabs.get(idx) else { return };
-        let (tab_id, url) = (tab.id, tab.current_url.clone());
+        let pending_url = if tab.nav_not_replayable { None } else { tab.loading.as_ref() };
+        let url = tab.current_url.as_ref().or(pending_url).cloned().unwrap_or_else(about_url);
+        let tab_id = tab.id;
         let view = self.view_for(idx);
         let mut handle = self.spawn_content(tab_id, view);
-        handle.recovering = true;
+        handle.recovery_url = Some(url.clone());
         let active = idx == self.active;
         let tab = &mut self.tabs[idx];
         tab.content = Some(handle);
         if let Some(frame) = &mut tab.frame { frame.video.clear(); }
         tab.view = Some(view);
         tab.loading = None;
+        tab.load_started = None;
         tab.load_phase = None;
         tab.hang_dismissed = None;
         tab.send(ToContent::SetActive(active));
-        let url = url.unwrap_or_else(about_url);
         let html = pages::error_page(&url.to_string(), reason);
         tab.generated_docs = 1;
         tab.redirect_swapped = false;
         tab.send(ToContent::LoadHtml { html, url, push_history: false });
-        self.set_status(reason.to_string());
+        if active {
+            self.set_status(reason);
+        } else {
+            self.request_redraw();
+        }
     }
 
     /// Site process model: make sure the tab's renderer is the one for `key`
@@ -1245,7 +1256,7 @@ impl App {
         }
         let id = tab.id;
         let view = self.view_for(idx);
-        let hint = self.tabs[idx].history.get(self.tabs[idx].index).cloned();
+        let hint = tab.history.get(tab.index).or(tab.current_url.as_ref()).cloned();
         let site = self.site_for_new_tab(None, hint.as_ref());
         let Some(handle) = self.spawn_context_content(id, view, None, site) else { return };
         let tab = &mut self.tabs[idx];
@@ -1254,7 +1265,7 @@ impl App {
         tab.view = Some(view);
         tab.send(ToContent::SetActive(idx == self.active));
         if load {
-            let url = tab.history.get(tab.index).map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
+            let url = hint.map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
             let restore = tab.restore_scroll.take();
             self.navigate_tab(idx, &url, false);
             self.tabs[idx].restore_scroll = restore;
@@ -1412,6 +1423,7 @@ impl App {
     /// cookies sent).
     pub(crate) fn navigate_tab(&mut self, idx: usize, url: &str, push_history: bool) {
         let Some(parsed) = Url::parse(url) else {
+            self.wake_tab(idx, false);
             let html = pages::error_page(url, "The address could not be understood.");
             self.show_internal(idx, &html, url, push_history);
             return;
@@ -1484,7 +1496,7 @@ impl App {
     fn show_internal(&mut self, idx: usize, html: &str, url: &str, push_history: bool) {
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let parsed = Url::parse(url).unwrap_or_else(about_url);
-        tab.loading = None;
+        tab.loading = tab.current_url.is_none().then(|| parsed.clone());
         tab.generated_docs = tab.generated_docs.saturating_add(1);
         if sites::active() {
             self.ensure_process(idx, Some(sites::INTERNAL.to_string()));
@@ -1934,7 +1946,8 @@ impl App {
             return;
         }
         let target = target as usize;
-        let same_document = tab.same_document_entry(target);
+        let same_document = tab.content.as_ref().is_some_and(|content| content.recovery_url.is_none())
+            && tab.same_document_entry(target);
         self.tabs[idx].index = target;
         let url = self.tabs[idx].history[target].clone();
         if same_document {
@@ -1962,8 +1975,11 @@ impl App {
     }
 
     pub(crate) fn reload_tab(&mut self, idx: usize) {
-        if let Some(url) = self.tabs.get(idx).and_then(|t| t.current_url.clone()) {
-            self.navigate_tab(idx, &url.to_string(), false);
+        let Some(tab) = self.tabs.get(idx) else { return };
+        let recovering_url = tab.content.as_ref().and_then(|content| content.recovery_url.as_ref());
+        if let Some(url) = tab.current_url.as_ref().or(recovering_url) {
+            let url = url.to_string();
+            self.navigate_tab(idx, &url, false);
         }
     }
 
@@ -2192,7 +2208,7 @@ impl App {
             }
             FromContent::Frame(frame) => {
                 if let Some(content) = &mut self.tabs[idx].content {
-                    content.recovering = false;
+                    content.recovery_url = None;
                 }
                 if active {
                     self.stats.scroll.frame_arrived(frame.scroll.1);
@@ -2424,17 +2440,29 @@ impl App {
                 // error page itself cannot start, wait for a user navigation
                 // rather than spawning replacements in an unbounded loop.
                 let tab = &mut self.tabs[idx];
-                if tab.content.as_ref().is_some_and(|c| c.recovering) {
+                if let Some(url) = tab.content.as_mut().and_then(|c| c.recovery_url.take()) {
                     tab.content = None;
                     tab.discarded = true;
                     tab.frame = None;
                     tab.view = None;
                     tab.loading = None;
+                    tab.load_started = None;
                     tab.load_phase = None;
                     tab.generated_docs = 0;
-                    tab.hover_link = None;
-                    self.set_status(format!("Could not display the crash page: {reason}"));
-                    self.request_redraw();
+                    tab.hang_dismissed = None;
+                    tab.current_url = Some(url);
+                    tab.title = "Renderer unavailable".into();
+                    tab.reset_page_state();
+                    if active {
+                        self.scroll_anim = None;
+                        self.scrollbar_drag = None;
+                        self.sync_url_field();
+                        self.update_title();
+                        self.apply_cursor();
+                        self.set_status(format!("Renderer unavailable. Use Reload to try again. {reason}"));
+                    } else {
+                        self.request_redraw();
+                    }
                 } else {
                     self.restart_content(idx, &format!("Tab crashed: {reason}"));
                 }

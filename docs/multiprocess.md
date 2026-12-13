@@ -1,10 +1,9 @@
 # Multiprocess architecture and sandboxing
 
-The GUI on Linux and macOS uses renderer processes by default. Set `RH_MULTIPROCESS=0`
+The GUI on Linux, macOS and Windows x64 MSVC uses renderer processes by default in this tree. Set `RH_MULTIPROCESS=0`
 for thread mode, or `RH_MULTIPROCESS=1` to select processes explicitly. With
-the variable unset, empty or invalid, the platform default applies. Windows
-defaults to threads and exposes an experimental opt-in via
-`RH_MULTIPROCESS=1`. Android always uses threads. The GUI start-up log and `about:version`
+the variable unset, empty or invalid, the platform default applies. Other Windows
+targets default to threads. Windows 0.2.67 used threads. Android always uses threads. The GUI start-up log and `about:version`
 show the selected mode. `ui-session` reports the same selection, and
 `ui-bench` reports the renderer PID and applied sandbox layers when available.
 See [Milestones](#milestones) and the [process model](#process-model).
@@ -940,7 +939,11 @@ initialization fails inside the LPAC, the test also requires socket creation
 to fail. Otherwise it attempts to connect to the listening server.
 The `windows_renderer` integration test checks the
 real UI session, brokered loopback navigation, HTTP-only cookies and storage
-across site changes. `ui-session` samples the working set when printing tabs.
+across site changes. It also checks storage separation between origins in
+the same process, the x64 MSVC default and the thread override. The browser
+waits up to 30 seconds for the sandbox report. During normal shutdown it
+waits up to five seconds for renderer exit and AppContainer cleanup.
+`ui-session` samples the working set when printing tabs.
 `ui-bench` reports a final sample. Both include shared pages.
 
 ### Android (later milestone)
@@ -972,7 +975,7 @@ renderer gets its own 128 keys.
    WSL2 and macOS on an Apple M5.
 3. **Android**: isolated-process renderer services, memory policy.
 4. **Windows**: experimental named pipes, restricted token, job object and
-   AppContainer. Native validation and performance measurements pending.
+   AppContainer. Native tests run on Windows. The performance gate is pending.
 5. **Out-of-process iframes** (removes the credential and storage loss of
    cross-site iframes described in the strict policy).
 6. **Default on for Linux and macOS**, with an opt-out for thread mode.

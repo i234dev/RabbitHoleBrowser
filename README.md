@@ -18,9 +18,9 @@ agents, and as an Android app.
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
 [Home page capture](docs/about-home.capture.json) · [Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Wikipedia capture](docs/wikipedia.capture.json)
 
-> **Security notice.** Starting with 0.2.67, the GUI on Linux and macOS uses renderer processes by
-> default, grouped by site, with an OS sandbox on supported targets. Windows,
-> Android and launches with `RH_MULTIPROCESS=0` run tabs on threads in the
+> **Security notice.** In this development tree the GUI on Linux, macOS and
+> Windows x64 MSVC uses sandboxed renderer processes grouped by site by default.
+> Windows 0.2.67, other Windows targets, Android and launches with `RH_MULTIPROCESS=0` run tabs on threads in the
 > browser process without a renderer sandbox. Cross-site iframes share the
 > parent renderer and the process limit can group different sites. Popups start
 > in the opener’s process. Site isolation is incomplete. Cross-site response
@@ -140,7 +140,7 @@ process failure affects the tabs it hosts. The start-up log and
 | 1. Engines and web compatibility | HTML, CSS, layout, JS, Wasm, web APIs | Mostly done | Conformance suites at the levels below and the smoke-site list usable; remaining work is long-tail |
 | 2. Usability | Android app and mobile UI, memory use, media, optional ad blocking | In progress | Daily browsing of the smoke sites on both test phones without crashes or memory kills |
 | 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
-| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | On by default on Linux and macOS (`RH_MULTIPROCESS=0` selects thread mode); Windows and Android use threads | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
+| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Default on Linux, macOS and Windows x64 MSVC in this tree (`RH_MULTIPROCESS=0` selects threads). Android uses threads | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
 | 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Not started | Measured Speedometer speedups over the baseline JIT, plus hardening |
 | 6. Embeddable engine | Public API of the engine | Not started | A stable Rust API to embed the engine in other applications |
 

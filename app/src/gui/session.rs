@@ -140,6 +140,8 @@ impl Session {
     pub(crate) fn finish(self) {
         let dir = self.profile_dir.clone();
         drop(self.app);
+        #[cfg(windows)]
+        super::ipc::host::shutdown_renderers();
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -15,8 +15,9 @@
 //! thread (decodes everything the renderer sends, which is hostile input:
 //! unknown tags, bad sizes and unknown (tab, epoch) pairs are dropped), and
 //! per tab a forwarding thread that drains the tab's `Inbox` (the registry's
-//! `attach(tx)` keeps working unchanged). The browser never waits for the
-//! renderer: nothing here blocks on it except these helper threads.
+//! `attach(tx)` keeps working unchanged). On Windows a monitor owns the
+//! child and its temporary profile. Only final browser shutdown waits for
+//! these monitors, with a single deadline for all of them.
 //!
 //! The renderer has no network, cookies, files or storage of its own: its
 //! requests (`NetStart`), WebSockets, `file:` reads, `document.cookie` and
@@ -141,10 +142,17 @@ impl Drop for Multiprocess {
     }
 }
 
+// Only the x64 MSVC distribution has the tested Windows loader configuration.
+const DEFAULT_MULTIPROCESS: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_arch = "x86_64", target_env = "msvc")
+));
+
 /// A missing or invalid override preserves the platform's default.
 fn parse_enabled(value: Option<&str>) -> Result<bool, ()> {
     match value.map(str::trim) {
-        None | Some("") => Ok(!cfg!(windows)),
+        None | Some("") => Ok(DEFAULT_MULTIPROCESS),
         Some("1") => Ok(true),
         Some("0") => Ok(false),
         Some(_) => Err(()),
@@ -153,15 +161,16 @@ fn parse_enabled(value: Option<&str>) -> Result<bool, ()> {
 
 #[cfg(all(test, windows))]
 #[test]
-fn windows_requires_an_explicit_renderer_opt_in() {
-    assert_eq!(parse_enabled(None), Ok(false));
-    assert_eq!(parse_enabled(Some("")), Ok(false));
+fn windows_renderer_default_and_explicit_overrides() {
+    let default = cfg!(all(target_arch = "x86_64", target_env = "msvc"));
+    assert_eq!(parse_enabled(None), Ok(default));
+    assert_eq!(parse_enabled(Some("")), Ok(default));
     assert_eq!(parse_enabled(Some("0")), Ok(false));
     assert_eq!(parse_enabled(Some("1")), Ok(true));
     assert_eq!(parse_enabled(Some("yes")), Err(()));
 }
 
-/// Tabs use processes on Linux and macOS unless the user selects thread mode.
+/// Supported desktop builds default to processes unless the user selects thread mode.
 /// Unit tests opt into processes on the calling thread with a guard.
 pub fn enabled() -> bool {
     #[cfg(test)]
@@ -172,7 +181,7 @@ pub fn enabled() -> bool {
         *ON.get_or_init(|| {
             parse_enabled(std::env::var("RH_MULTIPROCESS").ok().as_deref()).unwrap_or_else(|()| {
                 eprintln!("rabbithole: invalid RH_MULTIPROCESS value (expected 0 or 1), using the platform default");
-                !cfg!(windows)
+                DEFAULT_MULTIPROCESS
             })
         })
     }
@@ -322,7 +331,12 @@ struct Process {
     channel: Arc<Channel>,
     /// Messages to the renderer; None stops the writer thread.
     out: Sender<Option<Vec<u8>>>,
+    #[cfg(unix)]
     child: Mutex<Option<Child>>,
+    #[cfg(windows)]
+    monitor: Sender<Lifecycle>,
+    #[cfg(windows)]
+    status: Mutex<Receiver<Option<std::process::ExitStatus>>>,
     /// The browser closed the renderer on purpose.
     shutting_down: AtomicBool,
     /// The child was reaped.
@@ -562,9 +576,9 @@ pub(crate) enum Choice {
     New,
 }
 
-/// Which process takes a tab for `key`. Per-tab mode and keys that are None or
-/// opaque never share; with the site model a new process beyond `limit`
-/// processes becomes a fallback into the live web process with the fewest tabs.
+/// Per-tab mode, opaque documents and keyless tabs always get a new process.
+/// Internal pages can reuse their dedicated process. At the limit only a new
+/// web site can join the live web process with the fewest tabs.
 pub(crate) fn choose(slots: &[Slot], key: Option<&str>, model: ProcessModel, limit: usize) -> Choice {
     if model == ProcessModel::PerTab {
         return Choice::New;
@@ -574,7 +588,7 @@ pub(crate) fn choose(slots: &[Slot], key: Option<&str>, model: ProcessModel, lim
             return Choice::Reuse(i);
         }
     }
-    if slots.len() < limit {
+    if slots.len() < limit || !key.is_some_and(sites::is_web) {
         return Choice::New;
     }
     let web = slots.iter().enumerate().filter(|(_, s)| s.primary.as_deref().is_some_and(sites::is_web));
@@ -584,11 +598,37 @@ pub(crate) fn choose(slots: &[Slot], key: Option<&str>, model: ProcessModel, lim
     }
 }
 
+#[cfg(test)]
+#[test]
+fn renderer_limit_keeps_internal_opaque_and_keyless_tabs_out_of_web_processes() {
+    let web = "https://example.test";
+    let slots = [Slot { primary: Some(web.into()), keys: vec![web.into()], tabs: 1 }];
+    for key in [None, Some(sites::OPAQUE), Some("opaque:1"), Some(sites::INTERNAL)] {
+        assert_eq!(choose(&slots, key, ProcessModel::Site, 1), Choice::New, "{key:?}");
+    }
+    assert_eq!(choose(&slots, Some(web), ProcessModel::Site, 1), Choice::Reuse(0));
+    assert_eq!(choose(&slots, Some("https://other.test"), ProcessModel::Site, 1), Choice::Fallback(0));
+}
+
+#[cfg(test)]
+#[test]
+fn renderer_limit_preserves_the_dedicated_internal_process() {
+    let slots = [
+        Slot { primary: Some(sites::INTERNAL.into()), keys: vec![sites::INTERNAL.into()], tabs: 1 },
+        Slot { primary: Some("https://example.test".into()), keys: vec!["https://example.test".into()], tabs: 2 },
+    ];
+    assert_eq!(choose(&slots, Some(sites::INTERNAL), ProcessModel::Site, 1), Choice::Reuse(0));
+    assert_eq!(choose(&slots, Some("https://other.test"), ProcessModel::Site, 1), Choice::Fallback(1));
+}
+
 /// The renderer processes of this browser.
 pub(crate) struct Host {
     model: ProcessModel,
     limit: usize,
     procs: Mutex<Vec<Arc<Process>>>,
+    /// Includes renderers removed from `procs` when their last tab closed.
+    #[cfg(windows)]
+    pending: Mutex<Vec<std::sync::Weak<Process>>>,
 }
 
 static HOST: OnceLock<Arc<Host>> = OnceLock::new();
@@ -644,9 +684,41 @@ pub fn start_tab(tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Re
     host().start(tab, epoch, config, sink, rx, busy)
 }
 
+/// Called once the UI has dropped all tab handles. The forwarders normally
+/// finish the shutdown, but a stalled worker must not leave the monitor asleep.
+#[cfg(windows)]
+pub fn shutdown_renderers() {
+    let Some(host) = HOST.get() else { return };
+    let mut pending: Vec<_> = lock(&host.pending).drain(..).filter_map(|p| p.upgrade()).collect();
+    // Allow the normal exit grace, one second for TerminateProcess and
+    // two for profile deletion. Slow OS cleanup cannot hang the browser.
+    let deadline = Instant::now() + EXIT_GRACE + Duration::from_secs(3);
+    for process in &pending {
+        process.shutting_down.store(true, Ordering::SeqCst);
+        let _ = process.monitor.send(Lifecycle::Closing);
+    }
+    loop {
+        pending.retain(|p| !p.exited.load(Ordering::Acquire));
+        if pending.is_empty() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("rabbithole: timed out waiting for {} renderer cleanup(s)", pending.len());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl Host {
     fn new(model: ProcessModel, limit: usize) -> Host {
-        Host { model, limit, procs: Mutex::new(Vec::new()) }
+        Host {
+            model,
+            limit,
+            procs: Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            pending: Mutex::new(Vec::new()),
+        }
     }
 
     fn start(self: &Arc<Self>, tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Receiver<Inbox>, busy: Arc<AtomicU64>) -> io::Result<u32> {
@@ -708,6 +780,12 @@ impl Host {
                 Some(p) => p,
                 None => {
                     let p = spawn_process(&config, key.clone(), self.model == ProcessModel::Site, tab, epoch, entry.clone())?;
+                    #[cfg(windows)]
+                    {
+                        let mut pending = lock(&self.pending);
+                        pending.retain(|proc| proc.upgrade().is_some_and(|p| !p.exited.load(Ordering::Acquire)));
+                        pending.push(Arc::downgrade(&p));
+                    }
                     procs.push(p.clone());
                     p
                 }
@@ -758,10 +836,19 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     channel.set_child(std::os::windows::io::AsHandle::as_handle(&child))?;
     let pid = child.id();
     let (out, out_rx) = channel_of();
+    #[cfg(windows)]
+    let (monitor, events) = std::sync::mpsc::channel();
+    #[cfg(windows)]
+    let (result, status) = std::sync::mpsc::channel();
     let process = Arc::new(Process {
         channel: channel.clone(),
         out,
+        #[cfg(unix)]
         child: Mutex::new(Some(child)),
+        #[cfg(windows)]
+        monitor,
+        #[cfg(windows)]
+        status: Mutex::new(status),
         shutting_down: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         tabs: Mutex::new(HashMap::from([((tab, epoch), entry)])),
@@ -807,7 +894,13 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     let started = (|| {
         spawn(format!("rabbithole-ipc-write-{pid}"), Box::new(move || writer_loop(channel, out_rx)))?;
         let reader = process.clone();
-        spawn(format!("rabbithole-ipc-read-{pid}"), Box::new(move || reader_loop(reader)))
+        spawn(format!("rabbithole-ipc-read-{pid}"), Box::new(move || reader_loop(reader)))?;
+        #[cfg(windows)]
+        {
+            let watched = process.clone();
+            spawn(format!("rabbithole-ipc-monitor-{pid}"), Box::new(move || monitor_child(watched, child, events, result)))?;
+        }
+        Ok::<(), io::Error>(())
     })();
     if let Err(e) = started {
         close_now(&process);
@@ -830,10 +923,63 @@ fn net_settings(config: &ContentConfig) -> NetSettings {
     NetSettings { fetcher, block_trackers: config.settings.block_trackers, adblock_allowed: config.settings.adblock_allowed.clone() }
 }
 
+/// The monitor owns the only Child. A reader stuck on a broker call or an
+/// outstanding network worker holding the Process cannot defer its cleanup.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum Lifecycle {
+    Ready,
+    Closing,
+    Terminate,
+}
+
+#[cfg(windows)]
+fn wait_for_close(events: &Receiver<Lifecycle>, startup: Duration) -> Result<Lifecycle, std::sync::mpsc::RecvTimeoutError> {
+    match events.recv_timeout(startup)? {
+        // The protocol accepts exactly one Sandbox report.
+        Lifecycle::Ready => Ok(events.recv()?),
+        other => Ok(other),
+    }
+}
+
+#[cfg(windows)]
+fn monitor_child(process: Arc<Process>, child: Child, events: Receiver<Lifecycle>, result: Sender<Option<std::process::ExitStatus>>) {
+    let status = match wait_for_close(&events, Duration::from_secs(30)) {
+        Ok(Lifecycle::Closing) => child.wait_timeout(EXIT_GRACE).ok().flatten(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!("rabbithole: renderer {} timed out before Sandbox", process.pid);
+            None
+        }
+        _ => None,
+    };
+    // Cancel pending pipe I/O even when the child never read Hello. On a
+    // startup timeout the reader reports a crash to each affected tab.
+    process.channel.shutdown();
+    let _ = result.send(status);
+    drop(child);
+    process.exited.store(true, Ordering::Release);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn renderer_startup_timeout_is_cancelled_by_sandbox_or_early_close() {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (tx, rx) = channel();
+    assert_eq!(wait_for_close(&rx, Duration::ZERO), Err(RecvTimeoutError::Timeout));
+    tx.send(Lifecycle::Closing).unwrap();
+    assert_eq!(wait_for_close(&rx, Duration::ZERO), Ok(Lifecycle::Closing));
+    tx.send(Lifecycle::Ready).unwrap();
+    tx.send(Lifecycle::Terminate).unwrap();
+    assert_eq!(wait_for_close(&rx, Duration::ZERO), Ok(Lifecycle::Terminate));
+}
+
 /// Kill a renderer without ceremony.
 fn close_now(process: &Process) {
     process.shutting_down.store(true, Ordering::SeqCst);
     process.channel.shutdown();
+    #[cfg(windows)]
+    let _ = process.monitor.send(Lifecycle::Terminate);
+    #[cfg(unix)]
     if let Some(mut child) = lock(&process.child).take() {
         let _ = child.kill();
         let _ = child.wait();
@@ -892,6 +1038,14 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
     }
     process.shutting_down.store(true, Ordering::SeqCst);
     let _ = process.out.send(None);
+    #[cfg(windows)]
+    let _ = process.monitor.send(Lifecycle::Closing);
+    #[cfg(unix)]
+    wait_for_exit(&process);
+}
+
+#[cfg(unix)]
+fn wait_for_exit(process: &Process) {
     let deadline = Instant::now() + EXIT_GRACE;
     while Instant::now() < deadline {
         if process.exited.load(Ordering::SeqCst) {
@@ -924,6 +1078,8 @@ fn reader_loop(process: Arc<Process>) {
         let _tabs = lock(&process.tabs);
         process.closing.store(true, Ordering::SeqCst);
     }
+    #[cfg(windows)]
+    let _ = process.monitor.send(Lifecycle::Closing);
     // The process may still be referenced by network workers. Release its
     // transaction slots as soon as the last inbound RPC has been handled.
     process.storage.release_idb_transactions();
@@ -932,8 +1088,14 @@ fn reader_loop(process: Arc<Process>) {
         audio.close();
     }
     process.channel.shutdown();
-    let status = reap(&process);
-    process.exited.store(true, Ordering::SeqCst);
+    #[cfg(unix)]
+    let status = {
+        let status = reap(&process);
+        process.exited.store(true, Ordering::SeqCst);
+        status
+    };
+    #[cfg(windows)]
+    let status = lock(&process.status).recv_timeout(EXIT_GRACE).ok().flatten();
     if process.shutting_down.load(Ordering::SeqCst) {
         return;
     }
@@ -954,6 +1116,7 @@ fn reader_loop(process: Arc<Process>) {
 }
 
 /// Waits for the child to exit, killing it after [`EXIT_GRACE`].
+#[cfg(unix)]
 fn reap(process: &Process) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + EXIT_GRACE;
     let mut killed = false;
@@ -1231,6 +1394,8 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 return false;
             }
             *slot = Some(layers);
+            #[cfg(windows)]
+            let _ = process.monitor.send(Lifecycle::Ready);
         }
         ToBrowser::TestReport { lines } => {
             #[cfg(test)]

@@ -49,7 +49,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if legacy {
         legacy_run(url, Duration::from_secs(seconds))
     } else {
-        threaded_run(url, Duration::from_secs(seconds), shot, probe)
+        let result = threaded_run(url, Duration::from_secs(seconds), shot, probe);
+        #[cfg(windows)]
+        super::ipc::host::shutdown_renderers();
+        result
     }
 }
 
@@ -159,10 +162,18 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
         window.clear(rabbithole_engine::gfx::Color::rgb(0xf1, 0xf3, 0xf4));
         if let Some(f) = &frame {
             let max = (f.content.1 - view.viewport.height).max(0.0);
-            scroll = (scroll + 20.0).min(max);
-            handle.send(ToContent::Scroll { x: 0.0, y: scroll });
-            if scrolls_sent.len() < 4096 {
-                scrolls_sent.push_back((scroll, Instant::now()));
+            let next = (scroll + 20.0).min(max);
+            if next != scroll {
+                // A shrinking document can revisit old coordinates. Discard
+                // stale timings and never time repeated requests at the end.
+                if next < scroll {
+                    scrolls_sent.clear();
+                }
+                scroll = next;
+                handle.send(ToContent::Scroll { x: 0.0, y: scroll });
+                if scrolls_sent.len() < 4096 {
+                    scrolls_sent.push_back((scroll, Instant::now()));
+                }
             }
             f.present(&mut window, area, (0.0, scroll), 1.0);
         }
@@ -201,7 +212,9 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
             }
         }
     }
-    println!("mode: content thread (new)");
+    if handle.renderer_pid().is_none() {
+        println!("mode: content thread");
+    }
     println!("url: {url}");
     if opts.until.is_some() {
         match until_reached {

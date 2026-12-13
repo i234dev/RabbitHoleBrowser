@@ -70,8 +70,9 @@ impl Drop for Sid {
 impl Drop for Profile {
     fn drop(&mut self) {
         // SAFETY: the name belongs to the profile we successfully created.
-        if unsafe { DeleteAppContainerProfile(self.0.as_ptr()) } < 0 {
-            eprintln!("rabbithole: renderer profile cleanup failed");
+        let hr = unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+        if hr < 0 {
+            eprintln!("rabbithole: DeleteAppContainerProfile failed ({hr:#x})");
         }
     }
 }
@@ -120,101 +121,16 @@ fn create_job() -> io::Result<OwnedHandle> {
     }
 }
 
-// TokenIsLessPrivilegedAppContainer is unsupported on some Windows 11
-// builds. Query the kernel's LPAC attribute when that class is rejected.
-// TOKEN_SECURITY_ATTRIBUTE_V1 uses a counted UNICODE_STRING, unlike the
-// similarly named CLAIM_SECURITY_ATTRIBUTE_V1.
-#[repr(C)]
-struct TokenAttribute {
-    name: UNICODE_STRING,
-    kind: u16,
-    reserved: u16,
-    flags: u32,
-    count: u32,
-    values: *const u64,
-}
-
-#[repr(C)]
-struct TokenAttributes {
-    version: u16,
-    reserved: u16,
-    count: u32,
-    entries: *const TokenAttribute,
-}
-
-fn has_lpac_attribute(token: HANDLE) -> io::Result<bool> {
-    let mut bytes = 0u32;
-    // SAFETY: size query only. Bound the allocation and fail closed on races.
-    unsafe {
-        if GetTokenInformation(token, TokenSecurityAttributes, null_mut(), 0, &mut bytes) != 0
-            || io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
-            || !(size_of::<TokenAttributes>()..=65536).contains(&(bytes as usize))
-        {
-            return Err(denied());
-        }
-        let mut storage = vec![0u64; (bytes as usize).div_ceil(8)];
-        let mut actual = 0u32;
-        checked(GetTokenInformation(token, TokenSecurityAttributes, storage.as_mut_ptr().cast(), bytes, &mut actual))?;
-        if actual != bytes {
-            return Err(denied());
-        }
-        // SAFETY: successful kernel output, aligned storage and version 1
-        // layout. All nested fields must lie inside this same buffer.
-        let base = storage.as_ptr() as usize;
-        let inside = |ptr: usize, len: usize| ptr >= base && ptr.checked_add(len).is_some_and(|end| end <= base + bytes as usize);
-        let info = &*storage.as_ptr().cast::<TokenAttributes>();
-        if info.version != 1
-            || info.count == 0
-            || !info.entries.is_aligned()
-            || !inside(info.entries as usize, (info.count as usize).saturating_mul(size_of::<TokenAttribute>()))
-        {
-            return Err(denied());
-        }
-        for item in std::slice::from_raw_parts(info.entries, info.count as usize) {
-            let name = &item.name;
-            if name.Length % 2 != 0
-                || name.Length > name.MaximumLength
-                || !name.Buffer.is_aligned()
-                || !inside(name.Buffer as usize, name.Length as usize)
-            {
-                return Err(denied());
-            }
-            let units = std::slice::from_raw_parts(name.Buffer, name.Length as usize / 2);
-            if units.iter().copied().eq("WIN://NOALLAPPPKG".encode_utf16()) {
-                return Ok(item.kind == CLAIM_SECURITY_ATTRIBUTE_TYPE_UINT64
-                    && item.flags == 0
-                    && item.count == 1
-                    && inside(item.values as usize, 8)
-                    && item.values.read_unaligned() == 1);
-            }
-        }
-        Ok(false)
-    }
-}
+#[path = "lpac.rs"]
+mod lpac;
 
 fn verify(process: HANDLE, job: HANDLE) -> io::Result<()> {
     let tok = token(process, TOKEN_QUERY)?;
+    lpac::verify(tok.as_raw_handle())?;
     let mut count = 0;
     // SAFETY: buffers match the requested token, process and job classes.
     // Reject oversized capability lists on API failure as well as nonempty ones.
     unsafe {
-        for class in [TokenHasRestrictions, TokenIsAppContainer, TokenIsLessPrivilegedAppContainer] {
-            let mut value = 0u32;
-            if GetTokenInformation(tok.as_raw_handle(), class, (&raw mut value).cast(), 4, &mut count) == 0 {
-                let err = io::Error::last_os_error();
-                if class == TokenIsLessPrivilegedAppContainer
-                    && err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
-                    && has_lpac_attribute(tok.as_raw_handle())?
-                {
-                    continue;
-                }
-                return Err(err);
-            }
-            // TokenHasRestrictions may return a BOOLEAN instead of a DWORD.
-            if (count != 4 && !(class == TokenHasRestrictions && count == 1)) || value == 0 {
-                return Err(denied());
-            }
-        }
         let mut groups = TOKEN_GROUPS::default();
         checked(GetTokenInformation(
             tok.as_raw_handle(),
@@ -273,7 +189,7 @@ impl Child {
         self.pid
     }
 
-    pub fn kill(&mut self) -> io::Result<()> {
+    fn kill(&mut self) -> io::Result<()> {
         // SAFETY: the handle always refers to this renderer, even after exit.
         checked(unsafe { TerminateProcess(self.process.as_raw_handle(), 1) })
     }
@@ -294,12 +210,22 @@ impl Child {
         }
     }
 
-    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.poll(0)
+    pub fn wait_timeout(&self, timeout: std::time::Duration) -> io::Result<Option<ExitStatus>> {
+        self.poll(timeout.as_millis().min(u128::from(INFINITE - 1)) as u32)
     }
+}
 
-    pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.poll(INFINITE)?.ok_or(io::ErrorKind::TimedOut.into())
+impl Drop for Child {
+    fn drop(&mut self) {
+        // Also covers failures between creation and starting the monitor.
+        // TerminateProcess is asynchronous. Let the process release its
+        // resources before the job and our own profile are dropped.
+        if !matches!(self.poll(0), Ok(Some(_))) {
+            let _ = self.kill();
+            if !matches!(self.poll(1_000), Ok(Some(_))) {
+                eprintln!("rabbithole: renderer {} did not confirm termination", self.pid);
+            }
+        }
     }
 }
 
@@ -340,6 +266,11 @@ fn environment(cmd: &Command, pipe: HANDLE) -> io::Result<(Vec<u16>, Vec<u16>)> 
     for name in ["RABBITHOLE_JIT", "RABBITHOLE_JIT_THRESHOLD", "RH_GC_STRESS"] {
         if let Ok(value) = std::env::var(name) {
             vars.insert(name.to_owned(), value);
+        }
+    }
+    for (name, enabled) in [("RH_AUTOPLAY", "1"), ("RH_VIDEO_CODECS", "all")] {
+        if std::env::var(name).as_deref() == Ok(enabled) {
+            vars.insert(name.to_owned(), enabled.to_owned());
         }
     }
     if cfg!(test) {
@@ -464,21 +395,15 @@ pub fn spawn_with_channel(cmd: Command, child_end: OwnedHandle) -> io::Result<Ch
     };
     drop(pipe);
     drop(child_end);
-    let mut child = Child { process, pid, _job: job, _profile: profile };
-    let verified = verify(child.process.as_raw_handle(), job_handle).and_then(|_| {
+    let child = Child { process, pid, _job: job, _profile: profile };
+    verify(child.process.as_raw_handle(), job_handle).and_then(|_| {
         // SAFETY: the primary thread was created suspended exactly once.
         match unsafe { ResumeThread(thread.as_raw_handle()) } {
             1 => Ok(()),
             u32::MAX => Err(io::Error::last_os_error()),
             _ => Err(denied()),
         }
-    });
-    if let Err(e) = verified {
-        if child.kill().is_ok() {
-            let _ = child.wait();
-        }
-        return Err(e);
-    }
+    })?;
     Ok(child)
 }
 
@@ -576,15 +501,43 @@ mod tests {
         assert!(keys.iter().all(|k| matches!(
             *k,
             "LOCALAPPDATA" | "SystemRoot" | PIPE_ENV | "RABBITHOLE_JIT" | "RABBITHOLE_JIT_THRESHOLD" | "RH_GC_STRESS"
+                | "RH_AUTOPLAY" | "RH_VIDEO_CODECS"
         )));
         assert!(!text.contains("not-for-renderers"));
         assert_eq!(root.last(), Some(&0));
     }
 
     #[test]
-    fn browser_token_has_no_lpac_opt_out() {
-        let tok = token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
-        assert!(!matches!(has_lpac_attribute(tok.as_raw_handle()), Ok(true)));
+    fn stalled_renderer_entry() {
+        if std::env::var_os("RH_IPC_TEST_STALL").is_none() {
+            return;
+        }
+        let channel = channel_from_inherited_fd().expect("renderer pipe and sandbox");
+        channel.send(1, b"ready", &[]).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn dropping_a_stalled_renderer_waits_for_termination() {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let entry = format!("{module}::stalled_renderer_entry");
+        cmd.args(["--exact", &entry, "--nocapture", "--test-threads=1"]).env("RH_IPC_TEST_STALL", "1");
+        let (channel, end) = Channel::pair_for_child().unwrap();
+        let child = spawn_with_channel(cmd, end).unwrap();
+        let process = child.as_handle().try_clone_to_owned().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(channel.recv());
+        });
+        let ready = rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap().unwrap();
+        assert_eq!(ready.payload, b"ready");
+        assert!(child.wait_timeout(Duration::ZERO).unwrap().is_none());
+        drop(child);
+        // SAFETY: this is a duplicate of the handle for the child we created.
+        assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 0) }, WAIT_OBJECT_0);
     }
 
     #[test]

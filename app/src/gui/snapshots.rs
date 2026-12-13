@@ -385,13 +385,15 @@ fn session_restore_loads_only_the_active_tab() {
 }
 
 #[test]
-fn crash_page_startup_failure_waits_for_navigation() {
+fn crash_page_startup_failure_can_reload_the_initial_url() {
     use super::content::FromContent;
     let _guard = lock();
     let mut app = headless_app("crash-page-startup");
-    let idx = app.new_tab(None, false);
+    let url = "data:text/html,retry";
+    let idx = app.new_tab(Some(url), false);
     let id = app.tabs[idx].id;
     let first = app.tabs[idx].content.as_ref().unwrap().epoch;
+    assert!(app.tabs[idx].current_url.is_none());
     let failed = || FromContent::Crashed("could not start renderer".into());
     app.on_content(None, id, first, failed());
     let replacement = app.tabs[idx].content.as_ref().unwrap().epoch;
@@ -400,9 +402,38 @@ fn crash_page_startup_failure_waits_for_navigation() {
     app.on_content(None, id, replacement, failed());
     assert_eq!(app.next_epoch, next);
     assert!(app.tabs[idx].discarded && app.tabs[idx].content.is_none());
-    app.navigate_tab(idx, "about:home", false);
+    assert!(!app.tabs[idx].is_loading());
+    assert_eq!(app.url_field.text, url);
+    assert!(app.status.as_ref().is_some_and(|(msg, _)| msg.contains("Use Reload")));
+    app.reload(false);
     assert!(!app.tabs[idx].discarded);
-    assert!(app.tabs[idx].content.as_ref().unwrap().epoch >= next);
+    assert_eq!(app.tabs[idx].content.as_ref().unwrap().epoch, next);
+    assert_eq!(app.tabs[idx].loading.as_ref().unwrap().to_string(), url);
     app.on_content(None, id, replacement, failed());
-    assert!(app.tabs[idx].content.is_some());
+    assert_eq!(app.tabs[idx].content.as_ref().unwrap().epoch, next);
+}
+
+#[test]
+fn crash_page_paint_allows_recovery_from_a_later_failure() {
+    use super::content::FromContent;
+    let _guard = lock();
+    let mut app = headless_app("crash-page-painted");
+    let url = Url::parse("about:version").unwrap();
+    let idx = app.new_tab(Some(&url.to_string()), false);
+    let id = app.tabs[idx].id;
+    let first = app.tabs[idx].content.as_ref().unwrap().epoch;
+    app.on_content(None, id, first, FromContent::Crashed("first failure".into()));
+    let replacement = app.tabs[idx].content.as_ref().unwrap();
+    assert_eq!(replacement.recovery_url.as_ref(), Some(&url));
+    let epoch = replacement.epoch;
+    app.on_content(None, id, epoch, FromContent::Committed {
+        url,
+        title: "This tab crashed".into(),
+        push_history: false,
+    });
+    let frame = frame_from(&mut Canvas::new(1, 1), 1.0);
+    app.on_content(None, id, epoch, FromContent::Frame(frame));
+    let next = app.next_epoch;
+    app.on_content(None, id, epoch, FromContent::Crashed("later failure".into()));
+    assert_eq!(app.tabs[idx].content.as_ref().unwrap().epoch, next);
 }
