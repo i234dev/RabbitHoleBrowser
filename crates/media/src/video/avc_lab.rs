@@ -1,4 +1,4 @@
-//! Private experiment for protected Windows renderers. Only progressive
+//! Opt-in experiment for protected Windows renderers. Only progressive
 //! 8-bit 4:2:0 AVC in MP4 with one parameter-set pair per configuration.
 //! A configuration change requires a new decoder via the player.
 use super::{yuv_to_rgba, Matrix, Planes, VideoDecoder, VideoFrame};
@@ -8,7 +8,7 @@ use rust_h264::nal::{parse_avcc, parse_avcc_config, parse_sps_info, AvccConfig, 
 use std::sync::Arc;
 
 const CONFIG_LIMIT: usize = 4096;
-const PACKET_LIMIT: usize = 2 * 1024 * 1024;
+pub(super) const PACKET_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_NALS: usize = 64;
 const MAX_REORDER: u32 = 4;
 const MAX_REFERENCES: u32 = 6;
@@ -17,6 +17,7 @@ pub(super) struct Avc {
     config: Vec<u8>,
     format: SpsInfo,
     inner: Option<OrderedDecoder>,
+    failed: bool,
     waiting_for_idr: bool,
     last_pts: Option<f64>,
     // The file reader can supply decode timestamps in packet order (MP4
@@ -25,10 +26,30 @@ pub(super) struct Avc {
     pending_times: Vec<f64>,
 }
 
+// Both RFC 6381 and avcC carry profile_idc, constraint flags and level_idc.
+// Check the in-band description even if the page supplied a playable MIME type.
+fn profile_supported(profile: u8, flags: u8, level: u8) -> bool {
+    matches!(profile, 66 | 77 | 100) && flags & 3 == 0 && matches!(level, 10..=13 | 20..=22 | 30..=32 | 40..=42)
+}
+
+pub(super) fn accepts_codec_string(identifier: &str) -> bool {
+    let Some((tag, value)) = identifier.trim().split_once('.') else { return false };
+    if !tag.eq_ignore_ascii_case("avc1") || value.len() != 6 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(bytes) = u32::from_str_radix(value, 16) else { return false };
+    let [_, profile, flags, level] = bytes.to_be_bytes();
+    profile_supported(profile, flags, level)
+}
+
 // Reject incomplete records and extra parameter sets before the permissive
 // parser can accept a valid prefix. High profile may carry an avcC extension.
 fn parameters(data: &[u8]) -> Option<AvccConfig<'_>> {
-    if data.len() > CONFIG_LIMIT || data.get(4..6)? != [0xff, 0xe1] {
+    if data.len() > CONFIG_LIMIT
+        || data.get(4..6)? != [0xff, 0xe1]
+        || data[0] != 1
+        || !profile_supported(data[1], data[2], data[3])
+    {
         return None;
     }
     fn take_record<'a>(input: &mut &'a [u8], kind: u8) -> Option<&'a [u8]> {
@@ -71,6 +92,11 @@ fn supported(s: &SpsInfo) -> bool {
         && matches!(s.transfer, 1 | 2 | 6 | 13)
         && s.reference_frames <= MAX_REFERENCES
         && s.max_reorder_frames.is_some_and(|depth| depth <= MAX_REORDER)
+}
+
+pub(super) fn supports_config(data: &[u8]) -> bool {
+    let Some(cfg) = parameters(data) else { return false };
+    parse_sps_info(&cfg.sps_nals[0]).is_ok_and(|s| supported(&s))
 }
 
 // Validate the complete sample, including the last NAL, before feeding
@@ -123,7 +149,15 @@ impl Avc {
                 return None;
             }
         }
-        Some(Self { config: data.to_vec(), format, inner: Some(inner), waiting_for_idr: true, last_pts: None, pending_times: Vec::new() })
+        Some(Self {
+            config: data.to_vec(),
+            format,
+            inner: Some(inner),
+            failed: false,
+            waiting_for_idr: true,
+            last_pts: None,
+            pending_times: Vec::new(),
+        })
     }
 
     fn feed(&mut self, data: &[u8], pts: f64) -> Option<Vec<VideoFrame>> {
@@ -176,23 +210,40 @@ impl Avc {
 }
 
 impl VideoDecoder for Avc {
+    fn failed(&self) -> bool {
+        self.failed
+    }
+
     fn decode(&mut self, data: &[u8], pts: f64) -> Vec<VideoFrame> {
-        if self.inner.is_none() {
+        // An MSE stream may resume after endOfStream. Rebuild only on
+        // clean drain, never by retrying an unsupported packet.
+        if self.failed {
             return Vec::new();
+        }
+        if self.inner.is_none() {
+            self.flush();
         }
         self.feed(data, pts).unwrap_or_else(|| {
             self.inner = None;
+            self.failed = true;
             Vec::new()
         })
     }
 
     fn end_of_stream(&mut self) -> Vec<VideoFrame> {
         let Some(mut inner) = self.inner.take() else { return Vec::new() };
-        self.convert(inner.flush()).unwrap_or_default()
+        match self.convert(inner.flush()) {
+            Some(frames) if self.pending_times.is_empty() => frames,
+            _ => {
+                self.failed = true;
+                Vec::new()
+            }
+        }
     }
 
     fn flush(&mut self) {
         self.inner = None;
+        self.failed = true;
         if let Some(clean) = Self::new(&self.config) {
             *self = clean;
         }
@@ -247,6 +298,42 @@ mod tests {
         let mut source = SourceBufferState::new("video/mp4").unwrap();
         source.append(bytes).unwrap();
         source.tracks.pop().unwrap()
+    }
+
+    #[test]
+    fn only_advertise_supported_avc1_identifiers() {
+        for id in ["avc1.42E01E", "AVC1.4d401f", "avc1.64002A"] {
+            assert!(accepts_codec_string(id), "{id}");
+        }
+        for id in [
+            "avc3.42001e",
+            "avc1.6e001e",
+            "avc1.640033",
+            "avc1",
+            "avc1.",
+            "avc1.42031e",
+            "avc1.42001",
+            "avc1.64002x",
+            "avc1.64001f.",
+        ] {
+            assert!(!accepts_codec_string(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn clean_drain_can_resume_but_a_failed_sample_requires_reset() {
+        let t = track(GREEN);
+        let mut d = Avc::new(&t.info.codec_private).unwrap();
+        for _ in 0..2 {
+            let n: usize = t.frames.iter().map(|f| d.decode(&f.data, f.pts).len()).sum();
+            assert_eq!(n + d.end_of_stream().len(), t.frames.len());
+            assert!(!d.failed());
+        }
+        d.decode(&[], 0.0);
+        assert!(d.failed());
+        assert!(d.decode(&t.frames[0].data, 0.0).is_empty() && d.failed());
+        d.flush();
+        assert!(!d.failed());
     }
 
     #[test]

@@ -273,6 +273,11 @@ fn environment(cmd: &Command, pipe: HANDLE) -> io::Result<(Vec<u16>, Vec<u16>)> 
             vars.insert(name.to_owned(), enabled.to_owned());
         }
     }
+    // An all-features build alone must not opt sites into the experiment.
+    #[cfg(feature = "lab-h264")]
+    if std::env::var("RH_H264_LAB").as_deref() == Ok("1") {
+        vars.insert("RH_H264_LAB".to_owned(), "1".to_owned());
+    }
     if cfg!(test) {
         for (key, value) in cmd.get_envs() {
             if let (Some(key), Some(value)) = (key.to_str(), value.and_then(|v| v.to_str())) {
@@ -498,10 +503,12 @@ mod tests {
         assert_eq!(keys.first().copied(), Some("LOCALAPPDATA"));
         assert_eq!(keys.last().copied(), Some("SystemRoot"));
         assert!(keys.contains(&PIPE_ENV));
+        let lab = cfg!(feature = "lab-h264") && std::env::var("RH_H264_LAB").as_deref() == Ok("1");
+        assert_eq!(keys.contains(&"RH_H264_LAB"), lab);
         assert!(keys.iter().all(|k| matches!(
             *k,
             "LOCALAPPDATA" | "SystemRoot" | PIPE_ENV | "RABBITHOLE_JIT" | "RABBITHOLE_JIT_THRESHOLD" | "RH_GC_STRESS"
-                | "RH_AUTOPLAY" | "RH_VIDEO_CODECS"
+                | "RH_AUTOPLAY" | "RH_VIDEO_CODECS" | "RH_H264_LAB"
         )));
         assert!(!text.contains("not-for-renderers"));
         assert_eq!(root.last(), Some(&0));

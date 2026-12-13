@@ -218,6 +218,7 @@ fn id_arg(realm: &mut Realm, args: &[Value], i: usize) -> JsResult<u32> {
 /// is the element's local name (`audio` or `video`).
 fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let url = arg_str(realm, args, 0)?;
+    let video_element = arg_str(realm, args, 2)? != "audio";
     let ms = arg(args, 1);
     let source = if !matches!(ms, Value::Undefined | Value::Null) {
         let ms = realm.to_number(ms)? as u32;
@@ -236,10 +237,10 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     } else {
         let fetcher = with_env(|env| env.media_fetcher()).unwrap_or_else(rabbithole_net::Fetcher::isolated);
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
-        let dest = if arg_str(realm, args, 2)? == "audio" { rabbithole_net::Destination::Audio } else { rabbithole_net::Destination::Video };
+        let dest = if video_element { rabbithole_net::Destination::Video } else { rabbithole_net::Destination::Audio };
         PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, dest }) as Arc<dyn ByteFetcher> }
     };
-    let player = Player::new(source);
+    let player = Player::for_element(source, video_element);
     let id = with_media(|m| {
         m.next += 1;
         m.players.insert(m.next, player);
@@ -366,7 +367,8 @@ pub(crate) fn can_play_type(t: &str) -> &'static str {
     for c in &codecs {
         let name = codec_from_rfc6381(c);
         let name = if name.is_empty() && c == "1" { "pcm" } else { name };
-        let playable_video = video_ok && rabbithole_media::video::can_decode_video(name);
+        let playable_video = video_ok && rabbithole_media::video::can_decode_video(name)
+            && rabbithole_media::video::accepts_codec_string(name, c);
         if !(audio.contains(&name) || playable_video) {
             return "";
         }
@@ -386,7 +388,7 @@ pub(crate) fn source_family(t: &str) -> &'static str {
     use rabbithole_media::demux::codec_from_rfc6381;
     let (base, codecs) = rabbithole_media::mse::split_mime(t);
     let names: Vec<&str> = codecs.iter().map(|c| codec_from_rfc6381(c)).collect();
-    if names.contains(&"h264") {
+    if names.contains(&"h264") && !rabbithole_media::video::using_software_avc() {
         "h264"
     } else if names.iter().any(|n| matches!(*n, "vp8" | "vp9" | "av1")) || (names.is_empty() && matches!(base.as_str(), "video/webm" | "video/x-matroska")) {
         "free"

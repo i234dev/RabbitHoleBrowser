@@ -263,6 +263,9 @@ impl SourceBufferState {
         for ev in events {
             match ev {
                 ParseEvent::Init { tracks, duration } => {
+                    if tracks.iter().any(|t| t.kind == TrackKind::Video && !crate::video::accepts_init(&t.codec, &t.codec_private)) {
+                        return Err("unsupported video configuration".into());
+                    }
                     if self.got_init {
                         // Later init segments: keep buffers, refresh info
                         // (codec configuration may change).
@@ -287,6 +290,11 @@ impl SourceBufferState {
                     res.inits.push((tracks, duration));
                 }
                 ParseEvent::Frame(f) => {
+                    if let Some(tb) = self.tracks.iter().find(|t| t.info.id == f.track) {
+                        if !crate::video::packet_fits(&tb.info.codec, f.data.len()) {
+                            return Err("video sample exceeds the decoder limit".into());
+                        }
+                    }
                     if self.process_frame(f) {
                         res.frames += 1;
                     }
@@ -555,7 +563,8 @@ pub fn is_type_supported(mime: &str) -> bool {
     let video_codecs: &[&str] = if base.ends_with("webm") { &["vp9", "vp8", "av1"] } else { &["h264", "av1", "vp9"] };
     for c in &codecs {
         let name = demux::codec_from_rfc6381(c);
-        let ok = audio_codecs.contains(&name) || (video_ok && video_codecs.contains(&name) && crate::video::mse_advertises_codec(name));
+        let ok = audio_codecs.contains(&name) || (video_ok && video_codecs.contains(&name)
+            && crate::video::mse_advertises_codec(name) && crate::video::accepts_codec_string(name, c));
         if !ok {
             return false;
         }

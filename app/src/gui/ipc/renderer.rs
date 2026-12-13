@@ -1753,7 +1753,9 @@ fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
     };
     // Only the renderer that passed the Windows sandbox check can opt in.
     #[cfg(all(windows, feature = "lab-h264"))]
-    rabbithole_media::video::enable_renderer_lab();
+    if std::env::var("RH_H264_LAB").as_deref() == Ok("1") {
+        rabbithole_media::video::enable_renderer_lab();
+    }
     out.send(&ToBrowser::Sandbox { layers });
     Ok(())
 }

@@ -49,6 +49,46 @@ fn use_lab() -> bool {
     RENDERER_LAB.load(std::sync::atomic::Ordering::Acquire) && !crate::mf::h264_available()
 }
 
+/// Keep the full RFC 6381 identifier until the decoder has checked it.
+/// The experimental path only handles avc1 with a subset of AVC profiles.
+pub fn accepts_codec_string(codec: &str, identifier: &str) -> bool {
+    #[cfg(all(windows, feature = "lab-h264"))]
+    if codec == "h264" && use_lab() {
+        return avc_lab::accepts_codec_string(identifier);
+    }
+    let _ = (codec, identifier);
+    true
+}
+
+/// A software-only AVC path must not reorder a page's WebM sources.
+pub fn using_software_avc() -> bool {
+    #[cfg(all(windows, feature = "lab-h264"))]
+    { use_lab() }
+    #[cfg(not(all(windows, feature = "lab-h264")))]
+    { false }
+}
+
+/// Check the init segment before recording an unsupported MSE generation.
+pub(crate) fn accepts_init(codec: &str, config: &[u8]) -> bool {
+    #[cfg(all(windows, feature = "lab-h264"))]
+    if codec == "h264" && use_lab() {
+        return avc_lab::supports_config(config);
+    }
+    let _ = (codec, config);
+    true
+}
+
+/// Apply the software decoder limit before copying a demuxed sample into
+/// the queue. Other decoders retain their existing buffering policies.
+pub(crate) fn packet_fits(codec: &str, len: usize) -> bool {
+    #[cfg(all(windows, feature = "lab-h264"))]
+    if codec == "h264" && use_lab() {
+        return len <= avc_lab::PACKET_LIMIT;
+    }
+    let _ = (codec, len);
+    true
+}
+
 /// Can this build decode the picture of `codec` ("av1", "vp9", "h264")?
 /// AV1 (rav1d) and VP9 (rusty_vp9) everywhere; H.264 through the
 /// operating system's decoder (Media Foundation on Windows, VideoToolbox
@@ -133,6 +173,8 @@ fn codec_advertisements_follow_decoder_availability() {
 /// pictures that came out of it (display order) back.
 pub trait VideoDecoder: Send {
     fn decode(&mut self, data: &[u8], pts: f64) -> Vec<VideoFrame>;
+    /// Distinguish a fatal decode failure from normal frame reordering.
+    fn failed(&self) -> bool { false }
     /// Emit pictures held for reordering at the end of the coded stream.
     fn end_of_stream(&mut self) -> Vec<VideoFrame> { Vec::new() }
     /// Drop decoder state (seek).

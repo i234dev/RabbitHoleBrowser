@@ -296,6 +296,16 @@ fn video_prefers_later_h264_source_over_vp9() {
     assert_eq!(out.trim_matches('\''), expected, "{out}");
 }
 
+#[test]
+fn video_keeps_earlier_webm_when_preferred_mp4_fails_to_open() {
+    let vp9 = include_bytes!("../../media/tests/fixtures/blue-vp9.webm");
+    let out = video_with_sources(&[
+        (vp9, "video/webm", "video/webm; codecs=\"vp9\""),
+        (b"unavailable", "video/mp4", "video/mp4; codecs=\"avc1.42E01E\""),
+    ], "v.currentSrc.slice(0, 15)");
+    assert_eq!(out.trim_matches('\''), "meta:data:video/webm|data:video/webm", "{out}");
+}
+
 /// The MSE preference (hide VP9 where H.264 decodes) does not leak into
 /// `canPlayType`.
 #[test]
