@@ -17,6 +17,8 @@ path = "tests/jit_cli.rs"
 required-features = ["jit"]
 
 [features]
+# Private Windows media experiments only. Never enable for releases.
+lab-h264 = ["dep:rabbithole-media", "rabbithole-media/lab-h264"]
 # The baseline JavaScript compiler is enabled by default on supported targets.
 default = ["jit"]
 jit = ["rabbithole-js/jit", "rabbithole-engine/jit", "rabbithole-agent/jit"]
@@ -47,6 +49,7 @@ objc2-foundation = { version = "0.2", default-features = false, features = ["NSD
 objc2-app-kit = { version = "0.2", default-features = false, features = ["NSApplication", "NSImage", "NSResponder"] }
 
 [target.'cfg(windows)'.dependencies]
+rabbithole-media = { workspace = true, optional = true }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",

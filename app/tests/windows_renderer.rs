@@ -27,6 +27,19 @@ fn respond(mut stream: TcpStream) {
         request.extend_from_slice(&buf[..n]);
     }
     let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    #[cfg(feature = "lab-h264")]
+    if request.starts_with("get /avc-") {
+        let data: &[u8] = if request.starts_with("get /avc-blue ") {
+            include_bytes!("../../crates/media/tests/fixtures/blue-h264-bframes-frag.mp4")
+        } else if request.starts_with("get /avc-green ") {
+            include_bytes!("../../crates/media/tests/fixtures/green-h264-frag.mp4")
+        } else {
+            return;
+        };
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
+        let _ = stream.write_all(data);
+        return;
+    }
     let (headers, page) = if request.starts_with("get /set ") {
         ("Set-Cookie: session=broker; Path=/; HttpOnly\r\n", "<title>start</title><body>first")
     } else if request.starts_with("get /read ") && request.lines().any(|l| l.trim() == "cookie: session=broker") {
@@ -421,5 +434,35 @@ expect-eval document.title start
 tabs"#
         ));
         assert_eq!(pids.len(), 1);
+    });
+}
+
+#[test]
+#[cfg(feature = "lab-h264")]
+fn protected_renderer_presents_avc_pictures() {
+    with_server(|addr| {
+        for (color, width, height) in [("green", 64, 48), ("blue", 66, 42)] {
+            let url = format!("http://{addr}/set");
+            let check = format!(
+                r#"(()=>{{
+                    if (!window.v) {{
+                        window.v = document.createElement('video');
+                        v.muted = true; v.loop = true; v.src = '/avc-{color}';
+                        document.body.appendChild(v); v.play();
+                        return false;
+                    }}
+                    let q = v.getVideoPlaybackQuality();
+                    return !v.error && v.videoWidth === {width} && v.videoHeight === {height}
+                        && v.currentTime > 0 && q.totalVideoFrames - q.droppedVideoFrames >= 2;
+                }})()"#
+            );
+            let probe = "[v.readyState,v.videoWidth,v.videoHeight,v.error&&v.error.code,v.currentTime,v.getVideoPlaybackQuality().totalVideoFrames].join('|')";
+            let args = ["ui-bench", &url, "--seconds", "12", "--until", &check, "--eval", probe];
+            let report = run_browser(&args, None, Some("1"));
+            assert!(report.contains("mode: renderer process, pid "), "{report}");
+            assert!(report.contains(&format!("sandbox: {SANDBOX}")), "{report}");
+            assert!(!report.contains("mode: content thread") && !report.contains("tab crashed:"), "{report}");
+            assert!(report.contains("until: reached after "), "{color}: {report}");
+        }
     });
 }

@@ -32,6 +32,23 @@ impl std::fmt::Debug for VideoFrame {
     }
 }
 
+#[cfg(all(windows, feature = "lab-h264"))]
+mod avc_lab;
+
+#[cfg(all(windows, feature = "lab-h264"))]
+static RENDERER_LAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Internal to the Windows renderer startup, after sandbox verification.
+#[cfg(all(windows, feature = "lab-h264"))]
+pub fn enable_renderer_lab() {
+    RENDERER_LAB.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(all(windows, feature = "lab-h264"))]
+fn use_lab() -> bool {
+    RENDERER_LAB.load(std::sync::atomic::Ordering::Acquire) && !crate::mf::h264_available()
+}
+
 /// Can this build decode the picture of `codec` ("av1", "vp9", "h264")?
 /// AV1 (rav1d) and VP9 (rusty_vp9) everywhere; H.264 through the
 /// operating system's decoder (Media Foundation on Windows, VideoToolbox
@@ -47,6 +64,10 @@ pub fn can_decode_video(codec: &str) -> bool {
 /// Is a platform H.264 decoder usable? (Probed once per process.)
 #[cfg(windows)]
 fn h264_available() -> bool {
+    #[cfg(feature = "lab-h264")]
+    if use_lab() {
+        return true;
+    }
     crate::mf::h264_available()
 }
 
@@ -75,6 +96,9 @@ pub fn mse_advertises_codec(codec: &str) -> bool {
         use std::sync::OnceLock;
         static ALL: OnceLock<bool> = OnceLock::new();
         let all = *ALL.get_or_init(|| std::env::var("RH_VIDEO_CODECS").as_deref() == Ok("all"));
+        // Software AVC is experimental and must never suppress native WebM choices.
+        #[cfg(all(windows, feature = "lab-h264"))]
+        let all = all || use_lab();
         return advertises(codec, h264_available(), all);
     }
     true
@@ -130,6 +154,8 @@ pub fn new_decoder(codec: &str, config: &[u8]) -> Option<Box<dyn VideoDecoder>> 
     match codec {
         "av1" => Av1Decoder::new().map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         "vp9" => Some(Box::new(Vp9Decoder { dec: rusty_vp9::Vp9Decoder::new() })),
+        #[cfg(all(windows, feature = "lab-h264"))]
+        "h264" if use_lab() => avc_lab::Avc::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         #[cfg(windows)]
         "h264" => crate::mf::MfH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         #[cfg(target_os = "macos")]

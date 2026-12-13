@@ -1751,6 +1751,9 @@ fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
             return Err(EXIT_SANDBOX);
         }
     };
+    // Only the renderer that passed the Windows sandbox check can opt in.
+    #[cfg(all(windows, feature = "lab-h264"))]
+    rabbithole_media::video::enable_renderer_lab();
     out.send(&ToBrowser::Sandbox { layers });
     Ok(())
 }

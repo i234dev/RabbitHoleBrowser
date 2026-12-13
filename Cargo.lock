@@ -2171,6 +2171,7 @@ dependencies = [
  "rabbithole-engine",
  "rabbithole-gfx",
  "rabbithole-js",
+ "rabbithole-media",
  "rabbithole-net",
  "rabbithole-sandbox",
  "rabbithole-tls",
@@ -2313,6 +2314,7 @@ dependencies = [
  "libloading",
  "opus",
  "rav1d",
+ "rust_h264",
  "rusty_vp9",
  "symphonia",
  "windows-sys 0.59.0",
@@ -2595,6 +2597,12 @@ dependencies = [
  "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rust_h264"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49a852e1544c48fba7d072620420c602f195092e3774655584ef5e4e6fd056a9"
 
 [[package]]
 name = "rustc-hash"
