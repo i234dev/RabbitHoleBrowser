@@ -1,8 +1,7 @@
 # Media codec support
 
-RabbitHole decodes the royalty-free codecs itself and uses the operating
-system's decoder for H.264. It bundles no H.264 decoder. Status as of 0.2.65
-(branch `media-065`).
+RabbitHole 0.2.68 uses software decoders for VP9 and AV1. Standard builds
+use the operating system for H.264 and ship without an H.264 decoder.
 
 ## Video
 
@@ -20,12 +19,11 @@ system's decoder for H.264. It bundles no H.264 decoder. Status as of 0.2.65
   Media Foundation from loading inside the renderer. The H.264 probe and
   platform AAC fallback then report no decoder. VP9, AV1 and the software
   audio decoders remain available. The browser does not relax the sandbox.
-- `canPlayType` and `<source>` selection are honest: VP8, VP9 and AV1 are
-  reported as playable on every platform, since they are decoded in software.
-  Among several typed `<source>` children, a VP8/VP9/AV1 (or codec-less WebM)
-  candidate is skipped only when a later sibling is a playable H.264 source,
-  so the hardware-decoded stream is preferred; with no such sibling it is
-  used. Sources without a `type` stay in document order.
+- `canPlayType` reports VP9 and AV1 as playable. The player may defer a
+  typed WebM source in favor of a later native H.264 source. If that source
+  fails to open, the deferred source remains available. A direct file's
+  video decoder must initialize before a video element accepts its metadata.
+  An audio element can still play a supported soundtrack on its own.
 - `MediaSource.isTypeSupported` hides VP8, VP9 and AV1 where H.264 decodes
   natively, so adaptive players choose the hardware stream. An already
   selected VP9 or AV1 track still decodes. The `RH_VIDEO_CODECS=all`
@@ -41,6 +39,35 @@ system's decoder for H.264. It bundles no H.264 decoder. Status as of 0.2.65
   Exynos phones, Android 9 and 11) report NV12.
 - Linux: no H.264 decoder. A run-time binding to a system libavcodec was
   considered and not implemented.
+
+## Windows AVC experiment
+
+The optional `lab-h264` Cargo feature is for controlled test clips. The
+Windows release build excludes it. Even in a build with the feature, the
+browser must be launched with `RH_H264_LAB=1`. Only a Windows renderer that
+has verified its sandbox may opt in, and Media Foundation has priority.
+The browser process and thread mode never select the experimental decoder.
+The experiment leaves VP9 and AV1 available to adaptive players.
+
+The experiment uses `rust_h264` 0.6.1 (MIT OR Apache-2.0) with its `std`
+feature. It accepts a subset of progressive 8-bit 4:2:0 AVC in MP4,
+Baseline, Main or High through level 4.2, with one parameter-set pair.
+The coded size is limited to 1920 × 1088, configuration to 4 KiB and
+each sample to 2 MiB and 64 NAL units. In-band parameter changes are
+rejected. A new Media Source Extensions initialization segment can change
+the configuration. Malformed samples stop decoding.
+
+Run these checks on Windows x64 MSVC from the workspace root. The browser
+tests set the switch only for the test processes that need it.
+
+```sh
+cargo test --locked --profile ci -p rabbithole-media --features lab-h264 --lib
+cargo test --locked --profile ci -p rabbithole --features lab-h264 --test windows_renderer -- --test-threads=1
+```
+
+The tests exercise the clips in `crates/media/tests/fixtures` on loopback.
+Review decoder safety, distribution conditions and broader stream support
+before considering general use. Keep the production sandbox intact.
 
 ## Presentation
 

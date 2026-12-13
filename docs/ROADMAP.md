@@ -189,11 +189,12 @@ gains.
 
 ## Phase 4. Multiprocess and sandboxing
 
-**Status.** Linux and macOS use site-keyed renderer processes by default.
+**Status.** Linux, macOS and Windows x64 MSVC use site-keyed renderer processes by default.
 The OS sandbox uses seccomp-bpf with Landlock where available on Linux
-x86-64 and AArch64, and Seatbelt on macOS. The browser brokers network,
+x86-64 and AArch64, Seatbelt on macOS and a restricted AppContainer with
+Win32k lockdown and a single-process job on Windows. The browser brokers network,
 cookies, storage and files and handles audio output. `RH_MULTIPROCESS=0`
-selects thread mode. Windows and Android use thread mode. Out-of-process
+selects thread mode. Other Windows targets and Android default to threads. Out-of-process
 iframes and earlier routing for some cross-site popups and navigations remain
 open. See [multiprocess.md](multiprocess.md).
 

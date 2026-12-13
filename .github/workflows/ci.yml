@@ -33,6 +33,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
       - id: build
         run: cargo build --workspace --release --locked
+      - name: Check that the standard Windows build excludes the AVC experiment
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo tree --locked --workspace -e normal --prefix none > windows-dependencies.txt
+          if grep -q '^rust_h264 ' windows-dependencies.txt; then
+            echo 'The optional software AVC decoder is enabled in the distribution build.' >&2
+            exit 1
+          fi
       - name: Check test evidence parser
         run: python -B -m unittest discover -s scripts/tests -p test_compare_test_runs.py -v
       # Default target selection retains example linking and library doctests.
@@ -70,6 +79,14 @@ jobs:
       - name: Release JIT CLI smoke test
         if: runner.arch == 'X64'
         run: cargo test -p rabbithole --release --features jit --locked --test jit_cli -- --nocapture --test-threads=1
+      # Use the test profile so opting in here cannot change the executable
+      # from target/release collected below.
+      - name: Check the opt-in AVC experiment with local clips in a protected renderer
+        if: runner.os == 'Windows' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          cargo test --profile ci --locked -p rabbithole-media --features lab-h264 --lib -- --test-threads=1
+          cargo test --profile ci --locked -p rabbithole --features lab-h264 --test windows_renderer -- protected_renderer_ --test-threads=1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -80,6 +97,7 @@ jobs:
             tests-on.log
             tests-off.stderr.log
             tests-on.stderr.log
+            windows-dependencies.txt
       - uses: actions/upload-artifact@v4
         if: always() && steps.build.outcome == 'success'
         with:

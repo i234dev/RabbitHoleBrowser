@@ -1,6 +1,6 @@
 # Multiprocess architecture and sandboxing
 
-The GUI on Linux, macOS and Windows x64 MSVC uses renderer processes by default in this tree. Set `RH_MULTIPROCESS=0`
+The GUI on Linux, macOS and Windows x64 MSVC uses renderer processes by default in 0.2.68. Set `RH_MULTIPROCESS=0`
 for thread mode, or `RH_MULTIPROCESS=1` to select processes explicitly. With
 the variable unset, empty or invalid, the platform default applies. Other Windows
 targets default to threads. Windows 0.2.67 used threads. Android always uses threads. The GUI start-up log and `about:version`
@@ -980,8 +980,11 @@ renderer gets its own 128 keys.
    *Implemented (2026-12-10).* Historical checks include Linux x86-64 on
    WSL2 and macOS on an Apple M5.
 3. **Android**: isolated-process renderer services, memory policy.
-4. **Windows**: experimental named pipes, restricted token, job object and
-   AppContainer. Native tests run on Windows. The performance gate is pending.
+4. **Windows** uses named pipes, a restricted token, a single-process job,
+   LPAC and Win32k lockdown. Enabled by default on x64 MSVC. Native tests
+   cover the security restrictions, navigation and renderer recovery.
+   [Single-machine measurements on 13 December 2026](benchmarks/windows-2026-12-13.md)
+   cover the earlier validation candidate. See the [media limitations](media.md#video).
 5. **Out-of-process iframes** (removes the credential and storage loss of
    cross-site iframes described in the strict policy).
 6. **Default on for Linux and macOS**, with an opt-out for thread mode.

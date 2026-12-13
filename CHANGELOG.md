@@ -6,6 +6,33 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.68
+
+The Windows x64 MSVC GUI now runs web content in sandboxed renderer
+processes by default. The browser verifies a restricted token, an empty
+low-privilege AppContainer, a single-process job and Win32k lockdown.
+A failed sandbox check stops the renderer. The browser limits crash
+recovery attempts and can keep the window open when a renderer fails.
+See the [Windows process model](docs/multiprocess.md#windows-experimental)
+for the remaining isolation limits.
+
+The browser coordinates IndexedDB transactions and retains Cache Storage
+across renderer changes in a session. The segmented IndexedDB disk format
+remains limited to isolated test profiles. Image downscaling reuses bounded
+filter weights.
+
+Video playback now checks decoder startup before accepting a file's
+metadata. A page can fall back to another source if the preferred video
+cannot open. Video-only fragmented MP4 files with an empty duration header
+use packet times to determine their end. Windows probes the system decoder
+without requiring a delayed OLE32 import to succeed. The sandbox can still
+prevent H.264 playback. The [software AVC experiment](docs/media.md#windows-avc-experiment)
+requires a separate build and explicit run-time opt-in.
+
+The [Windows measurements from 13 December 2026](docs/benchmarks/windows-2026-12-13.md)
+cover the earlier candidate `4b9b453b`. Earlier compatibility and performance
+results keep their original revisions.
+
 ## 0.2.67
 
 On macOS, the renderer sends each frame from the IPC writer. When
