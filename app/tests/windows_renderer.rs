@@ -211,6 +211,26 @@ tabs"
 }
 
 #[test]
+fn session_counts_a_repeated_browser_refusal_once_without_reporting_a_crash() {
+    with_server(|addr| {
+        let script = format!(
+            "open http://{addr}/set
+wait-load 20
+expect-eval document.title start
+eval document.cookie='large='+'x'.repeat(20000);true
+eval document.cookie='large='+'y'.repeat(20000);true
+expect-eval document.cookie.includes('large=') false
+tabs"
+        );
+        let report = run_browser(&["ui-session"], Some(&script), Some("1"));
+        for expected in ["browser refusal log lines: 1", "rejected renderer messages: 0", "crashes: 0"] {
+            assert!(report.lines().any(|line| line == expected), "{report}");
+        }
+        assert!(report.contains(&format!(" sandbox={SANDBOX} ")), "{report}");
+    });
+}
+
+#[test]
 fn same_site_tabs_share_a_renderer_but_isolate_storage_by_origin() {
     // Two ports on one host share the site and cookies, but not localStorage.
     // Keep all three tabs alive for the PID comparison, including the internal page.

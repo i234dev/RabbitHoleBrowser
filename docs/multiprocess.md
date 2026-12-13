@@ -951,6 +951,9 @@ waits up to 30 seconds for the sandbox report. During normal shutdown it
 waits up to five seconds for renderer exit and AppContainer cleanup.
 `ui-session` samples the working set when printing tabs.
 `ui-bench` reports a final sample. Both include shared pages.
+On Windows, `ui-session` counts browser refusal log lines directly. Each
+renderer contributes at most one line per refusal category. The report
+counts rejected renderer messages and crashes separately.
 
 ### Android (later milestone)
 

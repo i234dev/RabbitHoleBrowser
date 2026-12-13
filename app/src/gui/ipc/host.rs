@@ -66,6 +66,19 @@ use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
 
+// On Windows the session driver cannot tee the renderers' stderr. Count
+// decisions here, without keeping any request data or opening extra handles.
+#[cfg(windows)]
+static REFUSAL_LOG_LINES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static REJECTED_MESSAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// One ui-session invocation runs in its own browser process.
+#[cfg(windows)]
+pub(crate) fn session_diagnostics() -> (usize, usize) {
+    (REFUSAL_LOG_LINES.load(Ordering::Relaxed), REJECTED_MESSAGES.load(Ordering::Relaxed))
+}
+
 /// After this long a renderer that has not exited is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const MAX_MAPPED: usize = super::protocol::MAX_FRAME_GRANTS;
@@ -457,6 +470,8 @@ impl Process {
     /// Log a refusal the first time for its kind in this process.
     fn refuse(&self, kind: &'static str, why: &str) {
         if lock(&self.refused).insert(kind) {
+            #[cfg(windows)]
+            REFUSAL_LOG_LINES.fetch_add(1, Ordering::Relaxed);
             eprintln!("rabbithole: renderer {}: refused {kind}: {why} (further refusals of this kind are not logged)", self.pid);
         }
     }
@@ -1069,6 +1084,8 @@ fn reader_loop(process: Arc<Process>) {
             Ok(Some(message)) => {
                 if !handle_message(&process, message) {
                     // A protocol violation: the renderer is not trusted any more.
+                    #[cfg(windows)]
+                    REJECTED_MESSAGES.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
             }

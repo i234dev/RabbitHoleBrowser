@@ -22,7 +22,7 @@
 //! ```
 //!
 //! The summary at the end counts commands, renderer processes, swaps,
-//! crashes and the refusal / protocol lines the browser logged. The exit
+//! crashes and browser refusal / protocol diagnostics. The exit
 //! status is non-zero when a command failed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -46,7 +46,9 @@ const SETTLE: Duration = Duration::from_millis(600);
 type Msg = (u64, u64, FromContent);
 
 /// Log lines about refused requests and protocol trouble (stderr is teed).
+#[cfg(unix)]
 static LOG_LINES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(unix)]
 static LOG_SAMPLES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[derive(Default)]
@@ -83,6 +85,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut session = Session::new(shots, true);
     session.run_script(&text);
     // Let the log thread catch up with the renderers' last lines.
+    #[cfg(unix)]
     std::thread::sleep(Duration::from_millis(200));
     let failed = session.stats.failed;
     println!("{}", session.summary());
@@ -497,10 +500,18 @@ impl Session {
         out += &format!("process swaps: {}\n", s.swaps);
         out += &format!("crashes: {}\n", s.crashes);
         out += &format!("frames received (current epochs): {}\n", s.frames);
-        out += &format!("refusal / protocol log lines: {}\n", LOG_LINES.load(Ordering::SeqCst));
-        if let Ok(samples) = LOG_SAMPLES.lock() {
-            for l in samples.iter() {
-                out += &format!("  log: {l}\n");
+        #[cfg(windows)]
+        {
+            let (refusals, rejected) = super::ipc::host::session_diagnostics();
+            out += &format!("browser refusal log lines: {refusals}\nrejected renderer messages: {rejected}\n");
+        }
+        #[cfg(unix)]
+        {
+            out += &format!("refusal / protocol log lines: {}\n", LOG_LINES.load(Ordering::SeqCst));
+            if let Ok(samples) = LOG_SAMPLES.lock() {
+                for l in samples.iter() {
+                    out += &format!("  log: {l}\n");
+                }
             }
         }
         for n in &s.notes {
