@@ -11,7 +11,7 @@ agents, and as an Android app.
 
 [Download the latest release for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/latest).
 
-![RabbitHole 0.2.67 rendering its about:home page](docs/about-home.png)
+![RabbitHole 0.2.68 rendering its about:home page](docs/about-home.png)
 
 ![Wikipedia's Web browser article rendered by RabbitHole](docs/wikipedia.png)
 

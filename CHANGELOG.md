@@ -21,6 +21,11 @@ across renderer changes in a session. The segmented IndexedDB disk format
 remains limited to isolated test profiles. Image downscaling reuses bounded
 filter weights.
 
+External JavaScript modules now run once per URL in a document, including
+when a dependency imports the entry script again. Each importer must pass
+the content security policy checks. On Windows, `ui-session` reports browser
+refusal log lines and rejected renderer messages separately.
+
 Video playback now checks decoder startup before accepting a file's
 metadata. A page can fall back to another source if the preferred video
 cannot open. Video-only fragmented MP4 files with an empty duration header
