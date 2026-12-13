@@ -1573,9 +1573,10 @@ impl LayoutTree {
             }
             cb = b.flow_containing_block(cb);
             // Scrolling an element already translated its contents in layout.
-            // Use the nearest clip without subtracting that offset again.
-            if !std::ptr::eq(b, &self.root) && b.clips_painted_contents() {
-                port = crate::display_list::overflow_clip_bounds(b, port);
+            // Measure insets inside the scroller's padding. Paint clips
+            // without a scroll container do not replace the scrollport.
+            if b.scroll_container && !std::ptr::eq(b, &self.root) {
+                port = b.content_rect;
             }
             coordinates = b.child_coordinates(coordinates);
             b = &b.children[index];

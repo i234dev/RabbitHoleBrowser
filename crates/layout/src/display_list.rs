@@ -616,6 +616,7 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         snap_origin: (0.0, 0.0),
         sticky_scrollport: Rect::new(ctx.page_scroll.0, ctx.page_scroll.1, ctx.viewport_width, ctx.viewport_height),
         nested_port: false,
+        collecting_scroller: None,
         flow_cb: Rect::default(),
         hits: HitList::default(),
         scope: None,
@@ -654,19 +655,6 @@ fn outline_rect(rect: Rect, w: f32, off: f32) -> Rect {
     Rect::new(ix - w, iy - w, iw + 2.0 * w, ih + 2.0 * w)
 }
 
-/// Clip to the same overflow edge for painting and sticky geometry.
-/// An unclipped axis retains the caller's bounds.
-pub(crate) fn overflow_clip_bounds(b: &LayoutBox, bounds: Rect) -> Rect {
-    let pr = Painter::overflow_clip_edge(b).0;
-    let (clip_x, clip_y) = b.overflow_clip_axes();
-    Rect::new(
-        if clip_x { pr.x } else { bounds.x },
-        if clip_y { pr.y } else { bounds.y },
-        if clip_x { pr.w } else { bounds.w },
-        if clip_y { pr.h } else { bounds.h },
-    )
-}
-
 struct Painter<'l, 't, 'a> {
     list: &'l mut DisplayList,
     /// While painting an inline element with opacity as a group: only its
@@ -701,6 +689,9 @@ struct Painter<'l, 't, 'a> {
     sticky_scrollport: Rect,
     /// The sticky scrollport is an inner scroll container's.
     nested_port: bool,
+    /// Innermost scroll container encountered while collecting descendants
+    /// for the current stacking context. A clip alone never establishes one.
+    collecting_scroller: Option<&'t LayoutBox>,
     /// While collecting deferred boxes: the containing block content rect
     /// of in-flow boxes inside an anonymous block (its parent's: anonymous
     /// blocks form no containing block).
@@ -765,6 +756,8 @@ struct Deferred<'t> {
     b: &'t LayoutBox,
     /// Containing-block content rect for sticky offsets.
     cb: Rect,
+    /// A scroll container between this box and the enclosing stacking context.
+    scroller: Option<&'t LayoutBox>,
     /// Overflow clips (padding boxes) of ancestors between the stacking
     /// context root and this box that apply to it.
     clips: Vec<Rect>,
@@ -853,7 +846,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
 
     /// Overflow clipping in local coordinates, bounded by the painting area.
     fn overflow_clip_rect(&self, b: &LayoutBox) -> Rect {
-        overflow_clip_bounds(b, self.bounds)
+        let pr = Self::overflow_clip_edge(b).0;
+        let (clip_x, clip_y) = b.overflow_clip_axes();
+        // The unconstrained axis needs only cover the current painting area.
+        // Bounds are already mapped back through any ancestor transforms.
+        Rect::new(
+            if clip_x { pr.x } else { self.bounds.x },
+            if clip_y { pr.y } else { self.bounds.y },
+            if clip_x { pr.w } else { self.bounds.w },
+            if clip_y { pr.h } else { self.bounds.h },
+        )
     }
 
     /// Push an overflow clip (paint + hit scope); returns the scope to
@@ -1461,11 +1463,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.list.push(DisplayItem::PushClip(*r));
             self.push_scope(HitScope::Clip(*r));
         }
-        // A sticky box inside a scroll container sticks to its scrollport
-        // (the innermost overflow clip).
+        // A padding-box clip and the content edge used by sticky insets
+        // differ when the scroller has padding. A closer overflow:clip
+        // still clips the result, without changing its scroll container.
         let saved_port = (self.sticky_scrollport, self.nested_port);
-        if let Some(r) = d.clips.last() {
-            self.sticky_scrollport = *r;
+        if let Some(scroller) = d.scroller {
+            self.sticky_scrollport = scroller.content_rect;
             self.nested_port = true;
         }
         self.next3d = d.p3d;
@@ -1579,7 +1582,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if b.kind != BoxKind::AnonymousBlock {
             self.child3d = self.parent3d_of(b);
         }
+        let saved_scroller = self.collecting_scroller;
+        if b.scroll_container && !std::ptr::eq(b, self.root) {
+            self.collecting_scroller = Some(b);
+        }
         self.collect_deferred_in(b, cb, out, order, flow_clips, abs_clips);
+        self.collecting_scroller = saved_scroller;
         self.child3d = saved3d;
     }
 
@@ -1618,7 +1626,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.in_clamped |= c.clamped;
             if c.fixed && c.flow == Flow::Absolute {
                 *order += 1;
-                out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, clips: Vec::new(), abs_clips: None, escapes: false, p3d: self.child3d });
+                out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, scroller: None, clips: Vec::new(), abs_clips: None, escapes: false, p3d: self.child3d });
                 continue;
             }
             if deferred {
@@ -1630,6 +1638,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     order: *order,
                     b: c,
                     cb: cb_rect,
+                    scroller: self.collecting_scroller,
                     clips: clips.clone(),
                     // The clips of absolutely positioned descendants whose
                     // containing block is outside it (see `paint_deferred`).
@@ -1691,7 +1700,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if b.kind != BoxKind::AnonymousBlock {
             self.child3d = self.parent3d_of(b);
         }
+        let saved_scroller = self.collecting_scroller;
+        if b.scroll_container && !std::ptr::eq(b, self.root) {
+            self.collecting_scroller = Some(b);
+        }
         self.collect_hoisted_in(b, cb, out, order, flow_clips, abs_clips);
+        self.collecting_scroller = saved_scroller;
         self.child3d = saved3d;
     }
 
@@ -1706,7 +1720,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 if c.style.z_index.unwrap_or(0) != 0 {
                     *order += 1;
                     self.hoisted.insert(c as *const LayoutBox as usize);
-                    out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, clips: Vec::new(), abs_clips: None, escapes: false, p3d: self.child3d });
+                    out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, scroller: None, clips: Vec::new(), abs_clips: None, escapes: false, p3d: self.child3d });
                 }
                 continue;
             }
@@ -1718,7 +1732,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     *order += 1;
                     self.hoisted.insert(c as *const LayoutBox as usize);
                     let cb_rect = if c.flow == Flow::Absolute { cb_for_children } else { b.content_rect };
-                    out.push(Deferred { z, order: *order, b: c, cb: cb_rect, clips: clips.to_vec(), abs_clips: None, escapes: false, p3d: self.child3d });
+                    out.push(Deferred { z, order: *order, b: c, cb: cb_rect, scroller: self.collecting_scroller, clips: clips.to_vec(), abs_clips: None, escapes: false, p3d: self.child3d });
                 }
             } else if deferred {
                 if Self::is_pseudo_stacking(c) {

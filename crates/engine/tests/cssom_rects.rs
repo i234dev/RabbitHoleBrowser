@@ -212,9 +212,9 @@ fn sticky_offsets_use_the_padding_edge_and_ignore_transforms() {
         content.insertBefore(spacer, bar);
         [before, sample()].join('|')
     "#);
-    // The sticky offset is the scroll distance plus its inset. A normal
-    // child shares the movement and remains at its parent's padding.
-    assert_eq!(result, ["true,true,7,7,95,150,11,7"; 2].join("|"));
+    // Add the scroller's 7px padding to the scroll distance and inset.
+    // The child shares that movement and remains at its parent's padding.
+    assert_eq!(result, ["true,true,7,7,102,157,11,7"; 2].join("|"));
 }
 
 #[test]

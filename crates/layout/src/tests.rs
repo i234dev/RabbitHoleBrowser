@@ -739,6 +739,42 @@ fn sticky_horizontal_movement_ignores_free_space_on_the_left_in_rtl() {
 }
 
 #[test]
+fn sticky_scrollport_respects_padding_through_a_clipped_ancestor() {
+    let mut fx = Fixture::new(
+        "<section><article><header></header></article></section>",
+        "body{margin:0} section{overflow:hidden;padding:7px;border:4px solid;width:200px;height:200px}
+         article{overflow:clip;position:relative;width:900px;height:900px}
+         header{position:sticky;z-index:2;left:20px;top:50px;width:60px;height:20px;background:red}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "section")[0].node.unwrap();
+    let header = fx.find(&tree, "header")[0].node.unwrap();
+    fx.scrolls.insert(scroller, (75.0, 100.0));
+    let list = fx.display_list();
+    let patch = list.sticky[0];
+    assert_eq!(patch.port, Some(Rect::new(11.0, 11.0, 200.0, 200.0)));
+    // The box is at (31, 61), beyond the border and padding. Moving the
+    // scroll origin to the article or the clip edge would miss this hit.
+    assert_eq!(list.hits.hit_test(89.0, 79.0, (0.0, 0.0)), Some(header));
+    assert_ne!(list.hits.hit_test(29.0, 59.0, (0.0, 0.0)), Some(header));
+}
+
+#[test]
+fn sticky_inside_a_clip_without_a_scroller_keeps_following_the_page() {
+    let fx = Fixture::new(
+        "<article><header></header></article>",
+        "body{margin:0} article{overflow:clip;height:1100px}
+         header{position:sticky;top:12px;height:20px;background:red}",
+    );
+    let mut list = fx.display_list();
+    assert!(list.sticky[0].port.is_none());
+    let scroll = (0.0, 240.0);
+    list.update_page_scroll(scroll, (800.0, 600.0));
+    let hit = list.hits.hit_test(10.0, 15.0, scroll).unwrap();
+    assert_eq!(fx.doc.tag(hit), Some("header"));
+}
+
+#[test]
 fn fixed_box_in_fixed_layer() {
     let html = "<div style='height:2000px'>tall</div><div id=f style='position:fixed;bottom:0;left:0;width:100px;height:30px;background:#123456'>f</div>";
     let fx = Fixture::new(html, "");
