@@ -87,6 +87,9 @@ jobs:
         run: |
           cargo test --profile ci --locked -p rabbithole-media --features lab-h264 --lib -- --test-threads=1
           cargo test --profile ci --locked -p rabbithole --features lab-h264 --test windows_renderer -- protected_renderer_ --test-threads=1
+      - name: Verify the release version, home badge and executable digest
+        shell: bash
+        run: python scripts/check-built-browser.py | tee browser.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -98,6 +101,7 @@ jobs:
             tests-off.stderr.log
             tests-on.stderr.log
             windows-dependencies.txt
+            browser.json
       - uses: actions/upload-artifact@v4
         if: always() && steps.build.outcome == 'success'
         with:
