@@ -120,6 +120,78 @@ fn create_job() -> io::Result<OwnedHandle> {
     }
 }
 
+// TokenIsLessPrivilegedAppContainer is unsupported on some Windows 11
+// builds. Query the kernel's LPAC attribute when that class is rejected.
+// TOKEN_SECURITY_ATTRIBUTE_V1 uses a counted UNICODE_STRING, unlike the
+// similarly named CLAIM_SECURITY_ATTRIBUTE_V1.
+#[repr(C)]
+struct TokenAttribute {
+    name: UNICODE_STRING,
+    kind: u16,
+    reserved: u16,
+    flags: u32,
+    count: u32,
+    values: *const u64,
+}
+
+#[repr(C)]
+struct TokenAttributes {
+    version: u16,
+    reserved: u16,
+    count: u32,
+    entries: *const TokenAttribute,
+}
+
+fn has_lpac_attribute(token: HANDLE) -> io::Result<bool> {
+    let mut bytes = 0u32;
+    // SAFETY: size query only. Bound the allocation and fail closed on races.
+    unsafe {
+        if GetTokenInformation(token, TokenSecurityAttributes, null_mut(), 0, &mut bytes) != 0
+            || io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            || !(size_of::<TokenAttributes>()..=65536).contains(&(bytes as usize))
+        {
+            return Err(denied());
+        }
+        let mut storage = vec![0u64; (bytes as usize).div_ceil(8)];
+        let mut actual = 0u32;
+        checked(GetTokenInformation(token, TokenSecurityAttributes, storage.as_mut_ptr().cast(), bytes, &mut actual))?;
+        if actual != bytes {
+            return Err(denied());
+        }
+        // SAFETY: successful kernel output, aligned storage and version 1
+        // layout. All nested fields must lie inside this same buffer.
+        let base = storage.as_ptr() as usize;
+        let inside = |ptr: usize, len: usize| ptr >= base && ptr.checked_add(len).is_some_and(|end| end <= base + bytes as usize);
+        let info = &*storage.as_ptr().cast::<TokenAttributes>();
+        if info.version != 1
+            || info.count == 0
+            || !info.entries.is_aligned()
+            || !inside(info.entries as usize, (info.count as usize).saturating_mul(size_of::<TokenAttribute>()))
+        {
+            return Err(denied());
+        }
+        for item in std::slice::from_raw_parts(info.entries, info.count as usize) {
+            let name = &item.name;
+            if name.Length % 2 != 0
+                || name.Length > name.MaximumLength
+                || !name.Buffer.is_aligned()
+                || !inside(name.Buffer as usize, name.Length as usize)
+            {
+                return Err(denied());
+            }
+            let units = std::slice::from_raw_parts(name.Buffer, name.Length as usize / 2);
+            if units.iter().copied().eq("WIN://NOALLAPPPKG".encode_utf16()) {
+                return Ok(item.kind == CLAIM_SECURITY_ATTRIBUTE_TYPE_UINT64
+                    && item.flags == 0
+                    && item.count == 1
+                    && inside(item.values as usize, 8)
+                    && item.values.read_unaligned() == 1);
+            }
+        }
+        Ok(false)
+    }
+}
+
 fn verify(process: HANDLE, job: HANDLE) -> io::Result<()> {
     let tok = token(process, TOKEN_QUERY)?;
     let mut count = 0;
@@ -128,8 +200,18 @@ fn verify(process: HANDLE, job: HANDLE) -> io::Result<()> {
     unsafe {
         for class in [TokenHasRestrictions, TokenIsAppContainer, TokenIsLessPrivilegedAppContainer] {
             let mut value = 0u32;
-            checked(GetTokenInformation(tok.as_raw_handle(), class, (&raw mut value).cast(), 4, &mut count))?;
-            if count != 4 || value == 0 {
+            if GetTokenInformation(tok.as_raw_handle(), class, (&raw mut value).cast(), 4, &mut count) == 0 {
+                let err = io::Error::last_os_error();
+                if class == TokenIsLessPrivilegedAppContainer
+                    && err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+                    && has_lpac_attribute(tok.as_raw_handle())?
+                {
+                    continue;
+                }
+                return Err(err);
+            }
+            // TokenHasRestrictions may return a BOOLEAN instead of a DWORD.
+            if (count != 4 && !(class == TokenHasRestrictions && count == 1)) || value == 0 {
                 return Err(denied());
             }
         }
@@ -252,7 +334,7 @@ fn environment(cmd: &Command, pipe: HANDLE) -> io::Result<(Vec<u16>, Vec<u16>)> 
         return Err(io::Error::last_os_error());
     }
     root.truncate(len + 1);
-    // Do not leak credentials, proxy settings or profile paths to the child.
+    // Do not leak credentials, proxy settings or browser profile paths to the child.
     let mut vars = std::collections::BTreeMap::new();
     vars.insert(PIPE_ENV.to_owned(), (pipe as usize).to_string());
     for name in ["RABBITHOLE_JIT", "RABBITHOLE_JIT_THRESHOLD", "RH_GC_STRESS"] {
@@ -269,7 +351,12 @@ fn environment(cmd: &Command, pipe: HANDLE) -> io::Result<(Vec<u16>, Vec<u16>)> 
             }
         }
     }
-    let mut block = Vec::new();
+    // AppContainer startup requires LOCALAPPDATA even for a renderer
+    // without file grants. Keep the environment sorted and allowlisted.
+    let local = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()).ok_or_else(denied)?;
+    let mut block: Vec<u16> = "LOCALAPPDATA=".encode_utf16().collect();
+    block.extend(local.encode_wide());
+    block.push(0);
     for (name, value) in vars {
         block.extend(format!("{name}={value}\0").encode_utf16());
     }
@@ -357,7 +444,9 @@ pub fn spawn_with_channel(cmd: Command, child_end: OwnedHandle) -> io::Result<Ch
         startup.StartupInfo.cb = size_of_val(&startup) as u32;
         startup.lpAttributeList = ptr;
         let mut info = PROCESS_INFORMATION::default();
-        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+        // A hidden console still needs console initialization, which fails
+        // under the one-process job and Win32k lockdown. IPC uses only the pipe.
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT;
         checked(CreateProcessAsUserW(
             token.as_raw_handle(),
             exe.as_ptr(),
@@ -425,6 +514,24 @@ mod tests {
     use std::fs::File;
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
+    use windows_sys::Win32::Networking::WinSock::{
+        socket, WSACleanup, WSAGetLastError, WSAStartup, AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, WSADATA, WSANOTINITIALISED,
+        WSASYSCALLFAILURE,
+    };
+
+    // std::net panics if Winsock initialization itself is blocked in
+    // the LPAC. Check the same provider outside and inside the sandbox.
+    fn winsock_status() -> i32 {
+        let mut data = WSADATA::default();
+        // SAFETY: writable WSADATA and one cleanup per successful startup.
+        unsafe {
+            let status = WSAStartup(0x0202, &mut data);
+            if status == 0 {
+                assert_eq!(WSACleanup(), 0);
+            }
+            status
+        }
+    }
 
     // Use CreateProcessW directly. A failure to duplicate standard streams
     // inside std::process::Command would otherwise look like a sandbox denial.
@@ -456,13 +563,52 @@ mod tests {
     }
 
     #[test]
+    fn renderer_environment_is_minimal_and_terminated() {
+        let mut cmd = Command::new("unused");
+        cmd.env("RABBITHOLE_PROFILE", "not-for-renderers").env("HTTP_PROXY", "not-for-renderers");
+        let (block, root) = environment(&cmd, null_mut()).unwrap();
+        assert_eq!(&block[block.len() - 2..], &[0, 0]);
+        let text = String::from_utf16_lossy(&block);
+        let keys: Vec<_> = text.split_terminator('\0').filter(|v| !v.is_empty()).map(|pair| pair.split_once('=').unwrap().0).collect();
+        assert_eq!(keys.first().copied(), Some("LOCALAPPDATA"));
+        assert_eq!(keys.last().copied(), Some("SystemRoot"));
+        assert!(keys.contains(&PIPE_ENV));
+        assert!(keys.iter().all(|k| matches!(
+            *k,
+            "LOCALAPPDATA" | "SystemRoot" | PIPE_ENV | "RABBITHOLE_JIT" | "RABBITHOLE_JIT_THRESHOLD" | "RH_GC_STRESS"
+        )));
+        assert!(!text.contains("not-for-renderers"));
+        assert_eq!(root.last(), Some(&0));
+    }
+
+    #[test]
+    fn browser_token_has_no_lpac_opt_out() {
+        let tok = token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+        assert!(!matches!(has_lpac_attribute(tok.as_raw_handle()), Ok(true)));
+    }
+
+    #[test]
     fn sandbox_entry() {
         let Ok(file) = std::env::var("RH_IPC_TEST_FILE") else { return };
         let _channel = channel_from_inherited_fd().expect("renderer pipe and sandbox");
         let addr = std::env::var("RH_IPC_TEST_ADDR").unwrap().parse().unwrap();
         let cmd = std::env::var("RH_IPC_TEST_CMD").unwrap();
         assert_eq!(File::open(file).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_err());
+        match winsock_status() {
+            0 => assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_err()),
+            WSASYSCALLFAILURE => {
+                // Initialization failed before connect. Also require that
+                // the native API cannot create a usable TCP socket.
+                // SAFETY: integer parameters only, and no handle on failure.
+                unsafe {
+                    let sock = socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP);
+                    let err = WSAGetLastError();
+                    assert_eq!(sock, INVALID_SOCKET);
+                    assert_eq!(err, WSANOTINITIALISED);
+                }
+            }
+            status => panic!("unexpected Winsock initialization error {status}"),
+        }
         let code = start_shell(cmd.as_ref()).unwrap_err().raw_os_error().unwrap() as u32;
         assert!(matches!(code, ERROR_ACCESS_DENIED | ERROR_CHILD_PROCESS_BLOCKED | ERROR_ACCESS_DISABLED_BY_POLICY), "Win32 error {code}");
         // Normal libtest success (including no tests matched) is not evidence.
@@ -472,6 +618,7 @@ mod tests {
     #[test]
     fn renderer_denied_profile_file_network_and_child_process() {
         assert!(check_sandbox().is_err());
+        assert_eq!(winsock_status(), 0);
         let addr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = addr_listener.local_addr().unwrap();
         drop(TcpStream::connect(addr).unwrap());

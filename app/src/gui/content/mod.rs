@@ -408,6 +408,8 @@ pub struct ContentHandle {
     pub tab_id: u64,
     /// Distinguishes this thread's messages from those of a replaced one.
     pub epoch: u64,
+    /// This replacement has not yet painted the previous crash's error page.
+    pub(super) recovering: bool,
     tx: Sender<Inbox>,
     /// When the thread started its current task (`now_ms`), 0 when idle.
     busy: Arc<AtomicU64>,
@@ -465,7 +467,7 @@ impl ContentHandle {
             if let Some(binding) = &window_context { binding.renderer_gone(); }
             failed_sink(tab_id, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
         }
-        ContentHandle { tab_id, epoch, tx, busy, window_context, renderer_pid: None, site }
+        ContentHandle { tab_id, epoch, recovering: false, tx, busy, window_context, renderer_pid: None, site }
     }
 
     /// The tab's content runs in a renderer process.
@@ -492,7 +494,7 @@ impl ContentHandle {
                 None
             }
         };
-        ContentHandle { tab_id, epoch, tx, busy, window_context, renderer_pid: pid, site }
+        ContentHandle { tab_id, epoch, recovering: false, tx, busy, window_context, renderer_pid: pid, site }
     }
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }

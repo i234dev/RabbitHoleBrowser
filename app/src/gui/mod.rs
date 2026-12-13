@@ -820,7 +820,8 @@ impl App {
         let Some(tab) = self.tabs.get(idx) else { return };
         let (tab_id, url) = (tab.id, tab.current_url.clone());
         let view = self.view_for(idx);
-        let handle = self.spawn_content(tab_id, view);
+        let mut handle = self.spawn_content(tab_id, view);
+        handle.recovering = true;
         let active = idx == self.active;
         let tab = &mut self.tabs[idx];
         tab.content = Some(handle);
@@ -2190,6 +2191,9 @@ impl App {
                 }
             }
             FromContent::Frame(frame) => {
+                if let Some(content) = &mut self.tabs[idx].content {
+                    content.recovering = false;
+                }
                 if active {
                     self.stats.scroll.frame_arrived(frame.scroll.1);
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsFrame, 1);
@@ -2416,7 +2420,24 @@ impl App {
             FromContent::Crashed(reason) => {
                 crash::event(format_args!("tab crash tab={idx}: {reason}"));
                 crash::save_tab_crash(&reason);
-                self.restart_content(idx, &format!("Tab crashed: {reason}"))
+                // A failed launch queues another crash synchronously. If the
+                // error page itself cannot start, wait for a user navigation
+                // rather than spawning replacements in an unbounded loop.
+                let tab = &mut self.tabs[idx];
+                if tab.content.as_ref().is_some_and(|c| c.recovering) {
+                    tab.content = None;
+                    tab.discarded = true;
+                    tab.frame = None;
+                    tab.view = None;
+                    tab.loading = None;
+                    tab.load_phase = None;
+                    tab.generated_docs = 0;
+                    tab.hover_link = None;
+                    self.set_status(format!("Could not display the crash page: {reason}"));
+                    self.request_redraw();
+                } else {
+                    self.restart_content(idx, &format!("Tab crashed: {reason}"));
+                }
             }
         }
     }

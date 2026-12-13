@@ -911,7 +911,17 @@ Win32k system calls disabled and a single-process job that terminates the child
 when closed. The job and handle list are applied at process creation. The
 browser verifies the suspended child before resuming it. The renderer checks
 the restrictions again before accepting messages. A failed launch reports a
-crashed tab. The Windows path has no unsandboxed retry or `RH_SANDBOX=0` mode.
+crashed tab. If the replacement fails before painting the crash page, the
+browser waits for a new navigation instead of starting another process.
+The Windows path has no unsandboxed retry or `RH_SANDBOX=0` mode.
+
+The process starts detached from the console. MSVC delays loading the GUI
+libraries until the browser uses them. The renderer environment includes
+`LOCALAPPDATA` for AppContainer initialization, `SystemRoot`, the pipe handle
+and selected runtime switches. The browser profile and proxy settings stay
+in the browser. When Windows rejects the LPAC token query with invalid
+parameter, both processes require the kernel token attribute
+`WIN://NOALLAPPPKG` to equal one. Missing or malformed evidence fails closed.
 
 The only explicitly inherited handle is the client end of the pipe. A renderer
 asks the browser for fonts by catalog index and for frame and video sections by
@@ -924,8 +934,11 @@ frame and video budgets. This is not a bound on total process memory.
 Validation needs a Windows host. The executable and its dependencies must be
 accessible to the LPAC. The launcher leaves file permissions unchanged.
 AppContainer permissions can still allow some system and package resources.
-The negative test covers a private file, a direct loopback connection and
-starting another process. The `windows_renderer` integration test checks the
+The negative test covers a private file, direct network access and starting
+another process. The parent checks the loopback server first. If Winsock
+initialization fails inside the LPAC, the test also requires socket creation
+to fail. Otherwise it attempts to connect to the listening server.
+The `windows_renderer` integration test checks the
 real UI session, brokered loopback navigation, HTTP-only cookies and storage
 across site changes. `ui-session` samples the working set when printing tabs.
 `ui-bench` reports a final sample. Both include shared pages.

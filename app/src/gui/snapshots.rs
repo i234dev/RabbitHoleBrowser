@@ -383,3 +383,26 @@ fn session_restore_loads_only_the_active_tab() {
     assert_eq!(app.current_session().tabs.len(), 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn crash_page_startup_failure_waits_for_navigation() {
+    use super::content::FromContent;
+    let _guard = lock();
+    let mut app = headless_app("crash-page-startup");
+    let idx = app.new_tab(None, false);
+    let id = app.tabs[idx].id;
+    let first = app.tabs[idx].content.as_ref().unwrap().epoch;
+    let failed = || FromContent::Crashed("could not start renderer".into());
+    app.on_content(None, id, first, failed());
+    let replacement = app.tabs[idx].content.as_ref().unwrap().epoch;
+    assert_ne!(first, replacement);
+    let next = app.next_epoch;
+    app.on_content(None, id, replacement, failed());
+    assert_eq!(app.next_epoch, next);
+    assert!(app.tabs[idx].discarded && app.tabs[idx].content.is_none());
+    app.navigate_tab(idx, "about:home", false);
+    assert!(!app.tabs[idx].discarded);
+    assert!(app.tabs[idx].content.as_ref().unwrap().epoch >= next);
+    app.on_content(None, id, replacement, failed());
+    assert!(app.tabs[idx].content.is_some());
+}
