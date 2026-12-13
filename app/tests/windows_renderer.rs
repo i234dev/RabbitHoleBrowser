@@ -72,7 +72,12 @@ fn respond(mut stream: TcpStream) {
     let (headers, page) = if request.starts_with("get /module-page ") {
         ("", "<!doctype html><script type=module src='/entry.js'></script><body>module test")
     } else if request.starts_with("get /scroll ") {
-        ("", "<!doctype html><body style='margin:0;height:4000px'><header style='position:sticky;top:0;height:50px'>heading</header>")
+        ("", "<!doctype html><style>
+          body {margin:0; height:4000px}
+          header {position:sticky; top:0; height:50px; background:rgb(0,200,0)}
+          main {margin-top:270px; height:20px; background:rgb(200,0,0)}
+          aside {position:fixed; inset:0; background:rgba(0,0,0,.25); pointer-events:none; z-index:5}
+          </style><header>heading</header><main></main><aside></aside>")
     } else if request.starts_with("get /set ") {
         ("Set-Cookie: session=broker; Path=/; HttpOnly\r\n", "<title>start</title><body>first")
     } else if request.starts_with("get /read ") && request.lines().any(|l| l.trim() == "cookie: session=broker") {
@@ -107,6 +112,13 @@ fn with_server(test: impl FnOnce(SocketAddr)) {
 
 struct Scratch(PathBuf);
 
+fn scratch_dir(kind: &str) -> Scratch {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("rh-{kind}-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    Scratch(dir)
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -133,10 +145,7 @@ fn run_browser_with_avc(args: &[&str], script: Option<&str>, multiprocess: Optio
     // Keep the benchmark and UI sessions from competing for resources.
     static SERIAL: Mutex<()> = Mutex::new(());
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("rh-renderer-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let scratch = Scratch(dir);
+    let scratch = scratch_dir("renderer");
     let stdout = scratch.0.join("stdout");
     let stderr = scratch.0.join("stderr");
     let mut command = Command::new(env!("CARGO_BIN_EXE_rabbithole"));
@@ -190,7 +199,10 @@ fn run_browser_with_avc(args: &[&str], script: Option<&str>, multiprocess: Optio
 }
 
 fn session_pids(script: &str) -> Vec<u32> {
-    let report = run_browser(&["ui-session"], Some(script), Some("1"));
+    protected_pids(&run_browser(&["ui-session"], Some(script), Some("1")))
+}
+
+fn protected_pids(report: &str) -> Vec<u32> {
     assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
     let frames = report.lines().find_map(|line| line.strip_prefix("frames received (current epochs): "));
     assert!(frames.and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n > 0), "{report}");
@@ -250,22 +262,50 @@ fn external_module_runs_once_across_import_and_script_insertion_in_a_renderer() 
 #[test]
 fn wheel_scroll_reaches_the_renderer_and_preserves_a_sticky_heading() {
     with_server(|addr| {
-        let pids = session_pids(&format!(
+        let shots = scratch_dir("scroll");
+        let script = format!(
             "open http://{addr}/scroll
 wait-load 20
 tabs
+shot start
 wheel 200 300 0 240
+shot down
 wait 0.5
 expect-eval window.scrollY 240
 expect-eval document.querySelector('header').getBoundingClientRect().top 0
+shot down-painted
 wheel 200 300 0 -48
+shot up
 wait 0.5
 expect-eval window.scrollY 192
 expect-eval document.querySelector('header').getBoundingClientRect().top 0
+shot up-painted
 tabs"
-        ));
+        );
+        let report = run_browser(&["ui-session", "--shots", shots.0.to_str().unwrap()], Some(&script), Some("1"));
+        let pids = protected_pids(&report);
         assert_eq!(pids.len(), 2);
         assert_eq!(pids[0], pids[1]);
+
+        // Sample away from text and scrollbars. The fixed overlay darkens
+        // both bands by 25%. Check the immediate scroll and the new frame
+        // without assuming a particular height for the browser chrome.
+        let mut top = None;
+        for (name, scroll) in [("start", 0), ("down", 240), ("down-painted", 240), ("up", 192), ("up-painted", 192)] {
+            let frame = image::open(shots.0.join(format!("{name}.png"))).unwrap().into_rgb8();
+            let band = |color: [u8; 3]| {
+                (0..frame.height())
+                    .filter(|&y| frame.get_pixel(500, y).0.iter().zip(color).all(|(&c, expected)| c.abs_diff(expected) <= 1))
+                    .collect::<Vec<_>>()
+            };
+            let header = band([0, 150, 0]);
+            let marker = band([150, 0, 0]);
+            assert_eq!(header.len(), 50, "{name}");
+            let y = *top.get_or_insert(header[0]);
+            assert_eq!(header, (y..y + 50).collect::<Vec<_>>(), "{name}");
+            let content_y = y + 320 - scroll;
+            assert_eq!(marker, (content_y..content_y + 20).collect::<Vec<_>>(), "{name}");
+        }
     });
 }
 

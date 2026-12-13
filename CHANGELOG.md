@@ -27,8 +27,10 @@ content security policy for each importer, including object URLs and
 redirects during parallel module downloads. Scripts inserted with object
 URLs also honor integrity metadata.
 
-The `ui-session` test driver can capture a page immediately after a wheel
-event and again after the renderer responds. On Windows it reports browser
+Client rectangles for sticky elements and their descendants now include
+their displacement inside the viewport or a scrolling container. The
+`ui-session` test driver can capture a page immediately after a wheel event
+and again after the renderer responds. On Windows it reports browser
 refusal log lines and rejected renderer messages separately.
 
 Video playback now checks decoder startup before accepting a file's

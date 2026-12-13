@@ -636,6 +636,14 @@ impl LayoutBox {
         )
     }
 
+    /// Anonymous blocks and unpositioned table rows and row groups pass
+    /// through the containing block for sticky boxes in normal flow.
+    pub(crate) fn flow_containing_block(&self, inherited: Rect) -> Rect {
+        let table_part = self.formatting == Formatting::TableRow
+            || matches!(self.style.display, rabbithole_style::Display::TableRowGroup | rabbithole_style::Display::TableHeaderGroup | rabbithole_style::Display::TableFooterGroup);
+        if self.kind == BoxKind::AnonymousBlock || (table_part && !self.is_positioned()) { inherited } else { self.content_rect }
+    }
+
     /// The margin box a sticky box keeps within its containing block:
     /// auto margins (resolved to absorb free space) count as zero.
     pub fn sticky_margin_rect(&self) -> Rect {
@@ -1487,6 +1495,41 @@ impl LayoutTree {
         let p = b.col_pieces.as_deref()?;
         let first = p.pieces.first()?.rect;
         Some(physical_rect(coordinates, Rect::new(first.x, first.y, p.border.w, p.border.h)))
+    }
+
+    /// Displacement of this sticky box in physical document coordinates.
+    /// A CSSOM read can follow layout before a display list has been built.
+    pub fn sticky_offset_in_document(&self, doc: &rabbithole_dom::Document, node: NodeId, scroll: (f32, f32)) -> (f32, f32) {
+        let Some(path) = guided_path(&self.root, doc, node) else { return (0.0, 0.0) };
+        let viewport = Rect::new(scroll.0, scroll.1, self.viewport.0, self.viewport.1);
+        let mut port = viewport;
+        let mut cb = Rect::default();
+        let mut coordinates = None;
+        let mut b = &self.root;
+        for index in path {
+            cb = b.flow_containing_block(cb);
+            // Scrolling an element already translated its contents in layout.
+            // Use the nearest clip without subtracting that offset again.
+            if !std::ptr::eq(b, &self.root) && b.clips_painted_contents() {
+                port = crate::display_list::overflow_clip_bounds(b, port);
+            }
+            coordinates = b.child_coordinates(coordinates);
+            b = &b.children[index];
+            if b.is_top_layer_root() {
+                coordinates = None;
+                port = viewport;
+            }
+            if b.fixed && b.flow == Flow::Absolute {
+                port = Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+            }
+        }
+        let (dx, dy) = b.sticky_offset(port, cb);
+        // A displacement is a vector, so only the linear part of the
+        // writing-mode mapping applies.
+        match coordinates {
+            Some(m) => (m[0] * dx + m[2] * dy, m[1] * dx + m[3] * dy),
+            None => (dx, dy),
+        }
     }
 
     /// The used motion-path transform, including the element's other CSS

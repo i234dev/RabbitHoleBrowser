@@ -107,6 +107,80 @@ fn client_geometry_keeps_viewport_fixed_boxes_in_place_during_scroll() {
 }
 
 #[test]
+fn sticky_client_rects_follow_the_viewport_and_keep_layout_offsets() {
+    let (engine, mut page) = load(r#"
+        <body style="height:3000px">
+        <header id=bar style="position:sticky;top:0;height:50px"><span id=label>One<br>Two</span></header>
+        <div style="position:fixed;top:42px;width:200px;height:250px">
+            <div id=local style="position:sticky;top:0;height:20px"></div>
+        </div>
+    "#);
+    let result = eval(&engine, &mut page, r#"
+        const bar = document.getElementById('bar'), label = document.getElementById('label');
+        const local = document.getElementById('local');
+        const tops = () => [bar.getBoundingClientRect().top, bar.getClientRects()[0].top,
+            label.getBoundingClientRect().top, ...Array.from(label.getClientRects(), r => r.top)];
+        const before = tops();
+        const sample = y => {
+            window.scrollTo(0, y);
+            const after = tops();
+            return [window.scrollY, bar.offsetTop, local.getBoundingClientRect().top,
+                after.length === before.length && after.every((v, i) => Math.abs(v - before[i]) < 0.01)].join(',');
+        };
+        [sample(240), sample(192), sample(0)].join('|')
+    "#);
+    assert_eq!(result, "240,0,42,true|192,0,42,true|0,0,42,true");
+}
+
+#[test]
+fn sticky_client_rects_stop_at_the_containing_block() {
+    let (engine, mut page) = load(r#"
+        <body style="height:3000px">
+        <div style="height:125px"></div>
+        <section style="height:400px">
+            <div id=bar style="position:sticky;top:10px;height:50px;transform:scaleY(2);transform-origin:0 0"></div>
+        </section>
+    "#);
+    let result = eval(&engine, &mut page, r#"
+        const bar = document.getElementById('bar');
+        [80, 240, 500, 0].map(y => {
+            window.scrollTo(0, y);
+            return [bar.getBoundingClientRect().top, bar.getClientRects()[0].top, bar.offsetTop].join(',');
+        }).join('|')
+    "#);
+    assert_eq!(result, "45,45,125|10,10,125|-25,-25,125|125,125,125");
+}
+
+#[test]
+fn sticky_client_rects_follow_the_nearest_scrollport_in_both_axes() {
+    let (engine, mut page) = load(r#"
+        <body style="height:2200px">
+        <div style="height:100px"></div>
+        <div id=port style="width:200px;height:120px;overflow:auto;border:4px solid">
+            <div style="width:900px;height:900px">
+                <div id=bar style="position:sticky;left:8px;top:5px;width:80px;height:30px">
+                    <div id=child style="width:5px;height:5px"></div>
+                </div>
+            </div>
+        </div>
+    "#);
+    let result = eval(&engine, &mut page, r#"
+        const port = document.getElementById('port'), bar = document.getElementById('bar');
+        const child = document.getElementById('child');
+        const sample = () => {
+            const a = bar.getBoundingClientRect(), b = child.getClientRects()[0];
+            return [port.scrollLeft, port.scrollTop, a.left, a.top, b.left, b.top].join(',');
+        };
+        port.scrollLeft = 80;
+        port.scrollTop = 240;
+        const first = sample();
+        window.scrollTo(0, 50);
+        [first, sample()].join('|')
+    "#);
+    assert_eq!(result, "80,240,12,109,12,109|80,240,12,59,12,59");
+}
+
+#[test]
 fn svg_fallback_stays_within_a_rendered_svg_subtree() {
     let (engine, mut page) = load(r#"
       <div style="width:380px;height:96px">

@@ -3983,8 +3983,8 @@ impl Page {
         self.client_rect_of(node).into_iter().collect()
     }
 
-    /// [`Page::layout_rect_of`] as painted: mapped through the CSS transforms of
-    /// the node and its ancestors (the bounding box of the result).
+    /// The node's layout rectangle with its own and its ancestors' CSS
+    /// transforms and sticky displacements applied, in document coordinates.
     pub fn client_rect_of(&self, node: NodeId) -> Option<Rect> {
         Some(self.client_fragment_rect(node, self.layout_rect_of(node)?))
     }
@@ -4006,6 +4006,12 @@ impl Page {
                     let full = rabbithole_style::multiply_matrix(rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, ox, oy], m), [1.0, 0.0, 0.0, 1.0, -ox, -oy]);
                     r = rabbithole_gfx::path::transform_rect_bounds(&full, r);
                 }
+            }
+            // The painter wraps each sticky subtree outside its own CSS
+            // transform. Keep the cached layout rectangles in normal flow.
+            if style.is_some_and(|s| s.position == rabbithole_style::Position::Sticky) {
+                let (dx, dy) = self.layout.sticky_offset_in_document(&self.doc, n, self.page_scroll);
+                r = r.translate(dx, dy);
             }
             // Layout stores viewport-fixed boxes in viewport coordinates.
             // Convert back to document space before CSSOM subtracts scroll.

@@ -654,6 +654,19 @@ fn outline_rect(rect: Rect, w: f32, off: f32) -> Rect {
     Rect::new(ix - w, iy - w, iw + 2.0 * w, ih + 2.0 * w)
 }
 
+/// Clip to the same overflow edge for painting and sticky geometry.
+/// An unclipped axis retains the caller's bounds.
+pub(crate) fn overflow_clip_bounds(b: &LayoutBox, bounds: Rect) -> Rect {
+    let pr = Painter::overflow_clip_edge(b).0;
+    let (clip_x, clip_y) = b.overflow_clip_axes();
+    Rect::new(
+        if clip_x { pr.x } else { bounds.x },
+        if clip_y { pr.y } else { bounds.y },
+        if clip_x { pr.w } else { bounds.w },
+        if clip_y { pr.h } else { bounds.h },
+    )
+}
+
 struct Painter<'l, 't, 'a> {
     list: &'l mut DisplayList,
     /// While painting an inline element with opacity as a group: only its
@@ -840,16 +853,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
 
     /// Overflow clipping in local coordinates, bounded by the painting area.
     fn overflow_clip_rect(&self, b: &LayoutBox) -> Rect {
-        let pr = Self::overflow_clip_edge(b).0;
-        let (clip_x, clip_y) = b.overflow_clip_axes();
-        // The unconstrained axis needs only cover the current painting area.
-        // Bounds are already mapped back through any ancestor transforms.
-        Rect::new(
-            if clip_x { pr.x } else { self.bounds.x },
-            if clip_y { pr.y } else { self.bounds.y },
-            if clip_x { pr.w } else { self.bounds.w },
-            if clip_y { pr.h } else { self.bounds.h },
-        )
+        overflow_clip_bounds(b, self.bounds)
     }
 
     /// Push an overflow clip (paint + hit scope); returns the scope to
@@ -1595,13 +1599,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
 
     fn collect_deferred_in(&mut self, b: &'t LayoutBox, cb: Rect, out: &mut Vec<Deferred<'t>>, order: &mut usize, flow_clips: &[Rect], abs_clips: &[Rect]) {
         let cb_for_children = if b.is_positioned() { b.padding_rect() } else { cb };
-        // Anonymous blocks and rows are transparent: a sticky cell moves
-        // within its row group (or table).
-        // (Rows and row groups pass on the table's: sticky cells and rows
-        // stick within the whole table, as in browsers.)
-        let table_part = b.formatting == Formatting::TableRow
-            || matches!(b.style.display, rabbithole_style::Display::TableRowGroup | rabbithole_style::Display::TableHeaderGroup | rabbithole_style::Display::TableFooterGroup);
-        let flow_cb = if b.kind == BoxKind::AnonymousBlock || (table_part && !b.is_positioned()) { self.flow_cb } else { b.content_rect };
+        let flow_cb = b.flow_containing_block(self.flow_cb);
         let saved_flow_cb = std::mem::replace(&mut self.flow_cb, flow_cb);
         for c in &b.children {
             if self.hoisted.contains(&(c as *const LayoutBox as usize)) || c.clamped && c.is_positioned() || c.is_fully_collapsed_table_cell() {
