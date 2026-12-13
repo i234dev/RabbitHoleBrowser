@@ -218,6 +218,28 @@ fn sticky_offsets_use_the_padding_edge_and_ignore_transforms() {
 }
 
 #[test]
+fn deep_sticky_client_rects_apply_transforms_at_their_own_level() {
+    let mut html = String::from("<div style='height:200px'></div><div style='height:2000px'>");
+    for i in 0..24 {
+        let transform = if i == 12 { ";transform:scaleY(2);transform-origin:0 0" } else { "" };
+        html.push_str(&format!("<div style='position:sticky;top:{}px;height:{}px{transform}'>", 10 + i, 500 - 5 * i));
+    }
+    html.push_str("<div id=probe style='height:10px'></div>");
+    html.push_str(&"</div>".repeat(25));
+    let (engine, mut page) = load(&html);
+    let result = eval(&engine, &mut page, r#"
+        const probe = document.getElementById('probe');
+        [0, 240, 192, 0].map(y => {
+            window.scrollTo(0, y);
+            return [probe.getBoundingClientRect().top, probe.getClientRects()[0].top].join(',');
+        }).join('|')
+    "#);
+    // The box at 22px scales the last 11px of the sticky chain, so the
+    // probe lands at 22 + 2 * 11. Returning to the top restores normal flow.
+    assert_eq!(result, "200,200|44,44|44,44|200,200");
+}
+
+#[test]
 fn sticky_offsets_respect_margins_and_an_already_stuck_parent() {
     let (engine, mut page) = load(r#"
         <div id=port style="position:relative;overflow:hidden;height:200px">

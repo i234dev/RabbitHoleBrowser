@@ -3990,6 +3990,9 @@ impl Page {
     }
 
     fn client_fragment_rect(&self, node: NodeId, mut r: Rect) -> Rect {
+        // Only nested sticky boxes allocate this list. Keep translations
+        // separate so each CSS transform still acts at the right level.
+        let mut sticky = Vec::new();
         let mut cur = Some(node);
         while let Some(n) = cur {
             let style = self.styles.get(n);
@@ -4010,7 +4013,15 @@ impl Page {
             // The painter wraps each sticky subtree outside its own CSS
             // transform. Keep the cached layout rectangles in normal flow.
             if style.is_some_and(|s| s.position == rabbithole_style::Position::Sticky) {
-                let (dx, dy) = self.layout.sticky_offset_in_document(&self.doc, n, self.page_scroll);
+                let (dx, dy) = match sticky.pop() {
+                    Some((id, delta)) if id == n => delta,
+                    _ => {
+                        // The layout and flat trees can differ. Only reuse
+                        // an ancestor's translation if its node matches.
+                        sticky.clear();
+                        self.layout.sticky_offset_with_ancestors(&self.doc, n, self.page_scroll, |id, delta| sticky.push((id, delta)))
+                    }
+                };
                 r = r.translate(dx, dy);
             }
             // Layout stores viewport-fixed boxes in viewport coordinates.
