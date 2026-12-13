@@ -87,9 +87,13 @@ jobs:
         run: |
           cargo test --profile ci --locked -p rabbithole-media --features lab-h264 --lib -- --test-threads=1
           cargo test --profile ci --locked -p rabbithole --features lab-h264 --test windows_renderer -- protected_renderer_ --test-threads=1
-      - name: Open and close the Windows release on an interactive desktop
+      - name: Open and close the native Windows home window and renderer
         if: runner.os == 'Windows' && runner.arch == 'X64'
         shell: pwsh
+        run: ./scripts/check-windows-window.ps1
+      - name: Check native window startup with Windows PowerShell
+        if: runner.os == 'Windows' && runner.arch == 'X64'
+        shell: powershell
         run: ./scripts/check-windows-window.ps1
       - name: Verify the release version, home badge and executable digest
         shell: bash

@@ -112,9 +112,13 @@ profile without `RH_MULTIPROCESS`, verify the home window and renderer, and
 close the window. A headless invocation misses failures in GUI DLL loading.
 Run `./scripts/check-windows-window.ps1` from PowerShell to check the native
 window, the default renderer and normal shutdown. Use `-Browser` to select
-a downloaded executable. CI runs this check on interactive Windows x64
-workers. A skip on a noninteractive worker leaves the visible-window check
-outstanding.
+a downloaded executable. The script runs a byte-verified temporary copy
+in a path with spaces. Check the actual installation directory separately
+if it has custom permissions. Windows x64 CI checks the loaded page title,
+responsiveness and both exit codes with PowerShell and Windows PowerShell.
+An interactive worker also checks visibility.
+On a noninteractive desktop the script locates the window on the browser's
+own threads and reports that visibility remains unverified.
 
 Windows CI selects the static C runtime with
 `RUSTFLAGS=-C target-feature=+crt-static` before restoring the build cache.

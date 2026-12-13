@@ -358,7 +358,8 @@ three frame buffers per tab. The browser caps a single frame buffer at
   shared buffer is available.
 - On Windows, the browser creates a section, maps it read-only and grants
   the renderer a handle for writing pixels. The browser copies each
-  accepted frame into private storage before presenting it. See the
+  shared frame into private storage before presenting it. The renderer
+  can also send a frame inline when no shared buffer is available. See the
   [Windows process model](#windows-experimental) for the copy budget.
 - On macOS, the browser reserves its own storage before granting a buffer ID.
   The content worker queues its immutable canvas with the credit and frame
