@@ -27,16 +27,25 @@ fn respond(mut stream: TcpStream) {
         request.extend_from_slice(&buf[..n]);
     }
     let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
-    #[cfg(feature = "lab-h264")]
-    if request.starts_with("get /avc-") {
-        let data: &[u8] = if request.starts_with("get /avc-blue ") {
-            include_bytes!("../../crates/media/tests/fixtures/blue-h264-bframes-frag.mp4")
+    if request.starts_with("get /avc-") || request.starts_with("get /vp9-blue ") {
+        let green = include_bytes!("../../crates/media/tests/fixtures/green-h264-frag.mp4");
+        let mut unsupported;
+        let (mime, data): (&str, &[u8]) = if request.starts_with("get /vp9-blue ") {
+            ("video/webm", include_bytes!("../../crates/media/tests/fixtures/blue-vp9.webm"))
+        } else if request.starts_with("get /avc-blue ") {
+            ("video/mp4", include_bytes!("../../crates/media/tests/fixtures/blue-h264-bframes-frag.mp4"))
+        } else if request.starts_with("get /avc-unsupported ") {
+            // Same container, but the configuration claims the unsupported High 10 profile.
+            unsupported = green.to_vec();
+            let start = unsupported.windows(4).position(|v| v == b"avcC").unwrap() + 4;
+            unsupported[start + 1] = 110;
+            ("video/mp4", &unsupported)
         } else if request.starts_with("get /avc-green ") {
-            include_bytes!("../../crates/media/tests/fixtures/green-h264-frag.mp4")
+            ("video/mp4", green)
         } else {
             return;
         };
-        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
         let _ = stream.write_all(data);
         return;
     }
@@ -93,6 +102,10 @@ impl Drop for Browser {
 }
 
 fn run_browser(args: &[&str], script: Option<&str>, multiprocess: Option<&str>) -> String {
+    run_browser_with_avc(args, script, multiprocess, false)
+}
+
+fn run_browser_with_avc(args: &[&str], script: Option<&str>, multiprocess: Option<&str>, experiment: bool) -> String {
     // Keep the benchmark and UI sessions from competing for resources.
     static SERIAL: Mutex<()> = Mutex::new(());
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -103,6 +116,10 @@ fn run_browser(args: &[&str], script: Option<&str>, multiprocess: Option<&str>) 
     let stdout = scratch.0.join("stdout");
     let stderr = scratch.0.join("stderr");
     let mut command = Command::new(env!("CARGO_BIN_EXE_rabbithole"));
+    command.env_remove("RH_H264_LAB");
+    if experiment {
+        command.env("RH_H264_LAB", "1");
+    }
     if let Some(value) = multiprocess {
         command.env("RH_MULTIPROCESS", value);
     } else {
@@ -437,32 +454,104 @@ tabs"#
     });
 }
 
+fn check_protected_video(addr: SocketAddr, experiment: bool, setup: &str, condition: &str) {
+    let url = format!("http://{addr}/set");
+    let check = format!(
+        r#"(()=>{{
+            if (document.title !== 'start' || !document.body) return false;
+            if (!window.v) {{
+                window.v = document.createElement('video');
+                v.muted = true;
+                {setup}
+                document.body.appendChild(v);
+                v.play().catch(e => {{ window.rejection = e.name; }});
+                return false;
+            }}
+            let q = v.getVideoPlaybackQuality();
+            return {condition};
+        }})()"#
+    );
+    let probe = "[v.readyState,v.videoWidth,v.videoHeight,v.error&&v.error.code,v.currentTime,v.getVideoPlaybackQuality().totalVideoFrames,v.currentSrc,window.rejection,window.progress].join('|')";
+    let args = ["ui-bench", &url, "--seconds", "12", "--until", &check, "--eval", probe];
+    let report = run_browser_with_avc(&args, None, None, experiment);
+    assert!(report.contains("mode: renderer process, pid "), "{report}");
+    assert!(report.contains(&format!("sandbox: {SANDBOX}")), "{report}");
+    assert!(!report.contains("mode: content thread") && !report.contains("tab crashed:"), "{report}");
+    assert!(report.contains("until: reached after "), "{condition}: {report}");
+}
+
+#[test]
+fn protected_renderer_tries_webm_after_an_unavailable_source() {
+    with_server(|addr| {
+        // Unlabelled first candidate is opened even if the system has no H.264.
+        check_protected_video(addr, false, r#"
+            let first = document.createElement('source');
+            first.src = '/unavailable';
+            first.addEventListener('error', () => { window.progress = 'rejected'; });
+            let next = document.createElement('source');
+            next.src = '/vp9-blue';
+            next.type = 'video/webm; codecs="vp9"';
+            v.append(first, next);
+        "#, "window.progress === 'rejected' && !v.error && v.currentSrc.endsWith('/vp9-blue') && v.ended && q.totalVideoFrames > 0");
+    });
+}
+
 #[test]
 #[cfg(feature = "lab-h264")]
 fn protected_renderer_presents_avc_pictures() {
     with_server(|addr| {
         for (color, width, height) in [("green", 64, 48), ("blue", 66, 42)] {
-            let url = format!("http://{addr}/set");
-            let check = format!(
-                r#"(()=>{{
-                    if (!window.v) {{
-                        window.v = document.createElement('video');
-                        v.muted = true; v.src = '/avc-{color}';
-                        document.body.appendChild(v); v.play();
-                        return false;
-                    }}
-                    let q = v.getVideoPlaybackQuality();
-                    return !v.error && v.videoWidth === {width} && v.videoHeight === {height}
-                        && v.ended && v.currentTime > 0.4 && q.totalVideoFrames - q.droppedVideoFrames >= 2;
-                }})()"#
-            );
-            let probe = "[v.readyState,v.videoWidth,v.videoHeight,v.error&&v.error.code,v.currentTime,v.getVideoPlaybackQuality().totalVideoFrames].join('|')";
-            let args = ["ui-bench", &url, "--seconds", "12", "--until", &check, "--eval", probe];
-            let report = run_browser(&args, None, Some("1"));
-            assert!(report.contains("mode: renderer process, pid "), "{report}");
-            assert!(report.contains(&format!("sandbox: {SANDBOX}")), "{report}");
-            assert!(!report.contains("mode: content thread") && !report.contains("tab crashed:"), "{report}");
-            assert!(report.contains("until: reached after "), "{color}: {report}");
+            check_protected_video(addr, true, &format!("v.src = '/avc-{color}';"), &format!(
+                "!v.error && v.videoWidth === {width} && v.videoHeight === {height} && v.ended && v.currentTime > 0.4 && q.totalVideoFrames - q.droppedVideoFrames >= 2"
+            ));
         }
+    });
+}
+
+#[test]
+#[cfg(feature = "lab-h264")]
+fn protected_renderer_rejects_unsupported_avc_and_selects_the_next_source() {
+    with_server(|addr| {
+        check_protected_video(addr, true, r#"
+            let first = document.createElement('source');
+            first.src = '/avc-unsupported';
+            first.addEventListener('error', () => { window.progress = 'rejected'; });
+            let next = document.createElement('source');
+            next.src = '/avc-green';
+            v.append(first, next);
+        "#, r#"window.progress === 'rejected' && !v.error && v.ended && v.currentSrc.endsWith('/avc-green') && q.totalVideoFrames > 0
+            && v.canPlayType('video/mp4; codecs="avc1.6e001f"') === ''
+            && !MediaSource.isTypeSupported('video/mp4; codecs="avc3.42001e"')
+            && MediaSource.isTypeSupported('video/mp4; codecs="avc1.42C00A"')
+            && MediaSource.isTypeSupported('video/webm; codecs="vp9"')
+            && MediaSource.isTypeSupported('video/webm; codecs="av01.0.04M.08"')"#);
+        check_protected_video(addr, true, "v.src = '/avc-unsupported';",
+            "v.error && v.error.code === 4 && v.readyState === 0 && window.rejection === 'NotSupportedError'");
+    });
+}
+
+#[test]
+#[cfg(feature = "lab-h264")]
+fn protected_renderer_changes_mse_configuration() {
+    with_server(|addr| {
+        check_protected_video(addr, true, r#"
+            let ms = new MediaSource();
+            ms.addEventListener('sourceopen', () => {
+                let b = ms.addSourceBuffer('video/mp4; codecs="avc1.42C00A"');
+                let read = path => fetch(path).then(r => r.arrayBuffer()).then(a => b.appendBuffer(a));
+                b.addEventListener('updateend', () => {
+                    if (!window.progress) {
+                        window.progress = 'green';
+                        b.timestampOffset = b.buffered.end(0);
+                        read('/avc-blue');
+                    } else {
+                        window.progress = 'blue';
+                        ms.endOfStream();
+                    }
+                });
+                read('/avc-green');
+            });
+            v.src = URL.createObjectURL(ms);
+        "#, "window.progress === 'blue' && !v.error && v.ended && v.videoWidth === 66 && v.videoHeight === 42 && q.totalVideoFrames >= 6");
     });
 }
