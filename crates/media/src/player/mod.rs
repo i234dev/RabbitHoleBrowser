@@ -509,6 +509,15 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
             }
         }
     }
+    // A fragmented MP4 may have an empty initialization segment with a
+    // placeholder duration of zero. For video without an audio clock,
+    // learn the end from the presentation timestamps at EOF. Otherwise
+    // a short file can immediately end or spin in a zero-duration loop.
+    let infer_video_duration = decoder.is_none() && vtx.is_some() && (duration.is_nan() || duration == 0.0);
+    if infer_video_duration {
+        duration = f64::NAN;
+    }
+    let mut video_end = 0.0f64;
     // Like browsers without a codec: a resource whose tracks cannot be
     // decoded at all (e.g. an H.264-only MP4 where H.264 is unavailable)
     // fails with MEDIA_ERR_SRC_NOT_SUPPORTED, so the element tries its
@@ -584,6 +593,14 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
             }
         }
         if eof && !video_end_sent {
+            if infer_video_duration {
+                duration = video_end;
+                let mut st = shared.status();
+                st.duration = duration;
+                if duration > 0.0 {
+                    st.seekable = vec![(0.0, duration)];
+                }
+            }
             if let Some(tx) = &vtx {
                 send_video(shared, tx, VideoInput::End(shared.seek_gen.load(Ordering::SeqCst)));
             }
@@ -615,6 +632,11 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
                 if Some(p.track_id) == video_id {
                     if let Some(tx) = &vtx {
                         let pts = video_tb.and_then(|tb| tb.calc_time(p.pts)).map(secs).unwrap_or(0.0);
+                        if infer_video_duration {
+                            let span = video_tb.and_then(|tb| tb.calc_duration(p.dur)).map(secs).unwrap_or(0.0);
+                            // B pictures can be read after a later presentation time.
+                            video_end = video_end.max(pts + span);
+                        }
                         let key = crate::video::is_key(&vcodec, &p.data);
                         send_video(shared, tx, VideoInput::Packet(VPacket { pts, dts: pts, key, data: p.data.to_vec().into(), gen: shared.seek_gen.load(Ordering::SeqCst), config: 0, new_cfg: None }));
                     }
