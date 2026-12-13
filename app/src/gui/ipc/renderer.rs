@@ -1619,14 +1619,31 @@ struct ContentConfigParts {
     window: Option<(u64, bool)>,
 }
 
-fn frame_metadata(frame: &Frame, video: Option<&VideoInfo>) -> Vec<u8> {
-    let mut w = Writer::new();
-    encode_frame(frame, &mut w, false);
+fn write_frame_metadata(w: &mut Writer, frame: &Frame, video: Option<&VideoInfo>) {
+    encode_frame(frame, w, false);
     match video {
-        Some(info) => { w.u8(1); info.encode(&mut w); }
+        Some(info) => { w.u8(1); info.encode(w); }
         None => w.u8(0),
     }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn frame_metadata(frame: &Frame, video: Option<&VideoInfo>) -> Vec<u8> {
+    let mut w = Writer::new();
+    write_frame_metadata(&mut w, frame, video);
     w.buf
+}
+
+/// A dropped message cannot receive a Release from the browser. Roll back
+/// the local reservation before the next paint, keeping the grant reusable.
+#[cfg(any(target_os = "linux", windows))]
+fn queue_shared_frame(out: &Out, pool: &Mutex<Pool>, reserved: u32, payload: Vec<u8>, limit: usize) {
+    if payload.len() > limit {
+        eprintln!("rabbithole renderer: dropped an oversized frame");
+    } else if out.0.send(Outbound::Control(payload)).is_ok() {
+        return;
+    }
+    lock(pool).release(reserved);
 }
 
 /// Reserve the frame storage before handing the result to the writer.
@@ -1649,14 +1666,20 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     match placed {
         Some((buffer, buffer_len)) => {
             #[cfg(any(target_os = "linux", windows))]
-            let meta = frame_metadata(&frame, video.as_ref());
+            let reserved = buffer;
             #[cfg(all(test, unix))]
             let (buffer, buffer_len) = attack::on_frame(tab, buffer, buffer_len);
-            let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta };
             #[cfg(any(target_os = "linux", windows))]
-            out.send(&msg);
+            {
+                let mut w = Writer::new();
+                super::protocol::write_frame_message(&mut w, tab, epoch, buffer, buffer_len as u64, |w| {
+                    write_frame_metadata(w, &frame, video.as_ref());
+                });
+                queue_shared_frame(out, &ctx.pool, reserved, w.buf, super::transport::MAX_PAYLOAD);
+            }
             #[cfg(target_os = "macos")]
             {
+                let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta };
                 let route = PixelRoute { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer };
                 // Move the existing immutable raster. The writer emits the
                 // chunks and commit in FIFO order with other tab messages.
@@ -2160,6 +2183,41 @@ mod tests {
     fn granted(len: usize) -> SharedBuffer {
         let browser = SharedBuffer::create_for_peer(len).unwrap();
         SharedBuffer::map_readwrite(browser.fd().try_clone_to_owned().unwrap(), len).unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn discarded_shared_frames_return_their_slot_and_exact_fits_wait_for_release() {
+        let (tx, rx) = channel();
+        let out = Out(tx);
+        let pool = Mutex::new(Pool::default());
+        lock(&pool).add(7, granted(16));
+        let reserve = || {
+            let (id, len) = lock(&pool).put(&[1, 2, 3, 4]).expect("slot must be available");
+            assert_eq!((id, len), (7, 16));
+            let mut w = Writer::new();
+            super::super::protocol::write_frame_message(&mut w, 2, 3, id, len as u64, |w| w.bytes(&[9, 8, 7]));
+            (id, w.buf)
+        };
+        // Use the entire encoded message as the boundary, including the
+        // envelope and its length field. No large raster is needed.
+        let (id, payload) = reserve();
+        let limit = payload.len();
+        assert_eq!(limit, 4 + 8 + 8 + 4 + 8 + 8 + 3);
+        queue_shared_frame(&out, &pool, id, payload, limit - 1);
+        assert!(rx.try_recv().is_err());
+        let (id, payload) = reserve();
+        queue_shared_frame(&out, &pool, id, payload, limit);
+        let Outbound::Control(sent) = rx.try_recv().unwrap();
+        let decoded = from_bytes::<ToBrowser>(&sent).unwrap();
+        assert!(matches!(decoded, ToBrowser::Frame { tab: 2, epoch: 3, buffer: 7, buffer_len: 16, meta } if meta == [9, 8, 7]));
+        assert!(lock(&pool).put(&[0; 4]).is_none());
+        lock(&pool).release(id);
+
+        drop(rx);
+        let (id, payload) = reserve();
+        queue_shared_frame(&out, &pool, id, payload, limit);
+        assert_eq!(lock(&pool).trim(128), vec![7]);
     }
 
     #[test]

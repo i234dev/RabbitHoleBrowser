@@ -20,8 +20,8 @@
 //!   pixels may travel out of band ([`encode_frame`] / [`decode_frame`]).
 //!   The video plane of a frame follows the frame in the same message
 //!   ([`VideoInfo`]); the pictures themselves go through shared memory.
-//! - `Length::Math` (an index into a per-process table) in a sticky inset
-//!   is sent as `auto`.
+//! - A sticky inset backed by a process-local math expression is resolved
+//!   against the layer's viewport before crossing the channel.
 
 use std::sync::Arc;
 
@@ -700,7 +700,23 @@ impl Encode for LayerMotion {
         match self {
             LayerMotion::Fixed => w.tag(0),
             LayerMotion::Scroll => w.tag(1),
-            LayerMotion::Sticky { patch, viewport, at } => { w.tag(2); patch.encode(w); viewport.encode(w); at.encode(w); }
+            LayerMotion::Sticky { patch, viewport, at } => {
+                // The math table belongs to the renderer. Resolve only these
+                // insets, with the same axis bases as sticky_offset_for.
+                let mut patch = *patch;
+                let resolve = |value: Length, base: f32| match value {
+                    Length::Math(_) => value.resolve(base).filter(|v| v.is_finite()).map_or(Length::Auto, Length::Px),
+                    other => other,
+                };
+                patch.inset.top = resolve(patch.inset.top, viewport.1);
+                patch.inset.bottom = resolve(patch.inset.bottom, viewport.1);
+                patch.inset.left = resolve(patch.inset.left, viewport.0);
+                patch.inset.right = resolve(patch.inset.right, viewport.0);
+                w.tag(2);
+                patch.encode(w);
+                viewport.encode(w);
+                at.encode(w);
+            }
         }
     }
 }
@@ -1626,6 +1642,32 @@ mod tests {
         let mut w = Writer::new();
         encode_frame(&f, &mut w, true);
         frames_equal(&f, &decode_frame(&mut Reader::new(&w.buf), None).unwrap());
+    }
+
+    #[test]
+    fn sticky_math_insets_keep_their_viewport_positions_across_ipc() {
+        use rabbithole_engine::style::{intern_math, MathNode};
+        // clamp(0px, 5%, 50px) resolves to 35px vertically and 50px horizontally.
+        let inset = Length::Math(intern_math(MathNode::Clamp(Box::new([
+            MathNode::Leaf(0.0, 0.0), MathNode::Leaf(0.0, 5.0), MathNode::Leaf(50.0, 0.0),
+        ]))));
+        let rect = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let patch = StickyPatch {
+            item: 0, scope: 0, margin_rect: rect, border_rect: rect, bounds: rect,
+            cb: Rect::new(0.0, 0.0, 4000.0, 4000.0), port: None,
+            inset: Edges { top: inset, right: inset, bottom: inset, left: inset },
+        };
+        let source = layer(LayerMotion::Sticky { patch, viewport: (1200.0, 700.0), at: (0.0, 0.0) });
+        let received = from_bytes::<PageLayer>(&to_bytes(&source)).unwrap();
+        let LayerMotion::Sticky { patch, .. } = received.motion else { panic!("missing sticky layer") };
+        assert_eq!((patch.inset.top, patch.inset.bottom), (Length::Px(35.0), Length::Px(35.0)));
+        assert_eq!((patch.inset.left, patch.inset.right), (Length::Px(50.0), Length::Px(50.0)));
+        let area = Rect::new(0.0, 78.0, 1200.0, 700.0);
+        for scroll in [(0.0f32, 0.0f32), (12.0, 240.0), (0.0, 192.0)] {
+            let at = |layer: &PageLayer| layer.position(area, (-scroll.0, area.y - scroll.1), (0.0, area.y), scroll, 1.0);
+            assert_eq!(at(&received), at(&source));
+            assert_eq!(at(&received), (0.0, 78.0));
+        }
     }
 
     #[test]
