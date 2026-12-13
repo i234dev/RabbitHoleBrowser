@@ -1,0 +1,35 @@
+# Replace __PORT__ with a local HTTP server port. GET / must return 200 text/html with <title>storage-probe</title>.
+# Run ui-session in site process mode. Require zero crashes and three distinct PIDs from the tabs output.
+# Cache.put stores a synthetic response. The matching checks use Cache Storage without fetching the key from the server.
+# The read before the swap is the positive control. The last assertion requires retention across renderers.
+open http://127.0.0.1:__PORT__/
+wait-load 20
+expect-tabs 1
+expect-process-key http://127.0.0.1
+expect-eval location.origin http://127.0.0.1:__PORT__
+expect-eval document.title storage-probe
+expect-eval typeof caches object
+expect-eval (function(){window.__rhCache='pending';caches.open('rh-storage-swap').then(function(cache){return cache.put(location.origin+'/rh-storage-cache-entry',new Response('rh-cache-swap-v1',{status:203}));}).then(function(){window.__rhCache='stored';},function(error){window.__rhCache='write-error:'+error.name;});return 'started';})() started
+wait 3
+expect-eval window.__rhCache stored
+expect-eval (function(){window.__rhCache='pending';caches.match(location.origin+'/rh-storage-cache-entry',{cacheName:'rh-storage-swap'}).then(function(response){if(!response)return 'missing';var status=response.status;return response.text().then(function(body){return String(status)+':'+body;});}).then(function(value){window.__rhCache=value;},function(error){window.__rhCache='read-error:'+error.name;});return 'started';})() started
+wait 3
+expect-eval window.__rhCache 203:rh-cache-swap-v1
+tabs
+open about:home
+wait-load 20
+expect-url about:home
+expect-process-key internal:
+expect-tabs 1
+tabs
+open http://127.0.0.1:__PORT__/
+wait-load 20
+expect-tabs 1
+expect-process-key http://127.0.0.1
+expect-eval location.origin http://127.0.0.1:__PORT__
+expect-eval document.title storage-probe
+expect-eval typeof window.__rhCache undefined
+tabs
+expect-eval (function(){window.__rhCache='pending';caches.match(location.origin+'/rh-storage-cache-entry',{cacheName:'rh-storage-swap'}).then(function(response){if(!response)return 'missing';var status=response.status;return response.text().then(function(body){return String(status)+':'+body;});}).then(function(value){window.__rhCache=value;},function(error){window.__rhCache='read-error:'+error.name;});return 'started';})() started
+wait 3
+expect-eval window.__rhCache 203:rh-cache-swap-v1

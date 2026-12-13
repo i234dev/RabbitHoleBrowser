@@ -819,7 +819,8 @@ fn storage_estimate(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value>
     });
     let (cache_usage, cache_quota) = workers.map_or((0, 0), |registry| {
         let cache = registry.cache_storage();
-        (cache.usage(&url).origin_bytes, cache.quota(&url))
+        let (usage, quota) = cache.estimate(&origin);
+        (usage.origin_bytes, quota)
     });
     let details = object(realm, &[
         ("localStorage", Value::Number(local_usage as f64)),
@@ -836,8 +837,14 @@ fn cache_operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Valu
     let key = arg_str(realm, args, 2)?;
     let (store, origin) = cache_for(realm)?;
     match op.as_str() {
-        "names" => Ok(realm.new_array_value(store.names(&origin).iter().map(|name| Value::str(name)).collect())),
-        "find" => Ok(store.find(&origin, &key).map(|id| Value::Number(id as f64)).unwrap_or(Value::Undefined)),
+        "names" => {
+            let names = store.names(&origin).map_err(|error| cache_write_error(realm, error))?;
+            Ok(realm.new_array_value(names.iter().map(|name| Value::str(name)).collect()))
+        }
+        "find" => {
+            let found = store.find(&origin, &key).map_err(|error| cache_write_error(realm, error))?;
+            Ok(found.map(|id| Value::Number(id as f64)).unwrap_or(Value::Undefined))
+        }
         "open" => store.open_cache(origin, key).map(|id| Value::Number(id as f64)).map_err(|error| cache_write_error(realm, error)),
         "delete" => store.delete_cache(&origin, &key).map(Value::Bool).map_err(|error| cache_write_error(realm, error)),
         _ => Err(realm.throw_type_error("Unknown cache operation")),

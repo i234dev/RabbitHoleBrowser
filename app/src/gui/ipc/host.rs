@@ -361,6 +361,7 @@ struct Process {
     /// The App's `localStorage` area and the broker over it and IndexedDB.
     local: Arc<Mutex<LocalStorage>>,
     storage: FileStorageBroker,
+    cache_storage: rabbithole_engine::script::CacheStorage,
     flush_pending: AtomicBool,
     /// Requests and WebSockets in flight, by the renderer's id.
     streams: Mutex<HashMap<u64, Arc<NetStream>>>,
@@ -862,6 +863,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         net: Mutex::new(net_settings(config)),
         local: config.local_storage.clone(),
         storage: FileStorageBroker::shared(config.local_storage.clone(), config.indexed_db.clone()),
+        cache_storage: config.cache_storage.clone(),
         flush_pending: AtomicBool::new(false),
         streams: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
@@ -1931,6 +1933,22 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
             }
             RpcReply::None
         }
+        RpcCall::Cache { origin, call } => {
+            use rabbithole_engine::script::CacheReply;
+            if !policy::allow_storage_origin(&origin, &scope) {
+                process.refuse("cache storage", "an origin of another site");
+                return RpcReply::Cache(CacheReply::Denied);
+            }
+            if !super::protocol::cache_call_fits(&origin, &call) {
+                return RpcReply::Cache(CacheReply::Quota);
+            }
+            let reply = process.cache_storage.serve(&origin, call);
+            if super::protocol::cache_reply_fits(&reply) {
+                RpcReply::Cache(reply)
+            } else {
+                RpcReply::Cache(CacheReply::Quota)
+            }
+        }
         RpcCall::LocalLoad { origin } => {
             if !policy::allow_storage_origin(&origin, &scope) {
                 process.refuse("storage", "an origin of another site");
@@ -2773,6 +2791,7 @@ pub(crate) mod tests {
             net: Mutex::new(net_settings(cfg)),
             local: cfg.local_storage.clone(),
             storage: FileStorageBroker::shared(cfg.local_storage.clone(), cfg.indexed_db.clone()),
+            cache_storage: cfg.cache_storage.clone(),
             flush_pending: AtomicBool::new(false),
             streams: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
@@ -2972,6 +2991,31 @@ pub(crate) mod tests {
         assert_eq!(text(raw.call(4, RpcCall::CookieRequestHeader { url: own.clone(), ctx: ctx.clone() })), None);
         raw.notify(RpcCall::CookieStoreResponse { url: own.clone(), ctx, values: vec!["sneaky=1".into()] });
         assert!(!text(raw.call(5, RpcCall::CookieScript { url: own })).unwrap().contains("sneaky"));
+    }
+
+    #[test]
+    fn cache_storage_checks_process_scope_and_survives_a_renderer_swap() {
+        use rabbithole_engine::script::{CacheCall, CacheReply};
+        let (cfg, _jar) = cfg_with_jar();
+        let own = "http://127.0.0.1:8080";
+        let foreign = "http://localhost:8080";
+        let open = |origin: &str| RpcCall::Cache { origin: origin.into(), call: CacheCall::Open("test".into()) };
+        let find = |origin: &str| RpcCall::Cache { origin: origin.into(), call: CacheCall::Find("test".into()) };
+        {
+            let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+            let raw = Raw::new(end);
+            assert!(matches!(raw.call(1, open(own)), RpcReply::Cache(CacheReply::Id(Some(_)))));
+            assert!(matches!(raw.call(2, open(foreign)), RpcReply::Cache(CacheReply::Denied)));
+            assert!(matches!(raw.call(3, find("null")), RpcReply::Cache(CacheReply::Denied)));
+        }
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        assert!(matches!(raw.call(1, find(own)), RpcReply::Cache(CacheReply::Id(Some(_)))));
+        assert!(matches!(raw.call(2, find("http://127.0.0.1:8081")), RpcReply::Cache(CacheReply::Id(None))));
+        let (_other, end) = rig(&["http://localhost"], true, &cfg);
+        let other = Raw::new(end);
+        assert!(matches!(other.call(1, find(own)), RpcReply::Cache(CacheReply::Denied)));
+        assert!(matches!(other.call(2, find(foreign)), RpcReply::Cache(CacheReply::Id(None))));
     }
 
     #[test]

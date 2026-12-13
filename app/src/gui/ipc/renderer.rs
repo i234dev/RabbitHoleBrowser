@@ -430,6 +430,19 @@ fn use_browser(fetcher: &mut rabbithole_engine::net::Fetcher, net: &Arc<Net>, rp
 /// with the calls that follow.
 struct RemoteStorageBroker(Arc<Rpc>);
 
+impl rabbithole_engine::script::CacheBroker for RemoteStorageBroker {
+    fn call(&self, origin: &str, call: rabbithole_engine::script::CacheCall) -> rabbithole_engine::script::CacheReply {
+        use rabbithole_engine::script::CacheReply;
+        if !super::protocol::cache_call_fits(origin, &call) {
+            return CacheReply::Quota;
+        }
+        match self.0.call(0, 0, RpcCall::Cache { origin: origin.to_string(), call }) {
+            RpcReply::Cache(reply) => reply,
+            _ => CacheReply::Denied,
+        }
+    }
+}
+
 impl StorageBroker for RemoteStorageBroker {
     fn local_load(&self, origin: &str) -> Vec<(String, String)> {
         match self.0.call(0, 0, RpcCall::LocalLoad { origin: origin.to_string() }) {
@@ -1506,12 +1519,12 @@ impl Proc {
         // Network, cookies, the HTTP cache and the blocker are the browser's.
         use_browser(&mut loader.fetcher, &self.net, &self.rpc);
         // localStorage and IndexedDB data are the browser's, per origin.
-        let storage: Arc<dyn StorageBroker> = Arc::new(RemoteStorageBroker(self.rpc.clone()));
+        let storage = Arc::new(RemoteStorageBroker(self.rpc.clone()));
         let base = Base {
             loader,
             local_storage: Arc::new(Mutex::new(LocalStorage::with_broker(storage.clone()))),
-            indexed_db: IndexedDbRegistry::with_broker(storage),
-            cache_storage: Default::default(),
+            indexed_db: IndexedDbRegistry::with_broker(storage.clone()),
+            cache_storage: rabbithole_engine::script::CacheStorage::with_broker(storage),
             next_download_id: Arc::new(AtomicU64::new(1)),
         };
         let _ = self.base.set(base);

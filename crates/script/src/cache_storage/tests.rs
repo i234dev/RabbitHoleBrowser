@@ -61,16 +61,16 @@ fn cache_storage_reopens_named_records_in_order_and_keeps_detached_records_in_se
     put(&store, c, SECOND, entry("other", b"second origin"));
     assert!(store.delete_cache(FIRST, "detached").unwrap());
     assert_eq!(keys(&store, detached, FIRST), ["gone"]);
-    assert_eq!(store.names(FIRST), ["first", "last"]);
+    assert_eq!(store.names(FIRST).unwrap(), ["first", "last"]);
     assert_eq!(keys(&store, a, FIRST), ["one", "two"]);
     assert!(store.query(c, FIRST, "", false, true).is_err());
     assert_ne!(a, b);
     drop(store);
 
     let reopened = CacheStorage::open(path).unwrap();
-    assert_eq!(reopened.names(FIRST), ["first", "last"]);
-    assert_eq!(reopened.names(SECOND), ["first"]);
-    let first = reopened.find(FIRST, "first").unwrap();
+    assert_eq!(reopened.names(FIRST).unwrap(), ["first", "last"]);
+    assert_eq!(reopened.names(SECOND).unwrap(), ["first"]);
+    let first = reopened.find(FIRST, "first").unwrap().unwrap();
     let (_, rows) = reopened.query(first, FIRST, "", false, true).unwrap();
     assert_eq!((rows[0].key.as_str(), rows[1].key.as_str()), ("one", "two"));
     assert_eq!(rows[0].body.as_deref(), Some(&[0, 255, 128][..]));
@@ -102,7 +102,7 @@ fn cache_storage_shares_threads_and_rejects_stale_removals() {
     drop(store);
 
     let reopened = CacheStorage::open(path).unwrap();
-    let id = reopened.find(FIRST, "shared").unwrap();
+    let id = reopened.find(FIRST, "shared").unwrap().unwrap();
     assert_eq!(keys(&reopened, id, FIRST).len(), 17);
     let (_, rows) = reopened.query(id, FIRST, &format!("{FIRST}/stable"), false, true).unwrap();
     assert_eq!(rows[0].body.as_deref(), Some(&b"current"[..]));
@@ -142,6 +142,7 @@ fn cache_storage_write_failure_rolls_back_and_corruption_does_not_reset_data() {
     fs::rename(&path, &saved).unwrap();
     fs::create_dir(&path).unwrap();
     assert!(matches!(store.replace(id, FIRST, revision, &[], vec![entry("late", b"fail")]), Err(WriteError::Storage(_))));
+    assert!(matches!(renderer(&store).replace(id, FIRST, revision, &[], vec![broker_entry()]), Err(WriteError::Storage(_))));
     assert!(keys(&store, id, FIRST).is_empty());
     fs::remove_dir(&path).unwrap();
     fs::rename(saved, &path).unwrap();
@@ -187,4 +188,121 @@ fn cache_storage_is_shared_by_hosts_with_distinct_service_worker_registries() {
     assert_eq!(run(&mut first, &mut first_host, "var old; caches.open('assets').then(c=>{old=c;return caches.delete('assets')}).then(console.log);"), ["true"]);
     assert_eq!(run(&mut second, &mut second_host, "caches.has('assets').then(console.log);"), ["false"]);
     assert_eq!(run(&mut first, &mut first_host, "old.match('key').then(r=>console.log(r.status));"), ["203"]);
+}
+
+struct Browser(CacheStorage);
+
+impl CacheBroker for Browser {
+    fn call(&self, origin: &str, call: CacheCall) -> CacheReply {
+        self.0.serve(origin, call)
+    }
+}
+
+fn renderer(profile: &CacheStorage) -> CacheStorage {
+    CacheStorage::with_broker(Arc::new(Browser(profile.clone())))
+}
+
+fn broker_entry() -> CacheEntry {
+    let url = "https://cdn.example/asset?v=2".to_string();
+    let key = format!(r#"{{"url":"{url}","headers":[["accept","text/plain"]]}}"#);
+    let response = r#"{"status":203,"statusText":"Stored","headers":[["vary","Accept"]],"url":"","type":"default","redirected":false}"#;
+    let meta = format!(r#"{{"request":{key},"response":{response}}}"#);
+    CacheEntry { key, url, meta, body: Arc::from([0, 128, 255]) }
+}
+
+#[test]
+fn cache_storage_broker_shares_revisions_and_reopens_the_profile() {
+    let scratch = Scratch::new();
+    let profile = CacheStorage::open(scratch.path()).unwrap();
+    let a = renderer(&profile);
+    let b = renderer(&profile);
+    let id = a.open_cache(FIRST.into(), "assets".into()).unwrap();
+    let entry = broker_entry();
+    assert!(a.replace(id, FIRST, 0, &[], vec![entry.clone()]).unwrap());
+    assert_eq!(b.find(FIRST, "assets").unwrap(), Some(id));
+    let (revision, rows) = b.query(id, FIRST, "https://cdn.example/asset?v=1", true, false).unwrap();
+    assert_eq!(rows, [CacheRow { key: entry.key.clone(), meta: entry.meta.clone(), body: None }]);
+    assert!(b.query(id, FIRST, "https://cdn.example/asset?v=1", false, true).unwrap().1.is_empty());
+    assert!(!b.replace(id, FIRST, 0, &[entry.key.clone()], Vec::new()).unwrap());
+    assert_eq!(a.query(id, FIRST, "", false, true).unwrap().0, revision);
+    let url = Url::parse_absolute(FIRST).unwrap();
+    assert_eq!(a.usage(&url).origin_bytes, profile.usage(&url).origin_bytes);
+    assert_eq!(a.quota(&url), profile.quota(&url));
+    assert_eq!(a.path(), None);
+    assert!(a.origins().is_empty());
+    assert!(a.clear_origin(&url).is_err());
+    assert!(a.clear().is_err());
+    assert!(a.set_limits(CacheStorageLimits::default()).is_err());
+    assert_eq!(a.serve(FIRST, CacheCall::Names), CacheReply::Denied);
+    drop((a, b, profile));
+
+    let reopened = CacheStorage::open(scratch.path()).unwrap();
+    let c = renderer(&reopened);
+    let id = c.find(FIRST, "assets").unwrap().unwrap();
+    assert!(c.delete_cache(FIRST, "assets").unwrap());
+    assert!(c.names(FIRST).unwrap().is_empty());
+    assert_ne!(c.open_cache(FIRST.into(), "assets".into()).unwrap(), id);
+    let (_, rows) = c.query(id, FIRST, &entry.url, false, true).unwrap();
+    assert_eq!(rows, [CacheRow { key: entry.key, meta: entry.meta, body: Some(entry.body) }]);
+}
+
+#[test]
+fn cache_storage_broker_rejects_bad_batches_without_changing_the_snapshot() {
+    let scratch = Scratch::new();
+    let profile = CacheStorage::open(scratch.path()).unwrap();
+    for origin in ["null", "http://insecure.example", "https://first.example/path", "https://first.example:443", "https://user@first.example"] {
+        assert_eq!(profile.serve(origin, CacheCall::Open("test".into())), CacheReply::Denied, "{origin}");
+    }
+    assert!(profile.origins().is_empty());
+    profile.set_limits(CacheStorageLimits { max_total_bytes: 4096, max_origin_bytes: 2048, max_entries: 4, max_caches: 2 }).unwrap();
+    let a = renderer(&profile);
+    let id = a.open_cache(FIRST.into(), "assets".into()).unwrap();
+    let good = broker_entry();
+    assert!(a.replace(id, FIRST, 0, &[], vec![good.clone()]).unwrap());
+    let saved = fs::read(scratch.path()).unwrap();
+    assert!(a.find(SECOND, "assets").unwrap().is_none());
+    assert!(a.query(id, SECOND, "", false, true).is_err());
+    assert!(a.replace(id, SECOND, 1, &[good.key.clone()], Vec::new()).is_err());
+    let commit = |puts| profile.serve(FIRST, CacheCall::Replace { id, revision: 1, removals: vec![good.key.clone()], puts });
+    assert_eq!(commit(vec![good.clone(), good.clone()]), CacheReply::Denied);
+    for bad in [
+        CacheEntry { key: "unrelated".into(), ..good.clone() },
+        CacheEntry { url: "file:///local".into(), ..good.clone() },
+        CacheEntry { meta: "{}".into(), ..good.clone() },
+        CacheEntry { meta: good.meta.replace("203", "206"), ..good.clone() },
+        CacheEntry { meta: good.meta.replace("Accept", "*"), ..good.clone() },
+        CacheEntry { meta: good.meta.replace("Stored", r"bad\r\nvalue"), ..good.clone() },
+    ] {
+        assert_eq!(commit(vec![bad]), CacheReply::Denied);
+    }
+    assert_eq!(commit(vec![CacheEntry { meta: "x".repeat(1024 * 1024 + 1), ..good.clone() }]), CacheReply::Quota);
+    let huge = CacheEntry { body: vec![0; 4096].into(), ..good.clone() };
+    assert!(matches!(a.replace(id, FIRST, 1, &[], vec![huge]), Err(WriteError::Quota)));
+    assert_eq!(a.query(id, FIRST, "", false, false).unwrap().0, 1);
+    assert_eq!(fs::read(scratch.path()).unwrap(), saved);
+}
+
+#[test]
+fn cache_storage_broker_accepts_the_js_cache_encoding_after_a_renderer_change() {
+    use crate::tests::{run, MockEnv};
+    use crate::{ScriptHost, ServiceWorkerRegistry};
+
+    let profile = CacheStorage::default();
+    let execute = |script: &str| {
+        let registry = ServiceWorkerRegistry::default();
+        registry.configure_cache_storage(renderer(&profile)).unwrap();
+        let mut env = MockEnv::new("<body></body>");
+        env.service_worker_registry = Some(registry);
+        let mut host = ScriptHost::new(&mut env);
+        run(&mut env, &mut host, script)
+    };
+    assert_eq!(execute(r#"
+        caches.open('assets').then(c=>c.put('key#fragment',
+            new Response(new Uint8Array([0,255]), {status:203, headers:{'x-cache':'stored'}})))
+          .then(()=>console.log('stored'));
+    "#), ["stored"]);
+    assert_eq!(execute(r#"
+        caches.match('key').then(async r=>console.log(r.status,r.headers.get('x-cache'),
+            Array.from(new Uint8Array(await r.arrayBuffer())).join(',')));
+    "#), ["203 stored 0,255"]);
 }

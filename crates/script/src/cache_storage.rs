@@ -7,7 +7,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+mod broker;
 mod disk;
+
+pub use broker::{CacheBroker, CacheCall, CacheReply};
 
 /// Cache Storage data budgets. Encoded UTF-8 keys, records, names and origin
 /// strings are charged. Entry and cache counts also bound container overhead.
@@ -36,8 +39,20 @@ pub struct CacheStorageUsage {
 
 /// A profile's Cache Storage data. Clones share data across threads and realms.
 /// The default handle is memory-only.
-#[derive(Clone, Default)]
-pub struct CacheStorage(Arc<Mutex<Store>>);
+#[derive(Clone)]
+pub struct CacheStorage(Backend);
+
+#[derive(Clone)]
+enum Backend {
+    Local(Arc<Mutex<Store>>),
+    Remote(Arc<dyn CacheBroker>),
+}
+
+impl Default for CacheStorage {
+    fn default() -> Self {
+        Self(Backend::Local(Arc::default()))
+    }
+}
 
 impl std::fmt::Debug for CacheStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -66,8 +81,8 @@ struct Data {
 }
 
 /// A cached request/response pair. The metadata is JSON from the Cache API.
-#[derive(Clone)]
-pub(crate) struct CacheEntry {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheEntry {
     pub key: String,
     pub url: String,
     pub meta: String,
@@ -138,7 +153,14 @@ pub(crate) enum WriteError {
     Storage(io::Error),
 }
 
-pub(crate) struct CacheRow {
+impl From<io::Error> for WriteError {
+    fn from(error: io::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheRow {
     pub key: String,
     pub meta: String,
     pub body: Option<Arc<[u8]>>,
@@ -307,7 +329,7 @@ impl CacheStorage {
         let mut open = OPEN.get_or_init(Mutex::default).lock().unwrap();
         open.retain(|_, store| store.strong_count() != 0);
         if let Some(shared) = open.get(&path).and_then(Weak::upgrade) {
-            return Ok(Self(shared));
+            return Ok(Self(Backend::Local(shared)));
         }
         let mut lock_name = path.file_name().expect("canonical file path").to_os_string();
         lock_name.push(".lock");
@@ -316,16 +338,24 @@ impl CacheStorage {
         let data = disk::read(&path)?;
         let shared = Arc::new(Mutex::new(Store { data, destination: Some(Destination { path: path.clone(), _lock: lock }) }));
         open.insert(path, Arc::downgrade(&shared));
-        Ok(Self(shared))
+        Ok(Self(Backend::Local(shared)))
+    }
+
+    /// A renderer cannot open or administer the browser's profile.
+    fn local(&self) -> io::Result<std::sync::MutexGuard<'_, Store>> {
+        match &self.0 {
+            Backend::Local(store) => Ok(store.lock().unwrap()),
+            Backend::Remote(_) => Err(io::ErrorKind::PermissionDenied.into()),
+        }
     }
 
     pub fn path(&self) -> Option<PathBuf> {
-        self.0.lock().unwrap().destination.as_ref().map(|destination| destination.path.clone())
+        self.local().ok()?.destination.as_ref().map(|destination| destination.path.clone())
     }
 
     /// Clear named and detached records and invalidate old cache identities.
     pub fn clear(&self) -> io::Result<()> {
-        let mut store = self.0.lock().unwrap();
+        let mut store = self.local()?;
         let empty = Data { limits: store.data.limits, next_id: store.data.next_id, ..Data::default() };
         if let Some(destination) = &store.destination {
             disk::write(&destination.path, &empty)?;
@@ -336,7 +366,7 @@ impl CacheStorage {
 
     /// Configure budgets without deleting existing data.
     pub fn set_limits(&self, limits: CacheStorageLimits) -> Result<(), String> {
-        let mut store = self.0.lock().unwrap();
+        let mut store = self.local().map_err(|error| error.to_string())?;
         let usage = store.data.usage(None).ok_or("Cache Storage usage overflow")?;
         if !usage.fits(limits) {
             return Err("Cache Storage limits are below current usage".into());
@@ -347,23 +377,36 @@ impl CacheStorage {
         })
     }
 
-    pub fn usage(&self, origin: &Url) -> CacheStorageUsage {
-        let store = self.0.lock().unwrap();
+    /// Renderer estimates contain only the requesting origin's usage and quota.
+    /// Global counts and usage are only available on the profile handle.
+    pub(crate) fn estimate(&self, origin: &str) -> (CacheStorageUsage, usize) {
+        if let Backend::Remote(broker) = &self.0 {
+            if let CacheReply::Estimate { usage, quota } = broker.call(origin, CacheCall::Estimate) {
+                if let (Ok(origin_bytes), Ok(quota)) = (usize::try_from(usage), usize::try_from(quota)) {
+                    return (CacheStorageUsage { origin_bytes, ..Default::default() }, quota);
+                }
+            }
+            return (CacheStorageUsage::default(), 0);
+        }
+        let store = self.local().expect("local Cache Storage");
         let usage = store.data.usage(None).expect("validated Cache Storage usage");
-        CacheStorageUsage { total_bytes: usage.bytes, origin_bytes: usage.origins.get(&origin.origin()).copied().unwrap_or(0), entries: usage.entries, caches: usage.caches }
+        let own = usage.origins.get(origin).copied().unwrap_or(0);
+        let limits = store.data.limits;
+        let quota = limits.max_origin_bytes.min(limits.max_total_bytes.saturating_sub(usage.bytes - own));
+        (CacheStorageUsage { total_bytes: usage.bytes, origin_bytes: own, entries: usage.entries, caches: usage.caches }, quota)
+    }
+
+    pub fn usage(&self, origin: &Url) -> CacheStorageUsage {
+        self.estimate(&origin.origin()).0
     }
 
     /// Origin capacity after charging usage by all other origins.
     pub fn quota(&self, origin: &Url) -> usize {
-        let store = self.0.lock().unwrap();
-        let usage = store.data.usage(None).expect("validated Cache Storage usage");
-        let own = usage.origins.get(&origin.origin()).copied().unwrap_or(0);
-        let limits = store.data.limits;
-        limits.max_origin_bytes.min(limits.max_total_bytes.saturating_sub(usage.bytes - own))
+        self.estimate(&origin.origin()).1
     }
 
     pub fn origins(&self) -> Vec<String> {
-        let store = self.0.lock().unwrap();
+        let Ok(store) = self.local() else { return Vec::new() };
         store.data.caches.values().map(|cache| cache.origin.clone()).collect::<BTreeSet<_>>().into_iter().collect()
     }
 
@@ -373,7 +416,7 @@ impl CacheStorage {
 
     /// Clear the specified serialized origins in one transaction.
     pub fn clear_origins(&self, origins: &[String]) -> io::Result<()> {
-        let mut store = self.0.lock().unwrap();
+        let mut store = self.local()?;
         let origins: BTreeSet<&str> = origins.iter().map(String::as_str).collect();
         if !store.data.caches.values().any(|cache| origins.contains(cache.origin.as_str())) {
             return Ok(());
@@ -389,24 +432,46 @@ impl CacheStorage {
     }
 
     pub(crate) fn same_store(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (&self.0, &other.0) {
+            (Backend::Local(a), Backend::Local(b)) => Arc::ptr_eq(a, b),
+            (Backend::Remote(a), Backend::Remote(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     pub(crate) fn has_cache_ids(&self) -> bool {
-        self.0.lock().unwrap().data.next_id != 0
+        self.local().map_or(true, |store| store.data.next_id != 0)
     }
 
-    pub(crate) fn names(&self, origin: &str) -> Vec<String> {
-        let store = self.0.lock().unwrap();
-        store.data.names.get(origin).map(|names| names.iter().map(|(name, _)| name.clone()).collect()).unwrap_or_default()
+    pub(crate) fn names(&self, origin: &str) -> Result<Vec<String>, WriteError> {
+        if let Backend::Remote(broker) = &self.0 {
+            return match broker.call(origin, CacheCall::Names) {
+                CacheReply::Names(names) => Ok(names),
+                error => Err(error.into_error()),
+            };
+        }
+        let store = self.local()?;
+        Ok(store.data.names.get(origin).map(|names| names.iter().map(|(name, _)| name.clone()).collect()).unwrap_or_default())
     }
 
-    pub(crate) fn find(&self, origin: &str, name: &str) -> Option<u64> {
-        self.0.lock().unwrap().data.find(origin, name)
+    pub(crate) fn find(&self, origin: &str, name: &str) -> Result<Option<u64>, WriteError> {
+        if let Backend::Remote(broker) = &self.0 {
+            return match broker.call(origin, CacheCall::Find(name.into())) {
+                CacheReply::Id(id) => Ok(id),
+                error => Err(error.into_error()),
+            };
+        }
+        Ok(self.local()?.data.find(origin, name))
     }
 
     pub(crate) fn open_cache(&self, origin: String, name: String) -> Result<u64, WriteError> {
-        let mut store = self.0.lock().unwrap();
+        if let Backend::Remote(broker) = &self.0 {
+            return match broker.call(&origin, CacheCall::Open(name)) {
+                CacheReply::Id(Some(id)) => Ok(id),
+                error => Err(error.into_error()),
+            };
+        }
+        let mut store = self.local()?;
         if let Some(id) = store.data.find(&origin, &name) {
             return Ok(id);
         }
@@ -414,7 +479,13 @@ impl CacheStorage {
     }
 
     pub(crate) fn delete_cache(&self, origin: &str, name: &str) -> Result<bool, WriteError> {
-        let mut store = self.0.lock().unwrap();
+        if let Backend::Remote(broker) = &self.0 {
+            return match broker.call(origin, CacheCall::Delete(name.into())) {
+                CacheReply::Bool(deleted) => Ok(deleted),
+                error => Err(error.into_error()),
+            };
+        }
+        let mut store = self.local()?;
         if store.data.find(origin, name).is_none() {
             return Ok(false);
         }
@@ -422,7 +493,13 @@ impl CacheStorage {
     }
 
     pub(crate) fn query(&self, id: u64, origin: &str, url: &str, ignore_search: bool, bodies: bool) -> Result<(u64, Vec<CacheRow>), WriteError> {
-        let store = self.0.lock().unwrap();
+        if let Backend::Remote(broker) = &self.0 {
+            return match broker.call(origin, CacheCall::Query { id, url: url.into(), ignore_search, bodies }) {
+                CacheReply::Rows { revision, rows } => Ok((revision, rows)),
+                error => Err(error.into_error()),
+            };
+        }
+        let store = self.local()?;
         let cache = store.data.cache(id, origin)?;
         let row = |entry: &CacheEntry| CacheRow {
             key: entry.key.clone(), meta: entry.meta.clone(), body: bodies.then(|| entry.body.clone()),
@@ -441,7 +518,13 @@ impl CacheStorage {
     /// Check the revision read by the caller so matching Vary records and then
     /// removing them is atomic even when another renderer changes the cache.
     pub(crate) fn replace(&self, id: u64, origin: &str, revision: u64, removals: &[String], puts: Vec<CacheEntry>) -> Result<bool, WriteError> {
-        let mut store = self.0.lock().unwrap();
+        if let Backend::Remote(broker) = &self.0 {
+            return match broker.call(origin, CacheCall::Replace { id, revision, removals: removals.to_vec(), puts }) {
+                CacheReply::Bool(committed) => Ok(committed),
+                error => Err(error.into_error()),
+            };
+        }
+        let mut store = self.local()?;
         let cache = store.data.cache(id, origin)?;
         if cache.revision != revision {
             return Ok(false);

@@ -1,0 +1,31 @@
+# Replace __PORT__ with a local HTTP server port. GET / must return 200 text/html with <title>storage-probe</title>.
+# Run ui-session in site process mode. Require zero crashes and three distinct PIDs from the tabs output.
+# Wait for the write transaction to commit before leaving the origin. Read without recreating a missing database.
+open http://127.0.0.1:__PORT__/
+wait-load 20
+expect-tabs 1
+expect-process-key http://127.0.0.1
+expect-eval location.origin http://127.0.0.1:__PORT__
+expect-eval document.title storage-probe
+expect-eval typeof indexedDB object
+expect-eval (function(){window.__rhIdb='pending';var open=indexedDB.open('rh-storage-swap',1);open.onupgradeneeded=function(){open.result.createObjectStore('records');};open.onblocked=function(){window.__rhIdb='write-blocked';};open.onerror=function(){window.__rhIdb='open-error:'+open.error.name;};open.onsuccess=function(){var db=open.result;var tx=db.transaction('records','readwrite');tx.oncomplete=function(){db.close();window.__rhIdb='committed';};tx.onabort=function(){db.close();window.__rhIdb='write-abort:'+(tx.error?tx.error.name:'unknown');};tx.objectStore('records').put('rh-idb-swap-v1','entry');};return 'started';})() started
+wait 3
+expect-eval window.__rhIdb committed
+tabs
+open about:home
+wait-load 20
+expect-url about:home
+expect-process-key internal:
+expect-tabs 1
+tabs
+open http://127.0.0.1:__PORT__/
+wait-load 20
+expect-tabs 1
+expect-process-key http://127.0.0.1
+expect-eval location.origin http://127.0.0.1:__PORT__
+expect-eval document.title storage-probe
+expect-eval typeof window.__rhIdb undefined
+tabs
+expect-eval (function(){window.__rhIdb='pending';var open=indexedDB.open('rh-storage-swap');open.onupgradeneeded=function(){window.__rhIdb='missing-database';open.transaction.abort();};open.onblocked=function(){window.__rhIdb='read-blocked';};open.onerror=function(){if(window.__rhIdb==='pending')window.__rhIdb='open-error:'+open.error.name;};open.onsuccess=function(){var db=open.result;try{var value;var tx=db.transaction('records','readonly');var read=tx.objectStore('records').get('entry');read.onsuccess=function(){value=read.result;};tx.oncomplete=function(){db.close();window.__rhIdb=value===undefined?'missing-record':String(value);};tx.onabort=function(){db.close();window.__rhIdb='read-abort:'+(tx.error?tx.error.name:'unknown');};}catch(error){db.close();window.__rhIdb='read-error:'+error.name;}};return 'started';})() started
+wait 3
+expect-eval window.__rhIdb rh-idb-swap-v1

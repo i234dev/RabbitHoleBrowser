@@ -10,13 +10,17 @@
 
 use rabbithole_engine::net::{CookieContext, FetchError, Request, Response, ResponseType, Url};
 use rabbithole_engine::script::{
-    IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest,
+    CacheCall, CacheReply, IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest,
     IDB_SCOPE_BYTES_LIMIT, IDB_SCOPE_COUNT_LIMIT,
 };
 
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::gui::browsing_context::BlankOrigin;
 use crate::gui::content::{ContentSettings, FromContent, ToContent, ViewSize};
+
+mod cache;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) use cache::{cache_call_fits, cache_reply_fits};
 
 /// Maximum snapshot in a stale-state reply. The encoded envelope adds the
 /// ToRenderer tag, call ID, RpcReply and Result tags, IdbChangeReply tag,
@@ -326,6 +330,7 @@ pub enum RpcCall {
     LocalLoad { origin: String },
     LocalSet { origin: String, key: String, value: Option<String> },
     LocalClear { origin: String },
+    Cache { origin: String, call: CacheCall },
     IdbLoad { origin: String },
     IdbSave { origin: String, name: String, snapshot: Vec<u8> },
     IdbDelete { origin: String, name: String },
@@ -355,6 +360,7 @@ pub enum RpcReply {
     /// The result of a storage write.
     Done(Result<(), String>),
     IdbChange(Result<IdbChangeReply, (u8, String)>),
+    Cache(CacheReply),
     /// The result of `AudioOpen`.
     Audio(Result<AudioFormat, String>),
 }
@@ -616,6 +622,7 @@ impl Encode for RpcCall {
             RpcCall::IdbChange { origin, name, revision, change } => {
                 w.tag(26); origin.encode(w); name.encode(w); revision.encode(w); change.encode(w);
             }
+            RpcCall::Cache { origin, call } => { w.tag(27); origin.encode(w); call.encode(w); }
             RpcCall::AudioOpen => w.tag(24),
             RpcCall::AudioClose { stream } => { w.tag(25); stream.encode(w); }
         }
@@ -658,6 +665,7 @@ impl Decode for RpcCall {
             25 => RpcCall::AudioClose { stream: u32::decode(r)? },
             26 => RpcCall::IdbChange { origin: String::decode(r)?, name: String::decode(r)?,
                 revision: u64::decode(r)?, change: IdbChange::decode(r)? },
+            27 => RpcCall::Cache { origin: cache::origin(r)?, call: CacheCall::decode(r)? },
             t => return Err(WireError::Tag("RpcCall", t)),
         })
     }
@@ -684,6 +692,7 @@ impl Encode for RpcReply {
             RpcReply::Done(result) => { w.tag(8); encode_result(result, w); }
             RpcReply::Audio(result) => { w.tag(9); encode_result(result, w); }
             RpcReply::IdbChange(result) => { w.tag(10); encode_result(result, w); }
+            RpcReply::Cache(reply) => { w.tag(11); reply.encode(w); }
         }
     }
 }
@@ -710,6 +719,7 @@ impl Decode for RpcReply {
             8 => RpcReply::Done(decode_result(r)?),
             9 => RpcReply::Audio(decode_result(r)?),
             10 => RpcReply::IdbChange(decode_result(r)?),
+            11 => RpcReply::Cache(CacheReply::decode(r)?),
             t => return Err(WireError::Tag("RpcReply", t)),
         })
     }

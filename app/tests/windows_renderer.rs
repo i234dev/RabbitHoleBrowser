@@ -31,6 +31,8 @@ fn respond(mut stream: TcpStream) {
         ("Set-Cookie: session=broker; Path=/; HttpOnly\r\n", "<title>start</title><body>first")
     } else if request.starts_with("get /read ") && request.lines().any(|l| l.trim() == "cookie: session=broker") {
         ("", "<title>cookie</title><body>second")
+    } else if request.starts_with("get / ") {
+        ("", "<title>storage-probe</title>")
     } else {
         ("", "<title>other</title>")
     };
@@ -96,6 +98,7 @@ fn run_browser(args: &[&str], script: Option<&str>, multiprocess: Option<&str>) 
     command
         .env("RH_PROCESS_MODEL", "site")
         .env("RH_RENDERER_LIMIT", "12")
+        .env("RABBITHOLE_PROFILE", scratch.0.join("profile"))
         .env("TMP", &scratch.0)
         .env("TEMP", &scratch.0)
         .args(args)
@@ -245,5 +248,160 @@ fn benchmark_checks_renderer_selection_and_opt_out() {
         assert!(!threads.contains("mode: renderer process"), "{threads}");
         assert!(!threads.contains("sandbox:"), "{threads}");
         assert!(!threads.contains("renderer RSS"), "{threads}");
+    });
+}
+
+/// Both site names resolve to loopback. Record the actual request on each
+/// side of the redirect, including any accidental retry or conversion to GET.
+fn serve_redirect(mut stream: TcpStream, port: u16, seen: &mut Vec<String>) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader};
+
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new((&stream).take(64 * 1024));
+    let mut headers = reader.by_ref().lines();
+    let Some(line) = headers.next().transpose()? else { return Ok(()) };
+    let mut parts = line.split_whitespace();
+    let (Some(method), Some(path)) = (parts.next(), parts.next()) else { return Ok(()) };
+    let mut host = String::new();
+    let mut length = 0;
+    for line in headers {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else { continue };
+        if name.eq_ignore_ascii_case("host") {
+            host = value.trim().to_ascii_lowercase();
+        } else if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = Vec::new();
+    reader.take(length).read_to_end(&mut body)?;
+    if matches!(path, "/post307" | "/landing") {
+        seen.push(format!("{method} http://{host}{path} {}", String::from_utf8_lossy(&body)));
+    }
+    let page = match path {
+        "/form" => format!(
+            "<!doctype html><title>Form</title><body>\
+             <form method=post action=\"http://localhost:{port}/post307\">\
+             <input name=x value=1><input type=submit value=send></form>"
+        ),
+        "/post307" => {
+            return write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{port}/landing\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+        "/landing" => "<!doctype html><title>Landing</title><body>done".to_string(),
+        _ => return write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
+    )
+}
+
+#[test]
+fn cross_site_307_preserves_post_body_and_returns_to_the_original_site() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = thread::scope(|scope| {
+        let (stop, stopped) = channel::<()>();
+        let server = scope.spawn(move || {
+            let mut seen = Vec::new();
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis(10)) {
+                match listener.accept() {
+                    Ok((stream, _)) => serve_redirect(stream, port, &mut seen).unwrap(),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("redirect server: {e}"),
+                }
+            }
+            seen
+        });
+        let pids = session_pids(&format!(
+            "open http://127.0.0.1:{port}/form
+wait-load 20
+expect-process-key http://127.0.0.1
+expect-eval document.title Form
+click-text send
+wait-load 20
+expect-url http://127.0.0.1:{port}/landing
+expect-process-key http://127.0.0.1
+expect-eval document.title Landing
+expect-tabs 1
+tabs"
+        ));
+        assert_eq!(pids.len(), 1);
+        drop(stop);
+        server.join().unwrap()
+    });
+    assert_eq!(seen, [
+        format!("POST http://localhost:{port}/post307 x=1"),
+        format!("POST http://127.0.0.1:{port}/landing x=1"),
+    ]);
+}
+
+#[test]
+fn cross_site_popup_messages_its_opener_and_blank_popup_shares_its_process() {
+    with_server(|addr| {
+        let port = addr.port();
+        let pids = session_pids(&format!(
+            "open http://{addr}/set
+wait-load 20
+expect-eval document.title start
+expect-process-key http://127.0.0.1
+eval window.got='';window.addEventListener('message',function(e){{window.got=e.origin+'|'+e.data}})
+eval typeof window.open('http://localhost:{port}/popup')
+wait-load 20
+expect-tabs 2
+tab 1
+wait-load 20
+expect-url http://localhost:{port}/popup
+expect-process-key http://localhost
+expect-eval document.title other
+tabs
+eval window.opener.postMessage('hi','http://{addr}')
+tab 0
+wait-load 20
+expect-eval window.got http://localhost:{port}|hi
+tab 1
+close-tab
+expect-tabs 1
+eval typeof window.open('about:blank')
+wait-load 20
+expect-tabs 2
+tab 1
+wait-load 20
+expect-eval document.URL about:blank
+expect-process-key http://127.0.0.1
+tabs"
+        ));
+        assert_eq!(pids.len(), 4, "{pids:?}");
+        assert_ne!(pids[0], pids[1], "the other site needs a distinct process");
+        assert_eq!(pids[0], pids[2], "the opener should keep its process");
+        assert_eq!(pids[2], pids[3], "about:blank should stay with its opener");
+    });
+}
+
+#[test]
+fn cache_storage_and_indexeddb_survive_renderer_replacement() {
+    with_server(|addr| {
+        for script in [
+            include_str!("fixtures/windows-cache.txt"),
+            include_str!("fixtures/windows-indexeddb.txt"),
+        ] {
+            let pids = session_pids(&script.replace("__PORT__", &addr.port().to_string()));
+            assert_eq!(pids.len(), 3);
+            assert_ne!(pids[0], pids[1]);
+            assert_ne!(pids[1], pids[2]);
+            assert_ne!(pids[0], pids[2]);
+        }
     });
 }

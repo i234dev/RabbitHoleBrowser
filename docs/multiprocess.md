@@ -470,7 +470,7 @@ running, so two tabs in one renderer cannot deadlock each other):
 - `document.cookie` get and set (milestone 1 cookie broker, below).
 - localStorage load/set/clear and IndexedDB catalog and conditional transactions, per origin (see
   [Brokers and the strict site policy](#brokers-and-the-strict-site-policy)).
-  Cache Storage stays in the renderer.
+  Cache Storage uses the browser profile through the same origin policy.
 - Sync XHR: in milestone 2 it is a normal brokered fetch whose caller waits.
 
 The browser never blocks on a renderer.
@@ -501,7 +501,7 @@ The browser never blocks on a renderer.
 | Navigation and subresource fetches | renderer (own `Fetcher`, memory HTTP cache) | browser, brokered |
 | Cookies | browser, brokered (`CookieStore` trait in `crates/net`) | browser |
 | localStorage, IndexedDB | renderer, in memory, seeded read-only from the profile; not persisted (replaced by the broker below) | browser, brokered per origin |
-| Cache Storage | renderer, in memory | renderer, in memory (not brokered) |
+| Cache Storage | renderer, in memory | browser, brokered per origin |
 | HTTP disk cache | browser only (renderers use memory caches) | browser |
 | Ad blocker | renderer (loads the bundled and profile lists at start) | browser (network side); cosmetic filtering stays in the renderer |
 | Downloads, "Save as", Print to PDF | browser (renderer sends the request or the bytes) | browser |
@@ -608,8 +608,14 @@ functions, unit tested) to every request before running it.
   the App's own `LocalStorage` and `IndexedDbRegistry` (private windows have
   their own). `LocalSet`/`LocalClear` are not waited for; the channel keeps them
   in order with later calls. The browser writes `localStorage` to the profile
-  500 ms after a change (no browser tab saves it any more). The renderer keeps
-  Cache Storage in memory.
+  500 ms after a change (no browser tab saves it any more).
+- Cache Storage calls use the browser's store across renderer changes. The
+  browser checks the site, trustworthy origin, cache identity, revision and
+  budgets before accepting changes. The renderer cannot select the profile
+  path or clear another origin. Private windows use their own store. A remote
+  write admits at most 1 MiB of JSON metadata per entry and a 64 KiB request
+  URL. Collections are bounded at 65,536 elements and each message must fit
+  the transport. An oversized result reports a quota failure.
 - Cookies: `document.cookie` get and set only. `CookieRequestHeader` and
   `CookieStoreResponse` are not served (the network broker attaches and stores
   cookies in the browser, and serving them would hand out `HttpOnly` cookies).
