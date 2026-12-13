@@ -126,11 +126,11 @@ fn h264_available() -> bool {
     false
 }
 
-/// `MediaSource.isTypeSupported` only: hides VP8 / VP9 / AV1 where H.264
+/// `MediaSource.isTypeSupported` only: hides VP9 / AV1 where H.264
 /// decodes natively, so adaptive players pick the hardware stream.
 /// `canPlayType` and `<source>` selection do not use this; they answer by
 /// real decodability (`can_decode_video`). A track already selected keeps
-/// its decoder. `RH_VIDEO_CODECS=all` keeps VP8 / VP9 / AV1 advertised.
+/// its decoder. `RH_VIDEO_CODECS=all` keeps VP9 / AV1 advertised.
 pub fn mse_advertises_codec(codec: &str) -> bool {
     if matches!(codec, "h264" | "vp8" | "vp9" | "av1") {
         use std::sync::OnceLock;
@@ -150,7 +150,8 @@ pub fn mse_advertises_codec(codec: &str) -> bool {
 fn advertises(codec: &str, h264_available: bool, allow_all: bool) -> bool {
     match codec {
         "h264" => h264_available,
-        "vp8" | "vp9" | "av1" => allow_all || !h264_available,
+        "vp8" => false,
+        "vp9" | "av1" => allow_all || !h264_available,
         _ => true,
     }
 }
@@ -158,7 +159,7 @@ fn advertises(codec: &str, h264_available: bool, allow_all: bool) -> bool {
 #[cfg(test)]
 #[test]
 fn codec_advertisements_follow_decoder_availability() {
-    for codec in ["vp8", "vp9", "av1"] {
+    for codec in ["vp9", "av1"] {
         assert!(!advertises(codec, true, false));
         assert!(advertises(codec, false, false));
         assert!(advertises(codec, true, true));
@@ -166,6 +167,8 @@ fn codec_advertisements_follow_decoder_availability() {
     assert!(advertises("h264", true, false));
     assert!(!advertises("h264", false, false));
     assert!(!advertises("h264", false, true));
+    assert!(!advertises("vp8", false, false));
+    assert!(!advertises("vp8", true, true));
     assert!(advertises("opus", true, false));
 }
 
@@ -893,8 +896,6 @@ impl Av1Decoder {
         out
     }
 
-    /// Emit pictures held for reordering at the end of the coded stream.
-    fn end_of_stream(&mut self) -> Vec<VideoFrame> { Vec::new() }
     /// Drop decoder state (seek).
     pub fn flush(&mut self) {
         if let Some(c) = self.ctx {

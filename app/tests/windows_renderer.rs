@@ -446,6 +446,7 @@ expect-eval document.title start
 eval window.video=document.createElement('video')
 expect-eval ['', 'probably'].includes(video.canPlayType('video/mp4; codecs="avc1.42E01E"')) true
 expect-eval video.canPlayType('video/webm; codecs="vp9"') probably
+expect-eval MediaSource.isTypeSupported('video/webm; codecs="vp8"') false
 expect-eval video.canPlayType('video/webm; codecs="av01.0.04M.08"') probably
 expect-eval document.title start
 tabs"#
@@ -473,7 +474,8 @@ fn check_protected_video(addr: SocketAddr, experiment: bool, setup: &str, condit
     );
     let probe = "[v.readyState,v.videoWidth,v.videoHeight,v.error&&v.error.code,v.currentTime,v.getVideoPlaybackQuality().totalVideoFrames,v.currentSrc,window.rejection,window.progress].join('|')";
     let args = ["ui-bench", &url, "--seconds", "12", "--until", &check, "--eval", probe];
-    let report = run_browser_with_avc(&args, None, None, experiment);
+    let mode = if cfg!(all(target_arch = "x86_64", target_env = "msvc")) { None } else { Some("1") };
+    let report = run_browser_with_avc(&args, None, mode, experiment);
     assert!(report.contains("mode: renderer process, pid "), "{report}");
     assert!(report.contains(&format!("sandbox: {SANDBOX}")), "{report}");
     assert!(!report.contains("mode: content thread") && !report.contains("tab crashed:"), "{report}");
@@ -486,7 +488,7 @@ fn protected_renderer_tries_webm_after_an_unavailable_source() {
         // Unlabelled first candidate is opened even if the system has no H.264.
         check_protected_video(addr, false, r#"
             let first = document.createElement('source');
-            first.src = '/unavailable';
+            first.src = v.canPlayType('video/mp4; codecs="avc1.42C00A"') ? '/unavailable' : '/avc-green';
             first.addEventListener('error', () => { window.progress = 'rejected'; });
             let next = document.createElement('source');
             next.src = '/vp9-blue';

@@ -17,7 +17,7 @@ path = "tests/jit_cli.rs"
 required-features = ["jit"]
 
 [features]
-# Private Windows media experiments only. Never enable for releases.
+# Controlled Windows media experiments only. Excluded from release builds.
 lab-h264 = ["dep:rabbithole-media", "rabbithole-media/lab-h264"]
 # The baseline JavaScript compiler is enabled by default on supported targets.
 default = ["jit"]

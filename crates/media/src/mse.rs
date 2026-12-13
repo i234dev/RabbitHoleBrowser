@@ -549,9 +549,7 @@ impl MseInner {
 
 /// Is this MIME type (with codecs) supported by `MediaSource.isTypeSupported`?
 /// Video codecs are accepted only when `video::mse_advertises_codec` allows them:
-/// H.264 needs a platform decoder (otherwise it is refused, and sites fall
-/// back to another codec). A track already selected without a decoder is
-/// still demuxed: the audio plays and the video shows the poster.
+/// A decoder must exist even when the caller requests all software codecs.
 pub fn is_type_supported(mime: &str) -> bool {
     let (base, codecs) = split_mime(mime);
     let audio_codecs: &[&str] = match base.as_str() {
@@ -664,6 +662,8 @@ mod tests {
         assert!(is_type_supported("audio/webm; codecs=\"opus\""));
         assert!(is_type_supported("audio/mp4; codecs=\"mp4a.40.2\""));
         assert_eq!(is_type_supported("video/webm; codecs=\"vp9\""), crate::video::mse_advertises_codec("vp9"));
+        assert!(!is_type_supported("video/webm; codecs=\"vp8\""));
+        assert!(!is_type_supported("video/webm; codecs=\"vp08.00.10.08, opus\""));
         assert_eq!(is_type_supported("video/mp4; codecs=\"avc1.4d401f, mp4a.40.2\""), crate::video::mse_advertises_codec("h264"));
         assert!(!is_type_supported("audio/webm; codecs=\"aac\""));
         assert!(!is_type_supported("video/x-flv"));

@@ -24,7 +24,7 @@ use the operating system for H.264 and ship without an H.264 decoder.
   fails to open, the deferred source remains available. A direct file's
   video decoder must initialize before a video element accepts its metadata.
   An audio element can still play a supported soundtrack on its own.
-- `MediaSource.isTypeSupported` hides VP8, VP9 and AV1 where H.264 decodes
+- `MediaSource.isTypeSupported` rejects VP8. It hides VP9 and AV1 where H.264 decodes
   natively, so adaptive players choose the hardware stream. An already
   selected VP9 or AV1 track still decodes. The `RH_VIDEO_CODECS=all`
   environment variable (desktop only) keeps them advertised to MSE.

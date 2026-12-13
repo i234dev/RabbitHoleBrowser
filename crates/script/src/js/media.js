@@ -274,6 +274,9 @@
   // ------------------------------------------------- load / resource selection
   function abortLoad(el, s) {
     s.gen++;
+    s.sources = null;
+    s.fallbackSources = [];
+    s.currentSource = null;
     if (s.id) { N.mediaDestroy(s.id); s.id = 0; }
     if (s.ms) { detachSource(s.ms); s.ms = null; }
     active.delete(el);
@@ -349,12 +352,11 @@
       }
       s.sources = Array.from(el.children).filter((c) => c.localName === 'source');
       s.srcIdx = 0;
-      s.fallbackSources = [];
       tryNextSource(el, s);
     });
   }
 
-  // The one codec preference in <source> selection: a VP8 / VP9 / AV1 (or
+  // The one codec preference in <source> selection: a VP9 / AV1 (or
   // codec-less WebM) candidate is deferred for a later natively decoded
   // H.264 sibling. Keep it available if the preferred source fails to open.
   // Sources without a type keep document order.
