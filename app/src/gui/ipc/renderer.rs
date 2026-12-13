@@ -1717,11 +1717,10 @@ fn busy_loop(proc: Arc<Proc>) {
 /// Exit code of a renderer that could not enter its sandbox.
 pub const EXIT_SANDBOX: i32 = 4;
 
-/// Everything the renderer will need from the file system, then the OS sandbox
-/// (docs/multiprocess.md, "Sandbox per platform"). Runs on the main thread
-/// right after `Hello`, before any other thread exists. Err is the exit code:
-/// a renderer that cannot sandbox itself does not run (the browser shows the
-/// crash page); `RH_SANDBOX=0` is the only way to run without.
+/// Warm up on the main thread right after `Hello`. Windows renderers verify
+/// the restrictions applied at process creation. Linux and macOS renderers
+/// enter the sandbox here unless explicitly disabled with `RH_SANDBOX=0`.
+/// On failure the renderer exits before starting a tab.
 fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
     // System fonts need nothing here: the browser sends its catalog after
     // `Hello` and font files arrive as descriptors when a face is first used.

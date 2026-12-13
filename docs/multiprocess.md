@@ -756,8 +756,8 @@ silicon it uses `MAP_JIT` with per-thread `pthread_jit_write_protect_np`.
 
 ## Sandbox per platform
 
-**State (milestone 2, desktop).** On supported targets each renderer process
-enters the OS sandbox in `renderer::run`, on the main thread, right after
+**Linux and macOS.** Each renderer process enters the OS sandbox in
+`renderer::run`, on the main thread, right after
 `Hello` and before any other thread of the process exists and before any tab
 starts: first the warm-up below, then `forbid_direct_network()`, then
 `rabbithole_sandbox::enter_renderer_sandbox()`. The writer and busy threads
@@ -773,10 +773,15 @@ is entered and reports each result; the real-process tests assert that every
 one fails and that a page still loads, runs a JIT-hot loop, stores
 `localStorage` and a cookie and gets a frame, all through the brokers.
 
-Environment: `RH_SANDBOX=0` runs the renderer unsandboxed (logged once by the
-renderer, empty layer list); `RH_SANDBOX_STRICT=1` makes the Linux filter kill
-the process on a syscall outside the allowlist instead of returning `EPERM`.
-Thread mode has no renderer sandbox.
+On Linux and macOS, `RH_SANDBOX=0` disables the renderer sandbox. The renderer
+logs this once and reports an empty layer list. On Linux, `RH_SANDBOX_STRICT=1`
+makes the filter kill the process on a syscall outside the allowlist instead
+of returning `EPERM`.
+
+**Windows.** The browser applies restrictions at process creation and verifies
+them before resuming the renderer. The renderer verifies them again at startup.
+`RH_SANDBOX=0` has no effect on this path. See [Windows](#windows-experimental)
+for the launch checks. Thread mode has no renderer sandbox on any platform.
 
 **Warm-up** (everything that later needs the file system, done before entering):
 

@@ -243,8 +243,8 @@ pub enum ToBrowser {
     WsData { id: u64, bytes: Vec<u8> },
     WsClose { id: u64 },
     /// The sandbox the renderer entered, sent once before it starts any tab:
-    /// the names of the layers that took effect (empty: none, `RH_SANDBOX=0`
-    /// or an unsupported platform).
+    /// the names of the layers that took effect. An empty list means the
+    /// platform is unsupported or `RH_SANDBOX=0` was set on Linux or macOS.
     Sandbox { layers: Vec<String> },
     /// Lines of a test build's self-check, which the browser keeps only in
     /// tests (see `renderer::self_check`).
