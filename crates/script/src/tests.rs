@@ -14,6 +14,8 @@ pub(crate) struct MockEnv {
     pub(crate) dirty: u32,
     pub(crate) logs: Vec<(String, String)>,
     pub(crate) fetches: HashMap<String, (u16, String, String)>,
+    /// Opt in to manual completion of background requests in module tests.
+    pub(crate) background_requests: Option<Vec<(Request, std::sync::mpsc::Sender<Result<Response, String>>)>>,
     pub(crate) navigations: Vec<(String, bool)>,
     pub(crate) storage: HashMap<(bool, String), String>,
     pub(crate) rects: HashMap<NodeId, Rect>,
@@ -37,6 +39,7 @@ impl MockEnv {
             dirty: 0,
             logs: Vec::new(),
             fetches: HashMap::new(),
+            background_requests: None,
             navigations: Vec::new(),
             storage: HashMap::new(),
             rects: HashMap::new(),
@@ -122,6 +125,12 @@ impl HostEnv for MockEnv {
             }),
             None => Err(format!("no mock for {key}")),
         }
+    }
+    fn fetch_background(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+        let pending = self.background_requests.as_mut()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        pending.push((req, tx));
+        Some(rx)
     }
     fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         Some(self.net.as_ref()?.fetch_api_stream_async(req))

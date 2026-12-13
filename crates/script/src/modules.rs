@@ -75,12 +75,29 @@ pub struct ModuleState {
 
 type FetchResult = Result<rabbithole_net::Response, String>;
 
+struct PendingImport {
+    rx: std::sync::mpsc::Receiver<FetchResult>,
+    guard: Option<crate::csp::RedirectGuard>,
+}
+
+/// Keep redirect violations until the loader reaches this import in source order.
+struct ImportResponse {
+    result: FetchResult,
+    targets: Vec<Url>,
+}
+
+impl ImportResponse {
+    fn new(result: FetchResult, guard: Option<crate::csp::RedirectGuard>) -> Self {
+        Self { result, targets: guard.map(|g| g.take()).unwrap_or_default() }
+    }
+}
+
 #[derive(Default)]
 struct Prefetch {
     /// Requests still on the network, by URL.
-    in_flight: HashMap<String, std::sync::mpsc::Receiver<FetchResult>>,
+    in_flight: HashMap<String, PendingImport>,
     /// Responses that arrived before the loader asked for them.
-    arrived: HashMap<String, FetchResult>,
+    arrived: HashMap<String, ImportResponse>,
     /// JavaScript modules compiled on arrival (not yet handed to the engine).
     compiled: HashMap<String, ModuleId>,
     /// Modules whose requests were already prefetched.
@@ -301,6 +318,18 @@ impl ModuleKind {
         }
     }
 
+    fn directive(self) -> &'static str {
+        match self {
+            Self::JavaScript => "script-src-elem",
+            Self::Json | Self::Text => "connect-src",
+            Self::Css => "style-src-elem",
+        }
+    }
+
+    fn accepts_response(self, url: &Url, response: &rabbithole_net::Response) -> bool {
+        response.status < 400 && self.accepts(url, &response.content_type)
+    }
+
     /// Whether a response with this MIME type essence may be used for the
     /// module type (HTML "fetch a single module script", step 13).
     fn accepts(self, url: &Url, content_type: &str) -> bool {
@@ -369,11 +398,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     // Content Security Policy before the request, by the module's type:
     // JSON and text modules are connect-src requests, CSS modules
     // style-src-elem ones.
-    let directive = match kind {
-        ModuleKind::JavaScript => "script-src-elem",
-        ModuleKind::Json | ModuleKind::Text => "connect-src",
-        ModuleKind::Css => "style-src-elem",
-    };
+    let directive = kind.directive();
     // Imports carry the nonce of the script that imports them.
     let nonce = crate::csp::nonce_for(realm, referrer);
     let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, redirected: bool| match crate::csp::worker_graph_blocks(realm, u, redirected) {
@@ -408,43 +433,17 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
             return Ok(id);
         }
     }
-    let mut guard = None;
-    let resp = if url.scheme == "blob" {
-        crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}"))
+    let ImportResponse { result: resp, targets } = if url.scheme == "blob" {
+        ImportResponse::new(crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}")), None)
     } else if let Some(r) = if kind == ModuleKind::JavaScript { wait_prefetched(realm, &key) } else { None } {
         r
     } else {
-        let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
-        let mut request = module_request(&url, referer, kind);
-        // Content Security Policy for each redirect, before it is
-        // followed (during a module worker's graph fetch, against its
-        // creator's policies).
-        let in_worker_graph = !realm.is_dynamic_module_load() && crate::host::try_state().is_some_and(|s| s.try_borrow().is_ok_and(|s| s.worker_graph_csp.is_some()));
-        let checked = if in_worker_graph {
-            crate::csp::worker_graph_redirect_check()
-        } else if crate::csp::has_policies() {
-            let redirect_kind = match kind {
-                ModuleKind::JavaScript => crate::csp::RedirectKind::ScriptElement { nonce: nonce.clone(), integrity: None, parser_inserted: false },
-                _ => crate::csp::RedirectKind::Url(directive),
-            };
-            crate::csp::redirect_check(redirect_kind)
-        } else {
-            None
-        };
-        if let Some((check, g)) = checked {
-            request.redirect_check = Some(check);
-            guard = Some(g);
-        }
-        // Imports use the fetch options of the script that imports them.
-        if let Some(p) = state().borrow().script_referrer_policies.get(referrer).copied() {
-            request.referrer_policy = p;
-        }
-        with_env(|env| env.fetch(request))
+        let (request, guard) = import_request(realm, referrer, &url, kind, nonce.as_deref());
+        ImportResponse::new(with_env(|env| env.fetch(request)), guard)
     };
     // Content Security Policy after a redirect: the redirect targets in
     // violation are reported, else the final URL is checked (with the
     // directive of the module's type).
-    let targets = guard.map(|g| g.take()).unwrap_or_default();
     let mut redirect_blocked = false;
     for target in &targets {
         redirect_blocked |= graph_check(realm, target, true);
@@ -467,7 +466,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
         }
     }
     let text = match resp {
-        Ok(r) if r.status < 400 && kind.accepts(&url, &r.content_type) => utf8_decode(&r.body),
+        Ok(r) if kind.accepts_response(&url, &r) => utf8_decode(&r.body),
         other => {
             let reason = match other {
                 Ok(r) if r.status < 400 => format!("unexpected MIME type \"{}\"", r.content_type),
@@ -610,6 +609,21 @@ fn module_request(url: &Url, referer: Url, kind: ModuleKind) -> rabbithole_net::
     rabbithole_net::Request::get(url.clone()).with_dest(dest).with_referer(referer).with_referrer_policy(policy)
 }
 
+/// Both import paths use the importing script's referrer policy and
+/// check each redirect target before the network layer follows it.
+fn import_request(realm: &Realm, referrer: &str, url: &Url, kind: ModuleKind, nonce: Option<&str>) -> (rabbithole_net::Request, Option<crate::csp::RedirectGuard>) {
+    let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
+    let mut request = module_request(url, referer, kind);
+    if let Some(p) = state().borrow().script_referrer_policies.get(referrer).copied() {
+        request.referrer_policy = p;
+    }
+    let guard = crate::csp::module_redirect_check(realm, kind.directive(), nonce).map(|(check, guard)| {
+        request.redirect_check = Some(check);
+        guard
+    });
+    (request, guard)
+}
+
 /// Start background requests for the dependencies of the module at
 /// `referrer`. Inline modules have no cache key, so look them up among the
 /// newest records.
@@ -634,15 +648,14 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
     if specs.is_empty() {
         return;
     }
-    let doc_url = with_env(|env| env.document_url());
+    let nonce = crate::csp::nonce_for(realm, &referrer);
     for spec in specs {
         let (spec, ty) = rabbithole_js::modules::split_module_request(&spec);
         if ty.is_some() {
             continue;
         }
         let Ok(url) = resolve_from(&referrer, spec) else { continue };
-        let nonce = crate::csp::nonce_for(realm, &referrer);
-        if !url.is_http() || crate::csp::would_block_module(&url, nonce.as_deref()) {
+        if !url.is_http() || crate::csp::would_block_module(realm, &url, nonce.as_deref()) {
             continue;
         }
         let key = url.to_string();
@@ -654,9 +667,9 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
                 continue;
             }
         }
-        let request = module_request(&url, doc_url.clone(), ModuleKind::JavaScript);
+        let (request, guard) = import_request(realm, &referrer, &url, ModuleKind::JavaScript, nonce.as_deref());
         if let Some(rx) = with_env(|env| env.fetch_background(request)) {
-            state().borrow_mut().modules.prefetch.in_flight.insert(key, rx);
+            state().borrow_mut().modules.prefetch.in_flight.insert(key, PendingImport { rx, guard });
         }
     }
 }
@@ -669,11 +682,11 @@ fn take_compiled(key: &str) -> Option<ModuleId> {
 /// While waiting, other
 /// arrivals are compiled and their own dependencies requested, so the whole
 /// graph downloads in parallel. Waiting is network time, not script time.
-fn wait_prefetched(realm: &mut Realm, key: &str) -> Option<FetchResult> {
+fn wait_prefetched(realm: &mut Realm, key: &str) -> Option<ImportResponse> {
     if let Some(r) = state().borrow_mut().modules.prefetch.arrived.remove(key) {
         return Some(r);
     }
-    let rx = state().borrow_mut().modules.prefetch.in_flight.remove(key)?;
+    let PendingImport { rx, guard } = state().borrow_mut().modules.prefetch.in_flight.remove(key)?;
     let t = std::time::Instant::now();
     let result = loop {
         match rx.recv_timeout(std::time::Duration::from_millis(2)) {
@@ -683,32 +696,38 @@ fn wait_prefetched(realm: &mut Realm, key: &str) -> Option<FetchResult> {
         }
     };
     rabbithole_js::exclude_from_watchdog(t.elapsed());
-    Some(result)
+    Some(ImportResponse::new(result, guard))
 }
 
 /// Collect finished prefetches: compile JavaScript ones (a failure is left
 /// for the loader to reproduce and report in order) and prefetch their
 /// dependencies in turn.
 fn pump_prefetches(realm: &mut Realm) {
-    let done: Vec<(String, FetchResult)> = {
+    let done: Vec<(String, ImportResponse)> = {
         let st = state();
         let mut st = st.borrow_mut();
         let p = &mut st.modules.prefetch;
         let keys: Vec<String> = p.in_flight.keys().cloned().collect();
         keys.into_iter()
-            .filter_map(|k| match p.in_flight[&k].try_recv() {
-                Ok(r) => { p.in_flight.remove(&k); Some((k, r)) }
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => { p.in_flight.remove(&k); Some((k, Err("module request dropped".to_string()))) }
+            .filter_map(|k| {
+                let result = match p.in_flight[&k].rx.try_recv() {
+                    Ok(r) => r,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("module request dropped".to_string()),
+                };
+                let pending = p.in_flight.remove(&k)?;
+                Some((k, ImportResponse::new(result, pending.guard)))
             })
             .collect()
     };
     for (key, r) in done {
-        let compiled = match &r {
-            Ok(resp) if resp.status < 400 => Url::parse_absolute(&key).filter(|u| ModuleKind::JavaScript.accepts(u, &resp.content_type)).and_then(|_| {
-                let text = utf8_decode(&resp.body);
-                realm.compile_module(&text, &key).ok()
-            }),
+        // Only direct, valid responses can be expanded immediately. Leave
+        // redirects and policy reports to the normal loader before compiling
+        // the module or starting any requests for its dependencies.
+        let compiled = match &r.result {
+            Ok(resp) if r.targets.is_empty() => Url::parse_absolute(&key)
+                .filter(|url| url.without_fragment() == resp.url.without_fragment() && ModuleKind::JavaScript.accepts_response(url, resp))
+                .and_then(|_| realm.compile_module(&utf8_decode(&resp.body), &key).ok()),
             _ => None,
         };
         match compiled {
@@ -810,5 +829,126 @@ pub(crate) fn run_module_script(realm: &mut Realm, source: &str, url: &str, exte
             }
             Err(msg)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{setup, MockEnv};
+    use crate::ScriptHost;
+    use rabbithole_net::Response;
+
+    const ENTRY: &str = "https://example.test/dir/entry.js";
+
+    fn response(url: &Url, source: &str) -> Response {
+        Response {
+            url: url.clone(),
+            status: 200,
+            content_type: "text/javascript".into(),
+            charset: None,
+            headers: Vec::new(),
+            body: source.as_bytes().to_vec(),
+            status_text: None,
+        }
+    }
+
+    /// Start real prefetches, with the mock keeping the sending ends of
+    /// the channels so the test controls the order of delivery.
+    fn start_prefetch(env: &mut MockEnv, host: &mut ScriptHost, source: &str) {
+        env.background_requests = Some(Vec::new());
+        host.enter(env, |realm| {
+            let id = realm.compile_module(source, ENTRY).unwrap();
+            state().borrow_mut().modules.cache.insert(ENTRY.into(), id);
+            prefetch_requests(realm, id);
+        });
+    }
+
+    #[test]
+    fn module_prefetch_checks_out_of_order_responses_before_expanding_them() {
+        let source = "import './first.js'; import './second.js'; console.log('entry');";
+        for case in ["direct", "allowed", "blocked", "intermediate", "mime", "status"] {
+            let (mut env, mut host) = setup(r#"<head><meta http-equiv="Content-Security-Policy" content="script-src 'self'"></head>"#);
+            start_prefetch(&mut env, &mut host, source);
+            let mut requests = env.background_requests.take().unwrap();
+            assert_eq!(requests.len(), 2);
+            let (second, send_second) = requests.pop().unwrap();
+            let (first, send_first) = requests.pop().unwrap();
+            assert_eq!(first.url.path, "/dir/first.js");
+            assert_eq!(second.url.path, "/dir/second.js");
+
+            let mut early = response(&second.url, "import './leaf.js'; console.log('second');");
+            let forbidden = Url::parse_absolute("https://other.test/second.js").unwrap();
+            let result = match case {
+                "intermediate" => {
+                    let check = second.redirect_check.as_ref().unwrap();
+                    assert!((check.0)(&forbidden));
+                    Err("redirect refused".to_string())
+                }
+                _ => {
+                    match case {
+                        "allowed" => early.url = second.url.join("./target.js").unwrap(),
+                        "blocked" => early.url = forbidden,
+                        "mime" => early.content_type = "text/plain".into(),
+                        "status" => early.status = 404,
+                        _ => {}
+                    }
+                    Ok(early)
+                }
+            };
+            // Only the second response is available. The first is still pending.
+            env.background_requests = Some(Vec::new());
+            send_second.send(result).unwrap();
+            host.enter(&mut env, pump_prefetches);
+            let mut leaves = env.background_requests.take().unwrap();
+            if case == "direct" {
+                assert_eq!(leaves.len(), 1);
+                let (leaf, send_leaf) = leaves.pop().unwrap();
+                assert_eq!(leaf.url.path, "/dir/leaf.js");
+                send_leaf.send(Ok(response(&leaf.url, "console.log('leaf');"))).unwrap();
+            } else {
+                assert!(leaves.is_empty(), "{case}");
+            }
+            if case == "allowed" {
+                env.fetches.insert("https://example.test/dir/leaf.js".into(), (200, "text/javascript".into(), "console.log('leaf');".into()));
+            }
+            send_first.send(Ok(response(&first.url, "console.log('first');"))).unwrap();
+            let result = host.run_external_module(&mut env, source, ENTRY);
+            let logs: Vec<_> = env.logs.iter().filter(|(level, _)| level == "log").map(|(_, msg)| msg.as_str()).collect();
+            match case {
+                "direct" | "allowed" => {
+                    result.unwrap();
+                    assert_eq!(logs, ["first", "leaf", "second", "entry"], "{case}");
+                }
+                _ => {
+                    let reason = if matches!(case, "blocked" | "intermediate") { "Content Security Policy" } else { "Failed to load module script" };
+                    assert!(result.unwrap_err().contains(reason), "{case}: {:?}", env.errors());
+                    assert!(logs.is_empty(), "{case}");
+                    assert!(!host.state.borrow().modules.cache.contains_key(&second.url.to_string()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn module_prefetch_checks_worker_creator_policy_while_waiting() {
+        let (mut env, mut host) = setup("<body></body>");
+        let policies = rabbithole_net::csp::parse_header("worker-src 'self'", &env.url, false);
+        host.set_worker_graph_csp(Some(policies));
+        let source = "import './first.js'; import 'https://other.test/second.js';";
+        start_prefetch(&mut env, &mut host, source);
+        let mut requests = env.background_requests.take().unwrap();
+        assert_eq!(requests.len(), 1);
+        let (request, send) = requests.pop().unwrap();
+        assert_eq!(request.url.path, "/dir/first.js");
+        let target = Url::parse_absolute("https://other.test/target.js").unwrap();
+        let check = request.redirect_check.as_ref().unwrap();
+        assert!((check.0)(&target));
+        send.send(Err("redirect refused".into())).unwrap();
+        let result = host.run_external_module(&mut env, source, ENTRY);
+        assert!(result.unwrap_err().contains("Content Security Policy"));
+        let violations = host.set_worker_graph_csp(None);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].1, target);
     }
 }

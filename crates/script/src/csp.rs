@@ -46,7 +46,10 @@ fn policies_before(before: Option<rabbithole_dom::NodeId>) -> Vec<Policy> {
 /// Would an enforced policy block a module request for `url` whose
 /// importing script had `nonce`? (No reports: for speculative requests
 /// such as module prefetches.)
-pub(crate) fn would_block_module(url: &Url, nonce: Option<&str>) -> bool {
+pub(crate) fn would_block_module(realm: &Realm, url: &Url, nonce: Option<&str>) -> bool {
+    if let Some(policies) = worker_graph_policies(realm) {
+        return csp::check_url(&policies, "worker-src", url, false).iter().any(|v| !v.report_only);
+    }
     let policies = policies();
     !policies.is_empty() && csp::check_script_element(&policies, url, nonce, None, false, false).iter().any(|v| !v.report_only)
 }
@@ -120,13 +123,26 @@ pub(crate) fn redirect_check(kind: RedirectKind) -> Option<(rabbithole_net::Redi
     redirect_check_with(policies(), kind)
 }
 
-/// During a module worker's top-level graph fetch: a check of the
-/// redirects of a static import against the creator's policies, as
-/// worker-src requests.
-pub(crate) fn worker_graph_redirect_check() -> Option<(rabbithole_net::RedirectCheck, RedirectGuard)> {
+/// Static imports of a module worker are governed by its creator.
+fn worker_graph_policies(realm: &Realm) -> Option<Vec<Policy>> {
+    if realm.is_dynamic_module_load() {
+        return None;
+    }
     let st = crate::host::try_state()?;
     let policies = st.try_borrow().ok()?.worker_graph_csp.as_ref()?.0.clone();
-    redirect_check_with(policies, RedirectKind::Url("worker-src"))
+    Some(policies)
+}
+
+/// Apply the same redirect policy to speculative and ordinary imports.
+pub(crate) fn module_redirect_check(realm: &Realm, directive: &'static str, nonce: Option<&str>) -> Option<(rabbithole_net::RedirectCheck, RedirectGuard)> {
+    if let Some(policies) = worker_graph_policies(realm) {
+        return redirect_check_with(policies, RedirectKind::Url("worker-src"));
+    }
+    let kind = match directive {
+        "script-src-elem" => RedirectKind::ScriptElement { nonce: nonce.map(str::to_owned), integrity: None, parser_inserted: false },
+        _ => RedirectKind::Url(directive),
+    };
+    redirect_check(kind)
 }
 
 fn redirect_check_with(policies: Vec<Policy>, kind: RedirectKind) -> Option<(rabbithole_net::RedirectCheck, RedirectGuard)> {
