@@ -1,0 +1,6 @@
+# The Windows renderer cannot import GUI libraries at startup. The browser
+# still needs those libraries on first use. With mixed raw-dylib and import
+# library references, link.exe produced an invalid USER32 delay-load table.
+# Use the MSVC-compatible linker shipped with the Rust toolchain.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"

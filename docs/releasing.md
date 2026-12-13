@@ -99,6 +99,13 @@ library documentation tests. Existing ignored tests remain ignored. The
 production release build and smoke test continue to validate the delivered
 browser's profile. Example linking is not replaced by `cargo check`.
 
+Build Windows x64 MSVC from the workspace root so Cargo reads the
+`.cargo/config.toml` selection of `rust-lld.exe`. The renderer starts with
+Win32k disabled and the browser resolves GUI imports on demand. Check both
+paths. On an interactive desktop, launch the release executable in a clean
+profile without `RH_MULTIPROCESS`, verify the home window and renderer, and
+close the window. A headless invocation misses failures in GUI DLL loading.
+
 Windows CI selects the static C runtime with
 `RUSTFLAGS=-C target-feature=+crt-static` before restoring the build cache.
 When packaging, inspect the delivered PE imports and verify that a separate
