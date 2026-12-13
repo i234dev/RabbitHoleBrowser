@@ -447,13 +447,13 @@ fn protected_renderer_presents_avc_pictures() {
                 r#"(()=>{{
                     if (!window.v) {{
                         window.v = document.createElement('video');
-                        v.muted = true; v.loop = true; v.src = '/avc-{color}';
+                        v.muted = true; v.src = '/avc-{color}';
                         document.body.appendChild(v); v.play();
                         return false;
                     }}
                     let q = v.getVideoPlaybackQuality();
                     return !v.error && v.videoWidth === {width} && v.videoHeight === {height}
-                        && v.currentTime > 0 && q.totalVideoFrames - q.droppedVideoFrames >= 2;
+                        && v.ended && v.currentTime > 0.4 && q.totalVideoFrames - q.droppedVideoFrames >= 2;
                 }})()"#
             );
             let probe = "[v.readyState,v.videoWidth,v.videoHeight,v.error&&v.error.code,v.currentTime,v.getVideoPlaybackQuality().totalVideoFrames].join('|')";

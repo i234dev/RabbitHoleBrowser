@@ -16,9 +16,13 @@ const MAX_REFERENCES: u32 = 6;
 pub(super) struct Avc {
     config: Vec<u8>,
     format: SpsInfo,
-    inner: Option<OrderedDecoder<f64>>,
+    inner: Option<OrderedDecoder>,
     waiting_for_idr: bool,
     last_pts: Option<f64>,
+    // The file reader can supply decode timestamps in packet order (MP4
+    // without composition offsets). The decoder returns display order.
+    // Keep one bounded display slot per access unit, including at EOF.
+    pending_times: Vec<f64>,
 }
 
 // Reject incomplete records and extra parameter sets before the permissive
@@ -115,11 +119,11 @@ impl Avc {
         }
         let mut inner = OrderedDecoder::with_max_depth(format.max_reorder_frames? as usize);
         for nal in cfg.sps_nals.iter().chain(&cfg.pps_nals) {
-            if !inner.decode_nal_with_meta(nal, 0.0).ok()?.is_empty() {
+            if !inner.decode_nal(nal).ok()?.is_empty() {
                 return None;
             }
         }
-        Some(Self { config: data.to_vec(), format, inner: Some(inner), waiting_for_idr: true, last_pts: None })
+        Some(Self { config: data.to_vec(), format, inner: Some(inner), waiting_for_idr: true, last_pts: None, pending_times: Vec::new() })
     }
 
     fn feed(&mut self, data: &[u8], pts: f64) -> Option<Vec<VideoFrame>> {
@@ -135,12 +139,17 @@ impl Avc {
         if nals.len() != count {
             return None;
         }
+        if self.pending_times.len() >= MAX_REORDER as usize + 2 {
+            return None;
+        }
+        let at = self.pending_times.partition_point(|t| *t <= pts);
+        self.pending_times.insert(at, pts);
         let mut frames = Vec::new();
         for nal in &nals {
             if !matches!(nal.nal_unit_type, NalUnitType::Slice | NalUnitType::SliceIdr) {
                 continue;
             }
-            frames.extend(inner.decode_nal_with_meta(nal, pts).ok()?);
+            frames.extend(inner.decode_nal(nal).ok()?);
             if frames.len() > MAX_REORDER as usize + 2 {
                 return None;
             }
@@ -149,9 +158,13 @@ impl Avc {
         self.convert(frames)
     }
 
-    fn convert(&mut self, frames: Vec<(Frame, f64)>) -> Option<Vec<VideoFrame>> {
+    fn convert(&mut self, frames: Vec<Frame>) -> Option<Vec<VideoFrame>> {
         let mut out = Vec::with_capacity(frames.len());
-        for (frame, pts) in frames {
+        if frames.len() > self.pending_times.len() {
+            return None;
+        }
+        for frame in frames {
+            let pts = self.pending_times.remove(0);
             if !pts.is_finite() || self.last_pts.is_some_and(|t| pts < t) {
                 return None;
             }
@@ -175,7 +188,7 @@ impl VideoDecoder for Avc {
 
     fn end_of_stream(&mut self) -> Vec<VideoFrame> {
         let Some(mut inner) = self.inner.take() else { return Vec::new() };
-        self.convert(inner.flush_with_meta()).unwrap_or_default()
+        self.convert(inner.flush()).unwrap_or_default()
     }
 
     fn flush(&mut self) {
@@ -268,6 +281,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn file_reader_decode_timestamps_still_present_all_b_pictures() {
+        let t = track(BLUE);
+        let mut d = Avc::new(&t.info.codec_private).unwrap();
+        let mut output = Vec::new();
+        for f in &t.frames {
+            output.extend(d.decode(&f.data, f.dts));
+        }
+        output.extend(d.end_of_stream());
+        assert_eq!(output.iter().map(|f| f.pts).collect::<Vec<_>>(), t.frames.iter().map(|f| f.dts).collect::<Vec<_>>());
+        assert!(d.pending_times.is_empty());
     }
 
     #[test]
