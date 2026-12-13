@@ -1290,15 +1290,19 @@ fn e_closest(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
 // geometry ---------------------------------------------------------------------
 
 pub(crate) fn node_rect(n: NodeRef) -> rabbithole_gfx::Rect {
-    if let Some(frame) = frame_id_of(n.doc) {
-        return with_env(|env| env.frame_node_rect(frame, n.node)).unwrap_or_default();
+    node_layout_rect(n, frame_id_of(n.doc)).unwrap_or_default()
+}
+
+fn node_layout_rect(n: NodeRef, frame: Option<u64>) -> Option<rabbithole_gfx::Rect> {
+    if let Some(frame) = frame {
+        return with_env(|env| env.frame_node_rect(frame, n.node));
     }
     if n.doc != 0 {
-        return rabbithole_gfx::Rect::default();
+        return None;
     }
     with_env(|env| {
         env.ensure_layout();
-        env.node_rect(n.node).unwrap_or_default()
+        env.node_rect(n.node)
     })
 }
 
@@ -1505,15 +1509,13 @@ fn is_body(n: NodeRef) -> bool {
 /// CSSOM offsets include positioning but ignore CSS transforms and the
 /// translation of a scroll container's contents. Sizes still use node_rect.
 fn offset_position(n: NodeRef) -> (f32, f32) {
-    let r = node_rect(n);
+    // A missing box must stay at zero even inside a scrolled or positioned
+    // container. A real box with zero width and height still has a position.
+    let frame = frame_id_of(n.doc);
+    let Some(r) = node_layout_rect(n, frame) else { return (0.0, 0.0) };
     let parent = offset_parent_of(n);
     let (ox, oy) = offset_origin(n, parent);
-    let frame = frame_id_of(n.doc);
-    let (dx, dy) = if n.doc == 0 || frame.is_some() {
-        with_env(|env| env.offset_adjustment(frame, n.node, parent))
-    } else {
-        (0.0, 0.0)
-    };
+    let (dx, dy) = with_env(|env| env.offset_adjustment(frame, n.node, parent));
     (r.x - ox + dx, r.y - oy + dy)
 }
 

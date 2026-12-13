@@ -188,6 +188,32 @@ fn sticky_client_rects_follow_the_nearest_scrollport_in_both_axes() {
 }
 
 #[test]
+fn scrolled_offsets_distinguish_missing_boxes_from_empty_ones() {
+    let (engine, mut page) = load(r#"
+        <div style="height:25px"></div>
+        <div id=port style="position:relative;overflow:hidden;width:120px;height:120px;padding:8px">
+            <div style="width:800px;height:700px">
+                <div id=gone style="display:none"></div>
+                <div id=contents style="display:contents"><div style="height:35px"></div></div>
+                <div id=empty style="width:0;height:0"></div>
+            </div>
+        </div>
+    "#);
+    let result = eval(&engine, &mut page, r#"
+        const port = document.getElementById('port');
+        const sample = () => ['gone','contents','empty'].map(id => {
+            const el = document.getElementById(id);
+            return [el.offsetLeft, el.offsetTop].join(',');
+        }).join('|');
+        const first = sample();
+        port.scrollLeft = 71;
+        port.scrollTop = 100;
+        [first, sample()].join('/');
+    "#);
+    assert_eq!(result, "0,0|0,0|8,43/0,0|0,0|8,43");
+}
+
+#[test]
 fn sticky_offsets_use_the_padding_edge_and_ignore_transforms() {
     let (engine, mut page) = load(r#"
         <div id=port style="position:relative;overflow:hidden;border:4px solid;padding:7px;width:200px;height:200px">
