@@ -107,7 +107,7 @@ fn client_geometry_keeps_viewport_fixed_boxes_in_place_during_scroll() {
 }
 
 #[test]
-fn sticky_client_rects_follow_the_viewport_and_keep_layout_offsets() {
+fn sticky_client_rects_follow_the_viewport_while_offsets_track_positioning() {
     let (engine, mut page) = load(r#"
         <body style="height:3000px">
         <header id=bar style="position:sticky;top:0;height:50px"><span id=label>One<br>Two</span></header>
@@ -129,7 +129,9 @@ fn sticky_client_rects_follow_the_viewport_and_keep_layout_offsets() {
         };
         [sample(240), sample(192), sample(0)].join('|')
     "#);
-    assert_eq!(result, "240,0,42,true|192,0,42,true|0,0,42,true");
+    // The local viewport top stays at zero while the offset from the
+    // document origin tracks the sticky displacement.
+    assert_eq!(result, "240,240,42,true|192,192,42,true|0,0,42,true");
 }
 
 #[test]
@@ -148,7 +150,9 @@ fn sticky_client_rects_stop_at_the_containing_block() {
             return [bar.getBoundingClientRect().top, bar.getClientRects()[0].top, bar.offsetTop].join(',');
         }).join('|')
     "#);
-    assert_eq!(result, "45,45,125|10,10,125|-25,-25,125|125,125,125");
+    // Normal flow, stuck, clamped to the section's bottom, then reset.
+    // The element's CSS scale does not multiply the offset.
+    assert_eq!(result, "45,45,125|10,10,250|-25,-25,475|125,125,125");
 }
 
 #[test]
@@ -169,7 +173,8 @@ fn sticky_client_rects_follow_the_nearest_scrollport_in_both_axes() {
         const child = document.getElementById('child');
         const sample = () => {
             const a = bar.getBoundingClientRect(), b = child.getClientRects()[0];
-            return [port.scrollLeft, port.scrollTop, a.left, a.top, b.left, b.top].join(',');
+            return [port.scrollLeft, port.scrollTop, a.left, a.top, b.left, b.top,
+                bar.offsetLeft, bar.offsetTop, child.offsetLeft, child.offsetTop].join(',');
         };
         port.scrollLeft = 80;
         port.scrollTop = 240;
@@ -177,7 +182,72 @@ fn sticky_client_rects_follow_the_nearest_scrollport_in_both_axes() {
         window.scrollTo(0, 50);
         [first, sample()].join('|')
     "#);
-    assert_eq!(result, "80,240,12,109,12,109|80,240,12,59,12,59");
+    // A static scroll container is between the sticky box and the body.
+    // Its scroll offsets are restored exactly once, even after page scroll.
+    assert_eq!(result, "80,240,12,109,12,109,92,349,0,0|80,240,12,59,12,59,92,349,0,0");
+}
+
+#[test]
+fn sticky_offsets_use_the_padding_edge_and_ignore_transforms() {
+    let (engine, mut page) = load(r#"
+        <div id=port style="position:relative;overflow:hidden;border:4px solid;padding:7px;width:200px;height:200px">
+            <div id=content style="width:900px;height:900px">
+                <div id=bar style="position:sticky;left:20px;top:50px;width:100px;height:100px;border:3px solid;padding:7px 11px;transform:translate(31px,39px)">
+                    <div id=child style="width:10px;height:10px"></div>
+                </div>
+            </div>
+        </div>
+    "#);
+    let result = eval(&engine, &mut page, r#"
+        const port = document.getElementById('port'), bar = document.getElementById('bar');
+        const content = document.getElementById('content'), child = document.getElementById('child');
+        const sample = () => [bar.offsetParent === port, child.offsetParent === bar,
+            content.offsetLeft, content.offsetTop, bar.offsetLeft, bar.offsetTop,
+            child.offsetLeft, child.offsetTop].join(',');
+        port.scrollLeft = 75;
+        port.scrollTop = 100;
+        const before = sample();
+        const spacer = document.createElement('div');
+        spacer.style.height = '65px';
+        content.insertBefore(spacer, bar);
+        [before, sample()].join('|')
+    "#);
+    // The sticky offset is the scroll distance plus its inset. A normal
+    // child shares the movement and remains at its parent's padding.
+    assert_eq!(result, ["true,true,7,7,95,150,11,7"; 2].join("|"));
+}
+
+#[test]
+fn sticky_offsets_respect_margins_and_an_already_stuck_parent() {
+    let (engine, mut page) = load(r#"
+        <div id=port style="position:relative;overflow:hidden;height:200px">
+            <div style="height:500px">
+                <div style="height:100px"></div>
+                <div id=group style="height:300px">
+                    <div style="height:100px"></div>
+                    <div id=outer style="position:sticky;top:50px;height:100px">
+                        <div id=inner style="position:sticky;top:60px;height:50px"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    "#);
+    let result = eval(&engine, &mut page, r#"
+        const port = document.getElementById('port'), group = document.getElementById('group');
+        const outer = document.getElementById('outer'), inner = document.getElementById('inner');
+        const sample = y => {
+            port.scrollTop = y;
+            return [group.offsetTop, outer.offsetTop, inner.offsetTop].join(',');
+        };
+        const nested = [100, 145, 200, 300].map(sample).join('|');
+        outer.style.margin = '15px';
+        const margins = [100, 200, 300].map(y => { port.scrollTop = y; return outer.offsetTop; });
+        [nested, margins.join(',')].join('|')
+    "#);
+    // The inner box can stick first. Once both are stuck only the 10px
+    // difference remains, until the containing block limits each box.
+    // Margins constrain the endpoints but do not change the sticky inset.
+    assert_eq!(result, "100,200,0|100,200,5|100,250,10|100,300,50|215,250,285");
 }
 
 #[test]

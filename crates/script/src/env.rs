@@ -70,6 +70,10 @@ pub trait HostEnv {
     }
     /// Border box of a node in document coordinates (after `ensure_layout`).
     fn node_rect(&mut self, node: NodeId) -> Option<Rect>;
+    /// Corrections to the layout position for offsetLeft and offsetTop.
+    fn offset_adjustment(&mut self, _frame: Option<u64>, _node: NodeId, _parent: Option<NodeId>) -> (f32, f32) {
+        (0.0, 0.0)
+    }
     /// Pointer coordinates relative to the target's padding edge.
     fn mouse_offset(&mut self, node: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
         let rect = self.node_rect(node)?;

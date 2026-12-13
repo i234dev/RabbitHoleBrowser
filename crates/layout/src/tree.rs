@@ -1497,9 +1497,58 @@ impl LayoutTree {
         Some(physical_rect(coordinates, Rect::new(first.x, first.y, p.border.w, p.border.h)))
     }
 
+    /// Recover the position relative to the offset parent's padding edge.
+    /// Its own movement cancels, but scrolling its contents moves only the
+    /// descendant. Ignore CSS transforms throughout this calculation.
+    pub fn offset_adjustment(&self, doc: &rabbithole_dom::Document, styles: &rabbithole_style::StyledTree, node: NodeId, parent: Option<NodeId>, scroll: (f32, f32)) -> (f32, f32) {
+        let (mut dx, mut dy) = (0.0, 0.0);
+        let mut current = Some(node);
+        let mut escaping = None;
+        while let Some(n) = current {
+            current = doc.flat_parent(n);
+            let Some(style) = styles.get(n) else { continue };
+            if n != node {
+                // Out-of-flow boxes escape scroll containers between the
+                // box and its containing block (see block::scroll_contents).
+                if escaping.is_some_and(|position| match position {
+                    Position::Fixed => style.establishes_fixed_containing_block(),
+                    _ => crate::block::contains_absolutes(style),
+                }) {
+                    escaping = None;
+                }
+                if escaping.is_none() && (style.overflow_x.clips() || style.overflow_y.clips()) {
+                    if let Some((b, coordinates)) = self.box_and_coordinates(doc, n) {
+                        let (x, y) = physical_vector(coordinates, b.scroll_offset);
+                        dx += x;
+                        dy += y;
+                    }
+                }
+                if Some(n) == parent {
+                    break;
+                }
+            }
+            if escaping.is_none() && style.position == Position::Sticky {
+                let (x, y) = self.sticky_displacement(doc, n, scroll, true);
+                dx += x;
+                dy += y;
+            }
+            if doc.top_layer.contains(&n) {
+                break;
+            }
+            if escaping.is_none() && matches!(style.position, Position::Absolute | Position::Fixed) {
+                escaping = Some(style.position);
+            }
+        }
+        (dx, dy)
+    }
+
     /// Displacement of this sticky box in physical document coordinates.
     /// A CSSOM read can follow layout before a display list has been built.
     pub fn sticky_offset_in_document(&self, doc: &rabbithole_dom::Document, node: NodeId, scroll: (f32, f32)) -> (f32, f32) {
+        self.sticky_displacement(doc, node, scroll, false)
+    }
+
+    fn sticky_displacement(&self, doc: &rabbithole_dom::Document, node: NodeId, scroll: (f32, f32), relative: bool) -> (f32, f32) {
         let Some(path) = guided_path(&self.root, doc, node) else { return (0.0, 0.0) };
         let viewport = Rect::new(scroll.0, scroll.1, self.viewport.0, self.viewport.1);
         let mut port = viewport;
@@ -1507,6 +1556,12 @@ impl LayoutTree {
         let mut coordinates = None;
         let mut b = &self.root;
         for index in path {
+            // An inner sticky offset is relative to its already displaced
+            // ancestor. An intervening scrollport sets its own origin below.
+            if relative && b.style.position == Position::Sticky {
+                let (x, y) = b.sticky_offset(port, cb);
+                port = port.translate(-x, -y);
+            }
             cb = b.flow_containing_block(cb);
             // Scrolling an element already translated its contents in layout.
             // Use the nearest clip without subtracting that offset again.
@@ -1523,13 +1578,7 @@ impl LayoutTree {
                 port = Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
             }
         }
-        let (dx, dy) = b.sticky_offset(port, cb);
-        // A displacement is a vector, so only the linear part of the
-        // writing-mode mapping applies.
-        match coordinates {
-            Some(m) => (m[0] * dx + m[2] * dy, m[1] * dx + m[3] * dy),
-            None => (dx, dy),
-        }
+        physical_vector(coordinates, b.sticky_offset(port, cb))
     }
 
     /// The used motion-path transform, including the element's other CSS
@@ -1834,6 +1883,14 @@ impl Hit {
 pub fn layout_document(ctx: &LayoutContext) -> LayoutTree {
     let mut layouter = crate::block::Layouter::new(ctx);
     layouter.layout_document()
+}
+
+// Only the linear part of the writing-mode mapping applies to a displacement.
+fn physical_vector(coordinates: Option<Matrix>, (dx, dy): (f32, f32)) -> (f32, f32) {
+    match coordinates {
+        Some(m) => (m[0] * dx + m[2] * dy, m[1] * dx + m[3] * dy),
+        None => (dx, dy),
+    }
 }
 
 pub(crate) fn physical_rect(coordinates: Option<Matrix>, rect: Rect) -> Rect {

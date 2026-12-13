@@ -1479,8 +1479,8 @@ fn layout_offset_parent(node: NodeId) -> Option<NodeId> {
 /// the document origin for no offsetParent and for a static body (as in
 /// browsers: an element in the body is offset from the page, body margin
 /// included).
-fn offset_origin(n: NodeRef) -> (f32, f32) {
-    let Some(p) = offset_parent_of(n) else { return (0.0, 0.0) };
+fn offset_origin(n: NodeRef, parent: Option<NodeId>) -> (f32, f32) {
+    let Some(p) = parent else { return (0.0, 0.0) };
     let pr = NodeRef { doc: n.doc, node: p };
     if n.doc != 0 {
         let r = node_rect(pr);
@@ -1502,14 +1502,27 @@ fn is_body(n: NodeRef) -> bool {
     with_doc(n.doc, |doc| doc.is_element(n.node, "body"))
 }
 
+/// CSSOM offsets include positioning but ignore CSS transforms and the
+/// translation of a scroll container's contents. Sizes still use node_rect.
+fn offset_position(n: NodeRef) -> (f32, f32) {
+    let r = node_rect(n);
+    let parent = offset_parent_of(n);
+    let (ox, oy) = offset_origin(n, parent);
+    let frame = frame_id_of(n.doc);
+    let (dx, dy) = if n.doc == 0 || frame.is_some() {
+        with_env(|env| env.offset_adjustment(frame, n.node, parent))
+    } else {
+        (0.0, 0.0)
+    };
+    (r.x - ox + dx, r.y - oy + dy)
+}
+
 fn e_offset_top(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetTop")?;
     if is_body(n) {
         return Ok(Value::Number(0.0));
     }
-    let r = node_rect(n);
-    let (_, oy) = offset_origin(n);
-    Ok(Value::Number((r.y - oy).round() as f64))
+    Ok(Value::Number(offset_position(n).1.round() as f64))
 }
 
 fn e_offset_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1517,9 +1530,7 @@ fn e_offset_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     if is_body(n) {
         return Ok(Value::Number(0.0));
     }
-    let r = node_rect(n);
-    let (ox, _) = offset_origin(n);
-    Ok(Value::Number((r.x - ox).round() as f64))
+    Ok(Value::Number(offset_position(n).0.round() as f64))
 }
 
 fn e_offset_parent(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

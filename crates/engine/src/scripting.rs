@@ -767,6 +767,14 @@ impl HostEnv for EngineEnv<'_> {
         // A box broken across columns has its unfragmented size here.
         r.map(|r| self.page.layout.unfragmented_rect(&self.page.doc, node).unwrap_or(r))
     }
+    fn offset_adjustment(&mut self, frame: Option<u64>, node: NodeId, parent: Option<NodeId>) -> (f32, f32) {
+        self.with_frame_layout(frame, |page| {
+            if page.scroll_offsets.is_empty() && page.styles.get(node).is_none_or(|s| s.position != rabbithole_style::Position::Sticky) {
+                return Some((0.0, 0.0));
+            }
+            Some(page.layout.offset_adjustment(&page.doc, &page.styles, node, parent, page.page_scroll))
+        }).unwrap_or_default()
+    }
     fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
         self.ensure_layout();
         self.page.client_rects_of(node)
