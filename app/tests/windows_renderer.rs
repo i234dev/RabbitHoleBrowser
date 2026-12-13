@@ -74,8 +74,8 @@ fn respond(mut stream: TcpStream) {
     } else if request.starts_with("get /scroll ") {
         ("", "<!doctype html><style>
           body {margin:0; height:4000px}
-          header {position:sticky; top:0; height:50px; background:rgb(0,200,0)}
-          main {margin-top:270px; height:20px; background:rgb(200,0,0)}
+          header {position:sticky; top:clamp(8px,5%,24px); height:50px; background:rgb(0,200,0)}
+          main {margin-top:350px; height:20px; background:rgb(200,0,0)}
           aside {position:fixed; inset:0; background:rgba(0,0,0,.25); pointer-events:none; z-index:5}
           </style><header>heading</header><main></main><aside></aside>")
     } else if request.starts_with("get /set ") {
@@ -267,18 +267,21 @@ fn wheel_scroll_reaches_the_renderer_and_preserves_a_sticky_heading() {
             "open http://{addr}/scroll
 wait-load 20
 tabs
+expect-eval document.querySelector('header').getBoundingClientRect().top 24
 shot start
 wheel 200 300 0 240
 shot down
 wait 0.5
 expect-eval window.scrollY 240
-expect-eval document.querySelector('header').getBoundingClientRect().top 0
+expect-eval document.querySelector('header').getBoundingClientRect().top 24
+expect-eval document.querySelector('header').offsetTop 264
 shot down-painted
 wheel 200 300 0 -48
 shot up
 wait 0.5
 expect-eval window.scrollY 192
-expect-eval document.querySelector('header').getBoundingClientRect().top 0
+expect-eval document.querySelector('header').getBoundingClientRect().top 24
+expect-eval document.querySelector('header').offsetTop 216
 shot up-painted
 tabs"
         );
@@ -287,6 +290,8 @@ tabs"
         assert_eq!(pids.len(), 2);
         assert_eq!(pids[0], pids[1]);
 
+        // The viewport is 700 CSS pixels high. Its math inset resolves to
+        // 24px in the renderer and must survive the trip to the browser.
         // Sample away from text and scrollbars. The fixed overlay darkens
         // both bands by 25%. Check the immediate scroll and the new frame
         // without assuming a particular height for the browser chrome.
@@ -303,7 +308,9 @@ tabs"
             assert_eq!(header.len(), 50, "{name}");
             let y = *top.get_or_insert(header[0]);
             assert_eq!(header, (y..y + 50).collect::<Vec<_>>(), "{name}");
-            let content_y = y + 320 - scroll;
+            // In normal flow the marker starts at 50 + 350. The sticky
+            // translation moves the header alone, leaving the marker there.
+            let content_y = y + (400 - 24) - scroll;
             assert_eq!(marker, (content_y..content_y + 20).collect::<Vec<_>>(), "{name}");
         }
     });
