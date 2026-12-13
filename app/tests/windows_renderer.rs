@@ -71,6 +71,8 @@ fn respond(mut stream: TcpStream) {
     }
     let (headers, page) = if request.starts_with("get /module-page ") {
         ("", "<!doctype html><script type=module src='/entry.js'></script><body>module test")
+    } else if request.starts_with("get /scroll ") {
+        ("", "<!doctype html><body style='margin:0;height:4000px'><header style='position:sticky;top:0;height:50px'>heading</header>")
     } else if request.starts_with("get /set ") {
         ("Set-Cookie: session=broker; Path=/; HttpOnly\r\n", "<title>start</title><body>first")
     } else if request.starts_with("get /read ") && request.lines().any(|l| l.trim() == "cookie: session=broker") {
@@ -242,6 +244,28 @@ fn external_module_runs_once_across_import_and_script_insertion_in_a_renderer() 
         assert!(!report.contains("tab crashed:"), "{report}");
         assert!(report.contains("until: reached after "), "{report}");
         assert!(report.contains("eval: '1|true'"), "{report}");
+    });
+}
+
+#[test]
+fn wheel_scroll_reaches_the_renderer_and_preserves_a_sticky_heading() {
+    with_server(|addr| {
+        let pids = session_pids(&format!(
+            "open http://{addr}/scroll
+wait-load 20
+tabs
+wheel 200 300 0 240
+wait 0.5
+expect-eval window.scrollY 240
+expect-eval document.querySelector('header').getBoundingClientRect().top 0
+wheel 200 300 0 -48
+wait 0.5
+expect-eval window.scrollY 192
+expect-eval document.querySelector('header').getBoundingClientRect().top 0
+tabs"
+        ));
+        assert_eq!(pids.len(), 2);
+        assert_eq!(pids[0], pids[1]);
     });
 }
 

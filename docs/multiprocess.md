@@ -285,6 +285,10 @@ Not implemented yet:
   limit's worth of sites are open.
 - `ui-session` drives the real `App` headlessly, including cross-site swaps
   and popups. Its session checks do not exercise a native window and compositor.
+  Use `wheel X Y DX DY` for a pixel wheel event at viewport coordinates X and
+  Y. All four values are in CSS pixels. Positive deltas scroll right and down.
+  An immediate `shot NAME` captures the browser before processing more renderer
+  messages. Use `wait` and another `shot` to compare with the next painted frame.
 
 ### Utility processes (later)
 

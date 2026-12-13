@@ -14,6 +14,7 @@
 //! open URL | newtab URL | back | forward | reload | close-tab | tab N
 //! wait-load [SECONDS] | wait SECONDS
 //! click X Y            (CSS viewport coordinates, real pointer events)
+//! wheel X Y DX DY      (CSS viewport pixels, positive right/down, no wait)
 //! click-text TEXT      (script click on the first link or button with that text)
 //! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
 //! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
@@ -44,6 +45,18 @@ const FRAME: Duration = Duration::from_millis(16);
 const SETTLE: Duration = Duration::from_millis(600);
 
 type Msg = (u64, u64, FromContent);
+
+fn wheel_input(arg: &str) -> Result<[f32; 4], &'static str> {
+    let mut values = arg.split_whitespace();
+    let mut out = [0.0; 4];
+    for v in &mut out {
+        *v = values.next().and_then(|s| s.parse::<f32>().ok()).filter(|x| x.is_finite()).ok_or("wheel needs finite X Y DX DY in CSS pixels")?;
+    }
+    if values.next().is_some() {
+        return Err("wheel needs X Y DX DY");
+    }
+    Ok(out)
+}
 
 /// Log lines about refused requests and protocol trouble (stderr is teed).
 #[cfg(unix)]
@@ -331,6 +344,25 @@ impl Session {
                 self.pump(SETTLE);
                 Ok(String::new())
             }
+            "wheel" => {
+                let [x, y, dx, dy] = wheel_input(arg)?;
+                let area = self.app.chrome().page_area();
+                let scale = self.app.page_scale();
+                let pos = winit::dpi::PhysicalPosition::new((area.x + x * scale) as f64, (area.y + y * scale) as f64);
+                if self.app.to_css(pos).is_none() {
+                    return Err("wheel position outside the page".into());
+                }
+                let (dx, dy) = (-dx * scale, -dy * scale);
+                if !dx.is_finite() || !dy.is_finite() {
+                    return Err("wheel delta too large".into());
+                }
+                self.app.cursor = pos;
+                let delta = winit::dpi::PhysicalPosition::new(dx as f64, dy as f64);
+                self.app.handle_wheel(winit::event::MouseScrollDelta::PixelDelta(delta));
+                // A following shot can capture the browser's immediate scroll
+                // before the renderer supplies its next frame.
+                Ok(String::new())
+            }
             "click-text" => {
                 need("the text")?;
                 let js = format!(
@@ -615,7 +647,15 @@ fn tee_stderr() {
 
 #[cfg(test)]
 mod tests {
-    use super::js_string;
+    use super::{js_string, wheel_input};
+
+    #[test]
+    fn wheel_requires_four_finite_coordinates_and_deltas() {
+        assert_eq!(wheel_input("40 80 0 -12.5"), Ok([40.0, 80.0, 0.0, -12.5]));
+        for bad in ["40 80 1", "40 80 1 2 3", "0 0 NaN 5", "0 0 1 inf", "0 0 0 1e50"] {
+            assert!(wheel_input(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn js_strings_are_escaped() {

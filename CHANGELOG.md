@@ -22,8 +22,13 @@ remains limited to isolated test profiles. Image downscaling reuses bounded
 filter weights.
 
 External JavaScript modules now run once per URL in a document, including
-when a dependency imports the entry script again. Each importer must pass
-the content security policy checks. On Windows, `ui-session` reports browser
+when a dependency imports the entry script again. The loader checks the
+content security policy for each importer, including object URLs and
+redirects during parallel module downloads. Scripts inserted with object
+URLs also honor integrity metadata.
+
+The `ui-session` test driver can capture a page immediately after a wheel
+event and again after the renderer responds. On Windows it reports browser
 refusal log lines and rejected renderer messages separately.
 
 Video playback now checks decoder startup before accepting a file's
