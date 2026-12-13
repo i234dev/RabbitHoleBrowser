@@ -180,30 +180,50 @@ fn wait_clear_still_waits_for_delayed_image_pixels() {
     let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url=format!("http://{}/square.png",listener.local_addr().unwrap());
-    std::thread::spawn(move||{
-      let end=std::time::Instant::now()+Duration::from_secs(3);
-      while std::time::Instant::now()<end {
-        match listener.accept() {
-          Ok((mut stream,_))=>{
-            let _=stream.set_read_timeout(Some(Duration::from_secs(1)));
-            let mut request=[0;2048];let _=stream.read(&mut request);
-            std::thread::sleep(Duration::from_millis(60));
-            let head=format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",png.len());
-            let _=stream.write_all(head.as_bytes());let _=stream.write_all(&png);break;
-          }
-          Err(error) if error.kind()==std::io::ErrorKind::WouldBlock=>std::thread::sleep(Duration::from_millis(5)),
-          Err(_)=>break,
-        }
-      }
-    });
     let (mut engine,mut page)=fixture("<div id=target><img id=image style='width:100px;height:100px'></div>",&code(&format!(r#"
       target.addEventListener('click',()=>{{image.src='{url}';root.classList.remove('reftest-wait');}});
       send([{{type:'pointerMove',x:10,y:10}},{{type:'pointerDown',button:0}},{{type:'pointerUp',button:0}}]);
     "#)));
     engine.loader.load_images=true;
     engine.loader.prefetch_images=false;
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        // Winsock can inherit the listener's nonblocking mode. Consume the
+        // complete GET before replying so close never discards unread headers.
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let mut request = [0; 16 * 1024];
+        let mut len = 0;
+        while !request[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+            assert!(len < request.len(), "image request headers too large");
+            let n = stream.read(&mut request[len..])?;
+            assert!(n > 0, "incomplete image request after {len} bytes");
+            len += n;
+        }
+        assert!(request[..len].starts_with(b"GET /square.png HTTP/1."), "unexpected image request");
+        // Preserve the delayed image fixture after the click clears reftest-wait.
+        std::thread::sleep(Duration::from_millis(60));
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(&png)
+    });
     let started=std::time::Instant::now();
-    let frame=finish(&engine,&mut page,Duration::from_secs(2)).unwrap();
+    let frame = finish(&engine, &mut page, Duration::from_secs(2));
+    let elapsed = started.elapsed();
+    // Joining after capture cannot give the renderer extra time to paint.
+    let served = server.join().expect("image server panicked");
+    let frame = frame.unwrap_or_else(|e| panic!("image capture failed {e}, server {served:?}"));
+    served.expect("failed to serve delayed image");
     let pixel=&frame.rgba[(10*frame.width as usize+10)*4..][..4];
     if pixel!=[0,255,0,255] {
         // Intermittent on Windows CI only: report what the image area holds.
@@ -215,7 +235,7 @@ fn wait_clear_still_waits_for_delayed_image_pixels() {
         let mut colors:Vec<_>=colors.into_iter().collect();
         colors.sort_by(|a,b|b.1.cmp(&a.1));
         colors.truncate(8);
-        panic!("pixel {pixel:?} after {:?}; images in flight {}; image area colors {colors:?}",started.elapsed(),page.images_in_flight());
+        panic!("pixel {pixel:?} after {:?}; images in flight {}; image area colors {colors:?}",elapsed,page.images_in_flight());
     }
 }
 
