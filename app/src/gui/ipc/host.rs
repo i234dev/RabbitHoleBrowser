@@ -1195,6 +1195,32 @@ fn reap(process: &Process) -> Option<std::process::ExitStatus> {
     }
 }
 
+/// The parent already verified the suspended process before resuming it.
+/// On Windows also require the child's matching startup report before
+/// the first broker operation. Never treat a progress message as readiness.
+#[cfg(windows)]
+fn valid_startup_message(ready: bool, message: &ToBrowser) -> bool {
+    match message {
+        ToBrowser::Sandbox { layers } => !ready && layers.iter().map(String::as_str).eq(super::child::WINDOWS_LAYERS),
+        _ => ready,
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_requires_one_complete_startup_report_before_serving_requests() {
+    let report = |layers: &[&str]| ToBrowser::Sandbox { layers: layers.iter().map(|s| s.to_string()).collect() };
+    let expected = super::child::WINDOWS_LAYERS;
+    let request = ToBrowser::NetCancel { id: 1 };
+    assert!(!valid_startup_message(false, &request));
+    assert!(!valid_startup_message(false, &report(&[])));
+    assert!(!valid_startup_message(false, &report(&expected[..3])));
+    assert!(!valid_startup_message(false, &report(&["job"; 4])));
+    assert!(valid_startup_message(false, &report(&expected)));
+    assert!(!valid_startup_message(true, &report(&expected)));
+    assert!(valid_startup_message(true, &request));
+}
+
 /// Handles one message; false on a protocol violation.
 fn handle_message(process: &Arc<Process>, message: Message) -> bool {
     #[cfg(target_os = "macos")]
@@ -1221,6 +1247,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
     #[cfg(any(target_os = "linux", windows))]
     let Ok(decoded) = from_bytes::<ToBrowser>(&message.payload) else { return false };
     let fds = message.fds;
+    #[cfg(windows)]
+    if !fds.is_empty() || !valid_startup_message(lock(&process.sandbox).is_some(), &decoded) {
+        return false;
+    }
     match decoded {
         ToBrowser::FromTab { tab, epoch, msg } => {
             if !fds.is_empty() {

@@ -164,10 +164,12 @@ fn verify(process: HANDLE, job: HANDLE) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) const WINDOWS_LAYERS: [&str; 4] = ["restricted token", "LPAC", "job", "Win32k lockdown"];
+
 pub fn check_sandbox() -> io::Result<Vec<String>> {
     // SAFETY: NULL selects our own immediate job for the queries.
     verify(unsafe { GetCurrentProcess() }, null_mut())?;
-    Ok(["restricted token", "LPAC", "job", "Win32k lockdown"].map(String::from).into())
+    Ok(WINDOWS_LAYERS.map(String::from).into())
 }
 
 pub struct Child {
