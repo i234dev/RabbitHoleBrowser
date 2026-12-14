@@ -34,6 +34,7 @@ pub mod netlog;
 pub mod robots;
 pub mod blocker;
 pub mod orb;
+mod rec;
 
 pub use url::{percent_decode, percent_encode_component, site_of, site_key, Url};
 pub use broker::{AbortHandle, BrokeredResponse, BrokeredSocket, LocalNetworkBroker, NetworkBroker, SocketWriter};

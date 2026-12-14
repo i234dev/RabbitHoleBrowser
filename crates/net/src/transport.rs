@@ -142,6 +142,9 @@ pub fn direct_network_forbidden() -> bool {
 
 /// `Err` when [`forbid_direct_network`] applies to this thread.
 pub fn check_direct_network() -> io::Result<()> {
+    if crate::rec::replayer().is_some() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "network access is off while replaying a recording (RH_NET_REPLAY)"));
+    }
     if direct_network_forbidden() {
         Err(io::Error::new(io::ErrorKind::PermissionDenied, "direct network access is forbidden in this process (use the network broker)"))
     } else {

@@ -1601,9 +1601,19 @@ impl Fetcher {
     #[allow(clippy::too_many_arguments)]
     fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool) -> Result<Hop, FetchError> {
         let key = url.without_fragment().to_string();
+        // Test tool (`RH_NET_REPLAY`): serve from a recording, never the network.
+        if let Some(store) = crate::rec::replayer() {
+            return match store.find(method, &key) {
+                Some(r) => {
+                    let len = r.body.len() as u64;
+                    Ok(Hop { status: r.status, reason: Some(r.reason), headers: r.headers, body: Box::new(std::io::Cursor::new(r.body)), content_length: Some(len), h1_framing: None, body_abort: None })
+                }
+                None => Err(FetchError::Io(format!("replay: no recorded response for {method} {key}"))),
+            };
+        }
         let conditional = ["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range"].iter().any(|name| has_header(headers, name));
         let mode = if fetch_cache_headers && mode == CacheMode::Default && conditional { CacheMode::NoStore } else { mode };
-        let cache = self.net.cache.clone().filter(|_| method == "GET" && !conditional && !has_header(headers, "range") && mode != CacheMode::NoStore);
+        let cache = self.net.cache.clone().filter(|_| method == "GET" && !conditional && !has_header(headers, "range") && mode != CacheMode::NoStore && crate::rec::recorder().is_none());
         let mut send_headers = headers.to_vec();
         let mut stale: Option<Arc<CacheEntry>> = None;
         if let Some(c) = &cache {
@@ -1704,6 +1714,11 @@ impl Fetcher {
                 times: (t_req, t_resp),
             }),
             _ => decoded,
+        };
+        // Test tool (`RH_NET_RECORD`): store the decoded body once it was read.
+        let body: Box<dyn Read + Send> = match crate::rec::recorder() {
+            Some(store) => Box::new(crate::rec::RecordTee::new(body, store, method, &url.without_fragment().to_string(), resp.status, &resp.reason, &resp.headers)),
+            None => body,
         };
         Ok(Hop { status: resp.status, reason: Some(resp.reason), headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort })
     }
