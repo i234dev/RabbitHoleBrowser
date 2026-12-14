@@ -2136,7 +2136,7 @@ impl App {
         if !self.ensure_process(idx, Some(site)) {
             self.browsing_contexts.cancel_handoff(id, tab, epoch, ticket);
             if idx == self.active {
-                self.set_status(sites::FULL.into());
+                self.set_status(sites::FULL);
             }
             return;
         }

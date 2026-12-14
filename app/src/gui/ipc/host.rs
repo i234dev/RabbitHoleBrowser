@@ -244,13 +244,9 @@ pub fn process_model() -> ProcessModel {
     *MODEL.get_or_init(|| parse_model(std::env::var("RH_PROCESS_MODEL").ok().as_deref()))
 }
 
-/// Renderer processes with the site model: enabled and not `per-tab`.
+/// Both process models enforce site boundaries. Per-tab disables reuse.
 pub fn site_mode() -> bool {
-    #[cfg(test)]
-    if let Some(host) = HOST_FOR_TESTS.with(|h| h.borrow().clone()) {
-        return enabled() && host.model == ProcessModel::Site;
-    }
-    enabled() && process_model() == ProcessModel::Site
+    enabled()
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -365,7 +361,7 @@ struct Process {
     /// No tab may join: the last tab left, or the renderer died. Set under
     /// the `tabs` lock.
     closing: AtomicBool,
-    /// Apply the site policy (false: the `per-tab` model, which has none).
+    /// Always enabled outside unbound unit test fixtures.
     restrict: bool,
     /// What the renderer's requests run with.
     net: Mutex<NetSettings>,
@@ -748,7 +744,9 @@ impl Host {
             let process = match joined {
                 Some(p) => p,
                 None => {
-                    let p = spawn_process(&config, key.clone(), self.model == ProcessModel::Site, tab, epoch, entry.clone())?;
+                    // Only low-level unit fixtures can request an unbound worker.
+                    let restrict = !cfg!(test) || key.is_some() || self.model == ProcessModel::Site;
+                    let p = spawn_process(&config, key.clone(), restrict, tab, epoch, entry.clone())?;
                     #[cfg(windows)]
                     {
                         let mut pending = lock(&self.pending);
@@ -2438,6 +2436,10 @@ pub(crate) mod tests {
         let (h2, _r2) = t.spawn(2, 1, Some(A));
         assert_ne!(pid_of(&h1), pid_of(&h2));
         assert_eq!(t.count(), 2);
+        assert!(site_mode());
+        assert!(process_hosts(pid_of(&h1), 1, 1, A));
+        assert!(!process_hosts(pid_of(&h1), 1, 1, B));
+        assert!(lock(&host().procs).iter().all(|p| p.scope().restrict));
     }
 
     #[test]

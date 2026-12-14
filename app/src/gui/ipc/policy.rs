@@ -4,8 +4,7 @@
 //! a compromised renderer controls every field it sends. See
 //! docs/multiprocess.md ("Strict site policy").
 //!
-//! A renderer process hosts a set of site keys (its own, plus the ones that
-//! joined it because of the process limit). The rules:
+//! A production renderer is permanently bound to at most one site.
 //!
 //! - network: only `http:`/`https:` requests of bounded size. A request whose
 //!   initiator is a site of the process runs as requested; a foreign initiator
@@ -17,7 +16,7 @@
 //! - `file:` reads: only in a `file://` process;
 //! - `document_changed`: the origin must be opaque or of the process's sites.
 //!
-//! `restrict == false` (the `per-tab` process model, a debugging mode) applies
+//! Only unbound unit test fixtures use `restrict == false`, which applies
 //! the size bounds and the scheme checks but no site checks.
 
 use rabbithole_engine::net::{site_key, CacheMode, CredentialsMode, Request, Url};
@@ -57,7 +56,7 @@ pub const MAX_WS_MESSAGE: usize = 1024 * 1024;
 pub struct Scope {
     /// Site keys hosted by the process (never opaque ones).
     pub keys: Vec<String>,
-    /// False: no site checks (the `per-tab` model).
+    /// False only for a test fixture with no site policy.
     pub restrict: bool,
 }
 

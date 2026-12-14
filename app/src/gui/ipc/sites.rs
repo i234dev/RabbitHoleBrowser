@@ -13,7 +13,7 @@ pub const INTERNAL: &str = "internal:";
 /// Each of them gets a process of its own, which is never shared.
 pub const OPAQUE: &str = "opaque:";
 
-/// Are renderer processes enabled and grouped by site?
+/// Are site-bound renderer processes enabled?
 pub fn active() -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     return super::host::site_mode();
