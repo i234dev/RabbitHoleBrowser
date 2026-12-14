@@ -253,6 +253,8 @@ pub enum Action {
     /// Open a link in the system's default browser (http/https only).
     OpenLinkInDefaultBrowser(Url),
     SelectOption(NodeId, usize),
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    EmbeddedOption(super::embedded::Select, usize),
     ToggleBookmark,
     ToggleBookmarksBar,
     About,

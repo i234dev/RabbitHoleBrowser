@@ -119,6 +119,8 @@ impl App {
                 tab.embeds.update_focus(&mut tab.state);
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        self.draw_embedded_select(chrome.s);
         scrollstats::end(Stat::UiFrameUs, st);
         let st = scrollstats::start();
         if let Some(tab) = self.tabs.get(self.active) {
@@ -807,7 +809,11 @@ impl App {
             }
         }
         if let Some(m) = &self.dropdown {
-            m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            let native = m.embedded_select().is_none();
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            let native = true;
+            if native { m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s); }
         }
         if let Some(m) = &self.menu {
             m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);

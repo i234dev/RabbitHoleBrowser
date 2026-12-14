@@ -224,7 +224,7 @@ pub enum ToContent {
 }
 
 /// What the UI should know about the page to route input.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PageState {
     /// A text control is being edited (keys type into it).
     pub editing: bool,
@@ -232,6 +232,10 @@ pub struct PageState {
     pub key_listeners: bool,
     /// An element has keyboard focus.
     pub focused: bool,
+    /// A focused control whose own layout box is visible in an embedded
+    /// document. The browser independently checks its composed surface.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub focus_control: Option<(NodeId, Rect)>,
     /// Scripts listen for `wheel` (`wheel_blocking`: with a listener that
     /// may cancel it, so the UI must let the page decide before scrolling).
     pub wheel_listeners: bool,

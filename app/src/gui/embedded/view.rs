@@ -56,6 +56,26 @@ impl Display {
         (self.valid && self.surface.hit(x, y)? == p.token).then_some((y - self.area.y) / self.scale)
     }
 
+    /// Convert document CSS coordinates to the physical pixels actually
+    /// exposed through every ancestor. A partial control may survive a scroll.
+    pub(super) fn control(&self, route: Route, rect: Rect) -> Option<(Rect, Rect)> {
+        if !self.valid || rect.is_empty() || ![rect.x, rect.y, rect.w, rect.h, rect.right(), rect.bottom()]
+            .iter().all(|v| v.is_finite()) { return None; }
+        let p = self.layer(route).filter(|p| p.interactive)?;
+        let screen = Rect::new(
+            p.origin.0 + (rect.x - p.scroll.0) * self.scale,
+            p.origin.1 + (rect.y - p.scroll.1) * self.scale,
+            rect.w * self.scale, rect.h * self.scale,
+        );
+        let visible = screen.intersect(&p.clip);
+        if visible.w < 1.0 || visible.h < 1.0 || !self.surface.owns(p.token, visible) { return None; }
+        Some((visible, p.clip))
+    }
+
+    pub(super) fn owns(&self, route: Route, rect: Rect) -> bool {
+        self.valid && self.layer(route).is_some_and(|p| p.interactive && self.surface.owns(p.token, rect))
+    }
+
     pub(super) fn document_point(&self, p: Placement, x: f32, y: f32) -> (f32, f32) {
         let (x, y) = self.point(p, x, y);
         (x + p.scroll.0, y + p.scroll.1)

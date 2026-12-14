@@ -128,9 +128,17 @@ const INPUT_LEAF: &str = r#"<!doctype html>
 <style>
 body{margin:0;height:800px;background:#33bbee}
 input{display:block;width:160px;height:60px;margin:0;padding:0;border:0}
+select{display:block;width:160px;height:40px;margin:0;padding:0;border:0}
 </style>
 <body><input id="field">
+<select id="pick">
+<option selected value="first">First</option>
+<option disabled value="skip">Skip</option>
+<option value="last">A very long option label that must stay clipped inside the nested frame and never cover its owner</option>
+</select>
 <script>
+var pick = document.getElementById('pick');
+pick.addEventListener('change', function() { parent.postMessage('selected:' + pick.value, '$B'); });
 var field = document.getElementById('field');
 field.addEventListener('input', function() { parent.postMessage('leaf:' + field.value, '$B'); });
 window.addEventListener('scroll', function() { parent.postMessage('scroll:' + window.scrollY, '$B'); });
@@ -705,4 +713,57 @@ tabs"#;
     #[cfg(windows)]
     assert!(report.contains("restricted token+LPAC+job+Win32k lockdown"), "{report}");
     assert!(report.contains("crashes: 0"), "{report}");
+}
+
+#[test]
+fn desktop_nested_select_and_focus_follow_the_visible_control() {
+    // Leaf spans y=120..360, clipped by its parent at y=240. After scrolling
+    // 48px the clicked point is gone but 12px of the editor remain. At 96px
+    // none of the control is visible. A hidden edit must not be replayed.
+    let script = r#"open $A/input-owner
+wait-load 20
+wait-eval window.reported ready
+expect-frames 2
+shot before
+click 60 196
+shot popup
+key ArrowDown
+key Enter
+wait-eval window.reported selected:last
+click 60 145
+type a
+wait-eval window.reported leaf:a
+newtab $A/verify
+wait-load 20
+close-tab
+expect-frames 2
+shot resumed
+type b
+wait-eval window.reported leaf:ab
+wheel 220 180 0 48
+wait-eval window.reported scroll:48
+shot partial
+type c
+wait-eval window.reported leaf:abc
+wheel 220 180 0 48
+wait-eval window.reported scroll:96
+shot hidden
+type dropped
+wheel 220 180 0 -96
+wait-eval window.reported scroll:0
+shot visible
+type d
+wait-eval window.reported leaf:abcd
+expect-eval window.ownerKeys 0
+expect-eval window.unexpected false
+expect-tabs 1"#;
+    loopback_session(script, 12, |dir| {
+        let before = image::open(dir.join("before.png")).unwrap().into_rgb8();
+        let popup = image::open(dir.join("popup.png")).unwrap().into_rgb8();
+        let top = (0..before.height()).find(|&y| before.get_pixel(220, y).0 == [0x24, 0x68, 0xac]).unwrap();
+        assert_ne!(before.get_pixel(220, top + 145), popup.get_pixel(220, top + 145));
+        for (x, y) in [(220, 110), (220, 241), (220, 265), (305, 145), (340, 190)] {
+            assert_eq!(before.get_pixel(x, top + y), popup.get_pixel(x, top + y), "popup escaped at {x},{y}");
+        }
+    });
 }

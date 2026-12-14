@@ -29,6 +29,22 @@ impl Surface {
         self.ownership.get(y as usize * self.width + x as usize).copied()
     }
 
+    /// Every pixel touched by an overlay must belong to the same layer,
+    /// including pixels under the text and the edges of the rectangle.
+    pub(super) fn owns(&self, token: u8, rect: Rect) -> bool {
+        if token == 0 || ![rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite())
+            || rect.is_empty() || rect.x < 0.0 || rect.y < 0.0
+            || rect.right() > self.width as f32 || rect.bottom() > self.height as f32 {
+            return false;
+        }
+        let (x, y) = (rect.x.floor() as usize, rect.y.floor() as usize);
+        let (right, bottom) = (rect.right().ceil() as usize, rect.bottom().ceil() as usize);
+        x < right && y < bottom && (y..bottom).all(|row| {
+            let at = row * self.width;
+            self.ownership[at + x..at + right].iter().all(|&owner| owner == token)
+        })
+    }
+
     pub(super) fn bytes(&self) -> usize { self.ownership.capacity() }
 
     #[allow(clippy::too_many_arguments)]
@@ -76,6 +92,20 @@ mod tests {
         let mut canvas = Canvas::new(width, height);
         canvas.clear(Color::from_u32(color));
         canvas
+    }
+
+    #[test]
+    fn popup_needs_every_pixel_including_fractional_edges() {
+        let mut map = Surface::default();
+        assert!(map.reset(&fill(8, 8, 0)));
+        map.ownership.fill(1);
+        map.ownership[3 * 8 + 4] = 2;
+        assert!(map.owns(1, Rect::new(0.0, 0.0, 4.0, 8.0)));
+        assert!(!map.owns(1, Rect::new(0.0, 0.0, 4.1, 8.0)));
+        assert!(!map.owns(1, Rect::new(0.0, 0.0, 8.0, 8.0)));
+        assert!(!map.owns(1, Rect::new(0.0, 0.0, f32::NAN, 1.0)));
+        assert!(!map.owns(1, Rect::new(-1.0, 0.0, 3.0, 3.0)));
+        assert!(!map.owns(0, Rect::new(1.0, 1.0, 3.0, 3.0)));
     }
 
     #[test]

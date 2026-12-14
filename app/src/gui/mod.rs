@@ -3437,7 +3437,12 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseWheel { delta, .. } => self.handle_wheel(delta),
             #[cfg(target_os = "android")]
             WindowEvent::Touch(touch) => self.handle_touch(touch, event_loop),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            WindowEvent::Focused(true) => {
+                if let Some(tab) = self.tab() { tab.embeds.resume_input(); }
+            }
             WindowEvent::Focused(false) => {
+                self.dropdown = None;
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if let Some(tab) = self.tab() { tab.embeds.cancel_input(); }
                 self.mouse_down = None;

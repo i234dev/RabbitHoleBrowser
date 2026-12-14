@@ -809,7 +809,13 @@ impl Worker {
         }
         let orientation = if fullscreen { OrientationLock::parse(rabbithole_engine::script::orientation_lock().as_deref()) } else { OrientationLock::None };
         let console_lines = lines;
-        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus, has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y, inner_scroll_target, blocked: self.blocked_here(), fullscreen, orientation };
+        let state = PageState {
+            editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            focus_control: self.embedded_control(),
+            has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y,
+            inner_scroll_target, blocked: self.blocked_here(), fullscreen, orientation,
+        };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));
         }
@@ -967,6 +973,15 @@ impl Worker {
                 self.dirty = true;
             }
             ToContent::SelectOption { node, index } => {
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                if self.config.embedding.is_some() {
+                    let Some((focused, _)) = self.embedded_control() else { return };
+                    let Some(page) = &self.page else { return };
+                    if node != focused || !page.doc.is_element(node, "select")
+                        || !page.doc.select_options(node).get(index).is_some_and(|&n| !page.doc.option_disabled(n)) {
+                        return;
+                    }
+                }
                 self.mutate_page(|p| p.select_option(node, index));
                 self.dispatch_to(node, "input", input_init(None));
                 self.dispatch_to(node, "change", plain_init(false));
@@ -2636,6 +2651,22 @@ impl Worker {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn embedded_control(&self) -> Option<(NodeId, Rect)> {
+        self.config.embedding.as_ref()?;
+        let page = self.page.as_ref()?;
+        let node = self.edit.as_ref().map(|edit| edit.node).or(self.focus)?;
+        let rect = page.layout_rect_of(node)?;
+        if page.doc.form_control_disabled(node) || page.doc.is_inert(node) { return None; }
+        let view = self.view.viewport;
+        let visible = rect.intersect(&Rect::new(self.scroll.0, self.scroll.1, view.width, view.height));
+        if visible.is_empty() { return None; }
+        let x = visible.x + visible.w * 0.5 - self.scroll.0;
+        let y = visible.y + visible.h * 0.5 - self.scroll.1;
+        let hit = page.node_at_viewport(x, y)?;
+        (page.control_of(hit) == Some(node)).then_some((node, rect))
+    }
+
     fn open_select_dropdown(&mut self, select: NodeId) {
         let Some(page) = self.page.as_ref() else { return };
         let options: Vec<(String, bool, bool)> = page.select_options(select).into_iter().map(|(label, _, selected, disabled)| (label, selected, disabled)).collect();
@@ -2645,6 +2676,16 @@ impl Worker {
         let rect = page.rect_of(select).unwrap_or_default();
         self.focus = Some(select);
         self.dirty = true;
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if self.config.embedding.is_some() {
+            // Publish the focused control before the popup request. Painting
+            // and selection both verify it against the browser composition.
+            let Some(control) = self.embedded_control().filter(|c| *c == (select, rect)) else { return };
+            self.sent_state.focus_control = Some(control);
+            self.sent_state.focused = true;
+            self.sent_state.editing = false;
+            self.send(FromContent::State(self.sent_state));
+        }
         self.send(FromContent::SelectDropdown { node: select, options, rect });
     }
 

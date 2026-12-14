@@ -3,8 +3,11 @@
 //! user input remain in the browser. The parent renderer gets a WindowProxy,
 //! a load notification and checked messages, never the child's raster or DOM.
 
+mod controls;
 mod input;
 mod view;
+
+pub(super) use controls::Select;
 
 use super::App;
 use super::content::{ContentConfig, ContentHandle, Frame, FromContent, PageState, ToContent, ViewSize};
@@ -531,6 +534,9 @@ impl Tree {
             }
             FromContent::VideoReady => {}
             FromContent::State(state) => doc.state = state,
+            FromContent::SelectDropdown { node, options, rect } if active => {
+                self.open_select(app, sender, node, options, rect);
+            }
             FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
                 if sites::same_document_url(doc.url.as_ref(), &url) { doc.url = Some(url); }
                 return;

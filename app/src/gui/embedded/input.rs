@@ -4,6 +4,8 @@
 use super::view::Placement;
 use super::{App, ContentHandle, Document, PageState, Route, ToContent, Tree};
 use crate::gui::content::KeyInput;
+use rabbithole_engine::dom::NodeId;
+use rabbithole_engine::gfx::Rect;
 use rabbithole_engine::Modifiers;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
@@ -30,6 +32,9 @@ pub(super) struct Input {
     root: Cell<PageState>,
     focus: Cell<Target>,
     point: Cell<Point>,
+    control: Cell<Option<(NodeId, Rect)>>,
+    paused: Cell<bool>,
+    select_intent: Cell<Option<(Route, Instant)>>,
     hover: Cell<Option<Target>>,
     press: Cell<Option<(Target, u8)>>,
     keys: RefCell<Vec<String>>,
@@ -41,7 +46,24 @@ impl Input {
     fn focus(&self, target: Target) {
         if self.focus.replace(target) != target {
             self.keys.borrow_mut().clear();
+            self.control.set(None);
+            self.select_intent.set(None);
         }
+    }
+
+    fn bind_control(&self, control: Option<(NodeId, Rect)>) {
+        let (x, y) = self.point.get();
+        if !self.paused.get() && self.control.get().is_none() {
+            self.control.set(control.filter(|(_, rect)| rect.contains(x, y)));
+        }
+    }
+
+    fn take_select_intent(&self, route: Route, rect: Rect) -> bool {
+        let (x, y) = self.point.get();
+        if self.paused.get() || self.focus.get() != Target::Child(route) || !rect.contains(x, y) {
+            return false;
+        }
+        self.select_intent.take().is_some_and(|(owner, at)| owner == route && at.elapsed() < Duration::from_secs(1))
     }
 
     pub(super) fn revoke(&self, route: Route) {
@@ -178,6 +200,7 @@ impl Tree {
             }
             _ => None,
         };
+        if let Some(doc) = child { self.input.bind_control(doc.state.focus_control); }
         state.editing = child.is_some_and(|d| d.state.editing);
         state.focused = child.is_some();
         state.key_listeners = child.is_some();
@@ -214,13 +237,36 @@ impl Tree {
         }
         self.input.wheel.set(None);
         self.input.keys.borrow_mut().clear();
-        if self.captures_keyboard() { self.input.focus(Target::Blocked); }
+        self.input.select_intent.set(None);
+        self.input.paused.set(true);
+        // Only a control identified at the original click can regain focus.
+        if self.captures_keyboard() && self.input.control.get().is_none() {
+            self.input.focus(Target::Blocked);
+        }
     }
 
-    fn focused(&self, route: Route, scroll: Point) -> Option<&Document> {
-        if !self.ready(route) || !self.display.current(scroll) { return None; }
-        self.display.exposed(route, self.input.point.get())?;
-        self.document(route)
+    pub(in crate::gui) fn resume_input(&self) {
+        self.input.paused.set(false);
+    }
+
+    pub(super) fn focused(&self, route: Route, scroll: Point) -> Option<&Document> {
+        if self.input.paused.get() || self.input.focus.get() != Target::Child(route)
+            || !self.ready(route) || !self.display.current(scroll) { return None; }
+        let doc = self.document(route)?;
+        if let Some(control) = self.input.control.get() {
+            // The clicked pixel can scroll out while part of the very same
+            // control is still visible. Never substitute a different target.
+            if doc.state.focus_control != Some(control) { return None; }
+            self.display.control(route, control.1)?;
+        } else {
+            self.display.exposed(route, self.input.point.get())?;
+        }
+        Some(doc)
+    }
+
+    pub(super) fn take_select_intent(&self, route: Route, rect: Rect, scroll: Point) -> bool {
+        self.input.take_select_intent(route, rect) && self.ready(route) && self.display.current(scroll)
+            && self.display.exposed(route, self.input.point.get()).is_some()
     }
 
     /// True consumes the event, including stale input. Only lifecycle
@@ -229,7 +275,9 @@ impl Tree {
         match msg {
             ToContent::SetActive(_) | ToContent::Settings(_) | ToContent::TrimMemory
             | ToContent::Settle | ToContent::MemReport(_) => {
-                if matches!(msg, ToContent::SetActive(false)) { self.cancel_input(); }
+                if let ToContent::SetActive(active) = msg {
+                    if *active { self.resume_input(); } else { self.cancel_input(); }
+                }
                 for node in &self.nodes {
                     let Some(doc) = node.document.as_ref() else { continue };
                     if let ToContent::SetActive(active) = msg {
@@ -249,10 +297,13 @@ impl Tree {
                 self.hover(Some(target), root, mods);
                 let click_count = if self.input.focus.get() == target { click_count } else { 1 };
                 self.input.focus(target);
+                self.input.control.set(None);
+                self.input.select_intent.set(None);
                 self.input.press.set(Some((target, button)));
                 if let Target::Child(route) = target {
                     if let Some(layer) = self.display.layer(route) {
                         self.input.point.set(self.display.document_point(layer, x, y));
+                        if button == 0 { self.input.select_intent.set(Some((route, Instant::now()))); }
                     }
                     if let Some((doc, x, y)) = self.at(route, x, y) {
                         doc.handle.send(ToContent::PointerDown { x, y, button, mods, click_count });
@@ -293,6 +344,7 @@ impl Tree {
                 return target != Target::Root;
             }
             &ToContent::Wheel { x, y, dx, dy, mods, scrolled } => {
+                self.input.select_intent.set(None);
                 let target = self.target((x, y), scroll);
                 if !dx.is_finite() || !dy.is_finite() { return true; }
                 if let Target::Child(route) = target {
@@ -320,6 +372,12 @@ impl Tree {
                 };
                 if let ToContent::Key(key) = msg {
                     if !self.input.key(key) { return true; }
+                    if key.pressed {
+                        self.input.select_intent.set(match target {
+                            Target::Child(route) if !key.repeat && matches!(key.key.as_str(), "Enter" | " ") => Some((route, Instant::now())),
+                            _ => None,
+                        });
+                    }
                 }
                 if let Some(doc) = child {
                     if let Some(input) = child_input(msg) { doc.handle.send(input); }
@@ -417,6 +475,48 @@ mod tests {
         assert!(!tree.route(&ToContent::Text("typed".into()), scroll, None));
         tree.cancel_input();
         assert!(tree.route(&ToContent::PointerUp { x: 1.0, y: 1.0, button: 0, mods, inside: true }, scroll, None));
+    }
+
+    #[test]
+    fn select_needs_recent_single_use_activation_on_the_same_control_and_epoch() {
+        let input = Input::default();
+        let rect = Rect::new(1.0, 1.0, 10.0, 10.0);
+        input.focus(Target::Child(CHILD));
+        input.point.set((5.0, 5.0));
+        assert!(!input.take_select_intent(CHILD, rect));
+        input.select_intent.set(Some((CHILD, Instant::now())));
+        assert!(!input.take_select_intent(NEXT, rect));
+        assert!(!input.take_select_intent(CHILD, rect.translate(10.0, 0.0)));
+        assert!(input.take_select_intent(CHILD, rect));
+        assert!(!input.take_select_intent(CHILD, rect));
+        input.select_intent.set(Some((CHILD, Instant::now() - Duration::from_secs(2))));
+        assert!(!input.take_select_intent(CHILD, rect));
+        input.select_intent.set(Some((CHILD, Instant::now())));
+        input.revoke(CHILD);
+        input.focus(Target::Child(NEXT));
+        assert!(!input.take_select_intent(NEXT, rect));
+    }
+
+    #[test]
+    fn pausing_keeps_only_the_clicked_control_and_clears_held_keys() {
+        let tree = Tree::default();
+        let input = &tree.input;
+        let rect = Rect::new(1.0, 1.0, 10.0, 10.0);
+        input.focus(Target::Child(CHILD));
+        input.point.set((4.0, 4.0));
+        input.bind_control(Some((1, rect.translate(100.0, 0.0))));
+        assert_eq!(input.control.get(), None);
+        input.bind_control(Some((2, rect)));
+        input.keys.borrow_mut().push("KeyA".into());
+        tree.cancel_input();
+        assert!(input.paused.get() && input.keys.borrow().is_empty());
+        tree.resume_input();
+        input.bind_control(Some((3, rect)));
+        assert_eq!(input.control.get(), Some((2, rect)));
+        input.revoke(CHILD);
+        tree.resume_input();
+        assert_eq!(input.focus.get(), Target::Blocked);
+        assert!(input.control.get().is_none());
     }
 
     #[test]

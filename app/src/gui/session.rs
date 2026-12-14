@@ -409,6 +409,21 @@ impl Session {
             }
             "key" => {
                 need("a key name")?;
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                {
+                    use winit::keyboard::NamedKey;
+                    if self.app.embedded_select_key(match arg {
+                        "ArrowUp" => Some(NamedKey::ArrowUp),
+                        "ArrowDown" => Some(NamedKey::ArrowDown),
+                        "Enter" => Some(NamedKey::Enter),
+                        "Space" => Some(NamedKey::Space),
+                        "Escape" => Some(NamedKey::Escape),
+                        _ => None,
+                    }) {
+                        self.pump(SETTLE);
+                        return Ok(String::new());
+                    }
+                }
                 if self.app.ui_focus == super::UiFocus::Url && arg == "Enter" {
                     self.app.submit_url_field();
                 } else {

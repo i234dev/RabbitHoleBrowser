@@ -1041,6 +1041,8 @@ impl App {
             }
             Action::OpenLinkInDefaultBrowser(u) => self.open_in_default_browser(&u.to_string()),
             Action::SelectOption(node, index) => self.send_active(ToContent::SelectOption { node, index }),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Action::EmbeddedOption(target, index) => self.choose_embedded_option(target, index),
             Action::ToggleBookmark => self.toggle_bookmark(),
             Action::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
             Action::ToggleJavaScript => self.toggle_javascript(),
@@ -1169,6 +1171,10 @@ impl App {
         let shift = self.modifiers.shift_key();
         let idx = self.active;
 
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if self.embedded_select_key(match &event.logical_key { Key::Named(key) => Some(*key), _ => None }) {
+            return;
+        }
         // Popups: Esc closes; arrows navigate menus.
         if self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some() {
             match &event.logical_key {
@@ -1356,6 +1362,8 @@ impl App {
 
     /// IME / text commit events.
     pub(crate) fn handle_text_input(&mut self, text: &str) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if self.dropdown.as_ref().and_then(Menu::embedded_select).is_some() { return; }
         match self.ui_focus {
             UiFocus::Url => {
                 self.url_field.insert(text, None);
