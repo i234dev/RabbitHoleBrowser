@@ -13,7 +13,7 @@ jobs:
   test:
     name: Build & test (${{ matrix.os }})
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +50,7 @@ jobs:
         shell: bash
         env:
           RABBITHOLE_JIT: "off"
+          RH_WASM_JIT: "0"
           RH_GC_STRESS: inc
         # Native codec diagnostics can interrupt libtest lines when streams
         # are merged. Retain complete stdout for outcome comparison and stderr
@@ -63,6 +64,7 @@ jobs:
         shell: bash
         env:
           RABBITHOLE_JIT: "on"
+          RH_WASM_JIT: "1"
           RABBITHOLE_JIT_THRESHOLD: "0"
           RH_GC_STRESS: inc
         run: |
@@ -73,6 +75,8 @@ jobs:
         run: python scripts/compare-test-runs.py tests-off.log tests-on.log
       - name: Headless smoke test
         run: cargo run --release --locked -p rabbithole -- screenshot about:home -o home.png --width 1000 --height 700
+      - name: Check release frame isolation, local selections and opaque responses
+        run: cargo test -p rabbithole --release --locked --test isolated_frames -- --test-threads=1
       - name: Check Windows release renderer and sandbox
         if: runner.os == 'Windows' && runner.arch == 'X64'
         run: cargo test -p rabbithole --release --locked --test windows_renderer -- --test-threads=1
