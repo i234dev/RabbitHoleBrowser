@@ -254,6 +254,25 @@ impl Drop for Attributes {
 
 const PIPE_ENV: &str = "RH_RENDERER_PIPE";
 
+// Keep the runtime switches in step with the engine's selectors. A
+// recognized name must never pass arbitrary environment text to the child.
+fn runtime_option(name: &str, value: &str) -> Option<String> {
+    let canonical = match name {
+        "RABBITHOLE_JIT" => match value.to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "no" => "off",
+            _ => "on",
+        },
+        "RABBITHOLE_JIT_THRESHOLD" => return value.parse::<u32>().ok().map(|n| n.to_string()),
+        "RH_WASM_JIT" => if value == "0" { "0" } else { "1" },
+        "RH_GC_STRESS" => match value {
+            "inc" | "incremental" | "2" => "inc",
+            _ => "full",
+        },
+        _ => return None,
+    };
+    Some(canonical.to_owned())
+}
+
 fn environment(cmd: &Command, pipe: HANDLE) -> io::Result<(Vec<u16>, Vec<u16>)> {
     let mut root = vec![0u16; 32768];
     // SAFETY: writable buffer, including space for a terminator.
@@ -265,8 +284,8 @@ fn environment(cmd: &Command, pipe: HANDLE) -> io::Result<(Vec<u16>, Vec<u16>)> 
     // Do not leak credentials, proxy settings or browser profile paths to the child.
     let mut vars = std::collections::BTreeMap::new();
     vars.insert(PIPE_ENV.to_owned(), (pipe as usize).to_string());
-    for name in ["RABBITHOLE_JIT", "RABBITHOLE_JIT_THRESHOLD", "RH_GC_STRESS"] {
-        if let Ok(value) = std::env::var(name) {
+    for name in ["RABBITHOLE_JIT", "RABBITHOLE_JIT_THRESHOLD", "RH_WASM_JIT", "RH_GC_STRESS"] {
+        if let Some(value) = std::env::var(name).ok().and_then(|value| runtime_option(name, &value)) {
             vars.insert(name.to_owned(), value);
         }
     }
@@ -495,6 +514,25 @@ mod tests {
     }
 
     #[test]
+    fn renderer_receives_only_canonical_engine_options() {
+        for (name, value, expected) in [
+            ("RABBITHOLE_JIT", "FALSE", "off"),
+            ("RABBITHOLE_JIT", "unrelated text", "on"),
+            ("RABBITHOLE_JIT_THRESHOLD", "0004", "4"),
+            ("RH_WASM_JIT", "0", "0"),
+            ("RH_WASM_JIT", "1", "1"),
+            ("RH_WASM_JIT", "unrelated text", "1"),
+            ("RH_GC_STRESS", "incremental", "inc"),
+            ("RH_GC_STRESS", "unrelated text", "full"),
+        ] {
+            assert_eq!(runtime_option(name, value).as_deref(), Some(expected));
+        }
+        assert!(runtime_option("RABBITHOLE_JIT_THRESHOLD", "4294967296").is_none());
+        assert!(runtime_option("RABBITHOLE_JIT_THRESHOLD", "4=extra").is_none());
+        assert!(runtime_option("RABBITHOLE_PROFILE", "1").is_none());
+    }
+
+    #[test]
     fn renderer_environment_is_minimal_and_terminated() {
         let mut cmd = Command::new("unused");
         cmd.env("RABBITHOLE_PROFILE", "not-for-renderers").env("HTTP_PROXY", "not-for-renderers");
@@ -505,11 +543,13 @@ mod tests {
         assert_eq!(keys.first().copied(), Some("LOCALAPPDATA"));
         assert_eq!(keys.last().copied(), Some("SystemRoot"));
         assert!(keys.contains(&PIPE_ENV));
+        let wasm = std::env::var("RH_WASM_JIT").ok().map(|flag| if flag == "0" { "0" } else { "1" });
+        assert_eq!(text.split_terminator('\0').find_map(|s| s.strip_prefix("RH_WASM_JIT=")), wasm);
         let lab = cfg!(feature = "lab-h264") && std::env::var("RH_H264_LAB").as_deref() == Ok("1");
         assert_eq!(keys.contains(&"RH_H264_LAB"), lab);
         assert!(keys.iter().all(|k| matches!(
             *k,
-            "LOCALAPPDATA" | "SystemRoot" | PIPE_ENV | "RABBITHOLE_JIT" | "RABBITHOLE_JIT_THRESHOLD" | "RH_GC_STRESS"
+            "LOCALAPPDATA" | "SystemRoot" | PIPE_ENV | "RABBITHOLE_JIT" | "RABBITHOLE_JIT_THRESHOLD" | "RH_GC_STRESS" | "RH_WASM_JIT"
                 | "RH_AUTOPLAY" | "RH_VIDEO_CODECS" | "RH_H264_LAB"
         )));
         assert!(!text.contains("not-for-renderers"));
