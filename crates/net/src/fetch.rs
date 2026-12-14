@@ -474,9 +474,7 @@ impl Request {
         self
     }
     pub fn with_script_encoding(mut self, label: Option<&str>) -> Request {
-        if self.dest == Destination::Script {
-            self.script_encoding = label.and_then(crate::script_encoding);
-        }
+        self.script_encoding = if self.dest == Destination::Script { label.and_then(crate::script_encoding) } else { None };
         self
     }
     pub fn with_referer(mut self, r: Url) -> Request {
@@ -2708,6 +2706,21 @@ mod tests {
             assert_eq!(response.header("x-raw"), Some("x\u{80}x"));
             assert_eq!(response.header("x-utf8"), Some("x\u{c3}\u{a9}x"));
         }
+    }
+
+    #[test]
+    fn classic_script_encoding_is_request_metadata_only() {
+        let url = Url::parse_absolute("https://example.test/script").unwrap();
+        let script = Request::get(url).with_dest(Destination::Script);
+        let hinted = script.clone().with_script_encoding(Some(" utf-16 "));
+        assert_eq!(hinted.script_encoding, Some("UTF-16LE"));
+        let fetcher = Fetcher::default();
+        let headers = |req: &Request| fetcher.build_headers(req, &RedirectHeaders::default(), None, None, None, None, None);
+        assert_eq!(headers(&hinted), headers(&script));
+        assert!(script.with_script_encoding(Some("bogus")).script_encoding.is_none());
+        let image = hinted.with_dest(Destination::Image);
+        assert_eq!(image.script_encoding, None);
+        assert_eq!(image.with_script_encoding(Some("utf-16")).script_encoding, None);
     }
 
     #[test]
