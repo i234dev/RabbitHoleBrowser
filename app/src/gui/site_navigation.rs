@@ -44,49 +44,27 @@ impl App {
         }
         let view = self.view_for(idx);
         let Some(handle) = self.spawn_context_content(tab_id, view, None, Some(key)) else { return false };
-        let tab = &mut self.tabs[idx];
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        { tab.embeds = Default::default(); }
-        tab.content = Some(handle);
-        if let Some(frame) = &mut tab.frame { frame.video.clear(); }
-        tab.view = Some(view);
-        tab.load_phase = None;
-        tab.hang_dismissed = None;
-        tab.generated_docs = 0;
-        tab.send(ToContent::SetActive(idx == self.active));
+        self.replace_renderer(idx, Some((handle, view)));
         true
     }
 
     /// The browser draws this message itself. No web process, including
     /// the attempted target, can supply the message or receive user input.
     pub(super) fn stop_site_navigation(&mut self, idx: usize, notice: Notice, retry: Option<Url>, push: bool) {
+        self.replace_renderer(idx, None);
         let tab = &mut self.tabs[idx];
-        tab.content = None;
-        tab.discarded = true;
-        tab.frame = None;
-        tab.view = None;
-        tab.loading = None;
-        tab.load_started = None;
-        tab.load_phase = None;
-        tab.hang_dismissed = None;
-        tab.generated_docs = 0;
         tab.initial_get = None;
         tab.handoffs = 0;
         tab.redirect_swapped = false;
-        tab.reset_page_state();
         tab.isolation_notice = Some(notice);
         tab.title = notice.title().to_owned();
         tab.retry_push = retry.is_some() && push;
         tab.current_url = retry.or_else(|| tab.current_url.take());
         if idx == self.active {
-            self.scroll_anim = None;
-            self.scrollbar_drag = None;
             self.url_edited = false;
             self.sync_url_field();
             self.update_title();
-            self.apply_cursor();
         }
-        self.request_redraw();
     }
 
     pub(super) fn prepare_site_navigation(&mut self, idx: usize, req: &Request, push: bool) -> bool {

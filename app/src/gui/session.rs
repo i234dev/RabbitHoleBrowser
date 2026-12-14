@@ -863,8 +863,22 @@ mod process_tests {
 wait-load 20
 newtab http://127.0.0.1:{p}/a
 wait-load 20
-eval document.querySelector('input').value='keep'
-click-text send
+eval document.querySelector('input').value='keep'")), 0);
+        // Capacity denial must leave the painted, editable document in
+        // place, including the interval before the next renderer message.
+        let idx = s.app.active;
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tabs[idx].frame.is_some()));
+        let tab = &s.app.tabs[idx];
+        let epoch = tab.content.as_ref().unwrap().epoch;
+        let pixels = tab.frame.as_ref().unwrap().canvas.clone();
+        let document = tab.document;
+        assert!(!s.app.ensure_process(idx, Some("http://localhost".into())));
+        let tab = &s.app.tabs[idx];
+        assert_eq!(tab.content.as_ref().unwrap().epoch, epoch);
+        assert!(Arc::ptr_eq(&tab.frame.as_ref().unwrap().canvas, &pixels));
+        drop(pixels);
+        assert_eq!(tab.document, document);
+        assert_eq!(s.run_script(&format!("click-text send
 wait-load 20
 expect-eval document.querySelector('input').value keep
 expect-process-key http://127.0.0.1

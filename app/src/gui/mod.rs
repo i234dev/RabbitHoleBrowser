@@ -841,6 +841,54 @@ impl App {
         Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
     }
 
+    /// Retire the document only after a replacement has been admitted, or
+    /// when intentionally dropping its renderer. Browser history and any
+    /// pending redirect chain survive, but the new worker has no document
+    /// to paint, receive a pointer release or traverse in place.
+    fn replace_renderer(&mut self, idx: usize, replacement: Option<(ContentHandle, ViewSize)>) {
+        let tab = &mut self.tabs[idx];
+        tab.frame = None;
+        tab.reset_page_state();
+        tab.document = 0;
+        tab.history_docs.clear();
+        tab.consent = None;
+        tab.inspector.network.clear();
+        tab.inspector.network_selected = None;
+        tab.inspector.network_scroll = 0;
+        tab.load_phase = None;
+        tab.hang_dismissed = None;
+        tab.generated_docs = 0;
+        tab.discarded = replacement.is_none();
+        if let Some((handle, view)) = replacement {
+            tab.content = Some(handle);
+            tab.view = Some(view);
+            tab.title.clear();
+            tab.send(ToContent::SetActive(idx == self.active));
+        } else {
+            tab.content = None;
+            tab.view = None;
+            tab.loading = None;
+            tab.load_started = None;
+        }
+        if idx == self.active {
+            if self.mouse_down.as_ref().is_some_and(|press| press.on_page) {
+                self.mouse_down = None;
+            }
+            self.last_click = None;
+            self.pending_search = false;
+            self.context_menu = None;
+            self.dropdown = None;
+            self.scroll_anim = None;
+            self.scrollbar_drag = None;
+            self.fullscreen_exit_sent = None;
+            if self.page_fullscreen { self.sync_page_fullscreen(); }
+            self.toolbar_cache.invalidate();
+            self.update_title();
+            self.apply_cursor();
+        }
+        self.request_redraw();
+    }
+
     /// Replace a tab's content thread (it stopped responding): the old
     /// thread is abandoned and exits when its task ends.
     pub(crate) fn restart_content(&mut self, idx: usize, reason: &str) {
@@ -852,25 +900,17 @@ impl App {
         let mut handle = self.spawn_content(tab_id, view);
         handle.recovery_url = Some(url.clone());
         let active = idx == self.active;
+        self.replace_renderer(idx, Some((handle, view)));
         let tab = &mut self.tabs[idx];
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        { tab.embeds = Default::default(); }
-        tab.content = Some(handle);
-        if let Some(frame) = &mut tab.frame { frame.video.clear(); }
-        tab.view = Some(view);
         tab.loading = None;
         tab.load_started = None;
-        tab.load_phase = None;
-        tab.hang_dismissed = None;
-        tab.send(ToContent::SetActive(active));
+        tab.restore_scroll = None;
         let html = pages::error_page(&url.to_string(), reason);
         tab.generated_docs = 1;
         tab.redirect_swapped = false;
         tab.send(ToContent::LoadHtml { html, url, push_history: false });
         if active {
             self.set_status(reason);
-        } else {
-            self.request_redraw();
         }
     }
 
@@ -1288,19 +1328,10 @@ impl App {
         // before an earlier restore finished keeps that restore.
         let at = std::mem::take(&mut tab.scroll);
         tab.restore_scroll = Some(at).filter(|s| *s != (0.0, 0.0)).or(tab.restore_scroll);
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        { tab.embeds = Default::default(); }
-        tab.content = None; // dropping the handle shuts the thread down
-        tab.discarded = true;
-        tab.frame = None;
-        tab.loading = None;
-        tab.load_phase = None;
-        tab.view = None;
-        tab.hang_dismissed = None;
-        tab.hover_link = None;
         if tab.current_url.is_none() {
             tab.current_url = tab.history.get(tab.index).cloned();
         }
+        self.replace_renderer(idx, None);
     }
 
     /// Pin or unpin a tab (pinned tabs move to the front group).
@@ -1441,7 +1472,6 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
-        if idx == self.active { self.scrollbar_drag = None; }
         self.wake_tab(idx, false);
         let url = req.url.clone();
         if url.scheme == "rabbithole" {
@@ -2487,27 +2517,14 @@ impl App {
                 // rather than spawning replacements in an unbounded loop.
                 let tab = &mut self.tabs[idx];
                 if let Some(url) = tab.content.as_mut().and_then(|c| c.recovery_url.take()) {
-                    tab.content = None;
-                    tab.discarded = true;
-                    tab.frame = None;
-                    tab.view = None;
-                    tab.loading = None;
-                    tab.load_started = None;
-                    tab.load_phase = None;
-                    tab.generated_docs = 0;
-                    tab.hang_dismissed = None;
+                    self.replace_renderer(idx, None);
+                    let tab = &mut self.tabs[idx];
                     tab.current_url = Some(url);
                     tab.title = "Renderer unavailable".into();
-                    tab.reset_page_state();
                     if active {
-                        self.scroll_anim = None;
-                        self.scrollbar_drag = None;
                         self.sync_url_field();
                         self.update_title();
-                        self.apply_cursor();
                         self.set_status(format!("Renderer unavailable. Use Reload to try again. {reason}"));
-                    } else {
-                        self.request_redraw();
                     }
                 } else {
                     self.restart_content(idx, &format!("Tab crashed: {reason}"));

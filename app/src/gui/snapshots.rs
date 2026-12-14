@@ -338,6 +338,98 @@ fn about_pages_render() {
 }
 
 #[test]
+fn renderer_changes_drop_the_previous_surface_and_input_before_the_first_frame() {
+    use super::content::{FromContent, PageState};
+    use super::{MouseButton, MouseDown};
+
+    let _guard = lock();
+    for restart in [false, true] {
+        let mut app = headless_app(if restart { "renderer-restart" } else { "renderer-swap" });
+        let idx = app.insert_tab_for(0, None);
+        let first = Url::parse("about:blank").unwrap();
+        let second = Url::parse("about:blank#second").unwrap();
+        let marker = Color::rgb(11, 208, 157);
+        let mut canvas = Canvas::new(1200, 900);
+        canvas.clear(marker);
+        let frame = frame_from(&mut canvas, 1400.0);
+        let tab = &mut app.tabs[idx];
+        let (id, epoch) = (tab.id, tab.content.as_ref().unwrap().epoch);
+        tab.new_document();
+        tab.push_history(first.clone());
+        tab.push_history(second.clone());
+        tab.current_url = Some(second.clone());
+        tab.frame = Some(frame.clone());
+        tab.scroll = (0.0, 30.0);
+        tab.state = PageState { editing: true, focused: true, wheel_blocking: true, ..Default::default() };
+        tab.cursor = "pointer";
+        tab.hover_link = Some(second.clone());
+        tab.find.count = 4;
+        tab.console.push("log", "previous page");
+
+        assert!(app.ensure_process(idx, None));
+        app.go_history_tab(idx, -1);
+        assert!(app.tabs[idx].same_document_entry(1));
+        assert!(app.tabs[idx].state.editing);
+        app.paint(1200, 800);
+        let center = 400 * 1200 + 600;
+        assert_eq!(app.canvas.data[center], marker.to_u32());
+        app.mouse_down = Some(MouseDown { button: MouseButton::Left, pos: app.cursor, on_page: true });
+        app.pending_search = true;
+        app.open_context_menu(Some(second.clone()), None, false, 40.0, 150.0);
+        app.open_select_dropdown(1, vec![("old option".into(), true, false)], app.chrome().page_area());
+        if restart {
+            app.restart_content(idx, "test recovery");
+        } else {
+            assert!(app.ensure_process(idx, Some("https://next.test".into())));
+        }
+        // A late frame or input hint from the old worker cannot revive it.
+        app.on_content(None, id, epoch, FromContent::Frame(frame));
+        app.on_content(None, id, epoch, FromContent::Hover { cursor: "text", link: Some(second.clone()) });
+        let tab = &app.tabs[idx];
+        assert_ne!(tab.content.as_ref().unwrap().epoch, epoch);
+        assert!(tab.frame.is_none());
+        assert_eq!(tab.scroll, (0.0, 0.0));
+        assert_eq!(tab.state, PageState::default());
+        assert_eq!(tab.cursor, "default");
+        assert!(tab.hover_link.is_none() && tab.console.is_empty() && tab.find.count == 0);
+        assert!(!tab.same_document_entry(1));
+        assert_eq!(tab.history, [first, second]);
+        assert!(app.mouse_down.is_none() && !app.pending_search);
+        assert!(app.context_menu.is_none() && app.dropdown.is_none());
+        app.paint(1200, 800);
+        assert_ne!(app.canvas.data[center], marker.to_u32());
+        // The new renderer can use document number one again without
+        // inheriting any same-document history from the previous worker.
+        let tab = &mut app.tabs[idx];
+        tab.new_document();
+        tab.replace_history(Url::parse("about:home").unwrap());
+        assert!(!tab.same_document_entry(1));
+    }
+}
+
+#[test]
+fn discarding_a_background_renderer_only_retires_its_own_page() {
+    let _guard = lock();
+    let mut app = headless_app("discard-background");
+    let foreground = tab(&mut app, "Current", "about:blank");
+    let background = tab(&mut app, "Reading", "about:home");
+    app.tabs[foreground].state.editing = true;
+    app.pending_search = true;
+    app.open_context_menu(None, None, true, 50.0, 100.0);
+    let old = &mut app.tabs[background];
+    old.state.editing = true;
+    old.scroll = (0.0, 123.0);
+    old.frame = Some(frame_from(&mut Canvas::new(8, 8), 500.0));
+    app.discard_tab(background);
+    let old = &app.tabs[background];
+    assert!(old.discarded && old.frame.is_none() && !old.state.editing);
+    assert_eq!(old.restore_scroll, Some((0.0, 123.0)));
+    assert_eq!(old.title, "Reading");
+    assert_eq!(old.display_url(), "about:home");
+    assert!(app.pending_search && app.context_menu.is_some() && app.tabs[foreground].state.editing);
+}
+
+#[test]
 fn session_restore_loads_only_the_active_tab() {
     let _guard = lock();
     let dir = std::env::temp_dir().join(format!("rh-snap-lazy-{}", std::process::id()));
