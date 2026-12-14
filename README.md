@@ -134,7 +134,7 @@ process failure affects the tabs it hosts. The start-up log and
   `AMediaCodec` on Android), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.68)
+## Status (v0.2.69)
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|

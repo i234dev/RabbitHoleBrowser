@@ -6,6 +6,38 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.69
+
+The desktop GUI keeps a renderer tied to its assigned site. Cross-site
+popups and redirects can switch processes before loading the destination.
+At capacity, a navigation can be refused. A rejected form submission is
+never replayed automatically.
+
+Supported cross-site frames now run outside their owner's process. The
+browser routes messages and input, checks embedding restrictions and
+composes the visible surfaces, including video. Embedded storage is
+temporary and scoped to the top document and site. Some sign-in flows,
+opaque sandboxed frames and large frame trees remain unsupported.
+`ui-bench` can follow redirects and capture a composited viewport.
+
+The browser checks opaque responses before delivery. A disposable
+sandboxed process checks ambiguous classic scripts without executing
+them. The browser also validates subsequent media byte ranges. See
+[network broker limits](docs/multiprocess.md#network-broker-milestone-2).
+
+Open a dedicated folder to allow local pages to use sibling resources.
+Selecting one file limits access to that file. Windows also checks
+directory handles and refuses junctions and offline files.
+
+The JITs share an executable memory budget. The x86-64 WebAssembly
+compiler loads module literals from data memory. Windows checks page
+permissions, limits DLL loading in child processes and prohibits dynamic
+code in the script checker and interpreter-only renderers. The optional
+AVC experiment remains excluded from the standard Windows build.
+
+See the [process model](docs/multiprocess.md#process-model) for boundaries
+and compatibility limits and [SECURITY.md](SECURITY.md) for reporting.
+
 ## 0.2.68
 
 The Windows x64 MSVC GUI now runs web content in sandboxed renderer
