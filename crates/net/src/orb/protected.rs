@@ -3,6 +3,7 @@
 //! occur in the same privilege domain.
 
 use super::*;
+use crate::cors::ResponseType;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -66,15 +67,17 @@ impl<S: Eq + std::hash::Hash> MediaRanges<S> {
     /// a possible classic script reaches the supplied syntax check. It must
     /// reject JSON, syntax errors and any failure of the isolated checker.
     pub fn gate_protected(
-        &self, scope: S, req: &Request, meta: &Meta, body: Box<dyn Read + Send>,
+        &self, scope: S, req: &Request, meta: &Meta, kind: ResponseType, body: Box<dyn Read + Send>,
         validates_script: impl FnOnce(&[u8], Option<&str>) -> bool,
     ) -> Result<Passed, GateError> {
-        self.with_ranges(scope, req, meta, |media| check(meta, body, media, validates_script))
+        let opaque_only = kind == ResponseType::Opaque && req.mode == Some(RequestMode::NoCors)
+            && req.dest == Destination::Empty && meta.dest == Destination::Empty;
+        self.with_ranges(scope, req, meta, |media| check(meta, body, media, opaque_only, validates_script))
     }
 }
 
 fn check(
-    meta: &Meta, mut body: Box<dyn Read + Send>, media: MediaRequest,
+    meta: &Meta, mut body: Box<dyn Read + Send>, media: MediaRequest, opaque_only: bool,
     validates_script: impl FnOnce(&[u8], Option<&str>) -> bool,
 ) -> Result<Passed, GateError> {
     if !applies(meta) {
@@ -86,8 +89,8 @@ fn check(
         HeadVerdict::Allow if kind != Kind::Missing || media == MediaRequest::Subsequent => {
             return Ok(Passed { body, checked: true, media_start: false });
         }
-        // Unlike the in-process prefix filter we also require a positive
-        // identification when the server omitted Content-Type.
+        // Even when the type is missing, check the request state before
+        // deciding whether any bytes can be shared.
         HeadVerdict::Allow | HeadVerdict::Sniff(_) => {}
     }
     let (head, complete) = read_prefix(&mut body)?;
@@ -121,6 +124,13 @@ fn check(
     {
         return Err(GateError::Blocked("unconfirmed response type or status"));
     }
+    if kind == Kind::Missing && opaque_only {
+        // Fetch permits a successful response without a usable MIME type.
+        // Only acknowledge the request if the real network response is
+        // opaque. Discard its bytes here as well as filtering them at IPC.
+        // An element load, which needs bytes, must still be identified.
+        return Ok(Passed { body: Box::new(io::empty()), checked: true, media_start: false });
+    }
     if (complete && head.is_empty()) || sniffs_as_html(&head, meta.dest == Destination::Script)
         || sniffs_as_xml(&head) || sniffs_as_json(&head)
     {
@@ -152,7 +162,7 @@ mod tests {
             mode: Some(RequestMode::NoCors), dest, initiator: Some(&init),
             url_list: &[url], status, headers: &headers,
         };
-        MediaRanges::default().gate_protected((), &req, &meta, Box::new(body), validate)
+        MediaRanges::default().gate_protected((), &req, &meta, ResponseType::Basic, Box::new(body), validate)
     }
 
     fn never(_: &[u8], _: Option<&str>) -> bool {
@@ -198,6 +208,31 @@ mod tests {
         }
         let late = io::repeat(b'a').take(SNIFF_WINDOW as u64 + 2).chain(Broken);
         assert!(matches!(classify("text/plain", Script, 200, late, never), Err(GateError::Read(_))));
+    }
+
+    #[test]
+    fn missing_mime_can_acknowledge_an_opaque_fetch_without_handing_out_bytes() {
+        let url = Url::parse_absolute("https://cdn.test/resource").unwrap();
+        let init = Url::parse_absolute("https://owner.test/").unwrap();
+        let mut req = Request::get(url.clone()).with_dest(Empty);
+        req.mode = Some(RequestMode::NoCors);
+        let mut meta = Meta {
+            mode: req.mode, dest: Empty, initiator: Some(&init),
+            url_list: &[url], status: 200, headers: &[],
+        };
+        let gate = |meta: &Meta, kind| {
+            let body = Box::new(Cursor::new(&br#"{"value":100}"#[..]));
+            MediaRanges::default().gate_protected((), &req, meta, kind, body, never)
+        };
+        let mut result = gate(&meta, ResponseType::Opaque).unwrap();
+        assert_eq!(result.body.read(&mut [0; 1]).unwrap(), 0);
+        assert!(gate(&meta, ResponseType::Basic).is_err());
+        meta.status = 404;
+        assert!(gate(&meta, ResponseType::Opaque).is_err());
+        meta.status = 200;
+        let headers = [("x-content-type-options".into(), "nosniff".into())];
+        meta.headers = &headers;
+        assert!(gate(&meta, ResponseType::Opaque).is_err());
     }
 
     #[test]

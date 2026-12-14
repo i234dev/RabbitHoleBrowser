@@ -1786,7 +1786,7 @@ fn orb_gate(
         let encoding = charset.and_then(rabbithole_net::script_encoding).or(fallback);
         super::orb_parser::validates_script(bytes, encoding)
     };
-    match process.orb_media.gate_protected(scope, req, &meta, taken, validate) {
+    match process.orb_media.gate_protected(scope, req, &meta, response.kind, taken, validate) {
         Ok(passed) => {
             response.body = passed.body;
             Ok(())

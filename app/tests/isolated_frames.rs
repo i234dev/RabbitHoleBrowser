@@ -167,7 +167,49 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
 
     let mut status = "200 OK";
     let mut headers = "";
+    let mut content_type = "Content-Type: text/html\r\n";
     let body = match path {
+        "/opaque-owner" => r#"<!doctype html>
+            <script src="$B/classic"></script>
+            <script>
+            window.opaqueResult = 'waiting';
+            function shouldFail(path) {
+                return fetch('$B/' + path, {mode:'no-cors'}).then(
+                    () => false, err => err instanceof TypeError);
+            }
+            function shouldBeEmpty(path) {
+                return fetch('$B/' + path, {mode:'no-cors'}).then(r => {
+                    let hidden = r.type === 'opaque' && r.status === 0 && !r.headers.has('X-Value') && !r.url;
+                    return r.text().then(text => hidden && text === '');
+                });
+            }
+            Promise.all([shouldFail('labeled-json'), shouldFail('padded-data'),
+                shouldFail('missing-nosniff'), shouldBeEmpty('missing-type'), shouldBeEmpty('opaque-js')])
+                .then(results => { window.opaqueResult = results.join(','); },
+                    () => { window.opaqueResult = 'unexpected'; });
+            </script>"#.into(),
+        "/classic" => {
+            content_type = "Content-Type: application/json\r\n";
+            format!("{}'use strict'; window.ran = 1;", " ".repeat(2048))
+        }
+        "/opaque-js" => {
+            content_type = "Content-Type: text/javascript\r\n";
+            headers = "X-Value: hidden\r\n";
+            "window.ran = 2;".into()
+        }
+        "/labeled-json" | "/padded-data" | "/missing-nosniff" | "/missing-type" => {
+            content_type = match path {
+                "/labeled-json" => "Content-Type: application/json\r\n",
+                "/padded-data" => "Content-Type: text/plain\r\n",
+                _ => "",
+            };
+            headers = if path == "/missing-nosniff" {
+                "X-Content-Type-Options: nosniff\r\n"
+            } else {
+                "X-Value: hidden\r\n"
+            };
+            format!(r#"{}{{"value":100}}"#, " ".repeat(2048))
+        }
         "/seed" => {
             headers = "Set-Cookie: network_slot=top; Path=/; HttpOnly; Secure; SameSite=None\r\n";
             "<!doctype html><title>seed</title>".into()
@@ -224,7 +266,7 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         }
     };
     let (body, headers) = (sites(&body, port), sites(headers, port));
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    write!(stream, "HTTP/1.1 {status}\r\n{content_type}Cache-Control: no-store\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
 }
 
 // Keep B's original top-level process alive throughout. A fresh top document
@@ -551,4 +593,24 @@ expect-tabs 2")
         .filter_map(|line| line.split_once(" pid=")?.1.split_whitespace().next()?.parse::<u32>().ok()).collect();
     assert_eq!(pids.len(), 2, "{report}");
     assert_ne!(pids[0], pids[1], "{report}");
+}
+
+#[test]
+fn desktop_opaque_fetches_never_expose_data_and_ambiguous_scripts_need_a_full_parse() {
+    let script = r#"open $A/opaque-owner
+wait-load 20
+expect-process-key http://127.0.0.1
+wait-eval window.opaqueResult true,true,true,true,true
+expect-eval window.ran 1
+tabs"#;
+    let (report, port, requests) = loopback_session(script, 12, |_| {});
+    for name in ["classic", "opaque-js", "labeled-json", "padded-data", "missing-nosniff", "missing-type"] {
+        let path = format!("/{name}");
+        let mut matches = requests.iter().filter(|r| r.path == path);
+        assert_eq!(matches.next().expect("requested cross-site fixture").host, format!("localhost:{port}"));
+        assert!(matches.next().is_none(), "{name}: repeated request");
+    }
+    #[cfg(windows)]
+    assert!(report.contains("restricted token+LPAC+job+Win32k lockdown"), "{report}");
+    assert!(report.contains("crashes: 0"), "{report}");
 }
