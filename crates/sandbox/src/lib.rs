@@ -54,17 +54,45 @@ pub fn enter_renderer_sandbox() -> Result<Status, String> {
     }
 }
 
-/// Fill `buf` with random bytes without touching the filesystem
-/// (`getrandom(2)` on Linux, `getentropy(3)` on macOS), so it still works
-/// inside the sandbox.
+/// Obtain cryptographic randomness from the operating system. On error
+/// callers must discard the whole buffer, including any partially filled
+/// prefix. The sandboxed desktop backends do not open files.
 pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::ProcessPrng;
+        // SAFETY: ProcessPrng writes exactly the requested byte count to
+        // the exclusively borrowed slice. Its length parameter is SIZE_T.
+        if unsafe { ProcessPrng(buf.as_mut_ptr(), buf.len()) } == 0 {
+            return Err(io::Error::other("Windows random generation failed"));
+        }
+        Ok(())
+    }
     #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         platform::random_bytes(buf)
     }
-    #[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
+    #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
     {
-        let _ = buf;
-        Err(io::Error::new(io::ErrorKind::Unsupported, "random_bytes is not implemented on this target"))
+        getrandom::fill(buf).map_err(|_| io::Error::other("OS random generation failed"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn os_random_fills_the_requested_slice_and_leaves_guards_intact() {
+        super::random_bytes(&mut []).unwrap();
+        let mut bytes = vec![0x5a; 65_538];
+        super::random_bytes(&mut bytes[1..65_537]).unwrap();
+        assert_eq!((bytes[0], bytes[65_537]), (0x5a, 0x5a));
+        let snapshot = bytes.clone();
+        super::random_bytes(&mut bytes[1..65_537]).unwrap();
+        for range in [1..33, 65_505..65_537] {
+            assert_ne!(bytes[range.clone()], snapshot[range]);
+        }
     }
 }

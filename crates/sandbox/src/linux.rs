@@ -252,6 +252,9 @@ pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
             }
             return Err(e);
         }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty getrandom result"));
+        }
         off += n as usize;
     }
     Ok(())
