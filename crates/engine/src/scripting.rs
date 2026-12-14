@@ -173,9 +173,9 @@ struct AsyncScriptFetch {
     response: Receiver<Result<Response, FetchError>>,
 }
 
-/// Async scripts use one request per URL and run as each response arrives.
+/// Async scripts share a fetch per URL and fallback encoding.
 struct AsyncScriptLoads {
-    queued: VecDeque<(Url, Vec<ScriptSource>)>,
+    queued: VecDeque<(Url, Option<&'static str>, Vec<ScriptSource>)>,
     in_flight: Vec<AsyncScriptFetch>,
     ready: VecDeque<ScriptSource>,
     next_poll: f64,
@@ -195,12 +195,12 @@ impl AsyncScriptLoads {
                 loads.ready.push_back(script);
                 continue;
             };
-            let index = *indices.entry(url.clone()).or_insert_with(|| {
+            let index = *indices.entry((url.clone(), script.script_encoding)).or_insert_with(|| {
                 let i = loads.queued.len();
-                loads.queued.push_back((url.clone(), Vec::new()));
+                loads.queued.push_back((url.clone(), script.script_encoding, Vec::new()));
                 i
             });
-            loads.queued[index].1.push(script);
+            loads.queued[index].2.push(script);
         }
         loads.start_fetches(loader, initiator);
         loads
@@ -209,8 +209,8 @@ impl AsyncScriptLoads {
     fn start_fetches(&mut self, loader: &Loader, initiator: &Url) {
         const MAX_CONCURRENT_SCRIPTS: usize = 6;
         while self.in_flight.len() < MAX_CONCURRENT_SCRIPTS {
-            let Some((url, scripts)) = self.queued.pop_front() else { break };
-            let response = loader.fetch_async_script(url, initiator);
+            let Some((url, encoding, scripts)) = self.queued.pop_front() else { break };
+            let response = loader.fetch_async_script(url, initiator, encoding);
             self.in_flight.push(AsyncScriptFetch { scripts, response });
         }
     }

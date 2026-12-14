@@ -208,9 +208,8 @@ pub struct HostState {
     pub console_marks: HashMap<String, f64>,
     pub console_counts: HashMap<String, u32>,
     pub pending_script_events: Vec<(NodeRef, &'static str)>,
-    /// Dynamically inserted external scripts being downloaded in the
-    /// background: (element, url, is_module, result channel).
-    pub pending_script_fetches: Vec<(NodeRef, String, bool, std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>, Option<crate::csp::RedirectGuard>, Option<crate::node::ScriptIntegrity>)>,
+    /// Dynamically inserted external scripts being downloaded in the background.
+    pub pending_script_fetches: Vec<crate::node::PendingScriptFetch>,
     /// `fetch()` / async XHR requests running in the background.
     pub pending_fetches: Vec<crate::fetch::PendingFetch>,
     pub keepalive_bytes: Option<Rc<std::cell::Cell<usize>>>,

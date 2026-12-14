@@ -3,6 +3,37 @@
 
 use crate::encoding::{bom_sniff, Encoding};
 
+/// Normalize a classic script element's fallback once, when it is prepared.
+/// Only names from the Encoding Standard table can enter a request. Bound
+/// the input before the label lookup allocates a lower-case copy.
+pub fn script_encoding(label: &str) -> Option<&'static str> {
+    script_label(label).map(Encoding::name)
+}
+
+fn script_label(label: &str) -> Option<Encoding> {
+    let label = label.trim_matches(['\t', '\n', '\x0c', '\r', ' ']);
+    if label.len() > 64 {
+        return None;
+    }
+    Encoding::for_label(label)
+}
+
+/// Shared by the opaque-response check and classic script execution. A
+/// script never gets HTML meta sniffing. Keep the existing UTF-8 / legacy
+/// byte fallback when no usable label is available.
+pub fn decode_script(body: &[u8], http_charset: Option<&str>, fallback: Option<&str>) -> String {
+    if let Some((enc, n)) = bom_sniff(body) {
+        return enc.decode_without_bom(&body[n..]);
+    }
+    if let Some(enc) = http_charset.and_then(script_label).or_else(|| fallback.and_then(script_label)) {
+        return enc.decode_without_bom(body);
+    }
+    match std::str::from_utf8(body) {
+        Ok(s) => s.to_owned(),
+        Err(_) => Encoding::WINDOWS_1252.decode_without_bom(body),
+    }
+}
+
 /// Decode `body` to text. `hint` is the charset from the HTTP header.
 /// Order: byte order mark, the hint, `<meta charset>` in the first 2 KiB,
 /// then UTF-8 when the bytes are valid UTF-8, else windows-1252.
@@ -144,6 +175,31 @@ mod css_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_script_encoding_is_canonical_and_bounded() {
+        assert_eq!(script_encoding("\t UtF-16 \n"), Some("UTF-16LE"));
+        assert_eq!(script_encoding("latin1"), Some("windows-1252"));
+        assert_eq!(script_encoding("utf-16\r\nX-Header: value"), None);
+        assert_eq!(script_encoding(&"A".repeat(8192)), None);
+        for name in crate::encoding::NAMES {
+            assert_eq!(script_encoding(name), Some(name));
+        }
+    }
+
+    #[test]
+    fn classic_script_bom_then_http_then_element_without_html_sniffing() {
+        let le = b"x\0=\x001\0";
+        assert_eq!(decode_script(le, None, Some("UTF-16LE")), "x=1");
+        assert_eq!(decode_script(le, Some("bad-label"), Some("utf-16")), "x=1");
+        assert_eq!(decode_script(le, Some("utf-16"), Some("utf-8")), "x=1");
+        assert_eq!(decode_script(b"\xfe\xff\0x\0=\x001", Some("utf-8"), Some("utf-16le")), "x=1");
+        assert_eq!(decode_script(b"\xef\xbb\xbfx=1", Some("utf-16be"), Some("windows-1252")), "x=1");
+        assert_eq!(decode_script(b"'\x80'", None, None), "'€'");
+        assert_eq!(decode_script(b"'\x80'", Some("utf-8"), Some("windows-1252")), "'\u{fffd}'");
+        let js = "// <meta charset=windows-1252>\n'€'";
+        assert_eq!(decode_script(js.as_bytes(), None, None), js);
+    }
 
     #[test]
     fn utf8_and_bom() {

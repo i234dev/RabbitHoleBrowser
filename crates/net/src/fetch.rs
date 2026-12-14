@@ -404,6 +404,9 @@ pub struct Request {
     /// they are (same as `redirect = Manual`).
     pub follow_redirects: bool,
     pub dest: Destination,
+    /// Canonical fallback for a classic script element. Local metadata
+    /// only: never sent to an HTTP server or stored in a response.
+    pub script_encoding: Option<&'static str>,
     /// Fetch-standard mode. `None` = a browser-internal load (no CORS
     /// enforcement, full response); `Some(..)` = script semantics (see
     /// `Fetcher::fetch_api`).
@@ -432,6 +435,7 @@ impl Request {
             navigation_redirect: None,
             follow_redirects: true,
             dest: Destination::Document,
+            script_encoding: None,
             mode: None,
             credentials: CredentialsMode::Include,
             redirect: RedirectMode::Follow,
@@ -464,6 +468,15 @@ impl Request {
     }
     pub fn with_dest(mut self, d: Destination) -> Request {
         self.dest = d;
+        if d != Destination::Script {
+            self.script_encoding = None;
+        }
+        self
+    }
+    pub fn with_script_encoding(mut self, label: Option<&str>) -> Request {
+        if self.dest == Destination::Script {
+            self.script_encoding = label.and_then(crate::script_encoding);
+        }
         self
     }
     pub fn with_referer(mut self, r: Url) -> Request {

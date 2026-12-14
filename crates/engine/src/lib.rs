@@ -306,6 +306,8 @@ pub struct ScriptSource {
     pub url: Option<Url>,
     pub source: String,
     pub is_module: bool,
+    /// Captured at preparation, before a script can mutate the element.
+    pub script_encoding: Option<&'static str>,
     pub defer: bool,
     pub is_async: bool,
     /// An external script already fetched, including an empty response.
@@ -327,7 +329,7 @@ impl ScriptSource {
         self.fetched = true;
         match result {
             Ok(resp) if resp.status < 400 && !self.is_module => {
-                self.source = decode_text(&resp.body, resp.charset.as_deref());
+                self.source = rabbithole_net::decode_script(&resp.body, resp.charset.as_deref(), self.script_encoding);
             }
             Ok(resp) if resp.status < 400 && rabbithole_script::module_script_text(resp).is_some() => {
                 self.source = rabbithole_script::module_script_text(resp).unwrap_or_default();
@@ -1792,31 +1794,45 @@ impl Loader {
     }
 
     fn fetch_script_sources_matching(&self, page_url: &Url, scripts: &mut [ScriptSource], include_async: bool) {
-        let external: Vec<(usize, Url)> = scripts
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| (include_async || !s.is_async) && !s.fetched && !s.failed && s.source.is_empty())
-            .filter_map(|(i, s)| s.url.clone().map(|u| (i, u)))
-            .collect();
-        if external.is_empty() {
+        // The broker checks a script using the request's encoding. Only
+        // share a completed fetch when its interpretation is identical.
+        let mut requests = Vec::new();
+        let mut indices = HashMap::new();
+        let mut external = Vec::new();
+        for (i, script) in scripts.iter().enumerate() {
+            let Some(url) = &script.url else { continue };
+            if (!include_async && script.is_async) || script.fetched || script.failed || !script.source.is_empty() {
+                continue;
+            }
+            let index = *indices.entry((url, script.script_encoding)).or_insert_with(|| {
+                requests.push(self.script_request(url.clone(), page_url, script.script_encoding));
+                requests.len() - 1
+            });
+            external.push((i, index));
+        }
+        if requests.is_empty() {
             return;
         }
-        let urls: Vec<Url> = external.iter().map(|(_, u)| u.clone()).collect();
         // App bundles of large sites exceed 8 MB (a video site's main
         // bundle is ~10 MB): allow as much as for documents.
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = MAX_SCRIPT_BYTES;
-        let results = fetcher.fetch_many_with_policy(&urls, 6, Destination::Script, Some(page_url), &|u| self.subresource_policy(u));
-        for ((idx, _), result) in external.into_iter().zip(results) {
-            scripts[idx].finish_fetch(&result);
+        let results = fetcher.request_many(&requests, 6);
+        for (idx, index) in external {
+            scripts[idx].finish_fetch(&results[index]);
         }
     }
 
-    fn fetch_async_script(&self, url: Url, initiator: &Url) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
+    fn script_request(&self, url: Url, initiator: &Url, encoding: Option<&str>) -> Request {
+        let policy = self.subresource_policy(&url);
+        Request::get(url).with_dest(Destination::Script).with_script_encoding(encoding)
+            .with_referer(initiator.clone()).with_referrer_policy(policy)
+    }
+
+    fn fetch_async_script(&self, url: Url, initiator: &Url, encoding: Option<&str>) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = MAX_SCRIPT_BYTES;
-        let policy = self.subresource_policy(&url);
-        fetcher.request_async(Request::get(url).with_dest(Destination::Script).with_referer(initiator.clone()).with_referrer_policy(policy))
+        fetcher.request_async(self.script_request(url, initiator, encoding))
     }
 
     /// The document's scripts in order; inline ones with their source,
@@ -1851,6 +1867,7 @@ impl Loader {
                 url: None,
                 source: String::new(),
                 is_module,
+                script_encoding: None,
                 defer: el.attr("defer").is_some() || is_module,
                 is_async: el.attr("async").is_some(),
                 fetched: false,
@@ -1858,7 +1875,12 @@ impl Loader {
             });
             match el.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
                 Some(src) => match document_base.as_ref().unwrap_or(fallback_base).join(src) {
-                    Some(u) => out[idx].url = Some(u),
+                    Some(u) => {
+                        out[idx].url = Some(u);
+                        if !is_module && el.ns == rabbithole_dom::Namespace::Html {
+                            out[idx].script_encoding = el.attr("charset").and_then(rabbithole_net::script_encoding);
+                        }
+                    }
                     None => {
                         out.pop();
                     }

@@ -8,7 +8,7 @@
 //!
 //! Not plain data, and how it crosses (see docs/multiprocess.md):
 //! - `Request.redirect_check` (a closure) is not encoded and decodes as
-//!   `None`; only navigation requests, which never carry one, cross.
+//!   `None`. Brokered fetches carry a separate redirect-check flag.
 //! - `&'static str` values (`Loading` phase, `Hover.cursor`, `MemReport`
 //!   label, the `Sec-Fetch-Site` of a redirect chain) are sent as strings
 //!   and mapped onto fixed tables on decode; unknown strings decode to a
@@ -218,9 +218,6 @@ impl Decode for NavigationRedirectContext {
 }
 
 impl Encode for Request {
-    /// `redirect_check` is not encoded (a closure): only navigation
-    /// requests, which never carry one, cross processes. It decodes as
-    /// `None`.
     fn encode(&self, w: &mut Writer) {
         self.method.encode(w);
         self.url.encode(w);
@@ -237,11 +234,15 @@ impl Encode for Request {
         self.referrer_policy.encode(w);
         self.cache.encode(w);
         self.priority.encode(w);
+        self.script_encoding.is_some().encode(w);
+        if let Some(name) = self.script_encoding {
+            w.byte_vec(name.as_bytes());
+        }
     }
 }
 impl Decode for Request {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        Ok(Request {
+        let mut req = Request {
             method: String::decode(r)?,
             url: Url::decode(r)?,
             body: Option::<Body>::decode(r)?,
@@ -251,6 +252,7 @@ impl Decode for Request {
             navigation_redirect: Option::<NavigationRedirectContext>::decode(r)?,
             follow_redirects: bool::decode(r)?,
             dest: Destination::decode(r)?,
+            script_encoding: None,
             mode: Option::<RequestMode>::decode(r)?,
             credentials: CredentialsMode::decode(r)?,
             redirect: RedirectMode::decode(r)?,
@@ -259,7 +261,21 @@ impl Decode for Request {
             priority: Option::<Priority>::decode(r)?,
             redirect_check: None,
             redirect_handoff: None,
-        })
+        };
+        if bool::decode(r)? {
+            // Match borrowed bytes against the fixed table. Never allocate
+            // or intern a renderer-supplied label, or accept a non-script hint.
+            let len = r.len(1)?;
+            if req.dest != Destination::Script || len > 32 {
+                return Err(WireError::Invalid("script encoding"));
+            }
+            let bytes = r.take(len)?;
+            let name = rabbithole_engine::net::encoding::NAMES.iter().copied()
+                .find(|name| name.as_bytes() == bytes)
+                .ok_or(WireError::Invalid("script encoding"))?;
+            req.script_encoding = Some(name);
+        }
+        Ok(req)
     }
 }
 
@@ -1608,6 +1624,29 @@ mod tests {
     fn download_does_not_cross() {
         assert!(!crosses_process(&FromContent::Download(DownloadEvent::Done { id: 1, error: None })));
         assert!(crosses_process(&FromContent::VideoReady));
+    }
+
+    #[test]
+    fn request_script_encoding_crosses_only_as_a_canonical_script_hint() {
+        let script = Request::get(url("https://example.test/a")).with_dest(Destination::Script);
+        for name in rabbithole_engine::net::encoding::NAMES {
+            let request = script.clone().with_script_encoding(Some(name));
+            let back: Request = from_bytes(&to_bytes(&request)).unwrap();
+            assert_eq!(back.script_encoding, Some(name));
+            assert!(back.headers.is_empty());
+        }
+        let request = script.with_script_encoding(Some(" utf-16 "));
+        let bytes = to_bytes(&request);
+        assert_eq!(from_bytes::<Request>(&bytes).unwrap().script_encoding, Some("UTF-16LE"));
+        assert!(from_bytes::<Request>(&bytes[..bytes.len() - 1]).is_err());
+        for label in ["", "utf-16", "unrecognized", "UTF-8\r\nX: label", "123456789012345678901234567890123"] {
+            let mut bad = request.clone();
+            bad.script_encoding = Some(label);
+            assert_eq!(from_bytes::<Request>(&to_bytes(&bad)).unwrap_err(), WireError::Invalid("script encoding"));
+        }
+        let mut bad = request;
+        bad.dest = Destination::Image;
+        assert_eq!(from_bytes::<Request>(&to_bytes(&bad)).unwrap_err(), WireError::Invalid("script encoding"));
     }
 
     #[test]

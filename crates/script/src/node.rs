@@ -1031,7 +1031,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     if !with_doc(0, |doc| doc.script_started.insert(n.node)) {
         return;
     }
-    let (ty, src, inline, nomodule, check_svg_text) = with_doc(0, |doc| {
+    let (ty, src, inline, nomodule, check_svg_text, script_encoding) = with_doc(0, |doc| {
         let ty = script_block_type(doc.attr(n.node, "type"), doc.attr(n.node, "language"));
         let svg = doc.element(n.node).is_some_and(|e| e.ns == Namespace::Svg);
         // SVG scripts reference their file with href (or xlink:href).
@@ -1039,7 +1039,12 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         let src = src.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let inline = if svg { doc.child_text_content(n.node) } else { doc.text_content(n.node) };
         let check_svg_text = svg && !inline.is_empty() && !doc.matches_parsed_svg_script_text(n.node, &inline);
-        (ty, src, inline, doc.attr(n.node, "nomodule").is_some(), check_svg_text)
+        let script_encoding = if !svg && ty == ScriptBlockType::Classic && src.is_some() {
+            doc.attr(n.node, "charset").and_then(rabbithole_net::script_encoding)
+        } else {
+            None
+        };
+        (ty, src, inline, doc.attr(n.node, "nomodule").is_some(), check_svg_text, script_encoding)
     });
     // Text inserted as nodes into a script prepared by its children changed
     // steps passes the Trusted Types check like SVG script text.
@@ -1081,11 +1086,14 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             let resp = if url.scheme == "blob" {
                 crate::fetch::blob_url_response(&url.to_string()).ok_or_else(|| "Unknown blob URL".to_string())
             } else {
-                let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer).with_referrer_policy(policy).with_redirect_check(redirect_check);
+                let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script)
+                    .with_script_encoding(script_encoding).with_referer(referer).with_referrer_policy(policy).with_redirect_check(redirect_check);
                 // Like browsers, download injected scripts without blocking the
                 // inserting script; they run when the download completes.
                 if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
-                    state().borrow_mut().pending_script_fetches.push((n, url.to_string(), is_module, rx, guard, integrity));
+                    state().borrow_mut().pending_script_fetches.push(PendingScriptFetch {
+                        node: n, url: url.to_string(), is_module, script_encoding, rx, guard, integrity,
+                    });
                     return;
                 }
                 with_env(|env| env.fetch(req))
@@ -1107,8 +1115,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                     schedule_script_events(realm);
                     return;
                 }
-                Ok(r) if r.status < 400 && !is_module && url.scheme == "blob" => (String::from_utf8_lossy(&r.body).into_owned(), url.to_string()),
-                Ok(r) if r.status < 400 && !is_module => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), url.to_string()),
+                Ok(r) if r.status < 400 && !is_module => (rabbithole_net::decode_script(&r.body, r.charset.as_deref(), script_encoding), url.to_string()),
                 Ok(r) if r.status < 400 && crate::modules::module_script_text(&r).is_some() => {
                     (crate::modules::module_script_text(&r).unwrap_or_default(), url.to_string())
                 }
@@ -1253,31 +1260,42 @@ fn report_redirects(realm: &mut Realm, n: NodeRef, parser_inserted: bool, guard:
     Some(blocked)
 }
 
+/// Snapshot the script's policy and fallback when it starts. A later
+/// element mutation must not change how broker-checked bytes are decoded.
+pub(crate) struct PendingScriptFetch {
+    node: NodeRef,
+    url: String,
+    is_module: bool,
+    script_encoding: Option<&'static str>,
+    rx: std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>,
+    guard: Option<crate::csp::RedirectGuard>,
+    integrity: Option<ScriptIntegrity>,
+}
+
 /// Run dynamically inserted scripts whose background download finished.
 /// Returns whether any ran.
 pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
-    let ready: Vec<(NodeRef, String, bool, Result<rabbithole_net::Response, String>, Option<crate::csp::RedirectGuard>, Option<ScriptIntegrity>)> = {
+    let ready = {
         let st = state();
         let mut st = st.borrow_mut();
         let mut ready = Vec::new();
         let mut i = 0;
         while i < st.pending_script_fetches.len() {
-            match st.pending_script_fetches[i].3.try_recv() {
-                Ok(r) => {
-                    let (n, url, m, _, guard, integrity) = st.pending_script_fetches.remove(i);
-                    ready.push((n, url, m, r, guard, integrity));
+            let result = match st.pending_script_fetches[i].rx.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("download failed".into()),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let (n, url, m, _, guard, integrity) = st.pending_script_fetches.remove(i);
-                    ready.push((n, url, m, Err("download failed".into()), guard, integrity));
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => i += 1,
-            }
+            };
+            ready.push((st.pending_script_fetches.remove(i), result));
         }
         ready
     };
     let any = !ready.is_empty();
-    for (n, url, is_module, r, guard, integrity) in ready {
+    for (fetch, r) in ready {
+        let PendingScriptFetch { node: n, url, is_module, script_encoding, guard, integrity, .. } = fetch;
         let redirect_blocked = report_redirects(realm, n, false, guard.as_ref());
         let redirected_away = |realm: &mut Realm, resp: &rabbithole_net::Response| match redirect_blocked {
             Some(blocked) => blocked,
@@ -1291,7 +1309,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                 let source = if is_module {
                     crate::modules::module_script_text(&resp).unwrap_or_default()
                 } else {
-                    rabbithole_net::decode_text(&resp.body, resp.charset.as_deref())
+                    rabbithole_net::decode_script(&resp.body, resp.charset.as_deref(), script_encoding)
                 };
                 if let Some(nonce) = crate::reflect::element_nonce(n).filter(|v| !v.is_empty()) {
                     crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);

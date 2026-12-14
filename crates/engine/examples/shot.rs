@@ -48,6 +48,7 @@ fn main() {
             url: None,
             source,
             is_module: false,
+            script_encoding: None,
             defer: false,
             is_async: false,
             fetched: false,
