@@ -2251,6 +2251,7 @@ dependencies = [
  "rabbithole-style",
  "rabbithole-svg",
  "rabbithole-tls",
+ "serde_json",
 ]
 
 [[package]]

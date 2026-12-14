@@ -106,7 +106,8 @@ pub fn definitions() -> Vec<Value> {
             } } }),
         json!({ "name": "debug", "description": "Evaluate JS/await; console, log=script|json, live view, stats. follow=true follows script navigation.",
             "inputSchema": { "type": "object", "properties": {
-                "eval": { "type": "string" }, "timeout": { "type": "integer", "minimum": 1, "description": "Milliseconds; default auto-wait cap" }, "follow": { "type": "boolean", "default": false }, "console": { "type": "boolean" }, "clear": { "type": "boolean" }, "log": { "type": "string" }, "live": { "type": "boolean" }, "stats": { "type": "boolean" }
+                "eval": { "type": "string" }, "timeout": { "type": "integer", "minimum": 1, "description": "Milliseconds; default auto-wait cap" }, "follow": { "type": "boolean", "default": false }, "console": { "type": "boolean" }, "clear": { "type": "boolean" }, "log": { "type": "string" }, "live": { "type": "boolean" }, "stats": { "type": "boolean" },
+                "memory": { "type": "boolean", "description": "JSON memory report per tab (after a full GC) with fonts, caches, allocator and OS totals; gc=false skips the GC" }, "gc": { "type": "boolean", "default": true }
             } } }),
         json!({ "name": "batch", "description": "Run 1–20 tools in order; no nesting. Stops at first failure with counts. Earlier results <200 chars, last full; full=true keeps all text.",
             "inputSchema": { "type": "object", "properties": {
@@ -437,7 +438,7 @@ fn batch(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     for (tool, args) in checked {
         // Describe the target or operation, never typed/form values or JS.
         let principal = match tool {
-            "debug" => ["eval", "console", "log", "stats", "live", "clear"].into_iter().find(|key| args.get(*key).is_some()).unwrap_or("debug").to_string(),
+            "debug" => ["eval", "console", "log", "stats", "live", "clear", "memory"].into_iter().find(|key| args.get(*key).is_some()).unwrap_or("debug").to_string(),
             "type" => s(&args, "selector").or_else(|| s(&args, "ref")).or_else(|| s(&args, "key")).unwrap_or("focused field").to_string(),
             "fill" => s(&args, "selector").or_else(|| s(&args, "ref")).unwrap_or(if args.get("values").is_some() { "values" } else if b(&args, "submit").unwrap_or(false) { "submit" } else { "forms" }).to_string(),
             _ => ["url", "selector", "ref", "key", "text", "action", "id", "direction", "filter", "role", "name"].into_iter().find_map(|key| args.get(key)).map(|value| value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())).unwrap_or_else(|| "page".to_string()),
@@ -1907,8 +1908,14 @@ fn debug(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             Agent::rss_kb().map(|k| format!("{:.1} MB", k as f64 / 1024.0)).unwrap_or_else(|| "n/a".into())
         ));
     }
+    if b(a, "memory").unwrap_or(false) {
+        let gc = b(a, "gc").unwrap_or(true);
+        let engine = &agent.engine;
+        let mut tabs: Vec<(String, &mut rabbithole_engine::Page)> = agent.tabs.iter_mut().filter_map(|t| { let id = t.id; t.frames.root_mut().map(|p| (format!("tab{id}"), p)) }).collect();
+        parts.push(engine.memory_json(&mut tabs, gc).to_string());
+    }
     if parts.is_empty() {
-        return Err("debug needs eval, console, log, stats or live".into());
+        return Err("debug needs eval, console, log, stats, memory or live".into());
     }
     Ok(Out { failed, ..Out::text(parts.join("\n")) })
 }

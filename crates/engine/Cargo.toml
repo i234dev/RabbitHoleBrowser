@@ -24,6 +24,7 @@ rabbithole-layout.workspace = true
 rabbithole-svg.workspace = true
 rabbithole-script.workspace = true
 rabbithole-sandbox.workspace = true
+serde_json = "1"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }

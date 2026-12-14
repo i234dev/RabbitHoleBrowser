@@ -9,6 +9,7 @@
 
 pub mod animations;
 pub mod census;
+pub mod memreport;
 pub mod consent;
 mod cosmetic;
 pub mod diff;
@@ -187,15 +188,20 @@ pub struct PageMemory {
     pub display_items: usize,
     pub js_live_objects: usize,
     pub js_slots: usize,
-    /// Net bytes the page's thread has allocated (all of the thread's
-    /// allocations, the page's script heap included).
+    /// Allocated minus freed by the page's thread, through its own calls
+    /// only: it drifts when blocks cross threads (frame buffers freed by the
+    /// window thread, messages), so only differences over short intervals
+    /// mean anything. See `process_bytes`.
     pub thread_bytes: isize,
+    /// Live bytes of the whole process (every thread, exact to a few MB):
+    /// what the memory report should show.
+    pub process_bytes: isize,
 }
 
 impl Page {
     /// Count what the page holds (images shared by several nodes once).
     pub fn memory_report(&mut self) -> PageMemory {
-        let mut m = PageMemory::default();
+        let mut m = PageMemory { process_bytes: rabbithole_script::js::alloc::process_bytes_in_use(), ..Default::default() };
         let mut seen: HashSet<*const Image> = HashSet::new();
         self.add_memory(&mut m, &mut seen);
         m

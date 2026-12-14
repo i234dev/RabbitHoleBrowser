@@ -98,3 +98,26 @@ restore at start) to compare.
 - The allocator test `reclaim_decommits_pages_around_long_lived_blocks`
   only asks for a few decommitted pages: other tests of the same process
   share the allocator's pool.
+
+## Memory report and offline corpus
+
+- `debug {"memory":true}` in agent mode (`rabbithole agent --images
+  --system-fonts`) prints one JSON document: per tab the JS heap census
+  categories, DOM, style and style sheets, layout, display list, script
+  sources and images; for the process the fonts (per face kind, SFNT bytes
+  and how often a buffer is held, parsed-face estimate, glyph, shaping and
+  color caches), the shared caches, the allocator's live bytes, RSS, peak
+  RSS, PSS and private dirty (Linux), and the unaccounted remainder. It
+  collects every heap first unless `"gc":false`. Each tab also lists the
+  collector's pacing state (`gc_pacing`: byte base and budget, object
+  threshold, collections started by what made them due).
+- `alloc::process_bytes_in_use()` is the live byte count of the whole
+  process. The per-thread `thread_bytes_in_use()` only means anything as a
+  difference over a short time: a block allocated on one thread and freed on
+  another (frame pixels sent to the window thread, messages) raises the
+  first thread's counter for good, so over a session it drifts far from what
+  the page holds. The `rh-mem` line shows both (`thread_net`, `proc_live`).
+- `RH_NET_RECORD=<dir>` stores every network exchange (decoded body, headers
+  as received); `RH_NET_REPLAY=<dir>` serves only from such a directory and
+  never opens a connection (a request without an exact match falls back to
+  the URL without its query, then to the path, then fails). Test tools only.
