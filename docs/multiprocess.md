@@ -1,16 +1,18 @@
 # Multiprocess architecture and sandboxing
 
-The GUI on Linux, macOS and Windows x64 MSVC uses renderer processes by default in 0.2.68. Set `RH_MULTIPROCESS=0`
-for thread mode, or `RH_MULTIPROCESS=1` to select processes explicitly. With
-the variable unset, empty or invalid, the platform default applies. Other Windows
-targets default to threads. Windows 0.2.67 used threads. Android always uses threads. The GUI start-up log and `about:version`
+The GUI uses renderer processes by default on Linux, macOS and Windows
+x64 MSVC. Set `RH_MULTIPROCESS=0` for thread mode or `RH_MULTIPROCESS=1`
+to select processes explicitly. An unset, empty or invalid value selects
+the platform default. Windows x64 MSVC switched from threads in 0.2.68.
+Other Windows targets default to threads. Android always uses threads.
+The GUI start-up log and `about:version`
 show the selected mode. `ui-session` reports the same selection, and
 `ui-bench` reports the renderer PID and applied sandbox layers when available.
 See [Milestones](#milestones) and the [process model](#process-model).
 
-This document describes where RabbitHole is going, what each step changes in
-the code, and what each step does not protect against. File paths are relative
-to the repository root.
+This document describes the current source tree. Historical measurements
+below apply only to the revisions and conditions recorded there. Paths are
+relative to the repository root.
 
 ## Thread mode
 
@@ -40,78 +42,50 @@ go through one trait (`WindowHost`, `crates/script/src/windows.rs`).
 
 ## Threat model
 
-Attacker: a web page (or an ad or iframe inside it) that finds and exploits a
-bug in the engine (parser, layout, JS VM, JIT, wasm, image or media decoder)
-and runs arbitrary native code in the process that renders it.
+Assume a page or subframe can exploit a bug in the engine, JIT or a decoder
+and run native code in its renderer. Process separation limits the effect of
+a crash to the workers in that process. The OS sandbox restricts access to
+files, network sockets and other processes. The browser checks the requests
+that cross that boundary, including the sites, files and storage a renderer
+may use.
 
-Goals of the design, in order:
-
-1. **Contain crashes.** A renderer crash (panic, segfault, abort, OOM kill)
-   loses that renderer's tabs only; the browser shows a crash page with Reload
-   and keeps running.
-2. **Contain compromise to the OS.** A compromised renderer cannot read or
-   write the user's files, open network connections of its own, start
-   programs, or talk to other local services. (Milestone 2 onwards.)
-3. **Contain compromise to its sites.** A compromised renderer cannot read
-   cookies, storage or page contents of other sites. This needs site isolation
-   (one site per renderer) **and** brokered network and storage with per-origin
-   checks in the browser process; until both exist, goal 3 is not met.
-
-Explicitly out of scope (for now):
-
-- Bugs in the browser process itself (UI, IPC decoding, network stack in the
-  browser): the browser process is trusted and unsandboxed. IPC decoding must
-  therefore treat every byte from a renderer as hostile (bounded lengths, no
-  panics on bad input, unknown tags rejected).
-- Side channels (Spectre-style reads within a renderer, timing attacks across
-  processes). Site isolation is the mitigation for cross-site reads; we do not
-  promise more.
-- Kernel and driver exploits from inside the sandbox. The seccomp filter
-  reduces the kernel surface but is not a guarantee.
-- Same-site attacks: two pages of the same site share a renderer by design.
-- Malicious extensions (there are none) and local attackers with the user's
-  account.
-- The GPU path (ROADMAP phase 3) and WebGL run in the renderer as software
-  today; a GPU process is a later step.
+The browser process is trusted and unsandboxed. Its IPC decoders, network
+stack and brokers handle untrusted input. A site can contain several origins
+and a compromised renderer can act for its site. Same-site compromise, side
+channels, kernel and driver exploits and local attackers with the user's
+account are outside this model. Thread mode has no such process boundary.
 
 ## Process model
 
 ### Browser process
 
-The binary started by the user. It owns:
-
-- the UI and window, input routing, the tab strip, about: pages;
-- profile data: cookies (`cookies.txt`), history, bookmarks, session,
-  settings, downloads list, crash reports;
-- the network stack (milestone 2): `Fetcher`, connection pools, TLS, DNS,
-  the HTTP cache, the ad blocker, CORS and cookie decisions;
-- storage (milestone 2): localStorage, IndexedDB, Cache Storage, per origin;
-- the browsing-context registry (`app/src/gui/browsing_context.rs`), which
-  already enforces opener, group, name and origin rules;
-- downloads and file pickers (writing files the user chose);
-- permissions (notifications, clipboard writes) and the renderer pool.
+The browser owns the window and browser UI, navigation, input routing,
+composition, permissions and renderer pool. It manages the profile, network
+stack, cookies, HTTP cache, request filtering, origin storage, file selection
+and downloads. Its browsing-context registry (`app/src/gui/browsing_context.rs`)
+tracks openers, groups, names, origins and the current worker for each window.
 
 ### Renderer processes
 
-The same executable started as `rabbithole --renderer` with an inherited IPC
-socket. A renderer hosts one or more tabs' content workers (one
-`worker::run` thread per tab, exactly as today) and everything that runs on
-them: DOM, style, layout, paint, JS and wasm (with their JITs), Web Workers,
-service-worker realms, media decoding, WebGL (software).
+The browser starts the same executable with `--renderer` and an inherited
+IPC channel. A renderer hosts a content worker per assigned tab or remote
+document. Workers run DOM, style, layout, paint, script, WebAssembly, workers,
+media decoding and software WebGL.
 
-**Site isolation.** The renderer for a top-level document is chosen by its
-*site key*: `scheme + "://" + registrable domain`, from
-`rabbithole_net::url::site_of` (`crates/net/src/url.rs`). For example
-`https://a.example.com/x` and `https://b.example.com/y` share
-`https://example.com`; `http://example.com` is a different site from
-`https://example.com`. Special cases:
+**Site selection.** `app/src/gui/ipc/sites.rs` and `crates/net/src/url.rs`
+map HTTP and HTTPS documents to a scheme and registrable domain. Ports and
+subdomains may share a process. HTTP and HTTPS have distinct keys. IP
+addresses and `localhost` use the host itself.
 
-- `about:`, `data:` and other opaque origins: their own renderer, except
-  `about:blank` popups, which stay with their opener (same origin).
-- Internal pages generated by the UI (`LoadHtml`): a dedicated "internal"
-  renderer key, never shared with web content.
-- `file:` URLs: one `file://` key (all local files share a renderer).
-- IP addresses and `localhost`: the host itself.
+- `RH_PROCESS_MODEL=site` is the default. Only a live renderer with the same
+  site key and partition can take another worker. `per-tab` disables reuse
+  across workers and keeps the same site checks and navigation swaps.
+- Browser-generated pages use `internal:`, separate from web documents.
+  Reader view uses the source site's key. A reserved popup can inherit its
+  creator's origin for `about:blank`.
+- A `file://` selection, an opaque document such as a `data:` URL and a
+  context without a site key each get a private renderer. An opaque
+  navigation after the initial load requires a fresh process.
 
 `site_of` uses the Public Suffix List (ICANN and private sections), embedded
 from `crates/net/data/public_suffix_list.dat` and parsed once on first use
@@ -123,179 +97,162 @@ Unicode rules to punycode and records source and date in the file header). A
 browser built from an old snapshot knows no newer suffixes; nothing updates the
 list at runtime.
 
-**Per-tab fallback.** `RH_PROCESS_MODEL=per-tab` gives every tab its own
-renderer regardless of site, without cross-site navigation swaps. It is the
-first step of milestone 1 and a debugging aid.
+### Renderer limits and navigation
 
-**Process swaps.** When a tab navigates to a different site, the browser
-starts (or reuses) a renderer for the new site and moves the tab there, the
-same way `App::restart_content` already replaces a content thread (new epoch,
-messages from the old one ignored). Swap points:
+`RH_RENDERER_LIMIT` defaults to 12 on desktop (4 on Android, which has no
+renderer processes yet). On desktop, top-level web, file and opaque
+processes share one budget. Embedded processes across all trees share a
+second budget of the same size. Internal pages count against neither.
+At capacity, a tab or frame alone in its process can
+replace it in the same partition with a newer epoch. One temporary extra
+slot per pool covers the retiring process. This limits admission, with no
+guarantee on total memory or the number of OS processes during shutdown.
+See `app/src/gui/ipc/host/admission.rs` and [Measurements](#measurements).
 
-- UI navigations (omnibox, bookmarks, history, back/forward to another
-  document): `App::navigate_tab` and friends, before sending
-  `ToContent::Navigate`.
-- Page-initiated navigations already come back to the UI as
-  `FromContent::Navigate`, which the UI routes; the swap happens there.
-- Server redirects to another site: the browser sees the redirect before
-  anything commits (the network is brokered) and moves the tab first, see
-  "Redirects" below.
-- Popups start in the opener's renderer. A first cross-site `window.open`
-  can commit there and move to the target renderer only after the commit
-  check. The popup and opener talk through the browser-side registry.
+`App::prepare_site_navigation` (`app/src/gui/site_navigation.rs`) checks
+the destination before sending a request. A swap reserves the new worker,
+keeps the browsing context and changes its epoch so late replies from the
+old worker are ignored. `App::replace_renderer` clears the old raster,
+page state and pending interactions. History entries survive a swap.
+Scroll position and unsaved form state can be lost on reload.
 
-**Cross-site iframes.** In milestones 1 and 2 an iframe renders in its
-parent's process, whatever its site (`crates/engine/src/frames.rs` builds the
-child document in the same engine). A compromised renderer can therefore read
-cross-site iframe content (and, with milestone 2, the network broker grants
-the renderer the iframe's origin for requests it makes on the iframe's
-behalf). This is the main remaining isolation gap; the fix is out-of-process
-iframes (OOPIF), which need cross-process layout of the frame box, input
-routing, and `postMessage` between frame trees. It is a later milestone.
+If admission fails, a compatible live page stays usable, including any
+editable form. Otherwise the browser can display a notice without a renderer
+or page input. A retry can use the original GET. The browser never lends
+another site's process to the destination or automatically resubmits a
+rejected form.
 
-**Process limit.** Each renderer costs memory (see [Measurements](#measurements)).
-`RH_RENDERER_LIMIT` (default 12 on desktop, 4 on Android) caps the number of
-renderers. Beyond it, a new site shares the renderer with the fewest live tabs
-(never the internal-pages renderer); sharing is logged and visible in
-`about:processes` (to be added). On Android the limit also drops when the
-system reports memory pressure (`ToContent::TrimMemory` already exists): idle
-background renderers are terminated and their tabs reloaded when shown.
+**Popups and named windows.** A popup starts with the origin recorded at
+reservation or the site of a still-matching creator. Before forwarding
+`ContextNavigate`, the browser checks the destination, including inherited
+blank origins. A cross-site destination or a new opaque `data:` document
+goes through `App::on_context_handoff`. The registry checks the context,
+tab, epoch and ticket. The UI forwards the command to the replacement worker
+or cancels the handoff if it cannot admit it.
 
-### Process model: implemented now and planned
+**Redirects.** `NetStartNav` identifies the worker by tab and epoch.
+`app/src/gui/ipc/host/nav.rs` matches the pending URL ignoring the fragment
+and tracks cancellations and replacements with a sequence number. The
+broker stops before fetching a cross-site HTTP hop. Only a still-current
+navigation can hand the redirect to the UI. The old load ends with
+`MOVED_MARKER`. The next worker receives the redirected request and history
+decision. After POST, a 301, 302 or 303 becomes GET. A 307 or 308
+preserves the method and body. A chain stops before its twentieth
+cross-process handoff. The broker also checks the navigation response URL
+and redirect chain against the receiving process's site before delivery.
 
-When renderer processes are enabled:
+**Commits.** A worker can report same-document HTTP history changes only
+within the same scheme, host, port and credentials. Other schemes allow
+fragment changes only. A late check catches unexpected cross-site HTTP
+commits outside the ordinary broker path, including responses produced
+locally by a service worker. It exempts browser-generated documents and can
+retry a GET or HEAD navigation once as GET in the right process. An unsafe
+method or repeated mismatch retires the worker and stops navigation. This
+check happens after the reported commit and cannot undo earlier execution.
 
-- **Selection.** `RH_PROCESS_MODEL=site` (the default) or
-  `per-tab`, read once (`ipc::host::process_model`). The browser starts a
-  tab's renderer for a key (`ContentConfig::site`): `site_key(url)` for
-  `http`, `https` and `file` documents (all local files share `file://`),
-  `internal:` for pages the UI generates (`about:`, `rabbithole:`, error
-  pages), and `opaque:` (`data:`, `blob:`, unknown schemes) which gets a
-  process of its own and is never shared. `ipc::host::start_tab` reuses the
-  live process whose key matches. A tab started without a key (a popup whose
-  opener is gone) also gets its own process. The pure decisions live in
-  `app/src/gui/ipc/sites.rs` (keys, "does this navigation need another
-  process", "does this commit sit on the wrong site") and in `host::choose`.
-- **Several tabs per process.** A process lives while any of its tabs does.
-  Closing one tab sends that tab's `Shutdown` only; the last tab closes the
-  renderer as before (channel closed, killed after two seconds if it hangs).
-  The renderer no longer exits by itself when its last tab ends (the browser
-  may be about to add one); the browser closes the channel. A crash of the
-  process (signal, protocol violation) sends `Crashed` to every tab in it
-  and the process takes no new tab. A panic in one tab's thread only affects
-  that tab (as in thread mode).
-- **Hung tabs.** A tab that does not answer is replaced by the UI
-  (`restart_content`, stop, swap) and its old handle dropped. When its process
-  hosts other tabs the process is **not** killed: the tab is abandoned and
-  its thread runs on, using CPU, until the process ends with its last tab,
-  exactly as thread mode abandons a hung content thread. When it was the only
-  tab, the process is killed after the grace period as before.
-- **Popups.** A popup tab (`window.open`, reserved browsing context) starts in
-  its opener's process. Its first cross-site navigation is not routed by the
-  UI (the opener's renderer asks the registry), so it is caught by the commit
-  check below.
-- **Swaps.** Before a navigation is sent to a tab (`App::navigate_request`:
-  omnibox, bookmarks, history, back and forward to another document, reload,
-  session restore, links, forms, and page-initiated navigations that come back
-  as `FromContent::Navigate`) the UI compares the target's key with the key the
-  tab's renderer was started for. If they differ, the tab's content is
-  replaced by a handle for the right key (`App::ensure_process`: new epoch,
-  old handle dropped, active state re-sent, same browsing context, no error
-  page) and then the request is sent, a POST body included. Same-site
-  navigations keep the process and send no extra message. Pages the UI generates
-  (`LoadHtml`) swap to `internal:`; the reader view swaps to its source's key.
-  New tabs, restored tabs and woken discarded tabs are started for the key of
-  the page they will show, so loading it needs no swap.
-- **Redirects.** A top-level navigation's request reaches the browser as
-  `NetStartNav { tab, epoch, .. }` (the load thread marks its first request;
-  iframes, subresources and every other request are plain `NetStart`). The
-  browser's redirect loop offers each hop to `RedirectHandoff`
-  (`crates/net/src/fetch.rs`, `host/nav.rs`): when the target's site is not
-  one the renderer's process hosts, the loop stops *before* requesting the
-  target. The browser then (1) sends the tab's sink
-  `FromContent::Navigate { request, push_history }` with the request the
-  redirect rules give (301/302 after POST and 303: GET without body; 307/308:
-  same method and body; the hop's referrer and referrer policy; the
-  `Sec-Fetch-Site`/SameSite chain state; the Location's fragment), which the
-  UI routes like any navigation (`navigate_request`: swap to the target's
-  process, send the request) and (2) ends the renderer's fetch with an error
-  the loader treats as a cancelled navigation (`loader::MOVED_MARKER`: no
-  error page, no commit). `push_history` is the one of the navigation the
-  browser sent the tab, so the redirect replaces the pending entry. The target
-  is requested exactly once, by the new process, as a POST if the redirect
-  said so; the old process never receives a document of the target's site.
-  The browser only hands a redirect over when the request matches the last
-  `ToContent::Navigate`/`ContextNavigate` it sent that tab and nothing was
-  sent since (`stop`, another navigation, generated pages), so a stale load
-  cannot override what the user did meanwhile; the renderer's `tab`/`epoch`
-  only select a tab of its own process and the target comes from the browser's
-  own redirect loop. Same-site redirects, iframe redirects (they render in the
-  parent's process until OOPIF, so they never move the tab), redirects in a
-  process that hosts the target (shared by the process limit) and the
-  `per-tab` model are followed as before. Redirects followed inside the
-  renderer's own code (service worker navigations answer from the worker, not
-  the broker) are not intercepted.
-  **Commit backstop (last resort).** When `FromContent::Committed` still
-  carries a `http`, `https` or `file` URL of another site than the process was
-  started for (and the process is not shared, and the commit is not a page the
-  UI generated), the UI swaps and loads the committed URL again with a GET,
-  with the same history behaviour; at most once per navigation. That costs one
-  extra request and the page's scripts have already run in the wrong process.
-  It now only catches what the browser cannot intercept (a service worker's
-  answer, a script navigating a named window the UI did not route).
-  **A navigation that sent a POST is never replayed by the backstop** (it would
-  repeat the POST as a GET): its page stays in the process it committed in and
-  the event is logged. This is an isolation hole for those paths, chosen over
-  a repeated request; an error page would not undo that the scripts ran.
-- **Navigation downloads.** For a top-level navigation the browser decides
-  from the response head, with the loader's own predicate
-  (`rabbithole_engine::is_download`: `Content-Disposition: attachment`, or a
-  type the page cannot render), before any body is sent. A download goes to
-  the download manager with the stream already open (`loader::spawn_save_stream`:
-  same progress, pause/resume and ask-where events as other downloads), the
-  renderer gets `loader::DOWNLOAD_TAKEN_MARKER` instead of a head, its load
-  ends as a download ("Downloading ..."), and the server sees one request
-  (a POST is not repeated). The renderer's fallback (`ToBrowser::Download`,
-  which fetches the URL again) is only left for a response that did not come
-  through the broker (a service worker's) and "Save link as" (`SaveUrl`), which
-  is browser-initiated and requests once. A cross-site redirect to a download
-  moves the tab first (the new process then gets the download); the tab then
-  shows no document, as for any UI-routed cross-site navigation to a download.
-- **Limit.** `RH_RENDERER_LIMIT` (default 12; 4 on Android, which has no
-  renderer processes yet). When a new process would exceed it, the tab joins
-  the live web process (not `internal:`, not an opaque one) with the fewest
-  tabs, once-per-run log line, and that process is marked shared and keeps the
-  set of keys it hosts: later tabs for those keys join it, tabs inside it
-  navigating among them are not swapped, and redirects do not move tabs out
-  of it.
+**Downloads.** For a brokered top-level download the browser passes the open
+response stream to the download manager before sending a body to the
+renderer. `DOWNLOAD_TAKEN_MARKER` ends the load without replaying the
+request. An embedded document has no download authority.
 
-Not implemented yet:
+### Local files and directories
 
-- Navigations answered by a service worker, and the rare path that reaches a
-  commit on another site without a broker redirect, are only caught after the
-  commit (the backstop above, one extra request, never for a POST).
-- `about:processes`, memory-pressure based limits, terminating idle
-  background renderers (Android).
-- Moving back-forward history entries between processes keeps working through
-  swaps, but scroll and form state of the left document are lost, as for any
-  reload.
-- Out-of-process iframes: a later milestone. The network broker and the
-  sandbox exist (see their sections).
-- The shared-process fallback weakens isolation by design when more than the
-  limit's worth of sites are open.
-- `ui-session` drives the real `App` headlessly, including cross-site swaps
-  and popups. Its session checks do not exercise a native window and compositor.
-  Use `wheel X Y DX DY` for a pixel wheel event at viewport coordinates X and
-  Y. All four values are in CSS pixels. Positive deltas scroll right and down.
-  An immediate `shot NAME` captures the browser before processing more renderer
-  messages. Use `wait` and another `shot` to compare with the next painted frame.
+A browser selection establishes the only allowed root for a `file://`
+renderer. `LocalSelection` records the target once and opens it on the first
+brokered read. The browser retains the open object for the grant's lifetime.
+Opening an HTML file alone excludes sibling scripts and linked pages.
+Opening its directory allows eligible descendants to be opened relative
+to the retained directory. A new root requires a new process.
+A page link may reuse the current grant only in the same tab. A local
+commit must match the requested URL apart from the fragment and come
+from a file renderer. A mismatch stops without a retry.
 
-### Utility processes (later)
+`app/src/gui/ipc/host/local_file.rs` requires an absolute local URL with
+an empty host and rejects ambiguous components and encoded separators.
+Path matching is only a preliminary check. Opens reject symbolic links,
+multiply linked regular files and special objects. Linux uses `openat2`
+with mount and link restrictions. macOS checks the local filesystem,
+device and `O_NOFOLLOW_ANY`. Windows checks the drive and volume, opens
+each component relative to a validated directory handle and rejects
+offline files, recall attributes and reparse points including NTFS
+junctions. Unsupported locations can fail to open.
 
-- A GPU process when ROADMAP phase 3 lands (compositing and WebGL on the GPU).
-- A dedicated audio/media process: today the audio device is opened by the
-  browser, one output per renderer (see [Video and audio](#video-and-audio-across-processes)).
-  A separate process (or a shared-memory ring instead of messages) is a later option.
+The broker limits a response to 32 MiB and a directory scan to 16,384
+entries. Listings escape names and offer a parent link only below the
+selected root. A directory selection can expose many files to that
+renderer. Changes to the contents of an open file remain visible.
+
+### Out-of-process iframes
+
+On desktop in process mode, same-site frames can run in their owner's
+engine. A cross-site HTTP or HTTPS frame can use an out-of-process iframe
+(OOPIF) through `crates/engine/src/frames/remote.rs`. The browser owns the
+tree and routes in `app/src/gui/embedded/`. The owner gets a window proxy,
+load completion and checked messages. The child's DOM and raster stay out
+of the owner process. Load completion tracks each child document and waits
+for eager descendants.
+
+- **Navigation.** The browser checks the committed HTTP or HTTPS owner,
+  ancestor chain, frame ID, navigation generation and snapshot revision.
+  Nested frames inherit script and form restrictions. The browser rebuilds
+  a GET or supported form POST up to 512 KiB. Each new child navigation
+  gets a fresh epoch and a single-use request. The broker checks source
+  restrictions on redirects and enforces `frame-ancestors` and
+  `X-Frame-Options` before delivery. The approved URL must match the
+  commit apart from the fragment. A local frame GET that redirects across
+  sites can switch to a remote load before the foreign hop. A local frame
+  POST cannot use that path.
+- **Sessions.** Each top-level document has a transient partition. Remote
+  documents of the same site in that partition share a network context,
+  localStorage, IndexedDB and Cache Storage in memory. An ephemeral cookie
+  jar is available only when third-party cookies are allowed. The profile,
+  other embedded sites and other top-level documents have separate state.
+  Widgets that expect a persistent login can behave differently.
+- **Communication.** For parent and child `postMessage` the browser
+  derives the sender origin and checks `targetOrigin` before forwarding.
+  The recipient checks again before dispatch. Message data is limited to
+  256 KiB. Embedded workers have no top-level window binding or access to
+  browser actions such as clipboard commands, dialogs and downloads.
+- **Composition and input.** The browser matches the owner's frame revision
+  to its layout snapshot and clips each child to the viewport and ancestor
+  boxes. Only marker pixels still owned by the parent can be replaced.
+  A browser-only ownership map drives hit testing on the composed surface
+  beneath the browser UI. Pointer, wheel, key and text events follow live
+  routes and focus. A child can pass unused wheel movement to its owner.
+  A select menu requires recent input on that visible control. Stale input
+  is discarded when a target disappears or changes epoch.
+- **Limits.** A tree allows four ancestor levels, 48 frame records, ten live
+  remote documents and eight site stores. A remote viewport is limited to
+  4,096 pixels per side and 3,145,728 pixels in total. The tree allows
+  6,291,456 viewport pixels. A load has a 60-second deadline. Frames that
+  require an opaque sandbox origin or lack a verified owner chain are
+  refused. A denied or failed child can finish the owner's load
+  without displaying content. A placement update cannot restart it or
+  resubmit its form.
+
+`app/src/gui/ipc/embedding.rs` and `app/src/gui/ipc/host/frame_gate.rs`
+define the wire limits and browser checks. See `app/tests/isolated_frames.rs`
+for integration coverage.
+
+### Session checks
+
+`ui-session` drives the real `App` headlessly, including cross-site swaps,
+popups and embedded documents. It does not exercise a native window.
+Use `wheel X Y DX DY` for a wheel event at viewport coordinates X and Y.
+All four values are in CSS pixels. Positive deltas scroll right and down.
+An immediate `shot NAME` captures the browser before processing more renderer
+messages. Use `wait` and another `shot` to compare with the next painted frame.
+
+`ui-bench` uses a temporary profile, follows site redirects and composites
+remote frames through the browser's frame tree. A child paint cannot count
+as a top-level paint or complete the benchmark probe.
+
+### Utility processes
+
+Ambiguous opaque responses can start a short-lived sandboxed parser
+[through the network broker](#network-broker-milestone-2). A separate GPU
+or media process remains future work. The browser opens one audio output
+per renderer that requests one.
 
 ## IPC
 
@@ -308,41 +265,33 @@ Not implemented yet:
 | Windows (experimental) | local duplex named pipe, client handle inherited | `DuplicateHandle` into the child only |
 | Android (later) | bound service; `ParcelFileDescriptor` of a socketpair passed over Binder once, then the same stream protocol | `SCM_RIGHTS` on the socket |
 
-One channel per renderer process. The browser keeps a writer thread (draining
-an mpsc queue) and a reader thread per renderer. Messages are framed as
-`u32 length + u8 kind + payload`, with a 64 MiB ceiling for control messages.
-On Windows the header adds a u64 for a child-local handle, zero when absent.
-The browser rejects any inbound handle. macOS uses a separate message kind
-with pixel fragments limited to 64 KiB. On Unix the child is started with `std::process::Command` on
-`std::env::current_exe()`, argument `--renderer`, with the socket duplicated to
-fd 3 in `pre_exec`; on Linux `PR_SET_PDEATHSIG(SIGKILL)` makes it die with the
-browser, and on every platform a renderer exits when its socket reaches EOF.
+One channel connects the browser to each renderer. A reader thread
+receives messages and a writer thread drains the outgoing queue. The frame
+header carries a little-endian `u32` payload length and a kind byte. Windows
+adds a `u64` child-local handle, zero when absent. The browser refuses
+inbound handles. Control payloads are limited to 64 MiB. macOS sends pixel
+fragments of up to 64 KiB under a separate message kind.
+
+On Unix, the child inherits the socket on fd 3. Linux sets
+`PR_SET_PDEATHSIG(SIGKILL)`. Windows uses a local pipe and a job object.
+Renderers exit on channel EOF. A disposable response parser uses a separate
+channel with its own first message and no tab protocol.
 
 ### Serialization
 
-A small hand-written binary codec (`app/src/gui/ipc/wire.rs`): little-endian
-integers, length-prefixed strings and byte vectors, tagged enums, explicit
-`Encode`/`Decode` impls for every type carried by `ToContent`, `FromContent`
-and the envelope. No new dependency: serde is not derived anywhere in the
-engine crates today, and a codec under our control makes the "every byte is
-hostile" rule easy to audit (every length is checked against the remaining
-input and a cap; decoding never panics). A round-trip test covers every
-message variant, and the match in the encoder is exhaustive so a new variant
-cannot be added without a codec.
+`app/src/gui/ipc/wire.rs` encodes little-endian integers, length-prefixed
+strings and vectors and tagged enums. The decoders check lengths and tags.
+`protocol.rs` carries tab messages inside process envelopes. `StartTab`
+identifies the worker, its epoch, site and optional embedding parameters.
+The browser strips the download directory and filters per-site settings
+before transmission. It keeps the parent frame policy for broker checks.
 
-Types that are not plain data today and how they cross:
-
-- `Request.redirect_check` (a closure, set only by script `fetch()` in
-  `crates/script/src/node.rs`): never crosses in milestone 1 (only
-  navigations cross, which never carry one); in milestone 2 the browser asks
-  the renderer at each redirect (a synchronous callback over IPC).
-- `&'static str` fields (`Loading`, `Hover.cursor`, `MemReport`): mapped to
-  known values on decode (unknown → a default).
-- `Favicon(Arc<Image>)`: rasterized to RGBA.
-- `DownloadEvent::Ask { reply }` and `Started { control }`: downloads run in
-  the browser process (below), so these never cross.
-- `Frame.video` (a live `VideoReader` into the decoder): see Frames.
-- `Frame.raster_timing`: diagnostics only, dropped across processes.
+Worker events must match a tab and epoch on that connection. Remote frame
+snapshots also carry a revision. The browser ignores stale routes and
+rejects forged redirect events. Protocol errors can close the whole channel.
+Redirect callbacks use request IDs and replies. Download controls stay in
+the browser. Frame metadata carries the remote layout revision and video
+stream information. Raster timing diagnostics stay in the renderer.
 
 ### Frame transport
 
@@ -400,19 +349,19 @@ unchanged) or `Remote` (the latest picture of a stream a renderer sent).
   plus the stream number of the video's player. Decoding checks every number:
   finite rectangles, picture size 1..=8192 per side and at most 128 MiB,
   bounded edge and foreground sizes; the compositor also clamps the
-  foreground to its own size. A Linux frame sent inline has no video layer
-  for that frame.
+  foreground to its own size. Inline frames on Linux and Windows omit
+  the video layer.
 - The renderer keeps the layer of the last frame of each tab alive (that
   keeps the decoder's wake-up registered) and a pump thread per tab: on every
   new decoded picture it reserves one of up to three credits per stream.
-  Linux copies `pic.rgba` into mapped shared memory. macOS sends the pixel
+  Linux and Windows copy `pic.rgba` into mapped shared memory. macOS sends the pixel
   fragments over the socket. The renderer then sends `VideoPicture { tab, epoch,
   stream, buffer, buffer_len, width, height, seq }`. No free buffer means the
   picture is skipped;
   a `VideoRelease` nudges the pump to send the latest one. All video buffers
   of a renderer together stay under 192 MiB.
 - The browser keeps the latest picture of each stream. The compositor reads
-  a Linux mapping or a browser-owned macOS image. The browser sends
+  a Linux mapping or a browser-owned image on macOS and Windows. The browser sends
   `VideoRelease { tab, epoch, stream, buffer }` when the picture is replaced
   and no frame is compositing it. A `VideoPicture` triggers the same redraw
   (`VideoReady`) that thread mode uses, coalesced until the UI presents. Bounds
@@ -453,8 +402,8 @@ only a renderer sets it, so thread mode is unchanged.
 
 - Every picture crosses the process boundary as CPU pixel data. When the
   compositor holds all three credits for a stream, the pump skips the picture.
-- An inline Linux frame produced while its buffer pool is busy omits the
-  video layer for that frame.
+- Inline frames on Linux and Windows omit the video layer when a shared
+  buffer is unavailable.
 - A frame carries one video layer. In thread mode every video of a page
   can be a layer (the video fast path); renderer processes turn that path off
   (`RH_MEDIA_FAST=0`), so only a lone video is a layer there and the others
@@ -465,17 +414,16 @@ only a renderer sets it, so thread mode is unchanged.
 - Audio goes over the message channel (about 100 messages a second while a
   stream runs), not a shared-memory ring; one output per renderer process, so
   two renderers playing at once open two device streams the OS mixes.
-- Linux was not run for this change (the pull request's CI does): the tests
-  use the same sandboxed renderers there (seccomp and Landlock), and H.264 is
+- The original media smoke run above did not cover Linux. The Linux
+  renderer uses seccomp and, where available, Landlock. H.264 remains
   unsupported on Linux.
 - The H.264 rules for the macOS profile were found on one Mac (Apple M5).
 
 ### Synchronous calls
 
-Some engine operations need an answer from the browser before script
-continues. They are request/response messages with an id; the calling
-renderer thread blocks on a reply channel (other renderer threads keep
-running, so two tabs in one renderer cannot deadlock each other):
+Some engine operations require a reply before script can continue.
+A request ID routes the response to the waiting renderer thread. Other
+workers can continue processing messages.
 
 - `WindowHost` (`open`, `info`, `navigate`, `focus`, `close`, `set_name`,
   `post_message`, `disown`, `document_changed`) and the registry calls made by
@@ -483,33 +431,33 @@ running, so two tabs in one renderer cannot deadlock each other):
   `RemoteWindowHost` in the renderer forwards them; the browser runs the
   existing `RendererWindowHost` checks for the (tab, epoch) the connection
   owns. A renderer can only act for tabs the browser placed in it.
-- `document.cookie` get and set (milestone 1 cookie broker, below).
-- localStorage load/set/clear and IndexedDB catalog and conditional transactions, per origin (see
-  [Brokers and the strict site policy](#brokers-and-the-strict-site-policy)).
-  Cache Storage uses the browser profile through the same origin policy.
-- Sync XHR: in milestone 2 it is a normal brokered fetch whose caller waits.
+- `document.cookie` get and set through the browser's cookie broker.
+- localStorage loads, IndexedDB operations and Cache Storage calls use the
+  [broker for the worker's partition](#brokers-and-the-strict-site-policy).
+- Synchronous XHR waits for a brokered fetch.
 
-The browser never blocks on a renderer.
+A browser network thread can wait for flow-control credit, a redirect
+decision or a parser verdict. These waits run outside the UI thread.
 
 ### Liveness and crashes
 
-- Busy tracking (`ContentHandle::busy_for`, the "page not responding" bar):
-  the renderer reports busy-start and idle transitions per tab, with the
-  elapsed time, and the browser keeps the same `busy` atomic as today.
-- A panic in one tab's thread is still caught in the renderer and reported as
-  `FromContent::Crashed` (the process keeps its other tabs).
-- When a renderer process dies (EOF on its socket, then `waitpid` for the exit
-  status or signal), the browser sends `FromContent::Crashed("renderer process
-  exited: signal 11")` for each of its tabs. The existing UI path
-  (`crash::save_tab_crash`, `restart_content`, `pages::error_page` with the
-  "This tab crashed" page and Reload) does the rest; the replacement content
-  starts in a fresh renderer.
-- "Stop" on a hung tab whose renderer hosts only that tab kills the process
-  instead of abandoning a thread.
-- The panic text of a renderer comes from the message, since
-  `crash::save_tab_crash` cannot look up another process's panic slot.
+- Workers report busy and idle transitions. `ContentHandle::busy_for`
+  drives the unresponsive-page UI.
+- A caught worker panic reports `FromContent::Crashed` for that worker.
+  A process exit or fatal protocol error affects all its workers. The
+  browser handles tab crashes and stops affected remote frames separately.
+- Closing a worker sends `Shutdown`. When the last worker leaves, the
+  browser closes the channel and can kill a stalled process after a grace
+  period. Replacing a hung worker in a shared renderer leaves its peers
+  running. The abandoned thread can still consume CPU until the process
+  exits.
 
 ## What moves where
+
+The table compares the original desktop milestones. Embedded documents
+use the temporary stores described [above](#out-of-process-iframes).
+See [Frame transport](#frame-transport) and [Sandbox per platform](#sandbox-per-platform)
+for the current platform differences.
 
 | Component | Milestone 1 | Milestone 2 |
 |---|---|---|
@@ -529,115 +477,92 @@ The browser never blocks on a renderer.
 
 ### Network broker (milestone 2)
 
-All HTTP goes through one private function, `Fetcher::run`
-(`crates/net/src/fetch.rs`), which does redirects, cookies, CORS, the blocker
-and the HTTP cache, and opens sockets only through `transport::connect`
-(`crates/net/src/transport.rs`). The broker cuts at `Fetcher::run`: in a
-renderer the `Fetcher` carries a remote endpoint, `run` sends the request to
-the browser, and the response head and body come back as a stream (32 KiB
-chunks, the existing `ApiBodyStream` demand protocol) over the IPC socket.
-The browser runs the real `Fetcher::run` with:
+The renderer's `Fetcher` delegates HTTP to the browser. The browser runs
+the fetch, redirect loop, cookie and cache decisions, request filtering
+and CORS checks. WebSocket and EventSource also use brokered streams.
+WebRTC data channels remain unavailable in sandboxed renderers because
+UDP has no broker.
 
-- an initiator origin check: the renderer may only claim an initiator whose
-  site is its own site key (or, until OOPIF, one of its iframes' sites, which
-  the browser learns from the frame tree the renderer reports; this is the
-  documented gap);
-- cookies attached and stored in the browser only; `document.cookie` answers
-  only for the renderer's sites, without `HttpOnly` cookies;
-- CORS checks in the browser, and Opaque Response Blocking (ORB,
-  `crates/net/src/orb.rs`, implemented): a cross-origin response to a `no-cors`
-  request (or to an element load: image, script, stylesheet, media, font) of a
-  type the page cannot use but could steal (HTML, XML, JSON, PDF and other
-  documents, `text/plain` or unknown types that start like HTML, XML or JSON,
-  any `nosniff` response of those types, JSON anti-hijacking prefixes such as
-  `)]}'`, error statuses of those types) never reaches the renderer: the
-  request fails with a network error (`fetch` rejects with a `TypeError`, an
-  element fires `error`) and no head or body byte is sent. Only these
-  responses are read ahead (the first 1 KiB, before the head is forwarded);
-  same-origin, CORS and navigation responses and responses decided by their
-  head alone (stylesheets, responses without a type) are not delayed. The rules
-  and their differences from the ORB specification (a CORB-like denylist with
-  sniffing instead of the specification's allowlist, no JavaScript parse) are
-  in the module's documentation. The first block in a process is logged.
-  A hostile renderer can claim an initiator equal to the response's origin to
-  make a response "same-origin"; that is bounded by the site policy below (a
-  foreign initiator sends no credentials, an own one is the site's own data), so
-  ORB protects credentialed data of other sites against bugs and against
-  Spectre-style reads, not against a renderer that has taken over its own site.
+**Opaque Response Blocking (ORB).** Before sending a response head,
+`app/src/gui/ipc/host.rs` invokes `MediaRanges::gate_protected` in
+`crates/net/src/orb/protected.rs`. The gate covers cross-origin `no-cors`
+and implicit element loads, including cross-origin hops along a redirect
+chain. Navigations and explicit CORS or same-origin requests follow
+separate checks.
 
-WebSocket (`crates/net/src/websocket.rs`, which calls `transport::connect`
-itself) and EventSource are brokered the same way as streams. `file:` URLs
-are read by the browser and only for top-level `file:` documents the user
-opened. WebRTC data channels stay disabled in sandboxed renderers until UDP is
-brokered.
+The broker considers MIME type, status, `nosniff`, request destination and
+range state. When necessary it inspects up to 1 KiB for document prefixes,
+JSON protection prefixes or binary signatures. A media seek requires a
+recognized start for the same GET, origin, destination, initial and final
+URLs, tab, epoch and credential policy. An explicit Fetch request cannot
+issue a media grant. CSS and JavaScript MIME types have shorter checks.
+An ambiguous candidate for classic script requires a complete syntax check.
+A refusal returns a network error before delivering the response.
+
+The browser buffers at most 2 MiB per candidate and holds at most 16 such
+buffers across renderers. `app/src/gui/ipc/orb_parser.rs` admits up to two
+concurrent checks. One five-second deadline covers admission, launch, IPC,
+parsing and exit. A disposable child must report the expected sandbox before
+receiving input. It uses the classic script decoder, with a byte order
+mark taking precedence over the encoding hint. It rejects JSON before and
+after decoding and checks the entire script, including function bodies and early
+errors, without executing it. Success requires an affirmative reply and a
+clean exit. An unavailable sandbox, excess size, timeout or parser failure
+can therefore break a legitimate resource. On Unix, disabling the renderer
+sandbox also prevents the parser from returning a positive verdict.
+
+Element loads can receive approved bytes. Fetch API opaque and opaque
+redirect bodies stay in the browser even after a successful check. For an
+opaque response the broker also withholds the final URL and redirect list.
+Thread mode can enable a simpler prefix filter with `RH_ORB=1`. It has no
+isolated parser.
 
 ### Brokers and the strict site policy
 
-In multiprocess mode the renderer does no network, cookie, file or storage-file
-access of its own. After `Hello` it calls `transport::forbid_direct_network()`,
-so a code path that bypasses the broker fails (a test connects from a real
-renderer and checks it is refused). Everything goes to the browser over the
-existing channel; the browser applies `app/src/gui/ipc/policy.rs` (pure
-functions, unit tested) to every request before running it.
+After `Hello` the renderer disables direct network access through
+`transport::forbid_direct_network()`. The browser applies
+`app/src/gui/ipc/policy.rs` and `app/src/gui/ipc/host/frame_gate.rs` to
+broker requests. The OS sandbox separately restricts direct system calls.
 
-**Protocol** (`protocol.rs`, bounded decoding as everywhere):
+**Protocol.** `app/src/gui/ipc/protocol.rs` defines the following exchanges.
 
-- Requests: `NetTab { id, tab, epoch }` (renderer, just before a `NetStart` or
-  `WsConnect` of that id: which tab the request belongs to),
-  `NetStart { id, req, cancellable, has_redirect_check }` (renderer),
-  then `NetHead { id, result }`, `NetData { id, chunk }` (at most 64 KiB), `NetEnd
-  { id, error }` (browser). Flow control: the browser keeps at most
-  `NET_WINDOW` (512 KiB) unacknowledged per stream and the renderer sends
-  `NetAck { id, bytes }` as its reader consumes, so the renderer's reader
-  thread never blocks and a stalled page stalls only its own stream.
-  `NetCancel { id }` (a dropped body or an abort) aborts the transfer.
-  `NetStartNav { id, tab, epoch, req, .. }` is `NetStart` for a tab's
-  top-level navigation; its answer may be a `NetHead` error that ends the load
-  without an error page (moved to another process, or taken over as a
-  download; see "Redirects" and "Navigation downloads" in the process model).
-  Redirect checks (CSP): the browser sends `RedirectCheck { id, url }` before
-  each hop and waits at most 10 s for `RedirectCheckReply { id, allow }`; no
-  answer blocks the redirect. The renderer evaluates its own closure on its
-  reader thread.
-- Each `NetStart` runs on its own browser thread (never the reader thread),
-  with at most 128 streams, WebSockets and file reads at once per process;
-  the excess gets an error. The fetcher is the App's loader fetcher (cookie
-  jar, disk cache, blocker, `NetContext`) with the `Accept-Language` of the
-  tab's last `Settings`. The tracker setting and its per-site exception come
-  from the tab the request names in `NetTab` (and that the process has): its
-  `Settings` and its top-level page, which the browser learns from the UI's own
-  navigations (`Navigate`, `ContextNavigate`, `LoadHtml`), never from the
-  initiator the renderer claims. A request that names no tab of the process
-  gets the global setting and no exception. Requests the blocker refuses are
-  counted per tab in the browser (`TabEntry::blocked`, restarted at each
-  top-level navigation); the browser puts that count in every `PageState` it
-  forwards and sends one itself when the count changes, which is what the menu
-  shows. Network events are reported once, by the renderer.
-- WebSocket: `WsConnect { id, url, protocols, initiator }`, `WsOpen`, then raw
-  frame bytes both ways as `WsData` and `WsClose` (the renderer keeps the frame
-  protocol; reads are flow controlled with `NetAck`, writes go through a
-  bounded queue on a writer thread so the browser's reader never blocks on a
-  slow server).
-- `ReadFile { url }` (an RPC answered from a thread): `file:` only.
-- `localStorage` and IndexedDB: `LocalLoad`, `LocalSet`, `LocalClear`,
-  `IdbLoad` and `IdbChange` against `FileStorageBroker::shared` over
-  the App's own `LocalStorage` and `IndexedDbRegistry` (private windows have
-  their own). `LocalSet`/`LocalClear` are not waited for; the channel keeps them
-  in order with later calls. The browser writes `localStorage` to the profile
-  500 ms after a change (no browser tab saves it any more).
-- Cache Storage calls use the browser's store across renderer changes. The
+- `NetTab` associates a request ID with a tab and epoch for `NetStart` or
+  `WsConnect`. `NetStartNav` carries its own tab and epoch for a top-level
+  or remote document load. The browser checks that the worker is live.
+  Remote loads consume the browser's saved request after matching the
+  URL, method and destination.
+- The browser replies with `NetHead`, `NetData` chunks up to 64 KiB and
+  `NetEnd`. `NetAck` replenishes the 512 KiB stream window. `NetCancel`
+  aborts a transfer. For a renderer redirect callback the browser sends
+  `RedirectCheck` and waits up to ten seconds for `RedirectCheckReply`.
+  Missing replies block the hop.
+- Fetches run on browser worker threads. A process can have up to 128
+  combined streams, WebSockets and file reads in flight. Per-site tracker
+  exceptions use the top-level page recorded by the browser. An unbound
+  request gets the global setting without exceptions. The browser counts
+  blocked requests per worker. Cosmetic filtering stays in the renderer.
+- `WsConnect` and `WsOpen` establish a WebSocket. `WsData` and `WsClose`
+  carry frame bytes and closure. Reads use `NetAck` and writes use a
+  bounded queue. The renderer handles the WebSocket framing.
+- `ReadFile` is a browser RPC subject to the current
+  [file grant](#local-files-and-directories).
+- `LocalLoad`, `LocalSet`, `LocalClear`, `IdbLoad` and `IdbChange` use
+  `FileStorageBroker::shared` with the stores assigned to the renderer.
+  localStorage mutations are sent asynchronously in channel order.
+  Persistent top-level stores use the profile. Private windows and
+  embedded partitions use separate stores.
+- Cache Storage calls use the browser's store for the partition. The
   browser checks the site, trustworthy origin, cache identity, revision and
   budgets before accepting changes. The renderer cannot select the profile
   path or clear another origin. Private windows use their own store. A remote
   write admits at most 1 MiB of JSON metadata per entry and a 64 KiB request
   URL. Collections are bounded at 65,536 elements and each message must fit
   the transport. An oversized result reports a quota failure.
-- Cookies: `document.cookie` get and set only. `CookieRequestHeader` and
-  `CookieStoreResponse` are not served (the network broker attaches and stores
-  cookies in the browser, and serving them would hand out `HttpOnly` cookies).
-- `Hello` carries no paths: only the newer user copies of the filter lists
-  (for cosmetic filtering, built on top of the bundled lists) and the private
-  flag.
+- `document.cookie` reads and writes go through the browser. The browser
+  alone attaches and stores HTTP cookies and withholds `HttpOnly` values
+  from this interface.
+- `Hello` carries the private flag and newer filter lists for cosmetic
+  filtering. Profile paths stay out of this message.
 
 **IndexedDB transactions.** The browser authorizes the origin on each call.
 Each process owns an independent session in the profile registry. The browser
@@ -686,108 +611,80 @@ in-memory storage. There is no automatic conversion back to v1. Disable the
 test flag to select the original directory again. Changes in the test
 directory remain isolated.
 
-**Site policy.** A renderer process has a set of site keys (its own, plus those
-that joined because of `RH_RENDERER_LIMIT`). With the `site` process model:
+**Site policy.** A process keeps its original site grant for its lifetime.
+The same broker rules apply under `site` and `per-tab`.
 
-- Network (`NetStart`): `http:`/`https:` only (`file:`, `about:`, `data:`,
-  `rabbithole:` are refused). A navigation (`Document`, `Frame`, `IFrame`) to a
-  site of the process runs as asked, whatever the initiator (SameSite is
-  decided by the browser). Otherwise the initiator (or, without one, the
-  referer) decides: a site of the process runs as asked; a foreign site runs
-  *without credentials* (no cookie sent or stored, `cache: no-store`, a
-  script request's credentials mode becomes `omit`; the initiator stays, so
-  CORS and `Sec-Fetch-Site` evaluate it as the foreign site); no initiator (or
-  `about:blank`) is attributed to the process's first web site; a process
-  without a web site (`internal:`, `file://`, opaque) sends no credentials.
-- WebSocket: the same rule (a foreign initiator keeps its `Origin`, no cookies).
-- `document.cookie`: only for URLs of the process's sites; otherwise get returns
-  `""` and set is ignored. Cookie strings are capped at 16 KiB.
-- Storage: only origins whose site is the process's; otherwise loads are
-  empty and writes are ignored (the 5 MiB `localStorage` quota is checked again
-  in the browser; keys, values, IndexedDB names and snapshots are bounded).
-  An opaque origin has no storage.
-- `file:` reads: only in a `file://` process, files up to 32 MiB.
-- `document_changed` (a window's origin): refused unless the origin is opaque or
-  of the process's sites.
-- Bounds: URL 64 KiB, 128 headers (name 256 B, value 64 KiB, 256 KiB in total),
-  request body 32 MiB (one channel message), method 32 B, WebSocket message 1
-  MiB and 8 MiB queued, 32 subprotocols.
-- The first refusal of each kind in a process is logged with the renderer pid.
-- `RH_PROCESS_MODEL=per-tab` (a debugging mode) keeps the scheme checks and
-  the size bounds but has no site checks: a tab there may navigate anywhere.
+- HTTP requests require canonical HTTP or HTTPS URLs without embedded
+  credentials. The broker validates method and header syntax, rejects
+  `CONNECT`, `TRACE` and `TRACK` and removes forbidden request headers.
+  A navigation can only fetch documents within the assigned site.
+- For subresources, the policy uses the initiator or referrer. A foreign
+  web initiator disables cookies and credentialed caching and removes
+  `Authorization`. An unknown initiator defaults to the process's web
+  site when available. Before CORS and ORB, the broker replaces an
+  untrusted initiator with the assigned web site or `about:blank` and
+  removes invalid referrers. A renderer cannot claim a different site
+  to bypass the cross-origin response check.
+- WebSockets require `ws` or `wss`, valid protocol tokens and an effective
+  HTTP or HTTPS initiator within the process's site. A foreign initiator
+  is refused.
+- Cookies and origin storage are restricted by site. Opaque origins have
+  no storage. A window can report an opaque origin or one within its own
+  site. Local reads additionally require the selected file or directory.
+- Limits include 64 KiB URLs, 32-byte methods, 128 headers totalling at
+  most 256 KiB, 32 MiB request bodies and 16 KiB cookie strings.
+  WebSockets allow 32 subprotocols, 1 MiB per IPC data message and an
+  8 MiB write queue.
 
-**What this does not give.**
-
-- Cross-site iframes (no OOPIF yet) render in their parent's process, so in
-  multiprocess mode they lose credentials and storage: their own subresource
-  requests have a foreign initiator (no cookies), their `document.cookie` is
-  empty and their `localStorage`/IndexedDB are empty and not saved. Embedded
-  logins and widgets that depend on third-party cookies or storage do not work
-  there until out-of-process iframes. The iframe *document* request itself
-  carries the parent as initiator, so it follows the normal SameSite rules.
-- In a process shared because of the process limit the sites are not isolated
-  from each other (one key set).
-- A compromised renderer can still read whatever its own site's documents,
-  cross-site iframes' pixels and DOM and anything an own-site request returns,
-  and can make requests as its own sites. It can spoof the initiator of a
-  navigation to one of its own sites (it can already read that site's
-  non-`HttpOnly` cookies).
-- A `file://` process can read any file the user can, up to 32 MiB: all local
-  files are one site. The sandbox, not the broker, is what limits other
-  processes' access to the disk.
-- `localStorage` writes by a hostile renderer are bounded per call and by the
-  per-origin quota, but there is no cap on the number of origins of its sites
-  or on the rate of calls. IndexedDB is bounded by the existing per-origin
-  limit.
-- Not carried over: WebRTC (UDP is not brokered), and `Fetcher::download`
-  (still the browser's own path). A `localStorage` change by one process is not
-  pushed to another process that already read that origin. The per-site tracker
-  exception follows the tab's top-level page as the UI last navigated it: a
-  redirect of the top-level document to another site keeps the exception of the
-  requested one (as in thread mode). The blocked count covers brokered requests
-  and WebSockets; cosmetic filtering stays in the renderer and is not counted.
-- ORB is not a defense against a renderer that lies about its initiator (see
-  the network broker section), and it can break a site that serves scripts or
-  images with an HTML, XML or JSON `Content-Type` whose body does not give it
-  away, together with `nosniff`. Thread mode applies ORB only with `RH_ORB=1`.
-- Requests are not rate limited beyond the stream cap.
+**Remaining limits.** The broker trusts a renderer to distinguish origins
+within its site. Separate origin stores and ordinary script access rules
+do not isolate those origins after a renderer compromise. Site grants also
+permit requests on behalf of the assigned site. Concurrency and per-origin
+quotas do not impose a general rate limit or a site-wide origin count.
+A localStorage change is not pushed to every process that already loaded
+that origin.
 
 ## JIT policy per process
 
-The baseline JIT (`crates/jit/src/lib.rs`, `ExecMem`) is already W^X on Linux,
-Android and Windows: code is written into a `PROT_READ|PROT_WRITE` mapping and
-switched to `PROT_READ|PROT_EXEC` with `mprotect`; it never maps RWX. On Apple
-silicon it uses `MAP_JIT` with per-thread `pthread_jit_write_protect_np`.
+In process mode page code runs in renderers. JavaScript and WebAssembly
+share the `ExecMem` allocator in `crates/jit/src/lib.rs`. It charges whole
+pages against limits of 48 MiB per image and 192 MiB per process, including
+trampolines, unfinished mappings and images awaiting unwind retirement.
+The limits cover JIT mappings only. Functions can remain interpreted when
+compilation or executable allocation fails.
 
-- Renderers: JIT allowed. The Linux seccomp filter allows `mmap`/`mprotect`
-  but rejects any call that asks for `PROT_WRITE|PROT_EXEC` together, so a
-  compromised renderer cannot create RWX memory through the syscall interface
-  either. On macOS the Seatbelt profile allows `MAP_JIT` (a hardened-runtime
-  build needs the `com.apple.security.cs.allow-jit` entitlement).
-- Browser process: no page JIT runs there. The JIT memory functions stay
-  linked (one binary), but no page script runs in the browser process once
-  milestone 1 is on.
-- A per-site "JIT off" switch (`RABBITHOLE_JIT=off` per renderer) is cheap to
-  add later for a stricter mode.
+- Linux and Android use writable pages during emission, then `mprotect`
+  to switch to read and execute. The Linux seccomp filter rejects simultaneous
+  write and execute permissions on `mmap` and `mprotect`.
+- Apple silicon uses `MAP_JIT` and `pthread_jit_write_protect_np` to switch
+  permissions per thread. A hardened runtime build needs the
+  `com.apple.security.cs.allow-jit` entitlement.
+- Windows checks the writable mapping with `VirtualQuery`, seals it with
+  `VirtualProtect`, flushes the instruction cache and verifies read and
+  execute permissions across the whole image. The x64 JavaScript compiler
+  also registers unwind metadata before publishing code.
+
+The JavaScript x86-64 and AArch64 backends read source literals from
+non-executable constant arrays. The x86-64 WebAssembly compiler reads
+literal values and large offsets from data or the instruction array.
+Template constants, runtime addresses and small displacements can still
+appear in native code. These changes do not implement randomized constant
+blinding or protect against arbitrary native code within the renderer.
+
+`RABBITHOLE_JIT=off` controls JavaScript. The x86-64 WebAssembly compiler
+checks `RH_WASM_JIT=0` independently. The Windows launcher forwards the
+JavaScript switch and threshold and omits the WebAssembly variable.
 
 ## Sandbox per platform
 
-**Linux and macOS.** Each renderer process enters the OS sandbox in
-`renderer::run`, on the main thread, right after
-`Hello` and before any other thread of the process exists and before any tab
-starts: first the warm-up below, then `forbid_direct_network()`, then
-`rabbithole_sandbox::enter_renderer_sandbox()`. The writer and busy threads
-start after it. If the sandbox cannot be applied the renderer prints the error
-and exits with code 4 (`EXIT_SANDBOX`): the tab shows the crash page, it does
-not run unsandboxed. The renderer reports the layers that took effect with
-`ToBrowser::Sandbox` (once, before any tab is started); the browser keeps them
-per process (`ContentHandle::sandbox_layers`, printed by `ui-bench` as
-`sandbox: ...`). Test builds also have a self-check (`renderer::self_check`,
-`RH_RENDERER_SELFTEST=1`) that tries a file open, create and read, `read_dir`,
-`/dev/urandom`, a TCP connect, a UDP bind and a process spawn after the sandbox
-is entered and reports each result; the real-process tests assert that every
-one fails and that a page still loads, runs a JIT-hot loop, stores
-`localStorage` and a cookie and gets a frame, all through the brokers.
+**Linux and macOS.** After `Hello`, `renderer::run` configures the
+broker clients, disables direct network access and warms up time zone data.
+It enters the OS sandbox before starting the writer, busy monitor and
+content workers. An error applying the sandbox exits with code 4
+(`EXIT_SANDBOX`). The renderer reports the active layers once through
+`ToBrowser::Sandbox`. The browser records them per process for diagnostics,
+including `ui-bench`. The renderer self-test checks restricted file, socket
+and process operations alongside a brokered page load.
 
 On Linux and macOS, `RH_SANDBOX=0` disables the renderer sandbox. The renderer
 logs this once and reports an empty layer list. On Linux, `RH_SANDBOX_STRICT=1`
@@ -799,27 +696,14 @@ them before resuming the renderer. The renderer verifies them again at startup.
 `RH_SANDBOX=0` has no effect on this path. See [Windows](#windows-experimental)
 for the launch checks. Thread mode has no renderer sandbox on any platform.
 
-**Warm-up** (everything that later needs the file system, done before entering):
+**Startup and resource access.**
 
-- System fonts: the browser scans the font directories once (headers only,
-  `fonts.rs`) and sends each renderer the catalog right after `Hello`
-  (`FontCatalog`: family, face name, weight, style, face index and the index
-  of the file; no path). The renderer scans nothing. When a face's data is
-  first needed the font loader's thread (a tab's content thread) asks the
-  browser `FontOpen { file }` and blocks for the answer (a call like the
-  others; the browser answers on its reader thread and never waits for a
-  renderer). The browser looks the index up in its own catalog (anything
-  outside it gets no descriptor: the renderer never names a path), opens the
-  file read-only (`O_RDONLY | O_CLOEXEC`; regular files up to 512 MiB only) and
-  sends the descriptor with `SCM_RIGHTS`. The renderer reads the face with
-  `pread` and keeps at most 64 files open (least recently used closed,
-  reopened on demand). Every file in the catalog is available, replacing the
-  old budget of 96 preloaded files (`RH_FONT_PRELOAD_FILES` is gone); the
-  generic families are not preloaded, so the first paint of a page costs one
-  round trip per font file it uses. Without the catalog (the browser's first
-  tab had system fonts off) a sandboxed renderer has no system fonts and pages
-  use the bundled ones. Thread mode scans and reads
-  lazily from disk as before.
+- The browser scans fonts once and sends a `FontCatalog` after `Hello` when
+  system fonts are enabled. The catalog contains face metadata and indices.
+  A worker requests a file by index with `FontOpen`. The browser accepts
+  regular files up to 512 MiB and grants a read-only descriptor on Unix or
+  a duplicated handle on Windows. The first use of a font can require an
+  IPC round trip. Without the catalog, pages use bundled fonts.
 - Time zones: `rabbithole_js::builtins::intl::preload_time_zones()` loads the
   local zone (`TZ`, `/etc/localtime`) and the zone name table. A zone looked up
   by name later (`timeZone: "Asia/Tokyo"`) reads its zoneinfo file on demand and
@@ -828,9 +712,8 @@ for the launch checks. Thread mode has no renderer sandbox on any platform.
 - Randomness: `scripting::fill_random` uses `rabbithole_sandbox::random_bytes`
   (`getrandom` / `getentropy`) and only falls back to `/dev/urandom` when that
   fails.
-- The IPC socket, the shared-memory buffers (created by the browser and mapped
-  from descriptors it sends; the renderer no longer creates shared memory) and
-  the broker channels need nothing else.
+- The browser owns frame and video allocations. The renderer uses the
+  [platform-specific transport](#frame-transport) for pixel data.
 
 **Fails gracefully inside the sandbox** (no crash, feature unavailable):
 
@@ -846,7 +729,11 @@ for the launch checks. Thread mode has no renderer sandbox on any platform.
   with `MEDIA_ERR_SRC_NOT_SUPPORTED` (no crash; a test covers it). Linux has no
   H.264 decoder in any mode. VP9 and AV1 (pure Rust decoders) play in the
   sandbox on both platforms.
-- WebRTC (UDP) and any other direct socket: refused; not brokered yet.
+- On Windows, Win32k lockdown can prevent Media Foundation from loading.
+  H.264 and the platform AAC fallback can be unavailable. The optional
+  [AVC experiment](media.md#windows-avc-experiment) requires a separate
+  build feature and explicit runtime opt-in after sandbox verification.
+- Direct sockets are refused. WebRTC has no UDP broker.
 - `/proc` readers (JIT's RWX self-check, memory diagnostics) return no data.
 - Without a font catalog (system fonts off in the first tab of the process), system fonts, as above.
 
@@ -935,11 +822,14 @@ The browser launches the same executable with `--renderer` using a restricted
 primary token, a fresh less privileged AppContainer (LPAC) with no capabilities,
 Win32k system calls disabled and a single-process job that terminates the child
 when closed. The job and handle list are applied at process creation. The
-browser verifies the suspended child before resuming it. The renderer checks
-the restrictions again before accepting messages. A failed launch reports a
-crashed tab. If the replacement fails before painting the crash page, the
-browser waits for a new navigation instead of starting another process.
-The Windows path has no unsandboxed retry or `RH_SANDBOX=0` mode.
+browser verifies the suspended child before resuming it. After `Hello` the
+renderer verifies its token, empty capability list, job limits and Win32k
+policy before starting workers. The browser requires exactly one initial
+`Sandbox` report listing `restricted token`, `LPAC`, `job` and
+`Win32k lockdown` in that order. It refuses earlier requests, malformed reports and
+duplicates. A launch failure reports a crashed tab. If the replacement fails
+before painting the crash page, the browser waits for a new navigation.
+Windows has no unsandboxed retry or `RH_SANDBOX=0` mode.
 
 The process starts detached from the console. MSVC delays loading the GUI
 libraries until the browser uses them. The renderer environment includes
@@ -947,7 +837,11 @@ libraries until the browser uses them. The renderer environment includes
 and selected runtime switches. The browser profile and proxy settings stay
 in the browser. When Windows rejects the LPAC token query with invalid
 parameter, both processes require the kernel token attribute
-`WIN://NOALLAPPPKG` to equal one. Missing or malformed evidence fails closed.
+`WIN://NOALLAPPPKG` to equal one. This fallback applies only to
+`ERROR_INVALID_PARAMETER` for that query. Negative or malformed replies
+fail verification. See `app/src/gui/ipc/windows/child.rs`,
+`app/src/gui/ipc/windows/lpac.rs` and `valid_startup_message` in
+`app/src/gui/ipc/host.rs`.
 
 The only explicitly inherited handle is the client end of the pipe. A renderer
 asks the browser for fonts by catalog index and for frame and video sections by
@@ -1009,10 +903,11 @@ renderer gets its own 128 keys.
    cover the security restrictions, navigation and renderer recovery.
    [Single-machine measurements on 13 December 2026](benchmarks/windows-2026-12-13.md)
    cover the earlier validation candidate. See the [media limitations](media.md#video).
-5. **Out-of-process iframes** (removes the credential and storage loss of
-   cross-site iframes described in the strict policy).
-6. **Default on for Linux and macOS**, with an opt-out for thread mode.
-   Cross-platform validation of this change is pending.
+5. **Out-of-process iframes** are implemented for supported cross-site
+   HTTP and HTTPS documents on desktop. [Session, input and rendering
+   limits](#out-of-process-iframes) still apply.
+6. **Default process mode** is enabled on Linux, macOS and Windows x64
+   MSVC with an explicit thread-mode override.
 
 ## Measurements
 
