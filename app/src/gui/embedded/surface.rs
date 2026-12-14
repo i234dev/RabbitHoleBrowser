@@ -2,7 +2,21 @@
 //! marker within the clipped content box. Input uses exactly the pixels
 //! copied, so an overlaid foreground or an occluded sibling wins hit tests.
 
-use rabbithole_engine::gfx::{Canvas, Rect};
+use rabbithole_engine::{RemoteAnchor, gfx::{Canvas, Rect}};
+
+/// Locate the subframe and its clip on the same pixel grid as the
+/// owner's raster. A fixed subframe is still confined to the owner.
+pub(super) fn placement(rect: Rect, clip: Rect, anchor: RemoteAnchor, parent: (f32, f32), scroll: (f32, f32),
+    parent_clip: Rect, scale: f32, baked_at: Option<(f32, f32)>) -> ((f32, f32), Rect)
+{
+    // A flattened marker keeps its painted offset until the next raster.
+    let delta = anchor.offset(baked_at.unwrap_or(scroll));
+    let offset = (scroll.0 - delta.0, scroll.1 - delta.1);
+    let x = parent.0 + ((rect.x - offset.0) * scale).round();
+    let y = parent.1 + ((rect.y - offset.1) * scale).round();
+    let visible = Rect::new(x + (clip.x - rect.x) * scale, y + (clip.y - rect.y) * scale, clip.w * scale, clip.h * scale);
+    ((x, y), visible.intersect(&parent_clip))
+}
 
 #[derive(Default)]
 pub(super) struct Surface {
@@ -106,6 +120,64 @@ mod tests {
         assert!(!map.owns(1, Rect::new(0.0, 0.0, f32::NAN, 1.0)));
         assert!(!map.owns(1, Rect::new(-1.0, 0.0, 3.0, 3.0)));
         assert!(!map.owns(0, Rect::new(1.0, 1.0, 3.0, 3.0)));
+    }
+
+    #[test]
+    fn sticky_placement_moves_its_clip_inside_the_parent_and_releases_at_the_edge() {
+        use rabbithole_engine::layout::display_list::StickyAnchor;
+        let parent = (10., 14.);
+        let bounds = Rect::new(10., 14., 640., 800.);
+        let rect = Rect::new(16., 40., 100., 80.);
+        let clip = Rect::new(19., 41., 60., 55.);
+        let anchor = RemoteAnchor::Sticky(StickyAnchor {
+            border: rect, margin: rect, container: Rect::new(0., 0., 600., 700.),
+            viewport: (320., 400.), inset: [Some(8.), None, None, Some(4.)],
+        });
+        for (scroll, point) in [((0., 0.), (42., 94.)), ((20., 45.), (18., 30.)), ((85., 616.), (18., 22.))] {
+            let (origin, visible) = placement(rect, clip, anchor, parent, scroll, bounds, 2., None);
+            assert_eq!(origin, point);
+            assert_eq!(visible, Rect::new(point.0 + 6., point.1 + 2., 120., 110.));
+        }
+        assert!(placement(rect, clip, anchor, parent, (0., 710.), bounds, 2., None).1.is_empty());
+    }
+
+    #[test]
+    fn fixed_child_stays_clipped_and_only_receives_input_on_its_own_pixels() {
+        let parent = (2.0, 1.0);
+        let bounds = Rect::new(2.0, 1.0, 9.0, 8.0);
+        let rect = Rect::new(0.0, 3.0, 8.0, 3.0);
+        let clip = Rect::new(1.0, 3.0, 7.0, 3.0);
+        let mut raster = fill(14, 11, 0xbbaa33);
+        raster.data[7 * 14 + 6] = 0xff1155;
+        let child = fill(12, 5, 0x778899);
+        let mut surface = Surface::default();
+        use RemoteAnchor::{Document, Viewport};
+        for (anchor, scroll, expected) in [(Viewport, 0.0, 6), (Viewport, 2.0, 6), (Document, 2.0, 3)] {
+            let (origin, visible) = placement(rect, clip, anchor, parent, (0.0, scroll), bounds, 1.5, None);
+            assert_eq!(origin, (2.0, expected as f32));
+            let mut dst = fill(14, 11, 0);
+            dst.data.copy_from_slice(&raster.data);
+            assert!(surface.reset(&dst));
+            assert!(surface.put(&mut dst, &child, origin, visible, 0xbbaa33, 0, 1));
+            for y in 0..11 {
+                for x in 0..14 {
+                    let covered = (4..11).contains(&x) && (expected..(expected + 4).min(9)).contains(&y) && (x, y) != (6, 7);
+                    assert_eq!(surface.hit(x as f32, y as f32), Some(u8::from(covered)));
+                    let at = y * 14 + x;
+                    assert_eq!(dst.data[at], if covered { 0x778899 } else { raster.data[at] });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flattened_anchor_follows_the_shifted_raster_until_repainted() {
+        let rect = Rect::new(12.0, 20.0, 80.0, 30.0);
+        let bounds = Rect::new(2.0, 5.0, 150.0, 90.0);
+        let locate = |at| placement(rect, rect, RemoteAnchor::Viewport, (2., 5.), (9., 64.), bounds, 1., at);
+        assert_eq!(locate(Some((4., 40.))), ((9., 1.), Rect::new(9., 5., 80., 26.)));
+        assert_eq!(locate(Some((9., 64.))), locate(None));
+        assert_eq!(locate(None), ((14., 25.), Rect::new(14., 25., 80., 30.)));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! Child frames are never sent back to a parent renderer.
 
 use super::{Frame, Route, Tree, CHILD};
-use crate::gui::frame_surface::Surface;
+use crate::gui::frame_surface::{placement, Surface};
 use rabbithole_engine::gfx::{Canvas, Rect};
 
 #[derive(Clone, Copy)]
@@ -130,17 +130,18 @@ impl Tree {
                     scroll: display.scroll, interactive: true, revision: root.remote_revision, token: 0,
                 }
             };
-            let expected = if parent.token == 0 { self.root_revision } else {
+            let (expected, owner_frame) = if parent.token == 0 {
+                (self.root_revision, root)
+            } else {
                 let Some(owner) = self.nodes[parent.token as usize - 1].document.as_ref() else { continue };
-                owner.revision
+                let Some(frame) = owner.frame.as_ref() else { continue };
+                (owner.revision, frame)
             };
             if parent.revision != expected { continue; }
-            let rect = node.spec.rect;
-            let x = parent.origin.0 + ((rect.x - parent.scroll.0) * scale).round();
-            let y = parent.origin.1 + ((rect.y - parent.scroll.1) * scale).round();
-            let c = node.spec.clip;
-            let clip = Rect::new(x + (c.x - rect.x) * scale, y + (c.y - rect.y) * scale, c.w * scale, c.h * scale)
-                .intersect(&parent.clip).intersect(&area);
+            let baked_at = owner_frame.layers.is_empty().then_some(owner_frame.scroll);
+            let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor,
+                parent.origin, parent.scroll, parent.clip, scale, baked_at);
+            let clip = clip.intersect(&area);
             if clip.is_empty() { continue; }
 
             let (w, h) = (doc.view.width, doc.view.height);

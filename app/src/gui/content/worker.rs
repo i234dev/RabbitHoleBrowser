@@ -1857,6 +1857,14 @@ impl Worker {
             && !no_page_layers();
         let plan_t = scrollstats::start();
         let plan = if layered { page.display_list.layer_plan() } else { Err("no-fixed") };
+        let independent = plan.as_ref().is_ok_and(|p| layers_are_scroll_free(&page.display_list, p));
+        // A marker baked into a moving clip cannot move independently of
+        // that clip. Use one raster in that case, so the browser can apply
+        // the painted scroll offset to all its children's anchors.
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let plan = if plan.is_ok() && !independent && self.remote.has_anchored_child() {
+            Err("nested-frame")
+        } else { plan };
         scrollstats::end(Stat::PlanUs, plan_t);
         if layered {
             let reason = plan.as_ref().err().copied().unwrap_or("promoted");
@@ -1882,7 +1890,7 @@ impl Worker {
         let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
         let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
         let reusable = scroll_free && match &plan {
-            Some(plan) => layers_are_scroll_free(&page.display_list, plan),
+            Some(_) => independent,
             None => !has_page_fixed,
         };
         // A layer that reads the pixels below it is a snapshot of one scroll

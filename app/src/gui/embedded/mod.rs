@@ -417,6 +417,7 @@ impl Tree {
                 let hidden = spec.clip.is_empty();
                 spec.rect = frame.rect;
                 spec.clip = frame.clip;
+                spec.anchor = frame.anchor;
                 spec.interactive = frame.interactive;
                 self.resize(app, idx, pos, hidden);
                 continue;

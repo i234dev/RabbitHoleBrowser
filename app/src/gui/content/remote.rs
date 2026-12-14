@@ -3,7 +3,7 @@
 
 use super::{ContentConfig, Engine, FromContent, Inbox, Rect, ToContent, Worker};
 use crate::gui::ipc::{embedding::{self, Snapshot}, sites};
-use rabbithole_engine::RemoteFrame;
+use rabbithole_engine::{RemoteAnchor, RemoteFrame};
 use rabbithole_engine::net::{Destination, Request};
 use std::collections::HashSet;
 
@@ -15,6 +15,7 @@ struct Placement {
     navigation: u64,
     rect: Rect,
     clip: Rect,
+    anchor: RemoteAnchor,
     interactive: bool,
     scripts_disabled: bool,
     forms_disabled: bool,
@@ -25,7 +26,7 @@ struct Placement {
 impl From<&RemoteFrame> for Placement {
     fn from(frame: &RemoteFrame) -> Self {
         Self {
-            id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip,
+            id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip, anchor: frame.anchor,
             interactive: frame.interactive, scripts_disabled: frame.scripts_disabled,
             forms_disabled: frame.forms_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
         }
@@ -50,6 +51,10 @@ impl State {
             if parent.forms_disabled { engine.disable_remote_forms(); }
         }
         State { enabled: true, ..Default::default() }
+    }
+
+    pub(super) fn has_anchored_child(&self) -> bool {
+        self.sent.iter().any(|frame| frame.anchor != RemoteAnchor::Document && !frame.clip.is_empty())
     }
 
     pub(super) fn reset(&mut self) {
@@ -86,7 +91,7 @@ impl Worker {
         if self.dirty && !self.active {
             self.engine.flush_display_list(page);
         }
-        let (frames, denied) = Snapshot::select(page.remote_frames(), &self.remote.denied);
+        let (frames, denied) = Snapshot::select(page.remote_frame_layers(), &self.remote.denied);
         let next: Vec<_> = frames.iter().map(Placement::from).collect();
         for &(id, navigation) in denied.difference(&self.remote.denied) {
             page.release_remote_request(id, navigation);
