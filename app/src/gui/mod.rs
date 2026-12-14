@@ -1978,8 +1978,25 @@ impl App {
         self.set_status("Stopped");
     }
 
+    /// Only browser input can select a local object. A renderer-provided
+    /// link can reuse the current selection in this tab, never create one.
+    fn accepts_page_link(&self, idx: usize, url: &Url, new_tab: bool) -> bool {
+        if !sites::active() { return true; }
+        if Url::parse_absolute(&url.to_string()).as_ref() != Some(url) { return false; }
+        let source = self.tabs.get(idx).and_then(|tab| tab.content.as_ref());
+        match url.scheme.as_str() {
+            "file" => !new_tab && source.is_some_and(|c| c.permits_file(url)),
+            "rabbithole" => !new_tab && source.and_then(ContentHandle::site) == Some(sites::INTERNAL),
+            _ => true,
+        }
+    }
+
     /// Follow a link from the UI (context menu).
     pub(crate) fn follow_link(&mut self, link: Url, new_tab: bool) {
+        if !self.accepts_page_link(self.active, &link, new_tab) {
+            self.set_status("This link requires an explicit selection.");
+            return;
+        }
         if new_tab {
             self.new_tab(Some(&link.to_string()), true);
             return;
@@ -2213,10 +2230,8 @@ impl App {
                 FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
                     if !sites::same_document_url(tab.current_url.as_ref(), url) { return; }
                 }
-                FromContent::Navigate { request, .. } if request.url.scheme == "rabbithole" => {
-                    if tab.content.as_ref().and_then(ContentHandle::site) != Some(sites::INTERNAL) { return; }
-                }
-                FromContent::OpenTab(url) if url.scheme == "rabbithole" => return,
+                FromContent::Navigate { request, .. } if !self.accepts_page_link(idx, &request.url, false) => return,
+                FromContent::OpenTab(url) if !self.accepts_page_link(idx, url, true) => return,
                 _ => {}
             }
         }

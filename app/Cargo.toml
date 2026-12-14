@@ -51,6 +51,8 @@ objc2-app-kit = { version = "0.2", default-features = false, features = ["NSAppl
 [target.'cfg(windows)'.dependencies]
 rabbithole-media = { workspace = true, optional = true }
 windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Networking_WinSock",
     "Win32_Security",

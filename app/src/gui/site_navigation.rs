@@ -35,7 +35,7 @@ impl App {
         let Some(tab) = self.tabs.get(idx) else { return false };
         let Some(content) = tab.content.as_ref() else { return false };
         let Some(key) = key else { return true };
-        if content.process_hosts(&key) {
+        if key != sites::FILE && content.process_hosts(&key) {
             return true;
         }
         let tab_id = tab.id;
@@ -93,7 +93,15 @@ impl App {
         let tab = &self.tabs[idx];
         let redirect = req.navigation_redirect.is_some();
         let handoffs = sites::handoffs(tab.handoffs, redirect);
-        let swap = tab.content.as_ref().and_then(|c| sites::navigation_swap(c.site(), &req.url, tab.current_url.is_some()));
+        let swap = tab.content.as_ref().and_then(|c| {
+            let loaded = tab.current_url.is_some() || tab.loading.is_some();
+            if loaded && req.url.scheme == "file" && c.site() == Some(sites::FILE) && !c.permits_file(&req.url) {
+                // A new explicit selection must retire the previous authority.
+                Some(sites::FILE.into())
+            } else {
+                sites::navigation_swap(c.site(), &req.url, loaded)
+            }
+        });
         if let Some(n) = handoffs {
             if self.ensure_process(idx, swap) {
                 let tab = &mut self.tabs[idx];
@@ -142,6 +150,15 @@ impl App {
         let tab = &mut self.tabs[idx];
         let generated = tab.generated_docs > 0;
         tab.generated_docs = tab.generated_docs.saturating_sub(1);
+        // Never turn a claimed local commit into a browser-initiated retry
+        // or a new history entry that would authorize an arbitrary file.
+        if url.scheme == "file" && (tab.content.as_ref().and_then(ContentHandle::site) != Some(sites::FILE)
+            || !tab.loading.as_ref().or(tab.current_url.as_ref()).is_some_and(|requested| {
+                requested.without_fragment() == url.without_fragment()
+            })) {
+            self.stop_site_navigation(idx, Notice::WrongSite, None, false);
+            return true;
+        }
         let key = sites::commit_swap(tab.content.as_ref().and_then(ContentHandle::site), url, generated);
         let Some(key) = key else {
             tab.redirect_swapped = false;

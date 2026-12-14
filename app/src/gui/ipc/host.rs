@@ -68,6 +68,7 @@ use crate::gui::loader::{self, DownloadPrefs};
 mod nav;
 mod admission;
 mod frame_gate;
+mod local_file;
 use admission::{Choice, Slot};
 
 // On Windows the session driver cannot tee the renderers' stderr. Count
@@ -340,7 +341,36 @@ impl TabEntry {
     }
 }
 
+/// Only a browser-issued initial navigation can select a local object.
+/// Keep the I/O on the file thread. Neither later messages nor a failed
+/// open can change the selection for the lifetime of this process.
+#[derive(Default)]
+struct LocalSelection {
+    target: OnceLock<Url>,
+    grant: OnceLock<Option<local_file::Grant>>,
+}
+
+impl LocalSelection {
+    fn select(&self, url: &Url) {
+        if local_file::allowed_url(url) {
+            let _ = self.target.set(url.clone());
+        }
+    }
+
+    fn allows(&self, url: &Url) -> bool {
+        self.grant.get().and_then(Option::as_ref).is_some_and(|grant| grant.allows(url))
+    }
+
+    fn read(&self, url: &Url) -> Result<rabbithole_engine::net::Response, FetchError> {
+        let denied = || FetchError::Other("refused by the browser: no matching file selection".into());
+        let target = self.target.get().ok_or_else(denied)?;
+        self.grant.get_or_init(|| local_file::Grant::open(target).ok())
+            .as_ref().ok_or_else(denied)?.read(url, policy::MAX_FILE)
+    }
+}
+
 struct Process {
+    selection: LocalSelection,
     /// Embedded workers can only join a process from the same top document.
     partition: Option<u64>,
     channel: Arc<Channel>,
@@ -635,6 +665,14 @@ pub fn process_hosts(pid: u32, tab: u64, epoch: u64, key: &str) -> bool {
     })
 }
 
+/// A renderer cannot select a new file via a link, a form or history.
+pub fn permits_file(pid: u32, tab: u64, epoch: u64, url: &Url) -> bool {
+    lock(&host().procs).iter().any(|p| {
+        p.pid == pid && p.key.as_deref() == Some(sites::FILE) && !p.closing.load(Ordering::SeqCst)
+            && !p.retiring.load(Ordering::SeqCst) && p.entry(tab, epoch).is_some() && p.selection.allows(url)
+    })
+}
+
 /// Check before replacing the current browsing context. Host::start makes
 /// the authoritative decision while holding the same process-list lock.
 pub fn can_start_site(tab: u64, epoch: u64, key: Option<&str>) -> bool {
@@ -827,6 +865,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     #[cfg(windows)]
     let (result, status) = std::sync::mpsc::channel();
     let process = Arc::new(Process {
+        selection: LocalSelection::default(),
         partition: config.embedding.as_ref().map(|e| e.partition),
         channel: channel.clone(),
         out,
@@ -1067,6 +1106,11 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
         }
         if let Some(embedded) = &entry.embedded {
             embedded.note_sent(&msg);
+        }
+        if let ToContent::Navigate { request, .. } = &msg {
+            if process.key.as_deref() == Some(sites::FILE) && request.url.scheme == "file" {
+                process.selection.select(&request.url);
+            }
         }
         nav::note_sent(&entry, &msg);
         match &msg {
@@ -2034,7 +2078,7 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
     }
 }
 
-/// `ReadFile`: only a `file://` process may read files, up to [`policy::MAX_FILE`].
+/// Serve bounded reads only within the selection held by this file process.
 fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
     let reply = move |process: &Process, result: Result<rabbithole_engine::net::Response, FetchError>| process.send(&ToRenderer::Reply { id, payload: RpcReply::File(result) });
     if !policy::allow_file(&process.scope()) {
@@ -2050,13 +2094,7 @@ fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
     }
     let worker = process.clone();
     let started = spawn_stream_thread(format!("rabbithole-file-{id}"), move || {
-        let too_big = url.file_path().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.is_file() && m.len() > policy::MAX_FILE);
-        let result = if too_big {
-            Err(FetchError::TooLarge)
-        } else {
-            let fetcher = lock(&worker.net).fetcher.clone();
-            (LocalNetworkBroker { fetcher }).read_file(&url).and_then(|r| if r.body.len() as u64 > policy::MAX_FILE { Err(FetchError::TooLarge) } else { Ok(r) })
-        };
+        let result = worker.selection.read(&url);
         worker.release_slot();
         reply(&worker, result);
     });
@@ -2953,6 +2991,7 @@ pub(crate) mod tests {
         let (out, out_rx) = channel_of();
         assert!(keys.len() <= 1, "test renderers follow the single site rule");
         let process = Arc::new(Process {
+            selection: LocalSelection::default(),
             partition: None,
             channel: channel.clone(),
             out,
@@ -3306,8 +3345,15 @@ pub(crate) mod tests {
         let (_p, end) = rig(&["http://127.0.0.1"], true, &cfg);
         let web = Raw::new(end);
         assert!(matches!(web.call(1, RpcCall::ReadFile { url: url.clone() }), RpcReply::File(Err(FetchError::Other(m))) if m.contains("refused")));
-        let (_p2, end2) = rig(&["file://"], true, &cfg);
+        let (p2, end2) = rig(&[sites::FILE], true, &cfg);
         let file = Raw::new(end2);
+        // Even a local process has no ambient permission before selection.
+        assert!(matches!(file.call(4, RpcCall::ReadFile { url: url.clone() }), RpcReply::File(Err(_))));
+        p2.selection.select(&url);
+        std::fs::write(dir.join("b.txt"), "not selected").unwrap();
+        let other = file_url(&dir.join("b.txt"));
+        p2.selection.select(&other);
+        assert!(matches!(file.call(5, RpcCall::ReadFile { url: other }), RpcReply::File(Err(_))));
         match file.call(1, RpcCall::ReadFile { url: url.clone() }) {
             RpcReply::File(Ok(r)) => assert_eq!(r.body, b"file body"),
             other => panic!("{other:?}"),
@@ -3582,7 +3628,9 @@ pub(crate) mod tests {
         let (cfg, _jar) = cfg_with_jar();
         let (web, _p) = bridge(&["https://example.test"], &cfg);
         assert!(web.fetch(&url).is_err());
-        let (file, _p2) = bridge(&["file://"], &cfg);
+        let (file, local) = bridge(&[sites::FILE], &cfg);
+        assert!(file.fetch(&url).is_err());
+        local.selection.select(&url);
         assert_eq!(file.fetch(&url).unwrap().body, b"xyz");
         let _ = std::fs::remove_dir_all(dir);
     }

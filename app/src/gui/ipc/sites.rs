@@ -9,6 +9,8 @@ use rabbithole_engine::net::{site_key, Url};
 /// The key of the process that shows the pages the browser generates itself
 /// (home, settings, error pages). Never shared with web content.
 pub const INTERNAL: &str = "internal:";
+/// A local selection uses a private renderer, never a shared filesystem grant.
+pub const FILE: &str = "file://";
 /// The key of documents without a site (`data:`, `blob:`, `javascript:`...).
 /// Each of them gets a process of its own, which is never shared.
 pub const OPAQUE: &str = "opaque:";

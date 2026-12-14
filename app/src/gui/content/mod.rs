@@ -531,6 +531,14 @@ impl ContentHandle {
     /// The site key this tab's renderer was started for (site process model).
     pub fn site(&self) -> Option<&str> { self.site.as_deref() }
 
+    /// Links can use an existing local selection but can never widen it.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub fn permits_file(&self, url: &Url) -> bool {
+        self.renderer_pid.is_some_and(|pid| super::ipc::host::permits_file(pid, self.tab_id, self.epoch, url))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    pub fn permits_file(&self, _url: &Url) -> bool { false }
+
     /// Is this worker still bound to the dedicated renderer for this site?
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn process_hosts(&self, key: &str) -> bool {

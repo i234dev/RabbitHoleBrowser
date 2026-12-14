@@ -32,7 +32,7 @@ pub(super) fn choose(
     tab: u64,
     epoch: u64,
 ) -> Choice {
-    if let Some(key) = site.filter(|k| !sites::is_opaque(k)) {
+    if let Some(key) = site.filter(|k| !sites::is_opaque(k) && *k != sites::FILE) {
         if let Some(i) = slots.iter().position(|s| !s.retiring && s.partition == partition && s.site == Some(key)) {
             return Choice::Reuse(i);
         }
@@ -79,6 +79,10 @@ mod tests {
         }
         assert_eq!(choose(&slots, Some(A), None, 1, 2, 1), Choice::Reuse(0));
         assert_eq!(choose(&[slot(sites::OPAQUE, 1)], Some(sites::OPAQUE), None, 1, 2, 1), Choice::Full);
+        let files = [slot(sites::FILE, 1)];
+        assert_eq!(choose(&files, Some(sites::FILE), None, 1, 2, 1), Choice::Full);
+        assert_eq!(choose(&files, Some(sites::FILE), None, 2, 2, 1), Choice::New);
+        assert_eq!(choose(&files, Some(sites::FILE), None, 1, 1, 2), Choice::Replace(0));
     }
 
     #[test]
