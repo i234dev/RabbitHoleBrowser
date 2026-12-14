@@ -1646,6 +1646,24 @@ fn screenshot(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         None if b(a, "full").unwrap_or(false) => crate::shot::Area::Full,
         None => crate::shot::Area::Viewport,
     };
+    // Images far from the viewport are not loaded until scrolling nears
+    // them: a full-page or element capture loads the ones it shows now.
+    if agent.engine.loader.load_images && agent.engine.loader.defer_offscreen_images {
+        let region = match &area {
+            crate::shot::Area::Viewport => None,
+            crate::shot::Area::Full => Some(None),
+            crate::shot::Area::Region(r) => Some(Some(*r)),
+        };
+        if let Some(region) = region {
+            let page = &mut agent.tabs[ti].frames[0];
+            agent.engine.load_images_for_capture(page, region);
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while page.images_in_flight() > 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = agent.engine.tick(page);
+            }
+        }
+    }
     let root = if marks { Some(agent.tree(ti, false).0) } else { None };
     let page = &agent.tabs[ti].frames[0];
     let (mut canvas, region) = crate::shot::render(&agent.engine, page, area, scale);

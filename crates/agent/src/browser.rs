@@ -241,6 +241,8 @@ impl Agent {
         engine.scripting = cfg.javascript;
         engine.loader.load_scripts = cfg.javascript;
         engine.loader.load_images = cfg.images;
+        // Like the GUI: images load after the first layout, by position.
+        engine.loader.prefetch_images = !engine.loader.defer_offscreen_images;
         engine.loader.load_fonts = cfg.images;
         engine.loader.fetcher.set_header_profile(if cfg.bot { HeaderProfile::Bot } else { HeaderProfile::Browser });
         let default = Context::new("default", cfg.profile_dir.clone());

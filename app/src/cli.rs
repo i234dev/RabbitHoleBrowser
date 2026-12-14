@@ -182,6 +182,15 @@ pub fn capture(session: &mut Session, url: &str, opts: &CaptureOptions) -> Resul
     let viewport = Viewport { width: width as f32, height: viewport_h as f32 };
     let parsed = Url::parse(url).ok_or_else(|| format!("invalid URL: {url}"))?;
     let mut page = session.load_request(&Request::get(parsed), viewport)?;
+    if opts.full_page && opts.images {
+        // Images far down the page wait for scrolling otherwise.
+        session.engine.load_images_for_capture(&mut page, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while page.images_in_flight() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let _ = session.engine.tick(&mut page);
+        }
+    }
     let css_height = if opts.full_page { (page.content_height().ceil() as u32).clamp(1, MAX_FULL_HEIGHT) } else { viewport_h };
     let px_w = ((width as f32) * scale).round().max(1.0) as u32;
     let px_h = ((css_height as f32) * scale).round().max(1.0) as u32;
