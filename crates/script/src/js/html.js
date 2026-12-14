@@ -1726,6 +1726,8 @@
         // Image requests can change or lose their document during this task.
         queueMicrotask(() => {
           if (!img.ownerDocument.defaultView) { encodingError(); return; }
+          // An image deferred because it is far from the viewport loads now.
+          if (!img.complete) N.imageLoadNow(img);
           if (img.complete) {
             if (img.naturalWidth || !img.getAttribute('src')) resolve();
             else encodingError();

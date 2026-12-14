@@ -1183,6 +1183,10 @@ impl HostEnv for EngineEnv<'_> {
         self.page.script.dom_dirty = true;
         true
     }
+    fn image_load_now(&mut self, node: NodeId) {
+        self.page.image_state.force_load(node);
+        self.page.script.dom_dirty = true;
+    }
     fn image_state(&mut self, node: NodeId) -> Option<(u32, u32, bool, String)> {
         let i = self.page.image_info(node);
         Some((i.natural_width, i.natural_height, i.complete, i.current_src))

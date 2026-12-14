@@ -3388,6 +3388,14 @@ fn img_natural_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
     Ok(Value::Number(node_rect(n).h.round() as f64))
 }
 
+/// `imageLoadNow(img)`: `decode()` forces a deferred load.
+pub(crate) fn image_load_now(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) {
+        with_env(|env| env.image_load_now(n.node));
+    }
+    Ok(Value::Undefined)
+}
+
 fn img_complete(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "complete")?;
     Ok(Value::Bool(img_engine_state(n).map(|s| s.2).unwrap_or(true)))

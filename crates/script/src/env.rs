@@ -299,6 +299,9 @@ pub trait HostEnv {
     fn image_src_changed(&mut self, _node: NodeId) -> bool {
         false
     }
+    /// `img.decode()` asks for the image now: the engine starts a load it
+    /// deferred because the element is far from the viewport.
+    fn image_load_now(&mut self, _node: NodeId) {}
     /// (naturalWidth, naturalHeight, complete, currentSrc) of an image
     /// element, when the engine tracks it.
     fn image_state(&mut self, _node: NodeId) -> Option<(u32, u32, bool, String)> {
