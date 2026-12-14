@@ -299,6 +299,10 @@ pub struct Loader {
     /// (otherwise the engine loads them in the background after the first
     /// layout, so the page can be shown sooner).
     pub prefetch_images: bool,
+    /// Do not fetch or decode `<img>` elements far from the visible area
+    /// until scrolling brings them near (see `docs/image-memory.md`). On
+    /// unless `RH_NO_IMAGE_DEFER` is set.
+    pub defer_offscreen_images: bool,
     /// Leave external scripts unfetched in [`LoadedPage::scripts`] (empty
     /// `source`, `url` set) so the page can be painted before they arrive;
     /// fetch them with [`Loader::fetch_script_sources`].
@@ -678,6 +682,7 @@ impl Default for Loader {
             referrer_policy: None,
             element_referrer_policies: Arc::default(),
             prefetch_images: true,
+            defer_offscreen_images: images::image_defer_default(),
             defer_scripts: false,
             xml_documents: false,
             caches: Arc::new(Mutex::new(Caches::default())),
@@ -1346,7 +1351,10 @@ impl Loader {
                 continue;
             }
             wanted.push((n, url, choice.density));
-            if wanted.len() >= self.max_images {
+            // Where the rest are is only known after layout: the engine
+            // loads the ones near the viewport then.
+            let cap = if self.defer_offscreen_images { self.max_images.min(images::PREFETCH_DEFER_IMAGES) } else { self.max_images };
+            if wanted.len() >= cap {
                 break;
             }
         }
@@ -1420,7 +1428,10 @@ impl Loader {
         for s in styles.before.iter().flatten().chain(styles.after.iter().flatten()) {
             consider(s);
         }
-        keys.truncate(self.max_background_images);
+        // With deferral, only the first ones are fetched before layout; the
+        // engine loads those whose boxes are near the viewport afterwards.
+        let cap = if self.defer_offscreen_images { self.max_background_images.min(images::PREFETCH_DEFER_BACKGROUNDS) } else { self.max_background_images };
+        keys.truncate(cap);
         let pairs: Vec<(String, Url)> = keys
             .into_iter()
             .filter_map(|k| Url::parse_absolute(&k).map(|u| (k, u)))

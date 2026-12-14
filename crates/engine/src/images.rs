@@ -18,6 +18,39 @@ use std::time::{Duration, Instant};
 
 /// Lazy images start loading this far (CSS px) outside the viewport.
 const LAZY_MARGIN: f32 = 1250.0;
+/// Images without `loading=lazy` load (and keep their pixels) within this
+/// many viewports of the visible area, and at least [`LAZY_MARGIN`].
+const AUTO_MARGIN_VIEWPORTS: f32 = 3.0;
+/// With deferral on, the images fetched before the first layout (which
+/// cannot know where they are): only the first ones of the document.
+pub(crate) const PREFETCH_DEFER_IMAGES: usize = 16;
+pub(crate) const PREFETCH_DEFER_BACKGROUNDS: usize = 8;
+/// Decoded pixels of an image farther than this many viewports from the
+/// visible area are dropped (the encoded bytes stay); they come back when
+/// it is within [`AUTO_MARGIN_VIEWPORTS`] again.
+const DROP_PIXELS_VIEWPORTS: f32 = 5.0;
+/// Longest side of the placeholder an image shrinks to while far away.
+const DROPPED_SIDE: u32 = 16;
+
+/// Deferral of far-away images is on unless the loader's flag is turned
+/// off; its default follows `RH_NO_IMAGE_DEFER` (for before/after runs).
+pub(crate) fn image_defer_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_NO_IMAGE_DEFER").is_none())
+}
+
+/// Dropping the pixels of far-away images is on unless
+/// `RH_NO_IMAGE_DROP` is set.
+pub(crate) fn image_drop_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_NO_IMAGE_DROP").is_none())
+}
+
+/// An `<img>` the engine may defer by position: not `loading=eager`
+/// (and not `loading=lazy`, which has its own path).
+fn is_auto_deferrable(doc: &Document, n: NodeId) -> bool {
+    doc.is_element(n, "img") && !doc.attr(n, "loading").is_some_and(|l| l.trim().eq_ignore_ascii_case("eager"))
+}
 const IMAGE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// Display variants started at once (the rest wait for the next sync).
 const MAX_VARIANTS_PENDING: usize = 24;
@@ -684,6 +717,13 @@ pub struct ImageState {
     variants_failed: Vec<std::sync::Weak<Image>>,
     /// Elements whose script read the full pixels: they keep them.
     variants_pinned: HashSet<NodeId>,
+    /// Elements asked to load now (`decode()`): never deferred again.
+    forced: HashSet<NodeId>,
+    /// Every image loads wherever it is (a full-page capture needs them).
+    pub(crate) defer_off: bool,
+    /// Images in this document rectangle load even when far away (the
+    /// region of an element capture).
+    pub(crate) force_rect: Option<Rect>,
 }
 
 /// A finished display variant: `new` replaces `old` (None: it failed).
@@ -702,6 +742,9 @@ impl Default for ImageState {
             vrx,
             variants_failed: Vec::new(),
             variants_pinned: HashSet::new(),
+            forced: HashSet::new(),
+            defer_off: false,
+            force_rect: None,
             reqs: HashMap::new(),
             environment_reqs: HashMap::new(),
             environment: None,
@@ -735,6 +778,14 @@ pub struct ImageInfo {
 }
 
 impl ImageState {
+    /// `img.decode()` wants `n` loaded now, wherever it is.
+    pub fn force_load(&mut self, n: NodeId) {
+        self.forced.insert(n);
+        if self.reqs.get(&n).is_some_and(|r| r.status == Status::Deferred) {
+            self.script_changed(n);
+        }
+    }
+
     /// A script changed an image's source (`img.src = ...`).
     pub fn script_changed(&mut self, n: NodeId) {
         if !self.script_nodes.contains(&n) {
@@ -904,6 +955,12 @@ impl Engine {
             collect_rects(&page.layout.root, &want, &mut rects);
         }
         let view = Rect::new(page.page_scroll.0 - LAZY_MARGIN, page.page_scroll.1 - LAZY_MARGIN, vp.width + 2.0 * LAZY_MARGIN, vp.height + 2.0 * LAZY_MARGIN);
+        // Images far from the visible area wait for scrolling (see
+        // `docs/image-memory.md`).
+        let auto_defer = self.loader.defer_offscreen_images && !page.image_state.defer_off && !page.layout.root.children.is_empty();
+        let auto_margin = (vp.height * AUTO_MARGIN_VIEWPORTS).max(LAZY_MARGIN);
+        let auto_view = Rect::new(page.page_scroll.0, page.page_scroll.1, vp.width, vp.height);
+        let forced = std::mem::take(&mut page.image_state.forced);
         let mut changed = false;
         let mut to_fetch: Vec<Url> = Vec::new();
         // Elements waiting for each URL fetched now (their boxes give the
@@ -976,6 +1033,17 @@ impl Engine {
                     continue;
                 }
             }
+            else if auto_defer && !lazy && !preload && is_auto_deferrable(&page.doc, n) && page.doc.is_connected(n) && !forced.contains(&n)
+                && existing.is_none_or(|r| r.status == Status::Deferred) {
+                // No box: its place is not known, load it as before.
+                let near = page.layout.box_of(&page.doc, n).is_none()
+                    || page.layout.near_scrollports(&page.doc, n, auto_view, auto_margin)
+                    || page.image_state.force_rect.is_some_and(|f| page.rect_of(n).is_some_and(|r| !r.intersect(&f).is_empty()));
+                if !near {
+                    page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred, delays_load: false });
+                    continue;
+                }
+            }
             let delays_load = !preload && !lazy && !environment_update && existing.is_none_or(|request| request.url != key || request.delays_load);
             let mut request = Req { url: key, density, status: Status::Loading, delays_load };
             // Content Security Policy (img-src): a refused request fails.
@@ -1016,7 +1084,11 @@ impl Engine {
         // on boxes near the viewport.
         if self.loader.load_images {
             let mut bg: Vec<String> = Vec::new();
-            collect_backgrounds(&page.layout.root, &view, &page.background_images, &mut bg);
+            let everywhere = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
+            collect_backgrounds(&page.layout.root, if page.image_state.defer_off { &everywhere } else { &view }, &page.background_images, &mut bg);
+            if let Some(region) = page.image_state.force_rect {
+                collect_backgrounds(&page.layout.root, &region, &page.background_images, &mut bg);
+            }
             for key in bg {
                 if page.image_state.bg_pending.contains(&key) || to_fetch.iter().any(|x| x.to_string() == key) {
                     continue;
@@ -1097,6 +1169,21 @@ impl Engine {
 
     /// After scrolling: start lazy images (and background images) that came
     /// near the viewport.
+    /// Load the images a capture needs: all of them (`region` None), or
+    /// those in the document rectangle `region`, even when far from the
+    /// viewport. The loads run in the background (see
+    /// [`Page::images_in_flight`]).
+    pub fn load_images_for_capture(&self, page: &mut Page, region: Option<Rect>) {
+        match region {
+            None => page.image_state.defer_off = true,
+            Some(r) => page.image_state.force_rect = Some(r),
+        }
+        if self.sync_images(page) {
+            self.relayout_only(page);
+        }
+        self.schedule_image_variants(page);
+    }
+
     pub(crate) fn sync_lazy_images(&self, page: &mut Page) {
         let (lx, ly) = page.image_state.last_sync_scroll;
         let moved = (page.page_scroll.0 - lx).abs().max((page.page_scroll.1 - ly).abs());
@@ -1261,27 +1348,34 @@ impl Engine {
             scale: f32,
             blocked: bool,
             dist: f32,
+            /// A use whose distance from the viewport is not known from
+            /// its rectangle (fixed layers): the pixels are never dropped.
+            keep: bool,
         }
-        fn note(out: &mut HashMap<*const Image, Need>, view: (f32, f32), image: &Arc<Image>, scale: f32, blocked: bool, y0: f32, y1: f32) {
+        fn note(out: &mut HashMap<*const Image, Need>, view: (f32, f32), image: &Arc<Image>, scale: f32, blocked: bool, keep: bool, y0: f32, y1: f32) {
             let dist = (view.0 - y1).max(y0 - view.1).max(0.0);
-            let e = out.entry(Arc::as_ptr(image)).or_insert(Need { scale: 0.0, blocked: false, dist: f32::MAX });
+            let e = out.entry(Arc::as_ptr(image)).or_insert(Need { scale: 0.0, blocked: false, dist: f32::MAX, keep: false });
             e.scale = e.scale.max(scale);
             e.blocked |= blocked;
+            e.keep |= keep;
             e.dist = e.dist.min(dist);
         }
         fn scan(items: &[D], dpr: f32, nested: bool, view: (f32, f32), out: &mut HashMap<*const Image, Need>) {
             // For each open transform: does it scale?
             let mut open: Vec<bool> = Vec::new();
             let mut scaling = 0usize;
+            let mut fixed = 0usize;
             for it in items {
                 match it {
+                    D::PushFixed => fixed += 1,
+                    D::PopFixed => fixed = fixed.saturating_sub(1),
                     D::Image { image, rect, src, pixelated, .. } => {
                         let s = if src.w > 0.0 && src.h > 0.0 { (rect.w * dpr / src.w).max(rect.h * dpr / src.h) } else { f32::MAX };
-                        note(out, view, image, s, nested || *pixelated || scaling > 0, rect.y, rect.bottom());
+                        note(out, view, image, s, nested || *pixelated || scaling > 0, fixed > 0, rect.y, rect.bottom());
                     }
                     D::ImageTiled { image, tile, area, pixelated, .. } => {
                         let s = (tile.0 * dpr / image.width as f32).max(tile.1 * dpr / image.height as f32);
-                        note(out, view, image, s, nested || *pixelated || scaling > 0, area.y, area.bottom());
+                        note(out, view, image, s, nested || *pixelated || scaling > 0, fixed > 0, area.y, area.bottom());
                     }
                     D::PushTransform(m) => {
                         // Only moves and turns keep the scale known.
@@ -1309,6 +1403,11 @@ impl Engine {
         page.image_state.variants_failed.retain(|w| w.strong_count() > 0);
         let mut seen: HashSet<*const Image> = HashSet::new();
         let mut jobs: Vec<(f32, Arc<Image>, u32, u32)> = Vec::new();
+        // Far from the viewport an image keeps only a small placeholder of
+        // its pixels, and gets them back when it is near again.
+        let drop_pixels = image_drop_enabled() && self.loader.defer_offscreen_images && !page.image_state.defer_off && page.image_state.force_rect.is_none();
+        let near_dist = (page.viewport.height * AUTO_MARGIN_VIEWPORTS).max(LAZY_MARGIN);
+        let far_dist = (page.viewport.height * DROP_PIXELS_VIEWPORTS).max(near_dist + 1000.0);
         for img in page.images.values().chain(page.background_images.values()) {
             let p = Arc::as_ptr(img);
             if !seen.insert(p) || img.source.is_none() || pinned.contains(&p) || page.image_state.variants_pending.contains(&(p as usize)) {
@@ -1317,6 +1416,21 @@ impl Engine {
             let Some(need) = needs.get(&p) else { continue };
             if page.image_state.variants_failed.iter().any(|w| std::ptr::eq(w.as_ptr(), p)) {
                 continue;
+            }
+            if drop_pixels && !need.blocked && !need.keep {
+                let stub = img.is_variant() && img.width.max(img.height) <= DROPPED_SIDE;
+                if stub && need.dist > near_dist {
+                    // Dropped images stay so until they are near again.
+                    continue;
+                }
+                if !stub && need.dist > far_dist && img.anim.is_none() {
+                    let src = img.source.as_ref().expect("checked above");
+                    let long = src.full_width.max(src.full_height).max(1) as f32;
+                    let k = DROPPED_SIDE as f32 / long;
+                    let (tw, th) = (((src.full_width as f32 * k).round() as u32).max(1), ((src.full_height as f32 * k).round() as u32).max(1));
+                    jobs.push((1.0e9 + need.dist, img.clone(), tw, th));
+                    continue;
+                }
             }
             if need.blocked || !(need.scale > 0.0 && need.scale < 1e6) {
                 // A use whose size is not known (scaled, pixelated, in an
