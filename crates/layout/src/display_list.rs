@@ -358,7 +358,41 @@ pub struct StickyPatch {
     pub port: Option<Rect>,
 }
 
+/// Geometry needed by an independently composited descendant of a single
+/// viewport sticky box. Resolve lengths in the owner's CSS environment.
+/// A receiver needs neither the display list nor the CSS math table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StickyAnchor {
+    pub border: Rect,
+    pub margin: Rect,
+    pub container: Rect,
+    pub viewport: (f32, f32),
+    pub inset: [Option<f32>; 4],
+}
+
+impl StickyAnchor {
+    pub fn offset(&self, scroll: (f32, f32)) -> (f32, f32) {
+        use rabbithole_style::{Edges, Length};
+        let [top, right, bottom, left] = self.inset.map(|v| v.map_or(Length::Auto, Length::Px));
+        let port = Rect::new(scroll.0, scroll.1, self.viewport.0, self.viewport.1);
+        crate::tree::sticky_offset_for(&Edges { top, right, bottom, left }, self.border, self.margin, port, self.container)
+    }
+}
+
 impl StickyPatch {
+    /// Inner scroll containers are positioned by their own document.
+    pub fn viewport_anchor(&self, viewport: (f32, f32)) -> Option<StickyAnchor> {
+        // Negative CSS margins can invert the margin box. Keep those
+        // placements on the normal layout path.
+        if self.port.is_some() || self.margin_rect.w < 0. || self.margin_rect.h < 0. { return None; }
+        let (w, h) = viewport;
+        Some(StickyAnchor {
+            border: self.border_rect, margin: self.margin_rect, container: self.cb, viewport,
+            inset: [self.inset.top.resolve(h), self.inset.right.resolve(w),
+                self.inset.bottom.resolve(h), self.inset.left.resolve(w)],
+        })
+    }
+
     /// Displacement for a scrollport (document coordinates).
     pub fn offset(&self, port: Rect) -> (f32, f32) {
         crate::tree::sticky_offset_for(&self.inset, self.border_rect, self.margin_rect, port, self.cb)
@@ -428,9 +462,15 @@ pub struct HitList {
     /// Entries of inline `<svg>` roots (ascending) with their content
     /// boxes: their graphics elements are hit inside.
     svg_roots: Vec<(usize, Rect)>,
+    /// Scope and paint box only. Never considered by hit testing.
+    passive_frames: Vec<HitEntry>,
 }
 
 impl HitList {
+    pub fn passive_frame(&self, node: NodeId) -> Option<&HitEntry> {
+        self.passive_frames.iter().rev().find(|e| e.node == node)
+    }
+
     fn sticky_total(&self, ancestor: Option<u32>) -> (f32, f32) {
         match ancestor.map(|i| self.scopes[i as usize].scope) {
             Some(HitScope::Sticky { total, .. }) => total,
@@ -1943,10 +1983,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let start = self.list.items.len();
         let (hits, scopes, scope) = (self.hits.entries.len(), self.hits.scopes.len(), self.scope);
         let (summaries, svgs) = (self.hits.details_summaries.len(), self.hits.svg_roots.len());
+        let passive = self.hits.passive_frames.len();
         self.paint_phase(b, Phase::Content);
         self.hits.entries.truncate(hits);
         self.hits.details_summaries.truncate(summaries);
         self.hits.svg_roots.truncate(svgs);
+        self.hits.passive_frames.truncate(passive);
         self.hits.scopes.truncate(scopes);
         self.scope = scope;
         self.list
@@ -2531,6 +2573,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn paint_image_box(&mut self, b: &LayoutBox) {
         if b.style.visibility == Visibility::Hidden || !self.visible(&b.content_rect) || b.content_rect.is_empty() {
             return;
+        }
+        if b.style.pointer_events == PointerEvents::None && b.image.as_ref().is_some_and(|i| i.frame_raster) {
+            if let Some(node) = b.node {
+                self.hits.passive_frames.push(HitEntry { rect: b.content_rect, node, scope: self.scope });
+            }
         }
         let tag = b.node.and_then(|n| self.ctx.doc.element(n)).map(|e| e.tag.as_str()).unwrap_or("");
         let is_media = matches!(tag, "video" | "audio");

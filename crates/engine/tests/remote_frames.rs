@@ -1,6 +1,6 @@
 //! Runtime opt-in only. A fake network broker records every actual request.
 //! No external site, process launcher or platform-specific sandbox needed.
-use rabbithole_engine::{remote_frame_color, Engine, Page, RemoteFrame, RemoteMessage, Viewport, REMOTE_FRAME_REDIRECT};
+use rabbithole_engine::{remote_frame_color, Engine, Page, RemoteAnchor, RemoteFrame, RemoteMessage, Viewport, REMOTE_FRAME_REDIRECT};
 use rabbithole_engine::gfx::Canvas;
 use rabbithole_engine::net::{
     BrokeredResponse, BrokeredSocket, Destination, FetchError, NetworkBroker, RedirectCheck,
@@ -108,6 +108,73 @@ fn remote_frames_paint_only_the_marker_and_respect_foreground_and_clipping() {
 }
 
 #[test]
+fn fixed_remote_frames_keep_the_same_descriptor_and_marker_during_scroll() {
+    let (mut owner, _) = isolated(OWNER);
+    let mut page = owner.load_html(r#"
+        <style>
+          * { margin:0; border:0 }
+          footer { position:fixed; bottom:0; left:12px; height:60px; width:120px; overflow:hidden }
+          iframe { display:block; width:160px; height:80px }
+        </style>
+        <main style="height:5000px"></main>
+        <footer><iframe src="https://child.test/foot"></iframe></footer>"#, url(OWNER), VIEW);
+    let original = first(&owner, &mut page);
+    let marker = remote_frame_color(original.id);
+    for scroll in [0., 0.125, 221.8, 3200.125, 24., 0.] {
+        owner.set_page_scroll(&mut page, 0., scroll);
+        owner.flush_display_list(&mut page);
+        let frame = page.remote_frames().remove(0);
+        assert!(frame.interactive);
+        assert_eq!(frame.anchor, RemoteAnchor::Viewport);
+        assert_eq!((frame.id, frame.navigation), (original.id, original.navigation));
+        assert_eq!((frame.rect, frame.clip), (original.rect, original.clip));
+        assert_eq!((frame.clip.x, frame.clip.y, frame.clip.w, frame.clip.h), (12., 200., 120., 60.));
+        let mut canvas = Canvas::new(420, 260);
+        owner.render(&page, &mut canvas, 0., scroll);
+        assert_eq!(canvas.data[230 * 420 + 80], marker);
+        assert_ne!(canvas.data[230 * 420 + 140], marker);
+    }
+    check(&owner, &mut page, "document.querySelector('footer').style.position='static';true");
+    owner.flush_display_list(&mut page);
+    let moved = page.remote_frames().remove(0);
+    assert_eq!(moved.anchor, RemoteAnchor::Document);
+    assert_eq!((moved.id, moved.navigation), (original.id, original.navigation));
+}
+
+#[test]
+fn fixed_placement_is_relative_to_the_owning_viewport() {
+    let (mut owner, _) = isolated(OWNER);
+    let mut page = owner.load_html(r#"
+        <style>
+          * { margin:0; border:0 }
+          iframe { display:block; width:130px; height:80px }
+          .fixed { position:fixed; left:150px; top:10px }
+        </style>
+        <iframe srcdoc="<body style='height:700px;margin:0'><iframe style='position:fixed;left:1px;top:3px;width:50px;height:30px;border:0' src='https://child.test/inner'></iframe>"></iframe>
+        <iframe class="fixed" srcdoc="<body style='height:700px;margin:0'><iframe style='width:90px;height:80px;border:0' src='https://child.test/outer'></iframe>"></iframe>
+        <iframe style="position:fixed;bottom:0;pointer-events:none" src="https://child.test/passive"></iframe>
+        <main style="height:5000px"></main>"#, url(OWNER), VIEW);
+    wait(&owner, &mut page, |p| p.remote_frames().len() == 3);
+    // The local viewports themselves can scroll. A fixed child stays in
+    // its local viewport. A normal child moves inside the fixed host.
+    assert!(owner.scroll_at(&mut page, 100., 54., 0., 30.));
+    assert!(owner.scroll_at(&mut page, 260., 54., 0., 20.));
+    for scroll in [0., 118.125, 3200.8] {
+        owner.set_page_scroll(&mut page, 0., scroll);
+        owner.flush_display_list(&mut page);
+        let frames = page.remote_frames();
+        let get = |path| frames.iter().find(|f| f.request.url.path == path).unwrap();
+        assert_eq!(get("/inner").anchor, RemoteAnchor::Document);
+        assert_eq!(get("/outer").anchor, RemoteAnchor::Viewport);
+        assert_eq!((get("/inner").rect.y, get("/inner").clip.h), (3., 30.));
+        assert_eq!((get("/outer").rect.y, get("/outer").clip.y, get("/outer").clip.h), (-10., 10., 60.));
+        let passive = get("/passive");
+        assert!(passive.anchor == RemoteAnchor::Viewport && !passive.interactive);
+        assert_eq!(passive.rect.y, 180.);
+    }
+}
+
+#[test]
 fn remote_frames_track_sticky_ancestors_and_their_clips_when_scrolling() {
     let (mut owner, _) = isolated(OWNER);
     let mut page = owner.load_html(r#"
@@ -123,13 +190,21 @@ fn remote_frames_track_sticky_ancestors_and_their_clips_when_scrolling() {
         <div style="height:1200px"></div>"#, url(OWNER), VIEW);
     let original = first(&owner, &mut page);
     let marker = remote_frame_color(original.id);
+    let layer = page.remote_frame_layers().remove(0);
+    assert!(matches!(layer.anchor, RemoteAnchor::Sticky(_)));
     for (scroll, y) in [(0., 46.), (118., 8.), (325., 8.), (12., 34.)] {
         owner.set_page_scroll(&mut page, 0., scroll);
         owner.flush_display_list(&mut page);
         let frame = page.remote_frames().remove(0);
         assert_eq!((frame.id, frame.navigation), (original.id, original.navigation));
+        assert_eq!(frame.anchor, RemoteAnchor::Document);
         assert_eq!(frame.rect.y - scroll, y);
         assert_eq!((frame.clip.y - scroll, frame.clip.w, frame.clip.h), (y, 120., 60.));
+        let current = page.remote_frame_layers().remove(0);
+        assert_eq!((layer.rect, layer.clip, layer.anchor), (current.rect, current.clip, current.anchor));
+        let (x, y_offset) = layer.anchor.offset((0., scroll));
+        assert_eq!(layer.rect.translate(x, y_offset), frame.rect);
+        assert_eq!(layer.clip.translate(x, y_offset), frame.clip);
         assert!(frame.interactive);
         let mut canvas = Canvas::new(420, 260);
         owner.render(&page, &mut canvas, 0., scroll);
@@ -138,6 +213,78 @@ fn remote_frames_track_sticky_ancestors_and_their_clips_when_scrolling() {
         assert_ne!(canvas.data[at + 140], marker);
         assert_ne!(canvas.data[at + 50 * 420 + 90], marker);
     }
+}
+
+#[test]
+fn passive_sticky_frame_follows_its_clip_without_becoming_a_target() {
+    let (mut owner, _) = isolated(OWNER);
+    let mut page = owner.load_html(r#"
+        <style>
+          * { margin:0; border:0 }
+          header { position:sticky; top:8px; height:90px }
+          iframe { display:block; width:160px; height:80px; pointer-events:none }
+        </style>
+        <div style="height:46px"></div>
+        <header><div style="width:120px;height:60px;overflow:hidden">
+          <iframe src="https://child.test/passive"></iframe>
+        </div></header>
+        <div style="height:1200px"></div>"#, url(OWNER), VIEW);
+    let original = first(&owner, &mut page);
+    let marker = remote_frame_color(original.id);
+    let mut previous = None;
+    for (scroll, y) in [(0., 46.), (118., 8.), (325., 8.), (12., 34.)] {
+        owner.set_page_scroll(&mut page, 0., scroll);
+        owner.flush_display_list(&mut page);
+        let next = page.remote_frame_layers().remove(0);
+        assert!(matches!(next.anchor, RemoteAnchor::Sticky(_)) && !next.interactive);
+        let geometry = (next.anchor, next.rect, next.clip);
+        if let Some(known) = previous { assert_eq!(geometry, known); }
+        previous = Some(geometry);
+        assert_eq!((next.clip.w, next.clip.h), (120., 60.));
+        assert_eq!(next.rect.y + next.anchor.offset((0., scroll)).1 - scroll, y);
+        let mut canvas = Canvas::new(420, 260);
+        owner.render(&page, &mut canvas, 0., scroll);
+        assert_eq!(canvas.data[(y as usize + 20) * 420 + 90], marker);
+        assert_ne!(canvas.data[(y as usize + 20) * 420 + 140], marker);
+    }
+    check(&owner, &mut page, "document.querySelector('iframe').style.pointerEvents='auto';true");
+    owner.flush_display_list(&mut page);
+    let enabled = page.remote_frame_layers().remove(0);
+    assert!(enabled.interactive && matches!(enabled.anchor, RemoteAnchor::Sticky(_)));
+    assert_eq!((enabled.id, enabled.navigation), (original.id, original.navigation));
+}
+
+#[test]
+fn sticky_remote_layer_inherits_the_host_motion_until_the_container_ends() {
+    let (mut owner, _) = isolated(OWNER);
+    let mut page = owner.load_html(r#"
+        <style>
+          * { margin:0; border:0 }
+          section { height:400px }
+          header { position:sticky; top:10%; height:80px }
+        </style>
+        <section>
+          <div style="height:46px"></div>
+          <header><iframe style="width:160px;height:80px" srcdoc="<body style='margin:0'><iframe style='display:block;width:120px;height:70px;border:0' src='https://child.test/nested'></iframe>"></iframe></header>
+        </section>
+        <div style="height:1500px"></div>"#, url(OWNER), VIEW);
+    let original = first(&owner, &mut page);
+    let layer = page.remote_frame_layers().remove(0);
+    assert!(matches!(layer.anchor, RemoteAnchor::Sticky(_)));
+    for (scroll, y) in [(0., 46.), (19.5, 26.5), (102.5, 26.), (295., 25.), (560., -240.), (0., 46.)] {
+        owner.set_page_scroll(&mut page, 0., scroll);
+        owner.flush_display_list(&mut page);
+        let current = page.remote_frame_layers().remove(0);
+        assert_eq!((layer.rect, layer.clip, layer.anchor), (current.rect, current.clip, current.anchor));
+        let (dx, dy) = layer.anchor.offset((0., scroll));
+        assert!((layer.rect.y + dy - scroll - y).abs() < 0.001, "at {scroll} got {}", layer.rect.y + dy - scroll);
+        assert_eq!(layer.clip.translate(dx, dy), page.remote_frames().remove(0).clip);
+    }
+    check(&owner, &mut page, "document.querySelector('header').style.position='static';true");
+    owner.flush_display_list(&mut page);
+    let moved = page.remote_frame_layers().remove(0);
+    assert_eq!(moved.anchor, RemoteAnchor::Document);
+    assert_eq!((moved.id, moved.navigation), (original.id, original.navigation));
 }
 
 #[test]

@@ -26,7 +26,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
 mod remote;
-pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteFrame, RemoteMessage, REMOTE_FRAME_REDIRECT};
+pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteFrame, RemoteMessage, REMOTE_FRAME_REDIRECT};
 pub(crate) use remote::{embedding_headers, FrameIsolation, InheritedPolicy};
 
 /// Most frames one document hosts, and deepest nesting.

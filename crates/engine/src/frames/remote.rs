@@ -105,8 +105,28 @@ fn placeholder(id: u64, natural: (f32, f32)) -> Arc<Image> {
     Arc::new(image)
 }
 
-/// One live remote browsing context. Both rectangles are expressed in
-/// CSS pixels in the root document's coordinate system, before page scroll.
+/// A remote box moves with its document, its fixed viewport, or a single
+/// viewport sticky layer. The same translation always applies to its clip.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RemoteAnchor {
+    #[default]
+    Document,
+    Viewport,
+    Sticky(rabbithole_layout::display_list::StickyAnchor),
+}
+
+impl RemoteAnchor {
+    pub fn offset(self, scroll: (f32, f32)) -> (f32, f32) {
+        match self {
+            Self::Document => (0., 0.),
+            Self::Viewport => scroll,
+            Self::Sticky(anchor) => anchor.offset(scroll),
+        }
+    }
+}
+
+/// One live remote browsing context. Both rectangles use CSS pixels in
+/// the same coordinate system as the owner's layer.
 #[derive(Clone, Debug)]
 pub struct RemoteFrame {
     pub id: u64,
@@ -116,6 +136,7 @@ pub struct RemoteFrame {
     /// Only update an existing browser context with the same id and serial.
     /// Never navigate, including when a renderer has since been torn down.
     pub placement_only: bool,
+    pub anchor: RemoteAnchor,
     pub rect: Rect,
     pub clip: Rect,
     pub interactive: bool,
@@ -437,8 +458,18 @@ impl Page {
     /// Include non-visible contexts. They still own a load event, a
     /// WindowProxy and their own script lifecycle.
     pub fn remote_frames(&self) -> Vec<RemoteFrame> {
+        self.collect_root_frames(false)
+    }
+
+    /// Keep a simple sticky layer's translation out of the descriptor.
+    /// The browser can then follow the layer between owner repaints.
+    pub fn remote_frame_layers(&self) -> Vec<RemoteFrame> {
+        self.collect_root_frames(true)
+    }
+
+    fn collect_root_frames(&self, compositor: bool) -> Vec<RemoteFrame> {
         let mut frames = Vec::new();
-        self.collect_remote_frames(&mut frames, (0.0, 0.0), None, true);
+        self.collect_remote_frames(&mut frames, (0.0, 0.0), None, true, compositor);
         frames
     }
 
@@ -472,16 +503,21 @@ impl Page {
         false
     }
 
-    fn collect_remote_frames(&self, out: &mut Vec<RemoteFrame>, offset: (f32, f32), inherited: Option<Rect>, interactive: bool) {
+    fn collect_remote_frames(&self, out: &mut Vec<RemoteFrame>, origin: (f32, f32), inherited: Option<(Rect, RemoteAnchor)>, interactive: bool, compositor: bool) {
         for frame in &self.frames.children {
             if !self.doc.is_connected(frame.node) { continue; }
             if frame.remote.is_none() && frame.page.as_ref().is_none_or(|p| p.frames.children.is_empty()) {
                 continue;
             }
-            let (rect, clip, accepts_input) = self.remote_box(frame).unwrap_or_default();
+            let (rect, clip, accepts_input, anchor) = self.remote_box(frame, compositor).unwrap_or_default();
+            // A fixed box in a local child ignores just that child's scroll.
+            // Its host still determines how it moves with the root document.
+            let offset = if inherited.is_some() && anchor != RemoteAnchor::Viewport {
+                (origin.0 - self.page_scroll.0, origin.1 - self.page_scroll.1)
+            } else { origin };
             let rect = rect.translate(offset.0, offset.1);
             let clip = clip.translate(offset.0, offset.1);
-            let clip = inherited.map_or(clip, |outer| outer.intersect(&clip));
+            let (clip, anchor) = inherited.map_or((clip, anchor), |(outer, anchor)| (outer.intersect(&clip), anchor));
             let interactive = interactive && accepts_input && !clip.is_empty();
             if let Some(remote) = &frame.remote {
                 if frame.pending.is_some() || frame.stale { continue; }
@@ -489,38 +525,42 @@ impl Page {
                     id: frame.id, navigation: remote.serial, request: Arc::clone(&remote.request),
                     placement_only: remote.placement_only,
                     frame_policy: remote.frame_policy.clone(),
-                    rect, clip, interactive, ancestors: ancestor_origins_of(self),
+                    rect, clip, anchor, interactive, ancestors: ancestor_origins_of(self),
                     scripts_disabled: remote.scripts_disabled, forms_disabled: remote.forms_disabled, origin_sandboxed: remote.origin_sandboxed,
                 });
             } else if let Some(local) = &frame.page {
-                let origin = (rect.x - local.page_scroll.0, rect.y - local.page_scroll.1);
-                local.collect_remote_frames(out, origin, Some(clip), interactive);
+                // Only the renderer root's scroll is controlled by the
+                // compositor. Inner scroll offsets stay in the document.
+                local.collect_remote_frames(out, (rect.x, rect.y), Some((clip, anchor)), interactive, false);
             }
         }
     }
 
     // Follow the same clips and inverse transforms as normal hit testing.
     // The browser currently composites rectangular, unscaled layers only.
-    fn remote_box(&self, frame: &ChildFrame) -> Option<(Rect, Rect, bool)> {
+    fn remote_box(&self, frame: &ChildFrame, mut compositor: bool) -> Option<(Rect, Rect, bool, RemoteAnchor)> {
         use rabbithole_layout::HitScope;
         let mut rect = self.frame_content_rect(frame.node)?;
         if frame.script_only || self.frame_hidden || rect.is_empty() {
-            return Some((rect, Rect::default(), false));
+            return Some((rect, Rect::default(), false, RemoteAnchor::Document));
         }
         let hits = &self.display_list.hits;
         let mut node = Some(frame.node);
         while let Some(n) = node {
             if self.styles.get(n).is_some_and(|s| s.opacity < 1.0) {
-                return Some((rect, Rect::default(), false));
+                return Some((rect, Rect::default(), false, RemoteAnchor::Document));
             }
             node = self.doc.flat_parent(n);
         }
-        let Some(entry) = hits.entries.iter().rev().find(|e| e.node == frame.node) else {
-            // A visible pointer-events:none frame still paints. Actual
-            // display-list clips are baked into the marker raster.
+        let hit = hits.entries.iter().rev().find(|e| e.node == frame.node);
+        let interactive = hit.is_some() && !self.doc.is_inert(frame.node);
+        let Some(entry) = hit.or_else(|| hits.passive_frame(frame.node)) else {
+            // Before the marker has been painted there may be no recorded
+            // scope yet. Never grant input based on geometry alone.
             let visible = self.styles.get(frame.node).is_some_and(|s| s.visibility == rabbithole_style::Visibility::Visible);
-            let rect = self.client_fragment_rect(frame.node, rect);
-            return Some((rect, if visible { rect } else { Rect::default() }, false));
+            let (rect, fixed) = self.client_fragment_placement(frame.node, rect);
+            let anchor = if fixed { RemoteAnchor::Viewport } else { RemoteAnchor::Document };
+            return Some((rect, if visible { rect } else { Rect::default() }, false, anchor));
         };
         let mut clip = rect.intersect(&entry.rect);
         let mut scope = entry.scope;
@@ -531,7 +571,19 @@ impl Page {
                 // Walk from the iframe outwards. Each sticky ancestor
                 // contributes its own translation, in clip order. The
                 // accumulated total would count outer scopes twice.
-                HitScope::Sticky { delta: (x, y), .. } => {
+                HitScope::Sticky { ancestor, delta: (x, y), .. } => {
+                    // A clip above this sticky would move independently.
+                    // Nested stickies need their parent's local viewport.
+                    // Leave both cases to the normal hit-scope walk.
+                    if compositor && ancestor.is_none() && item.parent.is_none() {
+                        let vp = (self.viewport.width, self.viewport.height);
+                        if let Some(anchor) = self.display_list.sticky.iter()
+                            .find(|p| p.scope == index).and_then(|p| p.viewport_anchor(vp))
+                        {
+                            return Some((rect, clip, interactive, RemoteAnchor::Sticky(anchor)));
+                        }
+                    }
+                    compositor = false;
                     rect = rect.translate(x, y);
                     clip = clip.translate(x, y);
                 }
@@ -539,16 +591,12 @@ impl Page {
                     rect = rect.translate(-x, -y);
                     clip = clip.translate(-x, -y);
                 }
-                HitScope::Transform(_) | HitScope::Shape(_) => return Some((rect, Rect::default(), false)),
-                HitScope::Fixed => {
-                    rect = rect.translate(self.page_scroll.0, self.page_scroll.1);
-                    clip = clip.translate(self.page_scroll.0, self.page_scroll.1);
-                    break;
-                }
+                HitScope::Transform(_) | HitScope::Shape(_) => return Some((rect, Rect::default(), false, RemoteAnchor::Document)),
+                HitScope::Fixed => return Some((rect, clip, interactive, RemoteAnchor::Viewport)),
             }
             scope = item.parent;
         }
-        Some((rect, clip, !self.doc.is_inert(frame.node)))
+        Some((rect, clip, interactive, RemoteAnchor::Document))
     }
 
     fn remote_owner(&self, id: u64) -> Option<(u64, &RemoteNavigation)> {
