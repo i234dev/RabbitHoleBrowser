@@ -726,6 +726,14 @@ mod tests {
         let Ok(file) = std::env::var("RH_IPC_TEST_FILE") else { return };
         let _channel = channel_from_inherited_fd().expect("renderer pipe and sandbox");
         assert!(check_parser_sandbox().is_err(), "regular renderer accepted as a syntax checker");
+        // Exercise the operating system source after verifying this process's
+        // LPAC and job. Boolean assertions never print either sample.
+        let mut first = [0u8; 32];
+        let mut second = [0u8; 32];
+        rabbithole_sandbox::random_bytes(&mut first).expect("renderer random source");
+        rabbithole_sandbox::random_bytes(&mut second).expect("second renderer random read");
+        assert!(first != [0; 32] && second != [0; 32], "empty random sample");
+        assert!(first != second, "repeated random sample");
         let addr = std::env::var("RH_IPC_TEST_ADDR").unwrap().parse().unwrap();
         let cmd = std::env::var("RH_IPC_TEST_CMD").unwrap();
         assert_eq!(File::open(file).unwrap_err().kind(), io::ErrorKind::PermissionDenied);

@@ -17,6 +17,61 @@ fn sites(template: &str, port: u16) -> String {
         .replace("$C", &format!("http://next.localhost:{port}"))
 }
 
+// Only fixed status codes leave either realm. Never include generated
+// bytes or UUIDs in the session driver, postMessage payloads or diagnostics.
+const RANDOM_PROBE: &str = r#"<!doctype html><script>
+window.randomStatus = (function() {
+    function checkView(View, offset, count) {
+        var a = new Uint8Array(64), b = new Uint8Array(64);
+        a.fill(165);
+        b.fill(165);
+        var first = new View(a.buffer, offset, count);
+        var second = new View(b.buffer, offset, count);
+        if (first.byteOffset !== offset || first.byteLength !== 32) return 'view';
+        if (crypto.getRandomValues(first) !== first || crypto.getRandomValues(second) !== second) return 'identity';
+        for (var i = 0; i < a.length; i++) {
+            if (i >= offset && i < offset + 32) continue;
+            if (a[i] !== 165 || b[i] !== 165) return 'bounds';
+        }
+        // Check both halves so filling only the element count in bytes
+        // cannot pass for a Uint32Array. Individual bytes may coincide.
+        for (var start = offset; start < offset + 32; start += 16) {
+            var changedA = false, changedB = false, different = false;
+            for (var j = start; j < start + 16; j++) {
+                if (a[j] !== 165) changedA = true;
+                if (b[j] !== 165) changedB = true;
+                if (a[j] !== b[j]) different = true;
+            }
+            if (!changedA || !changedB) return 'unchanged';
+            if (!different) return 'repeated';
+        }
+        return 'ok';
+    }
+    try {
+        if (!window.crypto || typeof crypto.getRandomValues !== 'function' ||
+            typeof crypto.randomUUID !== 'function') return 'api';
+        var bytes = checkView(Uint8Array, 9, 32);
+        if (bytes !== 'ok') return 'bytes-' + bytes;
+        var words = checkView(Uint32Array, 12, 8);
+        if (words !== 'ok') return 'words-' + words;
+        var a = crypto.randomUUID(), b = crypto.randomUUID();
+        var v4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+        if (typeof a !== 'string' || typeof b !== 'string' || !v4.test(a) || !v4.test(b)) return 'uuid-format';
+        return a !== b ? 'ok' : 'uuid-repeated';
+    } catch (_) {
+        return 'exception';
+    }
+})();
+</script>"#;
+
+const RANDOM_OWNER: &str = r#"<script>
+window.childStatus = 'pending';
+window.addEventListener('message', function(e) {
+    var peer = document.getElementById('peer');
+    if (peer && e.origin === '$B' && e.source === peer.contentWindow) window.childStatus = e.data;
+});
+</script><body><iframe id="peer" src="$B/random-peer"></iframe>"#;
+
 const OWNER: &str = r#"<!doctype html><title>owner</title>
 <style>iframe{display:block;width:300px;height:90px;border:0}</style>
 <script>
@@ -268,6 +323,8 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let mut headers = "";
     let mut content_type = "Content-Type: text/html\r\n";
     let body = match path {
+        "/random-owner" => format!("{RANDOM_PROBE}{RANDOM_OWNER}"),
+        "/random-peer" => format!("{RANDOM_PROBE}<body>peer<script>parent.postMessage(window.randomStatus, '$A');</script>"),
         "/bench-start" => {
             status = "302 Found";
             headers = "Location: $A/bench-owner\r\n";
@@ -649,6 +706,29 @@ expect-url $A/load-owner"#;
 }
 
 #[test]
+fn desktop_protected_renderers_provide_web_crypto_randomness() {
+    let script = r#"open $A/random-owner
+wait-load 20
+expect-eval window.randomStatus ok
+wait-eval window.childStatus!=='pending' true
+expect-eval window.childStatus ok
+expect-frames 1
+expect-tabs 1
+tabs"#;
+    let (report, port, requests) = loopback_session(script, 12, |_| {});
+    let owner = report.lines().find(|line| line.starts_with("  tab ")).expect("owner process");
+    let peer = report.lines().find(|line| line.starts_with("  isolated-frame ")).expect("isolated process");
+    assert!(owner.contains(" site=http://127.0.0.1 "), "{report}");
+    assert!(peer.contains(" site=http://localhost "), "{report}");
+    assert_ne!(sandboxed_pid(owner, &report), sandboxed_pid(peer, &report), "{report}");
+    for (path, host) in [("/random-owner", "127.0.0.1"), ("/random-peer", "localhost")] {
+        let hits: Vec<_> = requests.iter().filter(|r| r.path == path).collect();
+        assert_eq!(hits.len(), 1, "{path}");
+        assert_eq!(hits[0].host, format!("{host}:{port}"));
+    }
+}
+
+#[test]
 fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
     let (report, port, requests) = loopback_session(SCRIPT, 12, |_| {});
     let frames = report.lines().filter(|l| l.starts_with("  isolated-frame ")).collect::<Vec<_>>();
@@ -942,7 +1022,7 @@ expect-eval document.title verify
 expect-eval localStorage.getItem('video-slot') top
 expect-eval document.cookie script_slot=top"#;
 
-fn assert_video_sandbox(line: &str, report: &str) -> u32 {
+fn sandboxed_pid(line: &str, report: &str) -> u32 {
     let layers = line.split_once(" sandbox=").unwrap().1.split(" rss=").next().unwrap();
     #[cfg(windows)]
     assert_eq!(layers, "restricted token+LPAC+job+Win32k lockdown", "{report}");
@@ -998,9 +1078,9 @@ fn check_isolated_video(first: (&str, usize), second: (&str, usize), avc_lab: bo
     assert_eq!(top.len(), 4, "{report}");
     for (i, site) in ["localhost", "next.localhost"].iter().enumerate() {
         assert!(embedded[i].contains(&format!(" site=http://{site} ")), "{report}");
-        let child = assert_video_sandbox(embedded[i], &report);
-        let first_top = assert_video_sandbox(top[2 * i], &report);
-        let second_top = assert_video_sandbox(top[2 * i + 1], &report);
+        let child = sandboxed_pid(embedded[i], &report);
+        let first_top = sandboxed_pid(top[2 * i], &report);
+        let second_top = sandboxed_pid(top[2 * i + 1], &report);
         assert_ne!(first_top, second_top, "{report}");
         assert!(child != first_top && child != second_top, "{report}");
     }
