@@ -672,8 +672,9 @@ appear in native code. These changes do not implement randomized constant
 blinding or protect against arbitrary native code within the renderer.
 
 `RABBITHOLE_JIT=off` controls JavaScript. The x86-64 WebAssembly compiler
-checks `RH_WASM_JIT=0` independently. The Windows launcher forwards the
-JavaScript switch and threshold and omits the WebAssembly variable.
+checks `RH_WASM_JIT=0` independently. The Windows launcher passes the
+normalized JavaScript switch, threshold, WebAssembly switch and GC stress
+mode to its renderers. Only the parsed values cross the process boundary.
 
 ## Sandbox per platform
 
