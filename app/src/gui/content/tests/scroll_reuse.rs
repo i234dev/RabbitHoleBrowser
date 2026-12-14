@@ -133,12 +133,30 @@ fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
         if quiet_inside && inside && n > 0 && (target - y).abs() < 200.0 {
             assert_eq!(painted, 0, "{kind}: scroll {y} -> {target} inside the overscan painted {painted} times");
         }
-        // A fresh paint: jump far away first, so nothing is reused.
+        // A fresh paint: jump far away first, so nothing is reused. Both
+        // jumps require a paint. Await each position before sending another
+        // scroll, otherwise a busy worker can coalesce the two requests.
         let away = if target > doc_h / 2.0 { 0.0 } else { doc_h - VIEW.1 as f32 };
-        reference.send(ToContent::Scroll { x: 0.0, y: away });
-        settle(&rrx, tab + 1000, Duration::from_millis(400), Duration::from_millis(200));
-        reference.send(ToContent::Scroll { x: 0.0, y: target });
-        let fresh = settle(&rrx, tab + 1000, Duration::from_millis(400), Duration::from_millis(200)).expect("reference frame at the target");
+        let reference_at = |leg: &str, position: f32| {
+            let mut last = None;
+            reference.send(ToContent::Scroll { x: 0.0, y: position });
+            let reply = wait_for(&rrx, reference.tab_id, Duration::from_secs(30), |msg| match msg {
+                FromContent::Frame(f) => {
+                    last = Some((f.seq, f.scroll));
+                    f.scroll == (0.0, position)
+                }
+                FromContent::Crashed(reason) => {
+                    panic!("{kind}: scroll {y} -> {target}: reference crashed on {leg} at {position}: {reason}")
+                }
+                _ => false,
+            });
+            let Some((_, FromContent::Frame(frame))) = reply else {
+                panic!("{kind}: scroll {y} -> {target}: no reference frame for {leg} at {position} within 30s, last (seq, scroll) {last:?}");
+            };
+            frame
+        };
+        reference_at("away", away);
+        let fresh = reference_at("target", target);
         assert_eq!(fresh.scroll.1, target);
         let (got, want) = (present(&frame, (0.0, target)), present(&fresh, (0.0, target)));
         let bad = mismatches(&got, &want);
