@@ -420,7 +420,8 @@ impl App {
         let main_window = !options.private && !options.new_window;
         let previous = if main_window { profile.running_marker().exists().then(|| std::fs::read_to_string(profile.running_marker()).unwrap_or_default()) } else { None };
         let previous = crate::profile::Profile::previous_run(previous.as_deref());
-        let recovered_crash = previous == crate::profile::PreviousRun::Unclean;
+        // Android: a reinstall or update ended the previous run, not a crash.
+        let recovered_crash = previous == crate::profile::PreviousRun::Unclean && !crash::updated_since_last_run();
         let restore_after_background = previous == crate::profile::PreviousRun::Background;
         if main_window {
             let _ = std::fs::write(profile.running_marker(), std::process::id().to_string());

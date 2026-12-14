@@ -22,7 +22,7 @@
 use std::cell::UnsafeCell;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -555,6 +555,7 @@ const READ_LIST: &str = "read-list.txt";
 const PANIC_LAST: &str = "panic-last.txt";
 const MARKER: &str = "session-running";
 const EXIT_SEEN: &str = "exit-seen";
+const PACKAGE_STAMP: &str = "package-stamp";
 
 impl CrashDir {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -754,6 +755,15 @@ impl CrashDir {
         let _ = std::fs::remove_file(self.marker_path());
     }
 
+    /// The `versionCode:lastUpdateTime` of the package at the previous start.
+    pub fn package_stamp(&self) -> Option<String> {
+        Some(std::fs::read_to_string(self.dir.join(PACKAGE_STAMP)).ok()?.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    pub fn set_package_stamp(&self, stamp: &str) {
+        let _ = std::fs::write(self.dir.join(PACKAGE_STAMP), stamp);
+    }
+
     /// Timestamp (ms) of the newest exit record already looked at.
     pub fn exit_seen(&self) -> Option<i64> {
         std::fs::read_to_string(self.dir.join(EXIT_SEEN)).ok()?.trim().parse().ok()
@@ -886,6 +896,25 @@ pub fn mark_running(on: bool) {
     }
 }
 
+static UPDATED: AtomicBool = AtomicBool::new(false);
+
+/// The package was installed or updated since the previous start (decided
+/// by the start-up scan): the previous run ended by that, not by a crash.
+pub fn updated_since_last_run() -> bool {
+    UPDATED.load(Ordering::Relaxed)
+}
+
+pub fn set_updated_since_last_run(on: bool) {
+    UPDATED.store(on, Ordering::Relaxed);
+}
+
+/// Was the package installed or updated since the stored stamp? No stored
+/// stamp (first start with this feature) or an unreadable current one
+/// never counts.
+pub fn package_changed(stored: Option<&str>, current: Option<&str>) -> bool {
+    matches!((stored, current), (Some(a), Some(b)) if a != b)
+}
+
 /// One `ApplicationExitInfo` of the previous runs.
 #[derive(Debug, Clone, Default)]
 pub struct ExitRecord {
@@ -928,14 +957,21 @@ fn closed_in_background(r: &ExitRecord) -> bool {
 /// newest first) deserves, plus the marker-only case. `first_scan`: no
 /// `exit-seen` yet, so only the newest record counts. `covered(start)`:
 /// a native/panic report exists at or after that time. The index is into
-/// `records`, `usize::MAX` for the marker-only banner.
-pub fn plan_startup(marker: Option<&Marker>, records: &[ExitRecord], first_scan: bool, covered: impl Fn(u64) -> bool) -> Vec<(usize, Verdict)> {
+/// `records`, `usize::MAX` for the marker-only banner. `updated`: the
+/// package was installed or updated since the previous run, so the system
+/// ending that run is not a crash (a severe reason still counts).
+/// With a marker, a record that ended before the marker's run started
+/// belongs to an older launch and is ignored.
+pub fn plan_startup(marker: Option<&Marker>, records: &[ExitRecord], first_scan: bool, updated: bool, covered: impl Fn(u64) -> bool) -> Vec<(usize, Verdict)> {
     let n = if first_scan { records.len().min(1) } else { records.len().min(MAX_EXIT_RECORDS) };
     let mut plan = Vec::new();
     for (i, r) in records.iter().enumerate().take(n) {
         let same = marker.is_some_and(|m| m.pid == r.pid);
+        let older_launch = marker.is_some_and(|m| r.pid != m.pid && r.ts_ms < (m.start as i64).saturating_mul(1000));
         let verdict = if r.reason == 1 && r.status == 0 {
             // EXIT_SELF, status 0: the app ended itself on purpose (relaunch).
+            Verdict::Ignore
+        } else if older_launch || (updated && !exit_reason_severe(r.reason)) {
             Verdict::Ignore
         } else if !exit_reason_interesting(r.reason) {
             if same {
@@ -956,7 +992,7 @@ pub fn plan_startup(marker: Option<&Marker>, records: &[ExitRecord], first_scan:
         plan.push((i, verdict));
     }
     if let Some(m) = marker {
-        if !records.iter().any(|r| r.pid == m.pid) && !covered(m.start) {
+        if !updated && !records.iter().any(|r| r.pid == m.pid) && !covered(m.start) {
             plan.push((usize::MAX, Verdict::Banner));
         }
     }
@@ -1053,13 +1089,13 @@ pub fn format_unexpected_report(m: &Marker, now: u64, all_records: &str, state: 
 /// remember the newest record. Returns the names written or extended.
 /// `records` newest first (any order is sorted); `state` is the persisted
 /// `events-last.txt`.
-pub fn run_startup(dir: &CrashDir, marker: Option<Marker>, records: &[ExitRecord], state: &str) -> Vec<String> {
+pub fn run_startup(dir: &CrashDir, marker: Option<Marker>, records: &[ExitRecord], state: &str, updated: bool) -> Vec<String> {
     let seen = dir.exit_seen();
     let mut fresh: Vec<ExitRecord> = records.iter().filter(|r| seen.map_or(true, |s| r.ts_ms > s)).cloned().collect();
     fresh.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms));
     fresh.truncate(MAX_EXIT_RECORDS);
     let all = format_exit_records(&fresh);
-    let plan = plan_startup(marker.as_ref(), &fresh, seen.is_none(), |start| dir.has_crash_report_since(start));
+    let plan = plan_startup(marker.as_ref(), &fresh, seen.is_none(), updated, |start| dir.has_crash_report_since(start));
     let mut written = Vec::new();
     for (i, verdict) in plan {
         let name = match (verdict, fresh.get(i)) {
@@ -1378,7 +1414,7 @@ mod tests {
         let now = 1_796_652_189;
         let old_exit = now - BANNER_AGE_SECS;
         let record = ExitRecord { ts_ms: old_exit as i64 * 1000, ..rec(10, 4, 100) };
-        let names = run_startup(&dir, None, &[record], "");
+        let names = run_startup(&dir, None, &[record], "", false);
         let [exit] = names.as_slice() else { panic!("expected one imported exit report") };
         assert_eq!(exit, &format!("crash-{}-exit.txt", utc_stamp(old_exit)));
         set_mtime(&dir, exit, now);
@@ -1509,7 +1545,7 @@ mod tests {
     fn planner_decides_banner_note_or_ignore() {
         let m = Marker { pid: 10, start: 1_700_000_000 };
         let none = |_: u64| false;
-        let plan = |m: Option<&Marker>, r: &[ExitRecord]| plan_startup(m, r, false, none);
+        let plan = |m: Option<&Marker>, r: &[ExitRecord]| plan_startup(m, r, false, false, none);
         // (a) marker pid matches a SIGNALED record: visible banner, cached note
         assert_eq!(plan(Some(&m), &[rec(10, 2, 100)]), vec![(0, Verdict::Banner)]);
         assert_eq!(plan(Some(&m), &[rec(10, 2, 400)]), vec![(0, Verdict::Note)]);
@@ -1533,10 +1569,37 @@ mod tests {
         // (h) marker, no record, nothing written: "unexpected"; (i) covered: nothing
         assert_eq!(plan(Some(&m), &[]), vec![(usize::MAX, Verdict::Banner)]);
         assert_eq!(plan(Some(&m), &[rec(11, 3, 400)]), vec![(0, Verdict::Note), (usize::MAX, Verdict::Banner)]);
-        assert!(plan_startup(Some(&m), &[], false, |s| s == 1_700_000_000).is_empty());
+        assert!(plan_startup(Some(&m), &[], false, false, |s| s == 1_700_000_000).is_empty());
         // (j) the first scan only looks at the newest record
-        assert_eq!(plan_startup(None, &[rec(12, 2, 100), rec(11, 2, 100)], true, none), vec![(0, Verdict::Banner)]);
+        assert_eq!(plan_startup(None, &[rec(12, 2, 100), rec(11, 2, 100)], true, false, none), vec![(0, Verdict::Banner)]);
         assert_eq!(plan(None, &[rec(12, 2, 100), rec(11, 2, 100)]).len(), 2);
+    }
+
+    #[test]
+    fn update_and_older_launches_do_not_raise_the_banner() {
+        // rec(pid) ends at 1_700_000_000 + pid seconds.
+        let m = Marker { pid: 10, start: 1_700_000_000 };
+        let none = |_: u64| false;
+        // an update since the last run: marker-only banner and non-severe records are quiet
+        assert!(plan_startup(Some(&m), &[], false, true, none).is_empty());
+        assert_eq!(plan_startup(Some(&m), &[rec(10, 2, 100)], false, true, none), vec![(0, Verdict::Ignore)]);
+        assert_eq!(plan_startup(Some(&m), &[rec(10, 13, 100)], false, true, none), vec![(0, Verdict::Ignore)]);
+        // a genuine crash of the previous launch still raises it
+        assert_eq!(plan_startup(Some(&m), &[rec(10, 4, 100)], false, false, none), vec![(0, Verdict::Banner)]);
+        assert_eq!(plan_startup(Some(&m), &[rec(10, 5, 100)], false, true, none), vec![(0, Verdict::Banner)]);
+        // a record that ended before the marker's run started is an older launch
+        let later = Marker { pid: 20, start: 1_700_000_100 };
+        assert_eq!(plan_startup(Some(&later), &[rec(12, 4, 100), rec(20, 4, 100)], false, false, none), vec![(0, Verdict::Ignore), (1, Verdict::Banner)]);
+        // package stamps
+        assert!(package_changed(Some("5:100"), Some("5:200")));
+        assert!(package_changed(Some("5:100"), Some("6:100")));
+        assert!(!package_changed(Some("5:100"), Some("5:100")));
+        assert!(!package_changed(None, Some("5:100")));
+        assert!(!package_changed(Some("5:100"), None));
+        let dir = CrashDir::new(temp("stamp"));
+        assert_eq!(dir.package_stamp(), None);
+        dir.set_package_stamp("5:100");
+        assert_eq!(dir.package_stamp().as_deref(), Some("5:100"));
     }
 
     #[test]
@@ -1545,7 +1608,7 @@ mod tests {
         let mut r = rec(4010, 13, 400);
         r.description = "[UNKNOWN] o-kill(4010)".into();
         r.rss_kb = 91_000;
-        assert_eq!(plan_startup(Some(&m), &[r.clone()], false, |_| false), vec![(0, Verdict::Note)]);
+        assert_eq!(plan_startup(Some(&m), &[r.clone()], false, false, |_| false), vec![(0, Verdict::Note)]);
         let text = format_exit_report("note", &r, Some(&m), "", "");
         assert!(text.contains("foreground at exit: no (importance 400; stale in-use marker)"), "{text}");
         assert!(text.contains("classified: closed by the system in the background (not a crash)"), "{text}");
@@ -1605,7 +1668,7 @@ mod tests {
         let state = "origin: https://example.org\nnav start https://example.org/a/b?q=1#x\nmemory: VmRSS 1kB, VmHWM 2kB\n";
         let recs = [rec(10, 13, 100), rec(9, 3, 400), rec(8, 10, 100)];
         dir.set_exit_seen(0);
-        let names = run_startup(&dir, Some(m), &recs, state);
+        let names = run_startup(&dir, Some(m), &recs, state, false);
         assert_eq!(names.len(), 2);
         assert_eq!(dir.exit_seen(), Some(recs[0].ts_ms));
         let unread = dir.unread();
@@ -1616,8 +1679,8 @@ mod tests {
         assert!(text.contains("nav start https://example.org") && !text.contains("/a/b") && text.contains("VmHWM 2kB"));
         assert!(dir.list().iter().any(|f| f.kind == "note" && !f.unread));
         // seen: nothing new next time, and the marker-only path writes "unexpected"
-        assert!(run_startup(&dir, None, &recs, state).is_empty());
-        let names = run_startup(&dir, Some(m), &[], state);
+        assert!(run_startup(&dir, None, &recs, state, false).is_empty());
+        let names = run_startup(&dir, Some(m), &[], state, false);
         assert!(names[0].ends_with("-unexpected.txt"));
         let t = dir.read(&names[0]).unwrap();
         assert!(t.contains("kind: unexpected") && t.contains("none recorded") && t.contains("session start:") && t.contains("(none)"));

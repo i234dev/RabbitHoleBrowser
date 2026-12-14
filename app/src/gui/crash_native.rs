@@ -461,7 +461,15 @@ pub fn startup_scan(app: &AndroidApp) {
     // Installing an update kills the running app without an exit record
     // the app can read before Android 11: a marker left by another build
     // is an update, not a crash.
-    let updated = dir.marker_build().is_some_and(|b| b != crash::version_label());
+    let stamp = package_stamp(app);
+    // Same build label but a different versionCode / install time: the
+    // package was reinstalled (`adb install -r`) or updated.
+    let reinstalled = crash::package_changed(dir.package_stamp().as_deref(), stamp.as_deref());
+    if let Some(s) = &stamp {
+        dir.set_package_stamp(s);
+    }
+    let updated = reinstalled || dir.marker_build().is_some_and(|b| b != crash::version_label());
+    crash::set_updated_since_last_run(updated);
     let marker = dir.take_marker();
     let marker = if updated {
         log::info!("crash: previous session was another build (app updated); not a crash");
@@ -478,7 +486,7 @@ pub fn startup_scan(app: &AndroidApp) {
     }
     log::info!("crash: previous session marker {marker:?}, {} exit records", records.len());
     let state = std::fs::read_to_string(dir.events_path()).unwrap_or_default();
-    for name in crash::run_startup(dir, marker, &records, &state) {
+    for name in crash::run_startup(dir, marker, &records, &state, updated) {
         log::info!("crash: start-up report {name}");
     }
     crash::mark_running(true);
@@ -494,7 +502,36 @@ pub(crate) fn jstr(env: &jni::Env, obj: JObject) -> String {
     }
 }
 
-/// Up to 16 of Android's exit records for this package (SDK >= 30).
+/// `versionCode:lastUpdateTime` of this package (changes on install/update).
+fn package_stamp(app: &AndroidApp) -> Option<String> {
+    // SAFETY: as in `exit_records`.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr() as jobject;
+    vm.attach_current_thread(|env| -> Result<String, jni::errors::Error> {
+        // SAFETY: a global reference owned by android-activity; JObject has no Drop.
+        let activity = unsafe { JObject::from_raw(env, activity_ptr) };
+        let read = |env: &mut jni::Env| -> Result<String, jni::errors::Error> {
+            let pkg = env.call_method(&activity, jni_str!("getPackageName"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+            let pm = env.call_method(&activity, jni_str!("getPackageManager"), jni_sig!("()Landroid/content/pm/PackageManager;"), &[])?.l()?;
+            let info = env
+                .call_method(&pm, jni_str!("getPackageInfo"), jni_sig!("(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;"), &[JValue::from(&pkg), JValue::Int(0)])?
+                .l()?;
+            let code = env.get_field(&info, jni_str!("versionCode"), jni_sig!("I"))?.i()?;
+            let updated = env.get_field(&info, jni_str!("lastUpdateTime"), jni_sig!("J"))?.j()?;
+            Ok(format!("{code}:{updated}"))
+        };
+        let r = read(env);
+        if r.is_err() {
+            let _ = env.exception_clear();
+        }
+        r
+    })
+    .map_err(|e| log::warn!("crash: package stamp unavailable: {e}"))
+    .ok()
+}
+
+/// Up to 16 of Android's exit records of this app's main process (SDK >= 30);
+/// isolated renderer processes (`<package>:rendererN`) are left out.
 fn exit_records(app: &AndroidApp) -> Result<Vec<crash::ExitRecord>, String> {
     if AndroidApp::sdk_version() < 30 {
         return Ok(Vec::new());
@@ -511,12 +548,14 @@ fn exit_records(app: &AndroidApp) -> Result<Vec<crash::ExitRecord>, String> {
         let list = env
             .call_method(&am, jni_str!("getHistoricalProcessExitReasons"), jni_sig!("(Ljava/lang/String;II)Ljava/util/List;"), &[JValue::from(&pkg), JValue::Int(0), JValue::Int(crash::MAX_EXIT_RECORDS as i32)])?
             .l()?;
+        let package = jstr(env, pkg);
         let size = env.call_method(&list, jni_str!("size"), jni_sig!("()I"), &[])?.i()?;
         let mut out = Vec::new();
         for i in 0..size {
             // A failing item ends the list but keeps what was read.
-            match exit_record(env, &list, i) {
-                Ok(r) => out.push(r),
+            match exit_record(env, &list, i, &package) {
+                Ok(Some(r)) => out.push(r),
+                Ok(None) => {}
                 Err(e) => {
                     log::warn!("crash: exit record {i} unreadable: {e}");
                     break;
@@ -528,8 +567,13 @@ fn exit_records(app: &AndroidApp) -> Result<Vec<crash::ExitRecord>, String> {
     .map_err(|e| e.to_string())
 }
 
-fn exit_record(env: &mut jni::Env, list: &JObject, i: i32) -> Result<crash::ExitRecord, jni::errors::Error> {
+fn exit_record(env: &mut jni::Env, list: &JObject, i: i32, package: &str) -> Result<Option<crash::ExitRecord>, jni::errors::Error> {
     let item = env.call_method(list, jni_str!("get"), jni_sig!("(I)Ljava/lang/Object;"), &[JValue::Int(i)])?.l()?;
+    let process = env.call_method(&item, jni_str!("getProcessName"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+    let process = jstr(env, process);
+    if !process.is_empty() && process != package {
+        return Ok(None);
+    }
     let ts_ms = env.call_method(&item, jni_str!("getTimestamp"), jni_sig!("()J"), &[])?.j()?;
     let pid = env.call_method(&item, jni_str!("getPid"), jni_sig!("()I"), &[])?.i()?;
     let reason = env.call_method(&item, jni_str!("getReason"), jni_sig!("()I"), &[])?.i()?;
@@ -540,7 +584,7 @@ fn exit_record(env: &mut jni::Env, list: &JObject, i: i32) -> Result<crash::Exit
     let desc = env.call_method(&item, jni_str!("getDescription"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
     let description = jstr(env, desc);
     let trace = (reason == 6).then(|| anr_trace(env, &item).unwrap_or_else(|e| format!("(unavailable: {e})")));
-    Ok(crash::ExitRecord { ts_ms, pid, reason, status, importance, pss_kb, rss_kb, description, trace })
+    Ok(Some(crash::ExitRecord { ts_ms, pid, reason, status, importance, pss_kb, rss_kb, description, trace }))
 }
 
 fn anr_trace(env: &mut jni::Env, info: &JObject) -> Result<String, jni::errors::Error> {
