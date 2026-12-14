@@ -418,6 +418,30 @@ fn is_placeholder(src: Option<&str>) -> bool {
     }
 }
 
+/// Image preloads are processed only by the asynchronous image queue. In
+/// particular, they are not renderable elements for the eager page loader.
+pub(crate) fn is_image_preload(doc: &Document, n: NodeId) -> bool {
+    if !doc.is_element(n, "link") || doc.attr(n, "disabled").is_some()
+        || !non_empty(doc, n, "as").is_some_and(|s| s.eq_ignore_ascii_case("image")) {
+        return false;
+    }
+    let rel = doc.attr(n, "rel").unwrap_or("");
+    rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("preload"))
+        && !rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("stylesheet"))
+}
+
+fn preload_choice(doc: &Document, n: NodeId, vp: Viewport, dpr: f32, scripting: bool) -> Option<ImageChoice> {
+    // This queue makes ordinary image requests. Do not silently downgrade
+    // CORS or integrity requirements, or fetch a responsive fallback URL.
+    if doc.attr(n, "crossorigin").is_some() || non_empty(doc, n, "integrity").is_some()
+        || non_empty(doc, n, "imagesrcset").is_some()
+        || non_empty(doc, n, "type").is_some_and(|t| !rabbithole_gfx::image::supports_mime(t))
+        || non_empty(doc, n, "media").is_some_and(|m| !media_matches(m, vp, dpr, scripting)) {
+        return None;
+    }
+    Some(ImageChoice { url: non_empty(doc, n, "href")?.to_owned(), density: 1.0 })
+}
+
 /// Choose what an image-bearing element (`img`, `input type=image`,
 /// `video poster`) should display for the viewport and pixel ratio.
 pub fn select_image(doc: &Document, n: NodeId, vp: Viewport, dpr: f32, scripting: bool, layout_width: Option<f32>) -> Option<ImageChoice> {
@@ -624,8 +648,9 @@ pub struct ImageState {
     /// Elements whose source scripts changed (including detached
     /// `new Image()` elements, which are not in the tree).
     pub(crate) script_nodes: Vec<NodeId>,
-    /// `load` / `error` events waiting to be fired.
-    pub(crate) events: Vec<(NodeId, &'static str)>,
+    /// Pending image events. Links retain their request key so a replacement
+    /// or detached preload cannot receive the previous resource's event.
+    pub(crate) events: Vec<(NodeId, &'static str, Option<String>)>,
     /// Image requests Content Security Policy refused (img-src), to report
     /// before their error events.
     csp_violations: Vec<(NodeId, Url)>,
@@ -760,7 +785,7 @@ impl Page {
         // is connected: `new Image()` loads delay it too.)
         let delaying = |node, request: &Req| request.delays_load && self.doc.is_element(node, "img");
         (!state.in_flight.is_empty() && state.reqs.iter().any(|(&node, request)| request.status == Status::Loading && delaying(node, request)))
-            || state.events.iter().any(|&(node, _)| state.reqs.get(&node).is_some_and(|request| delaying(node, request)))
+            || state.events.iter().any(|(node, _, _)| state.reqs.get(node).is_some_and(|request| delaying(*node, request)))
     }
 
     /// Script-visible state of an `<img>` (naturalWidth, complete, ...).
@@ -836,19 +861,27 @@ impl Engine {
         let epoch = page.doc.epoch();
         let dom_changed = !matches!(&page.image_state.image_nodes, Some((e, _)) if *e == epoch);
         if dom_changed {
-            let v: Vec<NodeId> = page.doc.shadow_including_descendants(Document::ROOT).into_iter().filter(|&n| is_image_element(&page.doc, n)).collect();
+            let mut hints = self.loader.max_images;
+            let v = page.doc.shadow_including_descendants(Document::ROOT).into_iter().filter(|&n| {
+                if is_image_element(&page.doc, n) { return true; }
+                if hints == 0 || !is_image_preload(&page.doc, n) { return false; }
+                hints -= 1;
+                true
+            }).collect();
             page.image_state.image_nodes = Some((epoch, v));
         }
         let mut nodes: Vec<NodeId> = match &page.image_state.image_nodes {
             Some((_, v)) => v.iter().copied().filter(|&n| {
                 // Image submit buttons fetch their source even in a closed dialog.
-                page.styles.get(n).is_some() || page.doc.is_image_submit_button(n)
+                // A preload in <head> has no layout box.
+                page.doc.is_element(n, "link") || page.styles.get(n).is_some() || page.doc.is_image_submit_button(n)
             }).collect(),
             None => Vec::new(),
         };
         let attached: HashSet<NodeId> = nodes.iter().copied().collect();
         if dom_changed {
             page.image_state.environment_reqs.retain(|node, _| attached.contains(node));
+            page.image_state.reqs.retain(|node, _| attached.contains(node) || !page.doc.is_element(*node, "link"));
         }
         let script_nodes = std::mem::take(&mut page.image_state.script_nodes);
         for &n in &script_nodes {
@@ -877,8 +910,13 @@ impl Engine {
         for n in nodes {
             let layout_w = rects.get(&n).map(|r| r.w);
             // (Dangling markup: not fetched.)
-            let choice = select_image(&page.doc, n, vp, dpr, scripting, layout_w)
-                .filter(|c| !is_dangling_fetch(&c.url))
+            let preload = page.doc.is_element(n, "link");
+            let choice = if preload {
+                if !self.loader.load_images { continue; }
+                preload_choice(&page.doc, n, vp, dpr, scripting)
+            } else {
+                select_image(&page.doc, n, vp, dpr, scripting, layout_w)
+            }.filter(|c| !is_dangling_fetch(&c.url))
                 .and_then(|c| crate::encoding_join(&page.doc, &page.base_url, &c.url).filter(|u| u.scheme != "javascript").map(|u| (u, c.density)));
             let Some((url, density)) = choice else {
                 page.image_state.environment_reqs.remove(&n);
@@ -934,7 +972,7 @@ impl Engine {
                     continue;
                 }
             }
-            let delays_load = !lazy && !environment_update && existing.is_none_or(|request| request.url != key || request.delays_load);
+            let delays_load = !preload && !lazy && !environment_update && existing.is_none_or(|request| request.url != key || request.delays_load);
             let mut request = Req { url: key, density, status: Status::Loading, delays_load };
             // Content Security Policy (img-src): a refused request fails.
             let policies = csp.get_or_insert_with(|| crate::page_csp(page));
@@ -961,7 +999,7 @@ impl Engine {
                     if !page.image_state.in_flight.contains(&request.url) && !to_fetch.iter().any(|u| u.to_string() == request.url) {
                         to_fetch.push(url);
                     }
-                    if !environment_update {
+                    if !preload && !environment_update {
                         fetch_nodes.push((n, request.url.clone()));
                     }
                     let requests = if environment_update { &mut page.image_state.environment_reqs } else { &mut page.image_state.reqs };
@@ -1408,15 +1446,15 @@ impl Engine {
             }
             page.script.host = Some(host);
         }
-        let initial = initial_loads.into_iter().map(|(node, url)| (node, "load", Some(url)));
-        let later = events.into_iter().map(|(node, event)| (node, event, None));
-        for (n, ev, prefetched_url) in initial.chain(later) {
-            if let Some(url) = prefetched_url {
+        let early = initial_loads.into_iter().map(|(node, url)| (node, "load", Some(url)));
+        for (n, ev, original_url) in early.chain(events) {
+            if let Some(url) = original_url {
                 // A parser script or an earlier event handler can have
                 // replaced the resource before this load was delivered.
+                let expected = if ev == "load" { Status::Loaded } else { Status::Failed };
                 if page.image_state.script_nodes.contains(&n)
-                    || !page.image_state.reqs.get(&n).is_some_and(|req| req.url == url && req.status == Status::Loaded)
-                {
+                    || !page.image_state.reqs.get(&n).is_some_and(|req| req.url == url && req.status == expected)
+                    || (!initial && (!page.doc.is_connected(n) || !is_image_preload(&page.doc, n))) {
                     continue;
                 }
             }
@@ -1482,8 +1520,13 @@ fn install(page: &mut Page, n: NodeId, result: Option<Option<Arc<Image>>>, mut r
     let ok = decoded.is_some();
     request.status = if ok { Status::Loaded } else { Status::Failed };
     let density = request.density;
+    let preload = page.doc.is_element(n, "link");
+    let key = preload.then(|| request.url.clone());
     page.image_state.reqs.insert(n, request);
-    page.image_state.events.push((n, if ok { "load" } else { "error" }));
+    page.image_state.events.push((n, if ok { "load" } else { "error" }, key));
+    // The shared cache owns the decoded result. A link neither displays
+    // pixels nor needs to invalidate layout when the fetch completes.
+    if preload { return false; }
     match decoded {
         Some(img) => {
             page.images.insert(n, apply_density(img, density));

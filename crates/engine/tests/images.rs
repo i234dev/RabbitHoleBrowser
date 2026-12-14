@@ -225,3 +225,124 @@ fn video_without_poster_or_controls_is_transparent() {
     assert!(!dark_inside(&v), "posterless video without controls painted a dark box");
     assert!(dark_inside(&c), "video with controls keeps its player surface");
 }
+
+mod image_preload {
+    use super::*;
+    use rabbithole_engine::net::{
+        orb, BrokeredResponse, BrokeredSocket, Destination, FetchError, NetworkBroker,
+        RedirectCheck, Request, Response, ResponseType,
+    };
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    const PNG: &[u8] = include_bytes!("fixtures/images/red_20x10.png");
+    const OWNER: &str = "https://owner.test/page";
+
+    #[derive(Default)]
+    struct Broker {
+        requests: Mutex<Vec<(String, Destination, Option<Url>)>>,
+        blocked: Mutex<Vec<String>>,
+        gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    }
+
+    impl NetworkBroker for Broker {
+        fn run(&self, req: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
+            if req.url.path == "/favicon.ico" {
+                return Err(FetchError::Http(404));
+            }
+            let initiator = req.initiator.as_ref().or(req.referer.as_ref());
+            self.requests.lock().unwrap().push((req.url.to_string(), req.dest, initiator.cloned()));
+            if req.url.path == "/hold.png" {
+                if let Some((started, release)) = self.gate.lock().unwrap().take() {
+                    started.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            }
+
+            // Exercise the real ORB decision before returning any bytes. Even
+            // a decodable body must not rescue a rejected response header.
+            let mime = if req.url.path == "/refused" { "application/json" } else { "image/png" };
+            let headers = vec![("content-type".into(), mime.into()), ("x-content-type-options".into(), "nosniff".into())];
+            let url_list = vec![req.url.clone()];
+            let meta = orb::Meta { mode: req.mode, dest: req.dest, initiator, url_list: &url_list, status: 200, headers: &headers };
+            let bytes = if req.url.path == "/bad" { &b"bad image"[..] } else { PNG };
+            let body = match orb::gate(&meta, Box::new(std::io::Cursor::new(bytes)), false) {
+                Ok(passed) => passed.body,
+                Err(orb::GateError::Blocked(_)) => {
+                    self.blocked.lock().unwrap().push(req.url.path.clone());
+                    return Err(FetchError::Other("blocked by ORB".into()));
+                }
+                Err(orb::GateError::Read(e)) => return Err(FetchError::Io(e.to_string())),
+            };
+            Ok(BrokeredResponse {
+                url: req.url.clone(), status: 200, reason: None, headers,
+                content_length: None, kind: ResponseType::Basic, url_list,
+                raw_head: None, abort: None, body,
+            })
+        }
+
+        fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+            panic!("unexpected socket")
+        }
+    }
+
+    #[test]
+    fn head_preload_is_async_and_shared_with_dynamic_consumers() {
+        let broker = Arc::new(Broker::default());
+        let (started, request) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        *broker.gate.lock().unwrap() = Some((started, gate));
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.loader.fetcher.network_broker = Some(broker.clone());
+        let owner = Url::parse_absolute(OWNER).unwrap();
+        let mut page = engine.load_html(r#"<!doctype html><head>
+            <script>var events = [];</script>
+            <link id=warm rel=PRELOAD as=Image href="https://images.test/hold.png"
+                  onload="events.push('warm')" onerror="events.push('failed')">
+            </head><body>"#, owner.clone(), VP);
+        request.recv_timeout(Duration::from_secs(5)).expect("the link itself requests the image");
+        engine.eval_in_page(&mut page, r#"
+            var other = document.createElement('link');
+            other.rel = 'preload'; other.as = 'image'; other.href = 'https://images.test/hold.png';
+            other.onload = () => events.push('other'); other.onerror = () => events.push('failed');
+            document.head.appendChild(other);
+            var img = document.createElement('img');
+            img.onload = () => events.push('img'); img.src = other.href;
+            document.body.appendChild(img);
+        "#);
+        engine.tick(&mut page);
+        assert_eq!(engine.eval_in_page(&mut page, "events.length"), "0");
+        release.send(()).unwrap();
+        settle(&engine, &mut page);
+        assert_eq!(engine.eval_in_page(&mut page, "events.sort().join(',')"), "'img,other,warm'");
+        assert_eq!(engine.eval_in_page(&mut page, "img.naturalWidth"), "20");
+        assert!(!page.images.contains_key(&by_id(&page, "warm")));
+        assert_eq!(*broker.requests.lock().unwrap(), [("https://images.test/hold.png".to_string(), Destination::Image, Some(owner))]);
+    }
+
+    #[test]
+    fn preload_reports_csp_broker_and_decode_failures_without_fake_loads() {
+        let broker = Arc::new(Broker::default());
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.loader.prefetch_images = false;
+        engine.loader.fetcher.network_broker = Some(broker.clone());
+        let mut page = engine.load_html(r#"<!doctype html>
+            <meta http-equiv="Content-Security-Policy" content="img-src https://images.test">
+            <script>var events = [];</script>
+            <link rel=preload as=image href="https://outside.test/no" onerror="events.push('csp')" onload="events.push('unexpected')">
+            <link rel=preload as=image href="https://images.test/refused" onerror="events.push('orb')" onload="events.push('unexpected')">
+            <link rel=preload as=image href="https://images.test/bad" onerror="events.push('decode')" onload="events.push('unexpected')">
+            <link rel=preload as=image href="https://images.test/unused" media="(max-width: 1px)" onload="events.push('unexpected')">
+            <link rel=preload as=image href="https://images.test/disabled" disabled>
+            <link rel=preload as=image href="https://images.test/cors" crossorigin>
+            <link rel=preload as=image href="https://images.test/integrity" integrity="sha256-invalid">
+            <body>"#, Url::parse_absolute(OWNER).unwrap(), VP);
+        settle(&engine, &mut page);
+        assert_eq!(engine.eval_in_page(&mut page, "events.sort().join(',')"), "'csp,decode,orb'");
+        let mut requests = broker.requests.lock().unwrap().iter().map(|r| r.0.clone()).collect::<Vec<_>>();
+        requests.sort();
+        assert_eq!(requests, ["https://images.test/bad", "https://images.test/refused"]);
+        assert_eq!(*broker.blocked.lock().unwrap(), ["/refused"]);
+    }
+}

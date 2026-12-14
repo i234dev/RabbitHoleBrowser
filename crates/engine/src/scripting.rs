@@ -2378,7 +2378,8 @@ impl Engine {
 
     /// Queue `load` / `error` events for `<link>` elements whose resource
     /// finished (stylesheets: once fetched into the cache by the last
-    /// style flush; `modulepreload` / `preload` / `prefetch`: right away).
+    /// style flush; image preloads: separately by the image queue; other
+    /// `modulepreload` / `preload` / `prefetch`: right away).
     /// Loaders such as Vite's preload helper await a stylesheet link's
     /// `load` before importing the module that needs it.
     ///
@@ -2403,7 +2404,7 @@ impl Engine {
                 let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
                 let sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");
                 let preload = rel.split_ascii_whitespace().any(|r| matches!(r, "modulepreload" | "preload" | "prefetch"));
-                if !(sheet || preload) || el.attr("disabled").is_some() {
+                if !(sheet || preload) || el.attr("disabled").is_some() || crate::images::is_image_preload(&page.doc, n) {
                     continue;
                 }
                 let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
