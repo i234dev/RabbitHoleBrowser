@@ -1,0 +1,188 @@
+//! Browser-drawn stand-ins for cross-site frames that stopped without
+//! showing anything. They are chrome: the parent renderer cannot read,
+//! style or trigger them. A tap relaunches a GET frame once, never a POST.
+
+use super::{App, Node, Route, Tree};
+use crate::gui::chrome::{draw_centered, pal};
+use rabbithole_engine::gfx::Rect;
+use rabbithole_engine::net::Request;
+
+/// Painting and tap-to-retry are Android only; the records are kept everywhere.
+pub(super) const PLACEHOLDERS: bool = cfg!(target_os = "android");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gui) enum Kind {
+    /// The site process pool had no room for this frame.
+    ProcessLimit,
+    /// The frame refused to load or its process failed before committing.
+    Unavailable,
+}
+
+impl Kind {
+    pub(in crate::gui) fn title(self) -> &'static str {
+        match self {
+            Kind::ProcessLimit => "Blocked: process limit",
+            Kind::Unavailable => "Content unavailable",
+        }
+    }
+}
+
+/// Why a node has no document. `retry` exists only for a GET.
+#[derive(Debug)]
+pub(super) struct Stopped {
+    pub kind: Kind,
+    pub retry: Option<Request>,
+}
+
+impl Stopped {
+    pub(super) fn new(kind: Kind, request: Option<&Request>) -> Self {
+        Self { kind, retry: request.filter(|r| r.method == "GET").cloned() }
+    }
+}
+
+/// A load that ended before it committed was refused or failed. After a
+/// commit the content crashed or left on its own: nothing to retry.
+pub(super) fn load_failure(committed: bool) -> Option<Kind> {
+    (!committed).then_some(Kind::Unavailable)
+}
+
+/// Identifies a node across repaints without an index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Key {
+    pub owner: Route,
+    pub id: u64,
+    pub navigation: u64,
+}
+
+impl Key {
+    pub(super) fn of(node: &Node) -> Self {
+        Self { owner: node.owner, id: node.spec.id, navigation: node.spec.navigation }
+    }
+}
+
+/// Screen rectangle in physical pixels, clipped like a live child.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Hole {
+    pub key: Key,
+    pub rect: Rect,
+    pub kind: Kind,
+    pub retry: bool,
+}
+
+impl Tree {
+    /// The kind, on-screen rect and whether a tap retries, from the last paint.
+    pub(in crate::gui) fn placeholders(&self) -> impl Iterator<Item = (Rect, Kind, bool)> + '_ {
+        self.display.holes().iter().map(|h| (h.rect, h.kind, h.retry))
+    }
+
+    /// Consume a pending tap: the placeholder is cleared before the frame
+    /// relaunches, so a rejected retry cannot loop.
+    pub(super) fn take_retry(&mut self) -> Option<(usize, Request)> {
+        let key = self.input.take_retry()?;
+        let pos = self.nodes.iter().position(|n| Key::of(n) == key)?;
+        let node = &mut self.nodes[pos];
+        if node.document.is_some() { return None; }
+        let request = node.stopped.take()?.retry?;
+        self.display.invalidate();
+        Some((pos, request))
+    }
+
+    pub(super) fn retry(&mut self, app: &mut App, idx: usize) {
+        if let Some((pos, request)) = self.take_retry() {
+            self.launch(app, idx, pos, request, 0);
+        }
+    }
+}
+
+impl App {
+    /// Neutral browser-drawn boxes over the frames that did not start.
+    pub(in crate::gui) fn draw_embedded_placeholders(&mut self, scale: f32) {
+        if !PLACEHOLDERS { return; }
+        let holes: Vec<_> = self.tabs.get(self.active).map(|t| t.embeds.placeholders().collect()).unwrap_or_default();
+        let p = pal();
+        for (rect, kind, retry) in holes {
+            self.canvas.push_clip(rect);
+            self.canvas.fill_rect(rect, p.panel_bg);
+            self.canvas.stroke_rect(rect, [scale.max(1.0); 4], [p.field_border; 4], [0; 4], 0.0);
+            let line = 22.0 * scale;
+            let top = rect.y + (rect.h - if retry { 2.0 * line } else { line }) / 2.0;
+            let title = Rect::new(rect.x, top, rect.w, line);
+            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 14.0 * scale, kind.title(), title, p.text);
+            if retry {
+                let hint = Rect::new(rect.x, top + line, rect.w, line);
+                draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 12.0 * scale, "Tap to retry", hint, p.text_muted);
+            }
+            self.canvas.pop_clip();
+        }
+    }
+
+    /// Called after a pointer release was routed through the active tab.
+    pub(in crate::gui) fn run_embedded_retry(&mut self) {
+        let idx = self.active;
+        if !self.tabs.get(idx).is_some_and(|t| t.embeds.input.has_retry()) { return; }
+        self.with_embeds(idx, |tree, app| tree.retry(app, idx));
+        self.request_redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::embedded::FrameLoad;
+    use rabbithole_engine::net::Url;
+    use rabbithole_engine::RemoteFrame;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn request(method: &str) -> Request {
+        Request::new(method, Url::parse("https://b.test/frame").unwrap())
+    }
+
+    fn node(stopped: Option<Stopped>) -> Node {
+        let spec = RemoteFrame {
+            id: 3, navigation: 4, request: Arc::new(request("GET")), placement_only: true,
+            anchor: Default::default(), rect: Rect::new(0.0, 0.0, 10.0, 10.0), clip: Rect::new(0.0, 0.0, 10.0, 10.0),
+            interactive: true, ancestors: vec!["https://a.test".into()], frame_policy: Vec::new(),
+            scripts_disabled: false, forms_disabled: false, origin_sandboxed: false,
+        };
+        Node { owner: Route { tab: 1, epoch: 2 }, spec, document: None, load: FrameLoad::new(Instant::now()), stopped }
+    }
+
+    #[test]
+    fn process_limit_keeps_the_get_request_for_a_retry() {
+        let stopped = Stopped::new(Kind::ProcessLimit, Some(&request("GET")));
+        assert_eq!(stopped.kind, Kind::ProcessLimit);
+        assert_eq!(stopped.retry.unwrap().url.to_string(), "https://b.test/frame");
+    }
+
+    #[test]
+    fn a_post_stop_has_a_placeholder_but_no_retry() {
+        let stopped = Stopped::new(Kind::ProcessLimit, Some(&request("POST")));
+        assert_eq!(stopped.kind, Kind::ProcessLimit);
+        assert!(stopped.retry.is_none());
+        let mut tree = Tree::default();
+        tree.nodes.push(node(Some(stopped)));
+        tree.input.request_retry(Key::of(&tree.nodes[0]));
+        assert!(tree.take_retry().is_none());
+    }
+
+    #[test]
+    fn failure_before_commit_is_unavailable_and_after_commit_is_not_a_placeholder() {
+        assert_eq!(load_failure(false), Some(Kind::Unavailable));
+        assert_eq!(load_failure(true), None);
+    }
+
+    #[test]
+    fn retry_clears_the_placeholder_and_runs_once() {
+        let mut tree = Tree::default();
+        tree.nodes.push(node(Some(Stopped::new(Kind::Unavailable, Some(&request("GET"))))));
+        let key = Key::of(&tree.nodes[0]);
+        tree.input.request_retry(key);
+        let (pos, req) = tree.take_retry().expect("one retry");
+        assert_eq!((pos, req.method.as_str()), (0, "GET"));
+        assert!(tree.nodes[0].stopped.is_none());
+        // A second tap, or one for a rejected relaunch, has nothing to start.
+        tree.input.request_retry(key);
+        assert!(tree.take_retry().is_none());
+    }
+}

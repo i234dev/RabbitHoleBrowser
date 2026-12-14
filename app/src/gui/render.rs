@@ -166,6 +166,8 @@ impl App {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.draw_embedded_placeholders(chrome.s);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.draw_embedded_select(chrome.s);
         scrollstats::end(Stat::UiFrameUs, st);
         let st = scrollstats::start();

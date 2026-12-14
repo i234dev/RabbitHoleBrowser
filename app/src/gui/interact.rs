@@ -644,6 +644,8 @@ impl App {
         let mods = self.pointer_modifiers();
         let _ = md.pos;
         self.send_active(ToContent::PointerUp { x: css.0, y: css.1, button: button_code(button), mods, inside });
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.run_embedded_retry();
     }
 
     pub(crate) fn handle_wheel(&mut self, delta: MouseScrollDelta) {

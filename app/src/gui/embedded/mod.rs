@@ -5,9 +5,12 @@
 
 mod controls;
 mod input;
+mod placeholder;
 mod view;
 
 pub(super) use controls::Select;
+pub(super) use placeholder::Kind;
+use placeholder::{load_failure, Stopped};
 
 use super::App;
 use super::content::{ContentConfig, ContentHandle, Frame, FromContent, PageState, ToContent, ViewSize};
@@ -99,6 +102,8 @@ struct Document {
     state: PageState,
     revision: u64,
     handoffs: u8,
+    /// The GET that started this document, for a placeholder retry.
+    retry: Option<Request>,
 }
 
 /// The owner's navigation identifies its src or form submission. An
@@ -136,6 +141,8 @@ struct Node {
     /// update geometry but must never trigger another POST or restart loop.
     document: Option<Document>,
     load: FrameLoad,
+    /// Why there is no document, when a placeholder should say so.
+    stopped: Option<Stopped>,
 }
 
 impl Node {
@@ -195,6 +202,14 @@ fn next_epoch(app: &mut App) -> u64 {
     let epoch = app.next_epoch;
     app.next_epoch += 1;
     epoch
+}
+
+/// The Android lab reads these lines. Desktop has no log backend here.
+fn skipped(node: &Node, reason: &str) {
+    #[cfg(target_os = "android")]
+    log::info!("isolation embedded skipped reason={reason} owner={} id={}", node.owner.tab, node.spec.id);
+    #[cfg(not(target_os = "android"))]
+    let _ = (node, reason);
 }
 
 fn pixels(view: ViewSize) -> u64 {
@@ -259,7 +274,15 @@ impl Tree {
         }
     }
 
+    /// Stop and remember why. The tombstone semantics are unchanged.
+    fn fail(&mut self, app: &App, idx: usize, pos: usize, kind: Kind, request: Option<&Request>) {
+        let retry = request.or(self.nodes[pos].document.as_ref().and_then(|d| d.retry.as_ref())).cloned();
+        self.stop(app, idx, pos);
+        self.nodes[pos].stopped = Some(Stopped::new(kind, retry.as_ref()));
+    }
+
     fn stop(&mut self, app: &App, idx: usize, pos: usize) {
+        self.nodes[pos].stopped = None;
         self.complete(app, idx, pos);
         if let Some(previous) = self.nodes[pos].document.take() {
             self.detach(Route::of(&previous.handle));
@@ -284,14 +307,17 @@ impl Tree {
         let site = sites::key_for_url(&request.url);
         if (spec.forms_disabled && request.method != "GET")
             || !rabbithole_engine::allows_frame_target(&spec.frame_policy, &spec.ancestors[0], &request.url, handoffs != 0) {
+            skipped(&self.nodes[pos], "policy");
             self.stop(app, idx, pos);
             return;
         }
         let Some(view) = frame_view(spec, app.view_for(idx).scale).filter(|v| self.fits(pos, *v)) else {
+            skipped(&self.nodes[pos], "size");
             self.stop(app, idx, pos);
             return;
         };
         if !self.resources.contains_key(&site) && self.resources.len() >= MAX_PARTITIONS {
+            skipped(&self.nodes[pos], "partitions");
             self.stop(app, idx, pos);
             return;
         }
@@ -319,7 +345,15 @@ impl Tree {
         let config = bucket.config(app, site, embedding, view);
         let handle = ContentHandle::spawn(tab, epoch, config, app.sink.clone());
         let Some(binding) = handle.binding_id() else {
-            self.stop(app, idx, pos);
+            let full = handle.admission_rejected();
+            #[cfg(target_os = "android")]
+            if full {
+                log::info!("isolation embedded admission rejected tab={tab} epoch={epoch} site-limit");
+            } else {
+                log::info!("isolation embedded start failed tab={tab} epoch={epoch}");
+            }
+            let kind = if full { Kind::ProcessLimit } else { Kind::Unavailable };
+            self.fail(app, idx, pos, kind, Some(&request));
             return;
         };
         let visible = idx == app.active && !app.in_background && !spec.clip.is_empty();
@@ -331,7 +365,7 @@ impl Tree {
         let _ = binding;
         let old = self.nodes[pos].document.replace(Document {
             handle, view, url: None, state: PageState::default(), scroll: (0.0, 0.0),
-            frame: None, revision: 0, handoffs,
+            frame: None, revision: 0, handoffs, retry: (request.method == "GET").then(|| request.clone()),
         });
         let handle = &self.nodes[pos].document.as_ref().unwrap().handle;
         handle.send(ToContent::SetActive(visible));
@@ -446,7 +480,7 @@ impl Tree {
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
             let pos = self.nodes.len();
-            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()) });
+            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()), stopped: None });
             self.launch(app, idx, pos, request.unwrap(), 0);
         }
     }
@@ -534,8 +568,11 @@ impl Tree {
                     self.complete(app, idx, pos);
                 } else {
                     #[cfg(target_os = "android")]
-                    log::info!("isolation embedded denied tab={} epoch={}", sender.tab, sender.epoch);
-                    self.stop(app, idx, pos);
+                    log::info!("isolation embedded load failed tab={} epoch={}", sender.tab, sender.epoch);
+                    match load_failure(false) {
+                        Some(kind) => self.fail(app, idx, pos, kind, None),
+                        None => self.stop(app, idx, pos),
+                    }
                 }
             }
             FromContent::Frame(frame) if doc.url.is_some() => {
@@ -562,7 +599,10 @@ impl Tree {
             FromContent::Crashed(_) => {
                 #[cfg(target_os = "android")]
                 log::info!("isolation embedded stopped tab={} epoch={}", sender.tab, sender.epoch);
-                self.stop(app, idx, pos);
+                match load_failure(doc.url.is_some()) {
+                    Some(kind) => self.fail(app, idx, pos, kind, None),
+                    None => self.stop(app, idx, pos),
+                }
             }
             // No access to top-level actions, clipboard, dialogs, downloads,
             // history, chrome, external intents or orientation control.

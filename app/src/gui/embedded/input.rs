@@ -2,6 +2,7 @@
 //! replaced target cannot redirect a pending release or text to its owner.
 //! Android adds touch drags: a drag latches to one child for its duration.
 
+use super::placeholder::{Key, PLACEHOLDERS};
 use super::view::Placement;
 use super::{App, ContentHandle, Document, PageState, Route, ToContent, Tree};
 use crate::gui::content::KeyInput;
@@ -39,6 +40,9 @@ pub(super) struct Input {
     hover: Cell<Option<Target>>,
     press: Cell<Option<(Target, u8)>>,
     keys: RefCell<Vec<String>>,
+    /// A press on a placeholder and where it started (CSS px).
+    hole: Cell<Option<(Key, Point)>>,
+    retry: Cell<Option<Key>>,
     wheel: Cell<Option<Wheel>>,
     root_scroll: Cell<Option<Point>>,
     /// The child that took the current Android touch drag, if any.
@@ -48,7 +52,15 @@ pub(super) struct Input {
     vertical: Cell<bool>,
 }
 
+/// A tap moves less than this many CSS px between press and release.
+const TAP_SLOP: f32 = 12.0;
+
 impl Input {
+    pub(super) fn take_retry(&self) -> Option<Key> { self.retry.take() }
+    pub(super) fn has_retry(&self) -> bool { self.retry.get().is_some() }
+    #[cfg(test)]
+    pub(super) fn request_retry(&self, key: Key) { self.retry.set(Some(key)); }
+
     fn focus(&self, target: Target) {
         if self.focus.replace(target) != target {
             self.keys.borrow_mut().clear();
@@ -161,6 +173,11 @@ impl Document {
 impl Tree {
     fn document(&self, route: Route) -> Option<&Document> {
         self.nodes[self.position(route)?].document.as_ref()
+    }
+
+    fn hole_at(&self, (x, y): Point, scroll: Point) -> Option<super::placeholder::Hole> {
+        if !PLACEHOLDERS || !x.is_finite() || !y.is_finite() { return None; }
+        self.display.hole_at(x, y, scroll)
     }
 
     fn target(&self, (x, y): Point, scroll: Point) -> Target {
@@ -359,6 +376,15 @@ impl Tree {
                 return true;
             }
             &ToContent::PointerDown { x, y, button, mods, click_count } => {
+                self.input.hole.set(None);
+                if let Some(hole) = self.hole_at((x, y), scroll) {
+                    // Browser chrome: the parent renderer never sees this press.
+                    self.input.wheel.set(None);
+                    self.hover(None, root, mods);
+                    self.input.press.set(Some((Target::Blocked, button)));
+                    if button == 0 && hole.retry { self.input.hole.set(Some((hole.key, (x, y)))); }
+                    return true;
+                }
                 let target = self.target((x, y), scroll);
                 self.input.wheel.set(None);
                 self.hover(Some(target), root, mods);
@@ -380,6 +406,13 @@ impl Tree {
             }
             &ToContent::PointerUp { x, y, button, mods, inside } => {
                 let Some((owner, pressed)) = self.input.press.take() else { return true };
+                if let Some((key, (x0, y0))) = self.input.hole.take() {
+                    let tap = pressed == button && inside && (x - x0).hypot(y - y0) <= TAP_SLOP;
+                    if tap && self.hole_at((x, y), scroll).is_some_and(|h| h.key == key) {
+                        self.input.retry.set(Some(key));
+                    }
+                    return true;
+                }
                 if pressed != button { return true; }
                 let over_owner = inside && self.target((x, y), scroll) == owner;
                 let cancel = ToContent::PointerUp { x: 0.0, y: 0.0, button, mods: Modifiers::default(), inside: false };
@@ -397,6 +430,10 @@ impl Tree {
                 return true;
             }
             &ToContent::PointerMove { x, y, mods } => {
+                if self.hole_at((x, y), scroll).is_some() {
+                    self.hover(None, root, mods);
+                    return true;
+                }
                 let target = self.target((x, y), scroll);
                 if self.input.press.get().is_some_and(|(owner, _)| owner != target) {
                     self.hover(None, root, mods);

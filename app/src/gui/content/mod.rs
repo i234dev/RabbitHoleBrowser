@@ -443,6 +443,8 @@ pub struct ContentHandle {
     renderer_pid: Option<u32>,
     /// The site key the tab was started with (`ContentConfig::site`).
     site: Option<String>,
+    /// The renderer could not start because the site process pool was full.
+    admission_rejected: bool,
 }
 
 /// Start the thread of a content worker (a tab's thread in this process, or
@@ -495,7 +497,7 @@ impl ContentHandle {
             if let Some(binding) = &window_context { binding.renderer_gone(); }
             failed_sink(tab_id, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
         }
-        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: None, site }
+        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: None, site, admission_rejected: false }
     }
 
     /// The tab's content runs in a renderer process.
@@ -508,6 +510,7 @@ impl ContentHandle {
         // The renderer is started from this thread (the UI thread in the
         // app): on Linux its parent-death signal is tied to the thread that
         // forked it, which therefore has to outlive the renderer.
+        let mut admission_rejected = false;
         let pid = match super::ipc::host::start_tab(tab_id, epoch, config, sink.clone(), rx, busy.clone()) {
             Ok(pid) => {
                 if let Some(binding) = &window_context {
@@ -517,6 +520,7 @@ impl ContentHandle {
             }
             Err(e) => {
                 eprintln!("rabbithole: could not start the renderer process: {e}");
+                admission_rejected = e.kind() == std::io::ErrorKind::WouldBlock && e.to_string() == super::ipc::sites::FULL;
                 if let Some(binding) = &window_context { binding.renderer_gone(); }
                 #[cfg(target_os = "android")]
                 let reason = if e.kind() == std::io::ErrorKind::WouldBlock && e.to_string() == super::ipc::recovery::FULL {
@@ -530,7 +534,7 @@ impl ContentHandle {
                 None
             }
         };
-        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: pid, site }
+        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: pid, site, admission_rejected }
     }
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
@@ -538,6 +542,9 @@ impl ContentHandle {
     /// The host's identifier for this tab's renderer: the Android service
     /// binding, or the OS process id on desktop.
     pub fn binding_id(&self) -> Option<u32> { self.renderer_pid }
+
+    /// True when the start failed only because the site process limit was reached.
+    pub fn admission_rejected(&self) -> bool { self.admission_rejected }
 
     /// The renderer process hosting this tab, when it has one.
     #[allow(dead_code)]
