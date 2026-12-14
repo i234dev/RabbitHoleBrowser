@@ -1135,7 +1135,7 @@ mod tests {
         use super::super::embedding::Snapshot;
         use rabbithole_engine::gfx::Rect;
         use rabbithole_engine::net::{Body, Destination};
-        use rabbithole_engine::RemoteFrame;
+        use rabbithole_engine::{RemoteAnchor, RemoteFrame};
         use std::sync::Arc;
 
         let frame_url = url("https://child.test/form");
@@ -1148,6 +1148,7 @@ mod tests {
             navigation: 17,
             request: Arc::new(Request::post(frame_url.clone(), body).with_dest(Destination::IFrame)),
             placement_only: false,
+            anchor: RemoteAnchor::Document,
             rect: Rect::new(-8.0, 20.0, 160.0, 120.0),
             clip: Rect::new(0.0, 20.0, 152.0, 100.0),
             interactive: true,
@@ -1161,6 +1162,7 @@ mod tests {
             id: 12,
             request: Arc::new(Request::new("POST", frame_url).with_dest(Destination::IFrame)),
             placement_only: true,
+            anchor: RemoteAnchor::Viewport,
             ..navigation.clone()
         };
         let envelope = ToBrowser::FromTab {
@@ -1175,6 +1177,8 @@ mod tests {
         assert_eq!((navigation.id, navigation.navigation), (11, 17));
         assert_eq!((placement.id, placement.navigation), (12, 17));
         assert!(!navigation.placement_only && placement.placement_only);
+        assert_eq!(navigation.anchor, RemoteAnchor::Document);
+        assert_eq!(placement.anchor, RemoteAnchor::Viewport);
         assert_eq!(navigation.request.dest, Destination::IFrame);
         assert_eq!(navigation.request.body.as_ref().unwrap().data.as_slice(), b"item=1");
         assert_eq!(placement.request.method, "POST");

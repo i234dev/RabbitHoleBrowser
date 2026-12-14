@@ -3,7 +3,7 @@
 //! Nothing in a renderer snapshot names a process, tab or storage partition.
 
 use super::{policy, sites, wire::{Decode, Encode, Reader, WireError, Writer}};
-use rabbithole_engine::{RemoteFrame, RemoteMessage, gfx::Rect};
+use rabbithole_engine::{RemoteAnchor, RemoteFrame, RemoteMessage, gfx::Rect, layout::display_list::StickyAnchor};
 use rabbithole_engine::net::{Body, Destination, ReferrerPolicy, Request, Url};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -168,9 +168,25 @@ pub(crate) fn navigation(source: &Request, initiator: &str) -> Option<Request> {
     Some(request)
 }
 
+fn coordinate_ok(value: f32) -> bool {
+    value.is_finite() && value.abs() <= 16_777_216.0
+}
+
 fn rect_ok(rect: Rect) -> bool {
-    [rect.x, rect.y, rect.w, rect.h].iter().all(|n| n.is_finite() && n.abs() <= 16_777_216.0)
+    [rect.x, rect.y, rect.w, rect.h].into_iter().all(coordinate_ok)
         && rect.w >= 0.0 && rect.h >= 0.0
+}
+
+// The mode shares the existing interactivity byte. Reserve the maximum
+// sticky payload even when some of the four insets are automatic.
+const STICKY_BYTES: usize = 3 * 16 + 2 * 4 + 4 * (1 + 4);
+
+fn anchor_bytes(anchor: RemoteAnchor) -> Option<usize> {
+    let RemoteAnchor::Sticky(a) = anchor else { return Some(0) };
+    let valid = [a.border, a.margin, a.container].into_iter().all(rect_ok)
+        && [a.viewport.0, a.viewport.1].into_iter().all(|n| coordinate_ok(n) && n > 0.0)
+        && a.inset.into_iter().flatten().all(coordinate_ok);
+    valid.then_some(STICKY_BYTES)
 }
 
 /// Used by the worker to fail individual invalid/unsupported frames closed
@@ -192,7 +208,7 @@ pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
         return None;
     }
     // Upper bound includes all vector lengths, scalars and optional fields.
-    Some(256 + frame.request.url.to_string().len()
+    Some(256 + anchor_bytes(frame.anchor)? + frame.request.url.to_string().len()
         + frame.frame_policy.iter().map(|p| p.len() + 8).sum::<usize>()
         + frame.ancestors.iter().map(|o| o.len() + 8).sum::<usize>()
         + frame.request.body.as_ref().map_or(0, |b| b.data.len() + b.content_type.len()))
@@ -235,7 +251,19 @@ impl Encode for Snapshot {
             frame.request.referrer_policy.encode(w);
             frame.rect.encode(w);
             frame.clip.encode(w);
-            frame.interactive.encode(w);
+            let input = u8::from(frame.interactive);
+            match frame.anchor {
+                RemoteAnchor::Document => w.u8(input),
+                RemoteAnchor::Viewport => w.u8(2 | input),
+                RemoteAnchor::Sticky(a) => {
+                    w.u8(4 | input);
+                    a.border.encode(w);
+                    a.margin.encode(w);
+                    a.container.encode(w);
+                    a.viewport.encode(w);
+                    for inset in a.inset { inset.encode(w); }
+                }
+            }
             frame.ancestors.encode(w);
             frame.scripts_disabled.encode(w);
             frame.forms_disabled.encode(w);
@@ -280,7 +308,24 @@ impl Decode for Snapshot {
             request.referrer_policy = ReferrerPolicy::decode(r)?;
             let rect = Rect::decode(r)?;
             let clip = Rect::decode(r)?;
-            let interactive = bool::decode(r)?;
+            let flags = r.u8()?;
+            let interactive = flags & 1 != 0;
+            let anchor = match flags >> 1 {
+                0 => RemoteAnchor::Document,
+                1 => RemoteAnchor::Viewport,
+                2 => {
+                    let mut a = StickyAnchor {
+                        border: Rect::decode(r)?,
+                        margin: Rect::decode(r)?,
+                        container: Rect::decode(r)?,
+                        viewport: <(f32, f32)>::decode(r)?,
+                        inset: [None; 4],
+                    };
+                    for inset in &mut a.inset { *inset = Option::<f32>::decode(r)?; }
+                    RemoteAnchor::Sticky(a)
+                }
+                _ => return Err(WireError::Invalid("remote frame placement")),
+            };
             let ancestors = read_ancestors(r)?;
             if referrer { request.referer = origin_url(&ancestors[0]); }
             let scripts_disabled = bool::decode(r)?;
@@ -289,7 +334,7 @@ impl Decode for Snapshot {
             let count = r.len(8)?;
             if count > 16 { return Err(WireError::Invalid("remote frame policies")); }
             let frame_policy = (0..count).map(|_| read_text(r, 4096)).collect::<Result<Vec<_>, _>>()?;
-            let frame = RemoteFrame { id, navigation, request: Arc::new(request), placement_only, rect, clip, interactive, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy };
+            let frame = RemoteFrame { id, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy };
             if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
             frames.push(frame);
         }
