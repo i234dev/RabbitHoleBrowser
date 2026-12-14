@@ -69,7 +69,7 @@ pub struct Tab {
     pub initial_get: Option<Url>,
     pub retry_push: bool,
     /// A native notice has no content process or interactive page beneath it.
-    pub isolation_notice: Option<super::site_navigation::Notice>,
+    pub(super) isolation_notice: Option<super::site_navigation::Notice>,
     /// Latest painted frame.
     pub frame: Option<Frame>,
     pub title: String,

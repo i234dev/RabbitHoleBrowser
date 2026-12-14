@@ -9,7 +9,7 @@ use rabbithole_engine::gfx::Rect;
 use winit::keyboard::NamedKey;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::gui) struct Select {
+pub(crate) struct Select {
     route: Route,
     node: NodeId,
     control: Rect,
