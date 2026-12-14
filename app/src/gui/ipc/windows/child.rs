@@ -103,6 +103,7 @@ const LIMITS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Renderer,
+    Interpreter,
     ScriptParser,
 }
 
@@ -111,6 +112,21 @@ enum Role {
 const PARSER_MEMORY: usize = 512 << 20;
 
 impl Role {
+    fn renderer() -> Self {
+        let js = std::env::var("RABBITHOLE_JIT").ok();
+        let wasm = std::env::var("RH_WASM_JIT").ok();
+        Self::for_options(js.as_deref(), wasm.as_deref())
+    }
+
+    fn for_options(js: Option<&str>, wasm: Option<&str>) -> Self {
+        let js = js.and_then(|v| runtime_option("RABBITHOLE_JIT", v));
+        if js.as_deref() == Some("off") && wasm == Some("0") {
+            Self::Interpreter
+        } else {
+            Self::Renderer
+        }
+    }
+
     fn limits(self) -> JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
@@ -132,12 +148,25 @@ impl Role {
     fn mitigations(self) -> u64 {
         // WinBase.h PROCESS_CREATION_MITIGATION_POLICY_*_ALWAYS_ON.
         const DISABLE_WIN32K: u64 = 1 << 28;
+        const DISABLE_EXTENSION_POINTS: u64 = 1 << 32;
         const PROHIBIT_DYNAMIC_CODE: u64 = 1 << 36;
+        const NO_REMOTE_IMAGES: u64 = 1 << 52;
+        const NO_LOW_LABEL_IMAGES: u64 = 1 << 56;
+        const PREFER_SYSTEM32: u64 = 1 << 60;
+        let base = DISABLE_WIN32K | DISABLE_EXTENSION_POINTS
+            | NO_REMOTE_IMAGES | NO_LOW_LABEL_IMAGES | PREFER_SYSTEM32;
         match self {
-            Self::Renderer => DISABLE_WIN32K,
-            Self::ScriptParser => DISABLE_WIN32K | PROHIBIT_DYNAMIC_CODE,
+            Self::Renderer => base,
+            Self::Interpreter | Self::ScriptParser => base | PROHIBIT_DYNAMIC_CODE,
         }
     }
+}
+
+fn restricted_loading(win32k: u32, extensions: u32, images: u32) -> bool {
+    // Win32k and legacy extension points must be disabled. Require all
+    // three enforcement bits of PROCESS_MITIGATION_IMAGE_LOAD_POLICY.
+    // The higher audit bits do not establish that an image is refused.
+    win32k & 1 == 1 && extensions & 1 == 1 && images & 0b111 == 0b111
 }
 
 fn locked_dynamic_code(policy: u32) -> bool {
@@ -186,11 +215,15 @@ fn verify(process: HANDLE, job: HANDLE, role: Role) -> io::Result<()> {
         if count < 4 || groups.GroupCount != 0 {
             return Err(denied());
         }
-        let mut policy = 0u32;
-        checked(GetProcessMitigationPolicy(process, ProcessSystemCallDisablePolicy, (&raw mut policy).cast(), 4))?;
+        let mut win32k = 0u32;
+        let mut extensions = 0u32;
+        let mut images = 0u32;
+        checked(GetProcessMitigationPolicy(process, ProcessSystemCallDisablePolicy, (&raw mut win32k).cast(), 4))?;
+        checked(GetProcessMitigationPolicy(process, ProcessExtensionPointDisablePolicy, (&raw mut extensions).cast(), 4))?;
+        checked(GetProcessMitigationPolicy(process, ProcessImageLoadPolicy, (&raw mut images).cast(), 4))?;
         let mut in_job = 0;
         checked(IsProcessInJob(process, job, &mut in_job))?;
-        if policy & 1 == 0 || in_job == 0 {
+        if !restricted_loading(win32k, extensions, images) || in_job == 0 {
             return Err(denied());
         }
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -204,7 +237,7 @@ fn verify(process: HANDLE, job: HANDLE, role: Role) -> io::Result<()> {
         if !role.accepts_job(&limits) {
             return Err(denied());
         }
-        if role == Role::ScriptParser {
+        if role != Role::Renderer {
             let mut dynamic = 0u32;
             checked(GetProcessMitigationPolicy(process, ProcessDynamicCodePolicy, (&raw mut dynamic).cast(), 4))?;
             if !locked_dynamic_code(dynamic) {
@@ -219,7 +252,7 @@ pub(super) const WINDOWS_LAYERS: [&str; 4] = ["restricted token", "LPAC", "job",
 
 pub fn check_sandbox() -> io::Result<Vec<String>> {
     // SAFETY: NULL selects our own immediate job for the queries.
-    verify(unsafe { GetCurrentProcess() }, null_mut(), Role::Renderer)?;
+    verify(unsafe { GetCurrentProcess() }, null_mut(), Role::renderer())?;
     Ok(WINDOWS_LAYERS.map(String::from).into())
 }
 
@@ -380,7 +413,7 @@ fn environment(cmd: &Command, pipe: HANDLE) -> io::Result<(Vec<u16>, Vec<u16>)> 
 }
 
 pub fn spawn_with_channel(cmd: Command, child_end: OwnedHandle) -> io::Result<Child> {
-    spawn(cmd, child_end, Role::Renderer)
+    spawn(cmd, child_end, Role::renderer())
 }
 
 pub(super) fn spawn_parser(cmd: Command, child_end: OwnedHandle) -> io::Result<Child> {
@@ -574,6 +607,23 @@ mod tests {
             assert_eq!(WaitForSingleObject(process.as_raw_handle(), 5_000), WAIT_OBJECT_0);
         }
         Ok(())
+    }
+
+    #[test]
+    fn renderer_loading_requires_enforcement_and_both_off_switches_disable_code_generation() {
+        assert!(restricted_loading(1, 1, 7));
+        assert!(!restricted_loading(0, 1, 7));
+        assert!(!restricted_loading(1, 0, 7));
+        for bits in 0..7 {
+            assert!(!restricted_loading(1, 1, bits | 0b11000));
+        }
+        let dynamic = 1u64 << 36;
+        for (js, wasm) in [(None, None), (Some("off"), None), (None, Some("0")),
+            (Some("off"), Some("1")), (Some("on"), Some("0"))] {
+            assert_eq!(Role::for_options(js, wasm).mitigations() & dynamic, 0);
+        }
+        assert_eq!(Role::for_options(Some("FALSE"), Some("0")).mitigations(), Role::Renderer.mitigations() | dynamic);
+        assert_eq!(Role::ScriptParser.mitigations(), Role::Interpreter.mitigations());
     }
 
     #[test]

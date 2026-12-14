@@ -679,6 +679,9 @@ blinding or protect against arbitrary native code within the renderer.
 checks `RH_WASM_JIT=0` independently. The Windows launcher passes the
 normalized JavaScript switch, threshold, WebAssembly switch and GC stress
 mode to its renderers. Only the parsed values cross the process boundary.
+With both switches explicitly off, Windows also prohibits dynamic code in
+the renderer. Turning off JavaScript compilation alone leaves the WebAssembly
+compiler available.
 
 ## Sandbox per platform
 
@@ -835,6 +838,11 @@ policy before starting workers. The browser requires exactly one initial
 duplicates. A launch failure reports a crashed tab. If the replacement fails
 before painting the crash page, the browser waits for a new navigation.
 Windows has no unsandboxed retry or `RH_SANDBOX=0` mode.
+
+The process creation policy disables legacy extension points and rejects
+executable images from remote locations or with a low mandatory integrity
+label. It prefers System32 when resolving DLL names. The browser and child
+both query the enforced policies. Audit flags alone fail these checks.
 
 The process starts detached from the console. MSVC delays loading the GUI
 libraries until the browser uses them. The renderer environment includes
