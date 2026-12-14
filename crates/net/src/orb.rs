@@ -1,4 +1,4 @@
-//! Opaque Response Blocking (ORB, the Fetch standard's successor of
+//! Opaque Response Blocking (ORB, the proposed Fetch successor of
 //! Chromium's CORB): a cross-origin response that a `no-cors` request got must
 //! not reach the page when its type is one a page cannot use but could steal
 //! (HTML, XML, JSON, documents), because the bytes would sit in the renderer's
@@ -20,7 +20,8 @@
 //! cross-origin to the request's initiator. Navigations (`document`, `frame`,
 //! `iframe`) and `cors`/`same-origin` requests are never touched.
 //!
-//! The rules, by the response's `Content-Type`:
+//! The rules, by the response's `Content-Type` (Fetch's last valid MIME type
+//! across repeated and comma-separated field values):
 //!
 //! - documents and archives (PDF, zip, gzip, office, `text/csv`,
 //!   `text/event-stream`, protobuf, multipart): blocked;
@@ -28,12 +29,13 @@
 //!   blocked with `nosniff`, with a non-2xx status or when partial; otherwise
 //!   blocked if the body looks like HTML, XML or JSON, or is empty (a mislabeled
 //!   image or script passes, as in CORB);
-//! - `text/plain` and unknown types: blocked with `nosniff` or an error
-//!   status; otherwise blocked only if the body looks like HTML, XML or JSON;
-//! - no `Content-Type`: allowed, but with `nosniff` only an image, audio or
-//!   video signature passes;
-//! - JavaScript, images, audio, video, fonts and wasm: allowed unless the
-//!   body starts with a JSON anti-hijacking prefix; a 206 range of an image or
+//! - `text/plain` and unknown types: blocked on error, or when they look like
+//!   HTML, XML or JSON. With `nosniff`, only image or media signatures on
+//!   unknown types pass;
+//! - no `Content-Type`: with `nosniff` or an error status only an image,
+//!   audio or video signature passes;
+//! - JavaScript, SVG, font loads and wasm: checked for anti-hijacking prefixes.
+//!   Images, audio and video also undergo the document checks. A 206 range of an image or
 //!   media response is allowed only when it starts at byte 0 or an earlier
 //!   range of the same URL was allowed;
 //! - CSS: allowed.
@@ -44,9 +46,9 @@
 //! instead returned an empty body with the headers stripped; the ORB
 //! specification uses the network error.)
 //!
-//! Differences from the ORB specification: it is an allowlist there (a
-//! `text/plain` or font response is blocked; here it passes unless it looks
-//! like HTML, XML or JSON, as in CORB, which is what real sites need); scripts
+//! Differences from the [Fetch ORB proposal](https://whatpr.org/fetch/1442.html#opaque-response-safelist-check):
+//! this is still a denylist with bounded document checks. Font element loads
+//! and plain text that passes the checks are supported for compatibility. Scripts
 //! are not validated by a JavaScript parse (a script labeled as HTML passes
 //! when its start is not HTML); the JSON check scans syntax in the first window
 //! instead of parsing the whole body; and for a script a leading `<!--` is not
@@ -76,7 +78,7 @@ pub enum Sniff {
     Ambiguous,
     /// A type that is fine by its label: block only a JSON anti-hijacking prefix.
     Breaker,
-    /// No label and `nosniff`: allow only an image, audio or video signature.
+    /// Require an image, audio or video signature.
     Media,
 }
 
@@ -122,6 +124,7 @@ enum Kind {
     PlainText,
     Js,
     Css,
+    Svg,
     Image,
     Media,
     Font,
@@ -143,13 +146,15 @@ fn is_js(essence: &str) -> bool {
     ) || essence.strip_prefix("text/javascript").is_some_and(|rest| matches!(rest, "1.0" | "1.1" | "1.2" | "1.3" | "1.4" | "1.5"))
 }
 
-fn kind_of(headers: &[(String, String)]) -> Kind {
-    let Some(value) = header(headers, "content-type") else { return Kind::Missing };
-    let essence = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    if essence.is_empty() || !essence.contains('/') {
+fn kind_of(headers: &[(String, String)], dest: Destination) -> Kind {
+    // Match the type extracted by Fetch, including quoted commas, invalid
+    // values and repeated fields. A different first field must not decide ORB.
+    let values = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str());
+    let mime = crate::mime::from_content_type_headers(values);
+    let e = mime.split(';').next().unwrap_or("");
+    if e.is_empty() {
         return Kind::Missing;
     }
-    let e = essence.as_str();
     if is_js(e) {
         return Kind::Js;
     }
@@ -161,12 +166,20 @@ fn kind_of(headers: &[(String, String)]) -> Kind {
         "text/json" | "application/json" => return Kind::Json,
         "application/wasm" => return Kind::Wasm,
         "application/ogg" => return Kind::Media,
-        "image/svg+xml" => return Kind::Image,
+        "image/svg+xml" => return Kind::Svg,
         "application/vnd.ms-fontobject" => return Kind::Font,
-        // A DASH manifest is an XML document a media element's player fetches.
-        "application/dash+xml" => return Kind::Other,
-        "application/pdf" | "application/zip" | "application/x-zip-compressed" | "application/gzip" | "application/x-gzip" | "application/x-rar-compressed" | "application/vnd.rar" | "application/x-7z-compressed" | "application/msword" | "application/rtf"
-        | "application/x-protobuf" | "multipart/byteranges" | "multipart/signed" | "text/csv" | "text/event-stream" => return Kind::Document,
+        // Manifests and captions are never images. Keep the legacy image
+        // check in effect here, before forwarding any bytes to a renderer.
+        "application/dash+xml" | "application/vnd.apple.mpegurl" | "audio/mpegurl" | "text/vtt" if dest == Destination::Image => return Kind::Document,
+        "application/dash+xml" if matches!(dest, Destination::Audio | Destination::Video) => return Kind::Other,
+        "application/pdf" | "application/zip" | "application/x-zip-compressed" | "application/gzip" | "application/x-gzip"
+        | "application/x-rar-compressed" | "application/vnd.rar" | "application/x-7z-compressed" | "application/rtf"
+        | "application/msexcel" | "application/mspowerpoint" | "application/msword" | "application/msword-template"
+        | "application/vnd.ces-quickpoint" | "application/vnd.ces-quicksheet" | "application/vnd.ces-quickword"
+        | "application/vnd.msword" | "application/vnd.presentation-openxml" | "application/vnd.presentation-openxmlm"
+        | "application/vnd.spreadsheet-openxml" | "application/vnd.wordprocessing-openxml"
+        | "application/x-protobuf" | "application/x-protobuffer" | "multipart/byteranges" | "multipart/signed"
+        | "text/csv" | "text/event-stream" => return Kind::Document,
         _ => {}
     }
     if e.ends_with("+json") {
@@ -193,6 +206,16 @@ fn kind_of(headers: &[(String, String)]) -> Kind {
 fn is_nosniff(headers: &[(String, String)]) -> bool {
     // The first comma-separated value of the first header (Fetch "determine nosniff").
     header(headers, "x-content-type-options").is_some_and(|v| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("nosniff"))
+}
+
+/// The legacy image-only check also runs in thread mode without full ORB.
+/// Keep its document and nosniff decisions consistent with the broker.
+pub(crate) fn blocks_image_headers(headers: &[(String, String)]) -> bool {
+    match kind_of(headers, Destination::Image) {
+        Kind::Document => true,
+        Kind::Html | Kind::Json | Kind::Xml => is_nosniff(headers),
+        _ => false,
+    }
 }
 
 /// First byte of a `Content-Range: bytes a-b/c` value; None when absent or malformed.
@@ -233,7 +256,7 @@ pub fn applies(meta: &Meta) -> bool {
 /// same URL passed the check as a media response (lets later 206 ranges of an
 /// image or media response through, since they do not start at byte 0).
 pub fn classify_head(meta: &Meta, prior_range_allowed: bool) -> HeadVerdict {
-    let kind = kind_of(meta.headers);
+    let kind = kind_of(meta.headers, meta.dest);
     let nosniff = is_nosniff(meta.headers);
     let ok = (200..300).contains(&meta.status);
     let partial = meta.status == 206;
@@ -255,12 +278,14 @@ pub fn classify_head(meta: &Meta, prior_range_allowed: bool) -> HeadVerdict {
             } else if partial && !from_start {
                 // The window would not be the start of the document.
                 if prior_range_allowed && matches!(meta.dest, Destination::Audio | Destination::Video | Destination::Image) { HeadVerdict::Allow } else { HeadVerdict::Block }
+            } else if nosniff {
+                HeadVerdict::Sniff(Sniff::Media)
             } else {
                 HeadVerdict::Sniff(Sniff::Ambiguous)
             }
         }
         Kind::Missing => {
-            if nosniff {
+            if nosniff || !ok {
                 HeadVerdict::Sniff(Sniff::Media)
             } else {
                 HeadVerdict::Allow
@@ -268,7 +293,9 @@ pub fn classify_head(meta: &Meta, prior_range_allowed: bool) -> HeadVerdict {
         }
         Kind::Css => HeadVerdict::Allow,
         Kind::Image | Kind::Media if partial && !from_start && !prior_range_allowed => HeadVerdict::Block,
-        Kind::Js | Kind::Image | Kind::Media | Kind::Font | Kind::Wasm => HeadVerdict::Sniff(Sniff::Breaker),
+        Kind::Image | Kind::Media => HeadVerdict::Sniff(Sniff::Ambiguous),
+        Kind::Font if meta.dest != Destination::Font => HeadVerdict::Block,
+        Kind::Js | Kind::Svg | Kind::Font | Kind::Wasm => HeadVerdict::Sniff(Sniff::Breaker),
     }
 }
 
@@ -590,7 +617,7 @@ pub fn gate(meta: &Meta, body: Box<dyn Read + Send>, prior_range_allowed: bool) 
             match classify_body(sniff, meta.dest, &head, complete) {
                 Verdict::Block => Err(GateError::Blocked(match sniff {
                     Sniff::Breaker => "the body starts with a JSON anti-hijacking prefix",
-                    Sniff::Media => "nosniff response without a type, and not an image or media file",
+                    Sniff::Media => "unconfirmed response without an image or media signature",
                     _ => "the body looks like HTML, XML or JSON (or is empty)",
                 })),
                 Verdict::Allow => Ok(Passed { body: Box::new(Replay { head, pos: 0, rest: body }), checked: true }),
@@ -600,11 +627,12 @@ pub fn gate(meta: &Meta, body: Box<dyn Read + Send>, prior_range_allowed: bool) 
 }
 
 fn block_reason(meta: &Meta) -> &'static str {
-    match kind_of(meta.headers) {
+    match kind_of(meta.headers, meta.dest) {
         Kind::Html => "HTML response to a cross-origin no-cors request that cannot be confirmed",
         Kind::Json => "JSON response to a cross-origin no-cors request that cannot be confirmed",
         Kind::Xml => "XML response to a cross-origin no-cors request that cannot be confirmed",
         Kind::Document => "document response to a cross-origin no-cors request",
+        Kind::Font => "font response to a non-font cross-origin no-cors request",
         _ if meta.status == 206 => "partial response that cannot be checked",
         _ if !(200..300).contains(&meta.status) => "error response of an unconfirmed type",
         _ => "nosniff response of an unconfirmed type",
@@ -694,6 +722,8 @@ mod tests {
             ("application/xml", b"<?xml?>", Block),
             ("application/atom+xml", b"<?xml version=\"1.0\"?><feed/>", Block),
             ("application/rss+xml", b"<?xml?><rss/>", Block),
+            ("application/dash+xml", b"<?xml?><MPD/>", Block),
+            ("application/dash+xml", b"", Block),
             // A mislabeled image or script is not a document (as in CORB).
             ("text/html", b"\x89PNG\r\n\x1a\n", Allow),
             ("text/html", b"window.x = 1;", Allow),
@@ -792,7 +822,7 @@ mod tests {
 
     #[test]
     fn plain_text_and_unknown_types_are_sniffed() {
-        for ct in ["text/plain", "application/octet-stream", "x/x", "application/x-www-form-urlencoded", "application/jsonp", "text/x-json", "application/json+blah", "text/blahxml", "application/dash+xml"] {
+        for ct in ["text/plain", "application/octet-stream", "x/x", "application/x-www-form-urlencoded", "application/jsonp", "text/x-json", "application/json+blah", "text/blahxml"] {
             let c = Case::new(Script, ct, 200);
             assert_eq!(c.run(b"alert(1)"), Allow, "{ct}");
             assert_eq!(c.run(b"  \n<!DOCTYPE html><html>"), Block, "{ct}");
@@ -839,11 +869,12 @@ mod tests {
         assert_eq!(c.run(b"alert(1)"), Block);
         let c = Case::new(Script, "text/plain", 200).header("x-content-type-options", "other");
         assert_eq!(c.run(b"alert(1)"), Allow);
-        // Usable types and unknown ones (sniffed by body) stay allowed.
+        // Known safe types and recognizable images stay allowed.
         assert_eq!(Case::new(Script, "text/javascript", 200).nosniff().run(b"alert(1)"), Allow);
         assert_eq!(Case::new(Image, "image/png", 200).nosniff().run(b"\x89PNG"), Allow);
         assert_eq!(Case::new(Image, "application/octet-stream", 200).nosniff().run(b"\x89PNG"), Allow);
-        assert_eq!(Case::new(Image, "application/dash+xml", 200).nosniff().run(b"\x89PNG"), Allow);
+        assert_eq!(Case::new(Image, "application/octet-stream", 200).nosniff().run(b"var x = 1;"), Block);
+        assert_eq!(Case::new(Image, "application/dash+xml", 200).nosniff().run(b"\x89PNG"), Block);
         assert_eq!(Case::new(Image, "application/dash+xml", 200).run(b"<?xml version=\"1.0\"?><svg/>"), Block, "an SVG served as a DASH manifest");
     }
 
@@ -854,6 +885,17 @@ mod tests {
             "application/zip",
             "application/x-zip-compressed",
             "application/msword",
+            "application/msword-template",
+            "application/msexcel",
+            "application/mspowerpoint",
+            "application/vnd.ces-quickpoint",
+            "application/vnd.ces-quicksheet",
+            "application/vnd.ces-quickword",
+            "application/vnd.msword",
+            "application/vnd.presentation-openxml",
+            "application/vnd.presentation-openxmlm",
+            "application/vnd.spreadsheet-openxml",
+            "application/vnd.wordprocessing-openxml",
             "application/vnd.ms-excel",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/gzip",
@@ -861,13 +903,41 @@ mod tests {
             "application/x-rar-compressed",
             "application/vnd.oasis.opendocument.text",
             "application/x-protobuf",
+            "application/x-protobuffer",
             "multipart/byteranges",
             "multipart/signed",
             "text/csv",
             "text/event-stream",
         ] {
             assert_eq!(Case::new(Script, ct, 200).run(b"var a = 1;"), Block, "{ct}");
+            assert!(blocks_image_headers(&hdrs(&[("Content-Type", ct)])), "{ct}");
         }
+    }
+
+    #[test]
+    fn image_only_exclusions_and_non_font_requests_are_checked_before_ipc() {
+        // WPT fetch/orb/tentative/{img-mime-types-coverage,known-mime-type}.
+        for ct in ["application/dash+xml", "application/vnd.apple.mpegurl", "audio/mpegurl", "text/vtt"] {
+            assert_eq!(Case::new(Image, ct, 200).nosniff().run(b"GIF89a"), Block, "{ct}");
+            assert!(blocks_image_headers(&hdrs(&[("content-type", ct)])), "{ct}");
+        }
+        assert_eq!(Case::new(Video, "application/vnd.apple.mpegurl", 200).run(b"#EXTM3U\n"), Allow);
+        assert_eq!(Case::new(Script, "application/dash+xml", 200).run(b"var x = 1;"), Allow);
+        assert_eq!(Case::new(Script, "application/dash+xml", 200).nosniff().run(b"var x = 1;"), Block);
+        assert_eq!(Case::new(Empty, "font/ttf", 200).mode(RequestMode::NoCors).run(b"\0\x01\0\0"), Block);
+        assert_eq!(Case::new(Font, "font/ttf", 200).run(b"\0\x01\0\0"), Allow);
+        assert_eq!(Case::new(Empty, "font/ttf", 200).mode(RequestMode::Cors).run(b"\0\x01\0\0"), Allow);
+    }
+
+    #[test]
+    fn image_and_media_labels_do_not_override_document_signatures() {
+        for ct in ["image/png", "audio/mpeg", "video/mp4"] {
+            for body in [&b"<!doctype html>"[..], b"<?xml version='1.0'?>", br#"{"value":1}"#] {
+                assert_eq!(Case::new(Image, ct, 200).run(body), Block, "{ct}");
+            }
+        }
+        assert_eq!(Case::new(Image, "image/svg+xml", 200).run(b"<?xml version='1.0'?><svg/>"), Allow);
+        assert_eq!(Case::untyped(Image, 404).run(b"<html>"), Block);
     }
 
     #[test]
@@ -908,9 +978,17 @@ mod tests {
     }
 
     #[test]
-    fn first_content_type_wins() {
-        let c = Case::new(Image, "image/png", 200).header("content-type", "text/html");
-        assert_eq!(c.run(b"<html>"), Allow);
+    fn fetch_extracts_the_last_valid_content_type_before_orb() {
+        let c = Case::new(Image, "text/css", 200).header("Content-Type", "text/html");
+        assert_eq!(c.run(b"<html>"), Block);
+        let c = Case::new(Script, "text/javascript", 200).header("content-type", "application/json, */*, invalid").nosniff();
+        assert_eq!(c.run(b"var x;"), Block);
+        let c = Case::new(Image, r#"image/png; a="foo,bar", application/pdf"#, 200);
+        assert_eq!(c.run(b"GIF89a"), Block);
+        let c = Case::new(Script, "application/json", 200).header("content-type", r#"text/javascript; a="x,application/pdf""#).nosniff();
+        assert_eq!(c.run(b"var x;"), Allow);
+        let c = Case::new(Image, "text/html", 200).header("content-type", "image/svg+xml").nosniff();
+        assert_eq!(c.run(b"<svg/>"), Allow);
     }
 
     #[test]

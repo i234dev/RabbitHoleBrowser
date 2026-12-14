@@ -2236,27 +2236,7 @@ fn orb_blocks_image(req: &Request, url: &Url, headers: &[(String, String)]) -> b
     if client.origin() == url.origin() {
         return false;
     }
-    let mime = crate::mime::from_content_type_headers(headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
-    let essence = mime.split(';').next().unwrap_or("");
-    const NEVER_SNIFFED: &[&str] = &["application/dash+xml", "application/gzip", "application/msexcel", "application/mspowerpoint", "application/msword",
-        "application/msword-template", "application/pdf", "application/vnd.apple.mpegurl", "application/vnd.ces-quickpoint", "application/vnd.ces-quicksheet",
-        "application/vnd.ces-quickword", "application/vnd.ms-excel", "application/vnd.ms-excel.sheet.macroenabled.12", "application/vnd.ms-powerpoint",
-        "application/vnd.ms-powerpoint.presentation.macroenabled.12", "application/vnd.ms-word", "application/vnd.ms-word.document.12",
-        "application/vnd.ms-word.document.macroenabled.12", "application/vnd.msword",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation", "application/vnd.openxmlformats-officedocument.presentationml.template",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
-        "application/vnd.presentation-openxml", "application/vnd.presentation-openxmlm", "application/vnd.spreadsheet-openxml",
-        "application/vnd.wordprocessing-openxml", "application/x-gzip", "application/x-protobuf", "application/x-protobuffer", "application/zip",
-        "audio/mpegurl", "multipart/byteranges", "multipart/signed", "text/event-stream", "text/csv", "text/vtt"];
-    if NEVER_SNIFFED.contains(&essence) {
-        return true;
-    }
-    let nosniff = headers.iter().find(|(k, _)| k == "x-content-type-options")
-        .is_some_and(|(_, v)| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("nosniff"));
-    let html_json_xml = essence == "text/html" || essence == "application/json" || essence == "text/json" || essence.ends_with("+json")
-        || ((essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml")) && essence != "image/svg+xml");
-    nosniff && html_json_xml
+    crate::orb::blocks_image_headers(headers)
 }
 
 fn wire_content_type(headers: &[(String, String)]) -> (String, Option<String>) {
