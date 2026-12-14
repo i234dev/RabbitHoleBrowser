@@ -137,6 +137,38 @@ parent.postMessage('denied','*');
 fetch('/denied-script-ran');
 </script>"#;
 
+// The header sticks until its 760px container ends. Its inner clip and
+// the foreground covering part of the fixed iframe move with their layers.
+const LAYER_OWNER: &str = r#"<!doctype html>
+<style>
+html,body{margin:0;background:#2468ac}
+iframe{display:block;width:230px;height:100px;border:0}
+#fixed{position:fixed;left:40px;top:80px}
+header{position:sticky;top:50px;margin-left:350px;width:230px;height:100px}
+#clip{overflow:hidden;width:180px;height:68px}
+#cover{position:fixed;left:40px;top:80px;width:60px;height:100px;background:#a165bb;z-index:10}
+#stripe{position:absolute;left:750px;top:355px;width:50px;height:24px;background:#774422}
+</style>
+<script>
+window.actions = '';
+window.addEventListener('message', function(e) {
+    if (e.origin !== '$B' || e.data !== 'clicked') return;
+    if (e.source === document.getElementById('fixed').contentWindow) window.actions += 'F';
+    if (e.source === document.getElementById('sticky').contentWindow) window.actions += 'S';
+});
+</script>
+<body>
+<section style="height:760px"><div style="height:240px"></div>
+<header><div id="clip"><iframe id="sticky" src="$B/layer-sticky"></iframe></div></header></section>
+<iframe id="fixed" src="$B/layer-fixed"></iframe>
+<div id="cover" onclick="window.actions+='C'"></div>
+<div id="stripe"></div><div style="height:2300px"></div>"#;
+
+fn layer_child(color: &str) -> String {
+    format!(r#"<!doctype html><style>html,body{{margin:0;height:100%;background:{color}}}</style>
+        <body onclick="parent.postMessage('clicked','$A')"></body>"#)
+}
+
 // The outer iframe occupies y=60..240. Its child starts at y=120 and
 // extends to y=360, overlapping the owner's input except for ancestor
 // clipping. Controls are 160px wide so x=220 samples only solid backgrounds.
@@ -414,6 +446,9 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/input-owner" => INPUT_OWNER.into(),
         "/input-middle" => INPUT_MIDDLE.into(),
         "/input-leaf" => INPUT_LEAF.into(),
+        "/layer-owner" => LAYER_OWNER.into(),
+        "/layer-fixed" => layer_child("#cc8811"),
+        "/layer-sticky" => layer_child("#33bbee"),
         "/video-owner" => VIDEO_OWNER.into(),
         "/video-vp9" => video_document("/video-data-vp9", ""),
         "/video-av1" => video_document("/video-data-av1", r#"video/mp4; codecs="av01.0.00M.08""#),
@@ -853,6 +888,86 @@ expect-eval window.ownerKeys 1
 expect-eval document.getElementById('owner').value rootok
 expect-eval window.unexpected false
 expect-tabs 1"#;
+
+#[test]
+fn desktop_fixed_and_sticky_frames_follow_scroll_between_repaints() {
+    // Wheel and shot run without draining renderer replies. The first
+    // scrollY query can reply before the worker flushes its batch. The
+    // second runs in a later batch, after that flush, without a timed wait.
+    let script = r#"open $A/layer-owner
+wait-load 20
+expect-frames 2
+wait-eval document.readyState complete
+expect-eval window.scrollY 0
+shot initial
+wheel 990 440 0 340
+shot pinned
+wait-eval window.scrollY 340
+expect-eval window.scrollY 340
+shot pinned-settled
+click 80 130
+wait-eval window.actions C
+click 190 130
+wait-eval window.actions CF
+click 400 90
+wait-eval window.actions CFS
+wheel 990 440 0 310
+shot edge
+wait-eval window.scrollY 650
+expect-eval window.scrollY 650
+shot edge-settled
+wheel 990 440 0 130
+shot outside
+wait-eval window.scrollY 780
+expect-eval window.scrollY 780
+shot outside-settled
+wheel 990 440 0 -440
+shot returned
+click 400 90
+wait-eval window.actions CFSS
+expect-eval window.scrollY 340
+shot returned-settled
+wheel 990 440 0 -340
+shot initial-again
+wait-eval window.scrollY 0
+expect-eval window.scrollY 0
+shot final
+expect-frames 2"#;
+    loopback_session(script, 12, |dir| {
+        let owner = [0x24, 0x68, 0xac];
+        let fixed = [0xcc, 0x88, 0x11];
+        let sticky = [0x33, 0xbb, 0xee];
+        let cover = [0xa1, 0x65, 0xbb];
+        let first = image::open(dir.join("initial.png")).unwrap().into_rgb8();
+        let top = (0..first.height()).find(|&y| first.get_pixel(990, y).0 == owner).unwrap();
+        for (name, header) in [
+            ("initial", Some(240)), ("pinned", Some(50)), ("pinned-settled", Some(50)),
+            ("edge", Some(10)), ("edge-settled", Some(10)),
+            ("outside", None), ("outside-settled", None),
+            ("returned", Some(50)), ("returned-settled", Some(50)),
+            ("initial-again", Some(240)), ("final", Some(240)),
+        ] {
+            let shot = image::open(dir.join(format!("{name}.png"))).unwrap().into_rgb8();
+            // This stripe moves with the document, so a no-op scroll cannot
+            // masquerade as an immediate repaint with correctly pinned layers.
+            let stripe = if header == Some(50) { [0x77, 0x44, 0x22] } else { owner };
+            assert_eq!(shot.get_pixel(770, top + 25).0, stripe, "{name} document scroll");
+            for y in 0..350 {
+                let pinned = (80..180).contains(&y);
+                let visible = header.is_some_and(|start| (start..start + 68).contains(&y));
+                for (x, expected) in [
+                    (80, if pinned { cover } else { owner }),
+                    (190, if pinned { fixed } else { owner }),
+                    (400, if visible { sticky } else { owner }),
+                    (529, if visible { sticky } else { owner }),
+                    (530, owner),
+                ] {
+                    assert_eq!(shot.get_pixel(x, top + y).0, expected, "{name} at {x},{y}");
+                }
+            }
+        }
+    });
+}
 
 #[test]
 fn desktop_nested_frames_clip_and_revoke_input_with_their_surfaces() {
