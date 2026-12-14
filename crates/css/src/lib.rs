@@ -654,12 +654,16 @@ impl<'a> Parser<'a> {
     /// Consume tokens up to (not including) `}` at depth 0 or `;`/`{` as
     /// requested. Returns the slice consumed.
     fn consume_until(&mut self, stop_semicolon: bool, stop_brace: bool) -> &'a [Token] {
+        self.consume_components(stop_semicolon, stop_brace, true)
+    }
+
+    fn consume_components(&mut self, stop_semicolon: bool, stop_brace: bool, nested: bool) -> &'a [Token] {
         let start = self.pos;
         let mut nest = Nesting::default();
         while let Some(t) = self.peek() {
             match t {
                 Token::OpenBrace if nest.is_empty() && stop_brace => break,
-                Token::CloseBrace if nest.is_empty() => break,
+                Token::CloseBrace if nested && nest.is_empty() => break,
                 Token::Semicolon if nest.is_empty() && stop_semicolon => break,
                 t => nest.feed(t),
             }
@@ -703,13 +707,7 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             match self.peek() {
                 None => break,
-                Some(Token::CloseBrace) => {
-                    if top_level {
-                        self.pos += 1;
-                        continue;
-                    }
-                    break;
-                }
+                Some(Token::CloseBrace) if !top_level => break,
                 Some(Token::AtKeyword(name)) => {
                     let name = name.to_ascii_lowercase();
                     self.pos += 1;
@@ -856,9 +854,12 @@ impl<'a> Parser<'a> {
                 }
                 Some(_) => {
                     allow_namespace = false;
-                    let prelude = self.consume_until(false, true);
+                    // CSS Syntax §5.5.3: at the top level, an unmatched
+                    // closing brace is part of the bad selector. Consume
+                    // its block and continue with the following rules.
+                    let prelude = self.consume_components(false, true, !top_level);
                     if self.peek() != Some(&Token::OpenBrace) {
-                        // Garbage until EOF
+                        // No block before the end of the rule list.
                         break;
                     }
                     let inner = self.consume_block();
@@ -1590,6 +1591,18 @@ mod tests {
         assert!(matches("(height = 0)"));
         assert!(!matches("(width = 100.01px)"));
         assert!(!matches("(width = 100)"));
+    }
+
+    #[test]
+    fn a_bad_top_level_selector_does_not_hide_the_rest_of_the_sheet() {
+        for prefix in [")]}'\n{}", ".invalid } #not-a-rule { color: green }", "} #not-a-rule { color: green }"] {
+            let sheet = parse_stylesheet(&format!("{prefix} #target {{ color: red }}"));
+            let env = MediaEnv { width: 100., height: 100., screen: true, scripting: true };
+            let mut rules = Vec::new();
+            sheet.active_rules(&env, &mut rules);
+            assert_eq!(rules.len(), 1, "{prefix}");
+            assert_eq!(rules[0].declarations[0].value, [Token::Ident("red".into())]);
+        }
     }
 
     #[test]
