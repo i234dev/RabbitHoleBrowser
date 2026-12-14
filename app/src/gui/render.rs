@@ -118,6 +118,19 @@ impl App {
             let vp = self.css_viewport();
             draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
         }
+        if let Some(message) = self.tab().and_then(|tab| tab.isolation_notice) {
+            // This state has no content process. Use only native chrome and
+            // the normal Reload button, including on the very first launch.
+            let s = chrome.s;
+            let line = 26.0 * s;
+            let top = area.y + area.h * 0.5 - line;
+            let title = Rect::new(area.x, top, area.w, line);
+            let hint = Rect::new(area.x, top + line, area.w, line);
+            self.canvas.push_clip(area);
+            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 17.0 * s, message.title(), title, pal().text);
+            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 14.0 * s, message.hint(), hint, pal().text_muted);
+            self.canvas.pop_clip();
+        }
         self.draw_hang_bar();
         self.draw_crash_bar();
         let t = scrollstats::start();
@@ -427,7 +440,7 @@ impl App {
         let p = pal();
         [p.chrome_bg, p.text, p.text_muted, p.field_bg].map(|c| c.to_u32()).hash(&mut h);
         (self.canvas.width, self.canvas.height).hash(&mut h);
-        tab.map(|t| (t.can_go_back(), t.can_go_forward())).hash(&mut h);
+        tab.map(|t| (t.can_go_back(), t.can_go_forward(), t.isolation_notice.is_some())).hash(&mut h);
         self.is_bookmarked().hash(&mut h);
         self.hover_button.map(|b| ToolButton::ALL.iter().position(|x| *x == b)).hash(&mut h);
         self.tabs.len().hash(&mut h);
@@ -451,7 +464,11 @@ impl App {
         let p = *pal();
         let r = chrome.security_icon();
         let editing = self.ui_focus == UiFocus::Url && self.url_edited;
-        let sec = if editing { Security::None } else { security_of(self.tab().and_then(|t| t.current_url.as_ref())) };
+        let sec = if editing || self.tab().is_some_and(|t| t.isolation_notice.is_some()) {
+            Security::None
+        } else {
+            security_of(self.tab().and_then(|t| t.current_url.as_ref()))
+        };
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         match sec {
             Security::Secure => {

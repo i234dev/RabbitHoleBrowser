@@ -5,7 +5,8 @@
 //!
 //! Process model (`RH_PROCESS_MODEL`): `site` (the default) puts the tabs of
 //! one site key (`ContentConfig::site`, see `sites`) in one renderer process,
-//! up to `RH_RENDERER_LIMIT` processes; `per-tab` starts one process per tab.
+//! up to `RH_RENDERER_LIMIT` web processes plus a dedicated internal renderer.
+//! A full pool refuses new sites. `per-tab` starts one process per tab.
 //! A process stays while any of its tabs lives. Closing one tab of a process
 //! that hosts others only ends that tab: the renderer keeps running, and a hung
 //! tab is abandoned (its thread runs on until the process ends), like thread
@@ -65,6 +66,8 @@ use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromCon
 use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
+mod admission;
+use admission::{Choice, Slot};
 
 // On Windows the session driver cannot tee the renderers' stderr. Count
 // decisions here, without keeping any request data or opening extra handles.
@@ -359,11 +362,8 @@ struct Process {
     pid: u32,
     /// The site key the process was started for (None: it takes no other tab).
     key: Option<String>,
-    /// Every key hosted here: `key`, and the ones that joined because of the
-    /// process limit.
-    keys: Mutex<Vec<String>>,
-    /// Holds several sites on purpose (the process limit): redirects do not move tabs.
-    shared: AtomicBool,
+    /// Never reuse a process whose sole tab is moving into its replacement.
+    retiring: AtomicBool,
     /// No tab may join: the last tab left, or the renderer died. Set under
     /// the `tabs` lock.
     closing: AtomicBool,
@@ -464,7 +464,7 @@ impl NetStream {
 impl Process {
     /// The site policy's view of this process.
     fn scope(&self) -> Scope {
-        Scope::new(lock(&self.keys).clone(), self.restrict)
+        Scope::new(self.key.iter().filter(|k| !sites::is_opaque(k)).cloned().collect(), self.restrict)
     }
 
     /// Log a refusal the first time for its kind in this process.
@@ -563,8 +563,14 @@ impl Process {
         true
     }
 
-    fn slot(&self) -> Slot {
-        Slot { primary: self.key.clone(), keys: lock(&self.keys).clone(), tabs: lock(&self.tabs).len() }
+    fn slot(&self) -> Slot<'_> {
+        let tabs = lock(&self.tabs);
+        Slot {
+            site: self.key.as_deref(),
+            partition: None,
+            sole: if tabs.len() == 1 { tabs.keys().next().copied() } else { None },
+            retiring: self.retiring.load(Ordering::SeqCst),
+        }
     }
 
     fn send(&self, msg: &ToRenderer) {
@@ -574,67 +580,6 @@ impl Process {
     fn entry(&self, tab: u64, epoch: u64) -> Option<Arc<TabEntry>> {
         lock(&self.tabs).get(&(tab, epoch)).cloned()
     }
-}
-
-/// What the choice of a process looks at.
-pub(crate) struct Slot {
-    pub primary: Option<String>,
-    pub keys: Vec<String>,
-    pub tabs: usize,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Choice {
-    /// The process at this index already hosts the key.
-    Reuse(usize),
-    /// The limit is reached: join this process (the web one with fewest tabs).
-    Fallback(usize),
-    New,
-}
-
-/// Per-tab mode, opaque documents and keyless tabs always get a new process.
-/// Internal pages can reuse their dedicated process. At the limit only a new
-/// web site can join the live web process with the fewest tabs.
-pub(crate) fn choose(slots: &[Slot], key: Option<&str>, model: ProcessModel, limit: usize) -> Choice {
-    if model == ProcessModel::PerTab {
-        return Choice::New;
-    }
-    if let Some(key) = key.filter(|k| !sites::is_opaque(k)) {
-        if let Some(i) = slots.iter().position(|s| s.keys.iter().any(|k| k == key)) {
-            return Choice::Reuse(i);
-        }
-    }
-    if slots.len() < limit || !key.is_some_and(sites::is_web) {
-        return Choice::New;
-    }
-    let web = slots.iter().enumerate().filter(|(_, s)| s.primary.as_deref().is_some_and(sites::is_web));
-    match web.min_by_key(|(_, s)| s.tabs) {
-        Some((i, _)) => Choice::Fallback(i),
-        None => Choice::New,
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn renderer_limit_keeps_internal_opaque_and_keyless_tabs_out_of_web_processes() {
-    let web = "https://example.test";
-    let slots = [Slot { primary: Some(web.into()), keys: vec![web.into()], tabs: 1 }];
-    for key in [None, Some(sites::OPAQUE), Some("opaque:1"), Some(sites::INTERNAL)] {
-        assert_eq!(choose(&slots, key, ProcessModel::Site, 1), Choice::New, "{key:?}");
-    }
-    assert_eq!(choose(&slots, Some(web), ProcessModel::Site, 1), Choice::Reuse(0));
-    assert_eq!(choose(&slots, Some("https://other.test"), ProcessModel::Site, 1), Choice::Fallback(0));
-}
-
-#[cfg(test)]
-#[test]
-fn renderer_limit_preserves_the_dedicated_internal_process() {
-    let slots = [
-        Slot { primary: Some(sites::INTERNAL.into()), keys: vec![sites::INTERNAL.into()], tabs: 1 },
-        Slot { primary: Some("https://example.test".into()), keys: vec!["https://example.test".into()], tabs: 2 },
-    ];
-    assert_eq!(choose(&slots, Some(sites::INTERNAL), ProcessModel::Site, 1), Choice::Reuse(0));
-    assert_eq!(choose(&slots, Some("https://other.test"), ProcessModel::Site, 1), Choice::Fallback(1));
 }
 
 /// The renderer processes of this browser.
@@ -648,7 +593,6 @@ pub(crate) struct Host {
 }
 
 static HOST: OnceLock<Arc<Host>> = OnceLock::new();
-static LIMIT_LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 rabbithole_tls::thread_local! {
@@ -661,11 +605,6 @@ fn host() -> Arc<Host> {
         return host;
     }
     HOST.get_or_init(|| Arc::new(Host::new(process_model(), parse_limit(std::env::var("RH_RENDERER_LIMIT").ok().as_deref())))).clone()
-}
-
-/// Does the renderer process `pid` hold several sites on purpose?
-pub fn process_shared(pid: u32) -> bool {
-    lock(&host().procs).iter().any(|p| p.pid == pid && p.shared.load(Ordering::SeqCst))
 }
 
 /// The sandbox layers renderer process `pid` reported entering: None before
@@ -688,9 +627,22 @@ pub fn process_video_pictures(pid: u32) -> usize {
     process.map_or(0, |p| lock(&p.tabs).values().map(|e| e.videos.pictures()).sum())
 }
 
-/// Does the renderer process `pid` host `key` (a shared process that took it)?
-pub fn process_hosts(pid: u32, key: &str) -> bool {
-    !sites::is_opaque(key) && lock(&host().procs).iter().any(|p| p.pid == pid && lock(&p.keys).iter().any(|k| k == key))
+/// A renderer's grant cannot change during its lifetime. Do not rely on a
+/// recycled PID or on a previous worker epoch to authorize another tab.
+pub fn process_hosts(pid: u32, tab: u64, epoch: u64, key: &str) -> bool {
+    !sites::is_opaque(key) && lock(&host().procs).iter().any(|p| {
+        p.pid == pid && p.key.as_deref() == Some(key) && !p.closing.load(Ordering::SeqCst)
+            && !p.retiring.load(Ordering::SeqCst) && p.entry(tab, epoch).is_some()
+    })
+}
+
+/// Check before replacing the current browsing context. Host::start makes
+/// the authoritative decision while holding the same process-list lock.
+pub fn can_start_site(tab: u64, epoch: u64, key: Option<&str>) -> bool {
+    let host = host();
+    let mut procs = lock(&host.procs);
+    procs.retain(|p| !p.closing.load(Ordering::SeqCst));
+    host.admit(&procs, key, tab, epoch) != Choice::Full
 }
 
 /// Start a tab in a renderer process: an existing one that hosts its site key
@@ -737,6 +689,14 @@ impl Host {
         }
     }
 
+    fn admit(&self, procs: &[Arc<Process>], key: Option<&str>, tab: u64, epoch: u64) -> Choice {
+        if self.model == ProcessModel::PerTab {
+            return Choice::New;
+        }
+        let slots: Vec<_> = procs.iter().map(|p| p.slot()).collect();
+        admission::choose(&slots, key, None, self.limit, tab, epoch)
+    }
+
     fn start(self: &Arc<Self>, tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Receiver<Inbox>, busy: Arc<AtomicU64>) -> io::Result<u32> {
         let key = config.site.clone();
         let binding = config.window_context.clone();
@@ -769,26 +729,21 @@ impl Host {
         let process = {
             let mut procs = lock(&self.procs);
             procs.retain(|p| !p.closing.load(Ordering::SeqCst));
+            let mut replace = None;
             let joined = loop {
-                let slots: Vec<Slot> = procs.iter().map(|p| p.slot()).collect();
-                let (i, fallback) = match choose(&slots, key.as_deref(), self.model, self.limit) {
+                let i = match self.admit(&procs, key.as_deref(), tab, epoch) {
                     Choice::New => break None,
-                    Choice::Reuse(i) => (i, false),
-                    Choice::Fallback(i) => (i, true),
+                    Choice::Replace(i) => {
+                        replace = Some(i);
+                        break None;
+                    }
+                    Choice::Reuse(i) => i,
+                    Choice::Full => return Err(io::Error::new(io::ErrorKind::WouldBlock, sites::FULL)),
                 };
                 let p = procs[i].clone();
                 if !p.add_tab(tab, epoch, entry.clone()) {
                     procs.remove(i);
                     continue;
-                }
-                if fallback {
-                    if !LIMIT_LOGGED.swap(true, Ordering::Relaxed) {
-                        eprintln!("rabbithole: renderer process limit ({}) reached: sites now share processes", self.limit);
-                    }
-                    p.shared.store(true, Ordering::SeqCst);
-                    if let Some(key) = key.as_ref().filter(|k| !sites::is_opaque(k)) {
-                        lock(&p.keys).push(key.clone());
-                    }
                 }
                 break Some(p);
             };
@@ -801,6 +756,9 @@ impl Host {
                         let mut pending = lock(&self.pending);
                         pending.retain(|proc| proc.upgrade().is_some_and(|p| !p.exited.load(Ordering::Acquire)));
                         pending.push(Arc::downgrade(&p));
+                    }
+                    if let Some(i) = replace {
+                        procs[i].retiring.store(true, Ordering::SeqCst);
                     }
                     procs.push(p.clone());
                     p
@@ -870,9 +828,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         tabs: Mutex::new(HashMap::from([((tab, epoch), entry)])),
         cookies: config.loader.fetcher.cookies.clone().map(LocalCookieBroker),
         pid,
-        keys: Mutex::new(key.iter().filter(|k| !sites::is_opaque(k)).cloned().collect()),
         key,
-        shared: AtomicBool::new(false),
+        retiring: AtomicBool::new(false),
         closing: AtomicBool::new(false),
         restrict,
         net: Mutex::new(net_settings(config)),
@@ -2319,10 +2276,6 @@ pub(crate) mod tests {
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
     }
 
-    fn slot(primary: Option<&str>, keys: &[&str], tabs: usize) -> Slot {
-        Slot { primary: primary.map(str::to_string), keys: keys.iter().map(|k| k.to_string()).collect(), tabs }
-    }
-
     #[test]
     fn renderer_process_override() {
         for value in [None, Some(""), Some(" \t"), Some("1"), Some(" 1 ")] {
@@ -2358,29 +2311,13 @@ pub(crate) mod tests {
 
     #[test]
     fn choosing_a_process() {
-        let one = vec![slot(Some(A), &[A], 1), slot(Some(B), &[B], 3)];
-        assert_eq!(choose(&one, Some(A), ProcessModel::Site, 12), Choice::Reuse(0));
-        assert_eq!(choose(&one, Some(B), ProcessModel::Site, 12), Choice::Reuse(1));
-        assert_eq!(choose(&one, Some(C), ProcessModel::Site, 12), Choice::New);
-        // Per-tab: always new, no limit.
-        assert_eq!(choose(&one, Some(A), ProcessModel::PerTab, 1), Choice::New);
-        // No key and opaque keys never share.
-        assert_eq!(choose(&one, None, ProcessModel::Site, 12), Choice::New);
-        assert_eq!(choose(&one, Some("opaque:"), ProcessModel::Site, 12), Choice::New);
-        let opaque = vec![slot(Some("opaque:"), &[], 1)];
-        assert_eq!(choose(&opaque, Some("opaque:"), ProcessModel::Site, 12), Choice::New);
-        // At the limit: the web process with the fewest tabs, never an internal or opaque one.
-        assert_eq!(choose(&one, Some(C), ProcessModel::Site, 2), Choice::Fallback(0));
-        assert_eq!(choose(&one, Some(A), ProcessModel::Site, 2), Choice::Reuse(0), "a hosted key still reuses");
-        let mixed = vec![slot(Some(sites::INTERNAL), &[sites::INTERNAL], 0), slot(Some("opaque:"), &[], 0), slot(Some(B), &[B], 5), slot(None, &[], 0)];
-        assert_eq!(choose(&mixed, Some(C), ProcessModel::Site, 4), Choice::Fallback(2));
-        let none_web = vec![slot(Some(sites::INTERNAL), &[sites::INTERNAL], 1)];
-        assert_eq!(choose(&none_web, Some(C), ProcessModel::Site, 1), Choice::New, "nothing to fall back to");
-        // Internal pages share the internal process.
-        assert_eq!(choose(&none_web, Some(sites::INTERNAL), ProcessModel::Site, 1), Choice::Reuse(0));
-        // A process that took a key because of the limit hosts it afterwards.
-        let shared = vec![slot(Some(A), &[A, C], 2)];
-        assert_eq!(choose(&shared, Some(C), ProcessModel::Site, 1), Choice::Reuse(0));
+        let t = TestHost::new(ProcessModel::Site, 1);
+        let (_a, _) = t.spawn(1, 1, Some(A));
+        assert!(can_start_site(2, 1, Some(A)));
+        assert!(!can_start_site(2, 1, Some(B)));
+        assert!(can_start_site(1, 2, Some(B)));
+        assert!(!can_start_site(1, 1, Some(B)));
+        assert!(can_start_site(2, 1, Some(sites::INTERNAL)));
     }
 
     #[test]
@@ -2392,8 +2329,9 @@ pub(crate) mod tests {
         assert_eq!(pid_of(&h1), pid_of(&h2));
         assert_ne!(pid_of(&h1), pid_of(&h3));
         assert_eq!(t.count(), 2);
-        assert!(!process_shared(pid_of(&h1)));
-        assert!(process_hosts(pid_of(&h1), A) && !process_hosts(pid_of(&h1), B));
+        assert!(h1.process_hosts(A) && !h1.process_hosts(B));
+        assert!(!process_hosts(pid_of(&h1), 1, 2, A));
+        assert!(!process_hosts(pid_of(&h1), 3, 1, A));
         for (h, rx) in [(&h1, &rx1), (&h2, &rx2), (&h3, &rx3)] {
             load(h, "<!doctype html><body>page</body>");
             assert!(has_frame(rx), "every tab renders");
@@ -2422,25 +2360,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_limit_makes_a_new_site_share_the_emptiest_web_process() {
+    fn a_full_pool_refuses_another_site_without_widening_either_grant() {
         let t = TestHost::new(ProcessModel::Site, 2);
         let (a1, _ra1) = t.spawn(1, 1, Some(A));
         let (_a2, _ra2) = t.spawn(2, 1, Some(A));
         let (b1, _rb1) = t.spawn(3, 1, Some(B));
         assert_eq!(t.count(), 2);
-        let (c1, rc1) = t.spawn(4, 1, Some(C));
-        assert_eq!(t.count(), 2, "no third process");
-        assert_eq!(pid_of(&c1), pid_of(&b1), "B has the fewest tabs");
-        assert_ne!(pid_of(&c1), pid_of(&a1));
-        assert!(process_shared(pid_of(&c1)));
-        assert!(process_hosts(pid_of(&c1), C) && process_hosts(pid_of(&c1), B));
-        assert!(!process_shared(pid_of(&a1)));
-        load(&c1, "<!doctype html><body>shared</body>");
-        assert!(has_frame(&rc1));
-        // The key stays with the process it joined.
-        let (c2, _rc2) = t.spawn(5, 1, Some(C));
-        assert_eq!(pid_of(&c2), pid_of(&c1));
+        assert!(!can_start_site(1, 2, Some(C)), "a second tab still needs A");
+        let (sink, _rx) = sink();
+        let (_tx, inbox) = channel();
+        let mut cfg = config(view());
+        cfg.site = Some(C.into());
+        let err = start_tab(4, 1, cfg, sink, inbox, Arc::new(AtomicU64::new(0))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(err.to_string(), sites::FULL);
+        assert!(!a1.process_hosts(C) && !b1.process_hosts(C));
+        let (a3, _ra3) = t.spawn(5, 1, Some(A));
+        assert_eq!(pid_of(&a3), pid_of(&a1));
         assert_eq!(t.count(), 2);
+        // B's only tab may leave. Neither its old process nor the spare
+        // belongs to a new tab until the retired epoch drains.
+        let (c, rc) = t.spawn(3, 2, Some(C));
+        assert_ne!(pid_of(&c), pid_of(&b1));
+        assert!(!can_start_site(6, 1, Some(B)));
+        assert!(!c.process_hosts(B));
+        drop(b1);
+        load(&c, "<!doctype html><body>new site</body>");
+        assert!(has_frame(&rc));
+        assert!(c.process_hosts(C));
     }
 
     #[test]
@@ -2790,7 +2737,7 @@ pub(crate) mod tests {
         let (browser_end, renderer_end) = Channel::pair().unwrap();
         let channel = Arc::new(browser_end);
         let (out, out_rx) = channel_of();
-        let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+        assert!(keys.len() <= 1, "test renderers follow the single site rule");
         let process = Arc::new(Process {
             channel: channel.clone(),
             out,
@@ -2800,9 +2747,8 @@ pub(crate) mod tests {
             tabs: Mutex::new(HashMap::new()),
             cookies: cfg.loader.fetcher.cookies.clone().map(LocalCookieBroker),
             pid: 4242,
-            key: keys.first().cloned(),
-            keys: Mutex::new(keys),
-            shared: AtomicBool::new(false),
+            key: keys.first().map(|k| k.to_string()),
+            retiring: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             restrict,
             net: Mutex::new(net_settings(cfg)),

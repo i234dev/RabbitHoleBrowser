@@ -517,18 +517,13 @@ impl ContentHandle {
     /// The site key this tab's renderer was started for (site process model).
     pub fn site(&self) -> Option<&str> { self.site.as_deref() }
 
-    /// Does this tab's renderer process already host `key` (it is shared
-    /// between sites because of the process limit)?
+    /// Is this worker still bound to the dedicated renderer for this site?
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub fn process_hosts(&self, key: &str) -> bool { self.renderer_pid.is_some_and(|pid| super::ipc::host::process_hosts(pid, key)) }
+    pub fn process_hosts(&self, key: &str) -> bool {
+        self.renderer_pid.is_some_and(|pid| super::ipc::host::process_hosts(pid, self.tab_id, self.epoch, key))
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub fn process_hosts(&self, _key: &str) -> bool { false }
-
-    /// The tab's renderer process holds several sites on purpose.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub fn process_shared(&self) -> bool { self.renderer_pid.is_some_and(super::ipc::host::process_shared) }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    pub fn process_shared(&self) -> bool { false }
 
     pub fn send(&self, msg: ToContent) {
         let _ = self.tx.send(Inbox::Ui(msg));

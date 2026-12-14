@@ -26,10 +26,38 @@ pub fn is_opaque(key: &str) -> bool {
     key.starts_with(OPAQUE)
 }
 
-/// A process that hosts web content (a fallback target when the process limit
-/// is reached).
-pub fn is_web(key: &str) -> bool {
-    key != INTERNAL && !is_opaque(key)
+/// A full pool is a recoverable browser decision, never a renderer crash.
+pub const FULL: &str = "Site process limit reached";
+
+pub fn can_start(tab: u64, epoch: u64, key: Option<&str>) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    return super::host::can_start_site(tab, epoch, key);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    { let _ = (tab, epoch, key); true }
+}
+
+/// Each cross-process handoff starts a new fetch. Bound the total number
+/// of handoffs too, including a chain that alternates between two sites.
+pub fn handoffs(previous: u8, redirected: bool) -> Option<u8> {
+    if !redirected {
+        return Some(0);
+    }
+    previous.checked_add(1).filter(|n| *n < 20)
+}
+
+/// Same-document history updates bypass a normal navigation. A site key
+/// alone is too broad (subdomains and ports can share one process).
+pub fn same_document_url(current: Option<&Url>, next: &Url) -> bool {
+    let Some(current) = current else { return false };
+    if Url::parse_absolute(&next.to_string()).as_ref() != Some(next) {
+        return false;
+    }
+    if !current.is_http() {
+        return current.without_fragment() == next.without_fragment();
+    }
+    next.has_host && !next.opaque_path && !next.host.is_empty()
+        && current.scheme == next.scheme && current.host == next.host && current.port == next.port
+        && current.username == next.username && current.password == next.password
 }
 
 /// The key of the process a document at `url` belongs in. `about:` and
@@ -58,16 +86,10 @@ pub fn navigation_swap(current: Option<&str>, target: &Url, loaded: bool) -> Opt
     (want != current).then_some(want)
 }
 
-/// A document committed at `committed` in a process started for `current`.
-/// Redirects and navigations the browser did not route (named windows) can
-/// leave the renderer on another site: the answer is the key to move to, and
-/// the caller loads `committed` again there with a GET. `shared`: the process
-/// holds several sites on purpose (process limit), so nothing moves.
-/// `generated`: the commit is a page the browser generated (it carries the
-/// URL it stands for, so it says nothing about the process). `already_swapped`
-/// is the loop guard: one move per navigation.
-pub fn commit_swap(current: Option<&str>, shared: bool, committed: &Url, generated: bool, already_swapped: bool) -> Option<String> {
-    if shared || generated || already_swapped || !matches!(committed.scheme.as_str(), "http" | "https" | "file") {
+/// The UI may correct an unexpected cross-site commit once for a GET.
+/// A body or a second mismatch must stop rather than be replayed.
+pub fn commit_swap(current: Option<&str>, committed: &Url, generated: bool) -> Option<String> {
+    if generated || !matches!(committed.scheme.as_str(), "http" | "https" | "file") {
         return None;
     }
     let want = key_for_url(committed);
@@ -92,8 +114,6 @@ mod tests {
         assert_eq!(key_for_url(&u("rabbithole://history/clear")), INTERNAL);
         assert_eq!(key_for_url(&u("data:text/html,hi")), OPAQUE);
         assert_eq!(key_for_url(&u("blob:https://example.test/id")), OPAQUE);
-        assert!(is_web("https://example.test") && is_web("file://"));
-        assert!(!is_web(INTERNAL) && !is_web(OPAQUE) && !is_web("opaque:1"));
     }
 
     #[test]
@@ -131,22 +151,38 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_on_another_site_moves_once() {
+    fn a_commit_on_another_site_requires_a_new_renderer() {
         let cur = Some("https://example.test");
         let target = u("https://other.test/landing");
-        assert_eq!(commit_swap(cur, false, &target, false, false).as_deref(), Some("https://other.test"));
-        assert_eq!(commit_swap(cur, false, &u("https://www.example.test/x"), false, false), None);
-        // Loop guard, shared processes and generated pages never move.
-        assert_eq!(commit_swap(cur, false, &target, false, true), None);
-        assert_eq!(commit_swap(cur, true, &target, false, false), None);
-        assert_eq!(commit_swap(Some(INTERNAL), false, &target, true, false), None);
-        // Documents without a site say nothing about the process.
-        assert_eq!(commit_swap(cur, false, &u("about:blank"), false, false), None);
-        assert_eq!(commit_swap(cur, false, &u("data:text/html,x"), false, false), None);
-        assert_eq!(commit_swap(cur, false, &u("blob:https://other.test/x"), false, false), None);
-        // From the internal or an opaque process to a web page.
-        assert_eq!(commit_swap(Some(INTERNAL), false, &target, false, false).as_deref(), Some("https://other.test"));
-        assert_eq!(commit_swap(None, false, &target, false, false).as_deref(), Some("https://other.test"));
-        assert_eq!(commit_swap(Some("http://localhost"), false, &u("http://127.0.0.1:9/"), false, false).as_deref(), Some("http://127.0.0.1"));
+        assert_eq!(commit_swap(cur, &target, false).as_deref(), Some("https://other.test"));
+        assert_eq!(commit_swap(cur, &u("https://www.example.test/x"), false), None);
+        assert_eq!(commit_swap(Some(INTERNAL), &target, true), None);
+        for url in ["about:blank", "data:text/html,x", "blob:https://other.test/x"] {
+            assert_eq!(commit_swap(cur, &u(url), false), None);
+        }
+        assert_eq!(commit_swap(Some(INTERNAL), &target, false).as_deref(), Some("https://other.test"));
+        assert_eq!(commit_swap(None, &target, false).as_deref(), Some("https://other.test"));
+        assert_eq!(commit_swap(Some("http://localhost"), &u("http://127.0.0.1:9/"), false).as_deref(), Some("http://127.0.0.1"));
+    }
+
+    #[test]
+    fn history_updates_cannot_cross_an_origin_or_change_a_local_document() {
+        let old = u("https://a.example.test/path");
+        assert!(same_document_url(Some(&old), &u("https://a.example.test/next?q=1#fragment")));
+        for other in ["http://a.example.test/", "https://a.example.test:81/", "https://b.example.test/", "about:settings"] {
+            assert!(!same_document_url(Some(&old), &u(other)));
+        }
+        let internal = u("about:home");
+        assert!(same_document_url(Some(&internal), &u("about:home#top")));
+        assert!(!same_document_url(Some(&internal), &u("about:settings")));
+        assert!(!same_document_url(None, &old));
+    }
+
+    #[test]
+    fn handoffs_are_bounded_and_reset_on_user_navigation() {
+        assert_eq!(handoffs(19, false), Some(0));
+        assert_eq!(handoffs(18, true), Some(19));
+        assert_eq!(handoffs(19, true), None);
+        assert_eq!(handoffs(u8::MAX, true), None);
     }
 }

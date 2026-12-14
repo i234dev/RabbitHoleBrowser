@@ -62,6 +62,12 @@ pub struct Tab {
     /// (a POST): the commit backstop never replays it (see
     /// `App::commit_needs_swap`).
     pub nav_not_replayable: bool,
+    /// Browser-owned state of one redirect chain. Never retain POST data.
+    pub handoffs: u8,
+    pub initial_get: Option<Url>,
+    pub retry_push: bool,
+    /// A native notice has no content process or interactive page beneath it.
+    pub isolation_notice: Option<super::site_navigation::Notice>,
     /// Latest painted frame.
     pub frame: Option<Frame>,
     pub title: String,
@@ -123,6 +129,10 @@ impl Tab {
             generated_docs: 0,
             redirect_swapped: false,
             nav_not_replayable: false,
+            handoffs: 0,
+            initial_get: None,
+            retry_push: false,
+            isolation_notice: None,
             frame: None,
             title: String::from("New tab"),
             current_url: None,

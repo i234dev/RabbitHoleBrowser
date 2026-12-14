@@ -142,6 +142,10 @@ fn run_browser(args: &[&str], script: Option<&str>, multiprocess: Option<&str>) 
 }
 
 fn run_browser_with_avc(args: &[&str], script: Option<&str>, multiprocess: Option<&str>, experiment: bool) -> String {
+    run_browser_limited(args, script, multiprocess, experiment, 12)
+}
+
+fn run_browser_limited(args: &[&str], script: Option<&str>, multiprocess: Option<&str>, experiment: bool, limit: usize) -> String {
     // Keep the benchmark and UI sessions from competing for resources.
     static SERIAL: Mutex<()> = Mutex::new(());
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -160,7 +164,7 @@ fn run_browser_with_avc(args: &[&str], script: Option<&str>, multiprocess: Optio
     }
     command
         .env("RH_PROCESS_MODEL", "site")
-        .env("RH_RENDERER_LIMIT", "12")
+        .env("RH_RENDERER_LIMIT", limit.to_string())
         .env("RABBITHOLE_PROFILE", scratch.0.join("profile"))
         .env("TMP", &scratch.0)
         .env("TEMP", &scratch.0)
@@ -218,6 +222,50 @@ fn protected_pids(report: &str) -> Vec<u32> {
                 .unwrap_or_else(|| panic!("missing renderer pid: {report}"))
         })
         .collect()
+}
+
+#[test]
+fn full_pool_keeps_a_site_private_and_resumes_only_after_reload() {
+    with_server(|addr| {
+        let port = addr.port();
+        let script = format!("open http://{addr}/set
+wait-load 20
+expect-eval document.title start
+eval localStorage.setItem('test','original')
+tabs
+newtab http://{addr}/read
+wait-load 20
+open http://localhost:{port}/other
+wait-load 20
+expect-eval document.title cookie
+expect-eval localStorage.getItem('test') original
+expect-process-key http://127.0.0.1
+newtab http://localhost:{port}/other
+wait-load 20
+expect-process-key -
+expect-tabs 3
+tab 0
+close-tab
+close-tab
+wait 0.3
+expect-process-key -
+reload
+wait-load 20
+expect-eval document.title other
+expect-eval localStorage.getItem('test') null
+expect-process-key http://localhost
+tabs
+open http://{addr}/read
+wait-load 20
+expect-eval document.title cookie
+expect-eval localStorage.getItem('test') original
+expect-process-key http://127.0.0.1
+tabs");
+        let pids = protected_pids(&run_browser_limited(&["ui-session"], Some(&script), Some("1"), false, 1));
+        assert_eq!(pids.len(), 3);
+        assert_ne!(pids[0], pids[1]);
+        assert_ne!(pids[1], pids[2]);
+    });
 }
 
 #[test]

@@ -762,6 +762,43 @@ mod process_tests {
         let _ = conn.write_all(reply.as_bytes());
     }
 
+    #[test]
+    fn full_site_pool_preserves_forms_and_does_not_fetch_blocked_sites() {
+        let _host = TestHost::new(ProcessModel::Site, 1);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false);
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a
+wait-load 20
+newtab http://127.0.0.1:{p}/a
+wait-load 20
+eval document.querySelector('input').value='keep'
+click-text send
+wait-load 20
+expect-eval document.querySelector('input').value keep
+expect-process-key http://127.0.0.1
+newtab http://localhost:{p}/b
+wait-load 20
+expect-process-key -
+expect-tabs 3")), 0);
+        assert_eq!(server.count("POST", "/post307"), 0);
+        assert_eq!(server.count("GET", "/b"), 0);
+        assert!(s.active_pid().is_none());
+        assert_eq!(s.app.tab().unwrap().isolation_notice, Some(crate::gui::site_navigation::Notice::Full));
+        assert_eq!(s.run_script("tab 0
+close-tab
+close-tab
+wait 0.3
+expect-process-key -
+reload
+wait-load 20
+expect-process-key http://localhost
+expect-eval document.title B"), 0);
+        assert_eq!(server.count("GET", "/b"), 1);
+        assert_eq!(server.count("POST", "/post307"), 0);
+        assert_eq!(s.stats.crashes, 0);
+    }
+
     /// The real `App` with renderer processes (sandboxed unless the
     /// environment says otherwise) driven through navigation, swaps, a form
     /// redirect and popups.
