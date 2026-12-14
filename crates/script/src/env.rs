@@ -257,7 +257,9 @@ pub trait HostEnv {
     fn title_changed(&mut self, title: &str);
     /// Monotonic milliseconds (for `performance.now()` and timers).
     fn now_ms(&self) -> f64;
-    fn random_bytes(&mut self, buf: &mut [u8]);
+    /// Fill `buf` with cryptographically secure random bytes. Discard its
+    /// contents on error, since the source may have written a partial result.
+    fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()>;
     /// `window.open` / `target=_blank`.
     fn open_window(&mut self, url: Url);
     /// Interaction state visible to DOM selector queries in an active document.

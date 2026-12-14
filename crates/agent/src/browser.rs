@@ -84,16 +84,16 @@ pub struct Context {
     storage: Arc<Mutex<LocalStorage>>,
     indexed_db: IndexedDbRegistry,
     service_workers: ServiceWorkerRegistry,
-    dir: PathBuf,
-    persistent: bool,
+    // An ephemeral context uses memory only and owns no directory.
+    dir: Option<PathBuf>,
 }
 
 impl Context {
-    fn new(name: &str, dir: PathBuf, persistent: bool) -> Context {
-        let _ = std::fs::create_dir_all(&dir);
-        let jar = if persistent { CookieJar::load(&dir.join("cookies.txt")).unwrap_or_default() } else { CookieJar::new() };
+    fn new(name: &str, dir: Option<PathBuf>) -> Context {
         let service_workers = ServiceWorkerRegistry::default();
-        let (storage, indexed_db) = if persistent {
+        let (jar, storage, indexed_db) = if let Some(dir) = &dir {
+            let _ = std::fs::create_dir_all(dir);
+            let jar = CookieJar::load(&dir.join("cookies.txt")).unwrap_or_default();
             let indexed_db = IndexedDbRegistry::open(dir.join("indexed-db")).unwrap_or_else(|error| {
                 eprintln!("RabbitHole IndexedDB context storage: {error}");
                 IndexedDbRegistry::default()
@@ -104,29 +104,21 @@ impl Context {
             }) {
                 eprintln!("RabbitHole Cache Storage context: {error}");
             }
-            (LocalStorage::load(dir.join("localstorage.txt")), indexed_db)
+            (jar, LocalStorage::load(dir.join("localstorage.txt")), indexed_db)
         } else {
-            (LocalStorage::default(), IndexedDbRegistry::default())
+            (CookieJar::new(), LocalStorage::default(), IndexedDbRegistry::default())
         };
         Context {
             name: name.to_string(), cookies: Arc::new(Mutex::new(jar)), storage: Arc::new(Mutex::new(storage)),
-            indexed_db, service_workers, dir, persistent,
+            indexed_db, service_workers, dir,
         }
     }
 
     fn save_cookies(&self) {
-        if self.persistent {
+        if let Some(dir) = &self.dir {
             if let Ok(mut j) = self.cookies.lock() {
-                let _ = j.save(&self.dir.join("cookies.txt"));
+                let _ = j.save(&dir.join("cookies.txt"));
             }
-        }
-    }
-}
-
-impl Drop for Context {
-    fn drop(&mut self) {
-        if !self.persistent {
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 }
@@ -211,7 +203,9 @@ impl Tab {
 /// Fence marking page-derived content (prompt-injection safety).
 pub fn fence(body: &str) -> String {
     let mut buf = [0u8; 4];
-    rabbithole_engine::scripting::fill_random(&mut buf);
+    if rabbithole_engine::scripting::fill_random(&mut buf).is_err() {
+        return "Page content withheld because secure randomness is unavailable.".into();
+    }
     let nonce: String = buf.iter().map(|b| format!("{b:02x}")).collect();
     let clean = body.replace(['⟦', '⟧'], "|");
     format!("⟦page {nonce}⟧\n{clean}\n⟦/page {nonce}⟧")
@@ -236,12 +230,6 @@ pub struct Agent {
     pub(crate) defer_settle: bool,
 }
 
-fn temp_dir(name: &str) -> PathBuf {
-    let mut b = [0u8; 4];
-    rabbithole_engine::scripting::fill_random(&mut b);
-    std::env::temp_dir().join(format!("rabbithole-agent-{}-{}-{:02x}{:02x}{:02x}{:02x}", std::process::id(), name.replace(['/', '\\'], "_"), b[0], b[1], b[2], b[3]))
-}
-
 /// Short form of a URL for messages.
 pub fn short_url(u: &str) -> String {
     clip_text(u, 100)
@@ -255,10 +243,7 @@ impl Agent {
         engine.loader.load_images = cfg.images;
         engine.loader.load_fonts = cfg.images;
         engine.loader.fetcher.set_header_profile(if cfg.bot { HeaderProfile::Bot } else { HeaderProfile::Browser });
-        let default = match &cfg.profile_dir {
-            Some(d) => Context::new("default", d.clone(), true),
-            None => Context::new("default", temp_dir("default"), false),
-        };
+        let default = Context::new("default", cfg.profile_dir.clone());
         let fonts_loaded = cfg.system_fonts;
         let mut a = Agent {
             engine,
@@ -338,7 +323,7 @@ impl Agent {
         if let Some(i) = self.contexts.iter().position(|c| c.name == name) {
             return i;
         }
-        self.contexts.push(Context::new(name, temp_dir(name), false));
+        self.contexts.push(Context::new(name, None));
         self.contexts.len() - 1
     }
 
@@ -1429,6 +1414,21 @@ pub fn human_size(n: u64) -> String {
         format!("{:.1} KB", n as f64 / 1024.0)
     } else {
         format!("{:.1} MB", n as f64 / 1048576.0)
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_contexts_have_no_profile_directory() {
+        let mut agent = Agent::new(Config::default());
+        let index = agent.context_index("temporary");
+        assert_ne!(index, 0);
+        assert!(agent.contexts[0].dir.is_none());
+        assert!(agent.contexts[index].dir.is_none());
+        assert_eq!(agent.context_index("temporary"), index);
     }
 }
 

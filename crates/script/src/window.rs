@@ -1453,38 +1453,60 @@ fn make_performance(realm: &mut Realm) -> ObjectId {
 // --------------------------------------------------------------- crypto
 
 fn crypto_get_random_values(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let v = arg(args, 0);
-    let V::Object(o) = v.v() else {
-        return Err(realm.throw_type_error("parameter 1 is not of type 'ArrayBufferView'"));
+    use rabbithole_js::builtins::typed_array::{array_buffer_data, view_length};
+    use rabbithole_js::heap::TypedArrayKind::{Float16, Float32, Float64};
+    use rabbithole_js::ObjectKind;
+
+    const LIMIT: usize = 65_536;
+    const NOT_VIEW: &str = "Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not of type 'ArrayBufferView'.";
+    let array = arg(args, 0);
+    let V::Object(object) = array.v() else {
+        return Err(realm.throw_type_error(NOT_VIEW));
     };
-    let len = realm.length_of(v.clone())?;
-    let mut buf = vec![0u8; len * 8];
-    with_env(|env| env.random_bytes(&mut buf));
-    // Determine element bit width from the class name.
-    let bits = match realm.obj(o).kind {
-        rabbithole_js::ObjectKind::TypedArray(ref t) => t.kind.element_size() * 8,
-        _ => 8,
+    let (view, kind) = match &realm.obj(object).kind {
+        ObjectKind::TypedArray(view) if !matches!(view.kind, Float16 | Float32 | Float64) => {
+            (Some(**view), view.kind.name())
+        }
+        ObjectKind::TypedArray(view) => (None, view.kind.name()),
+        ObjectKind::DataView(_) => (None, "DataView"),
+        _ => return Err(realm.throw_type_error(NOT_VIEW)),
     };
-    for i in 0..len {
-        let n: u64 = match bits {
-            8 => buf[i] as u64,
-            16 => u16::from_le_bytes([buf[2 * i], buf[2 * i + 1]]) as u64,
-            32 => u32::from_le_bytes([buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]]) as u64,
-            _ => u32::from_le_bytes([buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]]) as u64,
-        };
-        realm.set(v.clone(), PropertyKey::index(i as u32), Value::Number(n as f64))?;
+    let Some(view) = view else {
+        return Err(crate::misc::dom_exception(realm, "TypeMismatchError", &format!(
+            "Failed to execute 'getRandomValues' on 'Crypto': The provided ArrayBufferView is of type '{kind}', which is not an integer array type."
+        )));
+    };
+    let buffer = array_buffer_data(realm, view.buffer).expect("TypedArray buffer");
+    if buffer.shared || buffer.immutable {
+        return Err(realm.throw_type_error("getRandomValues requires a writable, non-shared ArrayBuffer"));
     }
-    Ok(v)
+    let Some(elements) = view_length(realm, &view) else {
+        return Err(realm.throw_type_error("getRandomValues requires an in-bounds view on an attached ArrayBuffer"));
+    };
+    let len = elements * view.kind.element_size();
+    if len > LIMIT {
+        let message = format!("Failed to execute 'getRandomValues' on 'Crypto': The ArrayBufferView's byte length ({len}) exceeds the number of bytes of entropy available via this API ({LIMIT}).");
+        // The public JS binding passes the realm's original QuotaExceededError.
+        let ctor = arg(args, 1);
+        let error = if ctor.is_object() {
+            realm.construct(ctor.clone(), &[Value::str(&message)], ctor)?
+        } else {
+            crate::misc::dom_exception(realm, "QuotaExceededError", &message)
+        };
+        return Err(error);
+    }
+    if len != 0 {
+        let storage = buffer.bytes.clone();
+        let mut bytes = vec![0; len];
+        crate::webcrypto::fill_random(realm, &mut bytes)?;
+        let start = view.byte_offset;
+        storage.borrow_mut()[start..start + len].copy_from_slice(&bytes);
+    }
+    Ok(array)
 }
 
-fn crypto_random_uuid(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    let mut b = [0u8; 16];
-    with_env(|env| env.random_bytes(&mut b));
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let hex: Vec<String> = b.iter().map(|x| format!("{x:02x}")).collect();
-    let s = format!("{}{}{}{}-{}{}-{}{}-{}{}-{}{}{}{}{}{}", hex[0], hex[1], hex[2], hex[3], hex[4], hex[5], hex[6], hex[7], hex[8], hex[9], hex[10], hex[11], hex[12], hex[13], hex[14], hex[15]);
-    Ok(Value::str(&s))
+fn crypto_random_uuid(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::str(&crate::webcrypto::random_uuid(realm)?))
 }
 
 fn make_crypto(realm: &mut Realm) -> ObjectId {

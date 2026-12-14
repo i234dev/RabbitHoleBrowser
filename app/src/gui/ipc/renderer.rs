@@ -1759,7 +1759,7 @@ fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
     // `Hello` and font files arrive as descriptors when a face is first used.
     // The local time zone and the zone name table.
     rabbithole_js::builtins::intl::preload_time_zones();
-    // Random numbers need nothing: `fill_random` uses getrandom/getentropy.
+    // The operating system RNG needs no file handles inside the sandbox.
     #[cfg(windows)]
     let layers = super::child::check_sandbox().map_err(|e| {
         eprintln!("rabbithole renderer: invalid Windows sandbox: {e}");
@@ -2145,8 +2145,7 @@ mod self_check {
             }
             // What must keep working without the file system.
             let mut random = [0u8; 16];
-            lines.push(outcome("random_bytes", rabbithole_sandbox::random_bytes(&mut random)));
-            rabbithole_engine::scripting::fill_random(&mut random);
+            lines.push(outcome("random_bytes", rabbithole_engine::scripting::fill_random(&mut random)));
             out.send(&ToBrowser::TestReport { lines });
         }
     }

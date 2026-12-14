@@ -1172,8 +1172,8 @@ impl HostEnv for EngineEnv<'_> {
     fn now_ms(&self) -> f64 {
         self.engine.start.elapsed().as_secs_f64() * 1000.0
     }
-    fn random_bytes(&mut self, buf: &mut [u8]) {
-        fill_random(buf);
+    fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        fill_random(buf)
     }
     fn open_window(&mut self, url: Url) {
         if !self.engine.has_remote_parent() { self.page.script.new_windows.push(url); }
@@ -1716,41 +1716,9 @@ impl EngineEnv<'_> {
     }
 }
 
-/// Fill with pseudo-random bytes (OS entropy when available, else a
-/// time-seeded xorshift).
-pub fn fill_random(buf: &mut [u8]) {
-    // `getrandom`/`getentropy`: no file access, so it works in a sandboxed renderer.
-    if rabbithole_sandbox::random_bytes(buf).is_ok() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(buf).is_ok() {
-                return;
-            }
-        }
-    }
-    rabbithole_tls::thread_local! {
-        static STATE: std::cell::Cell<u64> = std::cell::Cell::new({
-            use std::hash::{BuildHasher, Hasher};
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1));
-            h.finish() | 1
-        });
-    }
-    STATE.with(|s| {
-        let mut x = s.get();
-        for b in buf.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = (x >> 24) as u8;
-        }
-        s.set(x);
-    });
-}
+/// Use only the operating system source. A failed request must never
+/// return weaker bytes to Web Crypto or other consumers of random data.
+pub use rabbithole_sandbox::random_bytes as fill_random;
 
 /// Result of a script-driven interaction step.
 #[derive(Debug, Default)]

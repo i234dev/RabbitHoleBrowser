@@ -26,6 +26,8 @@ pub(crate) struct MockEnv {
     pub(crate) focused: Option<NodeId>,
     pub(crate) now: f64,
     pub(crate) opened: Vec<String>,
+    random_requests: Vec<usize>,
+    random_failure: bool,
     /// Real network client for WebSocket / EventSource tests.
     pub(crate) net: Option<rabbithole_net::Fetcher>,
     pub(crate) service_worker_registry: Option<ServiceWorkerRegistry>,
@@ -50,6 +52,8 @@ impl MockEnv {
             focused: None,
             now: 1000.0,
             opened: Vec::new(),
+            random_requests: Vec::new(),
+            random_failure: false,
             net: None,
             service_worker_registry: None,
         }
@@ -183,10 +187,18 @@ impl HostEnv for MockEnv {
     fn now_ms(&self) -> f64 {
         self.now
     }
-    fn random_bytes(&mut self, buf: &mut [u8]) {
+    fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        self.random_requests.push(buf.len());
+        if self.random_failure {
+            if let Some(first) = buf.first_mut() {
+                *first = 255;
+            }
+            return Err(std::io::Error::other("mock entropy source failure"));
+        }
         for (i, b) in buf.iter_mut().enumerate() {
             *b = (i * 37 + 11) as u8;
         }
+        Ok(())
     }
     fn open_window(&mut self, url: Url) {
         self.opened.push(url.to_string());
@@ -218,6 +230,89 @@ pub(crate) fn run(env: &mut MockEnv, host: &mut ScriptHost, src: &str) -> Vec<St
 
 pub(crate) fn find(env: &MockEnv, tag: &str) -> NodeId {
     env.doc.find_element(tag).unwrap()
+}
+
+#[test]
+fn webcrypto_random_get_random_values_uses_native_view_and_quota() {
+    let (mut env, mut host) = setup("<body></body>");
+    let out = run(&mut env, &mut host, r#"
+        const bytes = new Uint8Array(24).fill(77);
+        const view = new BigUint64Array(bytes.buffer, 8, 1);
+        for (const prop of ['length', 'byteLength', 'byteOffset', 'buffer', Symbol.toStringTag]) {
+          Object.defineProperty(view, prop, { get() { throw new Error('unexpected property lookup'); } });
+        }
+        console.log(crypto.getRandomValues(view) === view, bytes.join(','));
+
+        const empty = new Uint32Array(0);
+        console.log(crypto.getRandomValues(empty) === empty);
+
+        const limit = new BigInt64Array(8192);
+        const limitBytes = new Uint8Array(limit.buffer);
+        console.log(crypto.getRandomValues(limit) === limit, limitBytes[0], limitBytes[65535]);
+
+        const over = new BigUint64Array(8193);
+        Object.defineProperty(over, 'byteLength', { value: 0 });
+        try { crypto.getRandomValues(over); } catch (e) {
+          console.log(e.name, e instanceof QuotaExceededError, over[0] === 0n);
+        }
+
+        const float = new Float32Array(2);
+        Object.defineProperty(float, Symbol.toStringTag, { value: 'Uint32Array' });
+        const detached = new Uint8Array(4);
+        detached.buffer.transfer();
+        const immutable = new Uint8Array(new ArrayBuffer(4).transferToImmutable());
+        const shared = new Uint8Array(new SharedArrayBuffer(4));
+        for (const arg of [float, new DataView(new ArrayBuffer(4)), {}, detached, immutable, shared]) {
+          try { crypto.getRandomValues(arg); } catch (e) { console.log(e.name); }
+        }
+        console.log(immutable.join(','), shared.join(','));
+    "#);
+    assert_eq!(out, [
+        "true 77,77,77,77,77,77,77,77,11,48,85,122,159,196,233,14,77,77,77,77,77,77,77,77",
+        "true",
+        "true 11 230",
+        "QuotaExceededError true true",
+        "TypeMismatchError", "TypeMismatchError", "TypeError", "TypeError", "TypeError", "TypeError",
+        "0,0,0,0 0,0,0,0",
+    ]);
+    assert_eq!(env.random_requests, [8, 65_536]);
+}
+
+#[test]
+fn webcrypto_random_failure_leaves_typed_arrays_and_blob_store_unchanged() {
+    let (mut env, mut host) = setup("<body></body>");
+    let out = run(&mut env, &mut host, r#"
+        console.log(crypto.randomUUID());
+        console.log(URL.createObjectURL(new Blob(['kept'], { type: 'text/plain' })));
+    "#);
+    assert_eq!(out, [
+        "0b30557a-9fc4-490e-b358-7da2c7ec1136",
+        "blob:https://example.test/0b30557a-9fc4-490e-b358-7da2c7ec1136",
+    ]);
+    let urls_before_failure = host.state.borrow().blob_urls.clone();
+    assert_eq!(urls_before_failure[&out[1]], (b"kept".to_vec(), "text/plain".to_string()));
+
+    env.random_failure = true;
+    let out = run(&mut env, &mut host, r#"
+        const bytes = new Uint8Array([9, 8, 7, 6, 5, 4]);
+        const view = new Uint16Array(bytes.buffer, 2, 1);
+        const ops = [
+          () => crypto.getRandomValues(view),
+          () => crypto.randomUUID(),
+          () => URL.createObjectURL(new Blob(['discarded'])),
+          () => URL.createObjectURL(new MediaSource()),
+        ];
+        for (const op of ops) {
+          try { op(); } catch (e) { console.log(e.name, e instanceof DOMException); }
+        }
+        console.log(bytes.join(','));
+    "#);
+    assert_eq!(out, [
+        "OperationError true", "OperationError true", "OperationError true", "OperationError true",
+        "9,8,7,6,5,4",
+    ]);
+    assert_eq!(host.state.borrow().blob_urls, urls_before_failure);
+    assert_eq!(env.random_requests, [16, 16, 2, 16, 16, 16]);
 }
 
 

@@ -411,7 +411,7 @@ impl HostEnv for DetachedEnv<'_> {
     fn now_ms(&self) -> f64 {
         self.outer.now_ms()
     }
-    fn random_bytes(&mut self, buf: &mut [u8]) {
+    fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         self.outer.random_bytes(buf)
     }
     fn open_window(&mut self, _url: Url) {}

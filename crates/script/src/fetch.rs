@@ -2913,13 +2913,9 @@ fn url_create_object_url(realm: &mut Realm, _this: Value, args: &[Value]) -> JsR
         V::Object(_) => (Vec::new(), String::new()),
         _ => return Err(realm.throw_type_error("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.")),
     };
-    let mut b = [0u8; 16];
-    with_env(|env| env.random_bytes(&mut b));
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let uuid = crate::webcrypto::random_uuid(realm)?;
     let origin = with_env(|env| env.document_url()).origin();
-    let url = format!("blob:{origin}/{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]);
+    let url = format!("blob:{origin}/{uuid}");
     state().borrow_mut().blob_urls.insert(url.clone(), (bytes, ty));
     Ok(Value::str(&url))
 }

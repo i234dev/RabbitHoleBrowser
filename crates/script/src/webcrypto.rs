@@ -17,6 +17,21 @@ use crate::host::{arg, arg_str};
 use rabbithole_js::{JsResult, ObjectId, Realm, Value, V};
 use ring::{digest, hmac, rand::{SecureRandom, SystemRandom}, signature::{self, Ed25519KeyPair, KeyPair}};
 
+pub(crate) fn fill_random(realm: &mut Realm, bytes: &mut [u8]) -> JsResult<()> {
+    crate::env::with_env(|env| env.random_bytes(bytes)).map_err(|_| {
+        crate::misc::dom_exception(realm, "OperationError", "The random byte source failed.")
+    })
+}
+
+pub(crate) fn random_uuid(realm: &mut Realm) -> JsResult<String> {
+    let mut bytes = [0; 16];
+    fill_random(realm, &mut bytes)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
+}
+
 fn algorithms(realm: &mut Realm, args: &[Value]) -> JsResult<(&'static digest::Algorithm, hmac::Algorithm)> {
     Ok(match arg_str(realm, args, 0)?.as_str() {
         "SHA-1" => (&digest::SHA1_FOR_LEGACY_USE_ONLY, hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY),

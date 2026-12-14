@@ -9,6 +9,7 @@
   const native = g.crypto;
   const nativeRandom = native.getRandomValues.bind(native);
   const nativeUUID = native.randomUUID.bind(native);
+  const QuotaError = g.QuotaExceededError;
   const secure = !!g.isSecureContext;
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -90,18 +91,7 @@
     getRandomValues(array) {
       if (this !== cryptoObject) throw new TypeError('Illegal invocation');
       if (arguments.length < 1) throw new TypeError("Failed to execute 'getRandomValues' on 'Crypto': 1 argument required, but only 0 present.");
-      if (!ArrayBuffer.isView(array)) throw new TypeError("Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not of type 'ArrayBufferView'.");
-      const kind = Object.prototype.toString.call(array).slice(8, -1);
-      if (!['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'BigInt64Array', 'BigUint64Array'].includes(kind) ||
-          !(array instanceof Object.getPrototypeOf(Uint8Array))) {
-        throw new g.DOMException("Failed to execute 'getRandomValues' on 'Crypto': The provided ArrayBufferView is of type '" + kind + "', which is not an integer array type.", 'TypeMismatchError');
-      }
-      if (array.byteLength > 65536) {
-        const message = `Failed to execute 'getRandomValues' on 'Crypto': The ArrayBufferView's byte length (${array.byteLength}) exceeds the number of bytes of entropy available via this API (65536).`;
-        throw typeof g.QuotaExceededError === 'function' ? new g.QuotaExceededError(message) : new g.DOMException(message, 'QuotaExceededError');
-      }
-      nativeRandom(new Uint8Array(array.buffer, array.byteOffset, array.byteLength));
-      return array;
+      return nativeRandom(array, QuotaError);
     }
     randomUUID() {
       if (this !== cryptoObject) throw new TypeError('Illegal invocation');

@@ -55,7 +55,7 @@ impl HostEnv for NavigationEnv<'_> {
     fn user_agent(&self) -> String { self.engine.loader.fetcher.user_agent.clone() }
     fn title_changed(&mut self, _: &str) {}
     fn now_ms(&self) -> f64 { self.engine.start.elapsed().as_secs_f64() * 1000.0 }
-    fn random_bytes(&mut self, bytes: &mut [u8]) { crate::scripting::fill_random(bytes); }
+    fn random_bytes(&mut self, bytes: &mut [u8]) -> std::io::Result<()> { crate::scripting::fill_random(bytes) }
     fn open_window(&mut self, _: Url) {}
     fn focus_node(&mut self, _: Option<NodeId>) {}
     fn submit_form(&mut self, _: NodeId, _: Option<NodeId>) {}
