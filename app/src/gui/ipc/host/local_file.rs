@@ -373,7 +373,7 @@ mod platform {
     use std::ptr::{null, null_mut};
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
-        NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL,
+        NtCreateFile, FILE_OPEN, FILE_OPEN_NO_RECALL,
         FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
     };
     use windows_sys::Win32::Foundation::{
@@ -389,13 +389,14 @@ mod platform {
         | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
     const TRAVERSE: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
 
-    fn checked(file: File) -> Result<File> {
+    fn checked(file: File, require_directory: bool) -> Result<File> {
         let handle = file.as_raw_handle();
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the File owns handle throughout both synchronous queries.
         if unsafe { GetFileType(handle) } != FILE_TYPE_DISK
             || unsafe { GetFileInformationByHandle(handle, &mut info) } == 0
             || info.dwFileAttributes & EXCLUDED != 0
+            || (require_directory && info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0)
             || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && info.nNumberOfLinks != 1)
         {
             return Err(denied());
@@ -416,14 +417,17 @@ mod platform {
             .read(true)
             .access_mode(if selected { FILE_GENERIC_READ } else { TRAVERSE })
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
-            .open(drive).map_err(io_error)?)?;
+            .open(drive).map_err(io_error)?, true)?;
         // A mapped share cannot supply a local volume GUID. Check the actual
         // handle as well as the drive letter, and reject substituted subpaths.
         let mut name = [0u16; 64];
         // SAFETY: the output length is in WCHARs and the handle is live.
         let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(),
             name.len() as u32, VOLUME_NAME_GUID | FILE_NAME_OPENED) } as usize;
-        if n == 0 || n >= name.len() || !name[..n].ends_with(&[b'}' as u16, b'\\' as u16]) {
+        // A GUID path has a fixed-size root. A suffix alone could also
+        // match a substituted directory whose last component ends in '}'.
+        const ROOT_LEN: usize = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".len();
+        if n != ROOT_LEN || !name[..n].ends_with(&[b'}' as u16, b'\\' as u16]) {
             return Err(denied());
         }
         Ok(file)
@@ -461,14 +465,16 @@ mod platform {
             let share = FILE_SHARE_READ | FILE_SHARE_WRITE | if intermediate { 0 } else { FILE_SHARE_DELETE };
             let mut handle = null_mut();
             let mut io = IO_STATUS_BLOCK::default();
+            // FILE_DIRECTORY_FILE and FILE_OPEN_NO_RECALL together cause
+            // STATUS_INVALID_PARAMETER. Keep NO_RECALL and require a
+            // directory on the returned handle before using it as a parent.
             // SAFETY: the counted name, parent, attributes and output storage
             // remain live for this synchronous, open-existing-only call.
             let status = unsafe {
                 NtCreateFile(
                     &mut handle, if intermediate { TRAVERSE } else { FILE_GENERIC_READ },
                     &attrs, &mut io, null(), 0, share,
-                    FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_NO_RECALL
-                        | if intermediate { FILE_DIRECTORY_FILE } else { 0 },
+                    FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_NO_RECALL,
                     null(), 0,
                 )
             };
@@ -477,7 +483,7 @@ mod platform {
             }
             ancestors.push(current);
             // SAFETY: NtCreateFile returned a new, owned handle.
-            current = checked(unsafe { File::from_raw_handle(handle) })?;
+            current = checked(unsafe { File::from_raw_handle(handle) }, intermediate)?;
         }
         Ok(current)
     }
@@ -668,6 +674,8 @@ mod tests {
             assert!(grant.read(&outside, MAX_FILE).is_err());
         }
         assert!(grant.allows(&url(&child)));
+        assert!(grant.read(&url(&child.join("nested")), MAX_FILE).is_err());
+        assert!(Grant::open(&url(&child.join("nested"))).is_err());
         assert_eq!(grant.read(&url(&child), 7).unwrap().body, b"content");
         assert!(matches!(grant.read(&url(&child), 6), Err(FetchError::TooLarge)));
         assert!(grant.read(&url(&empty), 0).unwrap().body.is_empty());
