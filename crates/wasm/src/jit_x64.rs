@@ -65,10 +65,10 @@ impl Compiled {
 ///
 /// # Safety
 /// `ctx` must describe the store, instance and memory of the function,
-/// and the frame must hold its arguments.
+/// and the frame must hold its arguments. The original immutable `Code`
+/// (including its constant and instruction arrays) must outlive the call.
 pub unsafe fn call(ctx: &mut JitCtx, regs: *mut u64, entry: *const u8) -> Result<(), Trap> {
-    let t = trampoline();
-    let f: Trampoline = std::mem::transmute(t);
+    let f = trampoline().ok_or_else(|| Trap::Other("native entry unavailable".into()))?;
     let st = f(ctx, regs, entry);
     if st == 0 {
         Ok(())
@@ -306,14 +306,25 @@ unsafe fn do_call(ctx: &mut JitCtx, code: &Code, pc: u32, regs: *mut u64) -> Res
 // W^X executable memory (freed on drop) comes from the shared crate.
 
 /// The shared entry trampoline: `(ctx, frame, entry) -> status`.
-fn trampoline() -> *const u8 {
+fn trampoline() -> Option<Trampoline> {
     rabbithole_tls::thread_local! {
         static T: Option<ExecMem> = build_trampoline();
     }
-    T.with(|t| t.as_ref().map(|m| m.ptr()).unwrap_or(std::ptr::null()))
+    T.try_with(|t| {
+        // SAFETY: build_trampoline emits the Trampoline ABI. Its owner is
+        // held in this thread for the lifetime of generated calls.
+        t.as_ref().map(|m| unsafe { std::mem::transmute::<*const u8, Trampoline>(m.ptr()) })
+    }).ok().flatten()
+}
+
+#[cfg(test)]
+rabbithole_tls::thread_local! {
+    static DENY_TRAMPOLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn build_trampoline() -> Option<ExecMem> {
+    #[cfg(test)]
+    if DENY_TRAMPOLINE.with(|deny| deny.get()) { return None; }
     let mut a = Asm { buf: Vec::new() };
     for r in [RBP, RBX, R12, R13, R14, R15] {
         a.push(r);
@@ -599,6 +610,9 @@ pub fn compile(code: &Code) -> Option<Compiled> {
     if !cfg!(target_arch = "x86_64") || !supported(code) {
         return None;
     }
+    // A denied trampoline allocation must select the interpreter before
+    // publishing any native entry, even when the last free page is at stake.
+    trampoline()?;
     let mut c = Ctx { a: Asm { buf: Vec::with_capacity(code.instrs.len() * 24 + 256) }, code, fixes: vec![], bails: vec![], abs: vec![], tables: vec![], slow: vec![] };
     // Internal entry: rbx = frame, rsp = 8 (mod 16).
     c.a.sub_rsp8();
@@ -623,14 +637,21 @@ pub fn compile(code: &Code) -> Option<Compiled> {
         c.a.mov_imm32(RCX, ls - ps);
         c.a.buf.extend_from_slice(&[0x31, 0xc0, 0xf3, 0x48, 0xab]);
     }
-    for (k, &v) in code.consts.iter().enumerate() {
-        c.a.mov_imm64(RAX, v);
-        c.a.store64(slot(code.const_base + k as u32), RAX);
+    // Like JS, keep module literals out of executable pages. The immutable
+    // IR owns these arrays for the lifetime of the generated function.
+    if !code.consts.is_empty() {
+        c.a.mov_imm64(RCX, code.consts.as_ptr() as u64);
+        for k in 0..code.consts.len() {
+            let disp = i32::try_from(k.checked_mul(8)?).ok()?;
+            c.a.load64(RAX, Mem { base: RCX, index: None, disp });
+            c.a.store64(slot(code.const_base + k as u32), RAX);
+        }
     }
     let mut offsets = vec![0u32; code.instrs.len()];
     for (pc, i) in code.instrs.iter().enumerate() {
         offsets[pc] = c.a.pos() as u32;
         emit(&mut c, pc as u32, i);
+        if c.a.pos() > rabbithole_jit::MAX_MAPPING_BYTES { return None; }
     }
     // Falling off the end cannot happen (functions end with a return).
     c.a.b(0x0f);
@@ -685,6 +706,8 @@ pub fn compile(code: &Code) -> Option<Compiled> {
     // Jump tables (absolute addresses).
     for (pos, entries) in std::mem::take(&mut c.tables) {
         let tpos = c.a.pos();
+        let end = tpos.checked_add(entries.len().checked_mul(8)?)?;
+        if end > rabbithole_jit::MAX_MAPPING_BYTES { return None; }
         c.abs.push((pos, tpos));
         for e in entries {
             let at = c.a.pos();
@@ -723,23 +746,27 @@ fn int_cc(op: Op) -> Option<(bool, u8)> {
     })
 }
 
-/// Bounds-checked effective address of memory 0 in rax; out of bounds
-/// goes to the interpreter (which traps). False: offset too large here.
-fn mem_addr(c: &mut Ctx, pc: u32, addr: u32, offset: u32, size: u32) -> bool {
-    let end = offset as u64 + size as u64;
+/// Keep large module offsets in the IR. Both the bounds check and the
+/// access use the same zero-extended address, computed in 64 bits.
+fn mem_addr(c: &mut Ctx, pc: u32, addr: u32, i: &Instr, size: u32) -> Option<Mem> {
+    let end = i.c as u64 + size as u64;
     if end >= 1 << 31 {
-        return false;
+        return None;
     }
     c.a.load32(RAX, slot(addr));
-    c.a.op_mem(None, true, &[0x8d], RCX, Mem { base: RAX, index: None, disp: end as i32 });
+    let disp = if end <= i8::MAX as u64 {
+        i.c as i32
+    } else {
+        c.a.mov_imm64(RCX, i as *const Instr as u64);
+        c.a.load32(RCX, Mem { base: RCX, index: None, disp: std::mem::offset_of!(Instr, c) as i32 });
+        c.a.op_rr(None, true, &[0x03], RAX, RCX); // add rax, rcx
+        0
+    };
+    c.a.op_mem(None, true, &[0x8d], RCX, Mem { base: RAX, index: None, disp: disp + size as i32 });
     c.a.op_rr(None, true, &[0x3b], RCX, R13);
     let j = c.a.jcc(CC_A);
     c.exec_slow(j, pc);
-    true
-}
-
-fn heap(offset: u32) -> Mem {
-    Mem { base: R12, index: Some(RAX), disp: offset as i32 }
+    Some(Mem { base: R12, index: Some(RAX), disp })
 }
 
 fn emit(c: &mut Ctx, pc: u32, i: &Instr) {
@@ -866,7 +893,12 @@ fn emit_fast(c: &mut Ctx, pc: u32, i: &Instr) -> bool {
             c.a.store64(slot(d + 1), RCX);
         }
         Const => {
-            c.a.mov_imm64(RAX, b as u64 | (cc_ as u64) << 32);
+            // The IR uses adjacent low/high u32 halves when the constant
+            // slots fill up. x86-64 reads this little-endian pair as a u64.
+            const LOW: usize = std::mem::offset_of!(Instr, b);
+            const _: () = assert!(std::mem::offset_of!(Instr, c) == LOW + 4);
+            c.a.mov_imm64(RAX, i as *const Instr as u64);
+            c.a.load64(RAX, Mem { base: RAX, index: None, disp: LOW as i32 });
             c.a.store64(slot(d), RAX);
         }
         Select => {
@@ -1011,10 +1043,7 @@ fn emit_fast(c: &mut Ctx, pc: u32, i: &Instr) -> bool {
                 I32Load16S | I32Load16U | I64Load16S | I64Load16U => 2,
                 _ => 1,
             };
-            if !mem_addr(c, pc, b, cc_, size) {
-                return false;
-            }
-            let m = heap(cc_);
+            let Some(m) = mem_addr(c, pc, b, i, size) else { return false };
             match i.op {
                 I32Load | I64Load32U => c.a.op_mem(None, false, &[0x8b], RAX, m),
                 I64Load => c.a.op_mem(None, true, &[0x8b], RAX, m),
@@ -1041,11 +1070,8 @@ fn emit_fast(c: &mut Ctx, pc: u32, i: &Instr) -> bool {
                 I32Store16 => 2,
                 _ => 1,
             };
-            if !mem_addr(c, pc, d, cc_, size) {
-                return false;
-            }
+            let Some(m) = mem_addr(c, pc, d, i, size) else { return false };
             c.a.load64(RDX, slot(b));
-            let m = heap(cc_);
             match size {
                 8 => c.a.op_mem(None, true, &[0x89], RDX, m),
                 4 => c.a.op_mem(None, false, &[0x89], RDX, m),
@@ -1209,5 +1235,80 @@ fn emit_fast(c: &mut Ctx, pc: u32, i: &Instr) -> bool {
 impl Asm {
     fn test_eax64(&mut self) {
         self.buf.extend_from_slice(&[0x48, 0x85, 0xc0]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NoHost;
+    use std::rc::Rc;
+
+    fn instantiate(wat: &str) -> (Store, Rc<Instance>) {
+        let bytes = crate::text::wat_to_binary(wat).unwrap();
+        let module = Rc::new(CompiledModule::new(&bytes).unwrap());
+        let store = Store::new();
+        let instance = store.instantiate(&mut NoHost, &module, &[]).unwrap();
+        (store, instance)
+    }
+
+    #[test]
+    fn denied_trampoline_keeps_wasm_interpreted() {
+        // Use fresh TLS so a previously cached trampoline cannot mask denial.
+        std::thread::spawn(|| {
+            DENY_TRAMPOLINE.with(|deny| deny.set(true));
+            let (store, instance) = instantiate(r#"(module (func (export "f") (result i32) i32.const 42))"#);
+            let Some(Extern::Func(f)) = instance.export("f") else { panic!("missing export") };
+            let FuncKind::Wasm { code, .. } = &f.kind else { panic!("missing code") };
+            assert!(compile(code).is_none());
+            assert_eq!(store.call(&mut NoHost, f, &[]).unwrap(), [Val::I32(42)]);
+            if enabled() {
+                assert!(matches!(code.jit.get(), Some(None)));
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn pooled_and_inline_literals_stay_out_of_executable_images() {
+        let pooled = 0x1122_3344_5566_7788u64;
+        let inline = 0x7123_4567_89ab_cdefu64;
+        let mut wat = format!(r#"(module (func (export "f") (result i64) i64.const {pooled} "#);
+        // Fill the constant slots so the last literal uses Op::Const.
+        for value in 0..2048 {
+            wat.push_str(&format!("i64.const {value} drop "));
+        }
+        wat.push_str(&format!("i64.const {inline} i64.xor))"));
+        let (store, instance) = instantiate(&wat);
+        let Some(Extern::Func(f)) = instance.export("f") else { panic!("missing export") };
+        let FuncKind::Wasm { code, .. } = &f.kind else { panic!("missing code") };
+        assert!(code.consts.contains(&pooled));
+        assert!(code.instrs.iter().any(|i| i.op == Op::Const && (i.b as u64 | (i.c as u64) << 32) == inline));
+        assert_eq!(store.call(&mut NoHost, f, &[]).unwrap(), [Val::I64((pooled ^ inline) as i64)]);
+        if enabled() {
+            let mem = &compiled(code).expect("native literal test").mem;
+            // SAFETY: this live RX mapping contains mem.len() initialized bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(mem.ptr(), mem.len()) };
+            for bits in [pooled, inline] {
+                assert!(!bytes.windows(8).any(|window| window == bits.to_le_bytes()));
+            }
+        }
+    }
+
+    #[test]
+    fn large_offsets_use_the_same_checked_address_for_loads_and_stores() {
+        let (store, instance) = instantiate(r#"(module (memory 1)
+            (func (export "f") (param i32) (result i64)
+                local.get 0 i64.const 123456789 i64.store offset=4096
+                local.get 0 i64.load offset=4096))"#);
+        let Some(Extern::Func(f)) = instance.export("f") else { panic!("missing export") };
+        let last = 65536 - 4096 - 8;
+        assert_eq!(store.call(&mut NoHost, f, &[Val::I32(last)]).unwrap(), [Val::I64(123456789)]);
+        for addr in [last + 1, -1] {
+            assert!(matches!(store.call(&mut NoHost, f, &[Val::I32(addr)]), Err(Trap::MemoryOutOfBounds)));
+        }
+        if enabled() {
+            let FuncKind::Wasm { code, .. } = &f.kind else { panic!("missing code") };
+            assert!(compiled(code).is_some());
+        }
     }
 }

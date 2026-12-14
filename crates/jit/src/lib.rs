@@ -9,18 +9,58 @@
 //! * [`aarch64::Asm`]: the same for AArch64 (A64 encodings, labels with
 //!   branch fixups, listings).
 //!
-//! The crate has no dependencies and knows nothing about JavaScript or
-//! WebAssembly: each engine owns its templates, helpers and calling
-//! convention (see docs/jit-design.md).
+//! Each engine owns its templates, helpers and calling convention
+//! (see docs/jit-design.md).
 
 pub mod aarch64;
 pub mod x64;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Page-rounded bytes in a single JIT image. Bound even an individual
+/// WebAssembly function to the size of one JS thread's entire code budget.
+pub const MAX_MAPPING_BYTES: usize = 48 << 20;
+
+// Shared by all JS and Wasm compilers, including trampolines, writable
+// allocations in progress and mappings still awaiting unwind retirement.
+// Allow four full JS thread budgets. This counts pages, not RSS or Windows
+// virtual address granularity.
+const MAX_PROCESS_BYTES: usize = 4 * MAX_MAPPING_BYTES;
+static PROCESS_BUDGET: Budget = Budget::new(MAX_PROCESS_BYTES);
+
+struct Budget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl Budget {
+    const fn new(limit: usize) -> Self {
+        Self { used: AtomicUsize::new(0), limit }
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        // This atomic bounds the total only. It never publishes code.
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = used.checked_add(bytes).filter(|&n| n <= self.limit) else { return false };
+            match self.used.compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => used = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
 
 /// A mapping of native code, executable and not writable. Unmapped on drop.
 pub struct ExecMem {
     ptr: *mut u8,
     len: usize,
     mapped_len: usize,
+    budget: &'static Budget,
 }
 
 #[cfg(test)]
@@ -42,19 +82,34 @@ impl std::fmt::Debug for ExecMem {
 impl ExecMem {
     /// Map `code`, apply `patch` to the writable copy (e.g. absolute
     /// addresses that depend on where it landed), then make it
-    /// read-execute. `None` if the platform refuses or is unsupported.
+    /// read-execute. Empty images, budget exhaustion and OS failures all
+    /// return `None` so the engine can continue with the interpreter.
     pub fn new(code: &[u8], patch: impl FnOnce(*mut u8, &mut [u8])) -> Option<ExecMem> {
-        let len = code.len().max(1);
-        let mapped_len = Self::mapped_len_for(code.len())?;
+        Self::new_in(&PROCESS_BUDGET, code, patch)
+    }
+
+    fn new_in(budget: &'static Budget, code: &[u8], patch: impl FnOnce(*mut u8, &mut [u8])) -> Option<ExecMem> {
+        let len = code.len();
+        let mapped_len = Self::image_size(len)?;
+        if !budget.reserve(mapped_len) {
+            return None;
+        }
         // SAFETY: a fresh private mapping of `len` bytes, written while
         // read-write and switched to read-execute before any use.
         unsafe {
-            let p = sys::alloc(mapped_len)?;
+            let Some(p) = sys::alloc(mapped_len) else {
+                budget.release(mapped_len);
+                return None;
+            };
             // Install the owner before invoking caller code: a panicking
             // patch must release the still-writable mapping as well.
-            let mem = ExecMem { ptr: p, len, mapped_len };
+            let mem = ExecMem { ptr: p, len, mapped_len, budget };
             #[cfg(test)]
             LIVE_MAPPED_BYTES.with(|n| n.set(n.get() + mapped_len));
+            #[cfg(windows)]
+            if !sys::writable(p, mapped_len) {
+                return None;
+            }
             // Apple silicon: JIT mappings are writable by this thread only
             // between begin_write and protect (the guard restores execute
             // mode if the patch panics).
@@ -89,11 +144,16 @@ impl ExecMem {
 
     /// Mapping bytes required for code of this length, before allocating.
     /// Uses the host's protection/commitment page size, not its address
-    /// allocation granularity. Empty code still receives one page.
+    /// allocation granularity. A zero-length estimate returns one page,
+    /// though an empty image cannot be published by `new`.
     pub fn mapped_len_for(code_len: usize) -> Option<usize> {
         static PAGE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         let page = (*PAGE.get_or_init(sys::page_size))?;
         code_len.max(1).checked_add(page - 1)?.checked_div(page)?.checked_mul(page)
+    }
+
+    fn image_size(len: usize) -> Option<usize> {
+        Self::mapped_len_for(len).filter(|&bytes| len != 0 && bytes <= MAX_MAPPING_BYTES)
     }
 
     pub fn contains(&self, addr: usize) -> bool {
@@ -104,9 +164,12 @@ impl ExecMem {
 impl Drop for ExecMem {
     fn drop(&mut self) {
         // SAFETY: allocated by `sys::alloc` with this length.
-        unsafe { sys::free(self.ptr, self.mapped_len) }
-        #[cfg(test)]
-        LIVE_MAPPED_BYTES.with(|n| n.set(n.get() - self.mapped_len));
+        if unsafe { sys::free(self.ptr, self.mapped_len) } {
+            self.budget.release(self.mapped_len);
+            #[cfg(test)]
+            let _ = LIVE_MAPPED_BYTES.try_with(|n| n.set(n.get() - self.mapped_len));
+        }
+        // A failed OS release remains charged for the life of this process.
     }
 }
 
@@ -245,8 +308,8 @@ mod sys {
         asm!("dsb ish", "isb", options(nostack, preserves_flags));
     }
 
-    pub unsafe fn free(p: *mut u8, len: usize) {
-        munmap(p, len);
+    pub unsafe fn free(p: *mut u8, len: usize) -> bool {
+        munmap(p, len) == 0
     }
 }
 
@@ -299,6 +362,7 @@ mod sys {
     #[cfg(test)]
     rabbithole_tls::thread_local! {
         static FAIL_NEXT_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FAIL_QUERY_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     }
     fn query(addr: usize) -> Option<MemoryBasicInformation> {
         query_with(addr, |p, info, size| unsafe { VirtualQuery(p, info, size) })
@@ -339,12 +403,22 @@ mod sys {
                 PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
         })
     }
-    #[cfg(test)]
+    // Each image has its own VirtualAlloc reservation. A short region
+    // indicates a split in protections or commitment within the mapping.
     fn range_is(p: *const u8, len: usize, protection: u32) -> Option<bool> {
-        let end = (p as usize).checked_add(len)?;
-        scan_regions(p as usize, end, query, |info| {
-            info.state != MEM_COMMIT || info.protect != protection
-        }).map(|mismatch| !mismatch)
+        const MEM_PRIVATE: u32 = 0x20000;
+        #[cfg(test)]
+        if FAIL_QUERY_AT.with(|n| n.replace(n.get().saturating_sub(1)) == 1) { return None; }
+        let info = query(p as usize)?;
+        Some(info.base_address.cast_const() == p
+            && info.allocation_base.cast_const() == p
+            && info.kind == MEM_PRIVATE
+            && info.state == MEM_COMMIT
+            && info.region_size == len
+            && info.protect == protection)
+    }
+    pub fn writable(p: *const u8, len: usize) -> bool {
+        range_is(p, len, PAGE_READWRITE) == Some(true)
     }
     pub fn page_size() -> Option<usize> {
         let mut info = std::mem::MaybeUninit::<SystemInfo>::zeroed();
@@ -366,17 +440,19 @@ mod sys {
     }
     pub unsafe fn protect(p: *mut u8, len: usize) -> bool {
         let mut old = 0;
-        if VirtualProtect(p, len, PAGE_EXECUTE_READ, &mut old) == 0 {
+        // Recheck the whole mapping after patching. VirtualProtect reports
+        // only the previous protection on the first page.
+        if !writable(p, len) || VirtualProtect(p, len, PAGE_EXECUTE_READ, &mut old) == 0 || old != PAGE_READWRITE {
             return false;
         }
         // Cache coherency is part of sealing generated code. A failed flush
         // rejects the block; ExecMem's existing owner releases its RX mapping.
         #[cfg(test)]
         if FAIL_NEXT_FLUSH.with(|fail| fail.replace(false)) { return false; }
-        FlushInstructionCache(GetCurrentProcess(), p, len) != 0
+        FlushInstructionCache(GetCurrentProcess(), p, len) != 0 && range_is(p, len, PAGE_EXECUTE_READ) == Some(true)
     }
-    pub unsafe fn free(p: *mut u8, _len: usize) {
-        VirtualFree(p, 0, MEM_RELEASE);
+    pub unsafe fn free(p: *mut u8, _len: usize) -> bool {
+        VirtualFree(p, 0, MEM_RELEASE) != 0
     }
     pub unsafe fn begin_write() {}
 
@@ -418,13 +494,31 @@ mod sys {
             let page = page_size().unwrap();
             let mem = ExecMem::new(&[0xC3], |p, _| {
                 let mut old = 0;
-                // A deliberately RWX test fixture, never executed. The owner
-                // still seals RX before returning and frees it on failure.
+                // A deliberately RWX detector fixture, never executed.
+                // The altered protection must prevent publication.
                 assert_ne!(unsafe { VirtualProtect(p, page, PAGE_EXECUTE_READWRITE, &mut old) }, 0);
                 assert_eq!(range_is(p, page, PAGE_EXECUTE_READWRITE), Some(true));
                 assert_eq!(super::has_rwx_mapping(), Some(true));
-            }).expect("fixture restored to RX");
-            assert_eq!(range_is(mem.ptr(), mem.mapped_len(), PAGE_EXECUTE_READ), Some(true));
+            });
+            assert!(mem.is_none(), "mapping changed by the fixture must be rejected");
+        }
+
+        #[test]
+        fn unknown_protection_denies_writing_and_publication() {
+            static BUDGET: crate::Budget = crate::Budget::new(crate::MAX_MAPPING_BYTES);
+            let before = LIVE_MAPPED_BYTES.with(|n| n.get());
+            // Fail the RW check before patching, the RW check afterwards,
+            // then the final RX check after the instruction cache flush.
+            for query in 1..=3 {
+                FAIL_QUERY_AT.with(|fail| fail.set(query));
+                let mut patched = false;
+                let mem = ExecMem::new_in(&BUDGET, &[0xC3], |_, _| patched = true);
+                assert!(mem.is_none());
+                assert_eq!(patched, query > 1);
+                assert_eq!(FAIL_QUERY_AT.with(|fail| fail.get()), 0);
+                assert_eq!(LIVE_MAPPED_BYTES.with(|n| n.get()), before);
+                assert_eq!(BUDGET.used.load(std::sync::atomic::Ordering::Relaxed), 0);
+            }
         }
 
         #[test]
@@ -486,7 +580,7 @@ mod sys {
     pub unsafe fn protect(_p: *mut u8, _len: usize) -> bool {
         false
     }
-    pub unsafe fn free(_p: *mut u8, _len: usize) {}
+    pub unsafe fn free(_p: *mut u8, _len: usize) -> bool { false }
     pub unsafe fn begin_write() {}
 }
 
@@ -510,17 +604,67 @@ mod mapping_tests {
     }
 
     #[test]
+    fn empty_and_oversized_images_are_rejected_before_patching() {
+        assert!(ExecMem::new(&[], |_, _| panic!("empty image")).is_none());
+        assert_eq!(ExecMem::image_size(MAX_MAPPING_BYTES + 1), None);
+        if supported() {
+            assert_eq!(ExecMem::image_size(MAX_MAPPING_BYTES), Some(MAX_MAPPING_BYTES));
+        }
+    }
+
+    #[test]
+    fn budget_includes_writable_and_sealed_pages_until_drop() {
+        if !supported() { return; }
+        static BUDGET: Budget = Budget::new(MAX_MAPPING_BYTES);
+        let page = ExecMem::mapped_len_for(1).unwrap();
+        let held = BUDGET.limit - page;
+        assert!(BUDGET.reserve(held));
+        let denied = || {
+            assert!(ExecMem::new_in(&BUDGET, &[0], |_, _| panic!("budget exhausted")).is_none());
+        };
+        let mem = ExecMem::new_in(&BUDGET, &[0], |_, _| denied()).expect("last available page");
+        denied();
+        assert_eq!(BUDGET.used.load(Ordering::Relaxed), BUDGET.limit);
+        drop(mem);
+        assert_eq!(BUDGET.used.load(Ordering::Relaxed), held);
+        assert!(ExecMem::new_in(&BUDGET, &vec![0; page + 1], |_, _| panic!("partial page ignored")).is_none());
+        drop(ExecMem::new_in(&BUDGET, &[0], |_, _| {}).expect("released page reusable"));
+        BUDGET.release(held);
+        assert_eq!(BUDGET.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn concurrent_compilers_cannot_both_claim_the_last_page() {
+        let budget = Budget::new(1);
+        let start = std::sync::Barrier::new(2);
+        let claim = || {
+            start.wait();
+            budget.reserve(1)
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(claim);
+            assert_ne!(claim(), other.join().unwrap());
+        });
+        assert!(!budget.reserve(usize::MAX));
+        assert_eq!(budget.used.load(Ordering::Relaxed), 1);
+        budget.release(1);
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn patch_panic_releases_writable_mapping() {
         if !supported() { return; }
         let before = LIVE_MAPPED_BYTES.with(|n| n.get());
+        static BUDGET: Budget = Budget::new(MAX_MAPPING_BYTES);
         let panic = std::panic::catch_unwind(|| {
-            ExecMem::new(&[0; 32], |_, bytes| {
+            ExecMem::new_in(&BUDGET, &[0; 32], |_, bytes| {
                 assert!(LIVE_MAPPED_BYTES.with(|n| n.get()) > before);
                 bytes.fill(0xC3);
                 panic!("patch failed");
             });
         });
         assert!(panic.is_err());
+        assert_eq!(BUDGET.used.load(Ordering::Relaxed), 0);
         assert_eq!(LIVE_MAPPED_BYTES.with(|n| n.get()), before);
     }
 }
