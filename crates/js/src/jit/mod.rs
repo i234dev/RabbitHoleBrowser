@@ -8,6 +8,11 @@
 //! leave to the run loop, which continues with the callee (interpreted or
 //! compiled) and later re-enters the caller's code at its resume point.
 //!
+//! Both backends load script literals from the non-executable
+//! `FunctionCode::constants` array via the native context. This includes
+//! literal operands in specialized arithmetic templates. Sites can still
+//! carry VM-assigned handles for property names in their inline caches.
+//!
 //! Runtime switches (environment; the browser maps `--jit=on|off` and
 //! `--jit-threshold=N` to them):
 //!
@@ -578,5 +583,46 @@ mod budget_tests {
             assert_eq!(realm.to_string(result).unwrap().to_rust_string(), "42");
         }
         assert_eq!(code_bytes(), baseline - extra);
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod literal_tests {
+    use super::*;
+    use crate::bytecode::Op;
+
+    #[test]
+    fn numeric_literals_change_data_and_results_without_changing_native_instructions() {
+        if !rabbithole_jit::supported() { return; }
+        let mut realm = Realm::new();
+        let mut first_image: Option<Vec<u8>> = None;
+        for (local, right) in [(12.3456789012345, 3456.78901234567), (98.7654321098765, 8765.43210987654)] {
+            let source = format!("(function(input) {{ let local = {local}; return (input + {right}) + local; }})(3)");
+            let script = realm.compile(&source, "literal-data.js", false).unwrap();
+            let code = &script.functions[0];
+            let literal_index = |value| code.constants.iter().position(|v| v.as_number() == Some(value)).unwrap();
+            let (local_index, right_index) = (literal_index(local), literal_index(right));
+            assert!(code.ops.iter().any(|op| matches!(op, Op::LoadK(_, index) if *index as usize == local_index)));
+            assert!(code.ops.iter().any(|op| matches!(op, Op::AddRK(_, _, index) if *index as usize == right_index)));
+
+            let (native, _) = emit::compile(code, false).unwrap();
+            #[cfg(windows)]
+            {
+                use rabbithole_jit::range_has_executable_pages;
+                let constants = code.constants.as_slice();
+                assert_eq!(range_has_executable_pages(constants.as_ptr() as usize, std::mem::size_of_val(constants)), Some(false));
+                assert_eq!(range_has_executable_pages(native.ptr() as usize, native.len()), Some(true));
+            }
+            // SAFETY: the live native image contains native.len() initialized bytes.
+            let image = unsafe { std::slice::from_raw_parts(native.ptr(), native.len()) };
+            if let Some(first) = &first_image {
+                // This covers encodings that could split a literal into
+                // multiple instructions as well as a raw immediate.
+                assert!(first.as_slice() == image, "literal values changed the native instructions");
+            } else {
+                first_image = Some(image.to_vec());
+            }
+            assert_eq!(realm.run_script(script).unwrap().as_number(), Some((3.0 + right) + local));
+        }
     }
 }

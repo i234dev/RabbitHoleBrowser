@@ -23,6 +23,12 @@
 //! length, r14 = [`JitCtx`]. The entry trampoline uses the System V
 //! convention on every x86-64 target (`extern "sysv64"`), and so do the
 //! helpers, so the same code runs on Windows.
+//!
+//! The native prologue reads pooled literal values from `Code::consts` in
+//! non-executable storage. A `Const` instruction reads its payload from
+//! the IR, which also holds large memory offsets. The compact memory
+//! addressing path can encode a signed-byte displacement for small offsets.
+//! Native jump tables hold relocated targets computed by the compiler.
 
 use super::JitCtx;
 use crate::interp::{exec_simple, mem0};
@@ -1286,12 +1292,41 @@ mod tests {
         assert_eq!(store.call(&mut NoHost, f, &[]).unwrap(), [Val::I64((pooled ^ inline) as i64)]);
         if enabled() {
             let mem = &compiled(code).expect("native literal test").mem;
+            #[cfg(windows)]
+            {
+                use rabbithole_jit::range_has_executable_pages;
+                assert_eq!(range_has_executable_pages(code.consts.as_ptr() as usize, std::mem::size_of_val(&*code.consts)), Some(false));
+                assert_eq!(range_has_executable_pages(code.instrs.as_ptr() as usize, std::mem::size_of_val(&*code.instrs)), Some(false));
+                assert_eq!(range_has_executable_pages(mem.ptr() as usize, mem.mapped_len()), Some(true));
+            }
             // SAFETY: this live RX mapping contains mem.len() initialized bytes.
             let bytes = unsafe { std::slice::from_raw_parts(mem.ptr(), mem.len()) };
             for bits in [pooled, inline] {
                 assert!(!bytes.windows(8).any(|window| window == bits.to_le_bytes()));
             }
         }
+    }
+
+    #[test]
+    fn large_wasm_offsets_do_not_change_native_address_instructions() {
+        let code = Code::default();
+        let address = |instr: &Instr| {
+            let mut ctx = Ctx {
+                a: Asm { buf: Vec::new() }, code: &code, fixes: Vec::new(), bails: Vec::new(),
+                abs: Vec::new(), tables: Vec::new(), slow: Vec::new(),
+            };
+            let mem = mem_addr(&mut ctx, 0, instr.b, instr, 8).unwrap();
+            (ctx.a.buf, mem.disp)
+        };
+        let mut instr = Instr::new(Op::I64Load, 0, 1, i8::MAX as u32 - 8);
+        assert_eq!(address(&instr).1, instr.c as i32);
+        instr.c += 1;
+        let first = address(&instr);
+        assert_eq!(first.1, 0);
+        // Vary the module operand at the same IR address. The template
+        // must still use that address and a register-computed offset.
+        instr.c = 4096;
+        assert!(first == address(&instr), "a large offset changed the native address instructions");
     }
 
     #[test]

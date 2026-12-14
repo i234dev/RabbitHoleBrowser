@@ -11,6 +11,12 @@
 //!
 //! Each engine owns its templates, helpers and calling convention
 //! (see docs/jit-design.md).
+//!
+//! The baseline compilers load source literal payloads from data allocations
+//! that have no execute permission. This is code/data separation with
+//! direct loads, distinct from randomized constant blinding. Native images
+//! can still contain template constants, runtime addresses, and bounded
+//! instruction operands such as stack displacements.
 
 pub mod aarch64;
 pub mod x64;
@@ -199,6 +205,14 @@ pub fn has_rwx_mapping() -> Option<bool> {
     }
 }
 
+/// Windows: whether any committed page in this byte range has execute
+/// permission. Empty ranges, overflow and query failures return `None`.
+/// The query observes permissions without reading from the supplied address.
+#[cfg(windows)]
+pub fn range_has_executable_pages(addr: usize, len: usize) -> Option<bool> {
+    sys::range_has_executable_pages(addr, addr.checked_add(len)?)
+}
+
 #[cfg(unix)]
 mod sys {
     extern "C" {
@@ -356,6 +370,7 @@ mod sys {
     const MEM_RESERVE: u32 = 0x2000;
     const MEM_RELEASE: u32 = 0x8000;
     const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE: u32 = 0x10;
     const PAGE_EXECUTE_READ: u32 = 0x20;
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
     const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
@@ -401,6 +416,12 @@ mod sys {
             // describes the initial state, not the permissions in force now.
             region.state == MEM_COMMIT && matches!(region.protect & 0xff,
                 PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+        })
+    }
+    pub fn range_has_executable_pages(start: usize, end: usize) -> Option<bool> {
+        scan_regions(start, end, query, |region| {
+            region.state == MEM_COMMIT && matches!(region.protect & 0xff,
+                PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
         })
     }
     // Each image has its own VirtualAlloc reservation. A short region
@@ -478,13 +499,17 @@ mod sys {
         #[test]
         fn virtual_query_observes_rw_then_rx_over_all_code_pages() {
             let page = page_size().unwrap();
+            let data = vec![7u8; page + 1];
+            assert_eq!(crate::range_has_executable_pages(data.as_ptr() as usize, data.len()), Some(false));
             let mem = ExecMem::new(&vec![0xC3; page + 1], |p, bytes| {
                 assert_eq!(bytes.len(), page + 1);
                 assert_eq!(range_is(p, page * 2, PAGE_READWRITE), Some(true));
                 assert_eq!(range_is(p, page * 2, PAGE_EXECUTE_READ), Some(false));
+                assert_eq!(crate::range_has_executable_pages(p as usize, page * 2), Some(false));
             }).expect("seal actual mapping and flush instruction cache");
             assert_eq!(range_is(mem.ptr(), mem.mapped_len(), PAGE_EXECUTE_READ), Some(true));
             assert_eq!(range_is(mem.ptr(), mem.mapped_len(), PAGE_READWRITE), Some(false));
+            assert_eq!(crate::range_has_executable_pages(mem.ptr() as usize, mem.mapped_len()), Some(true));
             eprintln!("windows-wx mapped_bytes={} patch=RW sealed=RX verified_with=VirtualQuery", mem.mapped_len());
         }
 
