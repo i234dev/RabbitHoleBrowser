@@ -699,6 +699,56 @@ mod tests {
         assert!(grant.read(&url(&alias), MAX_FILE).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn selected_directory_rejects_ntfs_junctions_and_their_children() {
+        use std::os::windows::fs::MetadataExt;
+        use std::process::Command;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        // Unlink the junction before Temp cleans up the tree, even on panic.
+        struct Junction<'a>(&'a Path);
+        impl Drop for Junction<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir(self.0);
+            }
+        }
+
+        let temp = Temp::new();
+        let root = temp.0.join("root");
+        let sibling = temp.0.join("sibling");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(root.join("local.txt"), b"local").unwrap();
+        fs::write(sibling.join("marker.txt"), b"sibling").unwrap();
+        let link = root.join("junction");
+        let junction = Junction(&link);
+        // /J works without the symlink privilege. Keep the temporary path
+        // out of the command line and disable cmd's AutoRun commands.
+        let output = Command::new("cmd.exe").current_dir(&root)
+            .args(["/D", "/E:ON", "/C", "mklink", "/J", "junction", r"..\sibling"])
+            .output().expect("start cmd.exe to create the test junction");
+        assert!(output.status.success(), "mklink /J failed ({})", output.status);
+        assert_ne!(fs::symlink_metadata(&link).unwrap().file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+        let marker = link.join("marker.txt");
+        assert_eq!(fs::read(&marker).unwrap(), b"sibling");
+
+        let grant = Grant::open(&url(&root)).unwrap();
+        assert_eq!(grant.read(&url(&root.join("local.txt")), MAX_FILE).unwrap().body, b"local");
+        for requested in [url(&link), url(&marker)] {
+            assert!(grant.allows(&requested));
+            assert!(grant.read(&requested, MAX_FILE).is_err());
+            assert!(Grant::open(&requested).is_err());
+        }
+        let html = String::from_utf8(grant.read(&url(&root), MAX_FILE).unwrap().body).unwrap();
+        assert!(html.contains("href=\"local.txt\""));
+        assert!(!html.contains("href=\"junction"));
+        drop(grant);
+        drop(junction);
+        assert!(!link.try_exists().unwrap());
+        assert_eq!(fs::read(sibling.join("marker.txt")).unwrap(), b"sibling");
+    }
+
     #[test]
     fn denies_linked_files_and_intermediate_directories() {
         let temp = Temp::new();
