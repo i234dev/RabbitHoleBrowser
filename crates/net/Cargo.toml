@@ -8,6 +8,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+rabbithole-sandbox.workspace = true
 rabbithole-tls.workspace = true
 rabbithole-unicode.workspace = true
 rabbithole-adblock.workspace = true

@@ -61,7 +61,6 @@ struct Shared {
     waker: Option<Waker>,
     /// Write half, once connected (for shutdown on close).
     writer: Mutex<Option<WsWriter>>,
-    close_sent: AtomicU8,
 }
 
 /// A WebSocket connection. Dropping it closes the socket.
@@ -118,22 +117,6 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
         out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
     }
     out
-}
-
-/// Non-cryptographic random bytes (mask keys, handshake nonce): SipHash
-/// with a random per-process key over a counter.
-pub fn random_bytes(buf: &mut [u8]) {
-    use std::hash::{BuildHasher, Hasher};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    static STATE: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
-    let st = STATE.get_or_init(std::collections::hash_map::RandomState::new);
-    for chunk in buf.chunks_mut(8) {
-        let mut h = st.build_hasher();
-        h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-        let v = h.finish().to_le_bytes();
-        chunk.copy_from_slice(&v[..chunk.len()]);
-    }
 }
 
 /// Expected `Sec-WebSocket-Accept` for a key.
@@ -267,7 +250,6 @@ impl WebSocket {
             extensions: Mutex::new(String::new()),
             waker,
             writer: Mutex::new(None),
-            close_sent: AtomicU8::new(0),
         });
         let (ev_tx, events) = channel();
         let (cmd, cmd_rx) = channel();
@@ -446,11 +428,22 @@ impl WsWriter {
 
 type Handshake = (Box<dyn Read + Send>, WsWriter, String, String, Option<Deflate>);
 
+fn handshake_key(random: impl FnOnce(&mut [u8]) -> io::Result<()>) -> Result<String, String> {
+    let mut nonce = [0; 16];
+    random(&mut nonce).map_err(|e| format!("Could not generate WebSocket handshake nonce: {e}"))?;
+    Ok(base64_encode(&nonce))
+}
+
 /// The opening handshake: HTTP/1.1 Upgrade, or for a `wss:` server that
 /// does not speak HTTP/1.1 (the connection fails before any response), an
 /// HTTP/2 extended CONNECT.
 fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, String> {
-    match handshake_h1(fetcher, url, protocols, initiator) {
+    if fetcher.block_trackers && crate::blocker::should_block_websocket(url, initiator) {
+        fetcher.blocked_requests.fetch_add(1, Ordering::Relaxed);
+        return Err(format!("blocked ad/tracker host: {}", url.host));
+    }
+    let key = handshake_key(rabbithole_sandbox::random_bytes)?;
+    match handshake_h1(fetcher, url, protocols, initiator, &key) {
         Err(HandshakeError::Connection(e)) if url.scheme == "wss" => handshake_h2(fetcher, url, protocols, initiator).map_err(|h2| if h2.is_empty() { e } else { h2 }),
         Err(HandshakeError::Connection(e) | HandshakeError::Response(e)) => Err(e),
         Ok(h) => Ok(h),
@@ -563,18 +556,11 @@ fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: O
     Ok((Box::new(body), WsWriter::H2(tunnel), protocol, extensions, deflate))
 }
 
-fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, HandshakeError> {
+fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>, key: &str) -> Result<Handshake, HandshakeError> {
     use HandshakeError::{Connection, Response};
-    if fetcher.block_trackers && crate::blocker::should_block_websocket(url, initiator) {
-        fetcher.blocked_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return Err(Response(format!("blocked ad/tracker host: {}", url.host)));
-    }
     let port = url.port.or(url.default_port()).unwrap_or(80);
     let c = transport::connect(&url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout).map_err(|e| Connection(e.to_string()))?;
     let mut conn = H1Conn::new(c.stream, false);
-    let mut key_bytes = [0u8; 16];
-    random_bytes(&mut key_bytes);
-    let key = base64_encode(&key_bytes);
     let http_url = {
         let mut u = url.clone();
         u.scheme = if url.scheme == "wss" { "https".into() } else { "http".into() };
@@ -584,7 +570,7 @@ fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: O
     let mut headers: Vec<(String, String)> = vec![("Upgrade".into(), "websocket".into())];
     for (k, v) in common {
         if k == "Sec-WebSocket-Extensions" {
-            headers.push(("Sec-WebSocket-Key".into(), key.clone()));
+            headers.push(("Sec-WebSocket-Key".into(), key.into()));
         }
         headers.push((k, v));
     }
@@ -603,7 +589,7 @@ fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: O
     if !head.get("connection").map(|v| v.to_ascii_lowercase().split(',').any(|t| t.trim() == "upgrade")).unwrap_or(false) {
         return Err(Response("Error during WebSocket handshake: 'Connection' header is missing".into()));
     }
-    if head.get("sec-websocket-accept") != Some(accept_key(&key).as_str()) {
+    if head.get("sec-websocket-accept") != Some(accept_key(key).as_str()) {
         return Err(Response("Error during WebSocket handshake: Incorrect 'Sec-WebSocket-Accept' header value".into()));
     }
     let (protocol, extensions, deflate) = handshake_response(fetcher, &http_url, &ctx, protocols, &head.headers).map_err(Response)?;
@@ -631,6 +617,53 @@ fn write_upgrade(conn: &mut H1Conn, url: &Url, headers: &[(String, String)]) -> 
     let s = conn.io.get_mut();
     s.write_all(head.as_bytes())?;
     s.flush()
+}
+
+fn masked_frame(opcode: u8, data: &[u8], random: &mut impl FnMut(&mut [u8]) -> io::Result<()>) -> io::Result<Vec<u8>> {
+    let mut mask = [0; 4];
+    random(&mut mask)?;
+    Ok(encode_frame(true, false, opcode, data, mask))
+}
+
+fn write_frames(
+    commands: Receiver<Cmd>,
+    buffered: &AtomicU64,
+    mut send: impl FnMut(&[u8]) -> io::Result<()>,
+    mut random: impl FnMut(&mut [u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut close_sent = false;
+    while let Ok(cmd) = commands.recv() {
+        match cmd {
+            Cmd::Frame(op, data) => {
+                let result = if close_sent {
+                    Ok(())
+                } else {
+                    send(&masked_frame(op, &data, &mut random)?)
+                };
+                if op <= 0x2 {
+                    let _ = buffered.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        Some(n.saturating_sub(data.len() as u64))
+                    });
+                }
+                if result.is_err() {
+                    break;
+                }
+            }
+            Cmd::Close(code, reason) => {
+                if !close_sent {
+                    let mut payload = Vec::new();
+                    if code != 1005 {
+                        payload.extend_from_slice(&code.to_be_bytes());
+                        payload.extend_from_slice(reason.as_bytes());
+                    }
+                    let _ = send(&masked_frame(0x8, &payload, &mut random)?);
+                    close_sent = true;
+                }
+            }
+            Cmd::Shutdown => break,
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -663,36 +696,13 @@ fn run(fetcher: Fetcher, url: Url, protocols: Vec<String>, initiator: Option<Url
     // Writer thread: user frames and reader-generated control frames.
     let wsh = sh.clone();
     let w2 = writer.clone();
+    let (mask_failure, mask_error) = channel();
     std::thread::spawn(move || {
-        while let Ok(cmd) = cmd_rx.recv() {
-            let mut mask = [0u8; 4];
-            random_bytes(&mut mask);
-            match cmd {
-                Cmd::Frame(op, data) => {
-                    let len = data.len() as u64;
-                    let ok = wsh.close_sent.load(Ordering::SeqCst) == 0 && w2.send(&encode_frame(true, false, op, &data, mask)).is_ok();
-                    if op <= 0x2 {
-                        let mut cur = wsh.buffered.load(Ordering::SeqCst);
-                        while let Err(v) = wsh.buffered.compare_exchange(cur, cur.saturating_sub(len), Ordering::SeqCst, Ordering::SeqCst) {
-                            cur = v;
-                        }
-                    }
-                    if !ok && wsh.close_sent.load(Ordering::SeqCst) == 0 {
-                        break;
-                    }
-                }
-                Cmd::Close(code, reason) => {
-                    if wsh.close_sent.swap(1, Ordering::SeqCst) == 0 {
-                        let mut payload = Vec::new();
-                        if code != 1005 {
-                            payload.extend_from_slice(&code.to_be_bytes());
-                            payload.extend_from_slice(reason.as_bytes());
-                        }
-                        let _ = w2.send(&encode_frame(true, false, 0x8, &payload, mask));
-                    }
-                }
-                Cmd::Shutdown => break,
-            }
+        if let Err(e) = write_frames(cmd_rx, &wsh.buffered, |data| w2.send(data), rabbithole_sandbox::random_bytes) {
+            // Report the cause to the reader before interrupting its socket read.
+            let _ = mask_failure.send(e);
+            wsh.state.store(CLOSED, Ordering::SeqCst);
+            w2.shutdown();
         }
     });
 
@@ -702,6 +712,7 @@ fn run(fetcher: Fetcher, url: Url, protocols: Vec<String>, initiator: Option<Url
     let mut msg_opcode = 0u8;
     let mut msg_compressed = false;
     let close_result: (u16, String, bool);
+    let mut read_error = None;
     loop {
         let f = match read_frame(&mut reader, 256 * 1024 * 1024) {
             Ok(f) => f,
@@ -710,7 +721,7 @@ fn run(fetcher: Fetcher, url: Url, protocols: Vec<String>, initiator: Option<Url
                 if st != CLOSED {
                     sh.state.store(CLOSED, Ordering::SeqCst);
                     if st != CLOSING {
-                        emit(&sh, &tx, WsEvent::Error(e.to_string()));
+                        read_error = Some(e.to_string());
                     }
                 }
                 close_result = (1006, String::new(), false);
@@ -807,6 +818,13 @@ fn run(fetcher: Fetcher, url: Url, protocols: Vec<String>, initiator: Option<Url
     std::thread::sleep(Duration::from_millis(50));
     sh.state.store(CLOSED, Ordering::SeqCst);
     writer.shutdown();
+    if let Ok(e) = mask_error.try_recv() {
+        fail(&sh, &tx, format!("Could not generate WebSocket frame mask: {e}"));
+        return;
+    }
+    if let Some(e) = read_error {
+        emit(&sh, &tx, WsEvent::Error(e));
+    }
     emit(&sh, &tx, WsEvent::Close { code: close_result.0, reason: close_result.1, was_clean: close_result.2 });
 }
 
@@ -845,6 +863,11 @@ fn inflate(d: &mut flate2::Decompress, data: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    fn partial_entropy_failure(buf: &mut [u8]) -> io::Result<()> {
+        buf[0] = 0xff;
+        Err(io::Error::other("entropy source unavailable"))
+    }
+
     #[test]
     fn restricted_port_rejects_the_websocket_handshake() {
         for scheme in ["ws", "wss"] {
@@ -867,6 +890,81 @@ mod tests {
         assert_eq!(hex(sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
         // RFC 6455 section 1.3 example.
         assert_eq!(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn websocket_nonce_requires_sixteen_random_bytes() {
+        let key = handshake_key(|buf| {
+            buf.copy_from_slice(b"the sample nonce");
+            Ok(())
+        }).unwrap();
+        assert_eq!(key, "dGhlIHNhbXBsZSBub25jZQ==");
+        assert_eq!(
+            handshake_key(partial_entropy_failure).unwrap_err(),
+            "Could not generate WebSocket handshake nonce: entropy source unavailable",
+        );
+    }
+
+    #[test]
+    fn websocket_writer_masks_each_data_and_control_frame() {
+        let frames: [(u8, &[u8]); 4] = [
+            (0x1, b"hello"),
+            (0x2, b"\x00\xff"),
+            (0xA, b"ping"),
+            (0x8, b"\x03\xe8done"),
+        ];
+        let (tx, rx) = channel();
+        for &(op, data) in &frames[..3] {
+            tx.send(Cmd::Frame(op, data.to_vec())).unwrap();
+        }
+        tx.send(Cmd::Close(1000, "done".into())).unwrap();
+        tx.send(Cmd::Close(1000, "duplicate".into())).unwrap();
+        tx.send(Cmd::Shutdown).unwrap();
+        let buffered = AtomicU64::new(7);
+        let mut writes = Vec::new();
+        let mut calls = 0u8;
+        write_frames(rx, &buffered, |data| {
+            writes.push(data.to_vec());
+            Ok(())
+        }, |buf| {
+            calls += 1;
+            buf.copy_from_slice(&[calls, 0x10, 0x20, 0x30]);
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(calls, 4);
+        assert_eq!(writes.len(), frames.len());
+        assert_eq!(buffered.load(Ordering::SeqCst), 0);
+        for (i, (encoded, (opcode, data))) in writes.iter().zip(frames).enumerate() {
+            assert_ne!(encoded[1] & 0x80, 0);
+            assert_eq!(&encoded[2..6], &[i as u8 + 1, 0x10, 0x20, 0x30]);
+            let frame = read_frame(&mut encoded.as_slice(), 125).unwrap();
+            assert!(frame.fin);
+            assert!(!frame.rsv1);
+            assert_eq!(frame.opcode, opcode);
+            assert_eq!(frame.payload.as_slice(), data);
+        }
+    }
+
+    #[test]
+    fn websocket_writer_stops_before_writing_on_mask_failure() {
+        for cmd in [
+            Cmd::Frame(0x1, b"hello".to_vec()),
+            Cmd::Frame(0xA, b"ping".to_vec()),
+            Cmd::Close(1000, "done".into()),
+        ] {
+            let (tx, rx) = channel();
+            tx.send(cmd).unwrap();
+            tx.send(Cmd::Frame(0x1, b"later".to_vec())).unwrap();
+            drop(tx);
+            let error = write_frames(
+                rx,
+                &AtomicU64::new(0),
+                |_| panic!("wrote a frame after mask generation failed"),
+                partial_entropy_failure,
+            ).unwrap_err();
+            assert_eq!(error.to_string(), "entropy source unavailable");
+        }
     }
 
     #[test]

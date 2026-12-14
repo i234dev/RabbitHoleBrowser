@@ -2327,6 +2327,7 @@ dependencies = [
  "brotli-decompressor",
  "flate2",
  "rabbithole-adblock",
+ "rabbithole-sandbox",
  "rabbithole-tls",
  "rabbithole-unicode",
  "rustls",
