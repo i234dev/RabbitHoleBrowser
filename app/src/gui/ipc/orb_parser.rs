@@ -353,6 +353,26 @@ mod tests {
     }
 
     #[test]
+    fn complete_syntax_required_for_nested_scripts_at_eager_and_lazy_sizes() {
+        for padding in [0, 20_000] {
+            for depth in [1, 2, 8, 24] {
+                let mut source = " ".repeat(padding);
+                source.push_str(&"function outer() {".repeat(depth));
+                source.push_str("let result = ['value', 2, null];");
+                for _ in 0..depth {
+                    assert!(!is_script(source.as_bytes(), None));
+                    source.push('}');
+                }
+                assert!(is_script(source.as_bytes(), None));
+                // Plain JSON can itself parse as a classic program.
+                let array = format!("{}{}true{}", " ".repeat(padding), "[".repeat(depth), "]".repeat(depth));
+                assert!(!is_script(array.as_bytes(), None));
+                assert!(is_script(format!("let array = {array};").as_bytes(), None));
+            }
+        }
+    }
+
+    #[test]
     fn classic_script_check_uses_bom_and_charset() {
         let utf16 = |source: &str| {
             let mut bytes = vec![0xff, 0xfe];

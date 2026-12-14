@@ -290,3 +290,52 @@ fn he_aac_decodes_to_the_tone() {
     assert!((f - 440.0).abs() < 20.0, "{f} Hz at {} Hz", d.rate);
     println!("he-aac: {} Hz, {} channels, {secs} s, {f} Hz", d.rate, d.channels.len());
 }
+
+#[test]
+fn segment_boundaries_preserve_codec_configuration_frames_and_timing() {
+    // Serve the same synthetic clips in one piece, a byte at a time, and
+    // chunks that split headers, configuration and media in different places.
+    // Demuxing AVC here never invokes a video decoder.
+    for (name, mime) in [
+        ("blue-vp9.webm", "video/webm"), ("red-av1.webm", "video/webm"),
+        ("red-av1-frag.mp4", "video/mp4"), ("blue-h264-bframes-frag.mp4", "video/mp4"),
+        ("green-h264-frag.mp4", "video/mp4"), ("tone.webm", "audio/webm"),
+        ("tone-frag.m4a", "audio/mp4"),
+    ] {
+        let bytes = fixture(name);
+        let parse = |size| {
+            let mut parser = rabbithole_media::demux::parser_for(mime).unwrap();
+            let mut events = Vec::new();
+            for chunk in bytes.chunks(size) {
+                events.extend(parser.push(chunk).unwrap_or_else(|e| panic!("{name} in chunks of {size}: {e}")));
+            }
+            events
+        };
+        let expected = parse(bytes.len());
+        assert!(expected.iter().any(|e| matches!(e, ParseEvent::Init { .. })));
+        assert!(expected.iter().any(|e| matches!(e, ParseEvent::Frame(_))));
+        for size in [1, 2, 3, 5, 7, 8, 13, 16, 29, 64, 127, 256, 511] {
+            let actual = parse(size);
+            assert_eq!(actual.len(), expected.len(), "{name} in chunks of {size}");
+            for (a, b) in actual.iter().zip(&expected) {
+                match (a, b) {
+                    (ParseEvent::Init { tracks: x, duration: dx }, ParseEvent::Init { tracks: y, duration: dy }) => {
+                        assert_eq!(dx, dy);
+                        assert_eq!(x.len(), y.len());
+                        for (x, y) in x.iter().zip(y) {
+                            assert_eq!((x.id, x.kind, &x.codec, &x.codec_private), (y.id, y.kind, &y.codec, &y.codec_private));
+                            assert_eq!((x.width, x.height, x.channels, x.sample_rate), (y.width, y.height, y.channels, y.sample_rate));
+                            assert_eq!((x.default_duration, x.encrypted), (y.default_duration, y.encrypted));
+                        }
+                    }
+                    (ParseEvent::Frame(x), ParseEvent::Frame(y)) => {
+                        assert_eq!((x.track, x.config, x.key), (y.track, y.config, y.key));
+                        assert_eq!((x.pts, x.dts, x.dur), (y.pts, y.dts, y.dur));
+                        assert_eq!(x.data, y.data, "{name} in chunks of {size}");
+                    }
+                    _ => panic!("event order changed for {name} in chunks of {size}"),
+                }
+            }
+        }
+    }
+}

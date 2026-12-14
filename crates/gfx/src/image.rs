@@ -866,6 +866,24 @@ mod tests {
     }
 
     #[test]
+    fn partial_image_transfers_never_return_a_partial_pixel_buffer() {
+        let image = image::RgbaImage::from_pixel(7, 5, image::Rgba([1, 20, 200, 255]));
+        let mut png = Vec::new();
+        image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        for (bytes, width, height) in [(png, 7, 5), (gif_bytes(), 4, 4)] {
+            // A transfer can end after the first complete frame of a GIF.
+            // Any usable output must still own all of its declared pixels.
+            assert!(Image::decode(&bytes).is_some());
+            for end in 0..=bytes.len() {
+                if let Some(decoded) = Image::decode(&bytes[..end]) {
+                    assert_eq!((decoded.width, decoded.height), (width, height));
+                    assert_eq!(decoded.rgba.len(), (width * height * 4) as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn animated_gif_frames_advance() {
         let img = Image::decode(&gif_bytes()).unwrap();
         assert!(img.is_animated());
