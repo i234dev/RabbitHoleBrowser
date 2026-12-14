@@ -164,7 +164,12 @@ fn remote_frame_placement_precedes_each_matching_raster() {
     let tab = 419;
     let handle = ContentHandle::spawn(tab, 1, config, sink);
     handle.send(ToContent::SetActive(true));
-    load(&handle, "<iframe id='child' style='display:block;width:120px;height:80px;border:0' src='https://child.test/doc'></iframe>");
+    // Give the parent a local icon so even its ordinary /favicon.ico
+    // request cannot mask an unexpected iframe load in this process.
+    load(&handle, concat!(
+        "<link rel='icon' href='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='>",
+        "<iframe id='child' style='display:block;width:120px;height:80px;border:0' src='https://child.test/doc'></iframe>",
+    ));
 
     let placement = |expected_width| {
         let (_, FromContent::RemoteFrames(snapshot)) = wait_for(&rx, tab, Duration::from_secs(10), |msg| {
