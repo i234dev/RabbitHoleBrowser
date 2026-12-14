@@ -6,6 +6,7 @@
 //! Results are cached per (face, text, features) in font units, so they
 //! serve every font size.
 
+use crate::facebytes::FaceBytes;
 use crate::font::{FontContext, FontId};
 use std::cell::RefCell;
 use crate::fxhash::FxHashMap as HashMap;
@@ -42,16 +43,16 @@ pub(crate) struct UnitRun {
 pub(crate) struct ShaperFace {
     // Declared first: dropped before the bytes it borrows.
     face: rustybuzz::Face<'static>,
-    _data: Arc<Vec<u8>>,
+    _data: FaceBytes,
 }
 
 impl ShaperFace {
-    fn new(data: Arc<Vec<u8>>) -> Option<ShaperFace> {
-        // SAFETY: the face borrows the heap buffer of `data`, which is
-        // never mutated, does not move when the `Rc` moves, and lives as
-        // long as this struct (the face field is dropped first).
+    fn new(data: FaceBytes) -> Option<ShaperFace> {
+        // SAFETY: the face borrows the heap buffer or file mapping of
+        // `data`, which is never mutated, does not move when the `Rc` moves,
+        // and lives as long as this struct (the face field is dropped first).
         let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
-        let face = rustybuzz::Face::from_slice(bytes, 0)?;
+        let face = rustybuzz::Face::from_slice(bytes, data.index)?;
         Some(ShaperFace { face, _data: data })
     }
 }
@@ -70,13 +71,18 @@ impl ShapingState {
     }
 
     /// Sizes of the shaping state, for [`crate::font::FontMemory`]. `seen`
-    /// collects the SFNT buffers (by address) so a buffer several holders
-    /// share is counted once by the caller.
-    pub(crate) fn detail(&self, seen: &mut std::collections::HashMap<*const Vec<u8>, (usize, usize)>) -> ShapingDetail {
+    /// collects the heap SFNT buffers (by address) so a buffer several holders
+    /// share is counted once by the caller; `mapped` collects the mapped
+    /// system font files (address -> length).
+    pub(crate) fn detail(&self, seen: &mut std::collections::HashMap<usize, (usize, usize)>, mapped: &mut std::collections::HashMap<usize, usize>) -> ShapingDetail {
         let mut d = ShapingDetail::default();
         for (b, _, _) in self.data.borrow().values().flatten() {
-            let e = seen.entry(Arc::as_ptr(b)).or_insert((b.len(), 0));
-            e.1 += 1;
+            let (is_mapped, id, len) = b.identity();
+            if is_mapped {
+                mapped.insert(id, len);
+            } else {
+                seen.entry(id).or_insert((len, 0)).1 += 1;
+            }
             d.data_entries += 1;
         }
         for runs in self.cache.borrow().values() {
@@ -90,18 +96,37 @@ impl ShapingState {
         d
     }
 
-    /// (faces with loaded SFNT data, distinct bytes of that data).
+    /// (faces with loaded SFNT data, distinct heap bytes of that data). Bytes
+    /// of mapped system font files are not heap: see [`Self::mapped_report`].
     pub(crate) fn data_report(&self) -> (usize, usize) {
+        let (n, heap, _) = self.buffers();
+        (n, heap)
+    }
+
+    /// (distinct mapped font files held, their mapped bytes; of which only the
+    /// touched pages are resident, as reclaimable file cache).
+    pub(crate) fn mapped_report(&self) -> (usize, usize) {
+        let (_, _, (n, bytes)) = self.buffers();
+        (n, bytes)
+    }
+
+    fn buffers(&self) -> (usize, usize, (usize, usize)) {
         let data = self.data.borrow();
-        let mut seen: std::collections::HashSet<*const Vec<u8>> = std::collections::HashSet::new();
-        let (mut n, mut bytes) = (0, 0);
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let (mut n, mut heap, mut mn, mut mbytes) = (0, 0, 0, 0);
         for (b, _, _) in data.values().flatten() {
-            if seen.insert(Arc::as_ptr(b)) {
-                n += 1;
-                bytes += b.len();
+            let (mapped, id, len) = b.identity();
+            if seen.insert(id) {
+                if mapped {
+                    mn += 1;
+                    mbytes += len;
+                } else {
+                    n += 1;
+                    heap += len;
+                }
             }
         }
-        (n, bytes)
+        (n, heap, (mn, mbytes))
     }
 }
 
@@ -158,12 +183,183 @@ fn opened_face_bytes(path: &std::path::Path, index: u32) -> Option<Vec<u8>> {
     crate::font_ext::sfnt::extract_face(&data, index)
 }
 
+/// Unicode coverage of a system face as sorted inclusive code point ranges,
+/// read from its `cmap` table alone (a few KiB) and kept for the process:
+/// fallback searches test candidate faces with it instead of loading each
+/// candidate's whole file. `None`: the coverage cannot be read (the caller
+/// loads the face instead).
+#[cfg(any(unix, windows))]
+fn system_face_ranges(path: &std::path::Path, index: u32) -> Option<Arc<Vec<(u32, u32)>>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Ranges = Option<Arc<Vec<(u32, u32)>>>;
+    static COVER: OnceLock<Mutex<HashMap<(std::path::PathBuf, u32), Ranges>>> = OnceLock::new();
+    let cache = COVER.get_or_init(Default::default);
+    let key = (path.to_path_buf(), index);
+    if let Some(r) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return r;
+    }
+    let ranges = read_cmap_ranges(path, index).map(Arc::new);
+    if let Ok(mut c) = cache.lock() {
+        c.insert(key, ranges.clone());
+    }
+    ranges
+}
+
+#[cfg(any(unix, windows))]
+fn read_cmap_ranges(path: &std::path::Path, index: u32) -> Option<Vec<(u32, u32)>> {
+    use crate::font_ext::sfnt::{face_offset, find_table, rd16, table_directory};
+    let file: Arc<std::fs::File> = match FONT_OPENER.get() {
+        Some(open) => open(path)?,
+        None => Arc::new(std::fs::File::open(path).ok()?),
+    };
+    let read = |off: u64, len: usize, exact: bool| pread_exact(&file, off, len, exact);
+    let head = read(0, 4096, false)?;
+    let base = face_offset(&head, index)?;
+    let hdr = read(base as u64, 12, true)?;
+    let n = rd16(&hdr, 4)? as usize;
+    let dir_bytes = read(base as u64, 12 + n * 16, true)?;
+    let dir = table_directory(&dir_bytes, 0)?;
+    let cmap = find_table(&dir, b"cmap")?;
+    let data = read(cmap.offset as u64, cmap.length as usize, true)?;
+    let table = rustybuzz::ttf_parser::cmap::Table::parse(&data)?;
+    let mut points: Vec<u32> = Vec::new();
+    for sub in table.subtables {
+        if sub.is_unicode() {
+            sub.codepoints(|c| points.push(c));
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for c in points {
+        match ranges.last_mut() {
+            Some(r) if r.1 + 1 == c => r.1 = c,
+            _ => ranges.push((c, c)),
+        }
+    }
+    ranges.shrink_to_fit();
+    Some(ranges)
+}
+
+/// Does the system font file face `index` map `ch` (by its `cmap` alone)?
+/// `None` when that cannot be determined without loading the face.
+pub(crate) fn system_face_maps(path: &std::path::Path, index: u32, ch: char) -> Option<bool> {
+    #[cfg(any(unix, windows))]
+    {
+        let r = system_face_ranges(path, index)?;
+        let c = ch as u32;
+        let i = r.partition_point(|&(_, hi)| hi < c);
+        Some(r.get(i).is_some_and(|&(lo, _)| lo <= c))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, index, ch);
+        None
+    }
+}
+
+/// The extent of a font file that holds its tables, from the table
+/// directories of its faces (no `stat`: a sandboxed process may not call it).
+#[cfg(unix)]
+fn sfnt_extent(file: &std::fs::File) -> Option<usize> {
+    use crate::font_ext::sfnt::{face_offset, rd16, rd32, table_directory};
+    let head = pread_exact(file, 0, 4096, false)?;
+    let count = if head.starts_with(b"ttcf") { rd32(&head, 8)?.min(64) } else { 1 };
+    let mut end = 0usize;
+    for index in 0..count {
+        let base = face_offset(&head, index)?;
+        let hdr = pread_exact(file, base as u64, 12, true)?;
+        let n = rd16(&hdr, 4)? as usize;
+        let dir = table_directory(&pread_exact(file, base as u64, 12 + n * 16, true)?, 0)?;
+        for t in dir {
+            end = end.max((t.offset as usize).checked_add(t.length as usize)?);
+        }
+    }
+    Some(end)
+}
+
+#[cfg(any(unix, windows))]
+fn pread_exact(file: &std::fs::File, off: u64, len: usize, exact: bool) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+    if len > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    let mut got = 0;
+    while got < len {
+        #[cfg(unix)]
+        let n = file.read_at(&mut buf[got..], off + got as u64).ok()?;
+        #[cfg(windows)]
+        let n = file.seek_read(&mut buf[got..], off + got as u64).ok()?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    if exact && got < len {
+        return None;
+    }
+    buf.truncate(got);
+    Some(buf)
+}
+
+/// The file a system face lives in: from the installed catalog's opener or
+/// opened directly.
+#[cfg(unix)]
+fn open_system_file(path: &std::path::Path) -> Option<Arc<std::fs::File>> {
+    match FONT_OPENER.get() {
+        Some(open) => open(path),
+        None => Some(Arc::new(std::fs::File::open(path).ok()?)),
+    }
+}
+
+/// Read-only mapping of a system font file, shared by every thread of the
+/// process (all faces of a collection share one); weak: the mapping goes
+/// when the last user drops it.
+#[cfg(unix)]
+fn shared_mapping(path: &std::path::Path) -> Option<Arc<crate::facebytes::Mapping>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, Weak};
+    static MAPS: OnceLock<Mutex<HashMap<std::path::PathBuf, Weak<crate::facebytes::Mapping>>>> = OnceLock::new();
+    let cache = MAPS.get_or_init(Default::default);
+    if let Some(m) = cache.lock().ok().and_then(|c| c.get(path).and_then(Weak::upgrade)) {
+        return Some(m);
+    }
+    let file = open_system_file(path)?;
+    let extent = sfnt_extent(&file)?;
+    let map = Arc::new(crate::facebytes::Mapping::new(&file, extent)?);
+    if let Ok(mut c) = cache.lock() {
+        c.retain(|_, w| w.strong_count() > 0);
+        c.insert(path.to_path_buf(), Arc::downgrade(&map));
+    }
+    Some(map)
+}
+
+/// Bytes of a system font face: a shared read-only file mapping on unix (the
+/// face is parsed in place by its collection index), else a heap copy of
+/// the extracted face.
+fn shared_face_bytes(path: &std::path::Path, index: u32) -> Option<FaceBytes> {
+    #[cfg(unix)]
+    if let Some(map) = shared_mapping(path) {
+        let fb = FaceBytes::mapped(map, index);
+        // Only a face that parses in place is served from the mapping.
+        if rustybuzz::ttf_parser::Face::parse(&fb, index).is_ok() {
+            return Some(fb);
+        }
+    }
+    shared_heap_face_bytes(path, index).map(FaceBytes::heap)
+}
+
 /// SFNT bytes of a system font face, shared by every thread of the process
 /// (each tab's content thread has its own font context; reading the files
 /// once per thread multiplied big CJK / emoji faces). Entries are weak: the
 /// memory goes when the last user drops it. With a catalog installed
 /// ([`install_system_font_catalog`]) files come only from its opener.
-fn shared_face_bytes(path: &std::path::Path, index: u32) -> Option<Arc<Vec<u8>>> {
+fn shared_heap_face_bytes(path: &std::path::Path, index: u32) -> Option<Arc<Vec<u8>>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, Weak};
     static CACHE: OnceLock<Mutex<HashMap<(std::path::PathBuf, u32), Weak<Vec<u8>>>>> = OnceLock::new();
@@ -215,7 +411,7 @@ pub(crate) struct ShapingDetail {
 pub(crate) struct ShapingState {
     /// Face index → SFNT bytes (None: unavailable) and whether the face
     /// has layout tables worth shaping with (GSUB / GPOS / kern).
-    data: RefCell<HashMap<usize, Option<(Arc<Vec<u8>>, bool, bool)>>>,
+    data: RefCell<HashMap<usize, Option<(FaceBytes, bool, bool)>>>,
     /// Shaped runs by (face, features and direction key), then text.
     cache: RefCell<HashMap<(usize, u8), HashMap<Box<str>, Rc<UnitRun>>>>,
     /// Runs in `cache`.
@@ -305,7 +501,7 @@ impl FontContext {
         let v = self
             .shaping_data(base)
             .and_then(|(b, _, _)| {
-                let face = rustybuzz::ttf_parser::Face::parse(&b, 0).ok()?;
+                let face = rustybuzz::ttf_parser::Face::parse(&b, b.index).ok()?;
                 let gsub = face.tables().gsub?;
                 let want = rustybuzz::ttf_parser::Tag::from_bytes(&tag);
                 Some(gsub.features.into_iter().any(|f| f.tag == want))
@@ -402,7 +598,7 @@ impl FontContext {
     }
 
     /// SFNT bytes of a face and whether it has OpenType layout tables.
-    fn shaping_data(&self, idx: usize) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+    fn shaping_data(&self, idx: usize) -> Option<(FaceBytes, bool, bool)> {
         let idx = self.variant_base(idx);
         if let Some(d) = self.shaping.data.borrow().get(&idx) {
             return d.clone();
@@ -410,18 +606,18 @@ impl FontContext {
         let bytes = {
             let faces = self.faces.borrow();
             faces.get(idx).and_then(|slot| match &slot.source {
-                crate::font::FaceSource::Bytes(b) => Some(Arc::clone(b)),
+                crate::font::FaceSource::Bytes(b) => Some(FaceBytes::heap(Arc::clone(b))),
                 crate::font::FaceSource::Path(p, index) => {
                     shared_face_bytes(p, *index)
                 }
             })
         };
         let entry = bytes.and_then(|b| {
-            let face = rustybuzz::ttf_parser::Face::parse(&b, 0).ok()?;
+            let face = rustybuzz::ttf_parser::Face::parse(&b, b.index).ok()?;
             let t = face.tables();
             let layout = t.gsub.is_some() || t.gpos.is_some() || t.kern.is_some();
             let color = t.colr.is_some() || t.cbdt.is_some() || t.sbix.is_some();
-            Some((Arc::clone(&b), layout, color))
+            Some((b.clone(), layout, color))
         });
         self.shaping.data.borrow_mut().insert(idx, entry.clone());
         entry
@@ -444,7 +640,7 @@ impl FontContext {
     pub fn decoration_metrics(&self, font: crate::FontId, size: f32, variations: &[([u8; 4], f32)]) -> DecorationMetrics {
         let mut m = DecorationMetrics::default();
         let Some(b) = self.face_bytes(font.0) else { return m };
-        let Ok(mut face) = rustybuzz::ttf_parser::Face::parse(&b, 0) else { return m };
+        let Ok(mut face) = rustybuzz::ttf_parser::Face::parse(&b, b.index) else { return m };
         for (tag, v) in variations {
             let _ = face.set_variation(rustybuzz::ttf_parser::Tag::from_bytes(tag), *v);
         }
@@ -468,7 +664,7 @@ impl FontContext {
     pub fn unit_metrics(&self, families: &[String], generic: crate::Family, weight: u16, italic: bool) -> (f32, f32, f32) {
         let font = self.first_available(families, generic, weight, italic);
         let Some(b) = self.face_bytes(font.0) else { return (0.5, 0.5, 1.0) };
-        let Ok(face) = rustybuzz::ttf_parser::Face::parse(&b, 0) else { return (0.5, 0.5, 1.0) };
+        let Ok(face) = rustybuzz::ttf_parser::Face::parse(&b, b.index) else { return (0.5, 0.5, 1.0) };
         let upem = face.units_per_em() as f32;
         if upem <= 0.0 {
             return (0.5, 0.5, 1.0);
@@ -497,7 +693,7 @@ impl FontContext {
             let f = self.select_family(&families[i..], generic, weight, italic);
             let has_space = self
                 .face_bytes(f.0)
-                .and_then(|b| rustybuzz::ttf_parser::Face::parse(&b, 0).ok().map(|face| face.glyph_index(' ').is_some()))
+                .and_then(|b| rustybuzz::ttf_parser::Face::parse(&b, b.index).ok().map(|face| face.glyph_index(' ').is_some()))
                 .unwrap_or(true);
             if has_space {
                 return f;
@@ -519,7 +715,7 @@ impl FontContext {
     pub fn cap_height_em(&self, families: &[String], generic: crate::Family, weight: u16, italic: bool) -> Option<f32> {
         let font = if families.is_empty() { self.select(generic, weight, italic) } else { self.select_family(families, generic, weight, italic) };
         let b = self.face_bytes(font.0)?;
-        let face = rustybuzz::ttf_parser::Face::parse(&b, 0).ok()?;
+        let face = rustybuzz::ttf_parser::Face::parse(&b, b.index).ok()?;
         let upem = face.units_per_em() as f32;
         let cap = face.capital_height().map(|v| v as f32).filter(|v| *v > 0.0).or_else(|| {
             let g = face.glyph_index('H')?;
@@ -529,7 +725,7 @@ impl FontContext {
     }
 
     /// The face's SFNT bytes.
-    pub(crate) fn face_bytes(&self, idx: usize) -> Option<Arc<Vec<u8>>> {
+    pub(crate) fn face_bytes(&self, idx: usize) -> Option<FaceBytes> {
         self.shaping_data(idx).map(|(b, _, _)| b)
     }
 

@@ -91,7 +91,7 @@ impl FontContext {
 
     fn make_color_glyph(&self, idx: usize, glyph: u16, size: f32) -> Option<ColorGlyph> {
         let data = self.face_bytes(idx)?;
-        let face = ttf_parser::Face::parse(&data, 0).ok()?;
+        let face = ttf_parser::Face::parse(&data, data.index).ok()?;
         if let Some(layers) = colr_layers(&face, glyph) {
             // Composite the layer outlines (unfitted: layers fitted one by
             // one would no longer line up).

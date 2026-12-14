@@ -178,6 +178,8 @@ fn fonts_json(f: &rabbithole_gfx::FontMemory) -> Value {
         "sfnt_holder_bytes_if_unshared": f.sfnt_holder_bytes,
         "max_holders_of_one_buffer": f.max_holders,
         "web_sfnt_charged_bytes": f.web_sfnt_charged,
+        "mapped_files": f.mapped_files,
+        "mapped_bytes": f.mapped_bytes,
         "fontdue_bytes_estimate": fontdue,
         "glyph_bitmap_cache": {"entries": f.glyph_count, "bytes": f.glyph_bytes},
         "shaping_cache": {"runs": f.shaping_runs, "bytes_estimate": f.shaping_run_bytes, "data_entries": f.shaping_data_entries, "shaper_faces": f.shaper_faces, "plans": f.shape_plans},

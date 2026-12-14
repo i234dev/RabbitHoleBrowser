@@ -10,6 +10,7 @@ pub mod font;
 pub mod fxhash;
 pub mod font_ext;
 mod glyph_raster;
+mod facebytes;
 pub mod image;
 pub mod paint;
 pub mod mat4;

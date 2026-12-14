@@ -215,7 +215,7 @@ impl FontContext {
         let (bytes, parsed) = existing_data.unwrap_or_else(|| (Arc::new(sfnt.into_owned()), None));
         let font = match parsed {
             Some(font) => font,
-            None => crate::font::ParsedFace::new(bytes.clone())?,
+            None => crate::font::ParsedFace::new(crate::facebytes::FaceBytes::heap(bytes.clone()))?,
         };
         if !metric_overrides.is_empty() {
             self.shaping.any_metric_overrides.set(true);

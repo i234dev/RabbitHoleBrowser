@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use crate::facebytes::FaceBytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Family {
@@ -108,18 +109,21 @@ pub(crate) struct ParsedFace {
     metrics: fontdue::Font,
     // Only populated if the outline painter cannot handle a glyph.
     raster: std::cell::OnceCell<Option<fontdue::Font>>,
-    source: Arc<Vec<u8>>,
+    source: FaceBytes,
 }
 
 impl ParsedFace {
-    pub(crate) fn new(source: Arc<Vec<u8>>) -> Option<Rc<Self>> {
-        let tables = crate::font_ext::sfnt::metric_tables(&source);
-        let metrics = fontdue::Font::from_bytes(tables.as_deref().unwrap_or(source.as_slice()), fontdue_settings()).ok()?;
+    pub(crate) fn new(source: FaceBytes) -> Option<Rc<Self>> {
+        let tables = crate::font_ext::sfnt::metric_tables(&source, source.index);
+        let metrics = match tables.as_deref() {
+            Some(t) => fontdue::Font::from_bytes(t, fontdue_settings()).ok()?,
+            None => fontdue::Font::from_bytes(source.as_slice(), fontdue_settings_at(source.index)).ok()?,
+        };
         Some(Rc::new(Self { metrics, raster: Default::default(), source }))
     }
 
     fn rasterize(&self, glyph: u16, size: f32) -> (fontdue::Metrics, Vec<u8>) {
-        match self.raster.get_or_init(|| fontdue::Font::from_bytes(self.source.as_slice(), fontdue_settings()).ok()) {
+        match self.raster.get_or_init(|| fontdue::Font::from_bytes(self.source.as_slice(), fontdue_settings_at(self.source.index)).ok()) {
             Some(font) => font.rasterize_indexed(glyph, size),
             None => (fontdue::Metrics::default(), Vec::new()),
         }
@@ -192,6 +196,10 @@ pub struct FontMemory {
     pub max_holders: usize,
     /// Web font bytes charged against the web font limit.
     pub web_sfnt_charged: usize,
+    /// System font files mapped read-only (not heap; only touched pages are
+    /// resident, as reclaimable file cache) and their mapped bytes.
+    pub mapped_files: usize,
+    pub mapped_bytes: usize,
     pub shaping_data_entries: usize,
     pub shaping_runs: usize,
     pub shaping_run_bytes: usize,
@@ -336,6 +344,10 @@ fn is_zero_width(ch: char) -> bool {
         || matches!(ch, '\n' | '\r' | '\u{0C}' | '\0')
 }
 
+pub(crate) fn fontdue_settings_at(collection_index: u32) -> fontdue::FontSettings {
+    fontdue::FontSettings { collection_index, ..fontdue_settings() }
+}
+
 pub(crate) fn fontdue_settings() -> fontdue::FontSettings {
     fontdue::FontSettings {
         scale: 40.0,
@@ -358,10 +370,16 @@ impl FontContext {
     pub fn memory_detail(&self) -> FontMemory {
         let mut m = FontMemory::default();
         // SFNT buffer address -> (bytes, holders found).
-        let mut std_buffers: HashMap<*const Vec<u8>, (usize, usize)> = HashMap::new();
-        let std_hash = |buffers: &mut HashMap<*const Vec<u8>, (usize, usize)>, b: &Arc<Vec<u8>>| {
-            let e = buffers.entry(Arc::as_ptr(b)).or_insert((b.len(), 0));
-            e.1 += 1;
+        let mut std_buffers: HashMap<usize, (usize, usize)> = HashMap::new();
+        // Mapped system font files: address -> mapped length.
+        let mut mapped: HashMap<usize, usize> = HashMap::new();
+        let std_hash = |buffers: &mut HashMap<usize, (usize, usize)>, mapped: &mut HashMap<usize, usize>, b: &FaceBytes| {
+            let (is_mapped, id, len) = b.identity();
+            if is_mapped {
+                mapped.insert(id, len);
+            } else {
+                buffers.entry(id).or_insert((len, 0)).1 += 1;
+            }
         };
         let faces = self.faces.borrow();
         m.slots = faces.len();
@@ -375,13 +393,14 @@ impl FontContext {
             };
             kind.faces += 1;
             if let FaceSource::Bytes(b) = &slot.source {
-                std_hash(&mut std_buffers, b);
+                std_hash(&mut std_buffers, &mut mapped, &FaceBytes::heap(Arc::clone(b)));
                 kind.sfnt_bytes += b.len();
             }
             if let Some(p) = slot.font.borrow().as_ref() {
                 kind.parsed += 1;
-                std_hash(&mut std_buffers, &p.source);
-                if matches!(slot.source, FaceSource::Path(..)) {
+                std_hash(&mut std_buffers, &mut mapped, &p.source);
+                // Heap bytes only: a mapped file is reported on its own.
+                if matches!(slot.source, FaceSource::Path(..)) && !p.source.identity().0 {
                     kind.sfnt_bytes += p.source.len();
                 }
                 // fontdue keeps per-glyph records and the cmap; a full
@@ -394,7 +413,9 @@ impl FontContext {
                 }
             }
         }
-        let sh = self.shaping.detail(&mut std_buffers);
+        let sh = self.shaping.detail(&mut std_buffers, &mut mapped);
+        m.mapped_files = mapped.len();
+        m.mapped_bytes = mapped.values().sum();
         m.shaping_data_entries = sh.data_entries;
         m.shaping_runs = sh.run_count;
         m.shaping_run_bytes = sh.run_bytes;
@@ -419,6 +440,12 @@ impl FontContext {
         m.fallback_entries = self.fallback_cache.borrow().len();
         m.web_sfnt_charged = self.web_sfnt_bytes.get();
         m
+    }
+
+    /// System font files mapped read-only for text (clean file-backed pages,
+    /// not heap): (files, mapped bytes). Only the pages touched are resident.
+    pub fn mapped_font_report(&self) -> (usize, usize) {
+        self.shaping.mapped_report()
     }
 
     /// Memory trim: drop what can be rebuilt from the font files (the
@@ -910,8 +937,20 @@ impl FontContext {
             if self.faces.borrow().get(idx).is_none_or(|s| s.failed.get()) {
                 return false;
             }
+            // A system face: its coverage comes from its cmap alone (shared
+            // by the process); the file is only loaded for a face that maps
+            // the character.
+            let path_source = self.faces.borrow().get(idx).and_then(|s| match &s.source {
+                FaceSource::Path(p, i) => Some((p.clone(), *i)),
+                FaceSource::Bytes(_) => None,
+            });
+            if let Some((p, i)) = path_source {
+                if crate::shaping::system_face_maps(&p, i, ch) == Some(false) {
+                    return false;
+                }
+            }
             let mapped = self.face_bytes(idx).is_some_and(|b| {
-                rustybuzz::ttf_parser::Face::parse(&b, 0).ok().and_then(|f| f.glyph_index(ch)).is_some_and(|g| g.0 != 0)
+                rustybuzz::ttf_parser::Face::parse(&b, b.index).ok().and_then(|f| f.glyph_index(ch)).is_some_and(|g| g.0 != 0)
             });
             mapped && self.try_face(idx).is_some_and(|f| f.metrics.lookup_glyph_index(ch) != 0)
         };
@@ -1229,7 +1268,7 @@ impl FontContext {
         let bytes = {
             let faces = self.faces.borrow();
             match faces.get(face_idx).map(|s| &s.source) {
-                Some(FaceSource::Bytes(b)) => Some(Arc::clone(b)),
+                Some(FaceSource::Bytes(b)) => Some(FaceBytes::heap(Arc::clone(b))),
                 Some(FaceSource::Path(..)) => None,
                 None => None,
             }
@@ -1410,7 +1449,7 @@ mod tests {
         let fc = FontContext::new();
         let font = fc.select(Family::Sans, 400, false);
         let parsed = fc.face(font.0);
-        let original = fontdue::Font::from_bytes(parsed.source.as_slice(), fontdue_settings()).unwrap();
+        let original = fontdue::Font::from_bytes(parsed.source.as_slice(), fontdue_settings_at(parsed.source.index)).unwrap();
         for ch in ['W', ' ', 'é', 'Ж', 'א'] {
             let glyph = parsed.metrics.lookup_glyph_index(ch);
             assert_eq!(glyph, original.lookup_glyph_index(ch));

@@ -2262,6 +2262,7 @@ dependencies = [
  "brotli-decompressor",
  "fontdue",
  "image",
+ "libc",
  "miniz_oxide 0.8.9",
  "moxcms",
  "rabbithole-tls",

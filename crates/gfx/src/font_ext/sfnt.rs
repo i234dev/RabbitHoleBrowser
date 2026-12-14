@@ -87,8 +87,8 @@ pub fn extract_face(data: &[u8], index: u32) -> Option<Vec<u8>> {
 /// Standalone font for fontdue's layout metrics. Keep the mapping and
 /// substitution tables so glyph IDs, validation and advances match the
 /// original. With no outline tables fontdue allocates no edge geometry.
-pub(crate) fn metric_tables(data: &[u8]) -> Option<Vec<u8>> {
-    let base = face_offset(data, 0)?;
+pub(crate) fn metric_tables(data: &[u8], index: u32) -> Option<Vec<u8>> {
+    let base = face_offset(data, index)?;
     let dir = table_directory(data, base)?;
     let mut tables = Vec::new();
     let mut total = 0usize;
