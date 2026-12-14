@@ -479,6 +479,7 @@ impl Worker {
                         }
                         self.handle(msg)
                     }
+                    Inbox::ContextHandoff(_) => unreachable!("handoffs use the browser forwarder"),
                     Inbox::Load { generation, result } => self.on_load(generation, result),
                 }
                 if self.quit {

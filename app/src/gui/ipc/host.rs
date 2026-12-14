@@ -979,6 +979,43 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Option<Vec<u8>>>) {
     channel.shutdown();
 }
 
+/// A context command can name a different site before a network request
+/// exists. Route it here, before the old renderer can load the document.
+fn context_handoff_site(scope: &Scope, msg: &ToContent) -> Option<String> {
+    let ToContent::ContextNavigate { request, blank, .. } = msg else { return None };
+    if !scope.restrict { return None; }
+    if let Some(seed) = blank {
+        return policy::origin_site(&seed.origin).filter(|site| !scope.keys.contains(site));
+    }
+    match request.url.scheme.as_str() {
+        "http" | "https" if !scope.hosts(&request.url) => Some(sites::key_for_url(&request.url)),
+        "data" => Some(sites::OPAQUE.into()),
+        _ => None,
+    }
+}
+
+#[test]
+fn context_navigation_checks_the_target_and_inherited_origin_before_ipc() {
+    use crate::gui::browsing_context::BlankOrigin;
+
+    let url = |s: &str| Url::parse_absolute(s).unwrap();
+    let a = Scope::new(vec!["https://a.test".into()], true);
+    let navigation = |target, blank| ToContent::ContextNavigate {
+        id: 1, ticket: 1, request: Request::get(url(target)), replace: false, blank, javascript_origin: None,
+    };
+    let inherited = |origin: &str| Some(BlankOrigin {
+        origin: origin.into(), key: origin.into(), base_url: url(&format!("{origin}/path")),
+    });
+    let route = |target, blank| context_handoff_site(&a, &navigation(target, blank));
+    assert_eq!(route("https://b.test/path", None).as_deref(), Some("https://b.test"));
+    assert_eq!(route("data:text/plain,page", None).as_deref(), Some(sites::OPAQUE));
+    assert_eq!(route("about:blank", inherited("https://b.test")).as_deref(), Some("https://b.test"));
+    assert_eq!(route("about:blank", inherited("https://a.test")), None);
+    assert_eq!(route("https://a.test/path", None), None);
+    assert_eq!(route("javascript:void(0)", None), None);
+    assert_eq!(context_handoff_site(&Scope::new(Vec::new(), false), &navigation("https://b.test/", None)), None);
+}
+
 /// Drains the tab's inbox into the channel; on `Shutdown` (the handle was
 /// dropped) closes the tab. When it was the last tab of the process, closes
 /// the renderer, killing it if it does not exit; otherwise the process stays
@@ -986,7 +1023,30 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Option<Vec<u8>>>) {
 fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, tab: u64, epoch: u64, rx: Receiver<Inbox>) {
     let mut shut = false;
     while let Ok(inbox) = rx.recv() {
-        let Inbox::Ui(msg) = inbox else { continue };
+        let (msg, handed_off) = match inbox {
+            Inbox::Ui(msg) => (msg, false),
+            Inbox::ContextHandoff(msg) => (msg, true),
+            Inbox::Load { .. } => continue,
+        };
+        if matches!(&msg, ToContent::ContextNavigate { .. }) {
+            if let Some(site) = context_handoff_site(&process.scope(), &msg) {
+                if !handed_off {
+                    (entry.sink)(tab, epoch, FromContent::ContextHandoff { site, command: msg });
+                    continue;
+                }
+                // Opaque documents move even between opaque processes.
+                if !sites::is_opaque(&site) || !process.key.as_deref().is_some_and(sites::is_opaque) {
+                    process.refuse("context navigation", "replacement process lacks the target site");
+                    if let ToContent::ContextNavigate { id, ticket, .. } = msg {
+                        if let Some(binding) = entry.binding.as_ref().filter(|binding| binding.id == id) {
+                            binding.acknowledge(ticket);
+                        }
+                    }
+                    (entry.sink)(tab, epoch, FromContent::Loading(None));
+                    continue;
+                }
+            }
+        }
         let shutdown = matches!(msg, ToContent::Shutdown);
         if let ToContent::Settings(settings) = &msg {
             *lock(&entry.settings) = settings.clone();
@@ -1163,6 +1223,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     if !entry.crashed.swap(true, Ordering::SeqCst) {
                         (entry.sink)(tab, epoch, FromContent::Crashed(text));
                     }
+                }
+                FromContent::OpenContext(_) | FromContent::FocusContext(_) | FromContent::CloseContext(_) => {
+                    // WindowHost RPCs authorize these actions in the browser.
+                    return false;
                 }
                 other => (entry.sink)(tab, epoch, other),
             }

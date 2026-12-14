@@ -318,6 +318,8 @@ pub enum FromContent {
     /// The page asks to navigate (links, forms, scripts); the UI routes it
     /// (internal pages, new tabs) and answers with `ToContent::Navigate`.
     Navigate { request: Request, push_history: bool },
+    /// The browser's forwarder stopped a context navigation before IPC.
+    ContextHandoff { site: String, command: ToContent },
     OpenTab(Url),
     OpenContext(u64),
     FocusContext(u64),
@@ -389,6 +391,8 @@ pub type DownloadHook = Arc<dyn Fn(Request) + Send + Sync>;
 /// Messages a content thread receives: from the UI or its load workers.
 pub(crate) enum Inbox {
     Ui(ToContent),
+    /// A browser-approved context command sent to its replacement process.
+    ContextHandoff(ToContent),
     Load { generation: u64, result: LoadResult },
 }
 
@@ -456,7 +460,7 @@ impl ContentHandle {
         let (tx, rx) = channel();
         let window_context = config.window_context.clone();
         let site = config.site.clone();
-        if let Some(registry) = window_context.as_ref().and_then(|b| b.registry().map(|r| (r, b))) { registry.0.attach(registry.1.id, tab_id, epoch, tx.clone()); }
+        if let Some(registry) = window_context.as_ref().and_then(|b| b.registry().map(|r| (r, b))) { registry.0.attach(registry.1.id, tab_id, epoch, tx.clone(), false); }
         let failed_sink = sink.clone();
         let busy = Arc::new(AtomicU64::new(0));
         let worker_tx = tx.clone();
@@ -483,7 +487,7 @@ impl ContentHandle {
         let pid = match super::ipc::host::start_tab(tab_id, epoch, config, sink.clone(), rx, busy.clone()) {
             Ok(pid) => {
                 if let Some(binding) = &window_context {
-                    if let Some(registry) = binding.registry() { registry.attach(binding.id, tab_id, epoch, tx.clone()); }
+                    if let Some(registry) = binding.registry() { registry.attach(binding.id, tab_id, epoch, tx.clone(), super::ipc::host::site_mode()); }
                 }
                 Some(pid)
             }

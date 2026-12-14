@@ -89,6 +89,8 @@ struct Record {
     owner: Option<(u64,u64)>,
     creator_owner: (u64,u64),
     route: Option<Sender<Inbox>>,
+    site_routing: bool,
+    handoff: Option<u64>,
     ready: bool,
     queued: VecDeque<ToContent>,
     focus_when_attached: bool,
@@ -116,7 +118,7 @@ impl BrowsingContexts {
         }
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         s.next+=1;let id=s.next;let key=self.opaque(&mut s);
-        s.records.insert(id,Record { info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,creation_notified:false,pending:BTreeMap::new(),pending_bytes:0 });
+        s.records.insert(id,Record { info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,creation_notified:false,pending:BTreeMap::new(),pending_bytes:0 });
         WindowBinding { backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch }
     }
     /// UI adopts an already reserved popup, never a second context identity.
@@ -126,23 +128,16 @@ impl BrowsingContexts {
         r.owner=Some((tab,epoch));
         Some(WindowBinding {backend:Backend::Local(self.clone()),id,initial_blank:true,tab,epoch})
     }
-    pub(crate) fn attach(&self,id:u64,tab:u64,epoch:u64,tx:Sender<Inbox>) {
+    pub(crate) fn attach(&self,id:u64,tab:u64,epoch:u64,tx:Sender<Inbox>,site_routing:bool) {
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return};
-        if !r.info.closed&&r.owner==Some((tab,epoch)){r.route=Some(tx);r.ready=false;}
+        if !r.info.closed&&r.owner==Some((tab,epoch)){r.route=Some(tx);r.site_routing=site_routing;Self::dispatch(r);}
     }
     /// No external commands run until the initial/replacement document exists.
     pub(crate) fn ready(&self,id:u64,tab:u64,epoch:u64){
         let focus={let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return};
             if r.info.closed||r.owner!=Some((tab,epoch))||r.ready{return;}
             r.ready=true;
-            if let Some(tx)=r.route.clone(){while let Some(command)=r.queued.pop_front(){
-                let ticket=Self::ticket_of(&command);
-                match tx.send(Inbox::Ui(command)) {
-                    Ok(())=>{if let Some(p)=r.pending.get_mut(&ticket){p.owner=Some((tab,epoch));}},
-                    Err(std::sync::mpsc::SendError(Inbox::Ui(command)))=>{r.queued.push_front(command);r.route=None;r.ready=false;break;},
-                    Err(_)=>unreachable!(),
-                }
-            }}
+            Self::dispatch(r);
             let notify=r.focus_when_attached&&!r.focus_notified;r.focus_notified|=notify;notify
         };
         if focus{(self.sink)(tab,epoch,FromContent::FocusContext(id));}
@@ -150,8 +145,58 @@ impl BrowsingContexts {
     pub(crate) fn acknowledge(&self,id:u64,tab:u64,epoch:u64,ticket:u64)->bool{
         let mut s=self.state.lock().unwrap();let (bytes,current)={let Some(r)=s.records.get_mut(&id)else{return false};
             if r.pending.get(&ticket).is_none_or(|p|p.owner!=Some((tab,epoch))){return false;}
-            let p=r.pending.remove(&ticket).unwrap();r.pending_bytes-=p.bytes;(p.bytes,!r.info.closed&&r.owner==Some((tab,epoch)))
+            let p=r.pending.remove(&ticket).unwrap();r.pending_bytes-=p.bytes;
+            let current=!r.info.closed&&r.owner==Some((tab,epoch));
+            if current{Self::dispatch(r);}
+            (p.bytes,current)
         };s.pending_bytes-=bytes;s.pending_commands-=1;current
+    }
+
+    /// Keep later context commands in the browser until the new document is
+    /// installed. The original process has never received this command.
+    pub(crate) fn claim_handoff(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let owner = Some((tab, epoch));
+        let Some(record) = state.records.get_mut(&id).filter(|r| !r.info.closed && r.owner == owner && r.handoff.is_none()) else { return false };
+        let Some(pending) = record.pending.get_mut(&ticket).filter(|p| p.owner == owner) else { return false };
+        pending.owner = None;
+        record.ready = false;
+        record.handoff = Some(ticket);
+        true
+    }
+
+    pub(crate) fn send_handoff(&self, id: u64, tab: u64, epoch: u64, command: ToContent) -> bool {
+        let ticket = Self::ticket_of(&command);
+        let mut state = self.state.lock().unwrap();
+        let owner = Some((tab, epoch));
+        let Some(record) = state.records.get_mut(&id) else { return false };
+        if record.info.closed || !record.site_routing || record.owner != owner || record.handoff != Some(ticket) { return false; }
+        let Some(pending) = record.pending.get_mut(&ticket).filter(|p| p.owner.is_none()) else { return false };
+        if record.route.as_ref().is_some_and(|tx| tx.send(Inbox::ContextHandoff(command)).is_ok()) {
+            record.handoff = None;
+            record.ready = false;
+            pending.owner = owner;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn cancel_handoff(&self, id: u64, tab: u64, epoch: u64, ticket: u64) {
+        let mut state = self.state.lock().unwrap();
+        let Some(record) = state.records.get_mut(&id) else { return };
+        if record.handoff != Some(ticket) { return; }
+        record.handoff = None;
+        let Some(pending) = record.pending.remove(&ticket) else { return };
+        record.pending_bytes -= pending.bytes;
+        // If admission refused the move, the old document can still accept
+        // commands. A failed replacement will instead report its own crash.
+        if !record.info.closed && record.owner == Some((tab, epoch)) && record.route.is_some() {
+            record.ready = true;
+            Self::dispatch(record);
+        }
+        state.pending_bytes -= pending.bytes;
+        state.pending_commands -= 1;
     }
     pub(crate) fn renderer_gone(&self,id:u64,tab:u64,epoch:u64){
         let mut s=self.state.lock().unwrap();let (bytes,count)={let Some(r)=s.records.get_mut(&id)else{return};
@@ -164,7 +209,7 @@ impl BrowsingContexts {
     fn clear_unsent(s:&mut State,id:u64){
         let (bytes,count)={let Some(r)=s.records.get_mut(&id)else{return};
             let tickets:Vec<_>=r.pending.iter().filter(|(_,p)|p.owner.is_none()).map(|(&ticket,_)|ticket).collect();let count=tickets.len();let mut bytes=0;
-            for ticket in tickets{bytes+=r.pending.remove(&ticket).unwrap().bytes;}r.pending_bytes-=bytes;r.queued.clear();(bytes,count)
+            for ticket in tickets{bytes+=r.pending.remove(&ticket).unwrap().bytes;}r.pending_bytes-=bytes;r.queued.clear();r.handoff=None;(bytes,count)
         };s.pending_bytes-=bytes;s.pending_commands-=count;
     }
     pub(crate) fn detach(&self,id:u64,tab:u64,epoch:u64) {
@@ -176,7 +221,8 @@ impl BrowsingContexts {
     /// Trusted UI inspection; script receives only a renderer-leased adapter.
     pub fn info(&self,id:u64)->Option<WindowInfo>{self.state.lock().unwrap().records.get(&id).map(|r|r.info.clone())}
     pub fn owner(&self,id:u64)->Option<(u64,u64)>{self.state.lock().unwrap().records.get(&id).and_then(|r|r.owner)}
-    pub fn creator_tab(&self,id:u64)->Option<u64>{self.state.lock().unwrap().records.get(&id).map(|r|r.creator_owner.0)}
+    pub fn creator_tab(&self,id:u64)->Option<u64>{self.creator(id).map(|(tab,_)|tab)}
+    pub(crate) fn creator(&self,id:u64)->Option<(u64,u64)>{self.state.lock().unwrap().records.get(&id).map(|r|r.creator_owner)}
     pub(crate) fn prepare_blank(&self,id:u64,tab:u64,epoch:u64,seed:BlankOrigin)->bool{
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return false};
         if r.info.closed||r.owner!=Some((tab,epoch)){return false;}
@@ -192,16 +238,36 @@ impl BrowsingContexts {
     fn url_bytes(url:&Url)->usize{url.scheme.len().saturating_add(url.host.len()).saturating_add(url.path.len()).saturating_add(url.query.as_ref().map_or(0,String::len)).saturating_add(url.fragment.as_ref().map_or(0,String::len)).saturating_add(url.username.len()).saturating_add(url.password.len())}
     fn allowed_url(url:&Url)->bool{Self::url_bytes(url)<=MAX_URL_BYTES&&(matches!(url.scheme.as_str(),"http"|"https"|"data"|"javascript")||(url.scheme=="about"&&url.path=="blank"))}
     fn ticket_of(command:&ToContent)->u64{match command{ToContent::ContextNavigate{ticket,..}|ToContent::ContextMessage{ticket,..}=>*ticket,_=>unreachable!("only context commands are queued")}}
+    fn dispatch(record: &mut Record) {
+        if record.handoff.is_some() { return; }
+        let Some(owner) = record.owner.filter(|_| record.ready && !record.info.closed) else { return };
+        let Some(tx) = record.route.clone() else { return };
+        // Site processes must check the next navigation before any commands
+        // behind it can leave the browser. The rest can use the existing FIFO.
+        if record.site_routing && record.pending.values().any(|p| p.owner == Some(owner)) { return; }
+        while let Some(command) = record.queued.pop_front() {
+            let ticket = Self::ticket_of(&command);
+            match tx.send(Inbox::Ui(command)) {
+                Ok(()) => record.pending.get_mut(&ticket).unwrap().owner = Some(owner),
+                Err(std::sync::mpsc::SendError(Inbox::Ui(command))) => {
+                    record.queued.push_front(command);
+                    record.route = None;
+                    record.ready = false;
+                    break;
+                }
+                Err(_) => unreachable!(),
+            }
+            if record.site_routing { break; }
+        }
+    }
     fn enqueue(s:&mut State,target:u64,bytes:usize,command:impl FnOnce(u64)->ToContent)->bool{
         let Some(r)=s.records.get(&target)else{return false};
         if r.info.closed||r.pending.len()>=MAX_PENDING||bytes>MAX_CONTEXT_BYTES.saturating_sub(r.pending_bytes)||bytes>MAX_GLOBAL_BYTES.saturating_sub(s.pending_bytes)||s.pending_commands>=MAX_GLOBAL_COMMANDS{return false;}
         let Some(ticket)=s.ticket.checked_add(1)else{return false};s.ticket=ticket;s.pending_bytes+=bytes;s.pending_commands+=1;
         let r=s.records.get_mut(&target).unwrap();r.pending_bytes+=bytes;r.pending.insert(ticket,Pending{bytes,owner:None});
-        let command=command(ticket);
-        let command=if r.ready {
-            if let Some(tx)=&r.route{match tx.send(Inbox::Ui(command)){Ok(())=>{r.pending.get_mut(&ticket).unwrap().owner=r.owner;return true;},Err(std::sync::mpsc::SendError(Inbox::Ui(command)))=>{r.route=None;r.ready=false;command},Err(_)=>unreachable!()}}else{command}
-        }else{command};
-        r.queued.push_back(command);true
+        r.queued.push_back(command(ticket));
+        Self::dispatch(r);
+        true
     }
     fn navigate_locked(s:&mut State,source:u64,target:u64,url:Url,replace:bool,noreferrer:bool,base_override:Option<&Url>)->bool{
         if !Self::related(s,source,target)||!Self::allowed_url(&url){return false;}
@@ -247,7 +313,7 @@ impl WindowHost for RendererWindowHost {
         if s.creations>=MAX_CONTEXTS||s.records.values().filter(|r|!r.info.closed).count()>=MAX_CONTEXTS{return None;}
         s.next+=1;let id=s.next;
         let name=if special=="_blank"{String::new()}else{request.name};
-        s.records.insert(id,Record{info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,creation_notified:true,pending:BTreeMap::new(),pending_bytes:0});
+        s.records.insert(id,Record{info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,creation_notified:true,pending:BTreeMap::new(),pending_bytes:0});
         if let Some(url)=request.url.filter(|url|!(url.scheme=="about"&&url.path=="blank")){
             // noopener changes familiarity only after the creation navigation.
             let old=s.records[&id].group;s.records.get_mut(&id).unwrap().group=group;
@@ -316,16 +382,64 @@ mod tests {
         let registry=registry();let parent=parent(&registry);let host=parent.context().host;
         let child=host.open(request(parent.id,"https://one.example.test","auth")).unwrap();
         assert!(host.navigate(parent.id,child,url("https://one.example.test/callback"),false));assert!(host.post_message(parent.id,child,"owned-clone".into(),None));
-        let binding=registry.popup_binding(child,2,1).unwrap();let(tx,rx)=std::sync::mpsc::channel();registry.attach(child,2,1,tx);assert!(rx.try_recv().is_err());registry.ready(child,2,1);
+        let binding=registry.popup_binding(child,2,1).unwrap();let(tx,rx)=std::sync::mpsc::channel();registry.attach(child,2,1,tx,false);assert!(rx.try_recv().is_err());registry.ready(child,2,1);
         let first=match rx.recv().unwrap(){Inbox::Ui(ToContent::ContextNavigate{id,ticket,request,..})=>{assert_eq!(id,child);assert_eq!(request.url.path,"/callback");ticket},_=>panic!("navigation first")};
         let second=match rx.recv().unwrap(){Inbox::Ui(ToContent::ContextMessage{id,ticket,message})=>{assert_eq!(id,child);assert_eq!(message.origin,"https://one.example.test");assert_eq!(message.data,"owned-clone");ticket},_=>panic!("message second")};
         assert!(first<second);assert!(!registry.acknowledge(child,2,99,first));assert!(registry.acknowledge(child,2,1,first));assert!(registry.acknowledge(child,2,1,second));assert_eq!(registry.state.lock().unwrap().pending_bytes,0);
         drop(binding);
     }
+
+    #[test]
+    fn site_handoff_delivers_queued_messages_only_to_the_replacement_document() {
+        let registry = registry();
+        let parent = parent(&registry);
+        let opener = parent.context().host;
+        let target = url("https://other.test/callback");
+        let mut open = request(parent.id, "https://one.example.test", "auth");
+        open.url = Some(target.clone());
+        let id = opener.open(open).unwrap();
+        assert!(opener.post_message(parent.id, id, "payload".into(), Some("https://other.test".into())));
+
+        let old = registry.popup_binding(id, 2, 1).unwrap();
+        old.ready(); // A live process can report its blank before attach.
+        let (old_tx, old_rx) = std::sync::mpsc::channel();
+        registry.attach(id, 2, 1, old_tx, true);
+        let Inbox::Ui(command @ ToContent::ContextNavigate { ticket, .. }) = old_rx.try_recv().unwrap() else { panic!("initial navigation") };
+        assert!(old_rx.try_recv().is_err());
+        assert!(registry.claim_handoff(id, 2, 1, ticket));
+        old.ready();
+        assert!(old_rx.try_recv().is_err());
+
+        let replacement = registry.reserve_tab(2, 2);
+        assert_eq!(replacement.id, id);
+        assert_eq!(registry.info(id).unwrap().opener, Some(parent.id));
+        old.renderer_gone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        registry.attach(id, 2, 2, tx, true);
+        assert!(registry.send_handoff(id, 2, 2, command));
+        let Inbox::ContextHandoff(ToContent::ContextNavigate { request, replace, .. }) = rx.try_recv().unwrap() else { panic!("replacement navigation") };
+        assert_eq!(request.url, target);
+        assert_eq!(request.initiator, Some(url("https://one.example.test/")));
+        assert_eq!(request.referer, Some(url("https://one.example.test/page")));
+        assert!(!replace);
+        assert!(!old.acknowledge(ticket));
+        assert!(replacement.acknowledge(ticket));
+        assert!(rx.try_recv().is_err());
+
+        replacement.context().host.document_changed(id, target, "https://other.test".into());
+        replacement.ready();
+        let Inbox::Ui(ToContent::ContextMessage { ticket, message, .. }) = rx.try_recv().unwrap() else { panic!("queued message") };
+        assert_eq!(message.source, parent.id);
+        assert_eq!(message.origin, "https://one.example.test");
+        assert_eq!(message.target_origin_key.as_deref(), Some("https://other.test"));
+        assert_eq!(message.data, "payload");
+        assert!(replacement.acknowledge(ticket));
+        assert_eq!(registry.state.lock().unwrap().pending_bytes, 0);
+    }
     #[test]
     fn active_inbox_bytes_remain_charged_until_consumed_or_receiver_drops(){
         let registry=registry();let parent=parent(&registry);let host=parent.context().host;
-        let(tx,rx)=std::sync::mpsc::channel();registry.attach(parent.id,1,1,tx);registry.ready(parent.id,1,1);
+        let(tx,rx)=std::sync::mpsc::channel();registry.attach(parent.id,1,1,tx,false);registry.ready(parent.id,1,1);
         let payload="x".repeat(1024*1024);let mut accepted=0;
         while host.post_message(parent.id,parent.id,payload.clone(),None){accepted+=1;assert!(accepted<MAX_PENDING);}
         assert!(accepted>0);let bytes=registry.state.lock().unwrap().pending_bytes;assert!(bytes<=MAX_CONTEXT_BYTES);
@@ -344,7 +458,7 @@ mod tests {
     fn post_message_captures_send_origin_and_survives_sender_close(){
         let registry=registry();let parent=parent(&registry);let parent_host=parent.context().host;
         let child=parent_host.open(request(parent.id,"https://one.example.test","auth")).unwrap();let child=registry.popup_binding(child,2,1).unwrap();let child_host=child.context().host;
-        let(tx,rx)=std::sync::mpsc::channel();registry.attach(parent.id,1,1,tx);registry.ready(parent.id,1,1);
+        let(tx,rx)=std::sync::mpsc::channel();registry.attach(parent.id,1,1,tx,false);registry.ready(parent.id,1,1);
         assert!(child_host.post_message(child.id,parent.id,"callback".into(),Some("https://one.example.test".into())));
         child_host.document_changed(child.id,url("https://two.example.test/callback"),"https://two.example.test".into());assert!(child_host.close(child.id,child.id));
         match rx.recv().unwrap(){Inbox::Ui(ToContent::ContextMessage{message,..})=>{assert_eq!(message.origin,"https://one.example.test");assert_eq!(message.source,child.id);},_=>panic!("callback must survive close")};
@@ -353,7 +467,7 @@ mod tests {
     #[test]
     fn queued_javascript_cannot_cross_an_intervening_document_origin_change(){
         let registry=registry();let parent=parent(&registry);let host=parent.context().host;
-        let child=host.open(request(parent.id,"https://one.example.test","auth")).unwrap();let child=registry.popup_binding(child,2,1).unwrap();let(tx,rx)=std::sync::mpsc::channel();registry.attach(child.id,2,1,tx);registry.ready(child.id,2,1);
+        let child=host.open(request(parent.id,"https://one.example.test","auth")).unwrap();let child=registry.popup_binding(child,2,1).unwrap();let(tx,rx)=std::sync::mpsc::channel();registry.attach(child.id,2,1,tx,false);registry.ready(child.id,2,1);
         assert!(host.navigate(parent.id,child.id,url("javascript:document.title='injected'"),false));
         let key=match rx.recv().unwrap(){Inbox::Ui(ToContent::ContextNavigate{javascript_origin:Some(key),..})=>key,_=>panic!("guarded JS navigation")};
         child.context().host.document_changed(child.id,url("https://two.example.test/"),"https://two.example.test".into());

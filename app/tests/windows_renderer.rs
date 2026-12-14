@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
 use std::thread;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SANDBOX: &str = "restricted token+LPAC+job+Win32k lockdown";
 
-fn respond(mut stream: TcpStream) {
+fn respond(mut stream: TcpStream, observe: &mut impl FnMut(&str)) {
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -27,6 +28,7 @@ fn respond(mut stream: TcpStream) {
         request.extend_from_slice(&buf[..n]);
     }
     let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    observe(&request);
     if request.starts_with("get /avc-") || request.starts_with("get /vp9-blue ") {
         let green = include_bytes!("../../crates/media/tests/fixtures/green-h264-frag.mp4");
         let mut unsupported;
@@ -91,6 +93,10 @@ fn respond(mut stream: TcpStream) {
 }
 
 fn with_server(test: impl FnOnce(SocketAddr)) {
+    with_server_observer(|_| {}, test);
+}
+
+fn with_server_observer(mut observe: impl FnMut(&str) + Send, test: impl FnOnce(SocketAddr)) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -100,7 +106,7 @@ fn with_server(test: impl FnOnce(SocketAddr)) {
         scope.spawn(move || {
             while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis(10)) {
                 match listener.accept() {
-                    Ok((stream, _)) => respond(stream),
+                    Ok((stream, _)) => respond(stream, &mut observe),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                     Err(e) => panic!("test server: {e}"),
                 }
@@ -554,7 +560,12 @@ tabs"
 
 #[test]
 fn cross_site_popup_messages_its_opener_and_blank_popup_shares_its_process() {
-    with_server(|addr| {
+    let first_loads = AtomicUsize::new(0);
+    let named_loads = AtomicUsize::new(0);
+    with_server_observer(|request| {
+        if request.starts_with("get /popup ") { first_loads.fetch_add(1, Ordering::Relaxed); }
+        if request.starts_with("get /popup-named ") { named_loads.fetch_add(1, Ordering::Relaxed); }
+    }, |addr| {
         let port = addr.port();
         let pids = session_pids(&format!(
             "open http://{addr}/set
@@ -562,7 +573,7 @@ wait-load 20
 expect-eval document.title start
 expect-process-key http://127.0.0.1
 eval window.got='';window.addEventListener('message',function(e){{window.got=e.origin+'|'+e.data}})
-eval typeof window.open('http://localhost:{port}/popup')
+eval window.popup=window.open('http://localhost:{port}/popup','auth')
 wait-load 20
 expect-tabs 2
 tab 1
@@ -575,7 +586,20 @@ eval window.opener.postMessage('hi','http://{addr}')
 tab 0
 wait-load 20
 expect-eval window.got http://localhost:{port}|hi
+eval window.popup.location='about:blank'
 tab 1
+wait-load 20
+expect-eval document.URL about:blank
+expect-eval document.baseURI http://{addr}/set
+expect-process-key http://127.0.0.1
+tabs
+tab 0
+expect-eval window.open('http://localhost:{port}/popup-named','auth')===window.popup true
+tab 1
+wait-load 20
+expect-url http://localhost:{port}/popup-named
+expect-process-key http://localhost
+expect-tabs 2
 close-tab
 expect-tabs 1
 eval typeof window.open('about:blank')
@@ -587,11 +611,14 @@ expect-eval document.URL about:blank
 expect-process-key http://127.0.0.1
 tabs"
         ));
-        assert_eq!(pids.len(), 4, "{pids:?}");
+        assert_eq!(pids.len(), 6, "{pids:?}");
         assert_ne!(pids[0], pids[1], "the other site needs a distinct process");
         assert_eq!(pids[0], pids[2], "the opener should keep its process");
-        assert_eq!(pids[2], pids[3], "about:blank should stay with its opener");
+        assert_eq!(pids[2], pids[3], "an inherited blank returns to its opener's process");
+        assert_eq!(pids[4], pids[5], "a new blank stays with its opener");
     });
+    assert_eq!(first_loads.load(Ordering::Relaxed), 1, "the first cross-site document must only be requested by its destination process");
+    assert_eq!(named_loads.load(Ordering::Relaxed), 1, "the named cross-site navigation must only be requested by its destination process");
 }
 
 #[test]

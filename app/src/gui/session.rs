@@ -838,6 +838,7 @@ expect-eval document.title B"), 0);
         s.pump(Duration::from_millis(300));
         assert_ne!(s.active_pid().unwrap(), opener_pid, "the cross-site popup has its own process");
         assert_eq!(s.active_key().unwrap(), key_b);
+        assert_eq!(server.count("GET", "/popup"), 1, "the popup loads first in the destination process");
         assert_eq!(s.run_script("tab 0\nexpect-eval window.got hi"), 0);
 
         // An about:blank popup stays with its opener.

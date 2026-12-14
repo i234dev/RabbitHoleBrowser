@@ -782,15 +782,20 @@ impl App {
 
     /// The site key a new tab's renderer is started for (site process model;
     /// None otherwise). `hint`: the page the tab is about to show, none means
-    /// a page of the browser's own. A popup (`reserved`) starts in its
-    /// opener's process.
+    /// a page of the browser's own. A popup starts with the site inherited
+    /// at reservation, even if its opener has since moved to another site.
     fn site_for_new_tab(&self, tab_id: u64, reserved: Option<u64>, hint: Option<&Url>) -> Option<String> {
         if !sites::active() {
             return None;
         }
         if let Some(id) = reserved {
-            let opener = self.browsing_contexts.creator_tab(id).and_then(|tab| self.tab_index(tab));
-            return opener.and_then(|i| self.tabs[i].content.as_ref()).and_then(|c| c.site()).map(str::to_string);
+            let origin = self.browsing_contexts.info(id).and_then(|info| Url::parse_absolute(&info.origin));
+            if let Some(origin) = origin.filter(Url::is_http) {
+                return Some(sites::key_for_url(&origin));
+            }
+            let (opener, epoch) = self.browsing_contexts.creator(id)?;
+            return self.tab_index(opener).and_then(|i| self.tabs[i].content.as_ref())
+                .filter(|content| content.epoch == epoch).and_then(ContentHandle::site).map(str::to_string);
         }
         // A tab which cannot yet be admitted starts with the browser's
         // internal binding. The navigation is checked before any send.
@@ -1443,10 +1448,15 @@ impl App {
         if sites::active() && !self.prepare_site_navigation(idx, &req, push_history) {
             return;
         }
+        self.begin_tab_navigation(idx, url, &req.method);
+        self.tabs[idx].send(ToContent::Navigate { request: req, push_history });
+    }
+
+    fn begin_tab_navigation(&mut self, idx: usize, url: Url, method: &str) {
         let tab = &mut self.tabs[idx];
         tab.generated_docs = 0;
         tab.redirect_swapped = false;
-        tab.nav_not_replayable = !matches!(req.method.as_str(), "GET" | "HEAD");
+        tab.nav_not_replayable = !matches!(method, "GET" | "HEAD");
         tab.restore_scroll = None;
         tab.loading = Some(url.clone());
         tab.load_phase = None;
@@ -1455,8 +1465,8 @@ impl App {
         tab.inspector.network.clear();
         tab.inspector.network_selected = None;
         tab.inspector.network_scroll = 0;
-        tab.send(ToContent::Navigate { request: req, push_history });
         if idx == self.active {
+            self.scrollbar_drag = None;
             self.ui_focus = UiFocus::Page;
             self.url_edited = false;
             self.url_field.set_text(&url.to_string());
@@ -2117,6 +2127,32 @@ impl App {
 
     // ------------------------------------------------------ content events
 
+    fn on_context_handoff(&mut self, idx: usize, tab: u64, epoch: u64, site: String, command: ToContent) {
+        let ToContent::ContextNavigate { id, ticket, request, .. } = &command else { return };
+        let (id, ticket) = (*id, *ticket);
+        if !self.browsing_contexts.claim_handoff(id, tab, epoch, ticket) { return; }
+        let url = request.url.clone();
+        let method = request.method.clone();
+        if !self.ensure_process(idx, Some(site)) {
+            self.browsing_contexts.cancel_handoff(id, tab, epoch, ticket);
+            if idx == self.active {
+                self.set_status(sites::FULL.into());
+            }
+            return;
+        }
+        if self.tabs[idx].content.as_ref().is_some_and(|content| {
+            self.browsing_contexts.send_handoff(id, tab, content.epoch, command)
+        }) {
+            let target = &mut self.tabs[idx];
+            target.handoffs = 0;
+            target.initial_get = (method == "GET").then(|| url.clone());
+            target.retry_push = false;
+            self.begin_tab_navigation(idx, url, &method);
+        } else {
+            self.browsing_contexts.cancel_handoff(id, tab, epoch, ticket);
+        }
+    }
+
     fn on_content(&mut self, event_loop: Option<&ActiveEventLoop>, tab_id: u64, epoch: u64, msg: FromContent) {
         // Reserved contexts may outlive their opener or its renderer epoch.
         if let FromContent::OpenContext(id) = msg { self.open_context_tab(id); return; }
@@ -2158,6 +2194,7 @@ impl App {
         }
         let active = idx == self.active;
         match msg {
+            FromContent::ContextHandoff { site, command } => self.on_context_handoff(idx, tab_id, epoch, site, command),
             FromContent::VideoReady => {
                 if active {
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsVideo, 1);

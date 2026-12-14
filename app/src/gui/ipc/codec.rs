@@ -60,10 +60,10 @@ fn known(table: &'static [&'static str], s: &str) -> &'static str {
     table.iter().copied().find(|k| *k == s).unwrap_or(table[0])
 }
 
-/// Does this message cross a process boundary? Download events stay in the
-/// browser process; encoding one produces a message that fails to decode.
+/// Does this message cross a process boundary? Downloads and context
+/// handoffs are sent directly to the UI by the browser.
 pub fn crosses_process(msg: &FromContent) -> bool {
-    !matches!(msg, FromContent::Download(_))
+    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. })
 }
 
 /// Enum with explicit tags: the encoder match is exhaustive.
@@ -1217,6 +1217,7 @@ impl Encode for FromContent {
             FromContent::Console(lines) => { w.tag(11); lines.encode(w); }
             FromContent::EvalResult(text) => { w.tag(12); text.encode(w); }
             FromContent::Navigate { request, push_history } => { w.tag(13); request.encode(w); push_history.encode(w); }
+            FromContent::ContextHandoff { .. } => unreachable!("browser-only context handoff"),
             FromContent::OpenTab(url) => { w.tag(14); url.encode(w); }
             FromContent::OpenContext(id) => { w.tag(15); id.encode(w); }
             FromContent::FocusContext(id) => { w.tag(16); id.encode(w); }
@@ -1362,6 +1363,7 @@ mod tests {
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
             F::ShortcutLinks(_) => 34,
+            F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
         }
     }
     const FROM_COUNT: usize = 35;
