@@ -4,15 +4,15 @@
 //! (HTML, XML, JSON, documents), because the bytes would sit in the renderer's
 //! memory even though scripts cannot read an opaque response.
 //!
-//! This module is pure (no I/O except [`gate`], which reads the first bytes of
-//! a body). The decision has two steps:
+//! The desktop broker uses [`MediaRanges::gate_protected`] before sending
+//! even a response head to an untrusted process. It checks signatures,
+//! enforces the media request state and asks a separate sandbox to validate
+//! the whole source of ambiguous responses. Bodies that cannot be classified
+//! within its limits are refused. See [the proposal](https://whatpr.org/fetch/1442.html#opaque-response-safelist-check).
 //!
-//! 1. [`classify_head`], from the request and the response head (status,
-//!    `Content-Type`, `X-Content-Type-Options`, `Content-Range`): allow, block,
-//!    or look at the first bytes;
-//! 2. [`classify_body`], from the first [`SNIFF_WINDOW`] bytes: HTML, XML and
-//!    JSON (with the anti-hijacking prefixes `)]}'`, `{}&&`, `{} &&`,
-//!    `for(;;);`) are blocked, everything else is allowed.
+//! The optional in-process check ([`gate`], also used by [`decide`] for
+//! fixtures via [`classify_head`] and [`classify_body`]) is a prefix filter.
+//! That simpler path has no process boundary or isolated parser.
 //!
 //! Where it applies: a request whose mode is `no-cors`, or one made without a
 //! mode by an element (`<img>`, `<script>`, `<link rel=stylesheet>`, `<audio>`,
@@ -20,7 +20,7 @@
 //! cross-origin to the request's initiator. Navigations (`document`, `frame`,
 //! `iframe`) and `cors`/`same-origin` requests are never touched.
 //!
-//! The rules, by the response's `Content-Type` (Fetch's last valid MIME type
+//! The prefix filter's rules, by the response's `Content-Type` (Fetch's last valid MIME type
 //! across repeated and comma-separated field values):
 //!
 //! - documents and archives (PDF, zip, gzip, office, `text/csv`,
@@ -47,7 +47,7 @@
 //! specification uses the network error.)
 //!
 //! Differences from the [Fetch ORB proposal](https://whatpr.org/fetch/1442.html#opaque-response-safelist-check):
-//! this is still a denylist with bounded document checks. Font element loads
+//! the prefix filter is a denylist with bounded document checks. Font element loads
 //! and plain text that passes the checks are supported for compatibility. Scripts
 //! are not validated by a JavaScript parse (a script labeled as HTML passes
 //! when its start is not HTML); the JSON check scans syntax in the first window
@@ -64,6 +64,9 @@ use crate::url::Url;
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::sync::Mutex;
+
+mod protected;
+pub use protected::MAX_SCRIPT_BYTES;
 
 /// Bytes of the body looked at when the type alone is not enough.
 pub const SNIFF_WINDOW: usize = 1024;
@@ -642,6 +645,25 @@ impl Read for Replay {
     }
 }
 
+fn read_prefix(body: &mut dyn Read) -> Result<(Vec<u8>, bool), GateError> {
+    let mut head = vec![0u8; SNIFF_WINDOW];
+    let mut have = 0;
+    let mut complete = false;
+    while have < SNIFF_WINDOW {
+        match body.read(&mut head[have..]) {
+            Ok(0) => {
+                complete = true;
+                break;
+            }
+            Ok(n) => have += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(GateError::Read(e)),
+        }
+    }
+    head.truncate(have);
+    Ok((head, complete))
+}
+
 /// What [`gate`] returns for an allowed response.
 pub struct Passed {
     pub body: Box<dyn Read + Send>,
@@ -664,21 +686,7 @@ pub fn gate(meta: &Meta, body: Box<dyn Read + Send>, prior_range_allowed: bool) 
         HeadVerdict::Block => Err(GateError::Blocked(block_reason(meta))),
         HeadVerdict::Sniff(sniff) => {
             let mut body = body;
-            let mut head = vec![0u8; SNIFF_WINDOW];
-            let mut have = 0;
-            let mut complete = false;
-            while have < SNIFF_WINDOW {
-                match body.read(&mut head[have..]) {
-                    Ok(0) => {
-                        complete = true;
-                        break;
-                    }
-                    Ok(n) => have += n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(GateError::Read(e)),
-                }
-            }
-            head.truncate(have);
+            let (head, complete) = read_prefix(&mut body)?;
             match classify_body(sniff, meta.dest, &head, complete) {
                 Verdict::Block => Err(GateError::Blocked(match sniff {
                     Sniff::Breaker => "the body starts with a JSON anti-hijacking prefix",
@@ -720,10 +728,25 @@ struct Representation {
     length: Option<u64>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum MediaRequest {
+    Other,
+    Initial,
+    Subsequent,
+}
+
 impl<S: Eq + std::hash::Hash> MediaRanges<S> {
     /// Only a recognized prefix of the same GET can authorize a matching
     /// seek. Never hold the entries lock while reading from the network.
     pub fn gate(&self, scope: S, req: &Request, meta: &Meta, body: Box<dyn Read + Send>) -> Result<Passed, GateError> {
+        self.with_ranges(scope, req, meta, |media| gate(meta, body, media == MediaRequest::Subsequent))
+    }
+
+    // Only browser-owned state supplies a media grant.
+    fn with_ranges(
+        &self, scope: S, req: &Request, meta: &Meta,
+        check: impl FnOnce(MediaRequest) -> Result<Passed, GateError>,
+    ) -> Result<Passed, GateError> {
         const MAX_MEDIA: usize = 256;
         // The broker classifies all untyped subresources as no-cors.
         // Only the original request distinguishes a native media element
@@ -731,10 +754,10 @@ impl<S: Eq + std::hash::Hash> MediaRanges<S> {
         if !matches!(meta.dest, Destination::Audio | Destination::Video) || req.mode.is_some() || !applies(meta)
             || req.dest != meta.dest || req.method != "GET" || req.body.is_some()
         {
-            return gate(meta, body, false);
+            return check(MediaRequest::Other);
         }
         let (Some(init), Some(target)) = (meta.initiator.filter(|u| u.is_http()), meta.url_list.last()) else {
-            return gate(meta, body, false);
+            return check(MediaRequest::Other);
         };
         let key = MediaResource {
             scope,
@@ -770,7 +793,7 @@ impl<S: Eq + std::hash::Hash> MediaRanges<S> {
             length,
         };
         let prior = start != 0 && entries().get(&key) == Some(&representation);
-        let passed = gate(meta, body, prior)?;
+        let passed = check(if prior { MediaRequest::Subsequent } else { MediaRequest::Initial })?;
         if requested == Some(0) && passed.media_start {
             let mut entries = entries();
             if entries.len() >= MAX_MEDIA {
