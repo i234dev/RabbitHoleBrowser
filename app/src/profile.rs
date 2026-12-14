@@ -478,21 +478,20 @@ mod tests {
     #[test]
     fn indexed_db_segment_test_profile_is_isolated() {
         use rabbithole_engine::script::IndexedDbRegistry;
-        let dir = std::env::temp_dir().join(format!("rh-segment-profile-{}-{}", std::process::id(), now_secs()));
-        std::fs::create_dir(&dir).unwrap();
-        let profile = Profile::at(&dir);
+        let owner = PrivateProfile::new().unwrap();
+        let profile = owner.profile();
+        let dir = &profile.dir;
         let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
         profile.configure_indexed_db(&mut engine, true).unwrap();
         let test_dir = dir.join("indexed-db-segment-test");
-        assert!(IndexedDbRegistry::open(test_dir.clone()).is_err());
+        assert_eq!(IndexedDbRegistry::open(test_dir.clone()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         assert!(!dir.join("indexed-db").exists());
         drop(engine);
         let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
         profile.configure_indexed_db(&mut engine, false).unwrap();
-        assert!(IndexedDbRegistry::open(test_dir).is_ok());
-        assert!(IndexedDbRegistry::open(dir.join("indexed-db")).is_err());
-        drop(engine);
-        std::fs::remove_dir_all(dir).unwrap();
+        let _reopened = IndexedDbRegistry::open(test_dir).expect("segmented store should be unlocked");
+        let error = IndexedDbRegistry::open(dir.join("indexed-db")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]
@@ -506,14 +505,13 @@ mod tests {
 
     #[test]
     fn profile_paths() {
-        let dir = std::env::temp_dir().join(format!("rh-profile-test-{}", std::process::id()));
-        let p = Profile::at(&dir);
+        let owner = PrivateProfile::new().unwrap();
+        let p = Profile::at(&owner.dir);
         assert!(p.cookies_path().ends_with("cookies.txt"));
-        assert!(p.history_path().starts_with(&dir));
-        assert!(dir.is_dir());
+        assert!(p.history_path().starts_with(&owner.dir));
+        assert!(owner.dir.is_dir());
         let jar = p.load_cookies();
         assert!(jar.lock().unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

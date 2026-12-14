@@ -95,9 +95,19 @@ impl Backend {
 #[derive(Debug)]
 struct Disk {
     dir: PathBuf,
-    _lock: File,
+    lock: File,
     #[cfg(unix)]
     segments: segments::Segments,
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        // Only the final registry owner drops the disk backend. Closing its
+        // file alone can leave a lock behind while a duplicate OS handle
+        // exists, e.g. during concurrent process creation. Unlock now and
+        // keep the normal close as the fallback if the OS reports an error.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Disk {
@@ -107,7 +117,7 @@ impl Disk {
             .open(dir.join(".lock"))?;
         lock.try_lock()?;
         Ok(Self {
-            dir, _lock: lock,
+            dir, lock,
             #[cfg(unix)]
             segments: segments::Segments::default(),
         })
@@ -885,6 +895,46 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) struct Profile(pub(super) PathBuf);
+
+    impl Profile {
+        pub(super) fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("rh-idb-test-{}-{stamp}-{id}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn indexeddb_releases_profile_on_last_owner_even_with_a_duplicate_handle() {
+        let dir = Profile::new();
+        let disk = Disk::open(dir.0.clone()).unwrap();
+        // Keep the OS handle alive without retaining a registry or a writer.
+        let duplicate = disk.lock.try_clone().unwrap();
+        let registry = IndexedDbRegistry::from_disk(disk).unwrap();
+        let other_owner = registry.clone();
+        let open = || IndexedDbRegistry::open(dir.0.clone());
+        assert_eq!(open().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(registry);
+        assert_eq!(open().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(other_owner);
+        let reopened = open().expect("last owner released the profile");
+        drop(duplicate);
+        assert_eq!(open().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(reopened);
+        open().expect("profile can be opened again");
+    }
 
     #[test]
     fn indexeddb_snapshot_writer_preserves_v1_bytes_and_reports_write_failure() {

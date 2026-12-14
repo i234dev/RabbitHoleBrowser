@@ -274,30 +274,12 @@ impl Disk {
 mod tests {
     use super::super::{encode_snapshot, IndexedDbRegistry};
     use super::*;
-    use std::{
-        os::unix::fs::MetadataExt,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use super::super::tests::Profile;
+    use std::os::unix::fs::MetadataExt;
 
-    struct Profile(PathBuf);
     impl Profile {
-        fn new() -> Self {
-            let time = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let dir =
-                std::env::temp_dir().join(format!("rh-segments-{}-{time}", std::process::id()));
-            fs::create_dir(&dir).unwrap();
-            Self(dir)
-        }
         fn path(&self) -> PathBuf {
             Disk::open(self.0.clone()).unwrap().path(&key())
-        }
-    }
-    impl Drop for Profile {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
