@@ -608,7 +608,7 @@ impl HostEnv for EngineEnv<'_> {
     fn document_is_interactive(&self) -> bool { self.page.script.waiting_for_load }
     fn security_origin(&self) -> String { crate::frames::page_origin(self.page) }
     fn window_context(&self) -> Option<rabbithole_script::WindowContext> {
-        if self.page.frame_depth == 0 { self.engine.window_context.clone() } else { None }
+        if self.page.frame_depth == 0 && !self.engine.has_remote_parent() { self.engine.window_context.clone() } else { None }
     }
     fn base_url(&self) -> Url {
         // The document base URL follows the current `<base href>` (scripts
@@ -1176,7 +1176,7 @@ impl HostEnv for EngineEnv<'_> {
         fill_random(buf);
     }
     fn open_window(&mut self, url: Url) {
-        self.page.script.new_windows.push(url);
+        if !self.engine.has_remote_parent() { self.page.script.new_windows.push(url); }
     }
     fn image_src_changed(&mut self, node: NodeId) -> bool {
         self.page.image_state.script_changed(node);
@@ -1206,7 +1206,7 @@ impl HostEnv for EngineEnv<'_> {
         }
     }
     fn frame_parent(&self, id: u64) -> Option<u64> {
-        self.engine.frames.borrow().parent(id)
+        self.engine.frames.borrow().parent(id).or_else(|| self.engine.remote_parent_id(id))
     }
     fn frame_children(&self, id: u64) -> Vec<u64> {
         if id == self.page.frame_id {
@@ -1274,6 +1274,7 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.frames.borrow().url(id)
     }
     fn navigate_frame(&mut self, id: u64, url: &str) {
+        if self.engine.is_remote_ancestor(id) { return; }
         if let Some(u) = self.page.resolve(url) {
             if id == self.page.frame_id {
                 self.navigate(u, false);
@@ -1426,6 +1427,7 @@ impl HostEnv for EngineEnv<'_> {
         Some((parent.frame_id, node))
     }
     fn fullscreen_allowed(&mut self) -> bool {
+        if self.engine.has_remote_parent() { return false; }
         // Each frame on the way up must be allowed by its container: the
         // `allowfullscreen` attribute or an `allow` directive for
         // "fullscreen" (`'none'` disables it), else the default allowlist
@@ -1787,7 +1789,7 @@ impl Engine {
     /// to run. Continue with
     /// [`Engine::run_page_scripts_for`].
     pub fn begin_page_scripts(&self, page: &mut Page) -> bool {
-        if !self.scripting || page.script.scripts_ran {
+        if !self.scripting || page.script.scripts_ran || (self.frame_isolation.is_some() && page.frame_scripts_disabled) {
             return false;
         }
         page.script.scripts_ran = true;
@@ -1824,6 +1826,7 @@ impl Engine {
     /// Give a loaded page that had no scripts of its own a script host
     /// (its realm), as after a completed load.
     pub(crate) fn ensure_script_host(&self, page: &mut Page) {
+        if self.frame_isolation.is_some() && page.frame_scripts_disabled { return; }
         if page.script.host.is_some() || page.script.realm_serial.is_some() || page.script.scripts_ran || page.script.pending_scripts.is_some() {
             return;
         }
@@ -2704,6 +2707,9 @@ impl Engine {
     /// Evaluate JavaScript in the page and report its side effects
     /// (navigation, relayout, ...), e.g. for `javascript:` links.
     pub fn eval_with_outcome(&self, page: &mut Page, src: &str) -> (String, ScriptOutcome) {
+        if self.frame_isolation.is_some() && page.frame_scripts_disabled {
+            return (String::new(), ScriptOutcome::default());
+        }
         let Some(mut host) = page.script.host.take() else {
             // No scripts ran: create a host on demand.
             let h = self.new_script_host(page);
@@ -2731,7 +2737,9 @@ impl Engine {
             self.sync_page_focus(page);
         }
         let host_dirty = page.script.host.as_mut().map(|h| h.take_dirty()).unwrap_or(false);
-        if page.script.dom_dirty || host_dirty {
+        let frame_reload = self.frame_isolation.is_some()
+            && (!page.doc.pending_iframe_src.is_empty() || !page.doc.pending_srcdoc.is_empty());
+        if page.script.dom_dirty || host_dirty || frame_reload {
             page.script.dom_dirty = false;
             let t = std::time::Instant::now();
             if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {

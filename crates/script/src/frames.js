@@ -126,10 +126,28 @@
     return JSON.stringify(encoded);
   }
 
-  function deserialize(text, ports) {
+  function deserialize(text, ports, remote = false) {
     const objs = new Map();
     function dec(x) {
       if (x === null || typeof x !== 'object') return x;
+      if (remote) {
+        // A renderer can forge the clone wire format. Accept data records
+        // only, without transfer handles, platform factories, constructors
+        // selected by name or array sizes independent of the wire payload.
+        switch (x.t) {
+          case 'a':
+            if (!Array.isArray(x.v) || x.l !== x.v.length) throw cloneError('Array');
+            break;
+          case 'ab':
+            if (!Array.isArray(x.v)) throw cloneError('ArrayBuffer');
+            break;
+          case 'o': case 'm': case 's':
+            if (!Array.isArray(x.v)) throw cloneError('Collection');
+            break;
+          case 'u': case 'n': case 'b': case 'ref': case 'd': case 'w': break;
+          default: throw cloneError('Unsupported cross-process value');
+        }
+      }
       let out;
       switch (x.t) {
         case 'u': return undefined;
@@ -555,9 +573,11 @@
     });
   }
 
-  function deliver(text, origin, source) {
+  function deliver(text, origin, source, remote) {
     let env;
     try { env = JSON.parse(text); } catch (e) { return; }
+    if (remote && (!env || env.t !== 'msg' || typeof env.d !== 'string' ||
+        !Array.isArray(env.ports) || env.ports.length !== 0)) return;
     if (env && env.t === 'port') {
       const port = bridges.get(env.id);
       if (port) {
@@ -568,7 +588,7 @@
     }
     const ports = incomingPorts(env.ports, source);
     let value;
-    try { value = deserialize(env.d, ports); } catch (e) { value = null; }
+    try { value = deserialize(env.d, ports, remote); } catch (e) { if (remote) return; value = null; }
     const ev = new MessageEvent('message', { data: value, origin, source: windowFor(source), ports });
     g.dispatchEvent(ev);
   }

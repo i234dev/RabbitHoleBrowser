@@ -15,6 +15,7 @@ pub mod diff;
 mod editing;
 pub mod forms;
 pub mod frames;
+pub use frames::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteFrame, RemoteMessage, REMOTE_FRAME_REDIRECT};
 mod home;
 mod service_worker_navigation;
 mod storage_broker;
@@ -695,10 +696,27 @@ impl Loader {
     /// Navigate with an arbitrary request (form POST, link with referer).
     /// Distinguishes pages from downloads.
     pub fn load_request(&self, req: &Request, viewport: Viewport) -> Result<Loaded, EngineError> {
+        self.load_request_in_site(req, viewport, None)
+    }
+
+    fn load_request_in_site(&self, req: &Request, viewport: Viewport, frame_site: Option<&str>) -> Result<Loaded, EngineError> {
         if req.url.scheme == "about" {
             return self.load(&req.url.to_string(), viewport).map(Loaded::Page);
         }
         let stream = self.fetcher.request_stream(req)?;
+        // Backstop before parsing, decoding or initiating any subresources.
+        // In process mode the browser already stops at the redirect itself.
+        if frame_site.is_some() && req.url.is_http() && !stream.url.is_http() {
+            return Err(EngineError::Fetch("Unsupported frame response URL".into()));
+        }
+        if frame_site.is_some_and(|site| (stream.url.is_http() || stream.url.scheme == "file")
+            && rabbithole_net::site_key(&stream.url) != site) {
+            return Err(EngineError::Fetch(if req.method == "GET" && stream.url.is_http() {
+                format!("{REMOTE_FRAME_REDIRECT}{}", stream.url)
+            } else {
+                "Unsupported cross-site frame redirect".into()
+            }));
+        }
         if is_download(stream.header("content-disposition"), &stream.content_type) {
             return Ok(Loaded::Download(stream));
         }
@@ -766,19 +784,7 @@ impl Loader {
         };
         page.status = resp.status;
         page.referrer_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
-        page.csp_headers = resp.headers.iter().filter_map(|(k, v)| {
-            if k.eq_ignore_ascii_case("content-security-policy") {
-                Some((v.clone(), false))
-            } else if k.eq_ignore_ascii_case("content-security-policy-report-only") {
-                Some((v.clone(), true))
-            } else {
-                None
-            }
-        }).collect();
-        let xfo: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("x-frame-options")).map(|(_, v)| v.as_str()).collect();
-        if !xfo.is_empty() {
-            page.x_frame_options = Some(xfo.join(", "));
-        }
+        (page.csp_headers, page.x_frame_options) = frames::embedding_headers(&resp.headers);
         let endpoints: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("reporting-endpoints")).map(|(_, v)| v.as_str()).collect();
         if !endpoints.is_empty() {
             page.reporting_endpoints = rabbithole_net::reporting::parse_reporting_endpoints(&endpoints.join(", "), &page.url).into_iter().map(|(n, u)| (n, u.to_string())).collect();
@@ -1933,6 +1939,7 @@ pub struct Engine {
     /// Frame tree of all pages (what scripts see of other frames) and
     /// queued cross-frame messages.
     pub frames: std::cell::RefCell<frames::FrameRegistry>,
+    frame_isolation: Option<Box<frames::FrameIsolation>>,
     /// Set while a frame's page is being built.
     pub(crate) frame_context: std::cell::RefCell<Option<frames::FrameContext>>,
     /// URLs (without fragment) of the documents loaded so far (pages and
@@ -2054,6 +2061,7 @@ pub struct Page {
     pub frame_origin: Option<String>,
     /// The hosting sandbox disables scripting for this page.
     pub(crate) frame_scripts_disabled: bool,
+    pub(crate) frame_forms_disabled: bool,
     /// The hosting sandbox prevents sharing the creator's origin.
     pub(crate) frame_origin_sandboxed: bool,
     /// Origins of this frame's ancestors, nearest first (`"null"` when
@@ -2129,6 +2137,7 @@ impl Engine {
             frames: Default::default(),
             edit_clipboard: Default::default(),
             frame_context: Default::default(),
+            frame_isolation: None,
             visited: Default::default(),
         }
     }
@@ -2153,6 +2162,7 @@ impl Engine {
             frames: Default::default(),
             edit_clipboard: Default::default(),
             frame_context: Default::default(),
+            frame_isolation: None,
             visited: Default::default(),
         }
     }
@@ -2409,6 +2419,13 @@ impl Engine {
     }
 
     pub fn build_page_unscripted(&self, mut loaded: LoadedPage, viewport: Viewport) -> Page {
+        // The browser checks the response headers before releasing the
+        // body. Repeat the check at commit for synthetic and worker loads.
+        let blocked_embed = self.has_remote_parent() && self.frame_context.borrow().is_none()
+            && !self.allows_remote_response(&loaded);
+        if blocked_embed {
+            loaded = self.loader.load_html("<!doctype html><body></body>", Url::parse("data:text/html,").expect("data URL"), viewport);
+        }
         self.visited.borrow_mut().insert(loaded.url.without_fragment().to_string());
         let fonts = Rc::new(self.fonts.document_scope());
         let mut registered = HashSet::new();
@@ -2428,7 +2445,8 @@ impl Engine {
             }
         }
         let has_dynamic_rules = loaded.sheets.iter().any(sheet_has_dynamic_rules);
-        let frame = self.frame_context.borrow_mut().take();
+        let mut frame = self.frame_context.borrow_mut().take();
+        let inherited_policy = frame.as_mut().and_then(|f| f.inherited_policy.take());
         let referrer_policy = document_referrer_policy(&loaded.doc).or(loaded.referrer_policy).unwrap_or_default();
         let style_refusals = std::mem::take(&mut loaded.style_refusals);
         let mut page = Page {
@@ -2476,6 +2494,7 @@ impl Engine {
             frame_document_handle: None,
             frame_name: frame.as_ref().and_then(|f| f.name.clone()),
             frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
+            frame_forms_disabled: frame.as_ref().is_some_and(|f| f.forms_disabled),
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
             frame_ancestor_origins: frame.as_ref().map(|f| f.ancestor_origins.clone()).unwrap_or_default(),
             frame_hidden: frame.as_ref().is_some_and(|f| f.hidden),
@@ -2485,6 +2504,17 @@ impl Engine {
             csp_style_violations: Vec::new(),
             csp_style_reported: HashSet::new(),
         };
+        page.frames.inherited_policy = inherited_policy;
+        if page.frame_depth == 0 && self.frame_isolation.is_some() {
+            self.attach_remote_parent(&mut page);
+        }
+        if blocked_embed || (self.frame_isolation.is_some() && page.frame_origin_sandboxed) {
+            page.frames.isolated_opaque = true;
+            page.frame_origin = Some("null".into());
+            page.frame_origin_sandboxed = true;
+            page.frame_forms_disabled = true;
+            page.frame_scripts_disabled = true;
+        }
         for key in initial_web_fonts {
             page.incr.register_web_font(key);
         }

@@ -107,6 +107,7 @@ impl Engine {
     }
     /// Bind only after the loader's matching generation becomes the real page.
     pub fn bind_service_worker_navigation_client(&self, page: &mut Page, client: rabbithole_script::ServiceWorkerClient) {
+        if self.frame_isolation.is_some() && page.frame_scripts_disabled { return; }
         page.script.service_worker_client = Some(client);
         // The committed document owns its real client before deferred external
         // scripts arrive. Keep this realm when starting those scripts later.

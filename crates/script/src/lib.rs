@@ -1035,8 +1035,18 @@ impl ScriptHost {
     /// the serialized structured clone, `origin` the sender's origin,
     /// `source` the sender's frame id).
     pub fn deliver_message(&mut self, env: &mut dyn HostEnv, data: &str, origin: &str, source: u64) {
+        self.deliver_frame_message(env, data, origin, source, false);
+    }
+
+    /// Messages from an untrusted process cannot reference local transfer
+    /// handles or choose arbitrary constructors in the receiving realm.
+    pub fn deliver_remote_message(&mut self, env: &mut dyn HostEnv, data: &str, origin: &str, source: u64) {
+        self.deliver_frame_message(env, data, origin, source, true);
+    }
+
+    fn deliver_frame_message(&mut self, env: &mut dyn HostEnv, data: &str, origin: &str, source: u64, remote: bool) {
         self.enter(env, |realm| {
-            if let Err(e) = frames::deliver(realm, data, origin, source) {
+            if let Err(e) = frames::deliver(realm, data, origin, source, remote) {
                 let msg = realm.error_to_string(&e);
                 host::log("error", &format!("Uncaught {msg} (message event)"));
             }

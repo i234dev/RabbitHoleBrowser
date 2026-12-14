@@ -497,8 +497,8 @@ pub(crate) fn post_to_frame(realm: &mut Realm, args: &[Value]) -> JsResult<Value
 }
 
 /// Deliver a message posted by another frame: a `MessageEvent` on window.
-pub(crate) fn deliver(realm: &mut Realm, data: &str, origin: &str, source: u64) -> JsResult<Value> {
-    api_call(realm, "deliver", &[Value::str(data), Value::str(origin), Value::Number(source as f64)])
+pub(crate) fn deliver(realm: &mut Realm, data: &str, origin: &str, source: u64, remote: bool) -> JsResult<Value> {
+    api_call(realm, "deliver", &[Value::str(data), Value::str(origin), Value::Number(source as f64), Value::Bool(remote)])
 }
 
 fn to_id(realm: &mut Realm, v: Value) -> JsResult<Option<u64>> {

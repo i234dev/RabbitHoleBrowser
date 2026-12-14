@@ -801,6 +801,43 @@ impl PageLayer {
         })
     }
 
+    /// Like `fixed`, but bound the scratch rasters and count only rows
+    /// with ink against the output budget. A viewport-sized element with
+    /// a small button in a corner can still be a very small layer.
+    /// Return `None` if it needs the single-canvas path instead.
+    pub fn fixed_bounded(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext, mut bytes: usize) -> Option<Self> {
+        if w == 0 || h == 0 {
+            return Some(Self { bands: Vec::new(), motion: LayerMotion::Fixed });
+        }
+        // An effect can sample on the other side of a strip boundary.
+        // Keep its full input, including pixels in earlier layers.
+        use DisplayItem::*;
+        if items.iter().any(|item| matches!(item, Filtered { .. } | BackdropFilter { .. } | LayerBlend(_) |
+            Blended { .. } | Isolated { .. } | Transform3d(_) | LayerMask(_) | MaskComposite(_))) {
+            return None;
+        }
+        // At most 1 MiB per black/white scratch surface.
+        let rows = (256 * 1024 / w).min(256);
+        if rows == 0 { return None; }
+        let mut bands = Vec::new();
+        let mut top = 0;
+        while top < h {
+            let count = rows.min(h - top);
+            let strip = Self::from_rows(w, top, count, LayerMotion::Fixed, |canvas| {
+                canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, -(top as f32)]);
+                // Local item bounds and transformed culling regions use
+                // different coordinates. The strip canvas clips both.
+                let view = rabbithole_gfx::Rect::new(-1e7, -1e7, 2e7, 2e7);
+                paint_items(items, canvas, fonts, 0.0, 0.0, view, (0.0, 0.0));
+                canvas.pop_transform();
+            });
+            bytes = bytes.checked_sub(strip.approx_bytes())?;
+            bands.extend(strip.bands);
+            top += count;
+        }
+        Some(Self { bands, motion: LayerMotion::Fixed })
+    }
+
     /// Viewport-fixed items that read the pixels below them, painted over
     /// `below` (the page as shown at the frame's scroll, `w`×`h`). Where
     /// such an effect draws, the layer is opaque: a snapshot of its result
@@ -3057,6 +3094,35 @@ mod video_plane_tests {
 #[cfg(test)]
 mod band_parts_tests {
     use super::*;
+
+    #[test]
+    fn sparse_fixed_layers_match_full_rasters_across_strip_edges() {
+        let fonts = FontContext::new();
+        let (w, h) = (400, 820);
+        let list = [
+            DisplayItem::PushFixed,
+            DisplayItem::PushClip(Rect::new(0.0, 0.0, 186.0, 385.0)),
+            DisplayItem::Rect { rect: Rect::new(10.0, 116.0, 187.0, 24.0), color: Color::WHITE, radius: 4.0 },
+            DisplayItem::Rect { rect: Rect::new(0.0, 251.0, 140.0, 13.0), color: Color::BLACK, radius: 0.0 },
+            DisplayItem::Rect { rect: Rect::new(0.0, 372.0, 50.0, 23.0), color: Color::WHITE, radius: 5.0 },
+            DisplayItem::PopClip,
+            DisplayItem::PopFixed,
+        ];
+        let full = PageLayer::fixed(&list, w, h, 2.0, &fonts);
+        let bytes = full.approx_bytes();
+        assert!(bytes > 0 && bytes < (w * h * 2) as usize);
+        let limited = PageLayer::fixed_bounded(&list, w, h, 2.0, &fonts, bytes).unwrap();
+        assert_eq!(limited.approx_bytes(), bytes);
+        let render = |layer: &PageLayer| {
+            let mut canvas = Canvas::new(w, h);
+            canvas.clear(Color::rgb(21, 60, 110));
+            layer.paint(&mut canvas, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+            canvas.data
+        };
+        assert!(render(&limited) == render(&full));
+        assert!(PageLayer::fixed_bounded(&list, w, h, 2.0, &fonts, bytes - 1).is_none());
+        assert!(PageLayer::fixed_bounded(&[], w, h, 2.0, &fonts, 0).unwrap().is_empty());
+    }
 
     #[test]
     fn bands_rebuild_only_from_consistent_parts() {

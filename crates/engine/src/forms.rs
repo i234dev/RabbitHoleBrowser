@@ -228,6 +228,7 @@ pub(crate) fn submit_request_with_entries(
 ) -> Option<Request> {
     use rabbithole_net::fetch::form_line_endings;
     use rabbithole_script::FormSubmissionValue;
+    if page.frame_forms_disabled { return None; }
     let doc = &page.doc;
     if !doc.is_connected(form) || doc.submission_uses_dialog(form, submitter) {
         return None;
