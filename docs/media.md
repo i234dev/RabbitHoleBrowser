@@ -1,6 +1,6 @@
 # Media codec support
 
-RabbitHole 0.2.68 uses software decoders for VP9 and AV1. Standard builds
+RabbitHole uses software decoders for VP9 and AV1. Standard builds
 use the operating system for H.264 and ship without an H.264 decoder.
 
 ## Video

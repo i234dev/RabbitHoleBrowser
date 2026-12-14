@@ -15,7 +15,7 @@ the README.
 | 2. Usability | In progress for 0.2.65 |
 | 3. GPU compositing | Design written, milestone 1 in progress |
 | 4. Multiprocess and sandboxing | Renderer processes on by default on Linux, macOS and Windows x64 MSVC |
-| 5. Optimizing JIT and JIT hardening | Not started |
+| 5. Optimizing JIT and JIT hardening | Baseline hardening in progress. Optimizing tier planned |
 | 6. Embeddable engine | Not started |
 
 Each delivery requires relevant regressions, comparison with the previous

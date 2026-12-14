@@ -408,9 +408,9 @@ only a renderer sets it, so thread mode is unchanged.
   can be a layer (the video fast path); renderer processes turn that path off
   (`RH_MEDIA_FAST=0`), so only a lone video is a layer there and the others
   are painted into the page raster, as before.
-- The worker still paints frames while a video plays (the H.264 smoke run
-  received 395 frames in 8 s with renderer processes and 401 in thread mode);
-  this change did not touch that.
+- The worker still paints frames while a video plays. The
+  [media measurements](#measurements) record the scope and conditions of
+  the earlier macOS runs.
 - Audio goes over the message channel (about 100 messages a second while a
   stream runs), not a shared-memory ring; one output per renderer process, so
   two renderers playing at once open two device streams the OS mixes.

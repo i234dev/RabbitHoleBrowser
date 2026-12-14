@@ -8,7 +8,9 @@ historical and are not refreshed.
 
 ## 0.2.69
 
-The desktop GUI keeps a renderer tied to its assigned site. Cross-site
+The following isolation changes apply to the default desktop process mode.
+
+The browser keeps a renderer tied to its assigned site. Cross-site
 popups and redirects can switch processes before loading the destination.
 At capacity, a navigation can be refused. A rejected form submission is
 never replayed automatically.

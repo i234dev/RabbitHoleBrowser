@@ -142,7 +142,7 @@ process failure affects the tabs it hosts. The start-up log and
 | 2. Usability | Android app and mobile UI, memory use, media, optional ad blocking | In progress | Daily browsing of the smoke sites on both test phones without crashes or memory kills |
 | 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
 | 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Default on Linux, macOS and Windows x64 MSVC (`RH_MULTIPROCESS=0` selects threads). Android uses threads | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
-| 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Not started | Measured Speedometer speedups over the baseline JIT, plus hardening |
+| 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Baseline hardening in progress. Optimizing tier planned | Measured Speedometer speedups over the baseline JIT, plus hardening |
 | 6. Embeddable engine | Public API of the engine | Not started | A stable Rust API to embed the engine in other applications |
 
 See [the roadmap](docs/ROADMAP.md) for each phase in detail and
@@ -166,10 +166,15 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 | Acid2 and Acid3 | Acid2: 0 pixels different from the reference; Acid3: 100 / 100 | 2026-11-29, 0.2.56 candidate `51dc6a1c` | Both JIT modes. [Record](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | html5lib tree construction; WHATWG URL | 1,945 / 1,945; 899 / 899 (+ 278 / 278 setters) | 2026-11-30, `5ab2d9b4`; 2026-11-29, `51dc6a1c` | WPT `831baf28`, profile ci. [html5lib](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) · [URL](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 
-The only x86-64 JIT-versus-interpreter figure measured on the same build is
-old: +2.0 % on the full Speedometer 3.1 (median 1.020×, 10 of 10 blocks,
-2026-11-17; [record](docs/benchmarks/speedometer-2026-11-17-jit-default.md)).
-It is being re-measured, and no other JIT gain is claimed.
+Two historical Linux x86-64 comparisons switched the JIT on and off in
+the same binary within each series. The median paired ratio was
+[1.020× on 17 November 2026](docs/benchmarks/speedometer-2026-11-17-jit-default.md)
+(10 blocks, `17d662a6`) and
+[1.013× on 18 November 2026](docs/benchmarks/speedometer-2026-11-18-v0.1.28.md)
+(8 blocks, `fb184d88`). Both used headless release builds on WSL2, pinned
+to CPU 0 of an Intel Core i7-12700H, with normal GC, the default JIT
+threshold and all 20 Speedometer 3.1 suites (`1386415be8fe`, three
+iterations per run, alternating order).
 
 The complete earlier table and historical figures are in
 [CHANGELOG.md](CHANGELOG.md); measurement sources are described in
@@ -179,12 +184,12 @@ committed records.
 
 ## Known limitations
 
-- Cross-site frames on desktop use temporary storage scoped to the top
-  document and embedded site. Embedded sign-in can fail. The browser may
+- In desktop process mode, cross-site frames use temporary storage scoped
+  to the top document and embedded site. Embedded sign-in can fail. The browser may
   reject a navigation or leave a frame blank when it reaches the process,
   nesting or surface limits. See [process limits](docs/multiprocess.md#process-model).
-- Opening a local file gives the desktop renderer access to that selection
-  alone. To include sibling scripts, images or styles, open a dedicated
+- In desktop process mode, opening a single local file grants access to
+  that file alone. To include sibling scripts, images or styles, open a dedicated
   folder containing only the intended files and follow the page link from
   its listing. Links and special files can be refused.
 - WebGL1 and WebGL2 are experimental software implementations: no
@@ -206,7 +211,9 @@ committed records.
   [WPT record](docs/benchmarks/wpt-2026-12-11-v0.2.66.md)
 - Complex sign-in flows (for example Google Account) have layout and
   interaction gaps.
-- WebRTC: data channels only, with no camera, microphone or media tracks.
+- WebRTC supports data channels only. Sandboxed renderers cannot use those
+  channels because the browser does not broker UDP. Camera, microphone and
+  media tracks remain unsupported.
 - Service Workers are partial: in-memory, top-level GET navigation and fetch
   only. See [docs/service-workers.md](docs/service-workers.md).
 - No Temporal API; Intl is partial.
