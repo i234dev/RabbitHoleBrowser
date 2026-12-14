@@ -100,7 +100,53 @@ const LIMITS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE
 // Windows disallows UI limits in a nested job (including CI). The
 // independently verified process-level Win32k lockdown denies USER/GDI.
 
-fn create_job() -> io::Result<OwnedHandle> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Renderer,
+    ScriptParser,
+}
+
+// The syntax check handles a bounded source, runs once and never executes JS.
+// Limit committed memory separately from the input cap and IPC deadline.
+const PARSER_MEMORY: usize = 512 << 20;
+
+impl Role {
+    fn limits(self) -> JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        limits.BasicLimitInformation.LimitFlags = LIMITS;
+        if self == Self::ScriptParser {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            limits.ProcessMemoryLimit = PARSER_MEMORY;
+        }
+        limits
+    }
+
+    fn accepts_job(self, limits: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION) -> bool {
+        let flags = limits.BasicLimitInformation.LimitFlags;
+        limits.BasicLimitInformation.ActiveProcessLimit == 1 && flags & LIMITS == LIMITS
+            && (self != Self::ScriptParser || (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0
+                && (1..=PARSER_MEMORY).contains(&limits.ProcessMemoryLimit)))
+    }
+
+    fn mitigations(self) -> u64 {
+        // WinBase.h PROCESS_CREATION_MITIGATION_POLICY_*_ALWAYS_ON.
+        const DISABLE_WIN32K: u64 = 1 << 28;
+        const PROHIBIT_DYNAMIC_CODE: u64 = 1 << 36;
+        match self {
+            Self::Renderer => DISABLE_WIN32K,
+            Self::ScriptParser => DISABLE_WIN32K | PROHIBIT_DYNAMIC_CODE,
+        }
+    }
+}
+
+fn locked_dynamic_code(policy: u32) -> bool {
+    // PROCESS_MITIGATION_DYNAMIC_CODE_POLICY must prohibit dynamic code
+    // without allowing thread opt-out or a remote downgrade.
+    policy & 0b111 == 1
+}
+
+fn create_job(role: Role) -> io::Result<OwnedHandle> {
     // SAFETY: non-inheritable unnamed job. The typed limits live through the call.
     unsafe {
         let handle = CreateJobObjectW(null(), null());
@@ -108,9 +154,7 @@ fn create_job() -> io::Result<OwnedHandle> {
             return Err(io::Error::last_os_error());
         }
         let job = OwnedHandle::from_raw_handle(handle);
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.ActiveProcessLimit = 1;
-        limits.BasicLimitInformation.LimitFlags = LIMITS;
+        let limits = role.limits();
         checked(SetInformationJobObject(
             handle,
             JobObjectExtendedLimitInformation,
@@ -124,7 +168,7 @@ fn create_job() -> io::Result<OwnedHandle> {
 #[path = "lpac.rs"]
 mod lpac;
 
-fn verify(process: HANDLE, job: HANDLE) -> io::Result<()> {
+fn verify(process: HANDLE, job: HANDLE, role: Role) -> io::Result<()> {
     let tok = token(process, TOKEN_QUERY)?;
     lpac::verify(tok.as_raw_handle())?;
     let mut count = 0;
@@ -157,8 +201,15 @@ fn verify(process: HANDLE, job: HANDLE) -> io::Result<()> {
             size_of_val(&limits) as u32,
             null_mut(),
         ))?;
-        if limits.BasicLimitInformation.ActiveProcessLimit != 1 || limits.BasicLimitInformation.LimitFlags & LIMITS != LIMITS {
+        if !role.accepts_job(&limits) {
             return Err(denied());
+        }
+        if role == Role::ScriptParser {
+            let mut dynamic = 0u32;
+            checked(GetProcessMitigationPolicy(process, ProcessDynamicCodePolicy, (&raw mut dynamic).cast(), 4))?;
+            if !locked_dynamic_code(dynamic) {
+                return Err(denied());
+            }
         }
     }
     Ok(())
@@ -168,8 +219,13 @@ pub(super) const WINDOWS_LAYERS: [&str; 4] = ["restricted token", "LPAC", "job",
 
 pub fn check_sandbox() -> io::Result<Vec<String>> {
     // SAFETY: NULL selects our own immediate job for the queries.
-    verify(unsafe { GetCurrentProcess() }, null_mut())?;
+    verify(unsafe { GetCurrentProcess() }, null_mut(), Role::Renderer)?;
     Ok(WINDOWS_LAYERS.map(String::from).into())
+}
+
+pub(super) fn check_parser_sandbox() -> io::Result<()> {
+    // SAFETY: the process verifies its own primary job before accepting bytes.
+    verify(unsafe { GetCurrentProcess() }, null_mut(), Role::ScriptParser)
 }
 
 pub struct Child {
@@ -324,6 +380,14 @@ fn environment(cmd: &Command, pipe: HANDLE) -> io::Result<(Vec<u16>, Vec<u16>)> 
 }
 
 pub fn spawn_with_channel(cmd: Command, child_end: OwnedHandle) -> io::Result<Child> {
+    spawn(cmd, child_end, Role::Renderer)
+}
+
+pub(super) fn spawn_parser(cmd: Command, child_end: OwnedHandle) -> io::Result<Child> {
+    spawn(cmd, child_end, Role::ScriptParser)
+}
+
+fn spawn(cmd: Command, child_end: OwnedHandle, role: Role) -> io::Result<Child> {
     let image = std::env::current_exe()?;
     if cmd.get_program() != image.as_os_str() {
         return Err(denied());
@@ -344,11 +408,10 @@ pub fn spawn_with_channel(cmd: Command, child_end: OwnedHandle) -> io::Result<Ch
 
     let token = restricted_token()?;
     let (profile, sid) = Profile::create()?;
-    let job = create_job()?;
+    let job = create_job(role)?;
     let job_handle = job.as_raw_handle();
     let caps = SECURITY_CAPABILITIES { AppContainerSid: sid.0, ..Default::default() };
-    // WinBase.h PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON.
-    let mitigation = 1u64 << 28;
+    let mitigation = role.mitigations();
     let lpac = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let children = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
 
@@ -422,7 +485,7 @@ pub fn spawn_with_channel(cmd: Command, child_end: OwnedHandle) -> io::Result<Ch
     drop(pipe);
     drop(child_end);
     let child = Child { process, pid, _job: job, _profile: profile };
-    verify(child.process.as_raw_handle(), job_handle).and_then(|_| {
+    verify(child.process.as_raw_handle(), job_handle, role).and_then(|_| {
         // SAFETY: the primary thread was created suspended exactly once.
         match unsafe { ResumeThread(thread.as_raw_handle()) } {
             1 => Ok(()),
@@ -514,6 +577,25 @@ mod tests {
     }
 
     #[test]
+    fn parser_job_requires_a_memory_ceiling_and_no_dynamic_code_exceptions() {
+        let parser = Role::ScriptParser;
+        let mut limits = parser.limits();
+        assert!(parser.accepts_job(&limits));
+        assert!(!parser.accepts_job(&Role::Renderer.limits()));
+        limits.ProcessMemoryLimit += 1;
+        assert!(!parser.accepts_job(&limits));
+        limits.ProcessMemoryLimit = 0;
+        assert!(!parser.accepts_job(&limits));
+        limits.ProcessMemoryLimit = PARSER_MEMORY;
+        limits.BasicLimitInformation.LimitFlags &= !JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        assert!(!parser.accepts_job(&limits));
+        assert!(locked_dynamic_code(1));
+        for flag in [0, 3, 5, 7, 8] {
+            assert!(!locked_dynamic_code(flag));
+        }
+    }
+
+    #[test]
     fn renderer_receives_only_canonical_engine_options() {
         for (name, value, expected) in [
             ("RABBITHOLE_JIT", "FALSE", "off"),
@@ -593,6 +675,7 @@ mod tests {
     fn sandbox_entry() {
         let Ok(file) = std::env::var("RH_IPC_TEST_FILE") else { return };
         let _channel = channel_from_inherited_fd().expect("renderer pipe and sandbox");
+        assert!(check_parser_sandbox().is_err(), "regular renderer accepted as a syntax checker");
         let addr = std::env::var("RH_IPC_TEST_ADDR").unwrap().parse().unwrap();
         let cmd = std::env::var("RH_IPC_TEST_CMD").unwrap();
         assert_eq!(File::open(file).unwrap_err().kind(), io::ErrorKind::PermissionDenied);

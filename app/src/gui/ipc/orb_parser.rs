@@ -3,6 +3,7 @@
 
 #[cfg(not(test))]
 use super::child::renderer_command;
+#[cfg(unix)]
 use super::child::spawn_with_channel;
 use super::transport::{Channel, Message, MAX_PAYLOAD};
 use super::OwnedFd;
@@ -35,7 +36,7 @@ const ATTESTATION: &[u8] = b"no_new_privs+seccomp";
 #[cfg(target_os = "macos")]
 const ATTESTATION: &[u8] = b"seatbelt";
 #[cfg(windows)]
-const ATTESTATION: &[u8] = b"restricted token+LPAC+job+Win32k lockdown";
+const ATTESTATION: &[u8] = b"restricted token+LPAC+job+Win32k lockdown+no dynamic code+memory cap";
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CHECKS: usize = 2;
@@ -161,7 +162,10 @@ fn supervise(payload: Vec<u8>, deadline: Instant, permit: Arc<Permit>) -> io::Re
     let (connection, child_end) = Connection::pair()?;
     let command = parser_command()?;
     if Instant::now() >= deadline { return Ok(false); }
+    #[cfg(unix)]
     let child = spawn_with_channel(command, child_end)?;
+    #[cfg(windows)]
+    let child = super::child::spawn_parser(command, child_end)?;
     let mut session = Session { connection, child };
     let channel = session.connection.channel.clone();
     // Keep the slot occupied until both cleanup and cancellation finish.
@@ -262,7 +266,7 @@ pub(super) fn run(channel: Channel, start: Message) -> i32 {
 
 fn enter_sandbox() -> bool {
     #[cfg(windows)]
-    return super::child::check_sandbox().is_ok();
+    return super::child::check_parser_sandbox().is_ok();
     #[cfg(unix)]
     {
         // Avoid retaining the source in a core dump after a parser crash.

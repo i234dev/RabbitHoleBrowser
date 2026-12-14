@@ -507,7 +507,11 @@ receiving input. It uses the classic script decoder, with a byte order
 mark taking precedence over the encoding hint. It rejects JSON before and
 after decoding and checks the entire script, including function bodies and early
 errors, without executing it. Success requires an affirmative reply and a
-clean exit. An unavailable sandbox, excess size, timeout or parser failure
+clean exit. On Windows the parser's job also caps committed memory at
+512 MiB. The browser checks that the suspended child prohibits dynamic
+code generation with no thread opt-out or remote downgrade. The child
+rechecks these limits before accepting a script.
+An unavailable sandbox, excess size, timeout or parser failure
 can therefore break a legitimate resource. On Unix, disabling the renderer
 sandbox also prevents the parser from returning a positive verdict.
 
