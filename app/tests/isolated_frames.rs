@@ -212,12 +212,12 @@ impl Drop for Browser {
     }
 }
 
-fn run_session(port: u16) -> String {
+fn run_session(script_for: impl FnOnce(&std::path::Path) -> String) -> String {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let dir = Scratch(std::env::temp_dir().join(format!("rh-isolated-frames-{}-{nonce}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
     let script = dir.0.join("script");
-    fs::write(&script, sites(SCRIPT, port)).unwrap();
+    fs::write(&script, script_for(&dir.0)).unwrap();
     let (out, err) = (dir.0.join("stdout"), dir.0.join("stderr"));
     let child = Command::new(env!("CARGO_BIN_EXE_rabbithole"))
         .arg("ui-session").arg(&script)
@@ -275,7 +275,7 @@ fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
                 }
             }
         });
-        run_session(port)
+        run_session(|_| sites(SCRIPT, port))
     });
     let frames = report.lines().filter(|l| l.starts_with("  isolated-frame ")).collect::<Vec<_>>();
     assert_eq!(frames.len(), 4, "{report}");
@@ -309,4 +309,54 @@ fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
         assert_eq!(one(path).cookies, ["network_slot=frame", "script_slot=frame"], "{path}");
     }
     assert_eq!(one("/verify").cookies, ["network_slot=top", "script_slot=top"]);
+}
+
+
+#[test]
+fn desktop_local_documents_only_access_the_explicit_selection() {
+    let report = run_session(|dir| {
+        let pages = dir.join("pages");
+        fs::create_dir(&pages).unwrap();
+        fs::write(pages.join("one.html"), r#"<!doctype html><title>one</title>
+            <a href="two.html">sibling</a><script src="asset.js"></script>"#).unwrap();
+        fs::write(pages.join("asset.js"), "window.included = 'yes';").unwrap();
+        fs::write(pages.join("two.html"), "<!doctype html><title>two</title>").unwrap();
+        let base = pages.canonicalize().unwrap().to_str().unwrap().replace('\\', "/");
+        let base = base.strip_prefix("//?/").unwrap_or(&base).replace('%', "%25")
+            .replace('#', "%23").replace('?', "%3F").replace(' ', "%20");
+        #[cfg(windows)]
+        let base = format!("/{base}");
+        format!("open file://{base}/one.html
+wait-load 20
+expect-process-key file://
+expect-eval document.title one
+expect-eval typeof window.included undefined
+click-text sibling
+wait-load 20
+expect-eval document.title one
+expect-tabs 1
+newtab file://{base}/two.html
+wait-load 20
+expect-eval document.title two
+expect-tabs 2
+tabs
+tab 0
+open file://{base}/two.html
+wait-load 20
+expect-eval document.title two
+open file://{base}/
+wait-load 20
+click-text one.html
+wait-load 20
+expect-eval document.title one
+expect-eval window.included yes
+click-text sibling
+wait-load 20
+expect-eval document.title two
+expect-tabs 2")
+    });
+    let pids: Vec<_> = report.lines().filter(|l| l.starts_with("  tab ") && l.contains(" site=file:// "))
+        .filter_map(|line| line.split_once(" pid=")?.1.split_whitespace().next()?.parse::<u32>().ok()).collect();
+    assert_eq!(pids.len(), 2, "{report}");
+    assert_ne!(pids[0], pids[1], "{report}");
 }
