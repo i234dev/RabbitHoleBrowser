@@ -1,0 +1,221 @@
+//! Renderer network boundary. A browser-issued embedded load
+//! is one-use and carries no authority to open a tab or start a download.
+//! Local frame redirects stop before the first foreign hop.
+
+use super::{lock, policy::{NetPlan, Scope}, FetchError, Request, ToContent, Url};
+use crate::gui::ipc::embedding::{self, Embedding};
+use rabbithole_engine::net::{cors, mime::is_http_token, Destination, RedirectHandoff, RequestMode};
+use std::sync::{Arc, Mutex};
+
+fn denied() -> FetchError {
+    FetchError::Other("navigation refused by the browser".into())
+}
+
+/// Only NavWatch can report an HTTP redirect, directly to the browser
+/// event sink. An ordinary renderer navigation starts a new chain.
+pub(super) fn renderer_event_allowed(msg: &super::FromContent) -> bool {
+    !matches!(msg, super::FromContent::Navigate { request, .. } if request.navigation_redirect.is_some())
+}
+
+/// Downloads are handled by the browser. The browser also owns the full
+/// exception lists. Page code needs only the policies for its site.
+pub(super) fn settings_for_site(mut settings: super::ContentSettings, key: Option<&str>) -> super::ContentSettings {
+    let site = key.and_then(|key| key.strip_prefix("https://").or_else(|| key.strip_prefix("http://")));
+    settings.download_dir.clear();
+    settings.adblock_allowed.retain(|allowed| Some(allowed.as_str()) == site);
+    settings.consent.sites.retain(|host, _| {
+        site.is_some_and(|s| rabbithole_engine::net::site_of(host) == s)
+    });
+    settings
+}
+
+// One document per embedded epoch. A response belongs to exactly one
+// outstanding browser-issued navigation. Stop and shutdown revoke it.
+#[derive(Default)]
+enum Grant {
+    #[default]
+    Idle,
+    Requested(Box<Request>),
+    Fetching,
+    Approved(Url),
+}
+
+pub(super) struct EmbeddedTab {
+    params: Embedding,
+    grant: Mutex<Grant>,
+}
+
+impl EmbeddedTab {
+    pub(super) fn new(params: Embedding) -> Self {
+        Self { params, grant: Mutex::default() }
+    }
+
+    pub(super) fn top(&self) -> Option<Url> {
+        self.params.ancestors.last().and_then(|origin| embedding::origin_url(origin))
+    }
+
+    pub(super) fn note_sent(&self, msg: &ToContent) {
+        let next = match msg {
+            ToContent::Navigate { request, .. } => Grant::Requested(Box::new(request.clone())),
+            ToContent::Stop | ToContent::Shutdown => Grant::Idle,
+            _ => return,
+        };
+        *lock(&self.grant) = next;
+    }
+
+    /// The renderer supplies only the correlation. Use the complete
+    /// browser-issued request, including method, body and initiator.
+    fn authorized(&self, req: &Request) -> Result<Request, FetchError> {
+        let mut grant = lock(&self.grant);
+        let Grant::Requested(p) = &*grant else { return Err(denied()) };
+        if p.url != req.url || p.method != req.method || p.dest != Destination::IFrame || p.dest != req.dest {
+            return Err(denied());
+        }
+        let Grant::Requested(request) = std::mem::replace(&mut *grant, Grant::Fetching) else { unreachable!() };
+        Ok(*request)
+    }
+
+    pub(super) fn guard_redirects(&self, req: &mut Request) {
+        let policy = self.params.frame_policy.clone();
+        let owner = self.params.ancestors[0].clone();
+        let Some(redirect) = req.redirect_handoff.take() else { return };
+        req.redirect_handoff = Some(RedirectHandoff(Arc::new(move |next| {
+            !embedding::clean_url(&next.request.url)
+                || !rabbithole_engine::allows_frame_target(&policy, &owner, &next.request.url, true)
+                || (redirect.0)(next)
+        })));
+    }
+
+    fn approve(&self, url: &Url, headers: &[(String, String)]) -> Result<(), FetchError> {
+        let valid = embedding::clean_url(url)
+            && rabbithole_engine::allows_frame_target(&self.params.frame_policy, &self.params.ancestors[0], url, true)
+            && rabbithole_engine::allows_embedded_headers(url, headers, &self.params.ancestors);
+        let mut grant = lock(&self.grant);
+        if !matches!(&*grant, Grant::Fetching) { return Err(denied()); }
+        if !valid {
+            *grant = Grant::Idle;
+            return Err(denied());
+        }
+        *grant = Grant::Approved(url.clone());
+        Ok(())
+    }
+
+    pub(super) fn take_commit(&self, url: &Url) -> bool {
+        let Grant::Approved(approved) = std::mem::take(&mut *lock(&self.grant)) else { return false };
+        embedding::clean_url(url) && approved.without_fragment() == url.without_fragment()
+    }
+}
+
+pub(super) fn authorized_request(
+    process: &super::Process,
+    tab: Option<&super::TabEntryRef>,
+    main: bool,
+    req: Request,
+) -> Result<Request, FetchError> {
+    if !main { return Ok(req); }
+    let entry = &tab.ok_or_else(denied)?.entry;
+    match (&entry.embedded, process.partition) {
+        (Some(child), Some(partition)) if child.params.partition == partition => child.authorized(&req),
+        (None, None) if req.dest == Destination::Document => Ok(req),
+        _ => Err(denied()),
+    }
+}
+
+/// Treat the renderer as an untrusted source of HTTP syntax even for
+/// browser-initiated downloads. Validate before any transport sees the data.
+pub(super) fn clean_transport(plan: &mut NetPlan) -> Result<(), FetchError> {
+    let req = &mut plan.request;
+    let field = |value: &[u8]| value.iter().copied().all(|b| (b >= 32 && b != 127) || b == b'\t');
+    if !embedding::clean_url(&req.url)
+        || ["CONNECT", "TRACE", "TRACK"].iter().any(|m| req.method.eq_ignore_ascii_case(m))
+        || req.headers.iter().any(|(name, value)| !is_http_token(name) || !field(value.as_bytes()))
+        || req.body.as_ref().is_some_and(|b| b.content_type.bytes().any(|b| b < 32 || b == 127)) {
+        return Err(denied());
+    }
+    req.headers.retain(|(name, _)| !cors::is_forbidden_request_header(name)
+        && (plan.credentials || !name.eq_ignore_ascii_case("authorization")));
+    Ok(())
+}
+
+/// A WebSocket handshake has no CORS response check. Do not send an
+/// unrelated site's Origin, even on a connection without credentials.
+pub(super) fn socket_allowed(scope: &Scope, url: &Url, protocols: &[String], initiator: Option<&Url>) -> bool {
+    url.username.is_empty() && url.password.is_empty() && url.fragment.is_none() && !url.opaque_path
+        && protocols.iter().all(|protocol| is_http_token(protocol))
+        && initiator.is_some_and(|origin| embedding::clean_url(origin) && scope.hosts(origin))
+}
+
+pub(super) struct Boundary {
+    scope: Scope,
+    navigation: bool,
+    main: bool,
+    moved: Arc<Mutex<Option<Url>>>,
+}
+
+impl Boundary {
+    pub(super) fn install(scope: Scope, plan: &mut NetPlan, main: bool) -> Result<Self, FetchError> {
+        #[cfg(test)]
+        if !scope.restrict {
+            // The unbound broker fixtures never have a site to check.
+            return Ok(Self { scope, navigation: false, main: false, moved: Arc::default() });
+        }
+        clean_transport(plan)?;
+        let req = &mut plan.request;
+        let navigation = req.dest.is_navigation();
+        let moved = Arc::new(Mutex::new(None));
+        if navigation {
+            if !scope.hosts(&req.url) || (main && req.dest == Destination::IFrame && req.redirect_handoff.is_none()) {
+                return Err(denied());
+            }
+            if req.redirect_handoff.is_none() {
+                let allowed = scope.clone();
+                let captured = moved.clone();
+                let frame = matches!(req.dest, Destination::Frame | Destination::IFrame);
+                let get = req.method == "GET" && req.body.is_none();
+                req.redirect_handoff = Some(RedirectHandoff(Arc::new(move |next| {
+                    let url = &next.request.url;
+                    if allowed.hosts(url) && embedding::clean_url(url) { return false; }
+                    if frame && get && next.request.method == "GET" && next.request.body.is_none()
+                        && embedding::clean_url(url) {
+                        *lock(&captured) = Some(url.clone());
+                    }
+                    true
+                })));
+            }
+        } else {
+            if req.mode == Some(RequestMode::Navigate) { return Err(denied()); }
+            // A foreign, forged initiator must not turn a cross-site response
+            // into a same-origin one for either CORS or ORB.
+            let valid = |url: &Url| embedding::clean_url(url) && scope.hosts(url);
+            if !req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(valid) {
+                req.initiator = scope.primary_url().or_else(|| Url::parse_absolute("about:blank"));
+            }
+            if req.referer.as_ref().is_some_and(|url| !valid(url)) { req.referer = None; }
+        }
+        Ok(Self { scope, navigation, main, moved })
+    }
+
+    pub(super) fn redirect_error(&self, error: FetchError) -> FetchError {
+        match lock(&self.moved).take() {
+            Some(url) => FetchError::Other(format!("{}{url}", rabbithole_engine::REMOTE_FRAME_REDIRECT)),
+            None => error,
+        }
+    }
+
+    pub(super) fn allows_chain(&self, final_url: &Url, chain: &[Url]) -> bool {
+        !self.navigation || std::iter::once(final_url).chain(chain.iter())
+            .all(|url| embedding::clean_url(url) && self.scope.hosts(url))
+    }
+
+    pub(super) fn approve_delivery(&self, url: &Url, headers: &[(String, String)], tab: Option<&super::TabEntryRef>) -> Result<(), FetchError> {
+        if self.main {
+            if let Some(child) = tab.and_then(|t| t.entry.embedded.as_ref()) {
+                child.approve(url, headers)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -82,6 +82,8 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     });
     let view = ViewSize::new(w, h - 120, 1.0);
     let config = ContentConfig {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        embedding: None,
         window_context: None,
         loader: rabbithole_engine::Loader::new(),
         settings: ContentSettings::new(true, true, true),

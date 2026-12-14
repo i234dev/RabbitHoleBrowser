@@ -112,6 +112,13 @@ impl App {
             Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
             None => { self.canvas.fill_rect(area, pal().page_bg); None }
         };
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            if let Some(frame) = &tab.frame {
+                tab.embeds.present(frame, &mut self.canvas, area, tab.scroll, scale);
+                tab.embeds.update_focus(&mut tab.state);
+            }
+        }
         scrollstats::end(Stat::UiFrameUs, st);
         let st = scrollstats::start();
         if let Some(tab) = self.tabs.get(self.active) {

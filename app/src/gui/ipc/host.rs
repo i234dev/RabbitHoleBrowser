@@ -67,6 +67,7 @@ use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
 mod admission;
+mod frame_gate;
 use admission::{Choice, Slot};
 
 // On Windows the session driver cannot tee the renderers' stderr. Count
@@ -278,6 +279,7 @@ impl Drop for Lease {
 }
 
 struct TabEntry {
+    embedded: Option<frame_gate::EmbeddedTab>,
     sink: Sink,
     binding: Option<WindowBinding>,
     host: Option<Arc<dyn WindowHost>>,
@@ -313,7 +315,8 @@ struct TabEntry {
 impl TabEntry {
     /// A top-level load starts: blocking follows its site, the count starts again.
     fn begin_navigation(&self, url: &Url) {
-        *lock(&self.top) = Some(url.clone());
+        let top = self.embedded.as_ref().and_then(|e| e.top()).unwrap_or_else(|| url.clone());
+        *lock(&self.top) = Some(top);
         self.blocked_base.store(self.blocked.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
@@ -338,6 +341,8 @@ impl TabEntry {
 }
 
 struct Process {
+    /// Embedded workers can only join a process from the same top document.
+    partition: Option<u64>,
     channel: Arc<Channel>,
     /// Messages to the renderer; None stops the writer thread.
     out: Sender<Option<Vec<u8>>>,
@@ -561,7 +566,7 @@ impl Process {
         let tabs = lock(&self.tabs);
         Slot {
             site: self.key.as_deref(),
-            partition: None,
+            partition: self.partition,
             sole: if tabs.len() == 1 { tabs.keys().next().copied() } else { None },
             retiring: self.retiring.load(Ordering::SeqCst),
         }
@@ -636,7 +641,7 @@ pub fn can_start_site(tab: u64, epoch: u64, key: Option<&str>) -> bool {
     let host = host();
     let mut procs = lock(&host.procs);
     procs.retain(|p| !p.closing.load(Ordering::SeqCst));
-    host.admit(&procs, key, tab, epoch) != Choice::Full
+    host.admit(&procs, key, None, tab, epoch) != Choice::Full
 }
 
 /// Start a tab in a renderer process: an existing one that hosts its site key
@@ -683,18 +688,27 @@ impl Host {
         }
     }
 
-    fn admit(&self, procs: &[Arc<Process>], key: Option<&str>, tab: u64, epoch: u64) -> Choice {
-        if self.model == ProcessModel::PerTab {
-            return Choice::New;
-        }
+    fn admit(&self, procs: &[Arc<Process>], key: Option<&str>, partition: Option<u64>, tab: u64, epoch: u64) -> Choice {
+        // Per-tab never joins a renderer, even for a site it already hosts.
+        // Leave the internal UI accessible when the web pool is full.
+        let key = if self.model == ProcessModel::PerTab {
+            if key == Some(sites::INTERNAL) && partition.is_none() { return Choice::New; }
+            None
+        } else { key };
         let slots: Vec<_> = procs.iter().map(|p| p.slot()).collect();
-        admission::choose(&slots, key, None, self.limit, tab, epoch)
+        admission::choose(&slots, key, partition, self.limit, tab, epoch)
     }
 
     fn start(self: &Arc<Self>, tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Receiver<Inbox>, busy: Arc<AtomicU64>) -> io::Result<u32> {
         let key = config.site.clone();
+        let partition = config.embedding.as_ref().map(|e| e.partition);
+        if partition.is_some() && (config.window_context.is_some() || partition == Some(0)
+            || !key.as_ref().is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid embedded context"));
+        }
         let binding = config.window_context.clone();
         let entry = Arc::new(TabEntry {
+            embedded: config.embedding.clone().map(frame_gate::EmbeddedTab::new),
             sink,
             host: binding.as_ref().map(|b| b.context().host),
             binding,
@@ -714,7 +728,9 @@ impl Host {
         let start_msg = ToRenderer::StartTab {
             tab,
             epoch,
-            settings: config.settings.clone(),
+            settings: frame_gate::settings_for_site(config.settings.clone(), key.as_deref()),
+            site: key.clone(),
+            embedding: config.embedding.clone(),
             view: config.view,
             system_fonts: config.system_fonts,
             console_to_stderr: config.console_to_stderr,
@@ -725,7 +741,7 @@ impl Host {
             procs.retain(|p| !p.closing.load(Ordering::SeqCst));
             let mut replace = None;
             let joined = loop {
-                let i = match self.admit(&procs, key.as_deref(), tab, epoch) {
+                let i = match self.admit(&procs, key.as_deref(), partition, tab, epoch) {
                     Choice::New => break None,
                     Choice::Replace(i) => {
                         replace = Some(i);
@@ -811,6 +827,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     #[cfg(windows)]
     let (result, status) = std::sync::mpsc::channel();
     let process = Arc::new(Process {
+        partition: config.embedding.as_ref().map(|e| e.partition),
         channel: channel.clone(),
         out,
         #[cfg(unix)]
@@ -1048,12 +1065,19 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
             *lock(&entry.settings) = settings.clone();
             process.update_settings(settings);
         }
+        if let Some(embedded) = &entry.embedded {
+            embedded.note_sent(&msg);
+        }
         nav::note_sent(&entry, &msg);
         match &msg {
             ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } => entry.begin_navigation(&request.url),
             ToContent::LoadHtml { url, .. } => entry.begin_navigation(url),
             _ => {}
         }
+        let msg = match msg {
+            ToContent::Settings(settings) => ToContent::Settings(frame_gate::settings_for_site(settings, process.key.as_deref())),
+            other => other,
+        };
         process.send(&ToRenderer::ToTab { tab, epoch, msg });
         if shutdown {
             shut = true;
@@ -1203,6 +1227,16 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 return false;
             }
             let Some(entry) = process.entry(tab, epoch) else { return true };
+            if !frame_gate::renderer_event_allowed(&msg) {
+                process.refuse("navigation", "renderer cannot report a browser handoff");
+                return false;
+            }
+            if let (Some(embedded), FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {
+                if !embedded.take_commit(url) {
+                    process.refuse("embedded navigation", "unapproved commit");
+                    return false;
+                }
+            }
             match msg {
                 FromContent::Frame(frame) => {
                     if sane(&frame) {
@@ -1420,7 +1454,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
         }
         ToBrowser::Download { tab, epoch, request } => {
             if let Some(entry) = process.entry(tab, epoch) {
-                start_download(&entry, tab, epoch, request);
+                start_download(process, &entry, tab, epoch, request);
             }
         }
         ToBrowser::Sandbox { layers } => {
@@ -1562,7 +1596,10 @@ fn sane(frame: &Frame) -> bool {
 
 /// Save a download the renderer asked for, with the browser's own loader and
 /// download settings.
-fn start_download(entry: &TabEntry, tab: u64, epoch: u64, request: Request) {
+fn start_download(process: &Process, entry: &TabEntry, tab: u64, epoch: u64, request: Request) {
+    if process.partition.is_some() {
+        return;
+    }
     if !matches!(request.url.scheme.as_str(), "http" | "https" | "data") {
         return;
     }
@@ -1570,6 +1607,29 @@ fn start_download(entry: &TabEntry, tab: u64, epoch: u64, request: Request) {
     let prefs = DownloadPrefs { dir: settings.download_dir, ask: settings.ask_download, next_id: entry.next_download_id.clone() };
     let sink = entry.sink.clone();
     let loader = lock(&entry.loader).clone();
+    // Keep a renderer's HTTP downloads subject to the
+    // same request and credential restrictions as its other network traffic.
+    let (loader, request) = if request.url.is_http() {
+        let mut plan = match policy::plan_net(request, &process.scope()) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                process.refuse("download", reason.0);
+                return;
+            }
+        };
+        if frame_gate::clean_transport(&mut plan).is_err() {
+            process.refuse("download", "bad transport request");
+            return;
+        }
+        let mut loader = loader;
+        if !plan.credentials {
+            loader.fetcher.cookies = None;
+            loader.fetcher.cookie_broker = None;
+        }
+        (loader, plan.request)
+    } else {
+        (loader, request)
+    };
     loader::spawn_download(loader, request, prefs, move |d| sink(tab, epoch, FromContent::Download(d)));
 }
 
@@ -1635,7 +1695,9 @@ fn orb_gate(process: &Process, scope: OrbScope, req: &Request, response: &mut ra
     let initiator = req.initiator.as_ref().or(req.referer.as_ref());
     // A chain that is somehow empty must not switch the check off.
     let url_list = if response.url_list.is_empty() { std::slice::from_ref(&response.url) } else { response.url_list.as_slice() };
-    let meta = Meta { mode: req.mode, dest: req.dest, initiator, url_list, status, headers };
+    // An untyped subresource is still subject to the opaque response check.
+    let mode = req.mode.or(Some(rabbithole_engine::net::RequestMode::NoCors));
+    let meta = Meta { mode, dest: req.dest, initiator, url_list, status, headers };
     if !orb::applies(&meta) {
         return Ok(());
     }
@@ -1694,6 +1756,11 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         process.send(&ToRenderer::NetHead { id, result: Err(e) });
     };
+    let tab = lock(&stream.tab).clone();
+    let req = match frame_gate::authorized_request(process, tab.as_deref(), nav.is_some(), req) {
+        Ok(request) => request,
+        Err(e) => return fail(e),
+    };
     let mut plan = match policy::plan_net(req, &process.scope()) {
         Ok(plan) => plan,
         Err(policy::Refusal(why)) => {
@@ -1703,9 +1770,17 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     };
     // A top-level navigation: a cross-site redirect moves the tab, a
     // download goes to the download manager (see `nav`).
-    let watch = nav.filter(|_| plan.request.dest == rabbithole_engine::net::Destination::Document).and_then(|(tab, epoch)| nav::watch(process, tab, epoch, &plan.request));
+    let watch = nav.and_then(|(tab, epoch)| nav::watch(process, tab, epoch, &plan.request));
     plan.request.redirect_handoff = watch.as_ref().and_then(|w| w.handoff());
-    let tab = lock(&stream.tab).clone();
+    if nav.is_some() {
+        if let Some(child) = tab.as_ref().and_then(|t| t.entry.embedded.as_ref()) {
+            child.guard_redirects(&mut plan.request);
+        }
+    }
+    let guard = match frame_gate::Boundary::install(process.scope(), &mut plan, nav.is_some()) {
+        Ok(boundary) => boundary,
+        Err(e) => return fail(e),
+    };
     let fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
     let check = has_check.then(|| {
         let (process, stream) = (process.clone(), stream.clone());
@@ -1719,6 +1794,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             if let (FetchError::Blocked(_), Some(t)) = (&e, &tab) {
                 t.entry.report_blocked(t.tab, t.epoch);
             }
+            let e = guard.redirect_error(e);
             let error = match &watch {
                 Some(w) => w.settle(e),
                 None => e,
@@ -1733,7 +1809,15 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         return;
     }
+    if !guard.allows_chain(&response.url, &response.url_list) {
+        if let Some(abort) = response.abort { abort(); }
+        return fail(FetchError::Other("navigation refused by the browser".into()));
+    }
     if let Some(w) = watch.as_ref().filter(|w| w.is_download(&response)) {
+        if process.partition.is_some() {
+            if let Some(abort) = response.abort { abort(); }
+            return fail(FetchError::Other("embedded download refused".into()));
+        }
         w.save(response);
         return fail(FetchError::Other(loader::DOWNLOAD_TAKEN_MARKER.into()));
     }
@@ -1751,6 +1835,13 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         if let Some(abort) = lock(&stream.abort).take() {
             abort();
         }
+        return fail(e);
+    }
+    // Authorize a single embedded commit after all response checks, using
+    // the original headers even when Fetch would hide them from a renderer.
+    let headers = response.raw_head.as_ref().map_or(response.headers.as_slice(), |(_, headers)| headers.as_slice());
+    if let Err(e) = guard.approve_delivery(&response.url, headers, tab.as_deref()) {
+        if let Some(abort) = lock(&stream.abort).take() { abort(); }
         return fail(e);
     }
     use rabbithole_engine::net::ResponseType;
@@ -1851,6 +1942,10 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
             return fail(format!("refused by the browser: {why}"));
         }
     };
+    if process.restrict && !frame_gate::socket_allowed(&process.scope(), &url, &protocols, initiator.as_ref()) {
+        process.refuse("websocket", "invalid handshake or origin");
+        return fail("handshake refused by the browser".into());
+    }
     let tab = lock(&stream.tab).clone();
     let fetcher = process.fetcher_for(tab.as_deref(), credentials);
     let socket = match (LocalNetworkBroker { fetcher }).websocket_connect(&url, &protocols, initiator.as_ref()) {
@@ -1944,6 +2039,10 @@ fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
 /// Write `localStorage` changes to the profile soon, once per burst: no tab of
 /// the browser's own saves them while renderers do the writing.
 fn schedule_flush(process: &Arc<Process>) {
+    // Embedded storage is in-memory and expires with the top document.
+    if process.partition.is_some() {
+        return;
+    }
     if process.flush_pending.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -2215,6 +2314,7 @@ pub(crate) mod tests {
             system_fonts: false,
             console_to_stderr: false,
             download: None,
+            embedding: None,
             site: None,
         }
     }
@@ -2734,6 +2834,7 @@ pub(crate) mod tests {
     #[test]
     fn frames_with_unusable_numbers_are_dropped() {
         let mut frame = Frame {
+            remote_revision: 0,
             seq: 1,
             video: Vec::new(),
             layers: Vec::new(),
@@ -2822,6 +2923,7 @@ pub(crate) mod tests {
         let (out, out_rx) = channel_of();
         assert!(keys.len() <= 1, "test renderers follow the single site rule");
         let process = Arc::new(Process {
+            partition: None,
             channel: channel.clone(),
             out,
             child: Mutex::new(None),
@@ -3749,6 +3851,7 @@ pub(crate) mod tests {
     fn add_tab(process: &Arc<Process>, tab: u64, epoch: u64) -> Arc<TabEntry> {
         let (sink, _rx) = sink();
         let entry = Arc::new(TabEntry {
+            embedded: None,
             sink,
             binding: None,
             host: None,
@@ -4606,7 +4709,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_iframe_redirected_across_sites_stays_in_the_parent_process() {
+    fn a_redirected_iframe_waits_for_the_browser_to_start_a_separate_renderer() {
         let (port, seen) = recording_server(|r, port| match (r.host.as_str(), r.path.as_str()) {
             ("127.0.0.1", "/page") => html_response("<!doctype html><title>parent</title><body>p<iframe src=\"/frame\" width=\"100\" height=\"50\"></iframe></body>").into_bytes(),
             ("127.0.0.1", "/frame") => redirect(302, &format!("http://localhost:{port}/inner")),
@@ -4619,19 +4722,16 @@ pub(crate) mod tests {
         h.send(ToContent::Navigate { request: Request::get(u(&format!("http://127.0.0.1:{port}/page"))), push_history: true });
         let mut moved = false;
         let mut commits = 0;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while count(&seen, "localhost", "GET", "/inner") == 0 && Instant::now() < deadline {
-            if let Ok(m) = rx.recv_timeout(Duration::from_millis(100)) {
-                moved |= matches!(m, FromContent::Navigate { .. });
-                commits += matches!(m, FromContent::Committed { .. }) as usize;
-            }
-        }
-        // Let late messages arrive.
-        while let Ok(m) = rx.recv_timeout(Duration::from_millis(500)) {
+        // Only a browser UI can adopt this descriptor and start the child.
+        // This fixture deliberately provides no UI.
+        let inner = format!("http://localhost:{port}/inner");
+        let snapshot = until(&rx, 20, |m| {
             moved |= matches!(m, FromContent::Navigate { .. });
             commits += matches!(m, FromContent::Committed { .. }) as usize;
-        }
-        assert_eq!(count(&seen, "localhost", "GET", "/inner"), 1, "the frame followed its redirect once");
+            matches!(m, FromContent::RemoteFrames(snapshot) if snapshot.frames.iter().any(|f| f.request.url.to_string() == inner))
+        });
+        assert!(snapshot.is_some(), "the browser gets an isolated frame descriptor");
+        assert_eq!(count(&seen, "localhost", "GET", "/inner"), 0, "no foreign hop in the parent");
         assert_eq!(count(&seen, "127.0.0.1", "GET", "/frame"), 1);
         assert!(!moved, "an iframe never moves the tab");
         assert_eq!(commits, 1, "one document committed, the parent");
@@ -4926,6 +5026,7 @@ pub(crate) mod tests {
     fn rig_tab(process: &Process, tab: u64, epoch: u64, cfg: &ContentConfig, top: &str) -> (Arc<TabEntry>, Received) {
         let (sink, rx) = sink();
         let entry = Arc::new(TabEntry {
+            embedded: None,
             sink,
             binding: None,
             host: None,

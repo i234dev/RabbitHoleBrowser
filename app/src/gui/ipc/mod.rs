@@ -1,4 +1,4 @@
-//! Out-of-process renderers (default on Linux and macOS): the
+//! Out-of-process renderers (default on Linux, macOS and Windows): the
 //! content-thread protocol (`ToContent` / `FromContent`) carried between the
 //! browser process and renderer processes. See docs/multiprocess.md.
 //!
@@ -13,6 +13,8 @@ pub mod wire;
 pub mod codec;
 pub mod protocol;
 pub mod sites;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) mod embedding;
 
 // Out-of-process renderers (socketpairs on Unix, named pipes on Windows):
 // the transport and shared memory primitives, the browser side (`host`) and

@@ -45,6 +45,8 @@ impl App {
         let view = self.view_for(idx);
         let Some(handle) = self.spawn_context_content(tab_id, view, None, Some(key)) else { return false };
         let tab = &mut self.tabs[idx];
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        { tab.embeds = Default::default(); }
         tab.content = Some(handle);
         if let Some(frame) = &mut tab.frame { frame.video.clear(); }
         tab.view = Some(view);

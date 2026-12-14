@@ -1,0 +1,302 @@
+//! The browser owns cross-site frame routing. Renderer-local frame ids are
+//! meaningful only together with the sending tab, epoch and navigation.
+//! Nothing in a renderer snapshot names a process, tab or storage partition.
+
+use super::{policy, sites, wire::{Decode, Encode, Reader, WireError, Writer}};
+use rabbithole_engine::{RemoteFrame, RemoteMessage, gfx::Rect};
+use rabbithole_engine::net::{Body, Destination, ReferrerPolicy, Request, Url};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+pub(crate) const MAX_DEPTH: usize = 4;
+pub(crate) const MAX_FRAMES: usize = 48;
+const MAX_MESSAGE: usize = 256 * 1024;
+const MAX_FORM: usize = 512 * 1024;
+const MAX_SNAPSHOT: usize = 2 * 1024 * 1024;
+
+/// Browser-issued start parameters. All embedded sites of a top document
+/// have a distinct, transient storage namespace separate from normal tabs.
+#[derive(Clone, Debug)]
+pub struct Embedding {
+    pub partition: u64,
+    pub ancestors: Vec<String>,
+    pub scripts_disabled: bool,
+    pub forms_disabled: bool,
+    /// Parent policy stays in the browser, never in the child StartTab.
+    pub frame_policy: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub revision: u64,
+    pub frames: Vec<RemoteFrame>,
+}
+
+fn read_text(r: &mut Reader, max: usize) -> Result<String, WireError> {
+    let n = r.len(1)?;
+    if n > max { return Err(WireError::Length(n as u64)); }
+    std::str::from_utf8(r.take(n)?)
+        .map(str::to_owned)
+        .map_err(|_| WireError::Invalid("remote frame utf-8"))
+}
+
+pub(crate) fn read_origin(r: &mut Reader) -> Result<String, WireError> {
+    let origin = read_text(r, policy::MAX_ORIGIN)?;
+    if origin_url(&origin).is_none() {
+        return Err(WireError::Invalid("remote frame origin"));
+    }
+    Ok(origin)
+}
+
+pub(crate) fn origin_url(origin: &str) -> Option<Url> {
+    if origin.len() > policy::MAX_ORIGIN { return None; }
+    let url = Url::parse_absolute(origin)?;
+    (url.is_http() && !url.host.is_empty() && url.origin() == origin).then_some(url)
+}
+
+fn read_ancestors(r: &mut Reader) -> Result<Vec<String>, WireError> {
+    let n = r.len(8)?;
+    if !(1..=MAX_DEPTH).contains(&n) { return Err(WireError::Invalid("remote frame depth")); }
+    (0..n).map(|_| read_origin(r)).collect()
+}
+
+impl Encode for Embedding {
+    fn encode(&self, w: &mut Writer) {
+        self.partition.encode(w);
+        self.ancestors.encode(w);
+        self.scripts_disabled.encode(w);
+        self.forms_disabled.encode(w);
+    }
+}
+
+impl Decode for Embedding {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        let partition = r.u64()?;
+        if partition == 0 { return Err(WireError::Invalid("remote partition")); }
+        Ok(Self {
+            partition, ancestors: read_ancestors(r)?, scripts_disabled: bool::decode(r)?, forms_disabled: bool::decode(r)?,
+            frame_policy: Vec::new(),
+        })
+    }
+}
+
+/// A local descendant may add same-site ancestors but cannot change the
+/// authenticated parent origin used for form submission and postMessage.
+/// A local owner with a different origin needs its own browser record.
+pub(crate) fn valid_chain(ancestors: &[String], owner: &Url, inherited: &[String]) -> bool {
+    if ancestors.len() > MAX_DEPTH || ancestors.len() <= inherited.len() || !ancestors.ends_with(inherited) {
+        return false;
+    }
+    let prefix = &ancestors[..ancestors.len() - inherited.len()];
+    let site = sites::key_for_url(owner);
+    let known = owner.origin();
+    prefix.first() == Some(&known) && prefix.last() == Some(&known) && prefix.iter().all(|origin| {
+        origin_url(origin).is_some_and(|url| sites::key_for_url(&url) == site)
+    })
+}
+
+/// Authenticate targetOrigin *before* sending any bytes to another process.
+/// Each renderer checks it again against its live document before dispatch.
+pub(crate) fn message_allowed(target: &str, from: &str, to: &str) -> bool {
+    if origin_url(from).is_none() || origin_url(to).is_none() { return false; }
+    if target.trim() != target { return false; }
+    match target {
+        "*" => true,
+        "/" => from == to,
+        other => Url::parse_absolute(other).is_some_and(|u| u.is_http() && u.origin() == to),
+    }
+}
+
+impl Encode for RemoteMessage {
+    fn encode(&self, w: &mut Writer) {
+        self.id.encode(w);
+        self.navigation.encode(w);
+        self.data.encode(w);
+        self.target_origin.encode(w);
+    }
+}
+
+impl Decode for RemoteMessage {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        let (id, navigation) = (r.u64()?, r.u64()?);
+        if (id == 0) != (navigation == 0) {
+            return Err(WireError::Invalid("remote message route"));
+        }
+        let data = read_text(r, MAX_MESSAGE)?;
+        let target_origin = read_text(r, policy::MAX_ORIGIN)?;
+        Ok(Self { id, navigation, data, target_origin })
+    }
+}
+
+pub(crate) fn clean_url(url: &Url) -> bool {
+    if !url.is_http() || url.host.is_empty() || !url.has_host || url.opaque_path
+        || !url.username.is_empty() || !url.password.is_empty() {
+        return false;
+    }
+    let text = url.to_string();
+    text.len() <= policy::MAX_URL && Url::parse_absolute(&text).as_ref() == Some(url)
+}
+
+fn form_type(t: &str) -> bool {
+    t.len() <= 256 && t.bytes().all(|b| (0x20..=0x7e).contains(&b)) &&
+        matches!(t.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+                 "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data")
+}
+
+pub(crate) fn valid_request(request: &Request) -> bool {
+    if !clean_url(&request.url) { return false; }
+    match (&*request.method, &request.body) {
+        ("GET", None) => true,
+        ("POST", Some(body)) => body.data.len() <= MAX_FORM && form_type(&body.content_type),
+        _ => false,
+    }
+}
+
+/// Carry only frame navigation data. Never forward a renderer-supplied
+/// cookie, authorization header, path in the referrer, or fetch override.
+pub(crate) fn navigation(source: &Request, initiator: &str) -> Option<Request> {
+    if !valid_request(source) { return None; }
+    let origin = origin_url(initiator)?;
+    let mut request = Request::new(&source.method, source.url.clone());
+    request.body = source.body.clone();
+    request.dest = Destination::IFrame;
+    request.referrer_policy = source.referrer_policy;
+    request.initiator = Some(origin.clone());
+    if source.referer.is_some() {
+        request.referer = Some(origin);
+    }
+    Some(request)
+}
+
+fn rect_ok(rect: Rect) -> bool {
+    [rect.x, rect.y, rect.w, rect.h].iter().all(|n| n.is_finite() && n.abs() <= 16_777_216.0)
+        && rect.w >= 0.0 && rect.h >= 0.0
+}
+
+/// Used by the worker to fail individual invalid/unsupported frames closed
+/// and finish their load events, without aborting the owning document.
+fn valid_descriptor_request(frame: &RemoteFrame) -> bool {
+    if frame.placement_only {
+        return frame.request.body.is_none() && matches!(frame.request.method.as_str(), "GET" | "POST")
+            && clean_url(&frame.request.url);
+    }
+    valid_request(&frame.request)
+}
+
+pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
+    if frame.id == 0 || frame.navigation == 0 || !rect_ok(frame.rect) || !rect_ok(frame.clip)
+        || frame.origin_sandboxed || !(1..=MAX_DEPTH).contains(&frame.ancestors.len())
+        || !frame.ancestors.iter().all(|s| origin_url(s).is_some())
+        || frame.frame_policy.len() > 16 || frame.frame_policy.iter().any(|s| s.len() > 4096)
+        || !valid_descriptor_request(frame) {
+        return None;
+    }
+    // Upper bound includes all vector lengths, scalars and optional fields.
+    Some(256 + frame.request.url.to_string().len()
+        + frame.frame_policy.iter().map(|p| p.len() + 8).sum::<usize>()
+        + frame.ancestors.iter().map(|o| o.len() + 8).sum::<usize>()
+        + frame.request.body.as_ref().map_or(0, |b| b.data.len() + b.content_type.len()))
+}
+
+impl Snapshot {
+    pub(crate) fn select(frames: Vec<RemoteFrame>, prior: &HashSet<(u64, u64)>) -> (Vec<RemoteFrame>, HashSet<(u64, u64)>) {
+        let mut selected = Vec::new();
+        let mut denied = HashSet::new();
+        let mut budget = MAX_SNAPSHOT - 64;
+        for frame in frames {
+            // A denial completes this navigation. Reordering frames or freeing
+            // capacity must not retry a completed form or evict another frame.
+            let key = (frame.id, frame.navigation);
+            if prior.contains(&key) || selected.len() >= MAX_FRAMES {
+                denied.insert(key);
+            } else if let Some(size) = descriptor_size(&frame).filter(|n| *n <= budget) {
+                budget -= size;
+                selected.push(frame);
+            } else {
+                denied.insert(key);
+            }
+        }
+        (selected, denied)
+    }
+}
+
+impl Encode for Snapshot {
+    fn encode(&self, w: &mut Writer) {
+        self.revision.encode(w);
+        w.len(self.frames.len());
+        for frame in &self.frames {
+            frame.id.encode(w);
+            frame.navigation.encode(w);
+            frame.request.url.to_string().encode(w);
+            frame.placement_only.encode(w);
+            (frame.request.method == "POST").encode(w);
+            frame.request.body.encode(w);
+            frame.request.referer.is_some().encode(w);
+            frame.request.referrer_policy.encode(w);
+            frame.rect.encode(w);
+            frame.clip.encode(w);
+            frame.interactive.encode(w);
+            frame.ancestors.encode(w);
+            frame.scripts_disabled.encode(w);
+            frame.forms_disabled.encode(w);
+            frame.origin_sandboxed.encode(w);
+            frame.frame_policy.encode(w);
+        }
+    }
+}
+
+impl Decode for Snapshot {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        // This is the last field of FromContent::RemoteFrames.
+        if r.remaining() > MAX_SNAPSHOT { return Err(WireError::Length(r.remaining() as u64)); }
+        let revision = r.u64()?;
+        if revision == 0 { return Err(WireError::Invalid("remote snapshot revision")); }
+        let n = r.len(16)?;
+        if n > MAX_FRAMES { return Err(WireError::Length(n as u64)); }
+        let mut frames = Vec::with_capacity(n);
+        let mut seen = HashSet::with_capacity(n);
+        for _ in 0..n {
+            let (id, navigation) = (r.u64()?, r.u64()?);
+            if !seen.insert(id) { return Err(WireError::Invalid("duplicate remote frame")); }
+            let raw = read_text(r, policy::MAX_URL)?;
+            let url = Url::parse_absolute(&raw).ok_or(WireError::Invalid("remote URL"))?;
+            if url.to_string() != raw { return Err(WireError::Invalid("remote URL")); }
+            let placement_only = bool::decode(r)?;
+            let post = bool::decode(r)?;
+            let has_body = bool::decode(r)?;
+            if has_body != (post && !placement_only) {
+                return Err(WireError::Invalid("remote form payload"));
+            }
+            let mut request = if has_body {
+                let content_type = read_text(r, 256)?;
+                let len = r.len(1)?;
+                if len > MAX_FORM { return Err(WireError::Length(len as u64)); }
+                Request::post(url, Body { content_type, data: r.take(len)?.to_vec() })
+            } else {
+                Request::new(if post { "POST" } else { "GET" }, url)
+            };
+            let referrer = bool::decode(r)?;
+            request.dest = Destination::IFrame;
+            request.referrer_policy = ReferrerPolicy::decode(r)?;
+            let rect = Rect::decode(r)?;
+            let clip = Rect::decode(r)?;
+            let interactive = bool::decode(r)?;
+            let ancestors = read_ancestors(r)?;
+            if referrer { request.referer = origin_url(&ancestors[0]); }
+            let scripts_disabled = bool::decode(r)?;
+            let forms_disabled = bool::decode(r)?;
+            let origin_sandboxed = bool::decode(r)?;
+            let count = r.len(8)?;
+            if count > 16 { return Err(WireError::Invalid("remote frame policies")); }
+            let frame_policy = (0..count).map(|_| read_text(r, 4096)).collect::<Result<Vec<_>, _>>()?;
+            let frame = RemoteFrame { id, navigation, request: Arc::new(request), placement_only, rect, clip, interactive, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy };
+            if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
+            frames.push(frame);
+        }
+        Ok(Self { revision, frames })
+    }
+}
+
+#[cfg(test)]
+#[path = "embedding/tests.rs"]
+mod tests;

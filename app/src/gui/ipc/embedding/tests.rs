@@ -1,0 +1,270 @@
+use super::*;
+use crate::gui::ipc::wire::{from_bytes, to_bytes};
+use rabbithole_engine::net::{CacheMode, CredentialsMode, RedirectMode, RequestMode};
+
+const PARENT: &str = "https://parent.test:8443";
+const TOP: &str = "https://top.test";
+const CHILD: &str = "https://child.test/frame";
+
+fn frame(id: u64) -> RemoteFrame {
+    RemoteFrame {
+        id,
+        navigation: 7,
+        request: Arc::new(Request::get(Url::parse_absolute(CHILD).unwrap()).with_dest(Destination::IFrame)),
+        placement_only: false,
+        rect: Rect::new(-8.0, 20.0, 160.0, 120.0),
+        clip: Rect::new(0.0, 20.0, 152.0, 100.0),
+        interactive: true,
+        ancestors: vec![PARENT.into(), TOP.into()],
+        scripts_disabled: true,
+        forms_disabled: false,
+        origin_sandboxed: false,
+        frame_policy: Vec::new(),
+    }
+}
+
+fn snapshot(frames: Vec<RemoteFrame>) -> Snapshot {
+    Snapshot { revision: 3, frames }
+}
+
+fn sample_post() -> Body {
+    Body { content_type: "application/x-www-form-urlencoded".into(), data: b"sample=frame".to_vec() }
+}
+
+#[test]
+fn snapshot_round_trips_geometry_policy_and_a_form() {
+    let mut post = frame(2);
+    let mut request = Request::post(post.request.url.clone(), sample_post()).with_dest(Destination::IFrame);
+    request.referer = Url::parse_absolute("https://parent.test:8443/private/path");
+    request.referrer_policy = ReferrerPolicy::Origin;
+    post.request = Arc::new(request);
+    post.forms_disabled = true;
+    post.frame_policy = vec!["'self' https://child.test".into()];
+    let data = to_bytes(&snapshot(vec![frame(1), post]));
+    let decoded = from_bytes::<Snapshot>(&data).unwrap();
+    assert_eq!(decoded.revision, 3);
+    assert_eq!(decoded.frames.len(), 2);
+    assert_eq!(decoded.frames[0].request.method, "GET");
+    assert!(decoded.frames[0].request.body.is_none());
+    let post = &decoded.frames[1];
+    assert_eq!((post.id, post.navigation), (2, 7));
+    assert_eq!(post.rect, frame(2).rect);
+    assert_eq!(post.clip, frame(2).clip);
+    assert!(post.interactive && post.scripts_disabled && post.forms_disabled);
+    assert_eq!(post.ancestors, [PARENT, TOP]);
+    assert_eq!(post.frame_policy, ["'self' https://child.test"]);
+    assert_eq!(post.request.dest, Destination::IFrame);
+    assert_eq!(post.request.method, "POST");
+    assert_eq!(post.request.referrer_policy, ReferrerPolicy::Origin);
+    assert_eq!(post.request.referer.as_ref().unwrap().to_string(), format!("{PARENT}/"));
+    assert_eq!(post.request.body.as_ref().unwrap().data, sample_post().data);
+    assert_eq!(to_bytes(&decoded), data);
+}
+
+#[test]
+fn snapshot_rejects_truncation_duplicate_ids_and_excess_count() {
+    let data = to_bytes(&snapshot(vec![frame(1)]));
+    for len in 0..data.len() {
+        assert!(from_bytes::<Snapshot>(&data[..len]).is_err(), "accepted prefix of length {len}");
+    }
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![frame(1), frame(1)]))).is_err());
+    assert!(from_bytes::<Snapshot>(&to_bytes(&Snapshot { revision: 0, frames: vec![] })).is_err());
+
+    let data = to_bytes(&snapshot((1..=MAX_FRAMES as u64 + 1).map(frame).collect()));
+    assert_eq!(from_bytes::<Snapshot>(&data).unwrap_err(), WireError::Length((MAX_FRAMES + 1) as u64));
+}
+
+#[test]
+fn snapshot_rejects_invalid_geometry_and_opaque_or_sandboxed_frames() {
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 16_777_218.0] {
+        let mut candidate = frame(1);
+        candidate.rect.x = invalid;
+        assert!(descriptor_size(&candidate).is_none());
+        assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate]))).is_err());
+    }
+    let mut candidate = frame(1);
+    candidate.clip.w = -1.0;
+    assert!(descriptor_size(&candidate).is_none());
+    candidate.clip.w = 1.0;
+    candidate.origin_sandboxed = true;
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate.clone()]))).is_err());
+    candidate.origin_sandboxed = false;
+    candidate.ancestors = vec!["null".into()];
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate]))).is_err());
+}
+
+#[test]
+fn oversized_posts_and_snapshots_exhaust_only_their_own_budget() {
+    let mut candidate = frame(1);
+    let mut body = sample_post();
+    body.data.resize(MAX_FORM, b'x');
+    candidate.request = Arc::new(Request::post(candidate.request.url.clone(), body));
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate.clone()]))).is_ok());
+
+    let with_ids = |count| (1..=count).map(|id| RemoteFrame { id, ..candidate.clone() }).collect();
+    let (selected, rejected) = Snapshot::select(with_ids(5), &HashSet::new());
+    assert_eq!(selected.len(), 3);
+    assert_eq!(rejected, HashSet::from([(4, 7), (5, 7)]));
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(selected))).is_ok());
+    let oversized = to_bytes(&snapshot(with_ids(5)));
+    assert_eq!(from_bytes::<Snapshot>(&oversized).unwrap_err(), WireError::Length(oversized.len() as u64));
+
+    Arc::make_mut(&mut candidate.request).body.as_mut().unwrap().data.push(b'x');
+    assert!(descriptor_size(&candidate).is_none());
+    assert_eq!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate]))).unwrap_err(),
+               WireError::Length((MAX_FORM + 1) as u64));
+}
+
+#[test]
+fn frame_source_lists_have_independent_count_and_byte_limits() {
+    let mut candidate = frame(1);
+    candidate.frame_policy = vec!["x".repeat(4096); 16];
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate.clone()]))).is_ok());
+    candidate.frame_policy.push("'self'".into());
+    assert!(descriptor_size(&candidate).is_none());
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate.clone()]))).is_err());
+    candidate.frame_policy = vec!["x".repeat(4097)];
+    assert!(descriptor_size(&candidate).is_none());
+    assert_eq!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate]))).unwrap_err(), WireError::Length(4097));
+}
+
+#[test]
+fn navigation_preserves_the_form_but_replaces_renderer_authority() {
+    let mut source = Request::post(Url::parse_absolute(CHILD).unwrap(), sample_post());
+    source.headers = vec![("Cookie".into(), "fixture=1".into()), ("Authorization".into(), "fixture".into())];
+    source.initiator = Url::parse_absolute("https://forged.test/claim");
+    source.referer = Url::parse_absolute("https://forged.test/private");
+    source.mode = Some(RequestMode::Cors);
+    source.credentials = CredentialsMode::Omit;
+    source.cache = CacheMode::NoStore;
+    source.redirect = RedirectMode::Error;
+    source.follow_redirects = false;
+    source.referrer_policy = ReferrerPolicy::Origin;
+
+    let trusted = navigation(&source, PARENT).unwrap();
+    assert_eq!(trusted.url, source.url);
+    assert_eq!(trusted.method, "POST");
+    let body = trusted.body.unwrap();
+    assert_eq!(body.content_type, sample_post().content_type);
+    assert_eq!(body.data, sample_post().data);
+    assert!(trusted.headers.is_empty());
+    assert_eq!(trusted.initiator.unwrap().origin(), PARENT);
+    assert_eq!(trusted.referer.unwrap().origin(), PARENT);
+    assert_eq!(trusted.dest, Destination::IFrame);
+    assert_eq!(trusted.referrer_policy, ReferrerPolicy::Origin);
+    assert_eq!(trusted.mode, None);
+    assert_eq!(trusted.credentials, CredentialsMode::Include);
+    assert_eq!(trusted.cache, CacheMode::Default);
+    assert_eq!(trusted.redirect, RedirectMode::Follow);
+    assert!(trusted.follow_redirects);
+
+    assert!(navigation(&source, "https://parent.test:8443/forged-path").is_none());
+    source.body.as_mut().unwrap().content_type = "application/json".into();
+    assert!(navigation(&source, PARENT).is_none());
+    source.body.as_mut().unwrap().content_type = "text/plain\r\nX-Forged: 1".into();
+    assert!(navigation(&source, PARENT).is_none());
+    for target in ["https://name:password@child.test/frame", "file:///fixture", "data:text/html,test"] {
+        assert!(navigation(&Request::get(Url::parse_absolute(target).unwrap()), PARENT).is_none());
+    }
+}
+
+#[test]
+fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
+    let owner = Url::parse_absolute(&format!("{PARENT}/document")).unwrap();
+    let inherited = vec!["https://middle.test".into(), TOP.into()];
+    let chain = vec![PARENT.into(), PARENT.into(), "https://middle.test".into(), TOP.into()];
+    assert!(valid_chain(&chain, &owner, &inherited));
+    assert!(!valid_chain(&chain[2..], &owner, &inherited));
+    assert!(!valid_chain(&chain, &owner, &[TOP.into(), "https://middle.test".into()]));
+    let mut forged = chain.clone();
+    forged[0] = "https://forged.test".into();
+    assert!(!valid_chain(&forged, &owner, &inherited));
+    forged[0] = "https://sub.parent.test".into();
+    assert!(!valid_chain(&forged, &owner, &inherited));
+    forged[0] = "https://parent.test:4443".into();
+    assert!(!valid_chain(&forged, &owner, &inherited));
+    forged[0] = "https://sub.parent.test/path".into();
+    assert!(!valid_chain(&forged, &owner, &inherited));
+
+    let mut params = Embedding {
+        partition: 9,
+        ancestors: chain,
+        scripts_disabled: false,
+        forms_disabled: true,
+        frame_policy: Vec::new(),
+    };
+    let data = to_bytes(&params);
+    let decoded = from_bytes::<Embedding>(&data).unwrap();
+    assert_eq!(decoded.partition, 9);
+    assert_eq!(decoded.ancestors, params.ancestors);
+    assert!(!decoded.scripts_disabled && decoded.forms_disabled);
+    params.ancestors.push("https://one-more.test".into());
+    assert!(from_bytes::<Embedding>(&to_bytes(&params)).is_err());
+    params.ancestors = inherited;
+    params.partition = 0;
+    assert!(from_bytes::<Embedding>(&to_bytes(&params)).is_err());
+}
+
+#[test]
+fn messages_check_routes_origin_and_size_before_delivery() {
+    let mut message = RemoteMessage { id: 8, navigation: 2, data: "sample".into(), target_origin: TOP.into() };
+    let data = to_bytes(&message);
+    let decoded = from_bytes::<RemoteMessage>(&data).unwrap();
+    assert_eq!((decoded.id, decoded.navigation), (8, 2));
+    assert_eq!(decoded.data, "sample");
+    assert_eq!(decoded.target_origin, TOP);
+    assert!(from_bytes::<RemoteMessage>(&data[..data.len() - 1]).is_err());
+    message.navigation = 0;
+    assert!(from_bytes::<RemoteMessage>(&to_bytes(&message)).is_err());
+    message.id = 0;
+    assert!(from_bytes::<RemoteMessage>(&to_bytes(&message)).is_ok());
+    message.data = "x".repeat(MAX_MESSAGE + 1);
+    assert_eq!(from_bytes::<RemoteMessage>(&to_bytes(&message)).unwrap_err(), WireError::Length((MAX_MESSAGE + 1) as u64));
+    message.data.clear();
+    message.target_origin = "x".repeat(policy::MAX_ORIGIN + 1);
+    assert!(from_bytes::<RemoteMessage>(&to_bytes(&message)).is_err());
+
+    assert!(message_allowed("*", PARENT, TOP));
+    assert!(message_allowed(TOP, PARENT, TOP));
+    assert!(message_allowed("/", PARENT, PARENT));
+    assert!(!message_allowed(" * ", PARENT, TOP));
+    assert!(!message_allowed(" / ", PARENT, PARENT));
+    assert!(!message_allowed("/", PARENT, TOP));
+    assert!(!message_allowed("https://top.test:444", PARENT, TOP));
+    assert!(!message_allowed("https://forged.test", PARENT, TOP));
+    assert!(!message_allowed("*", "null", TOP));
+    assert!(!message_allowed("*", PARENT, "https://top.test/private-path"));
+}
+
+#[test]
+fn placement_carries_no_body_and_denial_survives_free_capacity() {
+    let mut placed = frame(3);
+    placed.placement_only = true;
+    placed.request = Arc::new(Request::new("POST", placed.request.url.clone()));
+    let data = to_bytes(&snapshot(vec![placed.clone()]));
+    let decoded = from_bytes::<Snapshot>(&data).unwrap();
+    let update = &decoded.frames[0];
+    assert!(update.placement_only);
+    assert_eq!(update.request.method, "POST");
+    assert!(update.request.body.is_none());
+    assert!(navigation(&update.request, PARENT).is_none());
+    assert_eq!(to_bytes(&decoded), data);
+
+    let denied = HashSet::from([(3, 7)]);
+    let (selected, rejected) = Snapshot::select(vec![placed.clone(), frame(4)], &denied);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id, 4);
+    assert_eq!(rejected, denied);
+    let mut fresh = frame(3);
+    fresh.navigation += 1;
+    let (selected, rejected) = Snapshot::select(vec![fresh], &denied);
+    assert_eq!(selected.len(), 1);
+    assert!(rejected.is_empty());
+
+    Arc::make_mut(&mut placed.request).body = Some(sample_post());
+    assert!(descriptor_size(&placed).is_none());
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![placed]))).is_err());
+    let mut empty_post = frame(1);
+    Arc::make_mut(&mut empty_post.request).method = "POST".into();
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![empty_post]))).is_err());
+}

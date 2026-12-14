@@ -59,6 +59,8 @@ fn render_html(html: &str, url: &str, w: u32, h: u32) -> Canvas {
 
 fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
     Frame {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        remote_revision: 0,
         seq: 1,
         canvas: Arc::new(super::content::Pixels::from_canvas(canvas)),
         origin: (0.0, 0.0),

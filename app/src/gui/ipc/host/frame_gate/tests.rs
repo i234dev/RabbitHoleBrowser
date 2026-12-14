@@ -1,0 +1,320 @@
+use super::*;
+use crate::gui::ipc::policy::plan_net;
+use rabbithole_engine::net::{orb, Body, CacheMode, CredentialsMode, RedirectNext, ReferrerPolicy};
+
+const OUTER: &str = "https://outer.test";
+const SITE: &str = "https://child.test";
+const CHILD: &str = "https://child.test/form";
+const FOREIGN: &str = "https://foreign.test/landing";
+
+fn url(raw: &str) -> Url { Url::parse_absolute(raw).unwrap() }
+
+fn scope() -> Scope { Scope::new(vec![SITE.into()], true) }
+
+fn tab() -> EmbeddedTab {
+    EmbeddedTab::new(Embedding {
+        partition: 13,
+        ancestors: vec![SITE.into(), OUTER.into()],
+        scripts_disabled: false,
+        forms_disabled: false,
+        frame_policy: Vec::new(),
+    })
+}
+
+fn frame_get(raw: &str) -> Request { Request::get(url(raw)).with_dest(Destination::IFrame) }
+
+fn frame_post() -> Request {
+    Request::post(url(CHILD), Body {
+        content_type: "application/x-www-form-urlencoded".into(),
+        data: b"sample=trusted".to_vec(),
+    }).with_dest(Destination::IFrame)
+}
+
+fn expect(tab: &EmbeddedTab, request: &Request) {
+    tab.note_sent(&ToContent::Navigate { request: request.clone(), push_history: false });
+}
+
+#[test]
+fn authorize_consumes_one_navigation_and_uses_the_browser_request() {
+    let tab = tab();
+    assert_eq!(tab.top().unwrap().origin(), OUTER);
+    let mut trusted = frame_post();
+    trusted.initiator = Some(url(OUTER));
+    trusted.referer = Some(url(OUTER));
+    trusted.referrer_policy = ReferrerPolicy::Origin;
+    trusted.cache = CacheMode::NoStore;
+    expect(&tab, &trusted);
+
+    assert!(tab.authorized(&frame_get(CHILD)).is_err());
+    let mut candidate = trusted.clone();
+    candidate.url = url(FOREIGN);
+    assert!(tab.authorized(&candidate).is_err());
+    candidate.url = trusted.url.clone();
+    candidate.dest = Destination::Document;
+    assert!(tab.authorized(&candidate).is_err());
+
+    candidate.dest = Destination::IFrame;
+    candidate.body.as_mut().unwrap().data = b"sample=changed".to_vec();
+    candidate.initiator = Some(url(FOREIGN));
+    candidate.referer = Some(url(FOREIGN));
+    candidate.headers.push(("Cookie".into(), "fixture=changed".into()));
+    candidate.cache = CacheMode::Default;
+    candidate.follow_redirects = false;
+    let used = tab.authorized(&candidate).unwrap();
+    assert_eq!(used.url, trusted.url);
+    assert_eq!(used.method, "POST");
+    assert_eq!(used.body.unwrap().data.as_slice(), b"sample=trusted");
+    assert_eq!(used.initiator, trusted.initiator);
+    assert_eq!(used.referer, trusted.referer);
+    assert_eq!(used.referrer_policy, ReferrerPolicy::Origin);
+    assert_eq!(used.cache, CacheMode::NoStore);
+    assert!(used.headers.is_empty() && used.follow_redirects);
+    assert!(tab.authorized(&candidate).is_err());
+}
+
+#[test]
+fn approval_is_one_commit_and_cleared_on_stop_or_replacement() {
+    let tab = tab();
+    let request = frame_get(CHILD);
+    let fragment = url(&format!("{CHILD}#section"));
+    assert!(!tab.take_commit(&request.url));
+    expect(&tab, &request);
+    assert!(tab.authorized(&request).is_ok());
+    tab.approve(&request.url, &[]).unwrap();
+    assert!(tab.take_commit(&fragment));
+    assert!(!tab.take_commit(&request.url));
+
+    expect(&tab, &request);
+    assert!(tab.authorized(&request).is_ok());
+    tab.approve(&request.url, &[]).unwrap();
+    assert!(!tab.take_commit(&url(FOREIGN)));
+    assert!(!tab.take_commit(&request.url));
+
+    expect(&tab, &request);
+    tab.note_sent(&ToContent::Stop);
+    assert!(tab.authorized(&request).is_err());
+    expect(&tab, &request);
+    assert!(tab.authorized(&request).is_ok());
+    tab.approve(&request.url, &[]).unwrap();
+    expect(&tab, &request);
+    assert!(!tab.take_commit(&request.url));
+}
+
+#[test]
+fn csp_and_xfo_check_the_outer_ancestor_before_approving() {
+    let child = url(CHILD);
+    for (name, value) in [
+        ("Content-Security-Policy", "frame-ancestors 'none'"),
+        ("Content-Security-Policy", "frame-ancestors 'self'"),
+        ("X-Frame-Options", "DENY"),
+        ("X-Frame-Options", "SAMEORIGIN"),
+    ] {
+        let tab = tab();
+        let request = frame_get(CHILD);
+        expect(&tab, &request);
+        tab.authorized(&request).unwrap();
+        assert!(tab.approve(&child, &[(name.into(), value.into())]).is_err(), "allowed {value}");
+        assert!(!tab.take_commit(&child));
+    }
+    let tab = tab();
+    let headers = vec![
+        ("Content-Security-Policy".into(), format!("frame-ancestors {SITE} {OUTER}")),
+        ("Content-Security-Policy-Report-Only".into(), "frame-ancestors 'none'".into()),
+    ];
+    let request = frame_get(CHILD);
+    expect(&tab, &request);
+    tab.authorized(&request).unwrap();
+    tab.approve(&child, &headers).unwrap();
+    assert!(tab.take_commit(&child));
+}
+
+#[test]
+fn parent_frame_policy_stops_a_redirect_before_the_handoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut tab = tab();
+    tab.params.frame_policy = vec!["'self'".into()];
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    let mut request = frame_get(CHILD);
+    request.redirect_handoff = Some(RedirectHandoff(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        false
+    })));
+    tab.guard_redirects(&mut request);
+    let redirect = request.redirect_handoff.unwrap();
+    assert!(!(redirect.0)(&RedirectNext { status: 302, request: frame_get(CHILD) }));
+    assert!((redirect.0)(&RedirectNext { status: 302, request: frame_get(FOREIGN) }));
+    assert_eq!(seen.load(Ordering::Relaxed), 1);
+    expect(&tab, &frame_get(CHILD));
+    tab.authorized(&frame_get(CHILD)).unwrap();
+    assert!(tab.approve(&url(FOREIGN), &[]).is_err());
+    assert!(!tab.take_commit(&url(FOREIGN)));
+}
+
+#[test]
+fn local_frame_redirect_stops_before_foreign_get_and_reports_it_once() {
+    let mut plan = plan_net(frame_get(CHILD), &scope()).unwrap();
+    let boundary = Boundary::install(scope(), &mut plan, false).unwrap();
+    let handoff = plan.request.redirect_handoff.as_ref().unwrap();
+    let same_site = frame_get("https://sub.child.test/other");
+    assert!(!(handoff.0)(&RedirectNext { status: 302, request: same_site.clone() }));
+    assert!(boundary.allows_chain(&same_site.url, &[url(CHILD)]));
+
+    let foreign = frame_get(FOREIGN);
+    assert!((handoff.0)(&RedirectNext { status: 302, request: foreign.clone() }));
+    assert!(!boundary.allows_chain(&foreign.url, &[url(CHILD)]));
+    assert!(!boundary.allows_chain(&url(CHILD), &[foreign.url]));
+    let error = boundary.redirect_error(FetchError::Other("stopped".into()));
+    assert!(matches!(error, FetchError::Other(message) if message == format!("{}{FOREIGN}", rabbithole_engine::REMOTE_FRAME_REDIRECT)));
+    assert!(matches!(boundary.redirect_error(FetchError::Other("again".into())), FetchError::Other(message) if message == "again"));
+}
+
+#[test]
+fn local_post_redirect_and_unwatched_main_frame_cannot_request_a_handoff() {
+    let mut plan = plan_net(frame_post(), &scope()).unwrap();
+    let boundary = Boundary::install(scope(), &mut plan, false).unwrap();
+    let handoff = plan.request.redirect_handoff.as_ref().unwrap();
+    assert!((handoff.0)(&RedirectNext { status: 303, request: frame_get(FOREIGN) }));
+    assert!(matches!(boundary.redirect_error(FetchError::Other("stopped".into())), FetchError::Other(message) if message == "stopped"));
+    let mut main = plan_net(frame_get(CHILD), &scope()).unwrap();
+    assert!(Boundary::install(scope(), &mut main, true).is_err());
+    let mut outside = plan_net(frame_get(FOREIGN), &scope()).unwrap();
+    assert!(Boundary::install(scope(), &mut outside, false).is_err());
+}
+
+#[test]
+fn forged_initiator_and_headers_cannot_change_opaque_response_classification() {
+    let mut request = Request::get(url(FOREIGN)).with_dest(Destination::Image)
+        .with_mode(RequestMode::NoCors, CredentialsMode::Include);
+    request.initiator = Some(url(FOREIGN));
+    request.referer = Some(url(FOREIGN));
+    request.headers = vec![
+        ("Cookie".into(), "fixture=1".into()),
+        ("Origin".into(), "https://foreign.test".into()),
+        ("Referer".into(), "https://foreign.test/private".into()),
+        ("Host".into(), "foreign.test".into()),
+        ("Sec-Fetch-Site".into(), "same-origin".into()),
+        ("Proxy-Authorization".into(), "fixture".into()),
+        ("Authorization".into(), "fixture".into()),
+        ("Range".into(), "bytes=0-63".into()),
+    ];
+    let mut plan = plan_net(request, &scope()).unwrap();
+    assert!(!plan.credentials);
+    Boundary::install(scope(), &mut plan, false).unwrap();
+    let request = plan.request;
+    assert_eq!(request.initiator.as_ref().unwrap().origin(), SITE);
+    assert!(request.referer.is_none());
+    assert_eq!(request.credentials, CredentialsMode::Omit);
+    assert_eq!(request.cache, CacheMode::NoStore);
+    assert_eq!(request.headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Range"]);
+    let meta = orb::Meta {
+        mode: request.mode,
+        dest: request.dest,
+        initiator: request.initiator.as_ref(),
+        url_list: &[request.url],
+        status: 200,
+        headers: &[("content-type".into(), "text/html".into()), ("x-content-type-options".into(), "nosniff".into())],
+    };
+    assert!(orb::applies(&meta));
+    let body = std::io::Cursor::new(b"<!doctype html><title>Fixture</title>".as_slice());
+    assert!(matches!(orb::gate(&meta, Box::new(body), false), Err(orb::GateError::Blocked(_))));
+}
+
+#[test]
+fn gate_rejects_embedded_authority_and_malformed_content_type() {
+    let request = Request::get(url("https://user:password@child.test/")).with_dest(Destination::Image);
+    let mut plan = plan_net(request, &scope()).unwrap();
+    assert!(Boundary::install(scope(), &mut plan, false).is_err());
+    let mut request = frame_post();
+    request.body.as_mut().unwrap().content_type = "text/plain\r\nX-Forged: 1".into();
+    let mut plan = plan_net(request, &scope()).unwrap();
+    assert!(Boundary::install(scope(), &mut plan, false).is_err());
+    let request = Request::get(url(CHILD)).with_dest(Destination::Image)
+        .with_mode(RequestMode::Navigate, CredentialsMode::Include);
+    let mut plan = plan_net(request, &scope()).unwrap();
+    assert!(Boundary::install(scope(), &mut plan, false).is_err());
+}
+
+#[test]
+fn only_the_broker_reports_browser_redirects() {
+    use crate::gui::content::FromContent;
+    use rabbithole_engine::net::NavigationRedirectContext;
+    let mut request = frame_post();
+    assert!(renderer_event_allowed(&FromContent::Navigate { request: request.clone(), push_history: false }));
+    request.navigation_redirect = Some(NavigationRedirectContext::from_parts("same-site", true));
+    assert!(!renderer_event_allowed(&FromContent::Navigate { request, push_history: false }));
+}
+
+#[test]
+fn renderer_sees_only_site_preferences_and_no_download_path() {
+    use crate::autocookies::SiteRule;
+    let mut original = crate::gui::content::ContentSettings::new(true, true, true);
+    original.download_dir = "/private/app/downloads".into();
+    for host in ["child.test", "other.test", "child.test.foreign.test"] {
+        original.adblock_allowed.insert(host.into());
+        original.consent.sites.insert(format!("sub.{host}"), SiteRule::Never);
+    }
+    let allowed = settings_for_site(original.clone(), Some(SITE));
+    assert!(allowed.download_dir.as_os_str().is_empty());
+    assert_eq!(allowed.adblock_allowed.iter().collect::<Vec<_>>(), ["child.test"]);
+    assert_eq!(allowed.consent.sites.keys().collect::<Vec<_>>(), ["sub.child.test"]);
+    assert_eq!(original.consent.sites.len(), 3);
+    for key in [None, Some("internal:"), Some("file://"), Some("opaque:")] {
+        let other = settings_for_site(original.clone(), key);
+        assert!(other.adblock_allowed.is_empty() && other.consent.sites.is_empty());
+    }
+}
+
+#[test]
+fn validate_browser_transport_before_sending_requests() {
+    for method in ["CONNECT", "Trace", "track"] {
+        let request = Request::new(method, url(CHILD));
+        let mut plan = plan_net(request, &scope()).unwrap();
+        assert!(clean_transport(&mut plan).is_err());
+    }
+    for (name, value) in [("", "v"), ("Invalid Name", "v"), ("X-Name", "bad\nvalue"), ("Name", "a\0b")] {
+        let mut request = Request::get(url(CHILD));
+        request.headers.push((name.into(), value.into()));
+        let mut plan = plan_net(request, &scope()).unwrap();
+        assert!(clean_transport(&mut plan).is_err());
+    }
+    let mut request = Request::get(url(CHILD));
+    request.headers = vec![("Cookie".into(), "test=1".into()), ("Origin".into(), OUTER.into()),
+        ("Host".into(), "child.test".into()), ("X-Allowed".into(), "value".into())];
+    let mut plan = plan_net(request, &scope()).unwrap();
+    clean_transport(&mut plan).unwrap();
+    assert_eq!(plan.request.headers, vec![("X-Allowed".into(), "value".into())]);
+}
+
+#[test]
+fn websocket_handshake_requires_the_authenticated_site_and_valid_protocols() {
+    let own = url(CHILD);
+    let endpoint = url("wss://other.test/channel");
+    assert!(socket_allowed(&scope(), &endpoint, &["json.v2".into()], Some(&own)));
+    assert!(!socket_allowed(&scope(), &endpoint, &[], None));
+    assert!(!socket_allowed(&scope(), &endpoint, &[], Some(&url(FOREIGN))));
+    assert!(!socket_allowed(&scope(), &endpoint, &["invalid token".into()], Some(&own)));
+    assert!(!socket_allowed(&scope(), &url("wss://user@other.test/"), &[], Some(&own)));
+    assert!(!socket_allowed(&scope(), &url("wss://other.test/#invalid"), &[], Some(&own)));
+}
+
+#[test]
+fn a_stopped_or_blocked_fetch_cannot_grant_a_late_commit() {
+    let child = url(CHILD);
+    let request = frame_get(CHILD);
+    let tab = tab();
+    assert!(tab.approve(&child, &[]).is_err());
+    for terminating in [ToContent::Stop, ToContent::Shutdown] {
+        expect(&tab, &request);
+        tab.authorized(&request).unwrap();
+        tab.note_sent(&terminating);
+        assert!(tab.approve(&child, &[]).is_err());
+        assert!(!tab.take_commit(&child));
+    }
+    expect(&tab, &request);
+    tab.authorized(&request).unwrap();
+    assert!(tab.approve(&child, &[("X-Frame-Options".into(), "DENY".into())]).is_err());
+    assert!(tab.approve(&child, &[]).is_err());
+    assert!(!tab.take_commit(&child));
+}
