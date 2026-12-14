@@ -38,12 +38,25 @@ pub fn can_start(tab: u64, epoch: u64, key: Option<&str>) -> bool {
     { let _ = (tab, epoch, key); true }
 }
 
+/// `can_start` for an embedded document of page `partition`.
+pub fn can_start_frame(tab: u64, epoch: u64, key: &str, partition: u64) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    return super::host::can_start_frame(tab, epoch, key, partition);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+    { let _ = (tab, epoch, key, partition); true }
+}
+
 /// Poll `can_start` until it holds or `timeout` passes. A renderer that lost
 /// its last tab leaves the pool asynchronously, in the host's forwarder thread.
 pub fn wait_admission(tab: u64, epoch: u64, key: Option<&str>, timeout: std::time::Duration) -> bool {
+    wait_until(timeout, || can_start(tab, epoch, key))
+}
+
+/// Poll `admitted` every few milliseconds until it holds or `timeout` passes.
+pub fn wait_until(timeout: std::time::Duration, mut admitted: impl FnMut() -> bool) -> bool {
     let end = std::time::Instant::now() + timeout;
     loop {
-        if can_start(tab, epoch, key) {
+        if admitted() {
             return true;
         }
         if std::time::Instant::now() >= end {

@@ -708,6 +708,14 @@ pub fn can_start_site(tab: u64, epoch: u64, key: Option<&str>) -> bool {
     host.admit(&procs, key, None, tab, epoch) != Choice::Full
 }
 
+/// The same check for an embedded document of page `partition`.
+pub fn can_start_frame(tab: u64, epoch: u64, key: &str, partition: u64) -> bool {
+    let host = host();
+    let mut procs = lock(&host.procs);
+    procs.retain(|p| !p.closing.load(Ordering::SeqCst));
+    host.admit(&procs, Some(key), Some(partition), tab, epoch) != Choice::Full
+}
+
 /// Start a tab in a renderer process: an existing one that hosts its site key
 /// (site model), or a new one. `rx` is the tab's inbox, the registry's route
 /// to it. Returns the renderer's pid.

@@ -148,6 +148,36 @@ impl App {
         }
     }
 
+    /// An embedded document of the active page found its pool full: discard
+    /// the least recently used background tabs that keep cross-site frames
+    /// (each page's frames have processes of their own) until it can start.
+    /// The tree of the active tab is detached by the caller.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub(super) fn make_room_for_frame(&mut self, tab: u64, epoch: u64, key: &str, partition: u64) -> bool {
+        if !self.evict_on_full {
+            return false;
+        }
+        loop {
+            let victim = self.tabs.iter().enumerate()
+                .filter(|(i, t)| *i != self.active && !t.discarded && t.embeds.live_frames().next().is_some())
+                .min_by_key(|(_, t)| t.last_used)
+                .map(|(i, _)| i);
+            let Some(idx) = victim else { return false };
+            let id = self.tabs[idx].id;
+            #[cfg(target_os = "android")]
+            log::info!("isolation evicted tab={id} for frames of the active page");
+            super::crash::event(format_args!("isolation evicted tab {id} for frames"));
+            self.discard_tab(idx);
+            if !self.tabs[idx].discarded {
+                // Nothing to reload: drop only its frames.
+                self.tabs[idx].embeds = Default::default();
+            }
+            if sites::wait_until(EVICTION_WAIT, || sites::can_start_frame(tab, epoch, key, partition)) {
+                return true;
+            }
+        }
+    }
+
     /// The browser draws this message itself. No web process, including
     /// the attempted target, can supply the message or receive user input.
     pub(super) fn stop_site_navigation(&mut self, idx: usize, notice: Notice, retry: Option<Url>, push: bool) {

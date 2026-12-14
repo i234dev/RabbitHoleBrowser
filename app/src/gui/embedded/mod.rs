@@ -342,6 +342,10 @@ impl Tree {
         };
         let bucket = self.resources.entry(site.clone())
             .or_insert_with(|| Resources::new(app.settings.block_third_party_cookies));
+        // The visible page may take the pool share of background pages.
+        if idx == app.active && !sites::can_start_frame(tab, epoch, &site, self.partition) {
+            app.make_room_for_frame(tab, epoch, &site, self.partition);
+        }
         let config = bucket.config(app, site, embedding, view);
         let handle = ContentHandle::spawn(tab, epoch, config, app.sink.clone());
         let Some(binding) = handle.binding_id() else {
