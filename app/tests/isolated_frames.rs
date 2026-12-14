@@ -5,11 +5,15 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+#[path = "support/scratch.rs"]
+mod scratch;
+use scratch::scratch_dir;
 
 fn sites(template: &str, port: u16) -> String {
     template.replace("$A", &format!("http://127.0.0.1:{port}"))
@@ -575,9 +579,21 @@ expect-eval localStorage.getItem('slot') top
 expect-eval document.cookie script_slot=top
 expect-frames 0"#;
 
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+#[test]
+fn parallel_sessions_own_distinct_scratch_directories() {
+    let handles: Vec<_> = (0..8).map(|_| thread::spawn(|| {
+        let dir = scratch_dir("parallel");
+        File::create_new(dir.0.join("script")).unwrap();
+        dir
+    })).collect();
+    let mut dirs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    while let Some(dir) = dirs.pop() {
+        let path = dir.0.clone();
+        assert!(path.join("script").is_file());
+        drop(dir);
+        assert!(!path.exists());
+        assert!(dirs.iter().all(|other| other.0.join("script").is_file()));
+    }
 }
 
 struct Browser(Child);
@@ -605,9 +621,7 @@ fn inspect_session(script_for: impl FnOnce(&Path) -> String, limit: usize, inspe
 }
 
 fn inspect_browser(limit: usize, configure: impl FnOnce(&mut Command, &Path), inspect: impl FnOnce(&Path)) -> String {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = Scratch(std::env::temp_dir().join(format!("rh-isolated-frames-{}-{nonce}", std::process::id())));
-    fs::create_dir(&dir.0).unwrap();
+    let dir = scratch_dir("isolated-frames");
     let (out, err) = (dir.0.join("stdout"), dir.0.join("stderr"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_rabbithole"));
     command.env_remove("RH_H264_LAB");

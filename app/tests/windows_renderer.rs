@@ -4,13 +4,16 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+#[path = "support/scratch.rs"]
+mod scratch;
+use scratch::scratch_dir;
 
 const SANDBOX: &str = "restricted token+LPAC+job+Win32k lockdown";
 
@@ -114,21 +117,6 @@ fn with_server_observer(mut observe: impl FnMut(&str) + Send, test: impl FnOnce(
         });
         test(addr);
     });
-}
-
-struct Scratch(PathBuf);
-
-fn scratch_dir(kind: &str) -> Scratch {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("rh-{kind}-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    Scratch(dir)
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 struct Browser(Child);
