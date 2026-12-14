@@ -1756,10 +1756,24 @@ impl Fetcher {
         Ok(())
     }
 
-    /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
-    /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules.
+    /// Only the cancellable Fetch API transport drains an opaque body. Never
+    /// hand a reader of its bytes to a synchronous caller such as request_stream.
     fn run(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
+        let mut out = self.run_for_orb(req, cancellable)?;
+        if out.kind == ResponseType::OpaqueRedirect || (out.kind == ResponseType::Opaque && !(cancellable && out.body_abort.is_some())) {
+            out.body = Box::new(std::io::empty());
+        }
+        Ok(out)
+    }
+
+    /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
+    /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules. Preserve
+    /// the actual opaque body until ORB can inspect it, here or in the broker.
+    fn run_for_orb(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
         let mut out = self.run_hops(req, cancellable)?;
+        if matches!(out.kind, ResponseType::Opaque | ResponseType::OpaqueRedirect) {
+            out.content_length = None;
+        }
         if self.orb && self.network_broker.is_none() {
             let initiator = req.initiator.as_ref().or(req.referer.as_ref());
             let (status, headers) = match &out.raw_head {
@@ -1990,14 +2004,7 @@ impl Fetcher {
             }
             let raw_head = (tainting == ResponseType::Opaque).then(|| (hop.status, hop.headers.clone()));
             let (status, headers, body, kind) = match tainting {
-                ResponseType::Opaque => {
-                    let body: Box<dyn Read + Send> = if cancellable && hop.body_abort.is_some() {
-                        hop.body
-                    } else {
-                        Box::new(std::io::empty())
-                    };
-                    (0, Vec::new(), body, ResponseType::Opaque)
-                }
+                ResponseType::Opaque => (0, Vec::new(), hop.body, ResponseType::Opaque),
                 ResponseType::Cors => (hop.status, cors::filter_cors_headers(&hop.headers, req.credentials == CredentialsMode::Include), hop.body, ResponseType::Cors),
                 _ if api => (hop.status, cors::filter_basic_headers(&hop.headers), hop.body, ResponseType::Basic),
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
@@ -2329,7 +2336,7 @@ impl Fetcher {
     /// The browser side of [`NetworkBroker::run`]: the real redirect loop,
     /// with the outcome as plain data.
     pub(crate) fn run_for_broker(&self, req: &Request, cancellable: bool) -> Result<BrokeredResponse, FetchError> {
-        let o = self.run(req, cancellable)?;
+        let o = self.run_for_orb(req, cancellable)?;
         Ok(BrokeredResponse {
             url: o.url,
             status: o.status,

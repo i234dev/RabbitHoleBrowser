@@ -1716,6 +1716,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         // `true` blocks the redirect.
         RedirectCheck(Arc::new(move |url: &Url| !ask_redirect(&process, &stream, id, url)))
     });
+    let opaque_limit = (fetcher.max_body as u64).saturating_add(1);
     let mut response = match (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref()) {
         Ok(response) => response,
         Err(e) => {
@@ -1759,6 +1760,13 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         }
         return fail(e);
     }
+    use rabbithole_engine::net::ResponseType;
+    if response.kind == ResponseType::Opaque {
+        // Check the entire chain above, then keep the final location private.
+        // NetHeadData requires a URL. The requester already knows this one.
+        response.url = plan.request.url.without_fragment();
+        response.url_list.clear();
+    }
     head_sent.set(true);
     process.send(&ToRenderer::NetHead {
         id,
@@ -1772,6 +1780,20 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             url_list: response.url_list,
         }),
     });
+    // Element loads use Basic responses and need their bytes after ORB.
+    // A Fetch API opaque response has no readable body, even if ORB passed.
+    // Keep cancellation and bounded draining in the browser, with only the
+    // end-of-stream notification crossing IPC. Redirect bodies are discarded.
+    if matches!(response.kind, ResponseType::Opaque | ResponseType::OpaqueRedirect) {
+        if response.kind == ResponseType::Opaque && cancellable && lock(&stream.abort).is_some() {
+            let _ = io::copy(&mut response.body.take(opaque_limit), &mut io::sink());
+        }
+        finished.set(true);
+        if !lock(&stream.state).cancelled {
+            process.send(&ToRenderer::NetEnd { id, error: None });
+        }
+        return;
+    }
     let mut body = response.body;
     let mut buf = vec![0u8; NET_CHUNK];
     let error = loop {
@@ -4637,6 +4659,7 @@ pub(crate) mod tests {
             "/plain-html" => respond(&mut stream, "text/plain", "", b"  <html><body>private"),
             "/plain-json" => respond(&mut stream, "text/plain", "", b")]}'\n{\"secret\": 1}"),
             "/plain-js" => respond(&mut stream, "text/plain", "", b"window.__plain = 1;"),
+            "/redirect-js" => respond_with(&mut stream, "302 Found", "Location: /js\r\nAccess-Control-Allow-Origin: *\r\n", b"redirect body"),
             "/nosniff" => respond(&mut stream, "text/plain", "X-Content-Type-Options: nosniff\r\n", b"window.__plain = 1;"),
             "/js" => respond(&mut stream, "text/javascript", "", b"window.__ok = 1;"),
             "/css" => respond(&mut stream, "text/css", "", b"body{background:#0000ff}"),
@@ -4688,6 +4711,7 @@ pub(crate) mod tests {
             ("/html", Destination::Style, None, true),
             ("/plain-html", Destination::Script, None, true),
             ("/plain-json", Destination::Script, None, true),
+            ("/plain-json", Destination::Empty, Some(RequestMode::NoCors), true),
             ("/nosniff", Destination::Script, None, true),
             ("/404", Destination::Image, None, true),
             ("/plain-js", Destination::Script, None, false),
@@ -4720,6 +4744,42 @@ pub(crate) mod tests {
         assert!(body.starts_with(b"<!doctype html>"));
         // The first block of the process was logged once.
         assert!(lock(&process.refused).contains("opaque response"));
+    }
+
+    #[test]
+    fn orb_keeps_opaque_fetch_bytes_in_the_browser_even_for_cancellable_streams() {
+        use rabbithole_engine::net::{RedirectMode, ResponseType};
+        let a = format!("http://127.0.0.1:{}/", orb_server());
+        let b = format!("http://127.0.0.1:{}", orb_server());
+        let (cfg, _jar) = cfg_with_jar();
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let url = format!("{b}/redirect-js");
+        let opaque = element_request(&url, Destination::Empty, &a, Some(RequestMode::NoCors));
+        let manual = element_request(&url, Destination::Empty, &a, Some(RequestMode::Cors)).with_redirect(RedirectMode::Manual);
+        for (id, req, kind) in [(1, opaque, ResponseType::Opaque), (2, manual, ResponseType::OpaqueRedirect)] {
+            raw.send(&ToBrowser::NetStart { id, req, cancellable: true, has_redirect_check: false });
+            let Some(ToRenderer::NetHead { id: got, result: Ok(head) }) = raw.next(Duration::from_secs(10)) else {
+                panic!("expected a filtered {kind:?} head");
+            };
+            assert_eq!(got, id);
+            assert_eq!(head.kind, kind);
+            assert_eq!(head.status, 0);
+            assert!(head.headers.is_empty());
+            assert_eq!(head.content_length, None);
+            assert_eq!(head.url, u(&url));
+            if kind == ResponseType::Opaque {
+                assert!(head.url_list.is_empty());
+            }
+            // Assert message order, without a timing-based check for silence.
+            assert!(matches!(raw.next(Duration::from_secs(10)), Some(ToRenderer::NetEnd { id: got, error: None }) if got == id));
+        }
+        let (head, bytes) = raw.fetch(3, element_request(&url, Destination::Script, &a, None)).unwrap();
+        assert_eq!(head.url, u(&format!("{b}/js")));
+        assert_eq!(bytes, b"window.__ok = 1;");
+        let (head, bytes) = raw.fetch(4, element_request(&format!("{b}/json-cors"), Destination::Empty, &a, Some(RequestMode::Cors))).unwrap();
+        assert_eq!(head.kind, ResponseType::Cors);
+        assert_eq!(bytes, br#"{"shared": 1}"#);
     }
 
     #[test]
