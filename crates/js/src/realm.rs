@@ -310,6 +310,16 @@ impl Drop for Realm {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct GcStarted {
+    total: u64,
+    by_objects: u64,
+    by_bytes: u64,
+    by_bytes_only: u64,
+    by_external: u64,
+    other: u64,
+}
+
 pub struct Realm {
     live: LiveRealm,
     pub heap: Heap,
@@ -347,6 +357,8 @@ pub struct Realm {
     /// [`crate::alloc::thread_bytes_in_use`] after the last collection, and
     /// how much it may grow before the next one.
     gc_bytes_base: isize,
+    /// Collections started, by what made them due (diagnostics).
+    gc_started: GcStarted,
     /// Memory outside this thread's accounted allocations that the next
     /// collection may release (see [`Realm::note_external_bytes`]).
     gc_external_bytes: isize,
@@ -662,6 +674,7 @@ impl Realm {
             gc_threshold: 200_000,
             live: LiveRealm::new(),
             gc_bytes_base: 0,
+            gc_started: GcStarted::default(),
             gc_external_bytes: 0,
             gc_external_due: false,
             gc_idle_requested: false,
@@ -1211,6 +1224,7 @@ impl Realm {
     /// in progress first); returns the objects freed.
     pub fn gc(&mut self) -> usize {
         let t0 = std::time::Instant::now();
+        self.note_gc_start();
         self.heap.finish_cycle();
         // Nothing is allocated while this cycle runs.
         self.gcx.cycle_alloc = self.heap.allocated_total;
@@ -1290,6 +1304,39 @@ impl Realm {
         self.gc_bytes_budget = (in_use / GC_GROWTH_DIVISOR.load(std::sync::atomic::Ordering::Relaxed).max(1) as isize).max(GC_MIN_BYTES);
     }
 
+    /// Count a collection that starts now by the trigger that is met
+    /// (object count first; the others may be met as well).
+    fn note_gc_start(&mut self) {
+        let by_objects = self.heap.allocated_since_gc > self.gc_threshold;
+        let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
+        let by_bytes = grown > self.gc_bytes_budget;
+        let g = &mut self.gc_started;
+        g.total += 1;
+        if by_objects {
+            g.by_objects += 1;
+        }
+        if by_bytes {
+            g.by_bytes += 1;
+        }
+        if by_bytes && !by_objects {
+            g.by_bytes_only += 1;
+        }
+        if self.gc_external_due {
+            g.by_external += 1;
+        }
+        if !by_objects && !by_bytes && !self.gc_external_due {
+            g.other += 1;
+        }
+    }
+
+    /// Pacing state for reports: (bytes base, bytes budget, object
+    /// threshold, collections started, by objects, by bytes, by bytes only,
+    /// by external, other: idle or explicit).
+    pub fn gc_pacing_report(&self) -> [i64; 9] {
+        let g = &self.gc_started;
+        [self.gc_bytes_base as i64, self.gc_bytes_budget as i64, self.gc_threshold as i64, g.total as i64, g.by_objects as i64, g.by_bytes as i64, g.by_bytes_only as i64, g.by_external as i64, g.other as i64]
+    }
+
     /// Whether the heap grew enough since the last cycle for a new one
     /// (`num`/`den` of the trigger: an idle-time cycle starts earlier).
     fn gc_due(&self, num: usize, den: usize) -> bool {
@@ -1309,6 +1356,7 @@ impl Realm {
         let mut budget = budget;
         let stats = crate::gcstats::enabled();
         if self.heap.phase() == crate::heap::GcPhase::Idle {
+            self.note_gc_start();
             self.reap_realms();
             let roots = self.gc_roots();
             self.prepare_weak_realms();

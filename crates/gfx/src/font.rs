@@ -161,6 +161,50 @@ impl Default for FontLimits {
     }
 }
 
+/// Memory held for one kind of face.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FaceKindMemory {
+    pub faces: usize,
+    /// Faces with a parsed fontdue font.
+    pub parsed: usize,
+    /// Of those, faces that also hold a full-outline raster font.
+    pub raster_faces: usize,
+    /// Bytes of the SFNT data these faces hold (bundled and web: the slot's
+    /// bytes; system: the bytes read for the parsed faces).
+    pub sfnt_bytes: usize,
+    /// Estimate of the parsed fontdue fonts (glyph records and cmap).
+    pub fontdue_estimate: usize,
+}
+
+/// What [`FontContext::memory_detail`] measures.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FontMemory {
+    pub slots: usize,
+    pub bundled: FaceKindMemory,
+    pub web: FaceKindMemory,
+    pub system: FaceKindMemory,
+    /// SFNT buffers (counted once by address) and their bytes.
+    pub distinct_sfnt_buffers: usize,
+    pub distinct_sfnt_bytes: usize,
+    /// Sum over buffers of bytes x holders (slot, parsed face, shaping data):
+    /// how much the buffers would take if each holder had its own copy.
+    pub sfnt_holder_bytes: usize,
+    pub max_holders: usize,
+    /// Web font bytes charged against the web font limit.
+    pub web_sfnt_charged: usize,
+    pub shaping_data_entries: usize,
+    pub shaping_runs: usize,
+    pub shaping_run_bytes: usize,
+    pub shaper_faces: usize,
+    pub shape_plans: usize,
+    pub glyph_count: usize,
+    pub glyph_bytes: usize,
+    pub color_glyph_count: usize,
+    pub color_glyph_bytes: usize,
+    pub hint_faces: usize,
+    pub fallback_entries: usize,
+}
+
 pub struct FontContext {
     pub(crate) faces: Rc<RefCell<Vec<FaceSlot>>>,
     /// Lower-cased family name → face indices.
@@ -307,6 +351,74 @@ impl FontContext {
         let cache = self.cache.borrow();
         let glyph_bytes = cache.values().map(|g| g.coverage.len()).sum();
         (faces, data, cache.len(), glyph_bytes)
+    }
+
+    /// Where the text memory goes, per kind of face (see [`FontMemory`]).
+    /// Walks every face and cache once: for reports only.
+    pub fn memory_detail(&self) -> FontMemory {
+        let mut m = FontMemory::default();
+        // SFNT buffer address -> (bytes, holders found).
+        let mut std_buffers: HashMap<*const Vec<u8>, (usize, usize)> = HashMap::new();
+        let std_hash = |buffers: &mut HashMap<*const Vec<u8>, (usize, usize)>, b: &Arc<Vec<u8>>| {
+            let e = buffers.entry(Arc::as_ptr(b)).or_insert((b.len(), 0));
+            e.1 += 1;
+        };
+        let faces = self.faces.borrow();
+        m.slots = faces.len();
+        for (i, slot) in faces.iter().enumerate() {
+            let kind = if i < BUNDLED_COUNT {
+                &mut m.bundled
+            } else if matches!(slot.source, FaceSource::Path(..)) {
+                &mut m.system
+            } else {
+                &mut m.web
+            };
+            kind.faces += 1;
+            if let FaceSource::Bytes(b) = &slot.source {
+                std_hash(&mut std_buffers, b);
+                kind.sfnt_bytes += b.len();
+            }
+            if let Some(p) = slot.font.borrow().as_ref() {
+                kind.parsed += 1;
+                std_hash(&mut std_buffers, &p.source);
+                if matches!(slot.source, FaceSource::Path(..)) {
+                    kind.sfnt_bytes += p.source.len();
+                }
+                // fontdue keeps per-glyph records and the cmap; a full
+                // outline parse (only when the painter fell back to it) also
+                // keeps the outlines, about the size of the file.
+                kind.fontdue_estimate += p.metrics.glyph_count() as usize * 140;
+                if p.raster.get().is_some_and(|r| r.is_some()) {
+                    kind.fontdue_estimate += p.source.len();
+                    kind.raster_faces += 1;
+                }
+            }
+        }
+        let sh = self.shaping.detail(&mut std_buffers);
+        m.shaping_data_entries = sh.data_entries;
+        m.shaping_runs = sh.run_count;
+        m.shaping_run_bytes = sh.run_bytes;
+        m.shaper_faces = sh.shaper_faces;
+        m.shape_plans = sh.plans;
+        m.distinct_sfnt_buffers = std_buffers.len();
+        for (bytes, holders) in std_buffers.values() {
+            m.distinct_sfnt_bytes += bytes;
+            m.sfnt_holder_bytes += bytes * holders;
+            m.max_holders = m.max_holders.max(*holders);
+        }
+        let g = self.cache.borrow();
+        m.glyph_count = g.len();
+        m.glyph_bytes = g.values().map(|b| b.coverage.capacity() + std::mem::size_of::<GlyphBitmap>() + 64).sum();
+        let c = self.color_cache.borrow();
+        m.color_glyph_count = c.len();
+        m.color_glyph_bytes = c.values().flatten().map(|cg| {
+            let (a, b) = cg.image.heap_bytes();
+            a + b
+        }).sum();
+        m.hint_faces = self.hint_faces.borrow().values().filter(|h| h.is_some()).count();
+        m.fallback_entries = self.fallback_cache.borrow().len();
+        m.web_sfnt_charged = self.web_sfnt_bytes.get();
+        m
     }
 
     /// Memory trim: drop what can be rebuilt from the font files (the

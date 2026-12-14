@@ -69,6 +69,27 @@ impl ShapingState {
         self.data.borrow_mut().clear();
     }
 
+    /// Sizes of the shaping state, for [`crate::font::FontMemory`]. `seen`
+    /// collects the SFNT buffers (by address) so a buffer several holders
+    /// share is counted once by the caller.
+    pub(crate) fn detail(&self, seen: &mut std::collections::HashMap<*const Vec<u8>, (usize, usize)>) -> ShapingDetail {
+        let mut d = ShapingDetail::default();
+        for (b, _, _) in self.data.borrow().values().flatten() {
+            let e = seen.entry(Arc::as_ptr(b)).or_insert((b.len(), 0));
+            e.1 += 1;
+            d.data_entries += 1;
+        }
+        for runs in self.cache.borrow().values() {
+            for (text, run) in runs {
+                d.run_count += 1;
+                d.run_bytes += text.len() + std::mem::size_of::<UnitRun>() + run.glyphs.capacity() * std::mem::size_of::<UnitGlyph>() + 48;
+            }
+        }
+        d.shaper_faces = self.faces.borrow().len();
+        d.plans = self.plans.borrow().len();
+        d
+    }
+
     /// (faces with loaded SFNT data, distinct bytes of that data).
     pub(crate) fn data_report(&self) -> (usize, usize) {
         let data = self.data.borrow();
@@ -176,6 +197,17 @@ fn shared_face_bytes(path: &std::path::Path, index: u32) -> Option<Arc<Vec<u8>>>
         c.insert(key, Arc::downgrade(&bytes));
     }
     Some(bytes)
+}
+
+/// What [`ShapingState::detail`] measures.
+#[derive(Default)]
+pub(crate) struct ShapingDetail {
+    pub data_entries: usize,
+    pub run_count: usize,
+    /// Estimate: text key + run header + glyphs + hash map entry overhead.
+    pub run_bytes: usize,
+    pub shaper_faces: usize,
+    pub plans: usize,
 }
 
 /// Per-face data needed by the shaper.

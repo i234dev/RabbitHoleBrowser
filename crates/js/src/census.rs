@@ -117,6 +117,8 @@ pub struct HeapCensus {
     pub jit_code_bytes: usize,
     // allocator
     pub thread_bytes: isize,
+    /// Live bytes of the whole process (see `alloc::process_bytes_in_use`).
+    pub process_bytes: isize,
 }
 
 impl HeapCensus {
@@ -557,6 +559,7 @@ impl Heap {
             c.jit_code_bytes = crate::jit::code_bytes();
         }
         c.thread_bytes = crate::alloc::thread_bytes_in_use();
+        c.process_bytes = crate::alloc::process_bytes_in_use();
         c
     }
 }

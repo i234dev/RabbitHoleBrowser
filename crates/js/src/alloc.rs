@@ -229,10 +229,45 @@ struct Cache {
     /// Bytes allocated minus bytes freed by this thread while enabled
     /// (see [`thread_bytes_in_use`]).
     net: isize,
+    /// Bytes allocated minus freed by this thread (while enabled) not yet
+    /// added to [`LIVE`] (flushed past [`LIVE_FLUSH`] and at thread exit).
+    live: isize,
 }
 
 thread_local! {
-    static CACHE: UnsafeCell<Cache> = const { UnsafeCell::new(Cache { enabled: false, lists: [null_mut(); 2 * NCLASS], q: 0, net: 0 }) };
+    static CACHE: UnsafeCell<Cache> = const { UnsafeCell::new(Cache { enabled: false, lists: [null_mut(); 2 * NCLASS], q: 0, net: 0, live: 0 }) };
+}
+
+/// Bytes live in the process: everything allocated through [`RhAlloc`] minus
+/// everything freed, whichever thread did it. The per-thread
+/// [`thread_bytes_in_use`] is not a measure of what a page holds: a block
+/// allocated on one thread and freed on another (messages, the reclaim and
+/// teardown threads, IO threads) raises the first thread's counter forever
+/// and lowers the second's. Each thread batches its changes (see
+/// [`LIVE_FLUSH`]), so the total is exact to within that per running thread.
+static LIVE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+const LIVE_FLUSH: isize = 256 * 1024;
+
+/// Live bytes in the process (see [`LIVE`]); 0 when `RhAlloc` is not the
+/// global allocator. Includes the calling thread's own pending change.
+pub fn process_bytes_in_use() -> isize {
+    let own = CACHE.try_with(|c| unsafe { (*c.get()).live }).unwrap_or(0);
+    LIVE.load(Ordering::Relaxed) + own
+}
+
+#[inline]
+fn live_add(c: &mut Cache, delta: isize) {
+    if !c.enabled {
+        // A thread that never enables the size classes has no exit hook to
+        // flush a pending change, and allocates little: add it directly.
+        LIVE.fetch_add(delta, Ordering::Relaxed);
+        return;
+    }
+    c.live += delta;
+    if c.live.abs() >= LIVE_FLUSH {
+        LIVE.fetch_add(c.live, Ordering::Relaxed);
+        c.live = 0;
+    }
 }
 
 /// Bytes this thread allocated minus the bytes it freed through [`RhAlloc`]
@@ -248,13 +283,18 @@ pub fn thread_bytes_in_use() -> isize {
 
 #[inline]
 fn account(delta: isize) {
-    let _ = CACHE.try_with(|c| {
+    let r = CACHE.try_with(|c| {
         // SAFETY: the cache is only touched by its own thread.
         let c = unsafe { &mut *c.get() };
         if c.enabled {
             c.net += delta;
         }
+        live_add(c, delta);
     });
+    if r.is_err() {
+        // Thread-local storage is gone (thread exit): count it directly.
+        LIVE.fetch_add(delta, Ordering::Relaxed);
+    }
 }
 
 /// Serve this thread's small allocations from the size-class allocator
@@ -334,6 +374,8 @@ impl Drop for ExitGuard {
             // SAFETY: the cache is only touched by its own thread.
             let c = &mut *c.get();
             c.enabled = false;
+            LIVE.fetch_add(c.live, Ordering::Relaxed);
+            c.live = 0;
             merge_quarantine(c);
             for k in 0..NCLASS {
                 let head = c.lists[k];
@@ -1347,6 +1389,7 @@ unsafe impl GlobalAlloc for RhAlloc {
                 // that request reads.
                 prefetch(next);
                 c.net += layout.size() as isize;
+                live_add(c, layout.size() as isize);
                 p
             });
             if let Ok(p) = r {
@@ -1389,9 +1432,11 @@ unsafe impl GlobalAlloc for RhAlloc {
                 set_next(p, c.lists[i]);
                 c.lists[i] = p;
                 c.net -= layout.size() as isize;
+                live_add(c, -(layout.size() as isize));
                 true
             });
             if done != Ok(true) {
+                account(-(layout.size() as isize));
                 free_to_pool(p, k);
             }
             return;
@@ -1427,6 +1472,42 @@ mod tests {
 
     /// The reclaim tests share the pool: chunks must hold one test's blocks only.
     static RECLAIM_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Blocks allocated on one thread and freed on another: the allocating
+    /// thread's own counter keeps them (it only means anything as a
+    /// difference over a short time), the process counter does not.
+    #[test]
+    fn process_counter_follows_blocks_across_threads() {
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = process_bytes_in_use();
+        let layout = Layout::from_size_align(100, 8).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<usize>>();
+        let (net_tx, net_rx) = std::sync::mpsc::channel::<(isize, isize)>();
+        let alloc_thread = std::thread::spawn(move || unsafe {
+            let a = RhAlloc;
+            enable_for_this_thread();
+            let start = thread_bytes_in_use();
+            let blocks: Vec<usize> = (0..20_000).map(|_| a.alloc(layout) as usize).collect();
+            let net = thread_bytes_in_use() - start;
+            let proc_now = process_bytes_in_use();
+            tx.send(blocks).unwrap();
+            net_tx.send((net, proc_now)).unwrap();
+        });
+        let free_thread = std::thread::spawn(move || unsafe {
+            let a = RhAlloc;
+            for p in rx.recv().unwrap() {
+                a.dealloc(p as *mut u8, layout);
+            }
+        });
+        alloc_thread.join().unwrap();
+        free_thread.join().unwrap();
+        let (net, _) = net_rx.recv().unwrap();
+        assert_eq!(net, 20_000 * 100, "the allocating thread counted its blocks");
+        // Everything was freed: the process total is back (the freeing thread
+        // never enabled the size classes, so its frees were added directly).
+        let after = process_bytes_in_use();
+        assert!((after - before).abs() < 2 * LIVE_FLUSH, "process live bytes {before} -> {after}");
+    }
 
     #[cfg(not(windows))]
     #[test]
