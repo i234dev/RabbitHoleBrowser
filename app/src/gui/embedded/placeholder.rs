@@ -5,7 +5,11 @@
 use super::{App, Node, Route, Tree};
 use crate::gui::chrome::{draw_centered, pal};
 use rabbithole_engine::gfx::Rect;
+use crate::gui::ipc::sites;
 use rabbithole_engine::net::Request;
+
+/// How long a released frame process may take to leave the pool.
+const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Painting and tap-to-retry are Android only; the records are kept everywhere.
 pub(super) const PLACEHOLDERS: bool = cfg!(target_os = "android");
@@ -85,6 +89,21 @@ impl Tree {
         let request = node.stopped.take()?.retry?;
         self.display.invalidate();
         Some((pos, request))
+    }
+
+    /// A frame of this page just gave its process back: hand the slot to
+    /// the first frame the full pool refused. One relaunch per release, so
+    /// a refusal cannot loop; the freed process leaves the pool shortly.
+    pub(super) fn retry_one_blocked(&mut self, app: &mut App, idx: usize) {
+        if !PLACEHOLDERS { return; }
+        let Some(pos) = self.nodes.iter().position(|n| n.document.is_none()
+            && n.stopped.as_ref().is_some_and(|s| s.kind == Kind::ProcessLimit && s.retry.is_some())) else { return };
+        let Some(request) = self.nodes[pos].stopped.take().and_then(|s| s.retry) else { return };
+        let site = sites::key_for_url(&request.url);
+        let partition = self.partition;
+        sites::wait_until(RELEASE_WAIT, || sites::can_start_frame(0, app.next_epoch, &site, partition));
+        self.display.invalidate();
+        self.launch(app, idx, pos, request, 0);
     }
 
     pub(super) fn retry(&mut self, app: &mut App, idx: usize) {

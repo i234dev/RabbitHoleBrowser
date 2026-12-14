@@ -577,6 +577,7 @@ impl Tree {
                         Some(kind) => self.fail(app, idx, pos, kind, None),
                         None => self.stop(app, idx, pos),
                     }
+                    self.retry_one_blocked(app, idx);
                 }
             }
             FromContent::Frame(frame) if doc.url.is_some() => {
@@ -607,6 +608,7 @@ impl Tree {
                     Some(kind) => self.fail(app, idx, pos, kind, None),
                     None => self.stop(app, idx, pos),
                 }
+                self.retry_one_blocked(app, idx);
             }
             // No access to top-level actions, clipboard, dialogs, downloads,
             // history, chrome, external intents or orientation control.
