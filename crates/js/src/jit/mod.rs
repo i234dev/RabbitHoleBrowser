@@ -595,17 +595,24 @@ mod literal_tests {
     fn numeric_literals_change_data_and_results_without_changing_native_instructions() {
         if !rabbithole_jit::supported() { return; }
         let mut realm = Realm::new();
+        realm.set_jit(true, 0);
         let mut first_image: Option<Vec<u8>> = None;
         for (local, right) in [(12.3456789012345, 3456.78901234567), (98.7654321098765, 8765.43210987654)] {
-            let source = format!("(function(input) {{ let local = {local}; return (input + {right}) + local; }})(3)");
+            let source = format!("(function(input) {{ let local = {local}; while (input < 3) input++; return (input + {right}) + local; }})(0)");
             let script = realm.compile(&source, "literal-data.js", false).unwrap();
-            let code = &script.functions[0];
+            let before = realm.jit_entries();
+            assert_eq!(realm.run_script(script.clone()).unwrap().as_number(), Some((3.0 + right) + local));
+            assert!(realm.jit_entries() > before);
+            // A nested function can start as a lazy placeholder. Inspect the
+            // actual compiled function and its live image after invocation.
+            let function = &script.functions[0];
+            let code = function.compiled.get().unwrap_or(function);
             let literal_index = |value| code.constants.iter().position(|v| v.as_number() == Some(value)).unwrap();
             let (local_index, right_index) = (literal_index(local), literal_index(right));
             assert!(code.ops.iter().any(|op| matches!(op, Op::LoadK(_, index) if *index as usize == local_index)));
             assert!(code.ops.iter().any(|op| matches!(op, Op::AddRK(_, _, index) if *index as usize == right_index)));
 
-            let (native, _) = emit::compile(code, false).unwrap();
+            let native = &code.jit.s.code.get().expect("native function image").mem;
             #[cfg(windows)]
             {
                 use rabbithole_jit::range_has_executable_pages;
@@ -622,7 +629,6 @@ mod literal_tests {
             } else {
                 first_image = Some(image.to_vec());
             }
-            assert_eq!(realm.run_script(script).unwrap().as_number(), Some((3.0 + right) + local));
         }
     }
 }
