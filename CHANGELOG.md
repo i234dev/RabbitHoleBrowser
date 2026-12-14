@@ -17,7 +17,8 @@ never replayed automatically.
 
 Supported cross-site frames now run outside their owner's process. The
 browser routes messages and input, checks embedding restrictions and
-composes the visible surfaces, including video. Embedded storage is
+composes the visible surfaces, including video. Fixed and sticky frames
+follow the owner's layers during scrolling. Embedded storage is
 temporary and scoped to the top document and site. Some sign-in flows,
 opaque sandboxed frames and large frame trees remain unsupported.
 `ui-bench` can follow redirects and capture a composited viewport.
@@ -30,6 +31,10 @@ them. The browser also validates subsequent media byte ranges. See
 Open a dedicated folder to allow local pages to use sibling resources.
 Selecting one file limits access to that file. Windows also checks
 directory handles and refuses junctions and offline files.
+
+Private windows and UI test sessions create exclusive temporary profile
+directories. Closing the last IndexedDB registry owner explicitly releases
+the profile lock.
 
 Web Crypto, blob URLs and WebSocket nonces and masks use operating system
 randomness. If the source fails, `getRandomValues` leaves the destination

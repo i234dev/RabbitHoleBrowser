@@ -228,12 +228,16 @@ for eager descendants.
   browser actions such as clipboard commands, dialogs and downloads.
 - **Composition and input.** The browser matches the owner's frame revision
   to its layout snapshot and clips each child to the viewport and ancestor
-  boxes. Only marker pixels still owned by the parent can be replaced.
-  A browser-only ownership map drives hit testing on the composed surface
-  beneath the browser UI. Pointer, wheel, key and text events follow live
-  routes and focus. A child can pass unused wheel movement to its owner.
-  A select menu requires recent input on that visible control. Stale input
-  is discarded when a target disappears or changes epoch.
+  boxes. Fixed and sticky frames carry their owner's scroll constraints.
+  Between paints the browser moves the frame and its clip together. When
+  the owner flattens those layers, the child follows the last painted
+  pixels until the next raster arrives. Only marker pixels still owned by
+  the parent can be replaced. A browser-only ownership map drives hit
+  testing on the composed surface beneath the browser UI. Pointer, wheel,
+  key and text events follow live routes and focus. A child can pass unused
+  wheel movement to its owner. A select menu requires recent input on that
+  visible control. Stale input is discarded when a target disappears or
+  changes epoch.
 - **Limits.** A tree allows four ancestor levels, 48 frame records, ten live
   remote documents and eight site stores. A remote viewport is limited to
   4,096 pixels per side and 3,145,728 pixels in total. The tree allows
@@ -601,7 +605,9 @@ data. Finishing, aborting, destroying the realm or disconnecting the process
 releases reservations. A lost connection requires reopening to inspect the
 durable state. Receipts do not survive disconnection. Storage calls for
 conditional changes wait for a reply or channel closure, so a stalled browser
-can delay the calling thread.
+can delay the calling thread. The last owner of a disk registry explicitly
+releases the profile lock on close, even if a duplicate of the underlying
+file handle remains open.
 
 The IPC host refuses legacy unconditional writes. Schema changes still use
 conditional snapshots. Replacement requires an increasing version and no live
