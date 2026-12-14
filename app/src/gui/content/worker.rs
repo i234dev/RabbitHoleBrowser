@@ -704,7 +704,7 @@ impl Worker {
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
         }
         if self.load_phase.is_some() && !self.awaiting_scripts {
-            // Watch for the end of image loading.
+            // Watch for the end of image or embedded document loading.
             wait = Some(wait.map(|w| w.min(200.0)).unwrap_or(200.0));
         }
         if let Some(next) = self.consent.as_ref().and_then(|d| d.next).filter(|_| !self.awaiting_scripts && self.running_scripts.is_none()) {
@@ -773,6 +773,18 @@ impl Worker {
         }
     }
 
+    fn remaining_load_phase(&self) -> Option<&'static str> {
+        let page = self.page.as_ref()?;
+        // For an embedded document, ending progress also dispatches load
+        // on its owner's iframe. The parser can finish before eager
+        // descendants, asynchronous scripts and other blocking resources.
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if self.config.embedding.is_some() {
+            return (!page.document_load_complete()).then_some("Loading");
+        }
+        (page.images_in_flight() > 0).then_some("Loading images")
+    }
+
     /// Send what changed: console lines, state, title, favicon, progress
     /// and a new frame.
     fn flush(&mut self) {
@@ -780,7 +792,6 @@ impl Worker {
         let (scroll_lock_x, scroll_lock_y) = self.engine.viewport_scroll_lock(page);
         let lines = page.take_console();
         let favicon = page.favicon();
-        let images_loading = page.images_in_flight() > 0;
         let key_listeners = page.script.host.as_ref().map(|h| h.any_listener_for("keydown") || h.any_listener_for("keyup") || h.any_listener_for("keypress")).unwrap_or(false);
         let (wheel_listeners, wheel_blocking) = self.engine.wheel_listeners(page);
         // Focus inside a frame: keys belong to the page, not to UI scrolling.
@@ -811,7 +822,7 @@ impl Worker {
             self.sent_favicon = fav;
             self.send(FromContent::Favicon(favicon));
         }
-        if self.load_phase == Some("Loading images") && !images_loading {
+        if matches!(self.load_phase, Some("Loading images" | "Loading")) && self.remaining_load_phase().is_none() {
             self.load_phase = None;
             self.send(FromContent::Loading(None));
         }
@@ -842,9 +853,9 @@ impl Worker {
         match msg {
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            ToContent::RemoteLoaded { id, navigation } => {
+            ToContent::RemoteLoaded { id, navigation, document } => {
                 let Some(page) = self.page.as_mut() else { return };
-                let out = self.engine.remote_frame_loaded(page, id, navigation);
+                let out = self.engine.remote_document_loaded(page, id, navigation, document);
                 self.apply_outcome(out);
             }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1357,8 +1368,7 @@ impl Worker {
         let out = self.take_load_outcome();
         self.dirty = true;
         self.update_title();
-        let images = self.page.as_ref().map(|p| p.images_in_flight() > 0).unwrap_or(false);
-        self.load_phase = if images { Some("Loading images") } else { None };
+        self.load_phase = self.remaining_load_phase();
         self.send(FromContent::Loading(self.load_phase));
         if self.scroll == (0.0, 0.0) {
             if let Some(f) = self.page.as_ref().and_then(|p| p.url.fragment.clone()) {

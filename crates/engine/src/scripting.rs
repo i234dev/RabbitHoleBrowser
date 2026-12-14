@@ -2810,6 +2810,10 @@ impl Page {
         self.script.host.as_mut().map(|h| h.take_session_changes()).unwrap_or_default()
     }
 
+    /// Whether this document has reached window load, including the wait
+    /// for eager frames and other load-delaying resources.
+    pub fn document_load_complete(&self) -> bool { self.script.load_complete }
+
     fn autofocus_due(&self) -> bool {
         self.frame_depth == 0 && (self.script.load_complete || self.script.waiting_for_load)
             && self.script.pending_navigation.is_none() && self.doc.has_autofocus_candidates()

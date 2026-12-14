@@ -14,12 +14,14 @@ use rabbithole_engine::net::{CookieJar, NetContext, Request, Url};
 use rabbithole_engine::script::{CacheStorage, IndexedDbRegistry};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const CHILD: u64 = 1 << 63;
 const MAX_DOCUMENTS: usize = 10;
 const MAX_PARTITIONS: usize = 8;
 const MAX_VIEW_PIXELS: u64 = 3 * 1024 * 1024;
 const MAX_TREE_PIXELS: u64 = 6 * 1024 * 1024;
+const FRAME_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Unlike renderer-local frame ids, these pairs are never recycled.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,13 +98,41 @@ struct Document {
     handoffs: u8,
 }
 
+/// The owner's navigation identifies its src or form submission. An
+/// embedded document may subsequently navigate itself without changing
+/// that identity. Redirects belong to the same load, including its budget.
+struct FrameLoad {
+    document: u64,
+    deadline: Option<Instant>,
+}
+
+impl FrameLoad {
+    fn new(now: Instant) -> Self {
+        Self { document: 0, deadline: Some(now + FRAME_LOAD_TIMEOUT) }
+    }
+
+    fn navigate(&mut self, redirected: bool, now: Instant) -> bool {
+        if self.deadline.is_some_and(|end| end <= now) { return false; }
+        if redirected { return self.deadline.is_some(); }
+        self.document += 1;
+        // A new document that replaces a pending one cannot indefinitely
+        // extend the owner's initial load delay.
+        self.deadline.get_or_insert(now + FRAME_LOAD_TIMEOUT);
+        true
+    }
+
+    fn finish(&mut self) -> Option<u64> {
+        self.deadline.take().map(|_| self.document)
+    }
+}
+
 struct Node {
     owner: Route,
     spec: RemoteFrame,
     /// Keep a tombstone after a denial, crash or failed bind. A repaint may
     /// update geometry but must never trigger another POST or restart loop.
     document: Option<Document>,
-    completed: bool,
+    load: FrameLoad,
 }
 
 impl Node {
@@ -202,10 +232,10 @@ impl Tree {
 
     fn complete(&mut self, app: &App, idx: usize, pos: usize) {
         let node = &mut self.nodes[pos];
-        if std::mem::replace(&mut node.completed, true) { return; }
+        let Some(document) = node.load.finish() else { return };
         let (owner, id, navigation) = (node.owner, node.spec.id, node.spec.navigation);
         if let Some(target) = self.handle(app, idx, owner) {
-            target.send(ToContent::RemoteLoaded { id, navigation });
+            target.send(ToContent::RemoteLoaded { id, navigation, document });
         }
     }
 
@@ -398,7 +428,7 @@ impl Tree {
                 .and_then(|origin| embedding::navigation(&frame.request, origin));
             if self.nodes.len() >= embedding::MAX_FRAMES || request.is_none() {
                 if let Some(handle) = self.handle(app, idx, owner) {
-                    handle.send(ToContent::RemoteLoaded { id: frame.id, navigation: frame.navigation });
+                    handle.send(ToContent::RemoteLoaded { id: frame.id, navigation: frame.navigation, document: 0 });
                 }
                 continue;
             }
@@ -406,7 +436,7 @@ impl Tree {
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
             let pos = self.nodes.len();
-            self.nodes.push(Node { owner, spec: frame, document: None, completed: false });
+            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()) });
             self.launch(app, idx, pos, request.unwrap(), 0);
         }
     }
@@ -444,6 +474,7 @@ impl Tree {
         let node = &self.nodes[pos];
         let Some(child) = &node.document else { return };
         let redirected = request.navigation_redirect.is_some();
+        if redirected && child.url.is_some() { return; }
         let Some(handoffs) = sites::handoffs(child.handoffs, redirected) else {
             self.stop(app, idx, pos);
             return;
@@ -453,7 +484,14 @@ impl Tree {
             None if redirected => node.spec.ancestors[0].clone(),
             None => return,
         };
-        let Some(mut next) = embedding::navigation(&request, &initiator) else { return };
+        let Some(mut next) = embedding::navigation(&request, &initiator) else {
+            if redirected { self.stop(app, idx, pos); }
+            return;
+        };
+        if !self.nodes[pos].load.navigate(redirected, Instant::now()) {
+            self.stop(app, idx, pos);
+            return;
+        }
         if redirected {
             // Redirect metadata may only make this less privileged.
             next.navigation_redirect = Some(rabbithole_engine::net::NavigationRedirectContext::from_parts("cross-site", false));
@@ -541,6 +579,23 @@ impl Tree {
 }
 
 impl App {
+    /// Release a stalled child's load delay even if its process never
+    /// replies. Stopping an ancestor can remove several expired nodes.
+    pub(super) fn check_embedded_loads(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let expired = |n: &Node| n.load.deadline.is_some_and(|end| end <= now);
+        for idx in 0..self.tabs.len() {
+            if !self.tabs[idx].embeds.nodes.iter().any(expired) { continue; }
+            self.with_embeds(idx, |tree, app| {
+                while let Some(pos) = tree.nodes.iter().position(expired) {
+                    tree.stop(app, idx, pos);
+                }
+            });
+            if idx == self.active { self.request_redraw(); }
+        }
+        self.tabs.iter().flat_map(|tab| &tab.embeds.nodes).filter_map(|n| n.load.deadline).min()
+    }
+
     /// Take the tree out while handling the event so starting or closing
     /// workers cannot alias a borrow of the owning tab.
     pub(super) fn with_embeds(&mut self, idx: usize, f: impl FnOnce(&mut Tree, &mut App)) {
@@ -605,6 +660,20 @@ pub(super) fn child_id(tab: u64) -> bool { tab & CHILD != 0 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_loads_complete_once_per_document_with_one_deadline_across_redirects() {
+        let start = Instant::now();
+        let mut load = FrameLoad::new(start);
+        assert_eq!(load.finish(), Some(0));
+        assert_eq!(load.finish(), None);
+        assert!(load.navigate(false, start));
+        assert!(load.navigate(true, start + Duration::from_secs(1)));
+        assert!(!load.navigate(true, start + FRAME_LOAD_TIMEOUT));
+        assert_eq!(load.finish(), Some(1));
+        assert_eq!(load.deadline, None);
+        assert_eq!(load.finish(), None);
+    }
 
     #[test]
     fn only_a_new_navigation_of_the_same_frame_can_reclaim_a_departing_tab() {

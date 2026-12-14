@@ -3352,6 +3352,8 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "android")]
         self.tick_touch(event_loop);
         let wakeup = self.next_wakeup();
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).min();
         #[cfg(target_os = "android")]
         let wakeup = match (wakeup, self.touch_wakeup()) {
             (Some(a), Some(b)) => Some(a.min(b)),

@@ -90,7 +90,7 @@ impl Worker {
         let next: Vec<_> = frames.iter().map(Placement::from).collect();
         for &(id, navigation) in denied.difference(&self.remote.denied) {
             page.release_remote_request(id, navigation);
-            let _ = self.tx.send(Inbox::Ui(ToContent::RemoteLoaded { id, navigation }));
+            let _ = self.tx.send(Inbox::Ui(ToContent::RemoteLoaded { id, navigation, document: 0 }));
         }
         self.remote.denied = denied;
         if self.remote.sent != next {

@@ -1139,7 +1139,9 @@ impl Encode for ToContent {
             ToContent::Shutdown => w.tag(37),
             ToContent::Crash => w.tag(38),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            ToContent::RemoteLoaded { id, navigation } => { w.tag(40); id.encode(w); navigation.encode(w); }
+            ToContent::RemoteLoaded { id, navigation, document } => {
+                w.tag(40); id.encode(w); navigation.encode(w); document.encode(w);
+            }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
             // (Test-only message: never sent between processes.)
@@ -1221,7 +1223,7 @@ impl Decode for ToContent {
             38 => ToContent::Crash,
             39 => ToContent::ExitFullscreen,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            40 => ToContent::RemoteLoaded { id: u64::decode(r)?, navigation: u64::decode(r)? },
+            40 => ToContent::RemoteLoaded { id: u64::decode(r)?, navigation: u64::decode(r)?, document: u64::decode(r)? },
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             41 => ToContent::RemoteMessage {
                 message: rabbithole_engine::RemoteMessage::decode(r)?,
@@ -1462,7 +1464,7 @@ mod tests {
             T::SaveUrl(url("https://example.test/file.bin")),
             T::Shutdown, T::Crash, T::ExitFullscreen,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            T::RemoteLoaded { id: 8, navigation: 12 },
+            T::RemoteLoaded { id: 8, navigation: 12, document: 2 },
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             T::RemoteMessage { message: remote_message(), origin: "https://parent.test".into() },
         ]

@@ -181,6 +181,8 @@ impl Session {
     /// One turn of the event loop: wait up to a frame for a message, hand
     /// over everything queued, paint at most every 16 ms.
     fn step(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let _ = self.app.check_embedded_loads();
         if let Ok(m) = self.rx.recv_timeout(FRAME) {
             self.on_message(m);
             while let Ok(m) = self.rx.try_recv() {

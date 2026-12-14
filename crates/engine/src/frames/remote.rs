@@ -162,7 +162,7 @@ pub(super) struct RemoteNavigation {
     frame_policy: Vec<String>,
     request: Arc<Request>,
     placement_only: bool,
-    loaded: bool,
+    loaded_document: Option<u64>,
     scripts_disabled: bool,
     forms_disabled: bool,
     origin_sandboxed: bool,
@@ -197,7 +197,7 @@ impl ChildFrame {
     }
 
     pub(super) fn remote_loading(&self) -> bool {
-        self.remote.as_ref().is_some_and(|remote| !remote.loaded)
+        self.remote.as_ref().is_some_and(|remote| remote.loaded_document.is_none())
     }
 
     pub(super) fn block_navigation(&mut self, engine: &Engine) {
@@ -382,7 +382,7 @@ impl Engine {
         let id = frame.id;
         frame.remote = Some(Box::new(RemoteNavigation {
             serial: new_frame_id(), request: Arc::new(request), placement_only: false,
-            frame_policy, loaded: false, forms_disabled,
+            frame_policy, loaded_document: None, forms_disabled,
             scripts_disabled: sandbox.scripts_disabled,
             origin_sandboxed: sandbox.opaque,
         }));
@@ -619,18 +619,26 @@ impl Engine {
     /// Release the load delay exactly once for this navigation. Failed
     /// loads also fire load, as with a local iframe.
     pub fn remote_frame_loaded(&self, page: &mut Page, id: u64, navigation: u64) -> ScriptOutcome {
-        let Some((owner, remote)) = page.remote_owner(id) else { return ScriptOutcome::default() };
-        if remote.serial != navigation || remote.loaded { return ScriptOutcome::default(); }
-        self.complete_remote_load(page, owner, id)
+        self.remote_document_loaded(page, id, navigation, 0)
     }
 
-    fn complete_remote_load(&self, page: &mut Page, owner: u64, id: u64) -> ScriptOutcome {
+    /// A self-navigation keeps its owner's frame and navigation identity.
+    /// Dispatch one load for each new document, ignoring stale completions.
+    pub fn remote_document_loaded(&self, page: &mut Page, id: u64, navigation: u64, document: u64) -> ScriptOutcome {
+        let Some((owner, remote)) = page.remote_owner(id) else { return ScriptOutcome::default() };
+        if remote.serial != navigation || remote.loaded_document.is_some_and(|last| last >= document) {
+            return ScriptOutcome::default();
+        }
+        self.complete_remote_load(page, owner, id, document)
+    }
+
+    fn complete_remote_load(&self, page: &mut Page, owner: u64, id: u64, document: u64) -> ScriptOutcome {
         if page.frame_id == owner {
             let Some(frame) = page.frames.children.iter_mut().find(|frame| frame.id == id) else {
                 return ScriptOutcome::default();
             };
             let Some(remote) = &mut frame.remote else { return ScriptOutcome::default() };
-            remote.loaded = true;
+            remote.loaded_document = Some(document);
             let node = frame.node;
             let mut out = if frame.script_only || page.script.host.is_none() { ScriptOutcome::default() }
                 else { self.dispatch_event(page, node, "load", EventInit::simple(false, false)) };
@@ -641,7 +649,7 @@ impl Engine {
         let mut out = ScriptOutcome::default();
         if let Some(index) = page.frames.children.iter().position(|c| c.page.as_ref().is_some_and(|child| find_frame_page(child, owner))) {
             let (node, child_id) = (page.frames.children[index].node, page.frames.children[index].id);
-            if let Some(o) = self.with_child(page, index, |child| self.complete_remote_load(child, owner, id)) {
+            if let Some(o) = self.with_child(page, index, |child| self.complete_remote_load(child, owner, id, document)) {
                 self.frame_click_done(page, node, child_id, o, &mut out);
             }
         }

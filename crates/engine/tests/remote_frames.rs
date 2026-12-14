@@ -161,6 +161,23 @@ fn remote_frames_keep_srcdoc_and_same_site_local_but_handoff_foreign_redirects()
 }
 
 #[test]
+fn remote_frames_delay_embedded_window_load_until_an_eager_grandchild_finishes() {
+    for scripts_disabled in [false, true] {
+        let (mut child, _) = isolated(CHILD);
+        child.set_remote_parent(vec![OWNER.into()], scripts_disabled, false);
+        let mut page = child.load_html(r#"<iframe src="https://nested.test/"></iframe>
+            <script>var loads=0;addEventListener('load',()=>loads++)</script>"#, url(CHILD), VIEW);
+        let frame = first(&child, &mut page);
+        assert!(!page.document_load_complete());
+        child.remote_frame_loaded(&mut page, frame.id, frame.navigation);
+        wait(&child, &mut page, |p| p.document_load_complete());
+        child.remote_document_loaded(&mut page, frame.id, frame.navigation, 1);
+        child.tick(&mut page);
+        if !scripts_disabled { check(&child, &mut page, "loads===1"); }
+    }
+}
+
+#[test]
 fn remote_frames_preserve_proxy_identity_but_revoke_document_and_old_navigation() {
     let (mut engine, _) = isolated(OWNER);
     let mut page = engine.load_html(r#"<body><script>
@@ -183,6 +200,11 @@ fn remote_frames_preserve_proxy_identity_but_revoke_document_and_old_navigation(
     engine.remote_frame_loaded(&mut page, b.id, b.navigation);
     engine.remote_frame_loaded(&mut page, b.id, b.navigation);
     assert_eq!(engine.eval_in_page(&mut page, "count").parse::<u32>().unwrap(), count.parse::<u32>().unwrap() + 1);
+    engine.remote_document_loaded(&mut page, b.id, b.navigation, 1);
+    engine.remote_document_loaded(&mut page, b.id, b.navigation, 1);
+    engine.remote_document_loaded(&mut page, b.id, b.navigation, 0);
+    engine.remote_document_loaded(&mut page, a.id, a.navigation, 2);
+    assert_eq!(engine.eval_in_page(&mut page, "count").parse::<u32>().unwrap(), count.parse::<u32>().unwrap() + 2);
     check(&engine, &mut page, "frame.srcdoc='<body>back';true");
     wait(&engine, &mut page, |p| p.remote_frames().is_empty() && !p.frames_loading());
     check(&engine, &mut page, "frame.contentWindow===proxy && frame.contentDocument.body.textContent==='back'");

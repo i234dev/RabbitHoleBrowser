@@ -139,29 +139,49 @@ parent.postMessage('ready', '$B');
 
 #[derive(Debug)]
 struct Request {
+    method: String,
     path: String,
     host: String,
     cookies: Vec<String>,
+}
+
+// A synthetic response gate. Waiting for the actual request avoids using
+// renderer startup speed to guess when the grandchild is outstanding.
+fn wait_for_request(seen: &Mutex<Vec<Request>>, path: &str) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !seen.lock().unwrap().iter().any(|req| req.path == path) {
+        if Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut lines = BufReader::new((&stream).take(64 * 1024)).lines();
+    let mut reader = BufReader::new((&stream).take(64 * 1024));
+    let mut lines = (&mut reader).lines();
     let Some(start) = lines.next().transpose()? else { return Ok(()) };
     let path = start.split_whitespace().nth(1).unwrap_or("");
-    let mut record = Request { path: path.into(), host: String::new(), cookies: Vec::new() };
+    let method = start.split_whitespace().next().unwrap_or("").into();
+    let mut record = Request { method, path: path.into(), host: String::new(), cookies: Vec::new() };
+    let mut length: u64 = 0;
     for line in lines {
         let line = line?;
         if line.is_empty() { break; }
         let Some((name, value)) = line.split_once(':') else { continue };
         if name.eq_ignore_ascii_case("host") {
             record.host = value.trim().to_owned();
+        } else if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap_or(0);
         } else if name.eq_ignore_ascii_case("cookie") {
             record.cookies.extend(value.split(';').map(|s| s.trim().to_owned()));
         }
     }
+    std::io::copy(&mut reader.take(length), &mut std::io::sink())?;
     record.cookies.sort();
     seen.lock().unwrap().push(record);
 
@@ -242,6 +262,48 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             parent.postMessage('second','$A');
             </script>"#.into(),
         "/audit-first" => "ok".into(),
+        "/load-owner" => r#"<!doctype html><body>
+            <iframe id="peer" src="$B/load-middle"></iframe>
+            <script>
+            window.frameLoads = 0;
+            window.ownerLoads = 0;
+            var peer = document.getElementById('peer');
+            peer.addEventListener('load', function() { window.frameLoads++; });
+            window.addEventListener('load', function() { window.ownerLoads++; });
+            window.addEventListener('message', function(e) {
+                if (e.source === peer.contentWindow && e.origin === '$C') window.stage = e.data;
+            });
+            </script>"#.into(),
+        "/load-middle" => r#"<!doctype html><body>
+            <iframe src="$C/load-leaf"></iframe>
+            <form method="post" action="/load-move"><input name=x value=42></form>
+            <script>
+            window.addEventListener('message', function(e) {
+                if (e.source === parent && e.origin === '$A' && e.data === 'move') {
+                    document.querySelector('form').submit();
+                }
+            });
+            </script>"#.into(),
+        "/load-state" => {
+            wait_for_request(seen, "/load-leaf")?;
+            "pending".into()
+        }
+        "/load-leaf" => {
+            wait_for_request(seen, "/load-release")?;
+            "<!doctype html><body>leaf".into()
+        }
+        "/load-release" => "ok".into(),
+        "/load-move" => {
+            status = "303 See Other";
+            headers = "Location: $C/load-landed\r\n";
+            String::new()
+        }
+        "/load-landed" => r#"<!doctype html><body>landed<script>
+            window.addEventListener('message', function(e) {
+                if (e.source === parent && e.origin === '$A' && e.data === 'deny') location.href = '/xfo';
+            });
+            parent.postMessage('landed','$A');
+            </script>"#.into(),
         "/again" => AGAIN.into(),
         "/xfo" => {
             headers = "X-Frame-Options: DENY\r\n";
@@ -404,6 +466,36 @@ fn loopback_session(script: &str, limit: usize, inspect: impl FnOnce(&Path)) -> 
         inspect_session(|_| sites(script, port), limit, inspect)
     });
     (report, port, requests.into_inner().unwrap())
+}
+
+#[test]
+fn desktop_iframe_load_waits_for_grandchild_and_repeats_once_per_self_navigation() {
+    let script = r#"open $A/load-owner
+wait-load 20
+eval fetch('/load-state').then(r=>r.text()).then(s=>window.stage=s);true
+wait-eval window.stage pending
+expect-eval window.frameLoads 0
+expect-eval window.ownerLoads 0
+eval fetch('/load-release');true
+wait-eval window.frameLoads 1
+wait-eval window.ownerLoads 1
+expect-frames 2
+eval document.getElementById('peer').contentWindow.postMessage('move','$B');true
+wait-eval window.stage landed
+wait-eval window.frameLoads 2
+expect-frames 1
+eval document.getElementById('peer').contentWindow.postMessage('deny','$C');true
+wait-eval window.frameLoads 3
+expect-frames 0
+expect-eval window.ownerLoads 1
+expect-eval window.frameLoads 3
+expect-url $A/load-owner"#;
+    let (_, _, requests) = loopback_session(script, 12, |_| {});
+    for path in ["/load-middle", "/load-leaf", "/load-release", "/load-move", "/load-landed", "/xfo"] {
+        let methods: Vec<_> = requests.iter().filter(|req| req.path == path).map(|req| req.method.as_str()).collect();
+        assert_eq!(methods, [if path == "/load-move" { "POST" } else { "GET" }], "{path}: {requests:?}");
+    }
+    assert!(requests.iter().all(|r| r.path != "/denied-script-ran"), "{requests:?}");
 }
 
 #[test]

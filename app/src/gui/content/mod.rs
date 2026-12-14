@@ -128,7 +128,7 @@ pub struct KeyInput {
 #[derive(Debug, Clone)]
 pub enum ToContent {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    RemoteLoaded { id: u64, navigation: u64 },
+    RemoteLoaded { id: u64, navigation: u64, document: u64 },
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
     /// Load a URL (already checked by the UI: no internal schemes).
