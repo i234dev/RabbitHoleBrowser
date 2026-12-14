@@ -138,3 +138,28 @@ impl App {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropdown_fits_whole_pixels_or_is_refused() {
+        let clip = Rect::new(100.2, 20.1, 200.6, 90.5);
+        let control = Rect::new(160.0, 88.0, 120.0, 20.0);
+        let menu = Rect::new(0.0, 0.0, 178.0, 64.0);
+        assert_eq!(fit_menu(menu, control, clip), Some(Rect::new(122.0, 24.0, 178.0, 64.0)));
+        assert!(fit_menu(Rect { w: 200.0, ..menu }, control, clip).is_none());
+        assert!(fit_menu(Rect { h: 90.0, ..menu }, control, clip).is_none());
+    }
+
+    #[test]
+    fn dropdown_limits_count_and_total_label_bytes_before_measuring() {
+        let option = ("x".repeat(1024), false, false);
+        assert!(options_ok(&vec![option.clone(); 64]));
+        assert!(!options_ok(&vec![option; 65]));
+        assert!(!options_ok(&vec![(String::new(), false, false); 1025]));
+        assert!(!options_ok(&[("x".repeat(1025), false, false)]));
+        assert!(!options_ok(&[]));
+    }
+}

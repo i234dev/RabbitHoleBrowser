@@ -256,9 +256,11 @@ impl Tree {
         if let Some(control) = self.input.control.get() {
             // The clicked pixel can scroll out while part of the very same
             // control is still visible. Never substitute a different target.
-            if doc.state.focus_control != Some(control) { return None; }
+            if !doc.state.focused || doc.state.focus_control != Some(control) { return None; }
             self.display.control(route, control.1)?;
         } else {
+            // A missing or unrelated editor must not inherit the click.
+            if doc.state.editing || doc.state.focus_control.is_some() { return None; }
             self.display.exposed(route, self.input.point.get())?;
         }
         Some(doc)

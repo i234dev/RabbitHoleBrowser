@@ -3442,9 +3442,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(tab) = self.tab() { tab.embeds.resume_input(); }
             }
             WindowEvent::Focused(false) => {
-                self.dropdown = None;
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                if let Some(tab) = self.tab() { tab.embeds.cancel_input(); }
+                {
+                    if self.dropdown.as_ref().and_then(Menu::embedded_select).is_some() {
+                        self.dropdown = None;
+                        self.request_redraw();
+                    }
+                    if let Some(tab) = self.tab() { tab.embeds.cancel_input(); }
+                }
                 self.mouse_down = None;
                 self.tab_drag = None;
                 self.scrollbar_drag = None;

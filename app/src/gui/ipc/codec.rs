@@ -536,6 +536,7 @@ impl Encode for PageState {
         self.editing.encode(w);
         self.key_listeners.encode(w);
         self.focused.encode(w);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.focus_control.encode(w);
         self.wheel_listeners.encode(w);
         self.wheel_blocking.encode(w);
@@ -554,6 +555,7 @@ impl Decode for PageState {
             editing: bool::decode(r)?,
             key_listeners: bool::decode(r)?,
             focused: bool::decode(r)?,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             focus_control: Option::decode(r)?,
             wheel_listeners: bool::decode(r)?,
             wheel_blocking: bool::decode(r)?,
@@ -1522,7 +1524,14 @@ mod tests {
             F::HistoryTraversed { delta: 1, url: url("https://example.test/b") },
             F::Favicon(Some(icon())),
             F::Hover { cursor: "pointer", link: Some(url("https://example.test/l")) },
-            F::State(PageState { editing: true, key_listeners: false, focused: true, focus_control: Some((7, Rect::new(1.0, 3.0, 64.0, 16.0))), wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false, has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, orientation: crate::gui::content::OrientationLock::Landscape }),
+            F::State(PageState {
+                editing: true, key_listeners: false, focused: true,
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                focus_control: Some((7, Rect::new(1.0, 3.0, 64.0, 16.0))),
+                wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false,
+                has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true,
+                orientation: crate::gui::content::OrientationLock::Landscape,
+            }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
             F::Navigate { request: request(), push_history: true },

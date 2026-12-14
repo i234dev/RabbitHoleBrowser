@@ -949,6 +949,8 @@ impl App {
 
     /// Show a `<select>` popup for the page (`rect` in document px).
     pub(crate) fn open_select_dropdown(&mut self, select: NodeId, options: Vec<(String, bool, bool)>, rect: Rect) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if self.tab().is_some_and(|tab| tab.embeds.captures_keyboard()) { return; }
         let chrome = self.chrome();
         let rect = if rect.w > 0.0 || rect.h > 0.0 { self.doc_to_screen(rect) } else { Rect::new(self.cursor.x as f32, self.cursor.y as f32, 0.0, 0.0) };
         let mut selected = None;

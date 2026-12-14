@@ -67,6 +67,7 @@ impl Display {
             p.origin.1 + (rect.y - p.scroll.1) * self.scale,
             rect.w * self.scale, rect.h * self.scale,
         );
+        if ![screen.x, screen.y, screen.right(), screen.bottom()].iter().all(|v| v.is_finite()) { return None; }
         let visible = screen.intersect(&p.clip);
         if visible.w < 1.0 || visible.h < 1.0 || !self.surface.owns(p.token, visible) { return None; }
         Some((visible, p.clip))
