@@ -1,5 +1,5 @@
 //! End-to-end desktop iframe isolation through the real UI and renderer IPC.
-//! Two loopback names on one listener form distinct sites. No external content.
+//! Loopback names on one listener form distinct sites. No external content.
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use std::fs::{self, File};
@@ -12,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn sites(template: &str, port: u16) -> String {
-    template.replace("$A", &format!("http://127.0.0.1:{port}")).replace("$B", &format!("http://localhost:{port}"))
+    template.replace("$A", &format!("http://127.0.0.1:{port}"))
+        .replace("$B", &format!("http://localhost:{port}"))
+        .replace("$C", &format!("http://next.localhost:{port}"))
 }
 
 const OWNER: &str = r#"<!doctype html><title>owner</title>
@@ -181,6 +183,22 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/input-owner" => INPUT_OWNER.into(),
         "/input-middle" => INPUT_MIDDLE.into(),
         "/input-leaf" => INPUT_LEAF.into(),
+        "/renew-owner" => r#"<!doctype html><script>
+            window.stage = 'waiting';
+            window.addEventListener('message', function(e) {
+                if (e.source !== document.getElementById('peer').contentWindow) return;
+                if (e.origin === '$B' && e.data === 'first') window.stage = 'first';
+                if (e.origin === '$C' && e.data === 'second') window.stage = 'second';
+                if (e.origin === '$C' && e.data === 'pong') window.stage = 'pong';
+            });
+            </script><body><iframe id="peer" src="$B/renew-first"></iframe>"#.into(),
+        "/renew-first" => "<!doctype html><script>parent.postMessage('first','$A')</script>".into(),
+        "/renew-second" => r#"<!doctype html><script>
+            window.addEventListener('message', function(e) {
+                if (e.source === parent && e.origin === '$A' && e.data === 'ping') parent.postMessage('pong','$A');
+            });
+            parent.postMessage('second','$A');
+            </script>"#.into(),
         "/audit-first" => "ok".into(),
         "/again" => AGAIN.into(),
         "/xfo" => {
@@ -275,10 +293,10 @@ impl Drop for Browser {
 }
 
 fn run_session(script_for: impl FnOnce(&Path) -> String) -> String {
-    inspect_session(script_for, |_| {})
+    inspect_session(script_for, 12, |_| {})
 }
 
-fn inspect_session(script_for: impl FnOnce(&Path) -> String, inspect: impl FnOnce(&Path)) -> String {
+fn inspect_session(script_for: impl FnOnce(&Path) -> String, limit: usize, inspect: impl FnOnce(&Path)) -> String {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let dir = Scratch(std::env::temp_dir().join(format!("rh-isolated-frames-{}-{nonce}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
@@ -289,7 +307,7 @@ fn inspect_session(script_for: impl FnOnce(&Path) -> String, inspect: impl FnOnc
         .arg("ui-session").arg(&script).arg("--shots").arg(&dir.0)
         .env("RH_MULTIPROCESS", "1")
         .env("RH_PROCESS_MODEL", "site")
-        .env("RH_RENDERER_LIMIT", "12")
+        .env("RH_RENDERER_LIMIT", limit.to_string())
         .env("RH_DISK_CACHE", "0")
         .env_remove("RH_SANDBOX")
         .env_remove("RH_NO_CORS")
@@ -317,7 +335,7 @@ fn inspect_session(script_for: impl FnOnce(&Path) -> String, inspect: impl FnOnc
     report
 }
 
-fn loopback_session(script: &str, inspect: impl FnOnce(&Path)) -> (String, u16, Vec<Request>) {
+fn loopback_session(script: &str, limit: usize, inspect: impl FnOnce(&Path)) -> (String, u16, Vec<Request>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -341,14 +359,14 @@ fn loopback_session(script: &str, inspect: impl FnOnce(&Path)) -> (String, u16, 
                 }
             }
         });
-        inspect_session(|_| sites(script, port), inspect)
+        inspect_session(|_| sites(script, port), limit, inspect)
     });
     (report, port, requests.into_inner().unwrap())
 }
 
 #[test]
 fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
-    let (report, port, requests) = loopback_session(SCRIPT, |_| {});
+    let (report, port, requests) = loopback_session(SCRIPT, 12, |_| {});
     let frames = report.lines().filter(|l| l.starts_with("  isolated-frame ")).collect::<Vec<_>>();
     assert_eq!(frames.len(), 4, "{report}");
     for (line, site) in frames.iter().zip(["localhost", "localhost", "localhost", "127.0.0.1"]) {
@@ -382,6 +400,41 @@ fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
     assert_eq!(one("/verify").cookies, ["network_slot=top", "script_slot=top"]);
 }
 
+
+#[test]
+fn desktop_iframe_src_replaces_the_sole_embedded_site_at_the_limit() {
+    // A uses the only top-level slot. The same iframe must move B to C
+    // with one embedded slot, even if B's forwarder has not drained yet.
+    let script = r#"open $A/renew-owner
+wait-load 20
+wait-eval window.stage first
+expect-frames 1
+eval document.getElementById('peer').src='$C/renew-second';true
+wait-eval window.stage second
+expect-frames 1
+eval document.getElementById('peer').style.width='320px';true
+eval document.getElementById('peer').contentWindow.postMessage('ping','$C');true
+wait-eval window.stage pong
+expect-frames 1
+expect-url $A/renew-owner
+expect-process-key http://127.0.0.1
+expect-tabs 1"#;
+    let (report, port, requests) = loopback_session(script, 1, |_| {});
+    let frames: Vec<_> = report.lines().filter(|l| l.starts_with("  isolated-frame ")).collect();
+    assert_eq!(frames.len(), 3, "{report}");
+    for (frame, site) in frames.iter().zip(["localhost", "next.localhost", "next.localhost"]) {
+        assert!(frame.contains(&format!(" site=http://{site} ")), "{report}");
+    }
+    let pids: Vec<_> = frames.iter().map(|line| line.split_whitespace().nth(1).unwrap()).collect();
+    // The first process may have exited and its numeric PID been recycled.
+    // Geometry alone must keep the second process and its live document.
+    assert_eq!(pids[1], pids[2], "{report}");
+    for (path, host) in [("/renew-owner", "127.0.0.1"), ("/renew-first", "localhost"), ("/renew-second", "next.localhost")] {
+        let hits: Vec<_> = requests.iter().filter(|req| req.path == path).collect();
+        assert_eq!(hits.len(), 1, "{requests:?}");
+        assert_eq!(hits[0].host, format!("{host}:{port}"));
+    }
+}
 
 // Click below the visible part of the leaf first. Keep an editor alive in
 // the owner so an accidental fallback after removing the focused subtree
@@ -425,7 +478,7 @@ expect-tabs 1"#;
 
 #[test]
 fn desktop_nested_frames_clip_and_revoke_input_with_their_surfaces() {
-    let (report, port, requests) = loopback_session(INPUT_SCRIPT, |dir| {
+    let (report, port, requests) = loopback_session(INPUT_SCRIPT, 12, |dir| {
         let nested = image::open(dir.join("nested.png")).unwrap().into_rgb8();
         let removed = image::open(dir.join("removed.png")).unwrap().into_rgb8();
         // Locate the viewport independently of the platform's browser chrome.

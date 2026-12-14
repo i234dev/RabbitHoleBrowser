@@ -12,7 +12,7 @@ use super::ipc::{embedding::{self, Embedding, Snapshot}, sites};
 use rabbithole_engine::{LocalStorage, RemoteFrame, RemoteMessage};
 use rabbithole_engine::net::{CookieJar, NetContext, Request, Url};
 use rabbithole_engine::script::{CacheStorage, IndexedDbRegistry};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const CHILD: u64 = 1 << 63;
@@ -114,12 +114,46 @@ impl Node {
     }
 }
 
+/// A src change can produce an empty snapshot while the engine advances
+/// the navigation. Keep only the browser's tab number for admission while
+/// the old forwarder drains. No handle, request or permission survives.
+struct Departure {
+    owner: Route,
+    id: u64,
+    navigation: u64,
+    tab: u64,
+}
+
+#[derive(Default)]
+struct Departures(VecDeque<Departure>);
+
+impl Departures {
+    fn record(&mut self, departure: Departure) {
+        if self.0.len() == embedding::MAX_FRAMES { self.0.pop_front(); }
+        self.0.push_back(departure);
+    }
+
+    fn forget_owner(&mut self, owner: Route) {
+        self.0.retain(|d| d.owner != owner);
+    }
+
+    fn tab_for(&mut self, owner: Route, id: u64, navigation: u64, epoch: u64) -> Option<u64> {
+        let Some(i) = self.0.iter().position(|d| d.owner == owner && d.id == id) else {
+            return Some(CHILD | epoch);
+        };
+        // The engine issues increasing navigation serials within an owner.
+        if navigation <= self.0[i].navigation { return None; }
+        self.0.remove(i).map(|d| d.tab)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tree {
     partition: u64,
     root_revision: u64,
     resources: HashMap<String, Resources>,
     nodes: Vec<Node>,
+    departures: Departures,
     input: input::Input,
     display: view::Display,
 }
@@ -180,6 +214,7 @@ impl Tree {
         self.display.invalidate();
         let mut pending = vec![route];
         while let Some(owner) = pending.pop() {
+            self.departures.forget_owner(owner);
             self.nodes.retain(|node| {
                 if node.owner != owner { return true; }
                 if let Some(child) = node.route() {
@@ -228,7 +263,17 @@ impl Tree {
             return;
         }
         let epoch = next_epoch(app);
-        let tab = self.nodes[pos].route().map_or(CHILD | epoch, |old| old.tab);
+        // A child-initiated navigation already has a live route. For a
+        // parent-initiated change, recover the same frame's admission slot.
+        // Both paths start a new epoch with a fresh browser-issued grant.
+        let tab = if let Some(old) = self.nodes[pos].route() {
+            old.tab
+        } else if let Some(tab) = self.departures.tab_for(self.nodes[pos].owner, spec.id, spec.navigation, epoch) {
+            tab
+        } else {
+            self.stop(app, idx, pos);
+            return;
+        };
         let embedding = Embedding {
             partition: self.partition,
             ancestors: spec.ancestors.clone(),
@@ -315,7 +360,10 @@ impl Tree {
             if node.owner != owner || snapshot.frames.iter().any(|f| node.matches(owner, f.id, f.navigation)) {
                 return true;
             }
-            if let Some(route) = node.route() { removed.push(route); }
+            if let Some(route) = node.route() {
+                self.departures.record(Departure { owner, id: node.spec.id, navigation: node.spec.navigation, tab: route.tab });
+                removed.push(route);
+            }
             false
         });
         for route in removed { self.detach(route); }
@@ -479,6 +527,7 @@ impl Tree {
         }
         self.display = view::Display::default();
         self.nodes.clear();
+        self.departures = Departures::default();
         self.resources.clear();
         self.partition = 0;
         // Keep the root revision. A late snapshot must not replay a POST.
@@ -552,3 +601,33 @@ impl App {
 }
 
 pub(super) fn child_id(tab: u64) -> bool { tab & CHILD != 0 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_new_navigation_of_the_same_frame_can_reclaim_a_departing_tab() {
+        let owner = Route { tab: 1, epoch: 2 };
+        let mut slots = Departures::default();
+        slots.record(Departure { owner, id: 3, navigation: 4, tab: CHILD | 5 });
+        assert_eq!(slots.tab_for(Route { epoch: 6, ..owner }, 3, 7, 8), Some(CHILD | 8));
+        assert_eq!(slots.tab_for(owner, 9, 10, 11), Some(CHILD | 11));
+        assert_eq!(slots.tab_for(owner, 3, 4, 12), None);
+        assert_eq!(slots.tab_for(owner, 3, 2, 13), None);
+        assert_eq!(slots.tab_for(owner, 3, 14, 15), Some(CHILD | 5));
+        assert_eq!(slots.tab_for(owner, 3, 16, 17), Some(CHILD | 17));
+    }
+
+    #[test]
+    fn departing_slots_are_bounded_and_forgotten_with_their_owner() {
+        let owner = Route { tab: CHILD | 1, epoch: 2 };
+        let mut slots = Departures::default();
+        for id in 1..=embedding::MAX_FRAMES as u64 + 1 {
+            slots.record(Departure { owner, id, navigation: 1, tab: CHILD | id });
+        }
+        assert_eq!(slots.tab_for(owner, 1, 2, 100), Some(CHILD | 100));
+        slots.forget_owner(owner);
+        assert_eq!(slots.tab_for(owner, 2, 3, 101), Some(CHILD | 101));
+    }
+}
