@@ -18,18 +18,18 @@ agents, and as an Android app.
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
 [Home page capture](docs/about-home.capture.json) · [Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Wikipedia capture](docs/wikipedia.capture.json)
 
-> **Security notice.** From 0.2.68 the GUI on Linux, macOS and
-> Windows x64 MSVC uses sandboxed renderer processes grouped by site by default.
-> Older Windows releases, other Windows targets, Android and launches
-> with `RH_MULTIPROCESS=0` run tabs on threads in the
-> browser process without a renderer sandbox. Cross-site iframes share the
-> parent renderer and the process limit can group different sites. Popups start
-> in the opener’s process. Site isolation is incomplete. Cross-site response
-> filtering uses a CORB-like approach with partial ORB coverage.
-> See the [process model](docs/multiprocess.md#process-model).
-> Do not use RabbitHole for banking, email, password managers or other
-> sensitive accounts. Report security issues through
-> [GitHub issues](https://github.com/i234dev/RabbitHoleBrowser/issues).
+> **Security notice.** RabbitHole is experimental. Avoid banking, email,
+> password managers and other sensitive accounts. The desktop GUI uses
+> sandboxed renderer processes by default on Linux, macOS and Windows x64
+> MSVC. Other Windows targets, Android and launches with `RH_MULTIPROCESS=0`
+> run tabs on threads in the browser process. The CLI and MCP interfaces
+> have different trust boundaries.
+>
+> The desktop browser assigns sites to processes before navigation and
+> isolates supported cross-site frames. Pages of the same site can share a
+> process. Opaque response blocking still has compatibility limits. See the
+> [process model](docs/multiprocess.md#process-model) and
+> [how to report security issues privately](SECURITY.md).
 
 ## Why this exists
 
@@ -179,10 +179,14 @@ committed records.
 
 ## Known limitations
 
-- Cross-site iframes stay in their parent renderer. Embedded sign-in and
-  widgets that depend on third-party cookies or storage may fail. Some
-  popups and navigations switch renderers only after their first commit.
-  See [multiprocess limitations](docs/multiprocess.md#process-model).
+- Cross-site frames on desktop use temporary storage scoped to the top
+  document and embedded site. Embedded sign-in can fail. The browser may
+  reject a navigation or leave a frame blank when it reaches the process,
+  nesting or surface limits. See [process limits](docs/multiprocess.md#process-model).
+- Opening a local file gives the desktop renderer access to that selection
+  alone. To include sibling scripts, images or styles, open a dedicated
+  folder containing only the intended files and follow the page link from
+  its listing. Links and special files can be refused.
 - WebGL1 and WebGL2 are experimental software implementations: no
   multisampling (`antialias` is always false), no compressed textures, no
   WebGPU, and Three.js compatibility is not established. See

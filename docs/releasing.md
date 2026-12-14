@@ -104,6 +104,20 @@ library documentation tests. Existing ignored tests remain ignored. The
 production release build and smoke test continue to validate the delivered
 browser's profile. Example linking is not replaced by `cargo check`.
 
+CI sets both `RABBITHOLE_JIT` and `RH_WASM_JIT` for the two test runs.
+The desktop release checks also start the actual browser and its children
+on two loopback sites. They exercise cross-site frames, input, redirects,
+opaque responses, local selections and the headless benchmark. Run them
+from the workspace root with the renderer sandbox enabled.
+
+```sh
+cargo test --release --locked -p rabbithole --test isolated_frames -- --test-threads=1
+```
+
+On Windows the local-file tests create a temporary NTFS directory junction.
+They require a volume supporting junctions. The separate symbolic link check
+can be skipped when the account lacks the privilege to create symlinks.
+
 Build Windows x64 MSVC from the workspace root so Cargo reads the
 `.cargo/config.toml` selection of `rust-lld.exe`. The renderer starts with
 Win32k disabled and the browser resolves GUI imports on demand. Check both

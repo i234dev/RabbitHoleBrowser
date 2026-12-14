@@ -14,7 +14,7 @@ the README.
 | 1. Engines and web compatibility | Mostly done |
 | 2. Usability | In progress for 0.2.65 |
 | 3. GPU compositing | Design written, milestone 1 in progress |
-| 4. Multiprocess and sandboxing | Renderer processes on by default on Linux and macOS |
+| 4. Multiprocess and sandboxing | Renderer processes on by default on Linux, macOS and Windows x64 MSVC |
 | 5. Optimizing JIT and JIT hardening | Not started |
 | 6. Embeddable engine | Not started |
 
@@ -194,17 +194,18 @@ The OS sandbox uses seccomp-bpf with Landlock where available on Linux
 x86-64 and AArch64, Seatbelt on macOS and a restricted AppContainer with
 Win32k lockdown and a single-process job on Windows. The browser brokers network,
 cookies, storage and files and handles audio output. `RH_MULTIPROCESS=0`
-selects thread mode. Other Windows targets and Android default to threads. Out-of-process
-iframes and earlier routing for some cross-site popups and navigations remain
-open. See [multiprocess.md](multiprocess.md).
+selects thread mode. Other Windows targets and Android default to threads.
 
-Outline:
+The desktop browser assigns a site before a popup loads a web document.
+Cross-site redirects can change processes before the next request. Reaching
+the process limit can block a navigation. A cross-site frame has its own
+browser-managed route and a storage partition scoped to its top document
+and site. The browser composites its pixels and routes input and messages.
+See the [process model](multiprocess.md#process-model).
 
-- Split the browser process (UI, network, storage) from renderer processes.
-- Carry the existing content-thread messages over IPC.
-- Site isolation.
-- OS sandboxes on each platform.
-- A JIT memory policy per process.
+Further work includes broader frame and embedded sign-in compatibility,
+more coverage for opaque responses, and isolation on additional platforms.
+Use the [security reporting policy](../SECURITY.md) for suspected failures.
 
 **Exit criteria:** site-isolated renderer processes with an OS sandbox on each
 desktop platform and Android.
@@ -237,8 +238,11 @@ for any future change of default):
    Speedometer shows a repeatable improvement. Windows additionally needs
    execution tests on a real Windows machine; a cross-build alone is insufficient.
 
-After the security work (phase 4): an optimizing tier and hardening such as
-constant blinding, a W^X audit and fuzzing.
+The baseline checks now cover executable memory budgets and Windows page
+permissions. JavaScript and x86-64 WebAssembly load numeric literals from
+data memory. Changing a literal must preserve the tested native instruction
+sequence. Randomized constant blinding, wider coverage-guided fuzzing and
+an independent audit remain open.
 
 **Exit criteria:** measured Speedometer speedups over the baseline JIT, plus
 hardening.
