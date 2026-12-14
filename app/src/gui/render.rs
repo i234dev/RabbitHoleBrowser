@@ -184,6 +184,13 @@ impl App {
             self.canvas.push_clip(area);
             draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 17.0 * s, message.title(), title, pal().text);
             draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 14.0 * s, message.hint(), hint, pal().text_muted);
+            #[cfg(target_os = "android")]
+            if let Some(r) = self.isolation_retry_button() {
+                let p = pal();
+                self.canvas.fill_rounded_rect(r, 6.0 * s, p.field_bg);
+                self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 6.0 * s);
+                draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 15.0 * s, "Retry", r, p.accent);
+            }
             self.canvas.pop_clip();
         }
         self.draw_hang_bar();

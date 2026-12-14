@@ -903,6 +903,25 @@ expect-eval document.title B"), 0);
         assert_eq!(s.stats.crashes, 0);
     }
 
+    #[test]
+    fn full_site_pool_discards_the_least_recently_used_background_tab() {
+        let _host = TestHost::new(ProcessModel::Site, 1);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        s.app.evict_on_full = true;
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\nexpect-process-key http://127.0.0.1\n\
+newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost\nexpect-eval document.title B")), 0);
+        // The visible navigation went ahead; the background tab kept its page address.
+        assert!(s.app.tabs[0].discarded && s.app.tabs[0].content.is_none());
+        assert!(s.app.tabs[1].isolation_notice.is_none());
+        assert_eq!(s.app.tabs[0].display_url(), format!("http://127.0.0.1:{p}/a"));
+        // Showing it again reloads it and sends the other one away.
+        assert_eq!(s.run_script("tab 0\nwait-load 20\nexpect-process-key http://127.0.0.1\nexpect-eval document.title A"), 0);
+        assert!(s.app.tabs[1].discarded && s.app.tabs[0].isolation_notice.is_none());
+        assert_eq!(s.stats.crashes, 0);
+    }
+
     /// The real `App` with renderer processes (sandboxed unless the
     /// environment says otherwise) driven through navigation, swaps, a form
     /// redirect and popups.

@@ -1,7 +1,51 @@
 //! Admission and recovery for site-bound top-level documents. A denied
 //! navigation must not reach the old worker, even during a redirect.
 
+use std::time::Duration;
+
 use super::{sites, App, ContentHandle, Request, ToContent, Url};
+
+/// How long a freed renderer may take to leave the pool before the next
+/// victim is tried.
+const EVICTION_WAIT: Duration = Duration::from_millis(1000);
+
+/// What eviction needs to know about one tab: the site key of its renderer
+/// (None: no renderer or not eligible) and when it was last in use.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Candidate<'a> {
+    pub key: Option<&'a str>,
+    pub stamp: u64,
+}
+
+/// Tabs on one web key share a renderer process; every other key (opaque,
+/// file, none) gives a tab a process of its own.
+fn shared_key(key: Option<&str>) -> Option<&str> {
+    key.filter(|k| !sites::is_opaque(k) && *k != sites::FILE)
+}
+
+/// The tabs to discard together to free one process: the least recently used
+/// unit. `cands[i]` is None for a tab that owns no renderer (or must not be
+/// tried). Tabs in `protected` and every tab on a key they use are kept.
+pub(super) fn eviction_unit(cands: &[Option<Candidate<'_>>], protected: &[usize]) -> Vec<usize> {
+    let guarded: Vec<&str> = protected.iter().filter_map(|i| cands.get(*i)?.as_ref()?.key).filter_map(|k| shared_key(Some(k))).collect();
+    // (shared key, members, newest use of any member)
+    let mut units: Vec<(Option<&str>, Vec<usize>, u64)> = Vec::new();
+    for (i, cand) in cands.iter().enumerate() {
+        let Some(cand) = cand.as_ref().filter(|_| !protected.contains(&i)) else { continue };
+        let key = shared_key(cand.key);
+        if key.is_some_and(|k| guarded.contains(&k)) {
+            continue;
+        }
+        match units.iter_mut().find(|u| key.is_some() && u.0 == key) {
+            Some(unit) => {
+                unit.1.push(i);
+                unit.2 = unit.2.max(cand.stamp);
+            }
+            None => units.push((key, vec![i], cand.stamp)),
+        }
+    }
+    units.into_iter().min_by_key(|u| u.2).map(|u| u.1).unwrap_or_default()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Notice {
@@ -27,7 +71,7 @@ impl Notice {
 
     pub(super) fn hint(self) -> &'static str {
         match self {
-            Self::Full => "Close a site, then try again.",
+            Self::Full => if cfg!(target_os = "android") { "Close a tab from another site, then tap Retry." } else { "Close a site, then try again." },
             Self::Redirects => "Check the address and try again.",
             Self::WrongSite => "Go back or enter a new address.",
             #[cfg(target_os = "android")]
@@ -59,13 +103,49 @@ impl App {
             return true;
         }
         let tab_id = tab.id;
-        if !sites::can_start(tab_id, self.next_epoch, Some(&key)) {
+        // A background tab that already shows a document never evicts.
+        let may_evict = idx == self.active || (tab.document == 0 && tab.frame.is_none());
+        if !sites::can_start(tab_id, self.next_epoch, Some(&key)) && !(may_evict && self.make_room(tab_id, &key)) {
             return false;
         }
         let view = self.view_for(idx);
         let Some(handle) = self.spawn_context_content(tab_id, view, None, Some(key)) else { return false };
         self.replace_renderer(idx, Some((handle, view)));
         true
+    }
+
+    /// Admission of `key` for `tab_id` failed on a full pool: discard the least
+    /// recently used background tabs (their URL and scroll stay, they reload
+    /// when shown) until it can start. Only when `evict_on_full` is set.
+    pub(super) fn make_room(&mut self, tab_id: u64, key: &str) -> bool {
+        if !self.evict_on_full {
+            return false;
+        }
+        let mut tried: Vec<u64> = Vec::new();
+        loop {
+            let requester = self.tab_index(tab_id);
+            let cands: Vec<Option<Candidate<'_>>> = self.tabs.iter().enumerate().map(|(i, t)| {
+                let content = t.content.as_ref().filter(|_| !t.discarded);
+                let protected = i == self.active || Some(i) == requester;
+                content.filter(|_| protected || !tried.contains(&t.id)).map(|c| Candidate { key: c.site(), stamp: t.last_used })
+            }).collect();
+            let protected: Vec<usize> = std::iter::once(self.active).chain(requester).collect();
+            let unit = eviction_unit(&cands, &protected);
+            if unit.is_empty() {
+                return false;
+            }
+            for idx in unit {
+                let id = self.tabs[idx].id;
+                tried.push(id);
+                #[cfg(target_os = "android")]
+                log::info!("isolation evicted tab={id} for={tab_id}");
+                super::crash::event(format_args!("isolation evicted tab {id} for {tab_id}"));
+                self.discard_tab(idx);
+            }
+            if sites::wait_admission(tab_id, self.next_epoch, Some(key), EVICTION_WAIT) {
+                return true;
+            }
+        }
     }
 
     /// The browser draws this message itself. No web process, including
@@ -77,7 +157,10 @@ impl App {
         tab.handoffs = 0;
         tab.redirect_swapped = false;
         tab.isolation_notice = Some(notice);
-        tab.title = notice.title().to_owned();
+        // On Android the tab keeps its own title: the notice is not a page.
+        if !cfg!(target_os = "android") {
+            tab.title = notice.title().to_owned();
+        }
         tab.retry_push = retry.is_some() && push;
         tab.current_url = retry.or_else(|| tab.current_url.take());
         // The Android notice keeps an address for Reload, even before a commit.
@@ -178,5 +261,64 @@ impl App {
         tab.loading = Some(url.clone());
         tab.send(ToContent::Navigate { request: Request::get(url.clone()), push_history });
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "https://a.test";
+    const B: &str = "https://b.test";
+    const C: &str = "https://c.test";
+
+    fn cand(key: &str, stamp: u64) -> Option<Candidate<'_>> {
+        Some(Candidate { key: Some(key), stamp })
+    }
+
+    #[test]
+    fn eviction_takes_the_least_recently_used_tab() {
+        let tabs = [cand(A, 5), cand(B, 2), cand(C, 9), cand("https://d.test", 7)];
+        assert_eq!(eviction_unit(&tabs, &[2]), vec![1]);
+    }
+
+    #[test]
+    fn eviction_skips_the_active_tab_and_the_requester() {
+        let tabs = [cand(A, 1), cand(B, 2), cand(C, 3)];
+        assert_eq!(eviction_unit(&tabs, &[0, 1]), vec![2]);
+        assert!(eviction_unit(&tabs[..2], &[0, 1]).is_empty());
+    }
+
+    #[test]
+    fn eviction_groups_tabs_sharing_a_process_by_their_newest_use() {
+        // A is shared by tabs 0 and 2: the unit is as recent as its newest tab.
+        let tabs = [cand(A, 1), cand(B, 4), cand(A, 6), cand(C, 5)];
+        assert_eq!(eviction_unit(&tabs, &[3]), vec![1]);
+        let tabs = [cand(A, 1), cand(B, 4), cand(A, 2), cand(C, 5)];
+        assert_eq!(eviction_unit(&tabs, &[3]), vec![0, 2]);
+    }
+
+    #[test]
+    fn eviction_keeps_every_key_the_active_tab_also_uses() {
+        // Freeing tab 1 would free nothing: the active tab shares its process.
+        let tabs = [cand(A, 9), cand(A, 1), cand(B, 3)];
+        assert_eq!(eviction_unit(&tabs, &[0]), vec![2]);
+    }
+
+    #[test]
+    fn eviction_gives_opaque_file_and_keyless_tabs_their_own_unit() {
+        let key = |k| Some(Candidate { key: k, stamp: 0 });
+        let mut tabs = [key(Some(sites::FILE)), key(Some(sites::FILE)), key(None), key(Some("opaque:1")), key(Some("opaque:1"))];
+        for (i, t) in tabs.iter_mut().enumerate() {
+            t.as_mut().unwrap().stamp = i as u64 + 1;
+        }
+        assert_eq!(eviction_unit(&tabs, &[]), vec![0]);
+        assert_eq!(eviction_unit(&tabs[3..], &[]), vec![0]);
+    }
+
+    #[test]
+    fn eviction_finds_nothing_without_a_candidate() {
+        assert!(eviction_unit(&[], &[0]).is_empty());
+        assert!(eviction_unit(&[None, cand(A, 1), None], &[1]).is_empty());
     }
 }

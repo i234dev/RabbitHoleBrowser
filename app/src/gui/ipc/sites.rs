@@ -38,6 +38,21 @@ pub fn can_start(tab: u64, epoch: u64, key: Option<&str>) -> bool {
     { let _ = (tab, epoch, key); true }
 }
 
+/// Poll `can_start` until it holds or `timeout` passes. A renderer that lost
+/// its last tab leaves the pool asynchronously, in the host's forwarder thread.
+pub fn wait_admission(tab: u64, epoch: u64, key: Option<&str>, timeout: std::time::Duration) -> bool {
+    let end = std::time::Instant::now() + timeout;
+    loop {
+        if can_start(tab, epoch, key) {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Each cross-process handoff starts a new fetch. Bound the total number
 /// of handoffs too, including a chain that alternates between two sites.
 pub fn handoffs(previous: u8, redirected: bool) -> Option<u8> {

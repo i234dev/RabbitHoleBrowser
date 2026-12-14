@@ -38,6 +38,12 @@ pub struct FindState {
     pub current: usize,
 }
 
+/// A monotonic recency stamp: tab eviction on a full renderer pool takes the lowest.
+pub(super) fn next_use_stamp() -> u64 {
+    static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Tab {
     pub id: u64,
     /// Pinned tabs sit first in the strip, icon-only, and survive "close
@@ -70,6 +76,8 @@ pub struct Tab {
     pub retry_push: bool,
     /// A native notice has no content process or interactive page beneath it.
     pub(super) isolation_notice: Option<super::site_navigation::Notice>,
+    /// When the tab last became or stopped being the active one (`next_use_stamp`).
+    pub(super) last_used: u64,
     /// Latest painted frame.
     pub frame: Option<Frame>,
     pub title: String,
@@ -137,6 +145,7 @@ impl Tab {
             initial_get: None,
             retry_push: false,
             isolation_notice: None,
+            last_used: next_use_stamp(),
             frame: None,
             title: String::from("New tab"),
             current_url: None,

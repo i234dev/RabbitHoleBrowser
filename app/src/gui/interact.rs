@@ -539,6 +539,16 @@ impl App {
             }
         }
 
+        #[cfg(target_os = "android")]
+        if self.isolation_retry_button().is_some_and(|r| r.contains(x, y)) {
+            if button == MouseButton::Left {
+                self.blur_url_field();
+                self.reload_tab(self.active);
+                self.request_redraw();
+            }
+            return;
+        }
+
         if self.press_page_scrollbar(button, x, y) { return; }
 
         // Page.

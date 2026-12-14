@@ -2785,6 +2785,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_full_pool_admits_another_site_once_a_background_renderer_has_left() {
+        let t = TestHost::new(ProcessModel::Site, 2);
+        let (_a, _ra) = t.spawn(1, 1, Some(A));
+        let (b, _rb) = t.spawn(2, 1, Some(B));
+        assert_eq!(t.count(), 2);
+        assert!(!can_start_site(3, 1, Some(C)));
+        assert!(!sites::wait_admission(3, 1, Some(C), std::time::Duration::from_millis(30)));
+        // Discarding the background tab drops its handle.
+        drop(b);
+        assert!(sites::wait_admission(3, 1, Some(C), std::time::Duration::from_secs(5)));
+        let (c, rc) = t.spawn(3, 1, Some(C));
+        load(&c, "<!doctype html><body>c</body>");
+        assert!(has_frame(&rc));
+        assert_eq!(t.count(), 2);
+    }
+
+    #[test]
     fn a_crash_of_a_shared_process_reaches_every_tab_in_it() {
         let t = TestHost::new(ProcessModel::Site, 12);
         let (h1, rx1) = t.spawn(1, 1, Some(A));

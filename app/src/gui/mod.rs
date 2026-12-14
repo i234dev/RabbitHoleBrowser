@@ -386,6 +386,9 @@ pub struct App {
     pub(crate) stats: UiStats,
     /// Show the frame-time overlay (Ctrl+Shift+U).
     pub(crate) show_stats: bool,
+    /// A full site-process pool discards the least recently used background
+    /// tab instead of refusing the visible navigation (Android's fixed pool).
+    pub(crate) evict_on_full: bool,
 }
 
 impl App {
@@ -517,6 +520,7 @@ impl App {
             autocookies,
             stats: UiStats::new(std::env::var_os("RH_UI_STATS").is_some()),
             show_stats: false,
+            evict_on_full: cfg!(target_os = "android"),
         };
         app.apply_engine_settings();
         app.apply_theme();
@@ -815,7 +819,7 @@ impl App {
 
     /// Start a content thread for a tab.
     fn spawn_content(&mut self, tab_id: u64, view: ViewSize) -> ContentHandle {
-        let site = self.site_for_new_tab(tab_id, None, None);
+        let site = self.site_for_new_tab(tab_id, None, None, true);
         self.spawn_context_content(tab_id, view, None, site).expect("normal context reservation")
     }
 
@@ -823,7 +827,8 @@ impl App {
     /// None otherwise). `hint`: the page the tab is about to show, none means
     /// a page of the browser's own. A popup starts with the site inherited
     /// at reservation, even if its opener has since moved to another site.
-    fn site_for_new_tab(&self, tab_id: u64, reserved: Option<u64>, hint: Option<&Url>) -> Option<String> {
+    /// `evict`: a full pool may discard a background tab to make room.
+    fn site_for_new_tab(&mut self, tab_id: u64, reserved: Option<u64>, hint: Option<&Url>, evict: bool) -> Option<String> {
         if !sites::active() {
             return None;
         }
@@ -839,7 +844,14 @@ impl App {
         // A tab which cannot yet be admitted starts with the browser's
         // internal binding. The navigation is checked before any send.
         let key = hint.map(sites::key_for_url).unwrap_or_else(|| sites::INTERNAL.to_string());
-        Some(if sites::can_start(tab_id, self.next_epoch, Some(&key)) { key } else { sites::INTERNAL.to_string() })
+        if sites::can_start(tab_id, self.next_epoch, Some(&key)) || (evict && self.make_room(tab_id, &key)) {
+            return Some(key);
+        }
+        // Make room for the internal binding too before refusing it.
+        if evict && key != sites::INTERNAL {
+            let _ = self.make_room(tab_id, sites::INTERNAL);
+        }
+        Some(sites::INTERNAL.to_string())
     }
 
     /// `site`: the process key (`site_for_new_tab`, or the one a swap needs).
@@ -961,7 +973,7 @@ impl App {
         let insert_at = insert_at.min(self.tabs.len());
         // Background tabs load for the active tab's view size.
         let view = self.view_for(self.active.min(self.tabs.len().saturating_sub(1)));
-        let site = self.site_for_new_tab(id, context, hint);
+        let site = self.site_for_new_tab(id, context, hint, true);
         tab.content = Some(self.spawn_context_content(id, view, context, site)?);
         tab.view = Some(view);
         self.tabs.insert(insert_at, tab);
@@ -1017,12 +1029,14 @@ impl App {
         }
         self.scrollbar_drag = None;
         if idx != self.active {
-            if let Some(old) = self.tabs.get(self.active) {
+            if let Some(old) = self.tabs.get_mut(self.active) {
                 old.send(ToContent::SetActive(false));
+                old.last_used = tab::next_use_stamp();
             }
             self.scroll_anim = None;
         }
         self.active = idx;
+        self.tabs[idx].last_used = tab::next_use_stamp();
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
         self.note_tab_urls();
@@ -1328,7 +1342,7 @@ impl App {
         // A tab stopped by a native isolation notice retries its own address.
         #[cfg(target_os = "android")]
         let hint = if tab.isolation_notice.is_some() { tab.current_url.clone() } else { hint };
-        let site = self.site_for_new_tab(id, None, hint.as_ref());
+        let site = self.site_for_new_tab(id, None, hint.as_ref(), idx == self.active);
         let Some(handle) = self.spawn_context_content(id, view, None, site) else { return };
         let tab = &mut self.tabs[idx];
         tab.discarded = false;
@@ -2901,6 +2915,17 @@ impl App {
             let ok = self.clipboard_write(&text);
             self.set_status(if ok { "Report copied" } else { "Clipboard unavailable" }.to_string());
         }
+    }
+
+    /// The Retry button under a native isolation notice (Android).
+    #[cfg(target_os = "android")]
+    pub(crate) fn isolation_retry_button(&self) -> Option<Rect> {
+        self.tab()?.isolation_notice?;
+        let area = self.chrome().page_area();
+        let s = self.ui_scale();
+        let (w, h) = (130.0 * s, 44.0 * s);
+        // Two text lines of 26 px sit above the middle of the page.
+        Some(Rect::new(area.x + (area.w - w) * 0.5, area.y + area.h * 0.5 + 26.0 * s + 12.0 * s, w, h))
     }
 
     /// Geometry of the "closed unexpectedly" bar: (bar, copy, dismiss).
