@@ -45,6 +45,8 @@ pub struct Tab {
     pub pinned: bool,
     /// The tab's content thread (None only in unit tests).
     pub content: Option<ContentHandle>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(super) embeds: super::embedded::Tree,
     /// No content thread on purpose (restored in the background or
     /// dropped to free memory): it starts and loads the current history
     /// entry when the tab is activated.
@@ -124,6 +126,8 @@ impl Tab {
             id,
             pinned: false,
             content: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            embeds: Default::default(),
             discarded: false,
             restore_scroll: None,
             generated_docs: 0,
@@ -164,6 +168,8 @@ impl Tab {
 
     /// Send a message to the content thread.
     pub fn send(&self, msg: ToContent) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if self.embeds.route(&msg, self.scroll, self.content.as_ref()) { return; }
         if let Some(c) = &self.content {
             c.send(msg);
         }
@@ -275,6 +281,8 @@ impl Tab {
 
     /// Clear per-page UI state when a new document replaces the old one.
     pub fn reset_page_state(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        { self.embeds = Default::default(); }
         self.find.count = 0;
         self.find.current = 0;
         self.scroll = (0.0, 0.0);

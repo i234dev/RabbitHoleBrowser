@@ -1,0 +1,476 @@
+//! Input follows the browser's last composition. A missing, hidden or
+//! replaced target cannot redirect a pending release or text to its owner.
+
+use super::view::Placement;
+use super::{App, ContentHandle, Document, PageState, Route, ToContent, Tree};
+use crate::gui::content::KeyInput;
+use rabbithole_engine::Modifiers;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
+
+type Point = (f32, f32);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Target {
+    #[default]
+    Root,
+    Child(Route),
+    Blocked,
+}
+
+#[derive(Clone, Copy)]
+struct Wheel {
+    route: Route,
+    remaining: Point,
+    at: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct Input {
+    root: Cell<PageState>,
+    focus: Cell<Target>,
+    point: Cell<Point>,
+    hover: Cell<Option<Target>>,
+    press: Cell<Option<(Target, u8)>>,
+    keys: RefCell<Vec<String>>,
+    wheel: Cell<Option<Wheel>>,
+    root_scroll: Cell<Option<Point>>,
+}
+
+impl Input {
+    fn focus(&self, target: Target) {
+        if self.focus.replace(target) != target {
+            self.keys.borrow_mut().clear();
+        }
+    }
+
+    pub(super) fn revoke(&self, route: Route) {
+        let target = Target::Child(route);
+        if self.focus.get() == target { self.focus(Target::Blocked); }
+        if self.hover.get() == Some(target) { self.hover.set(None); }
+        if let Some((owner, button)) = self.press.get() {
+            if owner == target { self.press.set(Some((Target::Blocked, button))); }
+        }
+        if self.wheel.get().is_some_and(|w| w.route == route) { self.wheel.set(None); }
+    }
+
+    // Repeats and releases belong to the same focus as the original press.
+    fn key(&self, key: &KeyInput) -> bool {
+        if self.focus.get() == Target::Blocked { return false; }
+        let mut keys = self.keys.borrow_mut();
+        let held = keys.iter().position(|code| *code == key.code);
+        if !key.pressed {
+            let Some(pos) = held else { return false };
+            keys.swap_remove(pos);
+        } else if key.repeat {
+            return held.is_some();
+        } else if held.is_none() {
+            if keys.len() >= 64 { return false; }
+            keys.push(key.code.clone());
+        }
+        true
+    }
+
+    // Only a recent physical wheel gesture can authorize a child to
+    // request viewport scrolling. Never let a renderer invent momentum.
+    fn allowance(&self, route: Route, dx: f32, dy: f32) {
+        let (x, y) = self.balance(route);
+        self.wheel.set(Some(Wheel {
+            route,
+            remaining: ((x + dx).clamp(-4096.0, 4096.0), (y + dy).clamp(-4096.0, 4096.0)),
+            at: Instant::now(),
+        }));
+    }
+
+    fn balance(&self, route: Route) -> Point {
+        self.wheel.get().filter(|w| w.route == route && w.at.elapsed() < Duration::from_secs(1))
+            .map_or((0.0, 0.0), |w| w.remaining)
+    }
+
+    fn consume(&self, route: Route, dx: f32, dy: f32) -> Point {
+        if !dx.is_finite() || !dy.is_finite() { return (0.0, 0.0); }
+        let (x, y) = self.balance(route);
+        let dx = dx.clamp(x.min(0.0), x.max(0.0));
+        let dy = dy.clamp(y.min(0.0), y.max(0.0));
+        if dx != 0.0 || dy != 0.0 {
+            self.wheel.set(self.wheel.get().map(|w| Wheel { remaining: (x - dx, y - dy), ..w }));
+        }
+        (dx, dy)
+    }
+}
+
+impl Document {
+    fn bounds(&self) -> Point {
+        let Some(f) = self.frame.as_ref() else { return (0.0, 0.0) };
+        ((f.content.0 - self.view.viewport.width).max(0.0), (f.content.1 - self.view.viewport.height).max(0.0))
+    }
+
+    pub(super) fn scroll_to(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() { return; }
+        let (mx, my) = self.bounds();
+        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        self.scroll = (x, y);
+        self.handle.send(ToContent::Scroll { x, y });
+    }
+
+    fn ready(&self, layer: Placement) -> bool {
+        // Desktop reuses a shifted raster. Compare with the scroll used to
+        // compose that raster, which may differ from its original paint.
+        layer.interactive && self.url.is_some() && self.scroll == layer.scroll
+            && self.frame.as_ref().is_some_and(|f| (f.scale - self.view.scale).abs() < 0.001)
+    }
+}
+
+impl Tree {
+    fn document(&self, route: Route) -> Option<&Document> {
+        self.nodes[self.position(route)?].document.as_ref()
+    }
+
+    fn target(&self, (x, y): Point, scroll: Point) -> Target {
+        if !x.is_finite() || !y.is_finite() { return Target::Blocked; }
+        if self.nodes.is_empty() { return Target::Root; }
+        if !self.display.current(scroll) { return Target::Blocked; }
+        let Some(hit) = self.display.hit(x, y, scroll) else { return Target::Root };
+        if !self.ready(hit.route) { return Target::Blocked; }
+        Target::Child(hit.route)
+    }
+
+    // A scroll in an enclosing frame can also move the child between
+    // the last paint and this event. Check every hop before dispatch.
+    fn ready(&self, mut route: Route) -> bool {
+        for _ in 0..self.nodes.len() {
+            let Some(pos) = self.position(route) else { return false };
+            let Some(layer) = self.display.layer(route) else { return false };
+            let node = &self.nodes[pos];
+            if !node.document.as_ref().is_some_and(|doc| doc.ready(layer)) { return false; }
+            if node.owner.tab & super::CHILD == 0 { return true; }
+            route = node.owner;
+        }
+        false
+    }
+
+    fn at(&self, route: Route, x: f32, y: f32) -> Option<(&Document, f32, f32)> {
+        let hit = self.display.layer(route)?;
+        let doc = self.document(route)?;
+        if !doc.ready(hit) { return None; }
+        let (x, y) = self.display.point(hit, x, y);
+        Some((doc, x, y))
+    }
+
+    pub(in crate::gui) fn root_state(&self, mut state: PageState) -> PageState {
+        self.input.root.set(state);
+        self.update_focus(&mut state);
+        state
+    }
+
+    pub(in crate::gui) fn update_focus(&self, state: &mut PageState) {
+        let parent = self.input.root.get();
+        state.editing = parent.editing;
+        state.focused = parent.focused;
+        state.key_listeners = parent.key_listeners;
+        state.inner_scroll_target = parent.inner_scroll_target;
+        if self.input.focus.get() == Target::Root { return; }
+        let child = match self.input.focus.get() {
+            Target::Child(route) => {
+                let child = self.document(route).filter(|_| self.display.interactive(route) != Some(false));
+                if child.is_none() { self.input.revoke(route); }
+                child
+            }
+            _ => None,
+        };
+        state.editing = child.is_some_and(|d| d.state.editing);
+        state.focused = child.is_some();
+        state.key_listeners = child.is_some();
+        state.inner_scroll_target = child.is_some();
+    }
+
+    pub(in crate::gui) fn captures_keyboard(&self) -> bool {
+        self.input.focus.get() != Target::Root
+    }
+
+    pub(in crate::gui) fn captures_wheel(&self, css: Point, scroll: Point) -> bool {
+        let target = self.target(css, scroll);
+        if !matches!(target, Target::Child(_)) { self.input.wheel.set(None); }
+        target != Target::Root
+    }
+
+    fn hover(&self, next: Option<Target>, root: Option<&ContentHandle>, mods: Modifiers) {
+        let previous = self.input.hover.replace(next);
+        if previous == next { return; }
+        let handle = match previous {
+            Some(Target::Root) => root,
+            Some(Target::Child(route)) => self.document(route).map(|d| &d.handle),
+            _ => None,
+        };
+        if let Some(handle) = handle { handle.send(ToContent::PointerLeave { mods }); }
+    }
+
+    pub(in crate::gui) fn cancel_input(&self) {
+        self.hover(None, None, Modifiers::default());
+        if let Some((Target::Child(route), button)) = self.input.press.take() {
+            if let Some(doc) = self.document(route) {
+                doc.handle.send(ToContent::PointerUp { x: 0.0, y: 0.0, button, mods: Modifiers::default(), inside: false });
+            }
+        }
+        self.input.wheel.set(None);
+        self.input.keys.borrow_mut().clear();
+        if self.captures_keyboard() { self.input.focus(Target::Blocked); }
+    }
+
+    fn focused(&self, route: Route, scroll: Point) -> Option<&Document> {
+        if !self.ready(route) || !self.display.current(scroll) { return None; }
+        self.display.exposed(route, self.input.point.get())?;
+        self.document(route)
+    }
+
+    /// True consumes the event, including stale input. Only lifecycle
+    /// notifications are broadcast. Tab actions stay with the root.
+    pub(in crate::gui) fn route(&self, msg: &ToContent, scroll: Point, root: Option<&ContentHandle>) -> bool {
+        match msg {
+            ToContent::SetActive(_) | ToContent::Settings(_) | ToContent::TrimMemory
+            | ToContent::Settle | ToContent::MemReport(_) => {
+                if matches!(msg, ToContent::SetActive(false)) { self.cancel_input(); }
+                for node in &self.nodes {
+                    let Some(doc) = node.document.as_ref() else { continue };
+                    if let ToContent::SetActive(active) = msg {
+                        doc.handle.send(ToContent::SetActive(*active && !node.spec.clip.is_empty()));
+                    } else {
+                        doc.handle.send(msg.clone());
+                    }
+                }
+            }
+            &ToContent::PointerLeave { mods } => {
+                self.hover(None, root, mods);
+                return true;
+            }
+            &ToContent::PointerDown { x, y, button, mods, click_count } => {
+                let target = self.target((x, y), scroll);
+                self.input.wheel.set(None);
+                self.hover(Some(target), root, mods);
+                let click_count = if self.input.focus.get() == target { click_count } else { 1 };
+                self.input.focus(target);
+                self.input.press.set(Some((target, button)));
+                if let Target::Child(route) = target {
+                    if let Some(layer) = self.display.layer(route) {
+                        self.input.point.set(self.display.document_point(layer, x, y));
+                    }
+                    if let Some((doc, x, y)) = self.at(route, x, y) {
+                        doc.handle.send(ToContent::PointerDown { x, y, button, mods, click_count });
+                    }
+                }
+                return target != Target::Root;
+            }
+            &ToContent::PointerUp { x, y, button, mods, inside } => {
+                let Some((owner, pressed)) = self.input.press.take() else { return true };
+                if pressed != button { return true; }
+                let over_owner = inside && self.target((x, y), scroll) == owner;
+                let cancel = ToContent::PointerUp { x: 0.0, y: 0.0, button, mods: Modifiers::default(), inside: false };
+                match owner {
+                    Target::Root if over_owner => return false,
+                    Target::Root => if let Some(h) = root { h.send(cancel); },
+                    Target::Child(route) if over_owner => {
+                        if let Some((doc, x, y)) = self.at(route, x, y) {
+                            doc.handle.send(ToContent::PointerUp { x, y, button, mods, inside: true });
+                        }
+                    }
+                    Target::Child(route) => if let Some(doc) = self.document(route) { doc.handle.send(cancel); },
+                    Target::Blocked => {}
+                }
+                return true;
+            }
+            &ToContent::PointerMove { x, y, mods } => {
+                let target = self.target((x, y), scroll);
+                if self.input.press.get().is_some_and(|(owner, _)| owner != target) {
+                    self.hover(None, root, mods);
+                    return true;
+                }
+                self.hover(Some(target), root, mods);
+                if let Target::Child(route) = target {
+                    if let Some((doc, x, y)) = self.at(route, x, y) {
+                        doc.handle.send(ToContent::PointerMove { x, y, mods });
+                    }
+                }
+                return target != Target::Root;
+            }
+            &ToContent::Wheel { x, y, dx, dy, mods, scrolled } => {
+                let target = self.target((x, y), scroll);
+                if !dx.is_finite() || !dy.is_finite() { return true; }
+                if let Target::Child(route) = target {
+                    if let Some((doc, x, y)) = self.at(route, x, y) {
+                        if !scrolled { self.input.allowance(route, dx, dy); }
+                        doc.handle.send(ToContent::Wheel { x, y, dx, dy, mods, scrolled });
+                    }
+                } else {
+                    self.input.wheel.set(None);
+                }
+                return target != Target::Root;
+            }
+            ToContent::Key(_) | ToContent::Text(_) => {
+                let target = self.input.focus.get();
+                let child = match target {
+                    Target::Root => None,
+                    Target::Blocked => return true,
+                    Target::Child(route) => {
+                        let Some(doc) = self.focused(route, scroll) else {
+                            self.input.keys.borrow_mut().clear();
+                            return true;
+                        };
+                        Some(doc)
+                    }
+                };
+                if let ToContent::Key(key) = msg {
+                    if !self.input.key(key) { return true; }
+                }
+                if let Some(doc) = child {
+                    if let Some(input) = child_input(msg) { doc.handle.send(input); }
+                    return true;
+                }
+            }
+            ToContent::CopySelection if self.captures_keyboard() => return true,
+            _ => {}
+        }
+        false
+    }
+
+    pub(super) fn scroll_by(&mut self, app: &mut App, pos: usize, dx: f32, dy: f32) {
+        let Some(tab) = app.tab() else { return };
+        let Some(route) = self.nodes[pos].route() else { return };
+        if !self.display.current(tab.scroll) || self.display.interactive(route) != Some(true) { return; }
+        let (mut dx, mut dy) = self.input.consume(route, dx, dy);
+        // Chain only the unconsumed portion up the browser's owner tree.
+        let mut current = pos;
+        for _ in 0..self.nodes.len() {
+            if dx == 0.0 && dy == 0.0 { return; }
+            let node = &mut self.nodes[current];
+            let Some(doc) = node.document.as_mut() else { return };
+            let (x, y) = doc.scroll;
+            let (mx, my) = doc.bounds();
+            let (nx, rx) = step(x, mx, dx, doc.state.scroll_lock_x);
+            let (ny, ry) = step(y, my, dy, doc.state.scroll_lock_y);
+            if (nx, ny) != (x, y) { doc.scroll_to(nx, ny); }
+            (dx, dy) = (rx, ry);
+            let owner = node.owner;
+            if owner.tab & super::CHILD == 0 {
+                let dx = if tab.state.scroll_lock_x { 0.0 } else { dx };
+                let dy = if tab.state.scroll_lock_y { 0.0 } else { dy };
+                if dx != 0.0 || dy != 0.0 { self.input.root_scroll.set(Some((dx, dy))); }
+                return;
+            }
+            let Some(parent) = self.position(owner) else { return };
+            current = parent;
+        }
+    }
+
+    // Restore the tree to the tab before app.scroll_by triggers a hover refresh.
+    pub(in crate::gui) fn take_root_scroll(&self) -> Option<Point> {
+        self.input.root_scroll.take()
+    }
+}
+
+// Do not clone the system clipboard or forward arbitrary UI messages.
+fn child_input(msg: &ToContent) -> Option<ToContent> {
+    match msg {
+        ToContent::Text(text) => Some(ToContent::Text(text.clone())),
+        ToContent::Key(k) => Some(ToContent::Key(KeyInput {
+            key: k.key.clone(), code: k.code.clone(), text: k.text.clone(), mods: k.mods,
+            repeat: k.repeat, pressed: k.pressed, clipboard: None,
+        })),
+        _ => None,
+    }
+}
+
+fn step(at: f32, max: f32, delta: f32, locked: bool) -> (f32, f32) {
+    if locked { return (at, delta); }
+    let start = at.clamp(0.0, max);
+    let next = (start + delta).clamp(0.0, max);
+    let used = (next - start).clamp(delta.min(0.0), delta.max(0.0));
+    (next, delta - used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHILD: Route = Route { tab: 1 << 63, epoch: 7 };
+    const NEXT: Route = Route { tab: 1 << 63, epoch: 8 };
+
+    #[test]
+    fn retired_child_keeps_queued_input_from_the_root() {
+        let tree = Tree::default();
+        let scroll = (0.0, 0.0);
+        let mods = Modifiers::default();
+        let root = PageState { editing: true, focused: true, wheel_listeners: true, ..Default::default() };
+        let mut state = tree.root_state(root);
+        tree.input.focus(Target::Child(CHILD));
+        tree.input.press.set(Some((Target::Child(CHILD), 0)));
+        tree.input.revoke(CHILD);
+        tree.update_focus(&mut state);
+        assert!(tree.captures_keyboard());
+        assert!(!state.editing && !state.focused && state.wheel_listeners);
+        assert!(tree.route(&ToContent::Text("typed".into()), scroll, None));
+        assert!(tree.route(&ToContent::PointerUp { x: 1.0, y: 1.0, button: 0, mods, inside: true }, scroll, None));
+        assert!(tree.route(&ToContent::CopySelection, scroll, None));
+        let press = ToContent::PointerDown { x: 1.0, y: 1.0, button: 0, mods, click_count: 1 };
+        assert!(!tree.route(&press, scroll, None));
+        tree.update_focus(&mut state);
+        assert_eq!(state, root);
+        assert!(!tree.route(&ToContent::Text("typed".into()), scroll, None));
+        tree.cancel_input();
+        assert!(tree.route(&ToContent::PointerUp { x: 1.0, y: 1.0, button: 0, mods, inside: true }, scroll, None));
+    }
+
+    #[test]
+    fn key_repeats_and_releases_cannot_cross_epochs() {
+        let input = Input::default();
+        let mut key = KeyInput { pressed: true, code: "KeyA".into(), ..Default::default() };
+        input.focus(Target::Child(CHILD));
+        assert!(input.key(&key));
+        key.repeat = true;
+        assert!(input.key(&key));
+        input.revoke(CHILD);
+        input.focus(Target::Child(NEXT));
+        assert!(!input.key(&key));
+        key.pressed = false;
+        key.repeat = false;
+        assert!(!input.key(&key));
+    }
+
+    #[test]
+    fn keyboard_routing_preserves_text_but_excludes_clipboard_and_commands() {
+        let key = KeyInput { pressed: true, key: "v".into(), clipboard: Some("private".into()), ..Default::default() };
+        let Some(ToContent::Key(key)) = child_input(&ToContent::Key(key)) else { panic!("missing key") };
+        assert_eq!(key.key, "v");
+        assert_eq!(key.clipboard, None);
+        assert!(matches!(child_input(&ToContent::Text("á".into())), Some(ToContent::Text(s)) if s == "á"));
+        assert!(child_input(&ToContent::Eval("1".into())).is_none());
+        assert!(child_input(&ToContent::CopySelection).is_none());
+    }
+
+    #[test]
+    fn wheel_replies_require_a_recent_matching_gesture_and_cannot_replay_it() {
+        let input = Input::default();
+        let zero = (0.0, 0.0);
+        assert_eq!(input.consume(CHILD, 1.0, 2.0), zero);
+        input.allowance(CHILD, -12.0, 40.0);
+        assert_eq!(input.consume(NEXT, -12.0, 40.0), zero);
+        assert_eq!(input.consume(CHILD, f32::NAN, 1.0), zero);
+        assert_eq!(input.consume(CHILD, 4.0, -30.0), zero);
+        assert_eq!(input.consume(CHILD, -80.0, 5.0), (-12.0, 5.0));
+        assert_eq!(input.consume(CHILD, -1.0, 90.0), (0.0, 35.0));
+        assert_eq!(input.consume(CHILD, -12.0, 40.0), zero);
+        input.allowance(CHILD, 0.0, 20.0);
+        input.revoke(CHILD);
+        assert_eq!(input.consume(CHILD, 0.0, 20.0), zero);
+        input.wheel.set(Some(Wheel { route: CHILD, remaining: (1.0, 1.0), at: Instant::now() - Duration::from_secs(2) }));
+        assert_eq!(input.consume(CHILD, 1.0, 1.0), zero);
+    }
+
+    #[test]
+    fn wheel_chaining_passes_only_the_unconsumed_distance_to_the_owner() {
+        assert_eq!(step(85.0, 100.0, 40.0, false), (100.0, 25.0));
+        assert_eq!(step(10.0, 100.0, -20.0, false), (0.0, -10.0));
+        assert_eq!(step(25.0, 100.0, 40.0, true), (25.0, 40.0));
+        // A layout shrink cannot grant extra scroll to a parent.
+        assert_eq!(step(200.0, 100.0, 40.0, false), (100.0, 40.0));
+    }
+}
