@@ -81,29 +81,14 @@ struct BenchPage {
     app: super::App,
     config: ContentConfig,
     navigations: u8,
-    _profile: TempProfile,
-}
-
-struct TempProfile(std::path::PathBuf);
-
-impl Drop for TempProfile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    _profile: crate::profile::PrivateProfile,
 }
 
 impl BenchPage {
     fn new(config: ContentConfig, sink: Sink) -> Result<Self, String> {
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let dir = std::env::temp_dir().join(format!("rh-bench-{}-{nonce}", std::process::id()));
-        // Only remove a directory this invocation created exclusively.
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir).map_err(|e| format!("benchmark profile: {e}"))?;
-        let profile = TempProfile(dir);
+        let profile = crate::profile::PrivateProfile::new().map_err(|e| format!("benchmark profile: {:?}", e.kind()))?;
         let options = super::GuiOptions { private: true, new_window: true };
-        let mut app = super::App::new(Vec::new(), options, crate::profile::Profile::at(&profile.0), sink);
+        let mut app = super::App::new(Vec::new(), options, profile.profile(), sink);
         app.tabs.push(super::Tab::new(1));
         app.next_tab_id = 2;
         app.next_epoch = 1;

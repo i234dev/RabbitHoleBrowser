@@ -30,6 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -40,7 +41,7 @@ use rabbithole_engine::Modifiers;
 use super::content::{FromContent, Sink, ToContent};
 use super::ipc::sites;
 use super::{App, GuiOptions};
-use crate::profile::Profile;
+use crate::profile::PrivateProfile;
 
 const FRAME: Duration = Duration::from_millis(16);
 /// Time a click, key or navigation gets to start a load before `wait-load`.
@@ -109,7 +110,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     #[cfg(unix)]
     tee_stderr();
-    let mut session = Session::new(shots, true);
+    let mut session = Session::new(shots, true)?;
     session.run_script(&text);
     // Let the log thread catch up with the renderers' last lines.
     #[cfg(unix)]
@@ -127,7 +128,7 @@ pub(crate) struct Session {
     pub(crate) app: App,
     rx: Receiver<Msg>,
     shots: Option<PathBuf>,
-    profile_dir: PathBuf,
+    owner: PrivateProfile,
     last_paint: Instant,
     /// The tab and epoch whose `EvalResult` the driver is waiting for.
     pending_eval: Option<(u64, u64)>,
@@ -141,11 +142,10 @@ pub(crate) struct Session {
 impl Session {
     /// `real`: the binary's own run (loads the filter lists and tells the
     /// renderer host about the profile); tests leave both out.
-    pub(crate) fn new(shots: Option<PathBuf>, real: bool) -> Session {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!("rh-session-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
-        let _ = std::fs::remove_dir_all(&dir);
-        let profile = Profile::at(&dir);
+    pub(crate) fn new(shots: Option<PathBuf>, real: bool) -> Result<Session, String> {
+        let owner = PrivateProfile::new().map_err(|e| format!("session profile: {:?}", e.kind()))?;
+        let profile = owner.profile();
+        let dir = profile.dir.clone();
         if real {
             rabbithole_engine::net::blocker::configure_profile(&dir);
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -159,21 +159,20 @@ impl Session {
             }
         });
         let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true }, profile, sink);
-        app.lists_dir = dir.clone();
+        app.lists_dir = dir;
         app.new_tab(None, false);
-        let mut s = Session { app, rx, shots, profile_dir: dir, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
+        let mut s = Session { app, rx, shots, owner, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
         s.pump(Duration::from_millis(500));
-        s
+        Ok(s)
     }
 
     /// Stop every tab (its renderer) and delete the profile.
     pub(crate) fn finish(self) {
-        let dir = self.profile_dir.clone();
         drop(self.app);
         #[cfg(windows)]
         super::ipc::host::shutdown_renderers();
         std::thread::sleep(Duration::from_millis(300));
-        let _ = std::fs::remove_dir_all(dir);
+        drop(self.owner);
     }
 
     // ------------------------------------------------------------ the loop
@@ -858,7 +857,7 @@ mod process_tests {
         let _host = TestHost::new(ProcessModel::Site, 1);
         let server = Server::start();
         let p = server.port;
-        let mut s = Session::new(None, false);
+        let mut s = Session::new(None, false).unwrap();
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a
 wait-load 20
 newtab http://127.0.0.1:{p}/a
@@ -912,7 +911,7 @@ expect-eval document.title B"), 0);
         let _host = TestHost::new(ProcessModel::Site, 12);
         let server = Server::start();
         let p = server.port;
-        let mut s = Session::new(None, false);
+        let mut s = Session::new(None, false).unwrap();
 
         // Omnibox navigation to A, link click to B: a process of its own.
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\nexpect-url /a\nexpect-process-key http://127.0.0.1*\nexpect-eval document.title A\ntabs")), 0);
