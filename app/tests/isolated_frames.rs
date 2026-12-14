@@ -299,7 +299,8 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
                 });
             }
             Promise.all([shouldFail('labeled-json'), shouldFail('padded-data'),
-                shouldFail('missing-nosniff'), shouldBeEmpty('missing-type'), shouldBeEmpty('opaque-js')])
+                shouldFail('missing-nosniff'), shouldBeEmpty('missing-type'), shouldBeEmpty('opaque-js'),
+                shouldBeEmpty('empty-type-text'), shouldFail('error-json')])
                 .then(results => { window.opaqueResult = results.join(','); },
                     () => { window.opaqueResult = 'unexpected'; });
             </script>"#.into(),
@@ -311,6 +312,18 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             content_type = "Content-Type: text/javascript\r\n";
             headers = "X-Value: hidden\r\n";
             "window.ran = 2;".into()
+        }
+        // A 200 with a blank MIME field and a 404 with a JSON error body
+        // are different inputs. Check both using a real cross-origin Fetch.
+        "/empty-type-text" => {
+            content_type = "Content-Type:\r\n";
+            headers = "X-Value: hidden\r\n";
+            "A line of plain text.".into()
+        }
+        "/error-json" => {
+            status = "404 Not Found";
+            content_type = "Content-Type: application/json\r\n";
+            r#"{"error":"missing"}"#.into()
         }
         "/labeled-json" | "/padded-data" | "/missing-nosniff" | "/missing-type" => {
             content_type = match path {
@@ -829,11 +842,14 @@ fn desktop_opaque_fetches_never_expose_data_and_ambiguous_scripts_need_a_full_pa
     let script = r#"open $A/opaque-owner
 wait-load 20
 expect-process-key http://127.0.0.1
-wait-eval window.opaqueResult true,true,true,true,true
+wait-eval window.opaqueResult true,true,true,true,true,true,true
 expect-eval window.ran 1
 tabs"#;
     let (report, port, requests) = loopback_session(script, 12, |_| {});
-    for name in ["classic", "opaque-js", "labeled-json", "padded-data", "missing-nosniff", "missing-type"] {
+    for name in [
+        "classic", "opaque-js", "labeled-json", "padded-data", "missing-nosniff",
+        "missing-type", "empty-type-text", "error-json",
+    ] {
         let path = format!("/{name}");
         let mut matches = requests.iter().filter(|r| r.path == path);
         assert_eq!(matches.next().expect("requested cross-site fixture").host, format!("localhost:{port}"));
