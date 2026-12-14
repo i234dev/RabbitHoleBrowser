@@ -648,6 +648,8 @@ pub struct ImageState {
     /// Elements whose source scripts changed (including detached
     /// `new Image()` elements, which are not in the tree).
     pub(crate) script_nodes: Vec<NodeId>,
+    /// A script may flush a newly inserted preload before its task ends.
+    pub(crate) preloads_dirty: bool,
     /// Pending image events. Links retain their request key so a replacement
     /// or detached preload cannot receive the previous resource's event.
     pub(crate) events: Vec<(NodeId, &'static str, Option<String>)>,
@@ -707,6 +709,7 @@ impl Default for ImageState {
             tx,
             rx,
             script_nodes: Vec::new(),
+            preloads_dirty: false,
             image_nodes: None,
             events: Vec::new(),
             csp_violations: Vec::new(),
@@ -849,6 +852,7 @@ impl Engine {
     /// images that are far from the viewport. Returns true when
     /// `page.images` changed (a relayout is needed).
     pub(crate) fn sync_images(&self, page: &mut Page) -> bool {
+        page.image_state.preloads_dirty = false;
         page.image_state.clock.get_or_insert(self.start);
         page.image_state.last_sync_scroll = page.page_scroll;
         let vp = page.viewport;

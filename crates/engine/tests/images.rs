@@ -318,6 +318,18 @@ mod image_preload {
         assert_eq!(engine.eval_in_page(&mut page, "events.sort().join(',')"), "'img,other,warm'");
         assert_eq!(engine.eval_in_page(&mut page, "img.naturalWidth"), "20");
         assert!(!page.images.contains_key(&by_id(&page, "warm")));
+
+        // The script consumes the style mutation synchronously. A late
+        // preload must still deliver its cached result, exactly once.
+        engine.eval_in_page(&mut page, r#"
+            var late = document.createElement('link');
+            late.rel = 'preload'; late.as = 'image'; late.href = other.href;
+            late.onload = () => events.push('late');
+            document.head.appendChild(late);
+            document.body.offsetHeight;
+        "#);
+        settle(&engine, &mut page);
+        assert_eq!(engine.eval_in_page(&mut page, "events.join(',')"), "'img,other,warm,late'");
         assert_eq!(*broker.requests.lock().unwrap(), [("https://images.test/hold.png".to_string(), Destination::Image, Some(owner))]);
     }
 

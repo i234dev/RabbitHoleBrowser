@@ -2404,7 +2404,11 @@ impl Engine {
                 let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
                 let sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");
                 let preload = rel.split_ascii_whitespace().any(|r| matches!(r, "modulepreload" | "preload" | "prefetch"));
-                if !(sheet || preload) || el.attr("disabled").is_some() || crate::images::is_image_preload(&page.doc, n) {
+                if !(sheet || preload) || el.attr("disabled").is_some() {
+                    continue;
+                }
+                if crate::images::is_image_preload(&page.doc, n) {
+                    page.image_state.preloads_dirty = true;
                     continue;
                 }
                 let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
@@ -2753,6 +2757,12 @@ impl Engine {
             out.relayout = true;
         } else if page.incr.dirty() {
             // Layout was flushed for a script query; finish the display list.
+            self.relayout_only(page);
+            out.relayout = true;
+        }
+        // A forced style/layout read may already have consumed the DOM
+        // changes. The normal restyle clears this flag when it syncs images.
+        if page.image_state.preloads_dirty && self.sync_images(page) {
             self.relayout_only(page);
             out.relayout = true;
         }
