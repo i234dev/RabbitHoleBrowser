@@ -5,7 +5,7 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::thread;
@@ -76,6 +76,65 @@ parent.postMessage('denied','*');
 fetch('/denied-script-ran');
 </script>"#;
 
+// The outer iframe occupies y=60..240. Its child starts at y=120 and
+// extends to y=360, overlapping the owner's input except for ancestor
+// clipping. Controls are 160px wide so x=220 samples only solid backgrounds.
+const INPUT_OWNER: &str = r#"<!doctype html>
+<style>
+body{margin:0;height:600px;background:#2468ac}
+iframe{display:block;width:300px;height:180px;border:0}
+input{display:block;width:160px;height:60px;margin:0;padding:0;border:0}
+</style>
+<script>
+window.reported = 'pending';
+window.unexpected = false;
+window.ownerKeys = 0;
+window.addEventListener('keydown', function() { window.ownerKeys++; });
+window.addEventListener('message', function(e) {
+    var frame = document.getElementById('middle');
+    if (!frame || e.source !== frame.contentWindow || e.origin !== '$B') {
+        window.unexpected = true;
+        return;
+    }
+    window.reported = e.data;
+});
+</script>
+<body><div style="height:60px"></div>
+<div style="height:180px"><iframe id="middle" src="$B/input-middle"></iframe></div>
+<input id="owner">"#;
+
+const INPUT_MIDDLE: &str = r#"<!doctype html>
+<style>
+body{margin:0;height:300px;background:#cc8811}
+input{display:block;width:160px;height:60px;margin:0;padding:0;border:0}
+iframe{display:block;width:300px;height:240px;border:0}
+</style>
+<body><input id="field">
+<script>
+var field = document.getElementById('field');
+field.addEventListener('input', function() { parent.postMessage('middle:' + field.value, '$A'); });
+window.addEventListener('message', function(e) {
+    var frame = document.getElementById('leaf');
+    if (frame && e.source === frame.contentWindow && e.origin === '$A') {
+        parent.postMessage(e.data, '$A');
+    }
+});
+</script>
+<iframe id="leaf" src="$A/input-leaf"></iframe>"#;
+
+const INPUT_LEAF: &str = r#"<!doctype html>
+<style>
+body{margin:0;height:800px;background:#33bbee}
+input{display:block;width:160px;height:60px;margin:0;padding:0;border:0}
+</style>
+<body><input id="field">
+<script>
+var field = document.getElementById('field');
+field.addEventListener('input', function() { parent.postMessage('leaf:' + field.value, '$B'); });
+window.addEventListener('scroll', function() { parent.postMessage('scroll:' + window.scrollY, '$B'); });
+parent.postMessage('ready', '$B');
+</script>"#;
+
 #[derive(Debug)]
 struct Request {
     path: String,
@@ -119,6 +178,9 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             headers = "Set-Cookie: network_slot=frame; Path=/; HttpOnly; Secure; SameSite=None\r\n";
             FIRST.into()
         }
+        "/input-owner" => INPUT_OWNER.into(),
+        "/input-middle" => INPUT_MIDDLE.into(),
+        "/input-leaf" => INPUT_LEAF.into(),
         "/audit-first" => "ok".into(),
         "/again" => AGAIN.into(),
         "/xfo" => {
@@ -212,7 +274,11 @@ impl Drop for Browser {
     }
 }
 
-fn run_session(script_for: impl FnOnce(&std::path::Path) -> String) -> String {
+fn run_session(script_for: impl FnOnce(&Path) -> String) -> String {
+    inspect_session(script_for, |_| {})
+}
+
+fn inspect_session(script_for: impl FnOnce(&Path) -> String, inspect: impl FnOnce(&Path)) -> String {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let dir = Scratch(std::env::temp_dir().join(format!("rh-isolated-frames-{}-{nonce}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
@@ -220,7 +286,7 @@ fn run_session(script_for: impl FnOnce(&std::path::Path) -> String) -> String {
     fs::write(&script, script_for(&dir.0)).unwrap();
     let (out, err) = (dir.0.join("stdout"), dir.0.join("stderr"));
     let child = Command::new(env!("CARGO_BIN_EXE_rabbithole"))
-        .arg("ui-session").arg(&script)
+        .arg("ui-session").arg(&script).arg("--shots").arg(&dir.0)
         .env("RH_MULTIPROCESS", "1")
         .env("RH_PROCESS_MODEL", "site")
         .env("RH_RENDERER_LIMIT", "12")
@@ -247,11 +313,11 @@ fn run_session(script_for: impl FnOnce(&std::path::Path) -> String) -> String {
     for failure in ["DeleteAppContainerProfile failed", "did not confirm termination", "timed out waiting for", "timed out before Sandbox"] {
         assert!(!errors.contains(failure), "{errors}");
     }
+    inspect(&dir.0);
     report
 }
 
-#[test]
-fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
+fn loopback_session(script: &str, inspect: impl FnOnce(&Path)) -> (String, u16, Vec<Request>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -275,8 +341,14 @@ fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
                 }
             }
         });
-        run_session(|_| sites(SCRIPT, port))
+        inspect_session(|_| sites(script, port), inspect)
     });
+    (report, port, requests.into_inner().unwrap())
+}
+
+#[test]
+fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
+    let (report, port, requests) = loopback_session(SCRIPT, |_| {});
     let frames = report.lines().filter(|l| l.starts_with("  isolated-frame ")).collect::<Vec<_>>();
     assert_eq!(frames.len(), 4, "{report}");
     for (line, site) in frames.iter().zip(["localhost", "localhost", "localhost", "127.0.0.1"]) {
@@ -289,7 +361,6 @@ fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
         assert!(line.ends_with("sandbox=seatbelt"), "{report}");
     }
 
-    let requests = requests.into_inner().unwrap();
     let one = |path: &str| {
         let found = requests.iter().filter(|req| req.path == path).collect::<Vec<_>>();
         assert_eq!(found.len(), 1, "{path} must be fetched once, got {requests:?}");
@@ -311,6 +382,74 @@ fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
     assert_eq!(one("/verify").cookies, ["network_slot=top", "script_slot=top"]);
 }
 
+
+// Click below the visible part of the leaf first. Keep an editor alive in
+// the owner so an accidental fallback after removing the focused subtree
+// changes a value we can observe. Only a new owner click may resume typing.
+const INPUT_SCRIPT: &str = r#"open $A/input-owner
+wait-load 20
+wait-eval window.reported ready
+expect-frames 2
+shot nested
+click 60 265
+type root
+expect-eval document.getElementById('owner').value root
+click 60 85
+type mid
+wait-eval window.reported middle:mid
+click 60 145
+type leaf
+wait-eval window.reported leaf:leaf
+key Backspace
+wait-eval window.reported leaf:lea
+wheel 220 180 0 48
+wait-eval window.reported scroll:48
+expect-eval window.scrollY 0
+expect-eval window.unexpected false
+expect-eval window.ownerKeys 0
+expect-eval document.getElementById('owner').value root
+eval document.getElementById('middle').remove();true
+expect-frames 0
+key z
+type dropped
+expect-eval window.ownerKeys 0
+expect-eval document.getElementById('owner').value root
+shot removed
+click 60 265
+key End
+type ok
+expect-eval window.ownerKeys 1
+expect-eval document.getElementById('owner').value rootok
+expect-eval window.unexpected false
+expect-tabs 1"#;
+
+#[test]
+fn desktop_nested_frames_clip_and_revoke_input_with_their_surfaces() {
+    let (report, port, requests) = loopback_session(INPUT_SCRIPT, |dir| {
+        let nested = image::open(dir.join("nested.png")).unwrap().into_rgb8();
+        let removed = image::open(dir.join("removed.png")).unwrap().into_rgb8();
+        // Locate the viewport independently of the platform's browser chrome.
+        let owner = [0x24, 0x68, 0xac];
+        let middle = [0xcc, 0x88, 0x11];
+        let leaf = [0x33, 0xbb, 0xee];
+        let top = (0..nested.height()).find(|&y| nested.get_pixel(220, y).0 == owner).unwrap();
+        for (dy, expected) in [(25, owner), (85, middle), (145, leaf), (220, leaf), (265, owner)] {
+            assert_eq!(nested.get_pixel(220, top + dy).0, expected, "nested at y={dy}");
+            assert_eq!(removed.get_pixel(220, top + dy).0, owner, "removed at y={dy}");
+        }
+    });
+    let frames: Vec<_> = report.lines().filter(|l| l.starts_with("  isolated-frame ")).collect();
+    assert_eq!(frames.len(), 2, "{report}");
+    for (path, host) in [("/input-owner", "127.0.0.1"), ("/input-middle", "localhost"), ("/input-leaf", "127.0.0.1")] {
+        let found: Vec<_> = requests.iter().filter(|r| r.path == path).collect();
+        assert_eq!(found.len(), 1, "{requests:?}");
+        assert_eq!(found[0].host, format!("{host}:{port}"));
+    }
+    for host in ["localhost", "127.0.0.1"] {
+        assert!(frames.iter().any(|line| line.contains(&format!(" site=http://{host} "))), "{report}");
+    }
+    assert_ne!(frames[0].split_whitespace().nth(1), frames[1].split_whitespace().nth(1), "{report}");
+}
 
 #[test]
 fn desktop_local_documents_only_access_the_explicit_selection() {
