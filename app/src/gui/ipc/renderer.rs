@@ -1810,6 +1810,21 @@ pub fn main() -> ExitCode {
 
 /// Runs the renderer until the browser closes the channel; the exit code.
 pub fn run() -> i32 {
+    let channel = match channel_from_inherited_fd() {
+        Ok(channel) => channel,
+        Err(e) => {
+            eprintln!("rabbithole renderer: no channel to the browser: {e}");
+            return 2;
+        }
+    };
+    let first = match read_message(&channel) {
+        Ok(Some(message)) => message,
+        Ok(None) => return 0,
+        Err(code) => return code,
+    };
+    if first.kind == super::orb_parser::START {
+        return super::orb_parser::run(channel, first);
+    }
     // Renderers keep no disk cache (the browser owns it, and runs every request):
     // set before any Fetcher exists, while this is the only thread.
     std::env::set_var("RH_DISK_CACHE", "0");
@@ -1817,13 +1832,7 @@ pub fn run() -> i32 {
     // video fast path only a lone video becomes a layer and the others are
     // painted into the page, as before every video had its own layer.
     std::env::set_var("RH_MEDIA_FAST", "0");
-    let channel = match channel_from_inherited_fd() {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            eprintln!("rabbithole renderer: no channel to the browser: {e}");
-            return 2;
-        }
-    };
+    let channel = Arc::new(channel);
     let (tx, rx) = queue();
     let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
     let proc = Arc::new(Proc {
@@ -1839,13 +1848,14 @@ pub fn run() -> i32 {
     // messages for the browser wait in the queue.
     let _reader = RpcReader(&proc.rpc);
     let mut pending_threads = Some(rx);
+    let mut first = Some(first);
     loop {
-        let message = match channel.recv() {
-            Ok(Some(m)) => m,
-            Ok(None) => return 0,
-            Err(e) => {
-                eprintln!("rabbithole renderer: channel error: {e}");
-                return 3;
+        let message = match first.take() {
+            Some(message) => message,
+            None => match read_message(&channel) {
+                Ok(Some(message)) => message,
+                Ok(None) => return 0,
+                Err(code) => return code,
             }
         };
         if message.kind != KIND_TO_RENDERER {
@@ -1902,6 +1912,13 @@ pub fn run() -> i32 {
             other => deliver(&proc.rpc, &proc.net, other),
         }
     }
+}
+
+fn read_message(channel: &Channel) -> Result<Option<super::transport::Message>, i32> {
+    channel.recv().map_err(|error| {
+        eprintln!("rabbithole renderer: channel error: {error}");
+        3
+    })
 }
 
 /// Hand the browser's answers (to calls and to network streams) to whoever

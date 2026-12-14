@@ -15,6 +15,8 @@ pub mod protocol;
 pub mod sites;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod embedding;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) mod orb_parser;
 
 // Out-of-process renderers (socketpairs on Unix, named pipes on Windows):
 // the transport and shared memory primitives, the browser side (`host`) and
