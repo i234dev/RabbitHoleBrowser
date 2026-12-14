@@ -959,7 +959,7 @@ mod tests {
             }),
         };
         let ToRenderer::StartTab { tab: 4, epoch: 9, window: None, site, embedding: Some(embedding), .. } =
-            from_bytes(&to_bytes(&payload)).unwrap() else { panic!("embedded StartTab") };
+            complete_message(&payload, from_bytes) else { panic!("embedded StartTab") };
         assert_eq!(site.as_deref(), Some("https://child.test"));
         assert_eq!(embedding.partition, 3);
         assert_eq!(embedding.ancestors, ["https://parent.test"]);
@@ -1103,10 +1103,128 @@ mod tests {
     }
 
     fn same<T: Encode + Decode + std::fmt::Debug>(v: &T) {
-        let bytes = to_bytes(v);
-        assert_eq!(format!("{:?}", from_bytes::<T>(&bytes).unwrap()), format!("{v:?}"));
+        assert_eq!(format!("{:?}", complete_message(v, from_bytes)), format!("{v:?}"));
+    }
+
+    fn complete_message<T: Encode + std::fmt::Debug>(
+        message: &T,
+        decode: impl Fn(&[u8]) -> Result<T, WireError>,
+    ) -> T {
+        let mut bytes = to_bytes(message);
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(to_bytes(&decoded), bytes);
         for n in 0..bytes.len() {
-            assert!(from_bytes::<T>(&bytes[..n]).is_err(), "truncated at {n}");
+            assert!(decode(&bytes[..n]).is_err(), "{message:?} accepted a prefix of {n} bytes");
+        }
+        bytes.push(0);
+        assert_eq!(decode(&bytes).unwrap_err(), WireError::Invalid("trailing bytes"));
+        decoded
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn decode_renderer_envelope(bytes: &[u8]) -> Result<ToBrowser, WireError> {
+        #[cfg(target_os = "macos")]
+        return ToBrowser::from_renderer_payload(bytes);
+        #[cfg(any(target_os = "linux", windows))]
+        from_bytes(bytes)
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn remote_frame_snapshot_envelope_round_trips() {
+        use super::super::embedding::Snapshot;
+        use rabbithole_engine::gfx::Rect;
+        use rabbithole_engine::net::{Body, Destination};
+        use rabbithole_engine::RemoteFrame;
+        use std::sync::Arc;
+
+        let frame_url = url("https://child.test/form");
+        let body = Body {
+            content_type: "application/x-www-form-urlencoded".into(),
+            data: b"item=1".to_vec(),
+        };
+        let navigation = RemoteFrame {
+            id: 11,
+            navigation: 17,
+            request: Arc::new(Request::post(frame_url.clone(), body).with_dest(Destination::IFrame)),
+            placement_only: false,
+            rect: Rect::new(-8.0, 20.0, 160.0, 120.0),
+            clip: Rect::new(0.0, 20.0, 152.0, 100.0),
+            interactive: true,
+            ancestors: vec!["https://parent.test:8443".into()],
+            scripts_disabled: false,
+            forms_disabled: false,
+            origin_sandboxed: false,
+            frame_policy: Vec::new(),
+        };
+        let placement = RemoteFrame {
+            id: 12,
+            request: Arc::new(Request::new("POST", frame_url).with_dest(Destination::IFrame)),
+            placement_only: true,
+            ..navigation.clone()
+        };
+        let envelope = ToBrowser::FromTab {
+            tab: 4, epoch: 9,
+            msg: FromContent::RemoteFrames(Snapshot { revision: 23, frames: vec![navigation, placement] }),
+        };
+        let ToBrowser::FromTab { tab: 4, epoch: 9, msg: FromContent::RemoteFrames(snapshot) } =
+            complete_message(&envelope, decode_renderer_envelope)
+        else { panic!("expected a snapshot for tab 4, epoch 9") };
+        assert_eq!(snapshot.revision, 23);
+        let [navigation, placement] = snapshot.frames.as_slice() else { panic!("expected two frames") };
+        assert_eq!((navigation.id, navigation.navigation), (11, 17));
+        assert_eq!((placement.id, placement.navigation), (12, 17));
+        assert!(!navigation.placement_only && placement.placement_only);
+        assert_eq!(navigation.request.dest, Destination::IFrame);
+        assert_eq!(navigation.request.body.as_ref().unwrap().data.as_slice(), b"item=1");
+        assert_eq!(placement.request.method, "POST");
+        assert!(placement.request.body.is_none());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn remote_frame_message_envelopes_round_trip() {
+        use rabbithole_engine::RemoteMessage;
+
+        let loaded = ToContent::RemoteLoaded { id: 11, navigation: 17, document: 23 };
+        same(&ToRenderer::ToTab { tab: 4, epoch: 9, msg: loaded });
+        for (id, navigation, target) in [(0, 0, "*"), (11, 17, "https://child.test")] {
+            let message = RemoteMessage { id, navigation, data: "frame 🐈".into(), target_origin: target.into() };
+            let outgoing = ToBrowser::FromTab { tab: 4, epoch: 9, msg: FromContent::RemoteMessage(message.clone()) };
+            let decoded = complete_message(&outgoing, decode_renderer_envelope);
+            assert_eq!(format!("{decoded:?}"), format!("{outgoing:?}"));
+
+            let msg = ToContent::RemoteMessage { message, origin: "https://parent.test:8443".into() };
+            same(&ToRenderer::ToTab { tab: 4, epoch: 9, msg });
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn remote_frame_message_envelope_rejects_inconsistent_metadata() {
+        use rabbithole_engine::RemoteMessage;
+
+        let envelope = |id, navigation| ToBrowser::FromTab {
+            tab: 4, epoch: 9,
+            msg: FromContent::RemoteMessage(RemoteMessage {
+                id, navigation, data: "frame".into(), target_origin: "*".into(),
+            }),
+        };
+        assert_eq!(
+            decode_renderer_envelope(&to_bytes(&envelope(0, 17))).unwrap_err(),
+            WireError::Invalid("remote message route"),
+        );
+
+        let mut bytes = to_bytes(&envelope(11, 17));
+        // The last field is targetOrigin, encoded as an eight-byte length and one byte for '*'.
+        let end = bytes.len() - 1;
+        for (claimed, error) in [
+            (0u64, WireError::Invalid("trailing bytes")),
+            (2, WireError::Length(2)),
+            (u64::MAX, WireError::Length(u64::MAX)),
+        ] {
+            bytes[end - 8..end].copy_from_slice(&claimed.to_le_bytes());
+            assert_eq!(decode_renderer_envelope(&bytes).unwrap_err(), error);
         }
     }
 
