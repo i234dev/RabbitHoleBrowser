@@ -8,7 +8,7 @@
 //! scripts), timers and painting ran on the UI thread, and reports the
 //! worst of those steps. `--until JS` stops early once the expression is
 //! true (polled every 500 ms, `--seconds` is the limit), `--eval JS` prints
-//! `eval: <result>` at the end, `--size WxH` sets the window. `--shot` saves the last frame's canvas as a PNG;
+//! `eval: <result>` at the end, `--size WxH` sets the window. `--shot` saves the last canvas, or the composited viewport for pages with isolated frames;
 //! when the tab runs in a renderer process, the
 //! report adds its pid, resident memory and frame delivery times.
 
@@ -73,12 +73,129 @@ fn parse_size(text: &str) -> Result<(u32, u32), String> {
     }
 }
 
+/// The benchmark uses its own profile and one visible tab. Route through
+/// the same browser-owned frame tree as a window, including nested messages,
+/// deadlines, site grants and compositing. Child frames must never count as
+/// top-level paints, complete a probe or answer an evaluation.
+struct BenchPage {
+    app: super::App,
+    config: ContentConfig,
+    navigations: u8,
+    _profile: TempProfile,
+}
+
+struct TempProfile(std::path::PathBuf);
+
+impl Drop for TempProfile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl BenchPage {
+    fn new(config: ContentConfig, sink: Sink) -> Result<Self, String> {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rh-bench-{}-{nonce}", std::process::id()));
+        // Only remove a directory this invocation created exclusively.
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).map_err(|e| format!("benchmark profile: {e}"))?;
+        let profile = TempProfile(dir);
+        let options = super::GuiOptions { private: true, new_window: true };
+        let mut app = super::App::new(Vec::new(), options, crate::profile::Profile::at(&profile.0), sink);
+        app.tabs.push(super::Tab::new(1));
+        app.next_tab_id = 2;
+        app.next_epoch = 1;
+        Ok(Self { app, config, navigations: 0, _profile: profile })
+    }
+
+    fn handle(&self) -> &ContentHandle {
+        self.app.tabs[0].content.as_ref().expect("benchmark tab started")
+    }
+
+    fn navigate(&mut self, request: Request) -> Result<Instant, String> {
+        use super::ipc::sites;
+        // Only the CLI may select local files or internal documents.
+        if self.navigations != 0 && (!request.url.is_http() || request.dest != rabbithole_engine::net::Destination::Document) {
+            return Err("unsupported page-initiated benchmark navigation".into());
+        }
+        let epoch = self.app.next_epoch;
+        let key = sites::key_for_url(&request.url);
+        if sites::active() && !sites::can_start(1, epoch, Some(&key)) {
+            return Err(sites::FULL.into());
+        }
+        let mut tab = super::Tab::new(1);
+        tab.handoffs = sites::handoffs(self.app.tabs[0].handoffs, request.navigation_redirect.is_some())
+            .ok_or("too many benchmark redirects")?;
+        if self.navigations >= 20 {
+            return Err("too many benchmark navigations".into());
+        }
+        self.navigations += 1;
+        self.app.next_epoch += 1;
+        self.config.site = Some(key);
+        tab.view = Some(self.config.view);
+        tab.content = Some(ContentHandle::spawn(1, epoch, self.config.clone(), self.app.sink.clone()));
+        self.app.tabs[0] = tab;
+        self.handle().send(ToContent::SetActive(true));
+        let sent = Instant::now();
+        self.handle().send(ToContent::Navigate { request, push_history: true });
+        Ok(sent)
+    }
+
+    fn route(&mut self, tab: u64, epoch: u64, msg: FromContent) -> Option<FromContent> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if super::embedded::child_id(tab) {
+            self.app.on_embedded(tab, epoch, msg);
+            return None;
+        }
+        if tab != 1 || self.handle().epoch != epoch {
+            return None;
+        }
+        match msg {
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            FromContent::RemoteFrames(snapshot) => self.app.on_remote_frames(0, tab, epoch, snapshot),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            FromContent::RemoteMessage(message) => self.app.on_remote_message(0, tab, epoch, message),
+            FromContent::Committed { ref url, .. } => {
+                self.app.tabs[0].current_url = Some(url.clone());
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                { self.app.tabs[0].embeds = Default::default(); }
+                return Some(msg);
+            }
+            _ => return Some(msg),
+        }
+        None
+    }
+
+    fn expire_loads(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        self.app.check_embedded_loads();
+    }
+
+    fn present(&mut self, frame: &Frame, target: &mut Canvas, area: Rect, scroll: f32) {
+        let tab = &mut self.app.tabs[0];
+        tab.scroll = (0.0, scroll);
+        frame.present(target, area, tab.scroll, 1.0);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        tab.embeds.present(frame, target, area, tab.scroll, 1.0);
+    }
+
+    fn embedded(&self) -> (usize, usize) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        return self.app.tabs[0].embeds.live_frames()
+            .fold((0, 0), |(painted, total), (_, ready)| (painted + usize::from(ready), total + 1));
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        (0, 0)
+    }
+}
+
 fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe) -> Result<(), String> {
     let (w, h) = opts.size.unwrap_or((W, H));
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
-    let sink: Sink = Arc::new(move |_tab, _epoch, msg| {
-        let _ = tx.lock().unwrap().send((Instant::now(), msg));
+    let sink: Sink = Arc::new(move |tab, epoch, msg| {
+        let _ = tx.lock().unwrap().send((Instant::now(), tab, epoch, msg));
     });
     let view = ViewSize::new(w, h - 120, 1.0);
     let config = ContentConfig {
@@ -98,11 +215,9 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
         // The process key for the page's site, used by the browser's site policy.
         site: Some(super::ipc::sites::key_for_url(&url)),
     };
+    let mut page = BenchPage::new(config, sink)?;
     let start = Instant::now();
-    let handle = ContentHandle::spawn(1, 1, config, sink);
-    handle.send(ToContent::SetActive(true));
-    let nav_sent = Instant::now();
-    handle.send(ToContent::Navigate { request: Request::get(url.clone()), push_history: true });
+    let mut nav_sent = page.navigate(Request::get(url.clone()))?;
     let mut first_frame_from_nav = None;
     // Scroll positions sent and when, to time the frame painted for each.
     let mut scrolls_sent: std::collections::VecDeque<(f32, Instant)> = Default::default();
@@ -126,13 +241,25 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
         let tick = Instant::now();
         if let Some(expr) = &opts.until {
             if !poll_pending && last_poll.map_or(true, |t| t.elapsed() >= Duration::from_millis(500)) {
-                handle.send(ToContent::Eval(expr.clone()));
+                page.handle().send(ToContent::Eval(expr.clone()));
                 poll_pending = true;
                 last_poll = Some(Instant::now());
             }
         }
-        while let Ok((t, msg)) = rx.try_recv() {
+        page.expire_loads();
+        while let Ok((t, tab, epoch, msg)) = rx.try_recv() {
+            let Some(msg) = page.route(tab, epoch, msg) else { continue };
             match msg {
+                FromContent::Navigate { request, .. } => {
+                    nav_sent = page.navigate(request)?;
+                    frame = None;
+                    scroll = 0.0;
+                    scrolls_sent.clear();
+                    poll_pending = false;
+                    last_poll = None;
+                    until_reached = None;
+                    done = None;
+                }
                 FromContent::Frame(f) => {
                     frames += 1;
                     first_paint.get_or_insert(t.duration_since(start));
@@ -172,18 +299,19 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
                     scrolls_sent.clear();
                 }
                 scroll = next;
-                handle.send(ToContent::Scroll { x: 0.0, y: scroll });
+                page.handle().send(ToContent::Scroll { x: 0.0, y: scroll });
                 if scrolls_sent.len() < 4096 {
                     scrolls_sent.push_back((scroll, Instant::now()));
                 }
             }
-            f.present(&mut window, area, (0.0, scroll), 1.0);
+            page.present(f, &mut window, area, scroll);
         }
         let spent = tick.elapsed();
         worst = worst.max(spent);
         if spent > Duration::from_millis(16) {
             stalls_over_16 += 1;
         }
+        let handle = page.handle();
         if let (Some(since), Some(b)) = (handle.busy_since(), handle.busy_for()) {
             busy_max = busy_max.max(b);
             match periods.last_mut() {
@@ -200,22 +328,32 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     // `--eval`: one evaluation at the end (after a poll still in flight).
     let mut final_eval = None;
     if let Some(expr) = &opts.eval {
-        handle.send(ToContent::Eval(expr.clone()));
+        page.handle().send(ToContent::Eval(expr.clone()));
         let mut skip = poll_pending as u32;
         let wait = Instant::now();
         while final_eval.is_none() && wait.elapsed() < Duration::from_secs(30) {
+            page.expire_loads();
             match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok((_, FromContent::EvalResult(r))) if skip > 0 => {
-                    let _ = r;
-                    skip -= 1;
-                }
-                Ok((_, FromContent::EvalResult(r))) => final_eval = Some(r),
-                Ok((_, FromContent::Crashed(why))) => return Err(format!("tab crashed: {why}")),
+                Ok((_, tab, epoch, msg)) => match page.route(tab, epoch, msg) {
+                    Some(FromContent::EvalResult(_)) if skip > 0 => skip -= 1,
+                    Some(FromContent::EvalResult(r)) => final_eval = Some(r),
+                    Some(FromContent::Crashed(why)) => return Err(format!("tab crashed: {why}")),
+                    Some(FromContent::Navigate { .. } | FromContent::Committed { .. }) => {
+                        return Err("document changed during final evaluation".into());
+                    }
+                    Some(FromContent::Frame(f)) => frame = Some(f),
+                    _ => {}
+                },
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("tab disconnected during evaluation".into()),
                 _ => {}
             }
         }
     }
+    let (painted, embedded) = page.embedded();
+    if embedded != 0 {
+        println!("isolated frames painted: {painted}/{embedded} (renderer RSS and frame timings cover the top document)");
+    }
+    let handle = page.handle();
     if handle.renderer_pid().is_none() {
         println!("mode: content thread");
     }
@@ -271,8 +409,16 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     }
     if let Some(path) = shot {
         match &frame {
+            Some(f) if embedded != 0 => {
+                let height = h - 120;
+                let mut viewport = Canvas::new(w, height);
+                viewport.clear(rabbithole_engine::gfx::Color::rgb(0xf1, 0xf3, 0xf4));
+                page.present(f, &mut viewport, Rect::new(0.0, 0.0, w as f32, height as f32), scroll);
+                save_png(&viewport.data, w, height, &path)?;
+                println!("screenshot: {path} ({w}x{height}, composited viewport)");
+            }
             Some(f) => {
-                save_png(f, &path)?;
+                save_png(&f.canvas.data, f.canvas.width, f.canvas.height, &path)?;
                 println!("screenshot: {path} ({}x{})", f.canvas.width, f.canvas.height);
             }
             None => println!("screenshot: no frame to save"),
@@ -282,13 +428,12 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
 }
 
 /// Save the canvas of a frame as a PNG.
-fn save_png(frame: &Frame, path: &str) -> Result<(), String> {
-    let canvas = &frame.canvas;
-    let mut rgba = Vec::with_capacity(canvas.data.len() * 4);
-    for p in canvas.data.iter() {
+fn save_png(pixels: &[u32], width: u32, height: u32, path: &str) -> Result<(), String> {
+    let mut rgba = Vec::with_capacity(pixels.len() * 4);
+    for p in pixels {
         rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]);
     }
-    image::save_buffer(path, &rgba, canvas.width, canvas.height, image::ExtendedColorType::Rgba8).map_err(|e| format!("could not write {path}: {e}"))
+    image::save_buffer(path, &rgba, width, height, image::ExtendedColorType::Rgba8).map_err(|e| format!("could not write {path}: {e}"))
 }
 
 fn legacy_run(url: Url, duration: Duration) -> Result<(), String> {

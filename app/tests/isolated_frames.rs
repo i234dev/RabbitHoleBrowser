@@ -197,6 +197,22 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let mut headers = "";
     let mut content_type = "Content-Type: text/html\r\n";
     let body = match path {
+        "/bench-start" => {
+            status = "302 Found";
+            headers = "Location: $A/bench-owner\r\n";
+            String::new()
+        }
+        "/bench-owner" => r#"<!doctype html><style>
+            body{margin:0}iframe{display:block;width:200px;height:120px;border:0}
+            </style><script>
+            window.addEventListener('message', e => {
+                if (e.origin === '$B' && e.source === document.getElementById('peer').contentWindow)
+                    window.answer = e.data;
+            });
+            window.addEventListener('load', () => { window.complete = true; });
+            </script><iframe id="peer" src="$B/bench-peer"></iframe>"#.into(),
+        "/bench-peer" => r#"<!doctype html><body style="margin:0;background:#16c784">
+            <script>parent.postMessage('received','$A');</script>"#.into(),
         "/opaque-owner" => r#"<!doctype html>
             <script src="$B/classic"></script>
             <script>
@@ -409,14 +425,23 @@ fn run_session(script_for: impl FnOnce(&Path) -> String) -> String {
 }
 
 fn inspect_session(script_for: impl FnOnce(&Path) -> String, limit: usize, inspect: impl FnOnce(&Path)) -> String {
+    let report = inspect_browser(limit, |cmd, dir| {
+        let script = dir.join("script");
+        fs::write(&script, script_for(dir)).unwrap();
+        cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+    }, inspect);
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    report
+}
+
+fn inspect_browser(limit: usize, configure: impl FnOnce(&mut Command, &Path), inspect: impl FnOnce(&Path)) -> String {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let dir = Scratch(std::env::temp_dir().join(format!("rh-isolated-frames-{}-{nonce}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
-    let script = dir.0.join("script");
-    fs::write(&script, script_for(&dir.0)).unwrap();
     let (out, err) = (dir.0.join("stdout"), dir.0.join("stderr"));
-    let child = Command::new(env!("CARGO_BIN_EXE_rabbithole"))
-        .arg("ui-session").arg(&script).arg("--shots").arg(&dir.0)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rabbithole"));
+    configure(&mut command, &dir.0);
+    let child = command
         .env("RH_MULTIPROCESS", "1")
         .env("RH_PROCESS_MODEL", "site")
         .env("RH_RENDERER_LIMIT", limit.to_string())
@@ -439,7 +464,6 @@ fn inspect_session(script_for: impl FnOnce(&Path) -> String, limit: usize, inspe
     let report = fs::read_to_string(out).unwrap();
     let errors = fs::read_to_string(err).unwrap();
     assert!(status.success(), "{status}\n{report}\n{errors}");
-    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
     for failure in ["DeleteAppContainerProfile failed", "did not confirm termination", "timed out waiting for", "timed out before Sandbox"] {
         assert!(!errors.contains(failure), "{errors}");
     }
@@ -448,6 +472,10 @@ fn inspect_session(script_for: impl FnOnce(&Path) -> String, limit: usize, inspe
 }
 
 fn loopback_session(script: &str, limit: usize, inspect: impl FnOnce(&Path)) -> (String, u16, Vec<Request>) {
+    loopback(|port| inspect_session(|_| sites(script, port), limit, inspect))
+}
+
+fn loopback(run: impl FnOnce(u16) -> String) -> (String, u16, Vec<Request>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -471,7 +499,7 @@ fn loopback_session(script: &str, limit: usize, inspect: impl FnOnce(&Path)) -> 
                 }
             }
         });
-        inspect_session(|_| sites(script, port), limit, inspect)
+        run(port)
     });
     (report, port, requests.into_inner().unwrap())
 }
@@ -766,4 +794,27 @@ expect-tabs 1"#;
             assert_eq!(before.get_pixel(x, top + y), popup.get_pixel(x, top + y), "popup escaped at {x},{y}");
         }
     });
+}
+
+#[test]
+fn desktop_bench_routes_redirects_and_composites_the_remote_frame() {
+    let (report, _, seen) = loopback(|port| {
+        inspect_browser(12, |cmd, dir| {
+            cmd.arg("ui-bench").arg(sites("$B/bench-start", port))
+                .args(["--seconds", "25", "--size", "600x500",
+                    "--until", "window.complete === true && window.answer === 'received'",
+                    "--eval", "window.answer", "--shot"]).arg(dir.join("bench.png"));
+        }, |dir| {
+            let shot = image::open(dir.join("bench.png")).unwrap().to_rgb8();
+            assert_eq!(shot.dimensions(), (600, 380));
+            assert_eq!(shot.get_pixel(80, 60).0, [0x16, 0xc7, 0x84]);
+            assert_ne!(shot.get_pixel(220, 60).0, [0x16, 0xc7, 0x84]);
+        })
+    });
+    for line in ["mode: renderer process", "until: reached", "eval: 'received'", "isolated frames painted: 1/1"] {
+        assert!(report.contains(line), "{report}");
+    }
+    for path in ["/bench-start", "/bench-owner", "/bench-peer"] {
+        assert_eq!(seen.iter().filter(|r| r.path == path).count(), 1, "{seen:?}");
+    }
 }
