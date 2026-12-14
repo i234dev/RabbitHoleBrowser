@@ -198,11 +198,15 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         }
         None => None,
     };
-    let profile = if options.private {
+    // Keep ownership outside App so cleanup runs after the window, the
+    // renderer shutdown and the last use of its temporary profile.
+    let private = options.private.then(crate::profile::PrivateProfile::new).transpose()
+        .map_err(|e| format!("could not create a private profile ({:?})", e.kind()))?;
+    let profile = if let Some(owner) = &private {
         // A throwaway profile that starts with the user's settings and
         // bookmarks (changes made in the private window are not kept).
         let real = Profile::locate();
-        let p = Profile::private();
+        let p = owner.profile();
         let _ = std::fs::copy(real.settings_path(), p.settings_path());
         let _ = std::fs::copy(real.bookmarks_path(), p.bookmarks_path());
         let _ = std::fs::copy(real.autocookies_sites_path(), p.autocookies_sites_path());
@@ -233,7 +237,6 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         app.tabs.clear();
         ipc::host::shutdown_renderers();
     }
-    app.cleanup_private_profile();
     result
 }
 
@@ -498,13 +501,6 @@ impl App {
         app.apply_engine_settings();
         app.apply_theme();
         app
-    }
-
-    /// Remove a private window's throwaway profile.
-    fn cleanup_private_profile(&self) {
-        if self.options.private {
-            let _ = std::fs::remove_dir_all(&self.profile.dir);
-        }
     }
 
     fn clear_profile_storage(&mut self, host: Option<&str>) -> std::io::Result<()> {

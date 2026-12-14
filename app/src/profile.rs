@@ -145,12 +145,6 @@ impl Profile {
         }
     }
 
-    /// A throwaway profile for a private window (deleted on exit).
-    pub fn private() -> Profile {
-        let dir = std::env::temp_dir().join(format!("rabbithole-private-{}-{}", std::process::id(), now_secs()));
-        Profile::at(&dir)
-    }
-
     /// The downloads directory (`~/Downloads` or the platform default).
     pub fn downloads_dir(&self) -> PathBuf {
         let dir = dirs::download_dir()
@@ -158,6 +152,58 @@ impl Profile {
             .unwrap_or_else(|| PathBuf::from("."));
         let _ = std::fs::create_dir_all(&dir);
         dir
+    }
+}
+
+/// The GUI holds this owner until the private window and its profile
+/// users have shut down. Cloning a Profile never transfers cleanup rights.
+pub(crate) struct PrivateProfile {
+    dir: PathBuf,
+}
+
+impl PrivateProfile {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        Self::create_in(&std::env::temp_dir(), rabbithole_sandbox::random_bytes)
+    }
+
+    fn create_in(root: &Path, mut random: impl FnMut(&mut [u8]) -> std::io::Result<()>) -> std::io::Result<Self> {
+        use std::{fs::DirBuilder, io};
+        if !root.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected an absolute temporary directory"));
+        }
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for _ in 0..8 {
+            let mut nonce = [0; 16];
+            random(&mut nonce)?;
+            let dir = root.join(format!("rabbithole-private-{}-{:032x}", std::process::id(), u128::from_be_bytes(nonce)));
+            // A non-recursive create must succeed before we can use or
+            // remove this directory. Never adopt an existing profile.
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not reserve a private profile"))
+    }
+
+    pub(crate) fn profile(&self) -> Profile {
+        Profile { dir: self.dir.clone() }
+    }
+}
+
+impl Drop for PrivateProfile {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("rabbithole: private profile cleanup failed ({:?})", e.kind());
+            }
+        }
     }
 }
 
@@ -383,6 +429,50 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_profiles_reserve_their_own_directory_before_cleanup() {
+        let root = PrivateProfile::new().unwrap();
+        let other = PrivateProfile::create_in(&root.dir, |_| Ok(())).unwrap();
+        let marker = other.dir.join("marker");
+        std::fs::write(&marker, b"keep").unwrap();
+        let mut attempts = 0;
+        let fresh = PrivateProfile::create_in(&root.dir, |nonce| {
+            nonce.fill(attempts);
+            attempts += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(attempts, 2);
+        let copy = fresh.profile();
+        let path = copy.dir.clone();
+        assert!(path.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        std::fs::write(copy.cookies_path(), b"private").unwrap();
+        drop(copy);
+        assert!(path.exists());
+        drop(fresh);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(marker).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn private_profile_creation_fails_on_source_error_or_repeated_collisions() {
+        use std::io::{Error, ErrorKind};
+        let root = PrivateProfile::new().unwrap();
+        let err = PrivateProfile::create_in(&root.dir, |_| Err(Error::other("no random bytes")));
+        assert!(matches!(err, Err(e) if e.kind() == ErrorKind::Other));
+        assert_eq!(std::fs::read_dir(&root.dir).unwrap().count(), 0);
+        let owned = PrivateProfile::create_in(&root.dir, |_| Ok(())).unwrap();
+        let err = PrivateProfile::create_in(&root.dir, |_| Ok(()));
+        assert!(matches!(err, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+        assert!(owned.dir.exists());
+        let err = PrivateProfile::create_in(Path::new("relative"), |_| Ok(()));
+        assert!(matches!(err, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    }
 
     #[cfg(unix)]
     #[test]

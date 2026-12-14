@@ -155,6 +155,19 @@ response stream to the download manager before sending a body to the
 renderer. `DOWNLOAD_TAKEN_MARKER` ends the load without replaying the
 request. An embedded document has no download authority.
 
+### Private windows
+
+A private window reserves a fresh temporary profile directory with a
+random suffix. If the random source or directory creation fails, startup
+stops. The directory inherits the access policy of the Windows temporary
+location. On Unix its creation mode is 0700. The private window can read
+the normal profile's settings, bookmarks, site rules and filter lists.
+The desktop broker keeps private site storage in memory.
+
+The GUI attempts to delete the temporary directory after the window
+closes. An interrupted exit or a filesystem error can leave files behind.
+Downloads the user saves outside the profile remain on disk.
+
 ### Local files and directories
 
 A browser selection establishes the only allowed root for a `file://`
