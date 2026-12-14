@@ -725,8 +725,11 @@ impl<S: Eq + std::hash::Hash> MediaRanges<S> {
     /// seek. Never hold the entries lock while reading from the network.
     pub fn gate(&self, scope: S, req: &Request, meta: &Meta, body: Box<dyn Read + Send>) -> Result<Passed, GateError> {
         const MAX_MEDIA: usize = 256;
-        if !matches!(meta.dest, Destination::Audio | Destination::Video) || meta.mode.is_some() || !applies(meta)
-            || req.method != "GET" || req.body.is_some()
+        // The broker classifies all untyped subresources as no-cors.
+        // Only the original request distinguishes a native media element
+        // from explicit Fetch. The latter must never obtain a seek grant.
+        if !matches!(meta.dest, Destination::Audio | Destination::Video) || req.mode.is_some() || !applies(meta)
+            || req.dest != meta.dest || req.method != "GET" || req.body.is_some()
         {
             return gate(meta, body, false);
         }

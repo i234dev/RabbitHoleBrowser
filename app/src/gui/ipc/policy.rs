@@ -220,10 +220,10 @@ pub fn plan_websocket(url: &Url, protocols: &[String], initiator: Option<&Url>, 
     }
     Ok(match classify(initiator, scope) {
         Initiator::Own => (initiator.cloned(), true),
-        Initiator::Foreign => (initiator.cloned(), false),
+        Initiator::Foreign => return Err(Refusal("foreign WebSocket initiator")),
         Initiator::Unknown => match scope.primary_url() {
             Some(primary) => (Some(primary), true),
-            None => (initiator.cloned(), false),
+            None => return Err(Refusal("no WebSocket site")),
         },
     })
 }
@@ -430,11 +430,10 @@ mod tests {
         let ws = u("wss://a.test/socket");
         let (init, cookies) = plan_websocket(&ws, &[], Some(&u("https://a.test/")), &s).unwrap();
         assert!(cookies && init.unwrap().host == "a.test");
-        let (init, cookies) = plan_websocket(&ws, &[], Some(&u("https://b.test/")), &s).unwrap();
-        assert!(!cookies && init.unwrap().host == "b.test", "a foreign initiator keeps its Origin but sends no cookies");
+        assert!(plan_websocket(&ws, &[], Some(&u("https://b.test/")), &s).is_err());
         let (init, cookies) = plan_websocket(&ws, &[], None, &s).unwrap();
         assert!(cookies && init.unwrap().to_string() == "https://a.test/");
-        assert!(!plan_websocket(&ws, &[], None, &scope(&["file://"])).unwrap().1);
+        assert!(plan_websocket(&ws, &[], None, &scope(&["file://"])).is_err());
         // Schemes and sizes.
         assert!(plan_websocket(&u("https://a.test/"), &[], None, &s).is_err());
         assert!(plan_websocket(&u("file:///x"), &[], None, &s).is_err());

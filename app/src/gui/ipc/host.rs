@@ -3562,13 +3562,13 @@ pub(crate) mod tests {
         assert_eq!(ws.next_event(t), Some(WsEvent::Message(WsMessage::Text(big))));
         ws.close(Some(1000), "bye").unwrap();
         assert!(matches!(ws.next_event(t), Some(WsEvent::Close { code: 1000, .. })));
-        // A foreign initiator keeps its Origin but sends no cookie.
+        // A renderer cannot present an unrelated site as the origin of a
+        // handshake. The valid connection above also checked the actual
+        // Origin, cookie and bidirectional streaming on this same bridge.
         let foreign = u("http://localhost:1/");
         let ws = WebSocket::connect(&renderer_fetcher, &url, &[], Some(&foreign), None).unwrap();
-        assert!(matches!(ws.next_event(t), Some(WsEvent::Open { .. })));
-        assert_eq!(ws.next_event(t), Some(WsEvent::Message(WsMessage::Text("cookie:;origin:http://localhost:1".into()))));
-        ws.close(Some(1000), "bye").unwrap();
-        assert!(matches!(ws.next_event(t), Some(WsEvent::Close { code: 1000, .. })));
+        assert!(matches!(ws.next_event(t), Some(WsEvent::Error(message)) if message.contains("refused")));
+        assert!(matches!(ws.next_event(t), Some(WsEvent::Close { code: 1006, was_clean: false, .. })));
         drop(ws);
         wait_idle(&process);
     }
