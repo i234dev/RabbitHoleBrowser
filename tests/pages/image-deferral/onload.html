@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Waits for every image</title>
+<style>body{margin:0;font:16px sans-serif}section{height:420px}</style>
+<body>
+<p id="status">waiting</p>
+<section><p>Item 0</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 1</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 2</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 3</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 4</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 5</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 6</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 7</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 8</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 9</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 10</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 11</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 12</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 13</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 14</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 15</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 16</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 17</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 18</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 19</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 20</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 21</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 22</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 23</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 24</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 25</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 26</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 27</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 28</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 29</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 30</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 31</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 32</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 33</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 34</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 35</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 36</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 37</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 38</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<section><p>Item 39</p><img src="red_20x10.png" width="320" height="160" alt="" onload="loaded()"></section>
+<script>
+// Writes "done" when every image has fired load. Images far from the viewport
+// load when scrolling brings them near, so this finishes after scrolling.
+var pending = document.images.length, window_loaded = false;
+function loaded() { if (--pending === 0) document.getElementById('status').textContent = 'done'; }
+window.addEventListener('load', function () { window_loaded = true; document.title = 'window load'; });
+</script>

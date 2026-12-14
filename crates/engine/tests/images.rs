@@ -358,3 +358,310 @@ mod image_preload {
         assert_eq!(*broker.blocked.lock().unwrap(), ["/refused"]);
     }
 }
+
+// ---------------------------------------------------------------- deferral
+// Images without `loading=lazy` that are far from the viewport wait for
+// scrolling (docs/image-memory.md).
+
+/// `n` filler blocks of 100px, then the markup.
+fn far_page(markup: &str) -> String {
+    format!(r#"<body style="margin:0"><div style="height:9000px"></div>{markup}</body>"#)
+}
+
+fn engine_without_prefetch() -> Engine {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.loader.prefetch_images = false;
+    engine.loader.defer_offscreen_images = true;
+    engine
+}
+
+fn eval(engine: &Engine, page: &mut Page, js: &str) -> String {
+    engine.eval_in_page(page, js)
+}
+
+#[test]
+fn far_eager_image_waits_for_scroll() {
+    let mut engine = engine_without_prefetch();
+    let html = far_page(r#"<img id=far src="red_20x10.png" width=20 height=10>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    let far = by_id(&page, "far");
+    assert!(!page.images.contains_key(&far), "far eager image must not load");
+    assert_eq!(eval(&engine, &mut page, "document.getElementById('far').complete"), "false");
+    assert_eq!(eval(&engine, &mut page, "document.getElementById('far').naturalWidth"), "0");
+    // The box keeps its attribute size while it waits (no layout shift).
+    assert_eq!(page.rect_of(far).map(|r| (r.w, r.h)), Some((20.0, 10.0)));
+    engine.set_page_scroll(&mut page, 0.0, 8000.0);
+    settle(&engine, &mut page);
+    assert!(page.images.contains_key(&far), "the image loads when it comes near");
+    assert_eq!(eval(&engine, &mut page, "document.getElementById('far').complete"), "true");
+    assert_eq!(eval(&engine, &mut page, "document.getElementById('far').naturalWidth"), "20");
+}
+
+#[test]
+fn deferral_switch_loads_far_images() {
+    let mut engine = engine_without_prefetch();
+    engine.loader.defer_offscreen_images = false;
+    let html = far_page(r#"<img id=far src="red_20x10.png" width=20 height=10>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    assert!(page.images.contains_key(&by_id(&page, "far")));
+}
+
+#[test]
+fn near_and_eager_attribute_images_load_at_once() {
+    let mut engine = engine_without_prefetch();
+    let html = r#"<body style="margin:0"><img id=near src="red_20x10.png" width=20 height=10>
+        <div style="height:9000px"></div><img id=eager loading=eager src="red_20x10.png" width=20 height=10></body>"#;
+    let mut page = engine.load_html(html, base(), VP);
+    settle(&engine, &mut page);
+    assert!(page.images.contains_key(&by_id(&page, "near")));
+    assert!(page.images.contains_key(&by_id(&page, "eager")), "loading=eager is never deferred");
+}
+
+#[test]
+fn deferred_image_does_not_block_window_load() {
+    let mut engine = engine_without_prefetch();
+    let html = far_page(r#"<img id=far src="red_20x10.png" width=20 height=10><script>
+        const far = document.getElementById('far');
+        far.onload = () => { document.title += ',far'; };
+        window.onload = () => { document.title = 'window'; };
+        </script>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    assert_eq!(page.title, "window", "load fired without the far image");
+    engine.set_page_scroll(&mut page, 0.0, 8000.0);
+    settle(&engine, &mut page);
+    assert_eq!(page.title, "window,far", "its own load event fires once it loads");
+}
+
+#[test]
+fn decode_loads_a_deferred_image() {
+    let mut engine = engine_without_prefetch();
+    let html = far_page(r#"<img id=far src="red_20x10.png" width=20 height=10><script>
+        document.getElementById('far').decode().then(() => { document.title = 'decoded'; }, () => { document.title = 'failed'; });
+        </script>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    settle(&engine, &mut page);
+    assert_eq!(page.title, "decoded");
+    assert!(page.images.contains_key(&by_id(&page, "far")));
+}
+
+#[test]
+fn loading_eager_forces_a_deferred_image() {
+    let mut engine = engine_without_prefetch();
+    let html = far_page(r#"<img id=far src="red_20x10.png" width=20 height=10>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    let far = by_id(&page, "far");
+    assert!(!page.images.contains_key(&far));
+    eval(&engine, &mut page, "document.getElementById('far').loading = 'eager'");
+    settle(&engine, &mut page);
+    assert!(page.images.contains_key(&far), "changing loading to eager starts the load");
+}
+
+#[test]
+fn new_image_is_never_deferred_and_script_src_follows_position() {
+    let mut engine = engine_without_prefetch();
+    let html = far_page(r#"<img id=far width=20 height=10><script>
+        var loose = new Image();
+        loose.onload = () => { document.title = 'loose ' + loose.naturalWidth; };
+        loose.src = 'blue_40x20.png';
+        document.getElementById('far').src = 'red_20x10.png';
+        </script>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    assert_eq!(page.title, "loose 40", "an image outside the document loads");
+    let far = by_id(&page, "far");
+    assert!(!page.images.contains_key(&far), "a src set by script defers by position too");
+    engine.set_page_scroll(&mut page, 0.0, 8000.0);
+    settle(&engine, &mut page);
+    assert!(page.images.contains_key(&far));
+}
+
+#[test]
+fn far_background_image_waits_for_scroll() {
+    let mut engine = engine_without_prefetch();
+    let html = r#"<body style="margin:0"><div style="height:9000px"></div>
+        <div id=bg style="height:100px;background:url(blue_40x20.png)"></div></body>"#;
+    let mut page = engine.load_html(html, base(), VP);
+    settle(&engine, &mut page);
+    assert!(page.background_images.is_empty(), "a far background is not fetched");
+    engine.set_page_scroll(&mut page, 0.0, 8500.0);
+    settle(&engine, &mut page);
+    assert_eq!(page.background_images.len(), 1, "it loads when its box comes near");
+}
+
+/// Offsets of every element with an id.
+fn positions(page: &Page) -> Vec<(String, (f32, f32, f32, f32))> {
+    page.doc.descendants(Document::ROOT).filter_map(|n| {
+        let id = page.doc.attr(n, "id")?.to_string();
+        let r = page.rect_of(n)?;
+        Some((id, (r.x, r.y, r.w, r.h)))
+    }).collect()
+}
+
+#[test]
+fn layout_is_the_same_with_and_without_deferral() {
+    let mut html = String::from(r#"<body style="margin:0">"#);
+    for i in 0..40 {
+        // Half the images carry width/height, half take their size from the file.
+        let img = if i % 2 == 0 { r#"<img src="red_20x10.png" width=20 height=10>"# } else { r#"<img src="blue_40x20.png" width=40 height=20 style="display:block">"# };
+        html.push_str(&format!(r#"<div id=m{i} style="height:300px">{img}</div>"#));
+    }
+    html.push_str(r#"<p id=end>end</p></body>"#);
+    let mut with = engine_without_prefetch();
+    let mut page_with = with.load_html(&html, base(), VP);
+    settle(&with, &mut page_with);
+    let waiting = page_with.images.len();
+    assert!(waiting < 40, "some images wait ({waiting} loaded)");
+    // Same sizes once everything loaded.
+    with.load_images_for_capture(&mut page_with, None);
+    settle(&with, &mut page_with);
+    assert_eq!(page_with.images.len(), 40);
+    let mut without = engine_without_prefetch();
+    without.loader.defer_offscreen_images = false;
+    let mut page_without = without.load_html(&html, base(), VP);
+    settle(&without, &mut page_without);
+    assert_eq!(positions(&page_with), positions(&page_without));
+}
+
+#[test]
+fn layout_before_loading_matches_the_attribute_sizes() {
+    let mut html = String::from(r#"<body style="margin:0">"#);
+    for i in 0..30 {
+        html.push_str(&format!(r#"<div id=m{i}><img src="red_20x10.png" width=20 height=10 style="display:block"></div>"#));
+    }
+    html.push_str(r#"<p id=end>end</p></body>"#);
+    let mut with = engine_without_prefetch();
+    let mut deferred = with.load_html(&html, base(), VP);
+    settle(&with, &mut deferred);
+    let mut off = engine_without_prefetch();
+    off.loader.defer_offscreen_images = false;
+    let mut eager = off.load_html(&html, base(), VP);
+    settle(&off, &mut eager);
+    assert_eq!(positions(&deferred), positions(&eager));
+}
+
+#[test]
+fn prefetch_loads_only_the_first_images_when_deferring() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.loader.defer_offscreen_images = true;
+    let mut html = String::from(r#"<body style="margin:0">"#);
+    for i in 0..30 {
+        html.push_str(&format!(r#"<div style="height:700px"><img id=i{i} src="red_20x10.png" width=20 height=10></div>"#));
+    }
+    html.push_str("</body>");
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    let loaded = page.images.len();
+    assert!(loaded >= 1 && loaded < 30, "only near and first images load ({loaded})");
+    let last = by_id(&page, "i29");
+    assert!(!page.images.contains_key(&last));
+    engine.loader.defer_offscreen_images = false;
+    let mut all = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut all);
+    assert_eq!(all.images.len(), 30);
+}
+
+#[test]
+fn page_files_load_and_defer() {
+    // The synthetic pages in tests/pages/image-deferral.
+    let dir = format!("{}/../../tests/pages/image-deferral/", env!("CARGO_MANIFEST_DIR"));
+    let html = std::fs::read_to_string(format!("{dir}long.html")).unwrap();
+    let base = Url::parse(&format!("file://{dir}long.html")).unwrap();
+    let mut engine = engine_without_prefetch();
+    let mut page = engine.load_html(&html, base, VP);
+    settle(&engine, &mut page);
+    assert!(page.images.len() < 20, "{} of 200 images loaded", page.images.len());
+    let last = by_id(&page, "i199");
+    assert!(!page.images.contains_key(&last));
+}
+
+// ------------------------------------------------------------ dropped pixels
+
+fn big_png(color: [u8; 4]) -> String {
+    let path = std::env::temp_dir().join(format!("rh-big-{}-{}.png", std::process::id(), color[0]));
+    let mut img = image::RgbaImage::new(600, 600);
+    for p in img.pixels_mut() {
+        *p = image::Rgba(color);
+    }
+    img.save(&path).unwrap();
+    format!("file://{}", path.display())
+}
+
+/// Tick until the display variants being made have been applied.
+fn settle_variants(engine: &Engine, page: &mut Page) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let _ = engine.tick(page);
+        if (page.images_in_flight() == 0 && engine.image_variants_in_flight(page) == 0) || std::time::Instant::now() > deadline {
+            let _ = engine.tick(page);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn far_pixels_are_dropped_and_come_back() {
+    let near = big_png([200, 0, 0, 255]);
+    let far = big_png([0, 0, 200, 255]);
+    let mut engine = engine_without_prefetch();
+    let html = format!(r#"<body style="margin:0"><img id=a src="{near}" width=600 height=600 style="display:block">
+        <div style="height:12000px"></div><img id=b src="{far}" width=600 height=600 style="display:block"></body>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle_variants(&engine, &mut page);
+    let (a, b) = (by_id(&page, "a"), by_id(&page, "b"));
+    assert_eq!(page.images.get(&a).map(|i| i.width), Some(600));
+    assert!(!page.images.contains_key(&b), "the far image is not loaded");
+    // Scrolling away: the first image's pixels go, the second loads.
+    engine.set_page_scroll(&mut page, 0.0, 12000.0);
+    settle_variants(&engine, &mut page);
+    settle_variants(&engine, &mut page);
+    assert!(page.images.get(&a).is_some_and(|i| i.width <= 16 && i.natural_width == 600), "far pixels dropped: {:?}", page.images.get(&a).map(|i| i.width));
+    assert_eq!(page.images.get(&b).map(|i| i.width), Some(600));
+    assert_eq!(page.rect_of(a).map(|r| (r.w, r.h)), Some((600.0, 600.0)), "layout unchanged");
+    // A little back and forth within the band does not thrash.
+    engine.set_page_scroll(&mut page, 0.0, 11500.0);
+    settle_variants(&engine, &mut page);
+    assert!(page.images.get(&a).is_some_and(|i| i.width <= 16));
+    assert_eq!(page.images.get(&b).map(|i| i.width), Some(600));
+    // Back near the first one: its pixels return.
+    engine.set_page_scroll(&mut page, 0.0, 0.0);
+    settle_variants(&engine, &mut page);
+    settle_variants(&engine, &mut page);
+    assert_eq!(page.images.get(&a).map(|i| i.width), Some(600));
+}
+
+#[test]
+fn script_read_images_keep_their_pixels() {
+    let near = big_png([0, 200, 0, 255]);
+    let mut engine = engine_without_prefetch();
+    let html = format!(r#"<body style="margin:0"><img id=a src="{near}" width=600 height=600 style="display:block">
+        <div style="height:12000px"></div><canvas id=c width=10 height=10></canvas><script>
+        window.onload = () => {{ document.getElementById('c').getContext('2d').drawImage(document.getElementById('a'), 0, 0, 10, 10); }};
+        </script></body>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle_variants(&engine, &mut page);
+    engine.set_page_scroll(&mut page, 0.0, 12000.0);
+    settle_variants(&engine, &mut page);
+    settle_variants(&engine, &mut page);
+    let a = by_id(&page, "a");
+    assert_eq!(page.images.get(&a).map(|i| i.width), Some(600), "an image a script read stays full");
+}
+
+#[test]
+fn capture_loads_far_images() {
+    let mut engine = engine_without_prefetch();
+    let html = far_page(r#"<img id=far src="red_20x10.png" width=20 height=10>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    let far = by_id(&page, "far");
+    assert!(!page.images.contains_key(&far));
+    let rect = page.rect_of(far).unwrap();
+    engine.load_images_for_capture(&mut page, Some(rect));
+    settle(&engine, &mut page);
+    assert!(page.images.contains_key(&far), "an element capture loads the images in its region");
+}
