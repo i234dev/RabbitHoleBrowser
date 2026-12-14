@@ -147,7 +147,7 @@ iframe{display:block;width:230px;height:100px;border:0}
 header{position:sticky;top:50px;margin-left:350px;width:230px;height:100px}
 #clip{overflow:hidden;width:180px;height:68px}
 #cover{position:fixed;left:40px;top:80px;width:60px;height:100px;background:#a165bb;z-index:10}
-#stripe{position:absolute;left:750px;top:355px;width:50px;height:24px;background:#774422}
+#stripe{position:absolute;left:750px;top:810px;width:50px;height:24px;background:#774422}
 </style>
 <script>
 window.actions = '';
@@ -948,10 +948,11 @@ expect-frames 2"#;
             ("initial-again", Some(240)), ("final", Some(240)),
         ] {
             let shot = image::open(dir.join(format!("{name}.png"))).unwrap().into_rgb8();
-            // This stripe moves with the document, so a no-op scroll cannot
-            // masquerade as an immediate repaint with correctly pinned layers.
+            // Row 820 of the document is inside both the first raster and
+            // the one at scroll 780. Check it on the two visits to 340 so a
+            // no-op scroll cannot masquerade as correctly pinned layers.
             let stripe = if header == Some(50) { [0x77, 0x44, 0x22] } else { owner };
-            assert_eq!(shot.get_pixel(770, top + 25).0, stripe, "{name} document scroll");
+            assert_eq!(shot.get_pixel(770, top + 480).0, stripe, "{name} document scroll");
             for y in 0..350 {
                 let pinned = (80..180).contains(&y);
                 let visible = header.is_some_and(|start| (start..start + 68).contains(&y));
