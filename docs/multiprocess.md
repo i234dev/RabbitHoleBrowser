@@ -473,7 +473,8 @@ for the current platform differences.
 | WebRTC (UDP) | renderer | not available in a sandboxed renderer until brokered |
 | Audio output | renderer (own mixer) | the renderer's mixer sends PCM to the browser, which owns the device (one output per renderer) |
 | Fonts | renderer scans system fonts at start | the browser scans once and sends the catalog (faces and file indices, no paths) after `Hello`; a face's file arrives as a read-only descriptor the first time it is needed (`FontOpen`) |
-| Time zone data, `/dev/urandom` | lazily on use | preloaded before entering the sandbox (`getrandom` syscall afterwards) |
+| Time zone data | lazily on use | preloaded during renderer startup |
+| Cryptographic randomness | on demand | operating system source available within the sandbox |
 
 ### Network broker (milestone 2)
 
@@ -717,9 +718,16 @@ for the launch checks. Thread mode has no renderer sandbox on any platform.
   by name later (`timeZone: "Asia/Tokyo"`) reads its zoneinfo file on demand and
   falls back to the embedded database when the read fails, which has the same
   rules.
-- Randomness: `scripting::fill_random` uses `rabbithole_sandbox::random_bytes`
-  (`getrandom` / `getentropy`) and only falls back to `/dev/urandom` when that
-  fails.
+- `scripting::fill_random` and WebSocket framing use
+  `rabbithole_sandbox::random_bytes`. It calls
+  [ProcessPrng](https://learn.microsoft.com/en-us/windows/win32/seccng/processprng)
+  on Windows, `getrandom` on Linux x86-64 and AArch64 and `getentropy` on
+  macOS. A failed operation discards the buffer. Web Crypto reports an
+  error before changing the requested view. Blob and MediaSource URLs
+  enter the registry only after their UUID has been generated. The browser
+  supplies the HTTP/1.1 WebSocket handshake nonce for brokered connections.
+  The renderer generates a fresh mask for each client frame, including
+  control frames. Failure to obtain a mask stops the writer.
 - The browser owns frame and video allocations. The renderer uses the
   [platform-specific transport](#frame-transport) for pixel data.
 

@@ -31,6 +31,10 @@ Open a dedicated folder to allow local pages to use sibling resources.
 Selecting one file limits access to that file. Windows also checks
 directory handles and refuses junctions and offline files.
 
+Web Crypto, blob URLs and WebSocket nonces and masks use operating system
+randomness. If the source fails, `getRandomValues` leaves the destination
+unchanged and reports an error.
+
 The JITs share an executable memory budget. The x86-64 WebAssembly
 compiler loads module literals from data memory. Windows checks page
 permissions, limits DLL loading in child processes and prohibits dynamic
