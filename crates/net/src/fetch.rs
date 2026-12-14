@@ -2252,14 +2252,15 @@ fn orb_blocks_image(req: &Request, url: &Url, headers: &[(String, String)]) -> b
 }
 
 fn wire_content_type(headers: &[(String, String)]) -> (String, Option<String>) {
-    let mut values = headers.iter().filter(|(name, _)| name == "content-type").map(|(_, value)| value.as_str()).peekable();
+    let mut values = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("content-type")).map(|(_, value)| value.as_str()).peekable();
     let Some(&first) = values.peek() else { return parse_content_type("") };
     // Fetch's "extract a MIME type" over every Content-Type value (the
     // last valid type wins; a charset carries over within one essence).
-    // Without a valid type, the first value is read leniently as before.
+    // Keep the legacy type string for invalid fields, but never let a
+    // discarded wildcard supply a charset that ORB did not see.
     let extracted = crate::mime::from_content_type_headers(values);
     if extracted.is_empty() {
-        return parse_content_type(&native_response_value(first));
+        return (parse_content_type(&native_response_value(first)).0, None);
     }
     parse_content_type(&native_response_value(&extracted))
 }
@@ -2706,6 +2707,23 @@ mod tests {
             assert_eq!(response.header("x-raw"), Some("x\u{80}x"));
             assert_eq!(response.header("x-utf8"), Some("x\u{c3}\u{a9}x"));
         }
+    }
+
+    #[test]
+    fn classic_script_encoding_only_uses_a_charset_retained_by_fetch() {
+        let wildcard = ("content-type".to_string(), "*/*; charset=UTF-16".to_string());
+        let (mime, charset) = wire_content_type(std::slice::from_ref(&wildcard));
+        assert_eq!(mime, "*/*");
+        assert_eq!(charset, None);
+        assert_eq!(crate::decode_script(b"x=y", charset.as_deref(), Some("UTF-8")), "x=y");
+        let fields = [
+            ("Content-Type".to_string(), "text/javascript; charset=\"UTF-16BE\"".to_string()),
+            ("content-type".to_string(), "text/javascript".to_string()),
+            wildcard,
+        ];
+        let (mime, charset) = wire_content_type(&fields);
+        assert_eq!(mime, "text/javascript");
+        assert_eq!(charset.as_deref(), Some("utf-16be"));
     }
 
     #[test]
