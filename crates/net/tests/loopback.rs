@@ -504,6 +504,31 @@ fn orb_inspects_the_original_body_before_filtering_sync_fetch_and_cached_respons
 }
 
 #[test]
+fn orb_media_ranges_are_scoped_to_the_brokers_network_context() {
+    let page = serve(Arc::new(|_| (200, vec![], vec![])));
+    let api = serve(Arc::new(|req| {
+        let (range, bytes): (&str, &[u8]) = match req.header("range") {
+            Some("bytes=0-") => ("bytes 0-15/20", b"\0\0\0\x10ftypisom\0\0\0\0"),
+            _ => ("bytes 16-19/20", b"tail"),
+        };
+        (206, hv(&[("Content-Type", "video/mp4"), ("Content-Range", range)]), bytes.to_vec())
+    }));
+    let brokered = || {
+        let mut browser = fetcher();
+        browser.orb = true;
+        let mut client = fetcher();
+        client.network_broker = Some(Arc::new(LocalNetworkBroker { fetcher: browser }));
+        client
+    };
+    let get = |start| Request::get(api.url("/movie")).with_dest(Destination::Video).with_referer(page.url("/")).with_header("Range", &format!("bytes={start}-"));
+    let f = brokered();
+    assert!(matches!(f.request(&get(16)), Err(FetchError::Other(why)) if why.contains("ORB")));
+    assert_eq!(f.request(&get(0)).unwrap().body, b"\0\0\0\x10ftypisom\0\0\0\0");
+    assert!(matches!(brokered().request(&get(16)), Err(FetchError::Other(why)) if why.contains("ORB")));
+    assert_eq!(f.clone().request(&get(16)).unwrap().body, b"tail");
+}
+
+#[test]
 fn cors_semantics() {
     let page = serve(Arc::new(|_req: &Req| (200, vec![], b"page".to_vec())));
     let api = serve(Arc::new(|req: &Req| {

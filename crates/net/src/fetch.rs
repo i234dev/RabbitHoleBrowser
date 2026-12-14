@@ -733,6 +733,7 @@ pub struct NetContext {
     pub client: Arc<Client>,
     pub cache: Option<Arc<HttpCache>>,
     pub preflight: PreflightCache,
+    orb_media: crate::orb::MediaRanges<()>,
     /// Parsed robots.txt per origin (bot profile).
     pub robots: crate::robots::RobotsCache,
     revalidating: Mutex<HashSet<String>>,
@@ -747,7 +748,7 @@ impl std::fmt::Debug for NetContext {
 impl NetContext {
     /// A fresh context with the given cache.
     pub fn new(cache: Option<Arc<HttpCache>>) -> NetContext {
-        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()) }
+        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), orb_media: Default::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()) }
     }
 
     /// The process-wide default context: memory cache (64 MB) backed by
@@ -1781,7 +1782,7 @@ impl Fetcher {
                 None => (out.status, out.headers.as_slice()),
             };
             let meta = crate::orb::Meta { mode: req.mode, dest: req.dest, initiator, url_list: &out.url_list, status, headers };
-            match crate::orb::gate(&meta, out.body, false) {
+            match self.net.orb_media.gate((), req, &meta, out.body) {
                 Ok(passed) => out.body = passed.body,
                 Err(crate::orb::GateError::Blocked(why)) => return Err(FetchError::Other(format!("blocked by ORB: {why}"))),
                 Err(crate::orb::GateError::Read(e)) => return Err(FetchError::Io(e.to_string())),

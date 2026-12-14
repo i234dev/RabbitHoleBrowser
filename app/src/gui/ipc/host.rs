@@ -104,8 +104,6 @@ fn next_buffer_id() -> u32 {
 }
 /// Requests, WebSockets and file reads running at once for one renderer.
 const MAX_STREAMS: usize = 128;
-/// Media URLs remembered per process for ORB (later ranges of an allowed first one).
-const MAX_ORB_MEDIA: usize = 256;
 /// How long the browser waits for the renderer to answer a redirect check
 /// (no answer: the redirect is blocked).
 const REDIRECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -384,8 +382,8 @@ struct Process {
     refused: Mutex<HashSet<&'static str>>,
     /// The tab a request or WebSocket id belongs to (`NetTab`), until its start.
     net_tabs: Mutex<HashMap<u64, (u64, u64)>>,
-    /// Media URLs whose first response passed ORB (later ranges follow it).
-    orb_media: Mutex<HashSet<String>>,
+    /// Verified media starts, partitioned by browser-resolved tab and credentials.
+    orb_media: rabbithole_engine::net::orb::MediaRanges<OrbScope>,
     /// The sandbox layers the renderer reported (None: not reported yet; an
     /// empty list: it runs without a sandbox).
     sandbox: Mutex<Option<Vec<String>>>,
@@ -841,7 +839,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         active: AtomicUsize::new(0),
         refused: Mutex::new(HashSet::new()),
         net_tabs: Mutex::new(HashMap::new()),
-        orb_media: Mutex::new(HashSet::new()),
+        orb_media: Default::default(),
         sandbox: Mutex::new(None),
         #[cfg(any(target_os = "linux", windows))]
         video_bytes: Arc::new(AtomicUsize::new(0)),
@@ -1618,35 +1616,35 @@ fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, h
     }
 }
 
+#[derive(Default, PartialEq, Eq, Hash)]
+struct OrbScope {
+    tab: Option<(u64, u64)>,
+    credentials: bool,
+}
+
 /// Opaque Response Blocking (`rabbithole_net::orb`) for one response of a
 /// renderer's request, between the fetch and the first message to the renderer:
 /// a blocked response becomes a network error and no head or body byte crosses.
 /// Only a cross-origin no-cors response of an ambiguous type is read ahead (up
 /// to the sniff window); same-origin, CORS and navigation responses pass
 /// untouched and undelayed.
-fn orb_gate(process: &Process, req: &Request, url: &Url, url_list: &[Url], status: u16, headers: &[(String, String)], body: &mut Box<dyn Read + Send>) -> Result<(), FetchError> {
+fn orb_gate(process: &Process, scope: OrbScope, req: &Request, response: &mut rabbithole_engine::net::BrokeredResponse) -> Result<(), FetchError> {
     use rabbithole_engine::net::orb::{self, GateError, Meta};
+    let (status, headers) = match &response.raw_head {
+        Some((status, headers)) => (*status, headers.as_slice()),
+        None => (response.status, response.headers.as_slice()),
+    };
     let initiator = req.initiator.as_ref().or(req.referer.as_ref());
     // A chain that is somehow empty must not switch the check off.
-    let only = [url.clone()];
-    let url_list = if url_list.is_empty() { &only[..] } else { url_list };
+    let url_list = if response.url_list.is_empty() { std::slice::from_ref(&response.url) } else { response.url_list.as_slice() };
     let meta = Meta { mode: req.mode, dest: req.dest, initiator, url_list, status, headers };
     if !orb::applies(&meta) {
         return Ok(());
     }
-    let key = url_list.last().map(|u| u.without_fragment().to_string()).unwrap_or_default();
-    let prior = lock(&process.orb_media).contains(&key);
-    let taken = std::mem::replace(body, Box::new(io::empty()));
-    match orb::gate(&meta, taken, prior) {
+    let taken = std::mem::replace(&mut response.body, Box::new(io::empty()));
+    match process.orb_media.gate(scope, req, &meta, taken) {
         Ok(passed) => {
-            *body = passed.body;
-            if passed.checked && matches!(req.dest, rabbithole_engine::net::Destination::Audio | rabbithole_engine::net::Destination::Video) {
-                let mut seen = lock(&process.orb_media);
-                if seen.len() >= MAX_ORB_MEDIA {
-                    seen.clear();
-                }
-                seen.insert(key);
-            }
+            response.body = passed.body;
             Ok(())
         }
         Err(GateError::Blocked(why)) => {
@@ -1741,7 +1739,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         w.save(response);
         return fail(FetchError::Other(loader::DOWNLOAD_TAKEN_MARKER.into()));
     }
-    *lock(&stream.abort) = response.abort;
+    *lock(&stream.abort) = response.abort.take();
     // A cancel that came between the check above and the line before.
     if lock(&stream.state).cancelled {
         if let Some(abort) = lock(&stream.abort).take() {
@@ -1750,11 +1748,8 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         return;
     }
-    let (orb_status, orb_headers) = match &response.raw_head {
-        Some((status, headers)) => (*status, headers.as_slice()),
-        None => (response.status, response.headers.as_slice()),
-    };
-    if let Err(e) = orb_gate(process, &plan.request, &response.url, &response.url_list, orb_status, orb_headers, &mut response.body) {
+    let scope = OrbScope { tab: tab.as_ref().map(|t| (t.tab, t.epoch)), credentials: plan.credentials };
+    if let Err(e) = orb_gate(process, scope, &plan.request, &mut response) {
         if let Some(abort) = lock(&stream.abort).take() {
             abort();
         }
@@ -2846,7 +2841,7 @@ pub(crate) mod tests {
             active: AtomicUsize::new(0),
             refused: Mutex::new(HashSet::new()),
             net_tabs: Mutex::new(HashMap::new()),
-            orb_media: Mutex::new(HashSet::new()),
+            orb_media: Default::default(),
             sandbox: Mutex::new(None),
             #[cfg(target_os = "linux")]
             video_bytes: Arc::new(AtomicUsize::new(0)),
@@ -4662,6 +4657,19 @@ pub(crate) mod tests {
             "/multiple-types" => respond(&mut stream, "text/css", "Content-Type: application/json\r\nX-Content-Type-Options: nosniff\r\n", b"var x;"),
             "/json-as-image" => respond(&mut stream, "image/png", "", br#"{"value":1}"#),
             "/redirect-js" => respond_with(&mut stream, "302 Found", "Location: /js\r\nAccess-Control-Allow-Origin: *\r\n", b"redirect body"),
+            "/redirect-movie" => respond_with(&mut stream, "302 Found", "Location: /movie\r\n", b""),
+            "/movie" | "/still" => {
+                let first = header_of(&head, "Range").as_deref() == Some("bytes=0-");
+                let (span, bytes): (&str, &[u8]) = if !first {
+                    ("16-19", b"tail")
+                } else if path_of(&head) == "/still" {
+                    ("0-15", b"GIF89a0123456789")
+                } else {
+                    ("0-15", b"\0\0\0\x10ftypisom\0\0\0\0")
+                };
+                let headers = format!("Content-Type: application/octet-stream\r\nContent-Range: bytes {span}/20\r\n");
+                respond_with(&mut stream, "206 Partial Content", &headers, bytes);
+            }
             "/nosniff" => respond(&mut stream, "text/plain", "X-Content-Type-Options: nosniff\r\n", b"window.__plain = 1;"),
             "/js" => respond(&mut stream, "text/javascript", "", b"window.__ok = 1;"),
             "/css" => respond(&mut stream, "text/css", "", b"body{background:#0000ff}"),
@@ -4784,6 +4792,35 @@ pub(crate) mod tests {
         let (head, bytes) = raw.fetch(4, element_request(&format!("{b}/json-cors"), Destination::Empty, &a, Some(RequestMode::Cors))).unwrap();
         assert_eq!(head.kind, ResponseType::Cors);
         assert_eq!(bytes, br#"{"shared": 1}"#);
+    }
+
+    #[test]
+    fn orb_media_seeks_preserve_the_origin_destination_and_redirect_target() {
+        let a = format!("http://127.0.0.1:{}/", orb_server());
+        let other = format!("http://127.0.0.1:{}/", orb_server());
+        let b = format!("http://127.0.0.1:{}", orb_server());
+        let (cfg, _jar) = cfg_with_jar();
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let fetch = |id, from: &str, path: &str, dest, start| {
+            let req = element_request(&format!("{b}/{path}"), dest, from, None).with_header("Range", &format!("bytes={start}-"));
+            raw.fetch(id, req)
+        };
+        let blocked = |r: Result<(NetHeadData, Vec<u8>), FetchError>| assert!(r.unwrap_err().to_string().contains("ORB"));
+        let video = Destination::Video;
+        blocked(fetch(1, &a, "redirect-movie", video, 16));
+        let (head, first) = fetch(2, &a, "redirect-movie", video, 0).unwrap();
+        assert_eq!(head.status, 206);
+        assert_eq!(head.url, u(&format!("{b}/movie")));
+        assert_eq!(first, b"\0\0\0\x10ftypisom\0\0\0\0");
+        blocked(fetch(3, &other, "redirect-movie", video, 16));
+        blocked(fetch(4, &a, "redirect-movie", Destination::Audio, 16));
+        blocked(fetch(5, &a, "movie", video, 16));
+        blocked(fetch(6, &a, "redirect-movie", video, 15));
+        assert_eq!(fetch(7, &a, "redirect-movie", video, 16).unwrap().1, b"tail");
+        // A still image is safe to deliver but cannot authorize a movie seek.
+        assert_eq!(fetch(8, &a, "still", video, 0).unwrap().1, b"GIF89a0123456789");
+        blocked(fetch(9, &a, "still", video, 16));
     }
 
     #[test]

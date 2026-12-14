@@ -35,9 +35,9 @@
 //! - no `Content-Type`: with `nosniff` or an error status only an image,
 //!   audio or video signature passes;
 //! - JavaScript, SVG, font loads and wasm: checked for anti-hijacking prefixes.
-//!   Images, audio and video also undergo the document checks. A 206 range of an image or
-//!   media response is allowed only when it starts at byte 0 or an earlier
-//!   range of the same URL was allowed;
+//!   Images, audio and video also undergo the document checks. Nonzero ranges
+//!   require an audio or video element with a previously recognized start
+//!   for the same resource and initiator (see [`MediaRanges`]);
 //! - CSS: allowed.
 //!
 //! What blocking means here: the request fails with a network error. A
@@ -59,9 +59,11 @@
 //! without renderer processes.
 
 use crate::cors::RequestMode;
-use crate::fetch::Destination;
+use crate::fetch::{Destination, Request};
 use crate::url::Url;
+use std::collections::HashMap;
 use std::io::{self, Read};
+use std::sync::Mutex;
 
 /// Bytes of the body looked at when the type alone is not enough.
 pub const SNIFF_WINDOW: usize = 1024;
@@ -146,11 +148,15 @@ fn is_js(essence: &str) -> bool {
     ) || essence.strip_prefix("text/javascript").is_some_and(|rest| matches!(rest, "1.0" | "1.1" | "1.2" | "1.3" | "1.4" | "1.5"))
 }
 
-fn kind_of(headers: &[(String, String)], dest: Destination) -> Kind {
+fn content_type(headers: &[(String, String)]) -> String {
     // Match the type extracted by Fetch, including quoted commas, invalid
     // values and repeated fields. A different first field must not decide ORB.
     let values = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str());
-    let mime = crate::mime::from_content_type_headers(values);
+    crate::mime::from_content_type_headers(values)
+}
+
+fn kind_of(headers: &[(String, String)], dest: Destination) -> Kind {
+    let mime = content_type(headers);
     let e = mime.split(';').next().unwrap_or("");
     if e.is_empty() {
         return Kind::Missing;
@@ -218,11 +224,36 @@ pub(crate) fn blocks_image_headers(headers: &[(String, String)]) -> bool {
     }
 }
 
-/// First byte of a `Content-Range: bytes a-b/c` value; None when absent or malformed.
-fn range_start(headers: &[(String, String)]) -> Option<u64> {
-    let v = header(headers, "content-range")?.trim();
-    let rest = v.strip_prefix("bytes")?.trim_start();
-    rest.split('-').next()?.trim().parse().ok()
+fn decimal(value: &str) -> Option<u64> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// A single, satisfiable byte range (RFC 9110 §14.4). The start alone
+/// cannot establish that the response begins at byte zero.
+fn content_range(headers: &[(String, String)]) -> Option<(u64, Option<u64>)> {
+    let mut fields = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-range"));
+    let value = fields.next()?.1.trim_matches([' ', '\t']);
+    let (unit, spec) = value.split_once(' ')?;
+    if fields.next().is_some() || !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (span, total) = spec.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let (start, end) = (decimal(start)?, decimal(end)?);
+    let length = end.checked_sub(start)?.checked_add(1)?;
+    let total = if total == "*" { None } else { Some(decimal(total)?) };
+    if total.is_some_and(|t| t <= end) {
+        return None;
+    }
+    for (_, value) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-length")) {
+        if decimal(value.trim_matches([' ', '\t']))? != length {
+            return None;
+        }
+    }
+    Some((start, total))
 }
 
 fn origins_differ(a: &Url, b: &Url) -> bool {
@@ -252,15 +283,24 @@ pub fn applies(meta: &Meta) -> bool {
     }
 }
 
-/// The check on the head. `prior_range_allowed`: an earlier response for the
-/// same URL passed the check as a media response (lets later 206 ranges of an
-/// image or media response through, since they do not start at byte 0).
+/// The check on the head. Only [`MediaRanges`] can authorize a subsequent
+/// nonzero range for a previously identified audio or video resource.
 pub fn classify_head(meta: &Meta, prior_range_allowed: bool) -> HeadVerdict {
     let kind = kind_of(meta.headers, meta.dest);
     let nosniff = is_nosniff(meta.headers);
     let ok = (200..300).contains(&meta.status);
     let partial = meta.status == 206;
-    let from_start = range_start(meta.headers) == Some(0);
+    if partial && (!matches!(kind, Kind::Js | Kind::Css) || matches!(meta.dest, Destination::Audio | Destination::Video)) {
+        let Some((start, _)) = content_range(meta.headers) else { return HeadVerdict::Block };
+        if start != 0 {
+            let eligible = matches!(kind, Kind::Media | Kind::Other | Kind::Missing) || (kind == Kind::PlainText && !nosniff);
+            return if prior_range_allowed && eligible && matches!(meta.dest, Destination::Audio | Destination::Video) {
+                HeadVerdict::Allow
+            } else {
+                HeadVerdict::Block
+            };
+        }
+    }
     match kind {
         Kind::Document => HeadVerdict::Block,
         Kind::Html | Kind::Xml | Kind::Json => {
@@ -275,9 +315,6 @@ pub fn classify_head(meta: &Meta, prior_range_allowed: bool) -> HeadVerdict {
         Kind::PlainText | Kind::Other => {
             if (nosniff && kind == Kind::PlainText) || !ok {
                 HeadVerdict::Block
-            } else if partial && !from_start {
-                // The window would not be the start of the document.
-                if prior_range_allowed && matches!(meta.dest, Destination::Audio | Destination::Video | Destination::Image) { HeadVerdict::Allow } else { HeadVerdict::Block }
             } else if nosniff {
                 HeadVerdict::Sniff(Sniff::Media)
             } else {
@@ -287,12 +324,13 @@ pub fn classify_head(meta: &Meta, prior_range_allowed: bool) -> HeadVerdict {
         Kind::Missing => {
             if nosniff || !ok {
                 HeadVerdict::Sniff(Sniff::Media)
+            } else if matches!(meta.dest, Destination::Audio | Destination::Video) {
+                HeadVerdict::Sniff(Sniff::Ambiguous)
             } else {
                 HeadVerdict::Allow
             }
         }
         Kind::Css => HeadVerdict::Allow,
-        Kind::Image | Kind::Media if partial && !from_start && !prior_range_allowed => HeadVerdict::Block,
         Kind::Image | Kind::Media => HeadVerdict::Sniff(Sniff::Ambiguous),
         Kind::Font if meta.dest != Destination::Font => HeadVerdict::Block,
         Kind::Js | Kind::Svg | Kind::Font | Kind::Wasm => HeadVerdict::Sniff(Sniff::Breaker),
@@ -505,17 +543,42 @@ fn starts_json_value(bytes: &[u8]) -> bool {
     !rest.is_empty() && json_value(rest, 0, 0) != Scan::Invalid
 }
 
+/// ISO base media also carries still images. The box marker by itself
+/// neither identifies a movie nor proves that the box is well formed.
+fn iso_brand(b: &[u8]) -> Option<&[u8]> {
+    let size = u32::from_be_bytes(b.get(..4)?.try_into().ok()?);
+    if size < 16 || size % 4 != 0 || size as usize > b.len() || b.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    b.get(8..12)
+}
+
+/// Evidence for subsequent audio/video ranges. Image signatures, arbitrary
+/// bytes with a media label and a response that merely passed ORB do not count.
+fn sniffs_as_audio_or_video(b: &[u8]) -> bool {
+    if let Some(brand) = iso_brand(b) {
+        return matches!(&brand[..3], b"iso" | b"mp4" | b"M4A" | b"M4V" | b"3gp" | b"3g2" | b"cmf")
+            || matches!(brand, b"dash" | b"qt  " | b"avc1" | b"MSNV" | b"F4V ");
+    }
+    if b.len() >= 12 && b.starts_with(b"RIFF") {
+        return matches!(&b[8..12], b"WAVE" | b"AVI ");
+    }
+    if b.starts_with(b"\x1a\x45\xdf\xa3") {
+        let header = &b[..b.len().min(64)];
+        return header.windows(4).any(|s| s == b"webm") || header.windows(8).any(|s| s == b"matroska");
+    }
+    b.starts_with(b"OggS\0") || b.starts_with(b"fLaC") || b.starts_with(b"MThd")
+        || (b.starts_with(b"ID3") && matches!(b.get(3), Some(2..=4)))
+        || (b.len() >= 4 && b[0] == 0xff && matches!(b[1], 0xfa | 0xfb | 0xf2 | 0xf3 | 0xf1 | 0xf9))
+        || (b.len() >= 12 && b.starts_with(b"FORM") && matches!(&b[8..12], b"AIFF" | b"AIFC"))
+}
+
 /// Is this the start of an image, audio or video file?
 pub fn sniffs_as_media(b: &[u8]) -> bool {
-    let sigs: [&[u8]; 14] = [
-        b"\x89PNG", b"\xFF\xD8\xFF", b"GIF87a", b"GIF89a", b"BM", b"\x00\x00\x01\x00", b"ID3", b"OggS", b"fLaC", b"\x1A\x45\xDF\xA3", b"\xFF\xFB", b"\xFF\xF3", b"\xFF\xF2", b"MThd",
-    ];
-    if sigs.iter().any(|s| b.starts_with(s)) {
-        return true;
-    }
-    // RIFF containers (WebP, WAV, AVI) and ISO base media (`ftyp` at 4).
-    (b.len() >= 12 && &b[..4] == b"RIFF" && matches!(&b[8..12], b"WEBP" | b"WAVE" | b"AVI "))
-        || (b.len() >= 8 && &b[4..8] == b"ftyp")
+    let images: &[&[u8]] = &[b"\x89PNG", b"\xFF\xD8\xFF", b"GIF87a", b"GIF89a", b"BM", b"\x00\x00\x01\x00"];
+    images.iter().any(|s| b.starts_with(s)) || sniffs_as_audio_or_video(b)
+        || (b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP")
+        || matches!(iso_brand(b), Some(b"avif" | b"avis" | b"heic" | b"heix" | b"mif1"))
 }
 
 /// The check on the first bytes, for a [`HeadVerdict::Sniff`]. `bytes` is the
@@ -584,6 +647,8 @@ pub struct Passed {
     pub body: Box<dyn Read + Send>,
     /// ORB looked at this response (it was a cross-origin no-cors one).
     pub checked: bool,
+    /// Proof for the first range, before the sniffed bytes are replayed.
+    media_start: bool,
 }
 
 /// Apply ORB to a response. A response ORB does not apply to, or decides by its
@@ -592,10 +657,10 @@ pub struct Passed {
 /// before anything is handed on, and replayed in front of the rest.
 pub fn gate(meta: &Meta, body: Box<dyn Read + Send>, prior_range_allowed: bool) -> Result<Passed, GateError> {
     if !applies(meta) {
-        return Ok(Passed { body, checked: false });
+        return Ok(Passed { body, checked: false, media_start: false });
     }
     match classify_head(meta, prior_range_allowed) {
-        HeadVerdict::Allow => Ok(Passed { body, checked: true }),
+        HeadVerdict::Allow => Ok(Passed { body, checked: true, media_start: false }),
         HeadVerdict::Block => Err(GateError::Blocked(block_reason(meta))),
         HeadVerdict::Sniff(sniff) => {
             let mut body = body;
@@ -620,9 +685,97 @@ pub fn gate(meta: &Meta, body: Box<dyn Read + Send>, prior_range_allowed: bool) 
                     Sniff::Media => "unconfirmed response without an image or media signature",
                     _ => "the body looks like HTML, XML or JSON (or is empty)",
                 })),
-                Verdict::Allow => Ok(Passed { body: Box::new(Replay { head, pos: 0, rest: body }), checked: true }),
+                Verdict::Allow => {
+                    let media_start = matches!(meta.dest, Destination::Audio | Destination::Video)
+                        && matches!(meta.status, 200 | 206) && matches!(sniff, Sniff::Media | Sniff::Ambiguous)
+                        && sniffs_as_audio_or_video(&head);
+                    Ok(Passed { body: Box::new(Replay { head, pos: 0, rest: body }), checked: true, media_start })
+                }
             }
         }
+    }
+}
+
+/// Bounded state for the native media player's range requests. The browser
+/// supplies a tab/epoch and credentials partition, thread mode uses its
+/// network context. Neither exposes a renderer-controlled "subsequent" flag.
+#[derive(Default)]
+pub struct MediaRanges<S> {
+    entries: Mutex<HashMap<MediaResource<S>, Representation>>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct MediaResource<S> {
+    scope: S,
+    origin: String,
+    destination: &'static str,
+    requested: Url,
+    final_url: Url,
+}
+
+#[derive(PartialEq, Eq)]
+struct Representation {
+    mime: String,
+    etag: Option<String>,
+    length: Option<u64>,
+}
+
+impl<S: Eq + std::hash::Hash> MediaRanges<S> {
+    /// Only a recognized prefix of the same GET can authorize a matching
+    /// seek. Never hold the entries lock while reading from the network.
+    pub fn gate(&self, scope: S, req: &Request, meta: &Meta, body: Box<dyn Read + Send>) -> Result<Passed, GateError> {
+        const MAX_MEDIA: usize = 256;
+        if !matches!(meta.dest, Destination::Audio | Destination::Video) || meta.mode.is_some() || !applies(meta)
+            || req.method != "GET" || req.body.is_some()
+        {
+            return gate(meta, body, false);
+        }
+        let (Some(init), Some(target)) = (meta.initiator.filter(|u| u.is_http()), meta.url_list.last()) else {
+            return gate(meta, body, false);
+        };
+        let key = MediaResource {
+            scope,
+            origin: init.origin(),
+            destination: meta.dest.as_str(),
+            requested: req.url.without_fragment(),
+            final_url: target.without_fragment(),
+        };
+        let mut ranges = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("range"));
+        let requested = match ranges.next() {
+            None => Some(0),
+            Some((_, value)) if ranges.next().is_none() => crate::cors::simple_range_start(value.as_bytes()),
+            _ => None,
+        };
+        let entries = || self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // A fresh start invalidates the previous grant, including when the
+        // new response is later refused or its prefix fails to read.
+        if requested == Some(0) || meta.status != 206 {
+            entries().remove(&key);
+        }
+        let (start, length) = if meta.status == 206 {
+            let range = content_range(meta.headers).ok_or(GateError::Blocked("invalid media Content-Range"))?;
+            if requested != Some(range.0) {
+                return Err(GateError::Blocked("media range does not match the request"));
+            }
+            range
+        } else {
+            (0, header(meta.headers, "content-length").and_then(decimal))
+        };
+        let representation = Representation {
+            mime: content_type(meta.headers).split(';').next().unwrap_or("").to_owned(),
+            etag: header(meta.headers, "etag").map(str::to_owned),
+            length,
+        };
+        let prior = start != 0 && entries().get(&key) == Some(&representation);
+        let passed = gate(meta, body, prior)?;
+        if requested == Some(0) && passed.media_start {
+            let mut entries = entries();
+            if entries.len() >= MAX_MEDIA {
+                entries.clear();
+            }
+            entries.insert(key, representation);
+        }
+        Ok(passed)
     }
 }
 
@@ -855,7 +1008,8 @@ mod tests {
         assert_eq!(Case::untyped(Image, 200).nosniff().run(b"\x89PNG\r\n\x1a\n"), Allow);
         assert_eq!(Case::untyped(Image, 200).nosniff().run(b"{\"secret\":true}"), Block);
         assert_eq!(Case::untyped(Script, 200).nosniff().run(b"alert(1)"), Block);
-        assert_eq!(Case::untyped(Video, 200).nosniff().run(b"\0\0\0\x18ftypmp42"), Allow);
+        assert_eq!(Case::untyped(Video, 200).nosniff().run(b"\0\0\0\x18ftypmp42"), Block, "truncated box");
+        assert_eq!(Case::untyped(Video, 200).nosniff().run(b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom"), Allow);
         assert_eq!(Case::untyped(Image, 200).nosniff().run(b"RIFF\x24\0\0\0WEBPVP8 "), Allow);
         assert_eq!(Case::untyped(Image, 200).nosniff().run(b"GIF89a"), Allow);
     }
@@ -975,6 +1129,75 @@ mod tests {
         assert_eq!(script.run_prior(b"abcde", true), Block);
         // A protected label is blocked even when partial.
         assert_eq!(Case::new(Video, "application/json", 206).header("content-range", "bytes 0-3/10").run(b"{}"), Block);
+    }
+
+    #[test]
+    fn a_partial_response_needs_one_valid_content_range() {
+        // WPT fetch/orb/tentative/content-range.sub.any.js and malformed
+        // variants. Never infer a zero offset from a prefix of a bad field.
+        let image = || Case::new(Empty, "image/png", 206).mode(RequestMode::NoCors);
+        for bad in [
+            "bytes 0", "bytes 0-", "bytes0-9/10", "bytes +0-9/10", "bytes 0--9/10", "bytes 0-9/9",
+            "bytes 9-0/10", "bytes 0-9/0", "bytes 0-9/", "bytes 0-0/1 trailing", "bytes 0-0/1, bytes 1-2/3",
+            "bytes */10", "bytes 0-18446744073709551615/*", "bytes 0-9/18446744073709551616",
+        ] {
+            assert_eq!(image().header("Content-Range", bad).run(b"GIF89a"), Block, "{bad}");
+            assert_eq!(Case::new(Video, "video/mp4", 206).header("Content-Range", bad).run_prior(b"tail", true), Block, "{bad}");
+        }
+        assert_eq!(image().header("Content-Range", "bytes 0-5/10").header("content-range", "bytes 0-5/10").run(b"GIF89a"), Block);
+        assert_eq!(image().header("Content-Range", "bytes 0-5/10").header("Content-Length", "4").run(b"GIF89a"), Block);
+        assert_eq!(image().header("Content-Range", "Bytes 0-5/*").header("Content-Length", "6").run(b"GIF89a"), Allow);
+        assert_eq!(image().header("Content-Range", "bytes 1-6/10").run_prior(b"GIF89a", true), Block);
+        assert_eq!(Case::untyped(Image, 206).run(b"GIF89a"), Block);
+        assert_eq!(Case::untyped(Script, 206).header("Content-Range", "bytes 1-2/3").run(b"ok"), Block);
+    }
+
+    #[test]
+    fn subsequent_ranges_require_a_matching_request_and_recognized_prefix() {
+        let ranges = MediaRanges::<u8>::default();
+        let init = u("https://a.test/");
+        let list = [u("https://b.test/movie")];
+        let req = |offset| Request::get(list[0].clone()).with_dest(Video).with_header("Range", &format!("bytes={offset}-"));
+        let run = |scope, req: Request, range, etag, bytes: &[u8]| {
+            let headers = hdrs(&[("Content-Type", "application/octet-stream"), ("Content-Range", range), ("ETag", etag)]);
+            let meta = Meta { mode: None, dest: req.dest, initiator: Some(&init), url_list: &list, status: 206, headers: &headers };
+            let passed = ranges.gate(scope, &req, &meta, Box::new(io::Cursor::new(bytes.to_vec())))?;
+            let mut out = Vec::new();
+            passed.body.take(64).read_to_end(&mut out).unwrap();
+            Ok::<_, GateError>(out)
+        };
+        let first = "bytes 0-15/20";
+        let next = "bytes 16-19/20";
+        let tail = || run(1, req(16), next, "\"a\"", b"tail");
+        let blocked = |result| assert!(matches!(result, Err(GateError::Blocked(_))));
+        blocked(tail());
+        for prefix in [b"GIF89a0123456789", b"\0\0\0\x10ftypavif\0\0\0\0", b"xxxxftypisom\0\0\0\0", b"arbitrary prefix"] {
+            assert_eq!(run(1, req(0), first, "\"a\"", prefix).unwrap(), prefix);
+            blocked(tail());
+        }
+        let movie = b"\0\0\0\x10ftypisom\0\0\0\0";
+        assert_eq!(run(1, req(0), first, "\"a\"", movie).unwrap(), movie);
+        blocked(run(2, req(16), next, "\"a\"", b"tail"));
+        blocked(run(1, req(16).with_dest(Audio), next, "\"a\"", b"tail"));
+        blocked(run(1, req(16), next, "\"b\"", b"tail"));
+        blocked(run(1, req(16), "bytes 16-19/21", "\"a\"", b"tail"));
+        blocked(run(1, req(15), next, "\"a\"", b"tail"));
+        blocked(run(1, req(16).with_header("Range", "bytes=1-"), next, "\"a\"", b"tail"));
+        assert_eq!(tail().unwrap(), b"tail");
+        // A new refused start must not leave the previous grant active.
+        blocked(run(1, req(0), first, "\"a\"", b"<html>not media!"));
+        blocked(tail());
+    }
+
+    #[test]
+    fn audio_and_video_signatures_are_distinct_from_still_images() {
+        for prefix in [&b"ID3\x04"[..], b"OggS\0", b"fLaC", b"RIFF\0\0\0\0WAVE", b"\x1aE\xdf\xa3\x9fB\x82\x84webm", b"\0\0\0\x10ftypM4A \0\0\0\0", b"\0\0\0\x10ftypiso5\0\0\0\0"] {
+            assert!(sniffs_as_audio_or_video(prefix), "{prefix:?}");
+        }
+        for prefix in [&b"GIF89a"[..], b"RIFF\0\0\0\0WEBP", b"\0\0\0\x10ftypavif\0\0\0\0", b"\x89PNG\r\n\x1a\n"] {
+            assert!(sniffs_as_media(prefix));
+            assert!(!sniffs_as_audio_or_video(prefix));
+        }
     }
 
     #[test]

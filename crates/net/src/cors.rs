@@ -300,7 +300,7 @@ pub fn is_safelisted_request_header_bytes(name: &str, value: &[u8]) -> bool {
 /// Fetch "parse a single range header value" without whitespace, for the
 /// `Range` safelist: `bytes=<start>-[<end>]` with a start, and an end not
 /// before it. Returns the start.
-fn simple_range_start(value: &[u8]) -> Option<u64> {
+pub(crate) fn simple_range_start(value: &[u8]) -> Option<u64> {
     let rest = value.strip_prefix(b"bytes=")?;
     let digits = |s: &[u8]| s.iter().take_while(|b| b.is_ascii_digit()).count();
     let n = digits(rest);
