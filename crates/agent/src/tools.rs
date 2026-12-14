@@ -106,8 +106,7 @@ pub fn definitions() -> Vec<Value> {
             } } }),
         json!({ "name": "debug", "description": "Evaluate JS/await; console, log=script|json, live view, stats. follow=true follows script navigation.",
             "inputSchema": { "type": "object", "properties": {
-                "eval": { "type": "string" }, "timeout": { "type": "integer", "minimum": 1, "description": "Milliseconds; default auto-wait cap" }, "follow": { "type": "boolean", "default": false }, "console": { "type": "boolean" }, "clear": { "type": "boolean" }, "log": { "type": "string" }, "live": { "type": "boolean" }, "stats": { "type": "boolean" },
-                "memory": { "type": "boolean", "description": "JSON memory report per tab (after a full GC) with fonts, caches, allocator and OS totals; gc=false skips the GC" }, "gc": { "type": "boolean", "default": true }
+                "eval": { "type": "string" }, "timeout": { "type": "integer", "minimum": 1, "description": "Milliseconds; default auto-wait cap" }, "follow": { "type": "boolean", "default": false }, "console": { "type": "boolean" }, "clear": { "type": "boolean" }, "log": { "type": "string" }, "live": { "type": "boolean" }, "stats": { "type": "boolean" }
             } } }),
         json!({ "name": "batch", "description": "Run 1–20 tools in order; no nesting. Stops at first failure with counts. Earlier results <200 chars, last full; full=true keeps all text.",
             "inputSchema": { "type": "object", "properties": {
@@ -1908,6 +1907,8 @@ fn debug(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             Agent::rss_kb().map(|k| format!("{:.1} MB", k as f64 / 1024.0)).unwrap_or_else(|| "n/a".into())
         ));
     }
+    // Diagnostics, not advertised in the tool schema (its size is capped):
+    // `debug {"memory":true}` returns the JSON memory report, `"gc":false` skips the collection.
     if b(a, "memory").unwrap_or(false) {
         let gc = b(a, "gc").unwrap_or(true);
         let engine = &agent.engine;
