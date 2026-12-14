@@ -1757,11 +1757,13 @@ struct OrbScope {
 /// Opaque Response Blocking (`rabbithole_net::orb`) for one response of a
 /// renderer's request, between the fetch and the first message to the renderer:
 /// a blocked response becomes a network error and no head or body byte crosses.
-/// Only a cross-origin no-cors response of an ambiguous type is read ahead (up
-/// to the sniff window); same-origin, CORS and navigation responses pass
-/// untouched and undelayed.
-fn orb_gate(process: &Process, scope: OrbScope, req: &Request, response: &mut rabbithole_engine::net::BrokeredResponse) -> Result<(), FetchError> {
-    use rabbithole_engine::net::orb::{self, GateError, Meta};
+/// Same-origin, CORS and navigation responses pass without read-ahead.
+/// Ambiguous scripts must pass a bounded, isolated, whole-source check.
+fn orb_gate(
+    process: &Process, stream: &NetStream, scope: OrbScope, req: &Request,
+    response: &mut rabbithole_engine::net::BrokeredResponse,
+) -> Result<(), FetchError> {
+    use rabbithole_engine::net::{orb::{self, GateError, Meta}, Destination};
     let (status, headers) = match &response.raw_head {
         Some((status, headers)) => (*status, headers.as_slice()),
         None => (response.status, response.headers.as_slice()),
@@ -1776,7 +1778,15 @@ fn orb_gate(process: &Process, scope: OrbScope, req: &Request, response: &mut ra
         return Ok(());
     }
     let taken = std::mem::replace(&mut response.body, Box::new(io::empty()));
-    match process.orb_media.gate(scope, req, &meta, taken) {
+    let validate = |bytes: &[u8], charset: Option<&str>| {
+        if lock(&stream.state).cancelled || process.closing.load(Ordering::SeqCst) {
+            return false;
+        }
+        let fallback = if req.dest == Destination::Script { req.script_encoding } else { None };
+        let encoding = charset.and_then(rabbithole_net::script_encoding).or(fallback);
+        super::orb_parser::validates_script(bytes, encoding)
+    };
+    match process.orb_media.gate_protected(scope, req, &meta, taken, validate) {
         Ok(passed) => {
             response.body = passed.body;
             Ok(())
@@ -1905,7 +1915,14 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         return;
     }
     let scope = OrbScope { tab: tab.as_ref().map(|t| (t.tab, t.epoch)), credentials: plan.credentials };
-    if let Err(e) = orb_gate(process, scope, &plan.request, &mut response) {
+    let check = orb_gate(process, stream, scope, &plan.request, &mut response);
+    // Admission and parsing may have outlived their initiating document.
+    if lock(&stream.state).cancelled || process.closing.load(Ordering::SeqCst) {
+        if let Some(abort) = lock(&stream.abort).take() { abort(); }
+        finished.set(true);
+        return;
+    }
+    if let Err(e) = check {
         if let Some(abort) = lock(&stream.abort).take() {
             abort();
         }
@@ -4834,6 +4851,18 @@ pub(crate) mod tests {
             "/plain-html" => respond(&mut stream, "text/plain", "", b"  <html><body>private"),
             "/plain-json" => respond(&mut stream, "text/plain", "", b")]}'\n{\"secret\": 1}"),
             "/plain-js" => respond(&mut stream, "text/plain", "", b"window.__plain = 1;"),
+            "/padded-json" | "/invalid-script" | "/padded-script" => {
+                let mut bytes = vec![b' '; 4096];
+                let end: &[u8] = match path_of(&head).as_str() {
+                    "/padded-json" => br#"{"value":100}"#,
+                    "/invalid-script" => b"function broken() {",
+                    _ => b"throw new Error('syntax only');",
+                };
+                bytes.extend_from_slice(end);
+                respond(&mut stream, "text/plain", "", &bytes);
+            }
+            "/json-label" => respond(&mut stream, "application/json", "", b"\"use strict\"; window.ok = true;"),
+            "/not-an-image" => respond(&mut stream, "image/png", "", b"plain data"),
             "/multiple-types" => respond(&mut stream, "text/css", "Content-Type: application/json\r\nX-Content-Type-Options: nosniff\r\n", b"var x;"),
             "/json-as-image" => respond(&mut stream, "image/png", "", br#"{"value":1}"#),
             "/redirect-js" => respond_with(&mut stream, "302 Found", "Location: /js\r\nAccess-Control-Allow-Origin: *\r\n", b"redirect body"),
@@ -4864,10 +4893,12 @@ pub(crate) mod tests {
                 } else {
                     "text/plain"
                 };
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: 20\r\nConnection: close\r\n\r\nabc").as_bytes());
+                let bytes: &[u8] = if ct == "image/png" { &png[..20] } else { b"abcdefghijklmnopqrst" };
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: 20\r\nConnection: close\r\n\r\n").as_bytes());
+                let _ = stream.write_all(&bytes[..3]);
                 let _ = stream.flush();
                 std::thread::sleep(Duration::from_millis(1000));
-                let _ = stream.write_all(b"defghijklmnopqrst");
+                let _ = stream.write_all(&bytes[3..]);
             }
             _ => respond(&mut stream, "text/plain", "", b"ok"),
         })
@@ -4902,6 +4933,12 @@ pub(crate) mod tests {
             ("/plain-html", Destination::Script, None, true),
             ("/plain-json", Destination::Script, None, true),
             ("/plain-json", Destination::Empty, Some(RequestMode::NoCors), true),
+            ("/padded-json", Destination::Script, None, true),
+            ("/padded-json", Destination::Empty, Some(RequestMode::NoCors), true),
+            ("/invalid-script", Destination::Script, None, true),
+            ("/not-an-image", Destination::Image, None, true),
+            ("/padded-script", Destination::Script, None, false),
+            ("/json-label", Destination::Script, None, false),
             ("/multiple-types", Destination::Style, None, true),
             ("/json-as-image", Destination::Image, None, true),
             ("/nosniff", Destination::Script, None, true),
@@ -4998,8 +5035,8 @@ pub(crate) mod tests {
         blocked(fetch(5, &a, "movie", video, 16));
         blocked(fetch(6, &a, "redirect-movie", video, 15));
         assert_eq!(fetch(7, &a, "redirect-movie", video, 16).unwrap().1, b"tail");
-        // A still image is safe to deliver but cannot authorize a movie seek.
-        assert_eq!(fetch(8, &a, "still", video, 0).unwrap().1, b"GIF89a0123456789");
+        // An initial media load must match audio/video even at byte zero.
+        blocked(fetch(8, &a, "still", video, 0));
         blocked(fetch(9, &a, "still", video, 16));
     }
 

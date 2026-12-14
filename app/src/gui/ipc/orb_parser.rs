@@ -303,7 +303,7 @@ fn is_script(bytes: &[u8], encoding: Option<&str>) -> bool {
     if serde_json::from_slice::<IgnoredAny>(bytes).is_ok() { return false; }
     // Decode the same way as the classic script loader, with the BOM taking
     // priority over the supplied label. Reject JSON in either representation.
-    let source = rabbithole_net::decode_text(bytes, encoding);
+    let source = rabbithole_net::decode_script(bytes, encoding, None);
     if source.as_bytes() != bytes && serde_json::from_str::<IgnoredAny>(&source).is_ok() { return false; }
 
     use rabbithole_js::parser::{parse_program, skips_bodies, validate_program};
