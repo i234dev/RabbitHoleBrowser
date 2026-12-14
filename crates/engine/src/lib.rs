@@ -203,11 +203,12 @@ impl Page {
     pub fn memory_report(&mut self) -> PageMemory {
         let mut m = PageMemory { process_bytes: rabbithole_script::js::alloc::process_bytes_in_use(), ..Default::default() };
         let mut seen: HashSet<*const Image> = HashSet::new();
-        self.add_memory(&mut m, &mut seen);
+        let mut heaps: HashSet<usize> = HashSet::new();
+        self.add_memory(&mut m, &mut seen, &mut heaps);
         m
     }
 
-    fn add_memory(&mut self, m: &mut PageMemory, seen: &mut HashSet<*const Image>) {
+    fn add_memory(&mut self, m: &mut PageMemory, seen: &mut HashSet<*const Image>, heaps: &mut HashSet<usize>) {
         for img in self.images.values() {
             if seen.insert(Arc::as_ptr(img)) {
                 let (a, b) = img.heap_bytes();
@@ -218,14 +219,18 @@ impl Page {
         }
         m.display_items += self.display_list.items.len();
         if let Some(host) = self.script.host.as_mut() {
-            let (live, slots, bytes) = host.realm().heap_report();
-            m.js_live_objects += live;
-            m.js_slots += slots;
-            m.thread_bytes = m.thread_bytes.max(bytes);
+            let realm = host.realm();
+            // Frames of one page may share its script heap: count it once.
+            if heaps.insert(&realm.heap as *const _ as usize) {
+                let (live, slots, bytes) = realm.heap_report();
+                m.js_live_objects += live;
+                m.js_slots += slots;
+                m.thread_bytes = m.thread_bytes.max(bytes);
+            }
         }
         for child in self.frames.children.iter_mut() {
             if let Some(p) = child.page.as_mut() {
-                p.add_memory(m, seen);
+                p.add_memory(m, seen, heaps);
             }
         }
     }
