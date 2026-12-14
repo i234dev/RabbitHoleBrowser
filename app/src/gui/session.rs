@@ -18,6 +18,8 @@
 //! click-text TEXT      (script click on the first link or button with that text)
 //! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
 //! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
+//! wait-eval JS EXPECTED    (poll a read-only expression for up to 20 seconds)
+//! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
 //! ```
@@ -56,6 +58,18 @@ fn wheel_input(arg: &str) -> Result<[f32; 4], &'static str> {
         return Err("wheel needs X Y DX DY");
     }
     Ok(out)
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+fn frame_expectation(arg: &str) -> Result<(usize, Duration), &'static str> {
+    let mut args = arg.split_whitespace();
+    let count = args.next().and_then(|s| s.parse().ok()).ok_or("expect-frames needs a count")?;
+    let seconds = args.next().unwrap_or("20").parse::<f64>().ok().filter(|s| (0.0..=600.0).contains(s))
+        .ok_or("expect-frames timeout must be between 0 and 600 seconds")?;
+    if args.next().is_some() {
+        return Err("expect-frames needs a count and optional seconds");
+    }
+    Ok((count, Duration::from_secs_f64(seconds)))
 }
 
 /// Log lines about refused requests and protocol trouble (stderr is teed).
@@ -215,6 +229,10 @@ impl Session {
             }
         }
         let current = self.app.tab_index(tab).and_then(|i| self.app.tabs[i].content.as_ref()).is_some_and(|c| c.epoch == epoch);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let current = current || (matches!(&msg, FromContent::Crashed(_)) && self.app.tabs.iter().any(|t| {
+            t.embeds.live_frames().any(|(c, _)| c.tab_id == tab && c.epoch == epoch)
+        }));
         match &msg {
             FromContent::Frame(_) if current => self.stats.frames += 1,
             FromContent::Crashed(why) if current => {
@@ -235,6 +253,8 @@ impl Session {
             if let Some(pid) = now.0 {
                 self.stats.pids.insert(pid);
             }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            self.stats.pids.extend(t.embeds.live_frames().filter_map(|(c, _)| c.renderer_pid()));
             match self.seen.get(&t.id) {
                 Some(old) if old.1 != now.1 && old.2 != now.2 => self.stats.swaps += 1,
                 _ => {}
@@ -403,15 +423,25 @@ impl Session {
                 need("JavaScript")?;
                 self.eval(arg)
             }
-            "expect-eval" => {
-                let (js, expected) = arg.rsplit_once(char::is_whitespace).ok_or("expect-eval needs JS and the expected text")?;
-                let got = self.eval(js.trim())?;
-                let plain = got.trim().trim_matches('"').trim_matches('\'');
-                if got.trim() == expected || plain == expected {
-                    Ok(got)
-                } else {
-                    Err(format!("expected {expected}, got {got}"))
+            "expect-eval" | "wait-eval" => {
+                let (js, expected) = arg.rsplit_once(char::is_whitespace).ok_or_else(|| format!("{cmd} needs JS and the expected text"))?;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let got = self.eval(js.trim())?;
+                    let plain = got.trim().trim_matches('"').trim_matches('\'');
+                    if got.trim() == expected || plain == expected {
+                        return Ok(got);
+                    }
+                    if cmd == "expect-eval" || Instant::now() >= deadline {
+                        return Err(format!("expected {expected}, got {got}"));
+                    }
+                    self.pump(FRAME);
                 }
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            "expect-frames" => {
+                let (count, limit) = frame_expectation(arg)?;
+                self.expect_frames(count, limit)
             }
             "expect-url" => {
                 need("a text")?;
@@ -453,6 +483,41 @@ impl Session {
             }
             other => Err(format!("unknown command `{other}`")),
         }
+    }
+
+    /// Check the browser-owned tree. A pending handle counts as live, so a
+    /// pending denial cannot satisfy zero, and a commit without pixels cannot
+    /// satisfy a positive expectation. Same-site children may share a worker,
+    /// but no embedded worker may belong to any open top-level tab.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn expect_frames(&mut self, count: usize, limit: Duration) -> Result<String, String> {
+        if !sites::active() {
+            return Err("expect-frames requires site renderer processes".into());
+        }
+        let owner = self.app.tab().ok_or("no active tab")?.id;
+        let mut observed = String::new();
+        let ready = self.pump_until(limit, |s| {
+            let Some(tab) = s.app.tab().filter(|t| t.id == owner) else { return false };
+            let frames = tab.embeds.live_frames().collect::<Vec<_>>();
+            let painted = frames.iter().filter(|(_, raster)| *raster).count();
+            let pids = frames.iter().filter_map(|(c, _)| c.renderer_pid()).collect::<Vec<_>>();
+            let top = s.active_pid();
+            observed = format!("top={top:?} live={} painted={painted} pids={pids:?}", frames.len());
+            if top.is_none() || tab.is_loading() || tab.frame.is_none() || frames.len() != count || painted != count || pids.len() != count {
+                return false;
+            }
+            let mut tops = s.app.tabs.iter().filter_map(|t| t.content.as_ref()?.renderer_pid());
+            !tops.any(|pid| pids.contains(&pid))
+        });
+        if !ready {
+            return Err(format!("expected {count} isolated frames within {limit:?}, observed {observed}"));
+        }
+        let tab = self.app.tab().ok_or("no active tab")?;
+        for (c, _) in tab.embeds.live_frames() {
+            let layers = c.sandbox_layers().map(|l| l.join("+")).unwrap_or_default();
+            println!("  isolated-frame pid={} site={} sandbox={}", c.renderer_pid().unwrap_or_default(), c.site().unwrap_or("-"), layers);
+        }
+        Ok(observed)
     }
 
     /// Evaluate script in the active tab and wait for the result.
@@ -647,7 +712,16 @@ fn tee_stderr() {
 
 #[cfg(test)]
 mod tests {
-    use super::{js_string, wheel_input};
+    use super::{frame_expectation, js_string, wheel_input};
+
+    #[test]
+    fn frame_expectations_require_a_count_and_a_bounded_timeout() {
+        assert_eq!(frame_expectation("0"), Ok((0, std::time::Duration::from_secs(20))));
+        assert_eq!(frame_expectation("2 0.25"), Ok((2, std::time::Duration::from_millis(250))));
+        for bad in ["", "-1", "1.5", "1 inf", "1 NaN", "1 -2", "1 601", "1 2 3"] {
+            assert!(frame_expectation(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn wheel_requires_four_finite_coordinates_and_deltas() {
