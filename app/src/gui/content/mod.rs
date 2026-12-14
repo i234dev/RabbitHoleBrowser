@@ -127,6 +127,10 @@ pub struct KeyInput {
 /// Messages from the UI thread to a content thread.
 #[derive(Debug, Clone)]
 pub enum ToContent {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    RemoteLoaded { id: u64, navigation: u64 },
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
     /// Load a URL (already checked by the UI: no internal schemes).
     Navigate { request: Request, push_history: bool },
     /// A real top-level proxy command; only its owning context may consume it.
@@ -294,6 +298,10 @@ impl OrientationLock {
 /// Messages from a content thread to the UI thread.
 #[derive(Debug, Clone)]
 pub enum FromContent {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    RemoteFrames(crate::gui::ipc::embedding::Snapshot),
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    RemoteMessage(rabbithole_engine::RemoteMessage),
     Frame(Frame),
     VideoReady,
     /// A new document replaced the old one (first paint follows).
@@ -362,6 +370,8 @@ pub type Sink = Arc<dyn Fn(u64, u64, FromContent) + Send + Sync>;
 /// Everything a content thread needs to start.
 #[derive(Clone)]
 pub struct ContentConfig {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub embedding: Option<crate::gui::ipc::embedding::Embedding>,
     pub window_context: Option<WindowBinding>,
     /// Template loader (shares caches and cookies with the UI's).
     pub loader: Loader,

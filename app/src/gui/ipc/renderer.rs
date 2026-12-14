@@ -655,9 +655,11 @@ impl NetworkBroker for RemoteNetworkBroker {
         let id = self.net.next_id();
         let stream = Arc::new(Stream { state: Mutex::new(StreamState::default()), cv: Condvar::new(), check: redirect_check.cloned() });
         lock(&self.net.streams).insert(id, stream.clone());
-        // Only the top-level navigation of a tab (set by the load thread for
-        // its first request) is a candidate to move or to become a download.
-        let top_level = crate::gui::loader::take_top_level_navigation() && req.dest == rabbithole_engine::net::Destination::Document;
+        // A worker's main navigation can be an IFrame for an embedded
+        // worker. A local subframe has no main-navigation marker.
+        use rabbithole_engine::net::Destination;
+        let top_level = crate::gui::loader::take_top_level_navigation()
+            && matches!(req.dest, Destination::Document | Destination::IFrame);
         match self.tab.filter(|_| top_level) {
             Some((tab, epoch)) => self.net.out.send(&ToBrowser::NetStartNav { id, tab, epoch, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() }),
             None => {
@@ -1546,9 +1548,14 @@ impl Proc {
             std::process::exit(3);
         };
         let out = self.out.clone();
-        let hook: DownloadHook = Arc::new(move |request: Request| out.send(&ToBrowser::Download { tab, epoch, request }));
+        let embedded = config.embedding.is_some();
+        let hook: DownloadHook = Arc::new(move |request: Request| {
+            // Embedded documents have no download-manager route.
+            if !embedded { out.send(&ToBrowser::Download { tab, epoch, request }); }
+        });
         let backend: Arc<dyn ContextBackend> = Arc::new(RemoteContexts(self.rpc.clone()));
-        let window_context = config.window.take().map(|(id, blank)| WindowBinding::remote(backend, id, blank, tab, epoch));
+        let window_context = config.window.take().filter(|_| !embedded)
+            .map(|(id, blank)| WindowBinding::remote(backend, id, blank, tab, epoch));
         // The tab's own loader: the same network broker, but one that knows
         // the tab (its top-level navigation is reported as such).
         let mut loader = base.loader.clone();
@@ -1565,7 +1572,8 @@ impl Proc {
             system_fonts: config.system_fonts,
             console_to_stderr: config.console_to_stderr,
             download: Some(hook),
-            site: None,
+            site: config.site,
+            embedding: config.embedding,
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
@@ -1617,6 +1625,8 @@ struct ContentConfigParts {
     system_fonts: bool,
     console_to_stderr: bool,
     window: Option<(u64, bool)>,
+    site: Option<String>,
+    embedding: Option<super::embedding::Embedding>,
 }
 
 fn write_frame_metadata(w: &mut Writer, frame: &Frame, video: Option<&VideoInfo>) {
@@ -1864,8 +1874,8 @@ pub fn run() -> i32 {
                     self_check::run(&proc.out);
                 }
             }
-            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window } => {
-                proc.start_tab(tab, epoch, ContentConfigParts { settings, view, system_fonts, console_to_stderr, window });
+            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window, site, embedding } => {
+                proc.start_tab(tab, epoch, ContentConfigParts { settings, view, system_fonts, console_to_stderr, window, site, embedding });
             }
             ToRenderer::ToTab { tab, epoch, msg } => proc.to_tab(tab, epoch, msg),
             ToRenderer::Release { tab, epoch, buffer } => {

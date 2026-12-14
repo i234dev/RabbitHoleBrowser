@@ -220,6 +220,9 @@ pub struct Frame {
     pub scale: f32,
     /// Page scroll the frame was painted for (fixed boxes sit there).
     pub scroll: (f32, f32),
+    /// Only composite remote children belonging to this layout snapshot.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub remote_revision: u64,
     /// Document size (CSS px).
     pub content: (f32, f32),
     /// Page background (fills what the frame does not cover).
@@ -423,6 +426,8 @@ mod tests {
             origin: (0.0, 50.0),
             scale: 1.0,
             scroll: (0.0, 60.0),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            remote_revision: 0,
             content: (2.0, 1000.0),
             background: Color::WHITE,
             layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
@@ -446,6 +451,8 @@ mod tests {
             origin: (0.0, origin_y),
             scale: 1.0,
             scroll: (0.0, 0.0),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            remote_revision: 0,
             content: (2.0, 1000.0),
             background: Color::rgb(1, 2, 3),
             layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),

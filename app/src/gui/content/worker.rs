@@ -232,7 +232,13 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[path = "remote.rs"]
+mod remote;
+
 struct Worker {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    remote: remote::State,
     tab_id: u64,
     epoch: u64,
     sink: Sink,
@@ -344,6 +350,8 @@ impl Worker {
         engine.set_device_pixel_ratio(config.view.scale);
         let view = config.view;
         let mut w = Worker {
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            remote: remote::State::configure(&mut engine, &config),
             tab_id,
             epoch,
             sink,
@@ -816,9 +824,15 @@ impl Worker {
                 self.apply_outcome(out);
                 scrollstats::end(Stat::RenderUs, st);
             }
-            if self.page.is_some() {
-                self.paint();
-            }
+        }
+        // A hidden owner still has live child contexts. Active paints
+        // sample after preparing the display list for that raster.
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if !self.active || !self.dirty {
+            self.sync_remote_frames();
+        }
+        if self.dirty && self.active && self.page.is_some() {
+            self.paint();
         }
     }
 
@@ -827,6 +841,18 @@ impl Worker {
     fn handle(&mut self, msg: ToContent) {
         match msg {
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            ToContent::RemoteLoaded { id, navigation } => {
+                let Some(page) = self.page.as_mut() else { return };
+                let out = self.engine.remote_frame_loaded(page, id, navigation);
+                self.apply_outcome(out);
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            ToContent::RemoteMessage { message, origin } => {
+                let Some(page) = self.page.as_mut() else { return };
+                let out = self.engine.deliver_remote_message(page, message, origin);
+                self.apply_outcome(out);
+            }
             ToContent::ContextNavigate { id, ticket, request, replace, blank, javascript_origin } => {
                 let Some(binding) = self.config.window_context.clone().filter(|binding| binding.id == id) else { return };
                 if !binding.acknowledge(ticket) { return; }
@@ -1028,6 +1054,10 @@ impl Worker {
     }
 
     fn apply_settings(&mut self, s: ContentSettings) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let s = if self.config.embedding.as_ref().is_some_and(|e| e.scripts_disabled) {
+            ContentSettings { javascript: false, ..s }
+        } else { s };
         self.engine.scripting = s.javascript;
         self.engine.loader.load_scripts = s.javascript;
         self.engine.loader.load_images = s.images;
@@ -1182,6 +1212,17 @@ impl Worker {
         self.awaiting_scripts = false;
         self.running_scripts = None;
         self.load_phase = None;
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if self.config.embedding.is_some() {
+            // The browser validates the grant and response before releasing
+            // bytes. A local service worker cannot intercept this navigation.
+            if !self.allows_embedded_navigation(&request) {
+                self.reject_embedding();
+                return;
+            }
+            self.spawn_navigation_loader(request, None);
+            return;
+        }
         match self.engine.begin_service_worker_navigation(request.clone(), self.view.viewport) {
             Ok(Some(navigation)) => { self.service_worker_navigation = Some(navigation); return; }
             Ok(None) => {},
@@ -1233,6 +1274,11 @@ impl Worker {
         }
         match result {
             LoadResult::Loaded(Ok(LoadOutcome::Page(loaded))) => {
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                if !self.engine.allows_remote_response(&loaded) {
+                    self.reject_embedding();
+                    return;
+                }
                 let push = self.pending.take().map(|(_, p)| p).unwrap_or(true);
                 let t = Instant::now();
                 let mut page = self.engine.build_page_unscripted(*loaded, self.view.viewport);
@@ -1246,6 +1292,11 @@ impl Worker {
                 self.flush();
             }
             LoadResult::Loaded(Ok(LoadOutcome::Download)) => {
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                if self.config.embedding.is_some() {
+                    self.reject_embedding();
+                    return;
+                }
                 self.navigation_client = None;
                 let url = self.pending.take().map(|(u, _)| u.to_string()).unwrap_or_default();
                 self.send(FromContent::Loading(None));
@@ -1259,6 +1310,11 @@ impl Worker {
                 self.pending = None;
             }
             LoadResult::Loaded(Err(e)) => {
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                if self.config.embedding.is_some() {
+                    self.reject_embedding();
+                    return;
+                }
                 self.navigation_client = None;
                 let (url, push) = self.pending.take().unwrap_or_else(|| (crate::gui::about_url(), true));
                 let html = pages::error_page(&url.to_string(), &e);
@@ -1421,6 +1477,8 @@ impl Worker {
         {
             self.commit_at = Some(Instant::now());
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        self.remote.reset();
         self.send(FromContent::Committed { url: page.url.clone(), title, push_history });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
@@ -1732,7 +1790,6 @@ impl Worker {
             rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::Paints, 1);
             rabbithole_engine::script::perf::timer(rabbithole_engine::script::perf::Counter::PaintNs)
         });
-        self.dirty = false;
         // Child frames are rasterized now, when a frame is shown.
         // Frames and SVGs beyond the painted canvas (plus a viewport of slack
         // on each side) keep their last raster until they come near.
@@ -1742,6 +1799,10 @@ impl Worker {
         let present_t = scrollstats::start();
         self.engine.present(page);
         scrollstats::end(Stat::PresentUs, present_t);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        self.sync_remote_frames();
+        self.dirty = false;
+        let page = self.page.as_mut().expect("page");
         let present_end = video_paint.map(|_| Instant::now());
         let s = self.view.scale;
         let vp = self.view.viewport;
@@ -2064,6 +2125,8 @@ impl Worker {
         scrollstats::end(Stat::CopyUs, pixels_t);
         let tail2_t = scrollstats::start();
         let frame = Frame {
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            remote_revision: self.remote.revision,
             layers,
             raster_timing: page.raster_video_timing(viewport),
             video,
@@ -2488,6 +2551,8 @@ impl Worker {
 
     fn follow_link(&mut self, link: Url, new_tab: bool) {
         if new_tab {
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            if self.config.embedding.is_some() { return; }
             self.send(FromContent::OpenTab(link));
             return;
         }

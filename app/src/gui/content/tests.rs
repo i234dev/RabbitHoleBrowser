@@ -42,6 +42,8 @@ fn sink() -> (Sink, Received) {
 fn config(view: ViewSize) -> ContentConfig {
     let dir = std::env::temp_dir().join(format!("rh-content-test-{}", std::process::id()));
     ContentConfig {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        embedding: None,
         window_context: None,
         loader: rabbithole_engine::Loader::new(),
         settings: ContentSettings { download_dir: dir, ..ContentSettings::new(true, true, false) },
@@ -131,6 +133,58 @@ fn first_frame_and_commit_for_html() {
     assert_eq!(f.canvas.width, 800);
     assert!(f.canvas.height >= 600);
     assert_eq!(f.canvas.data.len(), (f.canvas.width * f.canvas.height) as usize);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn remote_frame_placement_precedes_each_matching_raster() {
+    use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, FetchError, NetworkBroker, RedirectCheck, Response};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct DenyNetwork(AtomicUsize);
+    impl NetworkBroker for DenyNetwork {
+        fn run(&self, _: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(FetchError::Other("unexpected network request".into()))
+        }
+        fn read_file(&self, _: &Url) -> Result<Response, FetchError> {
+            Err(FetchError::Other("unexpected file request".into()))
+        }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+            Err("unexpected WebSocket request".into())
+        }
+    }
+
+    let broker = Arc::new(DenyNetwork::default());
+    let mut config = config(ViewSize::new(480, 320, 1.0));
+    config.site = Some("https://example.test".into());
+    config.loader.fetcher.network_broker = Some(broker.clone());
+    let (sink, rx) = sink();
+    let tab = 419;
+    let handle = ContentHandle::spawn(tab, 1, config, sink);
+    handle.send(ToContent::SetActive(true));
+    load(&handle, "<iframe id='child' style='display:block;width:120px;height:80px;border:0' src='https://child.test/doc'></iframe>");
+
+    let placement = |expected_width| {
+        let (_, FromContent::RemoteFrames(snapshot)) = wait_for(&rx, tab, Duration::from_secs(10), |msg| {
+            matches!(msg, FromContent::RemoteFrames(snapshot) if snapshot.frames.first().is_some_and(|frame| frame.rect.w == expected_width))
+        }).expect("remote placement") else { unreachable!() };
+        let (_, FromContent::Frame(frame)) = wait_for(&rx, tab, Duration::from_secs(10), is_frame).expect("raster after placement") else { unreachable!() };
+        assert_eq!(frame.remote_revision, snapshot.revision);
+        snapshot
+    };
+    let initial = placement(120.0);
+    let first = &initial.frames[0];
+    assert_eq!(first.request.url, url("https://child.test/doc"));
+    assert!(!first.placement_only);
+
+    handle.send(ToContent::Eval("document.getElementById('child').setAttribute('style','display:block;width:180px;height:80px;border:0')".into()));
+    let resized = placement(180.0);
+    assert!(resized.revision > initial.revision);
+    assert_eq!((resized.frames[0].id, resized.frames[0].navigation), (first.id, first.navigation));
+    assert!(resized.frames[0].placement_only);
+    assert_eq!(broker.0.load(Ordering::Relaxed), 0);
 }
 
 #[test]

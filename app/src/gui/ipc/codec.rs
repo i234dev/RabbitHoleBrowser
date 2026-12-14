@@ -771,6 +771,8 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
     frame.origin.encode(w);
     frame.scale.encode(w);
     frame.scroll.encode(w);
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    frame.remote_revision.encode(w);
     frame.content.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
@@ -806,6 +808,8 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     let origin = <(f32, f32)>::decode(r)?;
     let scale = f32::decode(r)?;
     let scroll = <(f32, f32)>::decode(r)?;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let remote_revision = u64::decode(r)?;
     let content = <(f32, f32)>::decode(r)?;
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
@@ -827,7 +831,11 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         }
         canvas
     };
-    Ok(Frame { seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers) })
+    Ok(Frame {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        remote_revision,
+        seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers),
+    })
 }
 
 // ------------------------------------------------------------------- video
@@ -1114,6 +1122,10 @@ impl Encode for ToContent {
             ToContent::SaveUrl(url) => { w.tag(36); url.encode(w); }
             ToContent::Shutdown => w.tag(37),
             ToContent::Crash => w.tag(38),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            ToContent::RemoteLoaded { id, navigation } => { w.tag(40); id.encode(w); navigation.encode(w); }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
             ToContent::RepaintEveryScroll => w.tag(255),
@@ -1192,6 +1204,13 @@ impl Decode for ToContent {
             37 => ToContent::Shutdown,
             38 => ToContent::Crash,
             39 => ToContent::ExitFullscreen,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            40 => ToContent::RemoteLoaded { id: u64::decode(r)?, navigation: u64::decode(r)? },
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            41 => ToContent::RemoteMessage {
+                message: rabbithole_engine::RemoteMessage::decode(r)?,
+                origin: super::embedding::read_origin(r)?,
+            },
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1239,6 +1258,10 @@ impl Encode for FromContent {
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            FromContent::RemoteMessage(message) => { w.tag(36); message.encode(w); }
         }
     }
 }
@@ -1289,6 +1312,10 @@ impl FromContent {
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            36 => FromContent::RemoteMessage(rabbithole_engine::RemoteMessage::decode(r)?),
             t => return Err(WireError::Tag("FromContent", t)),
         })
     }
@@ -1344,11 +1371,13 @@ mod tests {
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))] T::RemoteLoaded { .. } => 40,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = 40;
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", windows)) { 42 } else { 40 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1363,10 +1392,17 @@ mod tests {
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
             F::ShortcutLinks(_) => 34,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))] F::RemoteFrames(_) => 35,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))] F::RemoteMessage(_) => 36,
             F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = 35;
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", windows)) { 37 } else { 35 };
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn remote_message() -> rabbithole_engine::RemoteMessage {
+        rabbithole_engine::RemoteMessage { id: 8, navigation: 12, data: "payload".into(), target_origin: "https://child.test".into() }
+    }
 
     fn to_samples() -> Vec<ToContent> {
         use ToContent as T;
@@ -1409,6 +1445,10 @@ mod tests {
             T::InspectAt { x: 10.0, y: 20.0 },
             T::SaveUrl(url("https://example.test/file.bin")),
             T::Shutdown, T::Crash, T::ExitFullscreen,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            T::RemoteLoaded { id: 8, navigation: 12 },
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            T::RemoteMessage { message: remote_message(), origin: "https://parent.test".into() },
         ]
     }
 
@@ -1433,6 +1473,8 @@ mod tests {
         };
         Frame {
             seq: 42,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            remote_revision: 17,
             video: Vec::new(),
             layers: vec![
                 Arc::new(layer(LayerMotion::Fixed)),
@@ -1492,11 +1534,17 @@ mod tests {
                 page: url("https://example.test/"), title: "t".into(), manifest: Some(url("https://example.test/m.json")),
                 icons: vec![IconCandidate { url: url("https://example.test/i.png"), size: Some(192) }, IconCandidate { url: url("https://example.test/j.png"), size: None }],
             }),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            F::RemoteFrames(super::super::embedding::Snapshot { revision: 17, frames: Vec::new() }),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            F::RemoteMessage(remote_message()),
         ]
     }
 
     fn frames_equal(a: &Frame, b: &Frame) {
         assert_eq!(a.seq, b.seq);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        assert_eq!(a.remote_revision, b.remote_revision);
         assert_eq!((a.origin, a.scale, a.scroll, a.content, a.background), (b.origin, b.scale, b.scroll, b.content, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
@@ -1544,6 +1592,15 @@ mod tests {
             }
             let back: FromContent = from_bytes(&to_bytes(&m)).unwrap_or_else(|e| panic!("{m:?}: {e}"));
             assert_same(&m, &back);
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn remote_message_requires_a_canonical_sender_origin() {
+        for origin in ["https://parent.test/path", "null", "file:///page"] {
+            let message = ToContent::RemoteMessage { message: remote_message(), origin: origin.into() };
+            assert!(matches!(from_bytes::<ToContent>(&to_bytes(&message)), Err(WireError::Invalid("remote frame origin"))));
         }
     }
 
@@ -1768,9 +1825,12 @@ mod tests {
         let mut w = Writer::new();
         w.tag(0);
         w.u64(1);
-        for _ in 0..2 { 0f32.encode(&mut w); }
+        (0.0f32, 0.0f32).encode(&mut w);
         1f32.encode(&mut w);
-        for _ in 0..6 { 0f32.encode(&mut w); }
+        (0.0f32, 0.0f32).encode(&mut w);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        w.u64(0);
+        (2.0f32, 2.0f32).encode(&mut w);
         Color::WHITE.encode(&mut w);
         w.u64(0);
         w.u64(u64::MAX);

@@ -55,6 +55,10 @@ pub enum ToRenderer {
         console_to_stderr: bool,
         /// (browsing context id, initial blank popup) when the tab has a window context.
         window: Option<(u64, bool)>,
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        site: Option<String>,
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        embedding: Option<super::embedding::Embedding>,
     },
     ToTab { tab: u64, epoch: u64, msg: ToContent },
     /// The browser dropped the frame that used this shared buffer.
@@ -371,7 +375,10 @@ impl Encode for ToRenderer {
     fn encode(&self, w: &mut Writer) {
         match self {
             ToRenderer::Hello { filter_lists, private } => { w.tag(0); filter_lists.encode(w); private.encode(w); }
-            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window } => {
+            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window,
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))] site,
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))] embedding,
+            } => {
                 w.tag(1);
                 tab.encode(w);
                 epoch.encode(w);
@@ -380,6 +387,11 @@ impl Encode for ToRenderer {
                 system_fonts.encode(w);
                 console_to_stderr.encode(w);
                 window.encode(w);
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                {
+                    site.encode(w);
+                    embedding.encode(w);
+                }
             }
             ToRenderer::ToTab { tab, epoch, msg } => { w.tag(2); tab.encode(w); epoch.encode(w); msg.encode(w); }
             ToRenderer::Release { tab, epoch, buffer } => { w.tag(3); tab.encode(w); epoch.encode(w); buffer.encode(w); }
@@ -411,6 +423,10 @@ impl Decode for ToRenderer {
                 system_fonts: bool::decode(r)?,
                 console_to_stderr: bool::decode(r)?,
                 window: Option::<(u64, bool)>::decode(r)?,
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                site: Option::<String>::decode(r)?,
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                embedding: Option::<super::embedding::Embedding>::decode(r)?,
             },
             2 => ToRenderer::ToTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: ToContent::decode(r)? },
             3 => ToRenderer::Release { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)? },
@@ -928,6 +944,28 @@ mod tests {
     use super::*;
 
     fn url(s: &str) -> Url { Url::parse(s).unwrap() }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn embedded_start_carries_the_site_and_sandbox_but_keeps_parent_policy_local() {
+        use super::super::embedding::Embedding;
+        let payload = ToRenderer::StartTab {
+            tab: 4, epoch: 9, settings: ContentSettings::new(true, true, false),
+            view: ViewSize::new(200, 150, 1.0), system_fonts: false, console_to_stderr: false,
+            window: None, site: Some("https://child.test".into()),
+            embedding: Some(Embedding {
+                partition: 3, ancestors: vec!["https://parent.test".into()],
+                scripts_disabled: true, forms_disabled: false, frame_policy: vec!["frame-src 'self'".into()],
+            }),
+        };
+        let ToRenderer::StartTab { tab: 4, epoch: 9, window: None, site, embedding: Some(embedding), .. } =
+            from_bytes(&to_bytes(&payload)).unwrap() else { panic!("embedded StartTab") };
+        assert_eq!(site.as_deref(), Some("https://child.test"));
+        assert_eq!(embedding.partition, 3);
+        assert_eq!(embedding.ancestors, ["https://parent.test"]);
+        assert!(embedding.scripts_disabled && !embedding.forms_disabled);
+        assert!(embedding.frame_policy.is_empty());
+    }
 
     #[test]
     fn calls_and_replies_round_trip() {
