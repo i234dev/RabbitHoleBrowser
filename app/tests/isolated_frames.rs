@@ -145,12 +145,67 @@ window.addEventListener('scroll', function() { parent.postMessage('scroll:' + wi
 parent.postMessage('ready', '$B');
 </script>"#;
 
+const VIDEO_OWNER: &str = r#"<!doctype html>
+<style>
+body{margin:0;height:300px;background:#674550}
+iframe{display:block;width:200px;height:120px;border:0;margin-left:20px}
+</style>
+<script>
+window.videoResult = 'waiting';
+window.badVideoMessage = false;
+window.addEventListener('message', e => {
+    const frame = document.getElementById('video-child');
+    if (!frame || e.source !== frame.contentWindow || e.origin !== new URL(frame.src).origin) {
+        window.badVideoMessage = true;
+        return;
+    }
+    window.videoResult = e.data;
+});
+</script>
+<body><div style="height:30px"></div><iframe id="video-child"></iframe>"#;
+
+const VIDEO_CHILD: &str = r#"<!doctype html>
+<style>body{margin:0;background:#bc8e42}video{display:block;width:128px;height:96px}</style>
+<body><video id="clip" muted></video>
+<script>
+const video = document.getElementById('clip');
+const send = result => parent.postMessage(location.pathname + ':' + result, '$A');
+video.addEventListener('error', () => send('media-error-' + video.error.code));
+video.addEventListener('ended', () => {
+    const quality = video.getVideoPlaybackQuality();
+    if (video.videoWidth === 0 || video.currentTime <= 0 || quality.totalVideoFrames <= quality.droppedVideoFrames) {
+        send('no-picture');
+    } else if (document.cookie !== '' || localStorage.getItem('video-slot') !== null) {
+        send('shared-top-state');
+    } else {
+        requestAnimationFrame(() => requestAnimationFrame(() => send('ready')));
+    }
+});
+const mime = '$MIME';
+if (mime) {
+    if (!MediaSource.isTypeSupported(mime)) send('unsupported-mse');
+    const source = new MediaSource();
+    source.addEventListener('sourceopen', () => {
+        const buffer = source.addSourceBuffer(mime);
+        buffer.addEventListener('error', () => send('append-error'));
+        buffer.addEventListener('updateend', () => source.endOfStream(), {once:true});
+        fetch('$CLIP').then(response => response.arrayBuffer()).then(bytes => buffer.appendBuffer(bytes))
+            .catch(error => send('fetch-or-append-' + error.name));
+    }, {once:true});
+    video.src = URL.createObjectURL(source);
+} else {
+    video.src = '$CLIP';
+}
+video.play().catch(error => send('play-' + error.name));
+</script>"#;
+
 #[derive(Debug)]
 struct Request {
     method: String,
     path: String,
     host: String,
     cookies: Vec<String>,
+    range: Option<String>,
 }
 
 // A synthetic response gate. Waiting for the actual request avoids using
@@ -175,7 +230,7 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let Some(start) = lines.next().transpose()? else { return Ok(()) };
     let path = start.split_whitespace().nth(1).unwrap_or("");
     let method = start.split_whitespace().next().unwrap_or("").into();
-    let mut record = Request { method, path: path.into(), host: String::new(), cookies: Vec::new() };
+    let mut record = Request { method, path: path.into(), host: String::new(), cookies: Vec::new(), range: None };
     let mut length: u64 = 0;
     for line in lines {
         let line = line?;
@@ -187,11 +242,27 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             length = value.trim().parse().unwrap_or(0);
         } else if name.eq_ignore_ascii_case("cookie") {
             record.cookies.extend(value.split(';').map(|s| s.trim().to_owned()));
+        } else if name.eq_ignore_ascii_case("range") {
+            record.range = Some(value.trim().to_owned());
         }
     }
     std::io::copy(&mut reader.take(length), &mut std::io::sink())?;
     record.cookies.sort();
+    let range = record.range.clone();
     seen.lock().unwrap().push(record);
+
+    let clip: Option<(&str, &[u8])> = match path {
+        "/video-data-vp9" => Some(("video/webm", include_bytes!("../../crates/media/tests/fixtures/blue-vp9.webm"))),
+        "/video-data-av1" => Some(("video/mp4", include_bytes!("../../crates/media/tests/fixtures/red-av1-frag.mp4"))),
+        #[cfg(all(windows, feature = "lab-h264"))]
+        "/video-data-avc-green" => Some(("video/mp4", include_bytes!("../../crates/media/tests/fixtures/green-h264-frag.mp4"))),
+        #[cfg(all(windows, feature = "lab-h264"))]
+        "/video-data-avc-blue" => Some(("video/mp4", include_bytes!("../../crates/media/tests/fixtures/blue-h264-bframes-frag.mp4"))),
+        _ => None,
+    };
+    if let Some((mime, bytes)) = clip {
+        return serve_clip(&mut stream, mime, bytes, range.as_deref());
+    }
 
     let mut status = "200 OK";
     let mut headers = "";
@@ -269,6 +340,13 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/input-owner" => INPUT_OWNER.into(),
         "/input-middle" => INPUT_MIDDLE.into(),
         "/input-leaf" => INPUT_LEAF.into(),
+        "/video-owner" => VIDEO_OWNER.into(),
+        "/video-vp9" => video_document("/video-data-vp9", ""),
+        "/video-av1" => video_document("/video-data-av1", r#"video/mp4; codecs="av01.0.00M.08""#),
+        #[cfg(all(windows, feature = "lab-h264"))]
+        "/video-avc-green" => video_document("/video-data-avc-green", ""),
+        #[cfg(all(windows, feature = "lab-h264"))]
+        "/video-avc-blue" => video_document("/video-data-avc-blue", r#"video/mp4; codecs="avc1.64000A""#),
         "/renew-owner" => r#"<!doctype html><script>
             window.stage = 'waiting';
             window.addEventListener('message', function(e) {
@@ -353,6 +431,28 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     };
     let (body, headers) = (sites(&body, port), sites(headers, port));
     write!(stream, "HTTP/1.1 {status}\r\n{content_type}Cache-Control: no-store\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+fn video_document(clip: &str, mime: &str) -> String {
+    VIDEO_CHILD.replace("$CLIP", clip).replace("$MIME", mime)
+}
+
+fn serve_clip(stream: &mut TcpStream, mime: &str, bytes: &[u8], range: Option<&str>) -> std::io::Result<()> {
+    let total = bytes.len();
+    let bytes = if let Some(range) = range {
+        let start = range.strip_prefix("bytes=").and_then(|r| r.strip_suffix('-'))
+            .and_then(|start| start.parse::<usize>().ok()).filter(|&start| start < total);
+        let Some(start) = start else {
+            return write!(stream, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        };
+        write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\n", total - 1)?;
+        &bytes[start..]
+    } else {
+        write!(stream, "HTTP/1.1 200 OK\r\n")?;
+        bytes
+    };
+    write!(stream, "Content-Type: {mime}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
+    stream.write_all(bytes)
 }
 
 // Keep B's original top-level process alive throughout. A fresh top document
@@ -440,6 +540,7 @@ fn inspect_browser(limit: usize, configure: impl FnOnce(&mut Command, &Path), in
     fs::create_dir(&dir.0).unwrap();
     let (out, err) = (dir.0.join("stdout"), dir.0.join("stderr"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_rabbithole"));
+    command.env_remove("RH_H264_LAB");
     configure(&mut command, &dir.0);
     let child = command
         .env("RH_MULTIPROCESS", "1")
@@ -794,6 +895,129 @@ expect-tabs 1"#;
             assert_eq!(before.get_pixel(x, top + y), popup.get_pixel(x, top + y), "popup escaped at {x},{y}");
         }
     });
+}
+
+const VIDEO_SCRIPT: &str = r#"open $B/seed
+wait-load 20
+expect-eval document.title seed
+eval localStorage.setItem('video-slot','top');document.cookie='script_slot=top; Path=/; Secure; SameSite=None';true
+expect-eval document.cookie script_slot=top
+newtab $A/video-owner
+wait-load 20
+expect-process-key http://127.0.0.1
+eval document.getElementById('video-child').src='$B/video-$FIRST';true
+wait-eval window.videoResult /video-$FIRST:ready
+expect-frames 1
+tabs
+shot first
+eval window.videoResult='waiting';document.getElementById('video-child').src='$C/video-$SECOND';true
+wait-eval window.videoResult /video-$SECOND:ready
+expect-frames 1
+tabs
+shot second
+eval document.getElementById('video-child').remove();true
+expect-frames 0
+expect-eval window.badVideoMessage false
+shot removed
+tab 0
+open $B/verify
+wait-load 20
+expect-eval document.title verify
+expect-eval localStorage.getItem('video-slot') top
+expect-eval document.cookie script_slot=top"#;
+
+fn assert_video_sandbox(line: &str, report: &str) -> u32 {
+    let layers = line.split_once(" sandbox=").unwrap().1.split(" rss=").next().unwrap();
+    #[cfg(windows)]
+    assert_eq!(layers, "restricted token+LPAC+job+Win32k lockdown", "{report}");
+    #[cfg(target_os = "linux")]
+    assert!(layers.starts_with("no_new_privs+") && layers.split('+').any(|l| l == "seccomp"), "{report}");
+    #[cfg(target_os = "macos")]
+    assert_eq!(layers, "seatbelt", "{report}");
+    let pid: u32 = line.split_once(" pid=").unwrap().1.split_whitespace().next().unwrap().parse().unwrap();
+    assert_ne!(pid, 0, "{report}");
+    pid
+}
+
+fn assert_video_shots(dir: &Path, first_channel: usize, second_channel: usize) {
+    let owner = [0x67, 0x45, 0x50];
+    let backdrop = |image: &image::RgbImage| {
+        (0..image.height()).find(|&y| image.get_pixel(240, y).0 == owner).expect("owner viewport")
+    };
+    for (name, channel) in [("first", first_channel), ("second", second_channel)] {
+        let image = image::open(dir.join(format!("{name}.png"))).unwrap().into_rgb8();
+        let top = backdrop(&image);
+        // The middle of the video is within the iframe's clip. The other
+        // sample is outside the iframe and must still belong to the owner.
+        let pixel = image.get_pixel(84, top + 78).0;
+        assert!(pixel.iter().enumerate().all(|(i, c)| i == channel || pixel[channel] > c.saturating_add(100)),
+            "{name} composite contains {pixel:?} at the center of the video");
+        assert_eq!(image.get_pixel(240, top + 78).0, owner);
+    }
+    let removed = image::open(dir.join("removed.png")).unwrap().into_rgb8();
+    assert_eq!(removed.get_pixel(84, backdrop(&removed) + 78).0, owner);
+}
+
+fn check_isolated_video(first: (&str, usize), second: (&str, usize), avc_lab: bool) {
+    let (report, port, requests) = loopback(|port| {
+        inspect_browser(12, |command, dir| {
+            // Some desktop builds prefer the native AVC decoder in MSE.
+            // Keep the advertised AV1 path available to this probe.
+            command.env("RH_VIDEO_CODECS", "all");
+            if avc_lab {
+                command.env("RH_H264_LAB", "1");
+            }
+            let script = sites(VIDEO_SCRIPT, port).replace("$FIRST", first.0).replace("$SECOND", second.0);
+            let path = dir.join("script");
+            fs::write(&path, script).unwrap();
+            command.arg("ui-session").arg(path).arg("--shots").arg(dir);
+        }, |dir| assert_video_shots(dir, first.1, second.1))
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    #[cfg(windows)]
+    assert!(report.lines().any(|line| line == "rejected renderer messages: 0"), "{report}");
+    let embedded: Vec<_> = report.lines().filter(|line| line.starts_with("  isolated-frame ")).collect();
+    let top: Vec<_> = report.lines().filter(|line| line.starts_with("  tab ")).collect();
+    assert_eq!(embedded.len(), 2, "{report}");
+    assert_eq!(top.len(), 4, "{report}");
+    for (i, site) in ["localhost", "next.localhost"].iter().enumerate() {
+        assert!(embedded[i].contains(&format!(" site=http://{site} ")), "{report}");
+        let child = assert_video_sandbox(embedded[i], &report);
+        let first_top = assert_video_sandbox(top[2 * i], &report);
+        let second_top = assert_video_sandbox(top[2 * i + 1], &report);
+        assert_ne!(first_top, second_top, "{report}");
+        assert!(child != first_top && child != second_top, "{report}");
+    }
+
+    for (clip, host, ranged) in [(first.0, "localhost", true), (second.0, "next.localhost", false)] {
+        let page = format!("/video-{clip}");
+        let data = format!("/video-data-{clip}");
+        assert!(requests.iter().any(|request| request.path == page), "{requests:?}");
+        let mut fetched_clip = false;
+        for request in requests.iter().filter(|r| r.path == page || r.path == data) {
+            assert_eq!(request.host, format!("{host}:{port}"), "{request:?}");
+            assert_eq!(request.method, "GET", "{request:?}");
+            assert!(request.cookies.is_empty(), "media request inherited top-level cookies: {request:?}");
+            if request.path == data {
+                fetched_clip = true;
+                assert_eq!(request.range.is_some(), ranged, "{request:?}");
+            }
+        }
+        assert!(fetched_clip, "{data} was not fetched: {requests:?}");
+    }
+    let top_verification = requests.iter().find(|r| r.path == "/verify").expect("top-level cookie control");
+    assert_eq!(top_verification.cookies, ["network_slot=top", "script_slot=top"]);
+}
+
+#[test]
+fn desktop_protected_renderer_composites_vp9_and_av1_in_isolated_frames() {
+    check_isolated_video(("vp9", 2), ("av1", 0), false);
+}
+
+#[cfg(all(windows, feature = "lab-h264"))]
+#[test]
+fn desktop_protected_renderer_composites_avc_file_and_mse_in_isolated_frames() {
+    check_isolated_video(("avc-green", 1), ("avc-blue", 2), true);
 }
 
 #[test]
