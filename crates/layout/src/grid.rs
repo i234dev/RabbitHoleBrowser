@@ -1214,6 +1214,14 @@ fn complete_track_sizing(tracks: &mut [Track], contribs: &[Contribution], space:
     }
 }
 
+/// Whether an item has a scrollable overflow value (`hidden`, `scroll`,
+/// `auto`) in the grid axis: only then is its automatic minimum size zero
+/// in that axis (Grid Layout 2 section 6.6). `clip`, like `visible`, keeps it.
+fn scrolls_in_axis(style: &ComputedStyle, rows: bool) -> bool {
+    let scrollable = |overflow| matches!(overflow, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto);
+    scrollable(if rows { style.overflow_y } else { style.overflow_x })
+}
+
 /// Whether a grid container has percentage min/max sizes that resolve
 /// against its containing block: automatic repetitions fit them
 /// (Grid2 §7.2.3.2) and flexible rows are limited by a percentage
@@ -2219,6 +2227,12 @@ impl<'a> Layouter<'a> {
         (items, cols, rows)
     }
 
+    /// Whether `overflow` does not make the item a scroll container: text
+    /// fields (`<input>`) ignore it (CSS Overflow 3 section 3).
+    fn ignores_overflow(&self, child: &LayoutBox) -> bool {
+        child.node.is_some_and(|n| self.ctx.doc.tag(n) == Some("input"))
+    }
+
     /// Column contributions: min-/max-content widths incl. margins/padding/border.
     fn column_contributions(&mut self,b:&mut LayoutBox,items:&[GridItem],cbw:f32,cols:Option<(&TrackList,f32)>,rows:Option<(&TrackList,f32)>)->Vec<Contribution> {
         let mut out:Vec<Contribution>=items.iter().map(|it|self.column_contribution(&mut b.children[it.idx],it,cbw,ItemBases::new(it,cols,rows))).collect();
@@ -2358,7 +2372,7 @@ impl<'a> Layouter<'a> {
             Length::Percent(_)|Length::Calc(..)|Length::Math(_) if child.kind!=BoxKind::Image=>resolve_size(child.style.min_width,Some(0.),bb,it.edges.pb_h).map_or(min,|m|if bb {m} else {m+wpb}),
             // A max-content minimum size is the item's max-content size.
             Length::MaxContent if child.kind!=BoxKind::Image=>max.max(min),
-            Length::Auto if child.kind!=BoxKind::Image&&crate::flex::is_scroll_container(&child.style)=>0.,
+            Length::Auto if child.kind!=BoxKind::Image&&scrolls_in_axis(&child.style,false)&&!self.ignores_overflow(child)=>0.,
             // The automatic minimum fits an area of fixed maximum tracks.
             Length::Auto if child.style.width.is_auto()||pct(child.style.width)=>match bases.min_limit {Some(limit)=>(min-wpb).max(0.).min((limit-extras-wpb).max(0.))+wpb,None=>min},
             _=>min,
@@ -2466,7 +2480,7 @@ impl<'a> Layouter<'a> {
                 h
             };
             let clamped = match fixed_max_span(&rows.tracks, it.area.row.0, it.area.row.1, row_gap).filter(|_| rows.sized()) {
-                Some(limit) if auto_height && child.style.min_height.is_auto() && !crate::flex::is_scroll_container(&child.style) => min_content.min(limit.max(extras_v)),
+                Some(limit) if auto_height && child.style.min_height.is_auto() && (!scrolls_in_axis(&child.style, true) || self.ignores_overflow(child)) => min_content.min(limit.max(extras_v)),
                 _ => min_content,
             };
             // With an automatic preferred height, an explicit minimum height
@@ -2479,6 +2493,9 @@ impl<'a> Layouter<'a> {
             let min_height_basis = cbh.or_else(|| matches!(child.style.min_height, Length::Percent(_) | Length::Calc(..) | Length::Math(_)).then_some(0.0));
             let minimum = match resolve_size(child.style.min_height, min_height_basis, bb, it.edges.pb_v) {
                 Some(m) if height_auto_like && !child.style.min_height.is_auto() && !baseline => (m + extras_v).min(min_content),
+                // The automatic minimum size of a scroll container is zero
+                // (Grid2 §6.6), as it already is in the column axis.
+                _ if height_auto_like && child.style.min_height.is_auto() && child.kind != BoxKind::Image && !baseline && scrolls_in_axis(&child.style, true) && !self.ignores_overflow(child) => extras_v.min(min_content),
                 _ => clamped,
             };
             let min = min_content;

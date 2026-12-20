@@ -5279,3 +5279,49 @@ fn auto_repeat_uses_the_minimum_size_when_it_exceeds_the_maximum() {
     let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
     assert_eq!((r.x, r.y), (100.0, 50.0));
 }
+
+#[test]
+fn scroll_container_has_a_zero_automatic_minimum_in_auto_rows() {
+    // Grid2 section 6.6: an overflow:auto item (content 100px tall) does not
+    // keep its auto row at 100px in a 50px tall grid: the second row keeps
+    // its 20px and the first one takes the remaining 30px.
+    let fx = Fixture::new(
+        "<section><article><p></p></article><i></i></section>",
+        "body{margin:0} section{display:grid;height:50px;grid-template-rows:auto auto} article{overflow:auto} p{margin:0;height:100px} i{height:20px}",
+    );
+    let tree = fx.layout();
+    let a = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+    let i = tree.box_in_document(&fx.doc, fx.find(&tree, "i")[0].node.unwrap()).unwrap().1;
+    assert_eq!((a.h, i.y), (30.0, 30.0));
+}
+
+#[test]
+fn automatic_minimum_is_zero_only_in_the_scrollable_axis() {
+    // Grid2 section 6.6: an item that scrolls only horizontally (clip in y)
+    // keeps its 100px content-based minimum height; one that scrolls only
+    // vertically keeps its minimum width. Each is 0 in its own scroll axis.
+    let fx = Fixture::new(
+        "<section id=c><a><p></p></a><b><p></p></b></section><section id=r><i><p></p></i><u><p></p></u></section>",
+        "body{margin:0} section{display:grid} #c{grid-template-columns:auto auto;grid-template-rows:100px;width:0} #r{grid-auto-flow:column;grid-template-columns:100px;grid-template-rows:auto auto;height:0}
+         a,u{overflow-x:hidden;overflow-y:clip} b,i{overflow-x:clip;overflow-y:hidden} p{margin:0;width:100px;height:100px}",
+    );
+    let tree = fx.layout();
+    let r = |tag: &str| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[0].node.unwrap()).unwrap().1;
+    // a (x-scroller) 0 wide in the column grid, b (y-scroller) 100 wide;
+    // i (y-scroller) 0 tall in the row grid, u (x-scroller) 100 tall.
+    assert_eq!((r("a").w, r("b").w, r("i").h, r("u").h), (0.0, 100.0, 0.0, 100.0));
+}
+
+#[test]
+fn text_input_is_not_a_scroll_container_for_the_automatic_minimum() {
+    // CSS Overflow 3 section 3: overflow does not apply to an <input>, so
+    // with overflow: hidden it keeps its 10px line as the automatic minimum
+    // of its row (a <div> with overflow: hidden would shrink to 0).
+    let fx = Fixture::new(
+        "<section><input><i></i></section>",
+        "body{margin:0} section{display:grid;height:20px;grid-template-rows:auto auto} input{overflow:hidden;border:0;padding:0;margin:0;font-size:10px;line-height:10px} i{height:20px}",
+    );
+    let tree = fx.layout();
+    let h = tree.box_in_document(&fx.doc, fx.find(&tree, "input")[0].node.unwrap()).unwrap().1.h;
+    assert_eq!(h, 10.0);
+}
