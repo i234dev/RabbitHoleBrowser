@@ -364,6 +364,8 @@ fn expand_tracks_for(style: &ComputedStyle, rows: bool, list: &[TrackListItem], 
     // (Percentages of the containing block when it is known.)
     let (own_cb, other_cb) = if rows { (cb.1, cb.0) } else { (cb.0, cb.1) };
     if let Some(v) = max.resolve_definite(own_cb) {
+        // (A minimum size above the maximum wins: CSS Sizing 3 §5.2.)
+        let v = min.resolve_definite(own_cb).map_or(v, |m| v.max(m));
         return expand_tracks(list, Some(content(v, rows)), gap);
     }
     let min = match (min.resolve_definite(own_cb), style.aspect_ratio(), other_min.resolve_definite(other_cb)) {

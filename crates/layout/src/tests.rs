@@ -5265,3 +5265,17 @@ fn auto_placement_counts_columns_named_by_items_with_an_automatic_row() {
 }
 
 
+#[test]
+fn auto_repeat_uses_the_minimum_size_when_it_exceeds_the_maximum() {
+    // CSS Sizing 3 section 5.2: min-width: 250px / min-height: 125px win over
+    // the 100px / 50px maximums, so repeat(auto-fill, ...) fits 2 x 2 tracks
+    // and the item in the last cell is at (100, 50).
+    let fx = Fixture::new(
+        "<section><article></article></section>",
+        "body{margin:0} section{display:grid;float:left;grid:repeat(auto-fill,50px)/repeat(auto-fill,100px);max-width:100px;min-width:250px;max-height:50px;min-height:125px}
+         article{grid-column:-2;grid-row:-2}",
+    );
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+    assert_eq!((r.x, r.y), (100.0, 50.0));
+}
