@@ -1160,7 +1160,8 @@ fn complete_track_sizing(tracks: &mut [Track], contribs: &[Contribution], space:
                 for &i in &flex_idx {
                     let f = factor(&tracks[i]);
                     if f > 0.0 {
-                        fr = fr.max(tracks[i].base / f);
+                        // (A flex factor below one divides as one: §12.7.1.)
+                        fr = fr.max(tracks[i].base / f.max(1.0));
                     }
                 }
                 for c in contribs {

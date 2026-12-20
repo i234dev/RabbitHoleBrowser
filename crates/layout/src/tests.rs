@@ -5134,3 +5134,17 @@ fn orthogonal_item_with_aspect_ratio_and_definite_height_takes_its_width_from_th
     }
 }
 
+#[test]
+fn indefinite_flex_fraction_treats_a_factor_below_one_as_one() {
+    // Grid2 §12.7.1: the base size of a track whose flex factor is below
+    // one is not divided, so minmax(10px, 0.5fr) / minmax(10px, 2fr) give
+    // an fr of 10px: rows of 10px and 20px.
+    let fx = Fixture::new(
+        "<section><article></article><p></p></section>",
+        "body{margin:0} section{display:grid;width:50px;grid-template-columns:50px;grid-template-rows:minmax(10px,0.5fr) minmax(10px,2fr)} p{margin:0}",
+    );
+    let tree = fx.layout();
+    let h = |tag: &str| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[0].node.unwrap()).unwrap().1.h;
+    assert_eq!((h("article"), h("p"), h("section")), (10.0, 20.0, 30.0));
+}
+
