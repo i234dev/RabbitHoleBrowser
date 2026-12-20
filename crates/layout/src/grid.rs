@@ -1212,6 +1212,24 @@ fn complete_track_sizing(tracks: &mut [Track], contribs: &[Contribution], space:
     }
 }
 
+/// The content distribution of an axis as laid out left to right (or top to
+/// bottom): `left` / `right` name a physical side, which is the end of the
+/// logical axis when `mirror` (an RTL container), and `safe` overflow
+/// alignment falls back to `start` when the tracks overflow the content box
+/// (CSS Align 3 §4.4, §6).
+fn safe_content(dist: ContentDistribution, flags: rabbithole_style::AlignFlags, list: &TrackList, gap: f32, avail: Option<f32>, mirror: bool) -> ContentDistribution {
+    use rabbithole_style::AlignFlags as F;
+    let dist = if matches!(dist, ContentDistribution::FlexStart | ContentDistribution::FlexEnd) && (flags.has(F::LEFT) || flags.has(F::RIGHT)) {
+        if flags.has(F::LEFT) == mirror { ContentDistribution::FlexEnd } else { ContentDistribution::FlexStart }
+    } else {
+        dist
+    };
+    let Some(avail) = avail.filter(|_| flags.has(F::SAFE)) else { return dist };
+    let visible = list.tracks.iter().filter(|t| !t.collapsed).count();
+    let sum = list.tracks.iter().map(|t| t.base).sum::<f32>() + gap * visible.saturating_sub(1) as f32;
+    if sum > avail { ContentDistribution::FlexStart } else { dist }
+}
+
 /// Track offsets (start positions) and total extent, honouring gaps,
 /// collapsed tracks and content distribution.
 fn track_positions(tracks: &[Track], gap: f32, avail: Option<f32>, dist: ContentDistribution) -> (Vec<f32>, f32) {
@@ -1495,7 +1513,7 @@ impl<'a> Layouter<'a> {
             let spaces=[phases::AvailableSpace::Definite(cbw),cb.height.map(phases::AvailableSpace::Definite).unwrap_or(phases::AvailableSpace::Indefinite)];
             let inputs=traversal::ordinary_inputs(b,spaces,[col_gap,row_gap]);
             (cols,rows)=self.ordinary_grid_axis_tracks(b,&items,cols,rows,inputs,phases::OperationKind::Layout,cbw);
-            col_pos=subgrid::positions(&cols,col_gap,Some(cbw),style.justify_content).0;
+            col_pos=subgrid::positions(&cols,col_gap,Some(cbw),safe_content(style.justify_content,style.justify_content_flags,&cols,col_gap,Some(cbw),mirror)).0;
         } else {
             let mut col_contribs=Vec::new();
             let mut row_contribs=Vec::new();
@@ -1511,7 +1529,7 @@ impl<'a> Layouter<'a> {
                 col_contribs=if project {self.projected_columns(b,&items,&cols,Some(&rows),col_gap,row_gap,cbw,GridGeometry{inline:Some(cbw),block:cb.height},MeasurePhase::Initial)} else {self.column_contributions(b,&items,cbw,Some((&cols,col_gap)),Some((&rows,row_gap)))};
                 size_tracks(&mut cols.tracks, &col_contribs, Some(cbw), col_gap, col_stretch);
             }
-            col_pos = subgrid::positions(&cols, col_gap, Some(cbw), style.justify_content).0;
+            col_pos = subgrid::positions(&cols, col_gap, Some(cbw), safe_content(style.justify_content, style.justify_content_flags, &cols, col_gap, Some(cbw), mirror)).0;
 
             // Row sizing: contributions are item heights at their column width.
             if rows.inherited.is_none() {
@@ -1528,7 +1546,7 @@ impl<'a> Layouter<'a> {
                 // sized the grid as `auto`; they then resolve against the
                 // resulting content height for laying out the items.
                 if cb.height.is_none() && row_avail.is_none() && rows.tracks.iter().any(|t| t.deferred.is_some()) {
-                    let height = subgrid::positions(&rows, row_gap, row_avail, style.align_content).1;
+                    let height = subgrid::positions(&rows, row_gap, row_avail, safe_content(style.align_content, style.align_content_flags, &rows, row_gap, row_avail, false)).1;
                     for t in rows.tracks.iter_mut() {
                         if let Some(size) = t.deferred.take() {
                             (t.min, t.max) = sizing_of(&size, Some(height));
@@ -1550,7 +1568,7 @@ impl<'a> Layouter<'a> {
                     let adjusted=self.projected_columns(b,&items,&cols,Some(&rows),col_gap,row_gap,cbw,GridGeometry{inline:Some(cbw),block:cb.height},MeasurePhase::Adjusted);
                     if adjusted!=col_contribs {
                         size_tracks(&mut cols.tracks,&adjusted,Some(cbw),col_gap,col_stretch);
-                        col_pos=subgrid::positions(&cols,col_gap,Some(cbw),style.justify_content).0;
+                        col_pos=subgrid::positions(&cols,col_gap,Some(cbw),safe_content(style.justify_content,style.justify_content_flags,&cols,col_gap,Some(cbw),mirror)).0;
                     }
                 }
                 if rows.inherited.is_none() {
@@ -1580,7 +1598,7 @@ impl<'a> Layouter<'a> {
                     self.column_baseline_shims(b,&items,&mut adjusted,cbw,Some(&col_template),Some((&used_rows,row_gap)));
                     cols=col_template;
                     size_tracks(&mut cols.tracks,&adjusted,Some(cbw),col_gap,col_stretch);
-                    col_pos=subgrid::positions(&cols,col_gap,Some(cbw),style.justify_content).0;
+                    col_pos=subgrid::positions(&cols,col_gap,Some(cbw),safe_content(style.justify_content,style.justify_content_flags,&cols,col_gap,Some(cbw),mirror)).0;
                     rows=row_template;
                     row_contribs=self.row_contributions(b,&items,&cols,&col_pos,col_gap,cbw,&rows,row_gap);
                     let space=subgrid::standalone_space(b,true,cb.height);
@@ -1591,7 +1609,7 @@ impl<'a> Layouter<'a> {
                 }
             }
         }
-        let (mut row_pos, rows_extent) = subgrid::positions(&rows, row_gap, row_avail, style.align_content);
+        let (mut row_pos, rows_extent) = subgrid::positions(&rows, row_gap, row_avail, safe_content(style.align_content, style.align_content_flags, &rows, row_gap, row_avail, false));
         let rows_extent = content_height.unwrap_or(rows_extent);
         // A percentage row gap of an indefinite height is zero for sizing,
         // then resolves against the resulting height for layout (CSS Align 3 §8.1).
@@ -1602,7 +1620,7 @@ impl<'a> Layouter<'a> {
             let max_h = definite_height_limit(&style, cbw, true).unwrap_or(f32::INFINITY);
             let used = style.row_gap.resolve_or_zero(rows_extent.min(max_h).max(min_h)).max(0.0);
             if used != row_gap {
-                row_pos = subgrid::positions(&rows, used, row_avail, style.align_content).0;
+                row_pos = subgrid::positions(&rows, used, row_avail, safe_content(style.align_content, style.align_content_flags, &rows, used, row_avail, false)).0;
             }
             used
         } else {

@@ -5174,3 +5174,34 @@ fn growth_limit_raised_only_to_the_base_size_still_grows_for_a_spanning_item() {
     assert_eq!((w("i"), w("u")), (320.0, 80.0));
 }
 
+#[test]
+fn safe_content_alignment_falls_back_to_start_when_the_tracks_overflow() {
+    // CSS Align 3 §4.4: two 50px columns do not fit a 60px container, so
+    // `safe center` / `safe end` start at the start edge, while the default
+    // (unsafe) alignment overflows on the start side as well.
+    for (value, x) in [("center", -20.0), ("safe center", 0.0), ("end", -40.0), ("safe end", 0.0), ("unsafe end", -40.0)] {
+        let fx = Fixture::new(
+            "<section><article></article></section>",
+            &format!("body{{margin:0}} section{{display:grid;width:60px;height:300px;grid-template-columns:50px 50px;grid-template-rows:100px;justify-content:{value}}}"),
+        );
+        let tree = fx.layout();
+        let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+        assert_eq!(r.x, x, "{value}");
+    }
+}
+
+#[test]
+fn left_and_right_content_alignment_name_physical_sides_in_an_rtl_grid() {
+    // CSS Align 3 §6: `left` / `right` are physical. In a 200px RTL grid
+    // the first 50px column is the right one of the pair.
+    for (value, x) in [("left", 50.0), ("right", 150.0), ("start", 150.0), ("end", 50.0)] {
+        let fx = Fixture::new(
+            "<section><article></article></section>",
+            &format!("body{{margin:0}} section{{display:grid;direction:rtl;width:200px;grid-template-columns:50px 50px;justify-content:{value}}}"),
+        );
+        let tree = fx.layout();
+        let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+        assert_eq!(r.x, x, "{value}");
+    }
+}
+
