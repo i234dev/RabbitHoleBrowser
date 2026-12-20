@@ -511,6 +511,9 @@ pub struct LayoutBox {
     pub(crate) used_grid_tracks: [Option<Rc<rabbithole_style::UsedGridTrackList>>; 2],
     /// `position: relative` offset currently applied to the box.
     pub(crate) rel_applied: (f32, f32),
+    /// The width and height of the grid area a grid item is placed in: the
+    /// containing block of its relative offsets (CSS Grid §6.1).
+    pub(crate) rel_basis: Option<(f32, f32)>,
     /// The last layout translated the contents from the cache (descendants
     /// are as they were: relative offsets need no update below).
     pub(crate) reused_layout: bool,
@@ -644,6 +647,7 @@ impl LayoutBox {
             table_paint: None,
             used_grid_tracks: [None, None],
             rel_applied: (0.0, 0.0),
+            rel_basis: None,
             reused_layout: false,
             no_abs_below: false,
             counter_touch: false,

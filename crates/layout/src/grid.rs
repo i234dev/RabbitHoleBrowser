@@ -2608,6 +2608,7 @@ impl<'a> Layouter<'a> {
             self.layout_block(child, &cb, 0.0, &mut bfc, WidthMode::Fixed(inner_w));
         }
         self.forced_content_height = None;
+        child.rel_basis = Some((aw, ah));
 
         // Horizontal alignment.
         let mut margin = it.edges.margin;

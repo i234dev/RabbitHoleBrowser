@@ -1152,6 +1152,7 @@ impl<'a> Layouter<'a> {
         let prev_cache = b.layout_cache.take();
         let prev_origin = (b.content_rect.x - b.scroll_offset.0, b.content_rect.y - b.scroll_offset.1);
         b.rel_applied = (0.0, 0.0);
+        b.rel_basis = None;
         b.scroll_offset = (0.0, 0.0);
         if b.formatting == Formatting::Table && b.style.border_collapse {
             // Collapsed borders change the table's (and cells') border widths.
@@ -3412,6 +3413,8 @@ impl<'a> Layouter<'a> {
         let mut want = (0.0, 0.0);
         if b.style.position == Position::Relative {
             let s = &b.style;
+            // A grid item's offsets resolve against its grid area.
+            let (cbw, cbh) = b.rel_basis.map_or((cbw, cbh), |(w, h)| (w, Some(h)));
             let (left, right) = (s.inset.left.resolve(cbw), s.inset.right.resolve(cbw).map(|v| -v));
             let dx = if cb_rtl { right.or(left) } else { left.or(right) }.unwrap_or(0.0);
             let vertical = |l: Length| match cbh {

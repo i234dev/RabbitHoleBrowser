@@ -5235,3 +5235,17 @@ fn flexible_rows_are_limited_by_a_percentage_max_height_of_the_containing_block(
     assert_eq!((s.h, r.y), (200.0, 150.0));
 }
 
+#[test]
+fn relative_offsets_of_grid_items_resolve_against_the_grid_area() {
+    // CSS Grid §6.1 / CSS Position 3 §3.3: the containing block of a grid
+    // item is its grid area (200x90), so left: 5% is 10px and top: 10% is
+    // 9px (not 5% of the 600px wide container).
+    let fx = Fixture::new(
+        "<section><article></article></section>",
+        "body{margin:0} section{display:grid;width:600px;height:300px;grid:90px 60px/200px 150px} article{position:relative;left:5%;top:10%}",
+    );
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+    assert_eq!((r.x, r.y), (10.0, 9.0));
+}
+
