@@ -983,6 +983,12 @@ fn resolve_intrinsic_tracks(tracks: &mut [Track], contribs: &[Contribution], gap
             if l < t.base {
                 t.limit = Some(t.base);
             }
+            // A content-based growth limit that is empty or only rose to the
+            // base size stays open to the spanning items below (as in
+            // Chrome): its items did not ask for that size.
+            if (l < t.base || l <= 0.0) && !matches!(t.max, Sizing::Fixed(_) | Sizing::Flex(_)) {
+                t.infinitely_growable = true;
+            }
         }
     }
     // §12.5 step 3: items spanning several tracks (none flexible), in
