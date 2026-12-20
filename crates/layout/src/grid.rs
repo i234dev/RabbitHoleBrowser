@@ -1972,8 +1972,13 @@ impl<'a> Layouter<'a> {
             }
         }
         b.grid_items_overlap = overlap;
-        // Items with a span larger than the minor axis grow the explicit grid.
+        // Items with a span larger than the minor axis grow the explicit grid,
+        // as do those with a definite minor position (§8.5 step 2: the
+        // implicit grid contains every column line an item names).
         for p in &pending {
+            if let Ok((_, end)) = if column_flow { p.row } else { p.col } {
+                n_minor = n_minor.max(end);
+            }
             let minor_span = if column_flow {
                 match p.row {
                     Err(k) => k,

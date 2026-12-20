@@ -5249,3 +5249,19 @@ fn relative_offsets_of_grid_items_resolve_against_the_grid_area() {
     assert_eq!((r.x, r.y), (10.0, 9.0));
 }
 
+#[test]
+fn auto_placement_counts_columns_named_by_items_with_an_automatic_row() {
+    // Grid2 §8.5: the implicit grid has the third column (named by the
+    // third item), so the 2x2 item wraps to the second row at the second
+    // column next to the first, two-row item instead of jumping a row.
+    let fx = Fixture::new(
+        "<section><a></a><b></b><i></i><u></u></section>",
+        "body{margin:0} section{display:grid;grid-auto-rows:50px;grid-auto-columns:100px;width:300px}
+         a{grid-row:span 2} b{grid-column:2} i{grid-column:3} u{grid-row:span 2;grid-column:span 2}",
+    );
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "u")[0].node.unwrap()).unwrap().1;
+    assert_eq!((r.x, r.y, r.w, r.h), (100.0, 50.0, 200.0, 100.0));
+}
+
+
