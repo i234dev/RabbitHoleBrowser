@@ -317,10 +317,19 @@ pub(crate) fn direct_break(rules: &Rules, before_a: Option<Unit>, a: Unit, b: Un
         }
         if loose
             && (matches!(b.c, '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}' | '\u{FF65}' | '\u{203C}' | '\u{2047}'..='\u{2049}' | '\u{FF01}' | '\u{FF1F}')
-                || matches!(b.c, '\u{3005}' | '\u{303B}' | '\u{309D}' | '\u{309E}' | '\u{30FD}' | '\u{30FE}')
                 || cb == PO)
         {
             return true;
+        }
+        // CSS Text 3 §5.3 (line-break: loose): iteration marks and
+        // inseparable characters may start a line whatever the language.
+        if rules.line_break == 1 && (cb == IN || matches!(b.c, '\u{3005}' | '\u{303B}' | '\u{309D}' | '\u{309E}' | '\u{30FD}' | '\u{30FE}')) {
+            return true;
+        }
+        // CSS Text 3 §5.3 (line-break: normal, strict; Chinese or Japanese):
+        // no break before a prefix character of East Asian Width A, F or W.
+        if rules.cjk && rules.line_break != 1 && cb == PR && matches!(b.c, '\u{A4}' | '\u{B1}' | '\u{20AC}' | '\u{2116}' | '\u{FE69}' | '\u{FF04}' | '\u{FFE1}' | '\u{FFE5}' | '\u{FFE6}') {
+            return false;
         }
     }
     if loose && ((ca == IN && cb == IN) || (ca == PR && cb == ID)) {
@@ -495,6 +504,21 @@ mod tests {
         assert_eq!(split(r, "word"), vec!["word"]);
         let anywhere = Rules { line_break: 3, ..r };
         assert_eq!(split(anywhere, "ab"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn loose_and_cjk_prefix_tailorings() {
+        let loose = Rules { line_break: 1, ..Rules::default() };
+        // Inseparable characters and iteration marks start a line in loose
+        // mode whatever the language, but not in normal mode.
+        assert_eq!(split(loose, "文\u{2024}字"), vec!["文", "\u{2024}", "字"]);
+        assert_eq!(split(loose, "文\u{3005}"), vec!["文", "\u{3005}"]);
+        assert_eq!(split(Rules::default(), "文\u{2024}字"), vec!["文\u{2024}", "字"]);
+        // No break before a wide prefix character in Chinese or Japanese.
+        let ja = Rules { cjk: true, ..Rules::default() };
+        assert_eq!(split(ja, "文\u{20AC}字"), vec!["文\u{20AC}字"]);
+        assert_eq!(split(Rules::default(), "文\u{20AC}字"), vec!["文", "\u{20AC}字"]);
+        assert_eq!(split(Rules { line_break: 1, ..ja }, "文\u{20AC}字"), vec!["文", "\u{20AC}", "字"]);
     }
 
     #[test]
