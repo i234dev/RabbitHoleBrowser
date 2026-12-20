@@ -46,6 +46,11 @@ fn ignorable(c: char) -> bool {
     matches!(c as u32, 0xAD | 0x34F | 0x61C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F | 0x200C..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xE0000..=0xE0FFF)
 }
 
+/// Bidi formatting characters (marks, embeddings, overrides, isolates).
+fn bidi_control(c: char) -> bool {
+    matches!(c as u32, 0x61C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069)
+}
+
 /// East Asian Width F, W or H, Hangul excluded.
 fn ea_wide_not_hangul(c: char) -> bool {
     let u = c as u32;
@@ -180,6 +185,10 @@ pub(crate) fn segment_tabs(text: &str, ws: WhiteSpace, st: &mut Collapser, out: 
                     out.push(Seg::CollapsedSpace);
                 }
             }
+            // CSS Text 3 §4.1.1: bidi formatting characters are ignored by
+            // the collapsing of spaces, so a space that follows one still
+            // collapses into the space before it.
+            c if bidi_control(c) => word.push(c),
             c => {
                 word.push(c);
                 st.prev_space = false;
@@ -268,6 +277,15 @@ mod tests {
         let mut out = Vec::new();
         segment("中\n文 a\nb", WhiteSpace::Normal, &mut st, &mut out);
         assert_eq!(out, vec![Seg::Word("中".into()), Seg::Word("文".into()), Seg::Space, Seg::Word("a".into()), Seg::Space, Seg::Word("b".into())]);
+    }
+
+    #[test]
+    fn spaces_around_bidi_controls_collapse_together() {
+        let mut st = Collapser::new();
+        let mut out = Vec::new();
+        segment("RLO  \u{202e} \nlevel", WhiteSpace::Normal, &mut st, &mut out);
+        let spaces = out.iter().filter(|s| **s == Seg::Space).count();
+        assert_eq!(spaces, 1, "{out:?}");
     }
 
     #[test]
