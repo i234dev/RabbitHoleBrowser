@@ -188,6 +188,8 @@ fn canonical_property_name(name: String) -> String {
         "-webkit-appearance" => "appearance".into(),
         // `font-width` is the new name of `font-stretch`.
         "font-width" => "font-stretch".into(),
+        // CSS Text 3 §5.5: `word-wrap` is a legacy name alias of `overflow-wrap`.
+        "word-wrap" => "overflow-wrap".into(),
         // Prefixed aliases of the transform properties.
         // (-webkit-transform and -webkit-perspective keep their name: they take unitless perspective.)
         "-moz-transform" | "-ms-transform" | "-o-transform" => "transform".into(),
@@ -929,6 +931,12 @@ impl DeclList {
                 self.items.push((k.into(),v,important));
             }
         } else {
+            // `word-wrap` and `overflow-wrap` are one property: the later
+            // declaration replaces the earlier one (unless that is important).
+            if name == "overflow-wrap" {
+                if !important && self.direct(&name).is_some_and(|(_, i)| i) { return; }
+                self.items.retain(|(n, _, _)| n != "overflow-wrap");
+            }
             self.items.push((name,value,important));
         }
     }

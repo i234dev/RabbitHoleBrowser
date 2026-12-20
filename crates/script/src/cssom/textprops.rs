@@ -74,7 +74,8 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
         "overflow-wrap" | "word-wrap" => overflow_wrap(&parts),
         "line-break" => keyword(&parts, &["auto", "loose", "normal", "strict", "anywhere"]),
         "hyphens" => keyword(&parts, &["none", "manual", "auto"]),
-        "text-justify" => keyword(&parts, &["auto", "none", "inter-word", "inter-character", "distribute"]),
+        // `distribute` is a parse-time alias of `inter-character` (CSS Text 3 §7.3).
+        "text-justify" => keyword(&parts, &["auto", "none", "inter-word", "inter-character", "distribute"]).map(|k| if k == "distribute" { "inter-character".to_string() } else { k }),
         "text-align" | "text-align-last" => {
             let [c] = parts.as_slice() else { return Some(None) };
             let Some(k) = values::ident(c) else { return Some(None) };
@@ -201,6 +202,7 @@ mod tests {
         assert_eq!(spec("hanging-punctuation", "last first"), Some(Some("last first".into())));
         assert_eq!(spec("overflow-wrap", "break-spaces"), Some(Some("break-spaces".into())));
         assert_eq!(spec("word-wrap", "break-spaces break-word"), Some(Some("break-word break-spaces".into())));
+        assert_eq!(spec("text-justify", "distribute"), Some(Some("inter-character".into())));
         assert_eq!(spec("overflow-wrap", "break-word anywhere"), Some(None));
         assert_eq!(spec("word-break", "auto"), Some(None));
         assert_eq!(spec("word-break", "break-all keep-all"), Some(None));
