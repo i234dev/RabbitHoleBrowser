@@ -5116,3 +5116,21 @@ fn max_content_minimum_width_sizes_a_fixed_maximum_column() {
     let w = tree.box_in_document(&fx.doc, fx.find(&tree, "i")[0].node.unwrap()).unwrap().1.w;
     assert_eq!(w, 60.0);
 }
+#[test]
+fn orthogonal_item_with_aspect_ratio_and_definite_height_takes_its_width_from_the_ratio() {
+    // Grid2 §6.6 / CSS Sizing 4 §5: a non-stretching item with a resolvable
+    // percentage height and an aspect-ratio of 1/2 is 16px wide in a 32px
+    // tall area, also when its writing mode is orthogonal to the grid's.
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        for justify in ["start", "end", "center"] {
+            let fx = Fixture::new(
+                "<section><article></article></section>",
+                &format!("body{{margin:0}} section{{display:grid;width:24px;height:32px}} article{{height:100%;box-sizing:border-box;aspect-ratio:1/2;writing-mode:{mode};justify-self:{justify}}}"),
+            );
+            let tree = fx.layout();
+            let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+            assert_eq!((r.w, r.h), (16.0, 32.0), "{mode} {justify}");
+        }
+    }
+}
+

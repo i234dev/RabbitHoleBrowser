@@ -6,7 +6,7 @@
 use crate::block::{Cb, Layouter, WidthMode};
 use crate::flex::{distribute, resolve_size, Axis, ItemEdges};
 use crate::float::Bfc;
-use crate::tree::{BoxKind, Flow, LayoutBox};
+use crate::tree::{BoxKind, Flow, LayoutBox, WmKind};
 use rabbithole_style::{BoxSizing, ComputedStyle, ContentDistribution, GridAutoFlow, GridLine, ItemAlign, Length, TrackListItem, TrackSize};
 use std::collections::HashSet;
 use rabbithole_gfx::Rect;
@@ -149,6 +149,19 @@ fn wrapped_padding_border(wrapper: &LayoutBox, cbw: f32) -> f32 {
         let s = &r.style;
         s.padding.top.resolve_or_zero(cbw) + s.padding.bottom.resolve_or_zero(cbw) + s.border_width.top + s.border_width.bottom
     })
+}
+
+/// The preferred aspect ratio (width / height) of a grid item in physical
+/// terms. An orthogonal item's wrapper does not carry the property: its
+/// transposed inner box holds the inverted ratio.
+fn item_aspect_ratio(child: &LayoutBox) -> Option<f32> {
+    if !child.wm_wrapper {
+        return child.style.aspect_ratio();
+    }
+    if child.wm_kind == WmKind::Flip {
+        return child.children.first().and_then(|r| r.style.aspect_ratio());
+    }
+    child.children.first().filter(|r| r.style.layout_transposed).and_then(|r| r.style.aspect_ratio()).map(|r| 1.0 / r)
 }
 
 /// Physical vertical padding and border of an orthogonal item, which its
@@ -2252,9 +2265,13 @@ impl<'a> Layouter<'a> {
         let pct=|l:Length|matches!(l,Length::Percent(_)|Length::Calc(..)|Length::Math(_));
         // A preferred aspect ratio transfers a block size definite against
         // fixed rows (Grid2 §6.6 / CSS Sizing 4 §5).
-        let ratio_width=match (child.style.aspect_ratio(),child.kind) {
-            (Some(r),k) if k!=BoxKind::Image&&r>0.&&child.style.width.is_auto()&&pct(child.style.height)=>bases.row_basis.and_then(|basis|resolve_size(child.style.height,Some(basis),bb,it.edges.pb_v)).map(|h|{
-                if bb {((h+it.edges.pb_v)*r-it.edges.pb_h).max(0.)} else {h*r}
+        // (An orthogonal item's padding and border sit in its wrapper's box.)
+        let wrapped=child.wm_wrapper&&it.edges.pb_h==0.;
+        let (pbh,pbv)=if wrapped {(wrapped_padding_border(child,cbw),wrapped_padding_border_v(child,cbw))} else {(it.edges.pb_h,it.edges.pb_v)};
+        let ratio_width=match (item_aspect_ratio(child),child.kind) {
+            (Some(r),k) if k!=BoxKind::Image&&r>0.&&child.style.width.is_auto()&&pct(child.style.height)=>bases.row_basis.and_then(|basis|resolve_size(child.style.height,Some(basis),bb,pbv)).map(|h|{
+                let w=if bb {((h+pbv)*r-pbh).max(0.)} else {h*r};
+                if wrapped {w+pbh} else {w}
             }),
             _=>None,
         };
@@ -2359,8 +2376,16 @@ impl<'a> Layouter<'a> {
             // Percentages of the block size resolve against the grid area
             // only when its rows have fixed sizes; otherwise they are cyclic.
             let cbh = if rows.sized() { fixed_span(&rows.tracks, it.area.row.0, it.area.row.1, row_gap) } else { None };
+            // A percentage height that cannot resolve behaves as `auto`. For an
+            // orthogonal item that height is its inline size, which the
+            // wrapper would otherwise resolve against the initial containing
+            // block: measure the inner box's intrinsic inline size instead.
+            let cyclic_orthogonal = child.wm_wrapper && child.wm_kind != WmKind::Flip && !baseline
+                && matches!(child.style.height, Length::Percent(_) | Length::Calc(..) | Length::Math(_))
+                && resolve_size(child.style.height, cbh, bb, it.edges.pb_v).is_none();
             let h = match resolve_size(child.style.height, cbh, bb, it.edges.pb_v) {
                 Some(h) if !baseline => h + extras_v,
+                _ if cyclic_orthogonal => child.children.first_mut().map_or(0.0, |r| self.intrinsic(r).1) + extras_v,
                 _ => {
                     let columns = subgrid::requests(child).0.then(|| {
                         let source = subgrid::physical_columns(subgrid::section(cols,col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,true),mirror);
@@ -2384,9 +2409,16 @@ impl<'a> Layouter<'a> {
             // minimum in `auto` minimum tracks is clamped as well.)
             let auto_minimum_tracks = rows.tracks.get(it.area.row.0.max(0) as usize..(it.area.row.1.max(0) as usize).min(rows.tracks.len())).is_some_and(|t| t.iter().all(|t| t.min == Sizing::Auto));
             let auto_height = child.style.height.is_auto() || (auto_minimum_tracks && resolve_size(child.style.height, cbh, bb, it.edges.pb_v).is_none());
+            // An orthogonal item with a cyclic percentage inline size has the
+            // intrinsic inline size of its inner box as min-content size too.
+            let min_content = if cyclic_orthogonal {
+                child.children.first_mut().map_or(h, |r| (self.intrinsic(r).0 + extras_v).min(h))
+            } else {
+                h
+            };
             let clamped = match fixed_max_span(&rows.tracks, it.area.row.0, it.area.row.1, row_gap).filter(|_| rows.sized()) {
-                Some(limit) if auto_height && child.style.min_height.is_auto() && !crate::flex::is_scroll_container(&child.style) => h.min(limit.max(extras_v)),
-                _ => h,
+                Some(limit) if auto_height && child.style.min_height.is_auto() && !crate::flex::is_scroll_container(&child.style) => min_content.min(limit.max(extras_v)),
+                _ => min_content,
             };
             // With an automatic preferred height, an explicit minimum height
             // is the minimum contribution (Grid2 §6.6), which items spanning
@@ -2397,10 +2429,10 @@ impl<'a> Layouter<'a> {
             let height_auto_like = child.style.height.is_auto() || (child.style.height.has_percent() && resolve_size(child.style.height, cbh, bb, it.edges.pb_v).is_none());
             let min_height_basis = cbh.or_else(|| matches!(child.style.min_height, Length::Percent(_) | Length::Calc(..) | Length::Math(_)).then_some(0.0));
             let minimum = match resolve_size(child.style.min_height, min_height_basis, bb, it.edges.pb_v) {
-                Some(m) if height_auto_like && !child.style.min_height.is_auto() && !baseline => (m + extras_v).min(h),
+                Some(m) if height_auto_like && !child.style.min_height.is_auto() && !baseline => (m + extras_v).min(min_content),
                 _ => clamped,
             };
-            let min = h;
+            let min = min_content;
             out.push(Contribution {
                 start: it.area.row.0.max(0) as usize,
                 end: it.area.row.1.max(1) as usize,
@@ -2474,20 +2506,23 @@ impl<'a> Layouter<'a> {
         // (`normal` behaves as `start` when the block size is definite, as
         // it is for a stretched item: CSS Align 3 §6.1.)
         let normal_j = matches!(it.justify, ItemAlign::Normal | ItemAlign::Auto);
-        let ratio_w = match child.style.aspect_ratio() {
+        let wrapped = child.wm_wrapper && it.edges.pb_h == 0.0;
+        let (pbh, pbv) = if wrapped { (wrapped_padding_border(child, cbw), wrapped_padding_border_v(child, cbw)) } else { (it.edges.pb_h, it.edges.pb_v) };
+        let ratio_w = match item_aspect_ratio(child) {
             Some(r) if r > 0.0 && child.kind != BoxKind::Image && child.style.width.is_auto()
                 && !matches!(it.justify, ItemAlign::Stretch) => {
                 let bb = child.style.box_sizing == BoxSizing::BorderBox;
                 let stretched_h = it.align == ItemAlign::Stretch && child.style.height.is_auto() && !it.edges.auto.top && !it.edges.auto.bottom;
                 let h = if stretched_h {
-                    Some((ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0))
+                    Some((ah - pbv - it.edges.margin_sum(Axis::Column)).max(0.0))
                 } else {
-                    resolve_size(child.style.height, Some(block_basis), bb, it.edges.pb_v)
+                    resolve_size(child.style.height, Some(block_basis), bb, pbv)
                 };
                 match h {
                     Some(h) if !normal_j || stretched_h || !child.style.height.is_auto() => {
-                        let w = if bb { ((h + it.edges.pb_v) * r - it.edges.pb_h).max(0.0) } else { h * r };
-                        Some(self.clamp_width(&child.style.clone(), w, aw, it.edges.pb_h))
+                        let w = if bb { ((h + pbv) * r - pbh).max(0.0) } else { h * r };
+                        let w = self.clamp_width(&child.style.clone(), w, aw, pbh);
+                        Some(if wrapped { w + pbh } else { w })
                     }
                     _ => None,
                 }
@@ -2504,7 +2539,7 @@ impl<'a> Layouter<'a> {
         // automatic preferred size is eligible for stretch (§6.2).
         // `normal` behaves as `start` for an item whose aspect ratio
         // transfers a definite width (CSS Align 3 §6.1).
-        let ratio_sized = child.style.aspect_ratio().is_some() && it.align != ItemAlign::Stretch && (!child.style.width.is_auto() || matches!(it.align, ItemAlign::Normal | ItemAlign::Auto));
+        let ratio_sized = item_aspect_ratio(child).is_some() && it.align != ItemAlign::Stretch && (!child.style.width.is_auto() || matches!(it.align, ItemAlign::Normal | ItemAlign::Auto));
         let stretch_h = matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto)
             && !it.edges.auto.top
             && !it.edges.auto.bottom
