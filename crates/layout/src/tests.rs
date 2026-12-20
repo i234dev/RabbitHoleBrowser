@@ -5205,3 +5205,33 @@ fn left_and_right_content_alignment_name_physical_sides_in_an_rtl_grid() {
     }
 }
 
+#[test]
+fn auto_repeat_fits_percentage_max_sizes_against_the_containing_block() {
+    // Grid2 §7.2.3.2: with an indefinite size the number of automatic
+    // repetitions fits the container's maximum size, also when that is a
+    // percentage of its containing block: max 50% x 80% of 600x250.
+    let fx = Fixture::new(
+        "<div><section></section></div>",
+        "body{margin:0} div{width:600px;height:250px} section{display:grid;grid:repeat(auto-fill,50px)/repeat(auto-fill,100px);max-width:50%;max-height:80%}",
+    );
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "section")[0].node.unwrap()).unwrap().1;
+    assert_eq!((r.w, r.h), (300.0, 200.0));
+}
+
+#[test]
+fn flexible_rows_are_limited_by_a_percentage_max_height_of_the_containing_block() {
+    // Grid2 §12.7.1: four minmax(0, 1fr) rows holding a 100px item would be
+    // 100px each, but the indefinite height is limited by max-height: 80%
+    // of the 250px wrapper, so the rows are 50px and the last starts at 150.
+    let fx = Fixture::new(
+        "<div><section><article></article></section></div>",
+        "body{margin:0} div{width:600px;height:250px} section{display:grid;grid:repeat(4,minmax(0,1fr))/repeat(3,100px);max-width:50%;max-height:80%}
+         article{grid-column:-2;grid-row:-2;height:100px}",
+    );
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+    let s = tree.box_in_document(&fx.doc, fx.find(&tree, "section")[0].node.unwrap()).unwrap().1;
+    assert_eq!((s.h, r.y), (200.0, 150.0));
+}
+

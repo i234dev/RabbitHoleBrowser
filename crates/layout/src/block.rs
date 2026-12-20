@@ -1425,11 +1425,18 @@ impl<'a> Layouter<'a> {
                     self.ortho_scroller = explicit_h.or(self.ortho_cb_max);
                 }
             }
+            // A grid container's percentage min/max sizes (automatic
+            // repetitions, flexible rows) resolve against its containing
+            // block (Grid2 §7.2.3.2, §12.7.1).
+            let saved_repeat = crate::grid::sized_against_containing_block(b).then(|| std::mem::replace(&mut self.repeat_cb, (Some(cb.width), cb.height)));
             let content_h = if b.bfc_root {
                 self.layout_contents(b, &inner_cb, &mut local_bfc, top_collapsible, bottom_collapsible)
             } else {
                 self.layout_contents(b, &inner_cb, bfc, top_collapsible, bottom_collapsible)
             };
+            if let Some(r) = saved_repeat {
+                self.repeat_cb = r;
+            }
             (self.ortho_scroller, self.ortho_cb_max) = saved_ortho;
             let float_extent = if b.bfc_root && !local_bfc.is_empty() { Some(local_bfc.max_bottom() - content_y) } else { None };
             let escaped = bfc.relative_since(floats_before, origin);

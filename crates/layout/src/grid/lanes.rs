@@ -776,7 +776,7 @@ impl<'a> Layouter<'a> {
         let contribs = self.size_row_lanes(b, &mut tl, &items, &widths, avail, row_gap, cbw, stretch);
         let mut row_avail = avail;
         if avail.is_none() && tl.inherited.is_none() {
-            row_avail = resize_rows_to_limits(&mut tl.tracks, &contribs, &style, cbw, row_gap, stretch);
+            row_avail = resize_rows_to_limits(&mut tl.tracks, &contribs, &style, cbw, None, row_gap, stretch);
         }
         // Percentage rows of an indefinite height resolve against the
         // height they sized as `auto` (as in grid layout, Grid2 §7.2.1).

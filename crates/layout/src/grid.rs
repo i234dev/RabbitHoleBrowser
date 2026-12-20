@@ -1212,6 +1212,17 @@ fn complete_track_sizing(tracks: &mut [Track], contribs: &[Contribution], space:
     }
 }
 
+/// Whether a grid container has percentage min/max sizes that resolve
+/// against its containing block: automatic repetitions fit them
+/// (Grid2 §7.2.3.2) and flexible rows are limited by a percentage
+/// `max-height` (§12.7.1) when its height is indefinite.
+pub(crate) fn sized_against_containing_block(b: &LayoutBox) -> bool {
+    b.formatting == crate::tree::Formatting::Grid
+        && (b.style.min_height.has_percent() || b.style.max_height.has_percent()
+            || ((b.style.min_width.has_percent() || b.style.max_width.has_percent())
+                && b.style.grid_template_columns.iter().chain(b.style.grid_template_rows.iter()).any(|t| matches!(t, TrackListItem::Repeat { count: None, .. }))))
+}
+
 /// The content distribution of an axis as laid out left to right (or top to
 /// bottom): `left` / `right` name a physical side, which is the end of the
 /// logical axis when `mirror` (an RTL container), and `safe` overflow
@@ -1400,7 +1411,13 @@ impl ItemBases {
 /// A definite `min-height` / `max-height` as a content-box height
 /// (lengths only).
 fn definite_height_limit(style: &ComputedStyle, cbw: f32, max: bool) -> Option<f32> {
-    let Length::Px(v) = (if max { style.max_height } else { style.min_height }) else { return None };
+    definite_height_limit_in(style, cbw, None, max)
+}
+
+/// [`definite_height_limit`] with the containing block's height, against
+/// which a percentage limit resolves.
+fn definite_height_limit_in(style: &ComputedStyle, cbw: f32, cb_h: Option<f32>, max: bool) -> Option<f32> {
+    let v = (if max { style.max_height } else { style.min_height }).resolve_definite(cb_h)?;
     let pad = crate::block::resolve_edges(&style.padding, cbw);
     let pb = pad.top + pad.bottom + style.border_width.top + style.border_width.bottom;
     let v = if style.box_sizing == BoxSizing::BorderBox { v - pb } else { v };
@@ -1411,14 +1428,14 @@ fn definite_height_limit(style: &ComputedStyle, cbw: f32, max: bool) -> Option<f
 /// `min-height` are maximized/stretched/flexed in that size instead
 /// (§12.6-12.8); flexible rows that make it taller than `max-height` are
 /// redone in that size (§12.7.1). Returns the size used.
-fn resize_rows_to_limits(tracks: &mut [Track], contribs: &[Contribution], style: &ComputedStyle, cbw: f32, gap: f32, stretch: bool) -> Option<f32> {
+fn resize_rows_to_limits(tracks: &mut [Track], contribs: &[Contribution], style: &ComputedStyle, cbw: f32, cb_h: Option<f32>, gap: f32, stretch: bool) -> Option<f32> {
     let visible = tracks.iter().filter(|t| !t.collapsed).count();
     let used = tracks.iter().map(|t| t.base).sum::<f32>() + gap * visible.saturating_sub(1) as f32;
-    if let Some(min) = definite_height_limit(style, cbw, false).filter(|&min| used + 0.01 < min) {
+    if let Some(min) = definite_height_limit_in(style, cbw, cb_h, false).filter(|&min| used + 0.01 < min) {
         size_tracks_with_space(tracks, contribs, GridSpace::Definite(min), gap, stretch);
         return Some(min);
     }
-    if let Some(max) = definite_height_limit(style, cbw, true).filter(|&max| used > max + 0.01 && tracks.iter().any(|t| t.is_flex())) {
+    if let Some(max) = definite_height_limit_in(style, cbw, cb_h, true).filter(|&max| used > max + 0.01 && tracks.iter().any(|t| t.is_flex())) {
         size_tracks_with_space(tracks, contribs, GridSpace::Definite(max), gap, stretch);
         return Some(max);
     }
@@ -1540,7 +1557,7 @@ impl<'a> Layouter<'a> {
                 // min-height is the free space for maximizing, flexible and
                 // stretched tracks.
                 if cb.height.is_none() && space == GridSpace::MaxContent {
-                    row_avail = resize_rows_to_limits(&mut rows.tracks, &row_contribs, &style, cbw, row_gap, row_stretch).or(row_avail);
+                    row_avail = resize_rows_to_limits(&mut rows.tracks, &row_contribs, &style, cbw, self.repeat_cb.1, row_gap, row_stretch).or(row_avail);
                 }
                 // Grid2 §7.2.1: percentage rows of an indefinite height
                 // sized the grid as `auto`; they then resolve against the
@@ -1604,7 +1621,7 @@ impl<'a> Layouter<'a> {
                     let space=subgrid::standalone_space(b,true,cb.height);
                     size_tracks_with_space(&mut rows.tracks,&row_contribs,space,row_gap,row_stretch);
                     if cb.height.is_none() && space == GridSpace::MaxContent {
-                        row_avail = resize_rows_to_limits(&mut rows.tracks, &row_contribs, &style, cbw, row_gap, row_stretch).or(cb.height);
+                        row_avail = resize_rows_to_limits(&mut rows.tracks, &row_contribs, &style, cbw, self.repeat_cb.1, row_gap, row_stretch).or(cb.height);
                     }
                 }
             }
@@ -1616,8 +1633,8 @@ impl<'a> Layouter<'a> {
         let row_gap = if cb.height.is_none() && rows.inherited.is_none() && !style.row_gap_normal && matches!(style.row_gap, Length::Percent(_) | Length::Calc(..) | Length::Math(_)) {
             // (Against the content height the container takes: the rows'
             // extent within its definite min-/max-height.)
-            let min_h = definite_height_limit(&style, cbw, false).unwrap_or(0.0);
-            let max_h = definite_height_limit(&style, cbw, true).unwrap_or(f32::INFINITY);
+            let min_h = definite_height_limit_in(&style, cbw, self.repeat_cb.1, false).unwrap_or(0.0);
+            let max_h = definite_height_limit_in(&style, cbw, self.repeat_cb.1, true).unwrap_or(f32::INFINITY);
             let used = style.row_gap.resolve_or_zero(rows_extent.min(max_h).max(min_h)).max(0.0);
             if used != row_gap {
                 row_pos = subgrid::positions(&rows, used, row_avail, safe_content(style.align_content, style.align_content_flags, &rows, used, row_avail, false)).0;
