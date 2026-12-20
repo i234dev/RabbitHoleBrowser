@@ -5048,3 +5048,71 @@ fn a_frame_without_a_declared_size_has_the_default_size_whatever_its_attributes_
     let b = fx.find(&t, "iframe")[0];
     assert_eq!((b.rect.w, b.rect.h), (44.0, 33.0));
 }
+
+#[test]
+fn orthogonal_item_minimum_contribution_includes_its_padding_in_a_zero_limit_track() {
+    // Grid2 §6.6 / §12.5: the automatic minimum is clamped by the fixed
+    // maximum track on the content box only; padding and a content-box
+    // min-width add to it. Both items share the 66px / 6px track.
+    for (item, track) in [("writing-mode:vertical-lr;min-width:60px;padding-left:6px", 66.0), ("writing-mode:vertical-lr;padding-left:6px", 6.0)] {
+        let fx = Fixture::new(
+            "<section><article></article><p></p></section>",
+            &format!("body{{margin:0}} section{{display:grid;width:100px;grid:10px 10px/minmax(auto,0px)}} article{{{item}}} p{{margin:0}}"),
+        );
+        let tree = fx.layout();
+        let width_of = |tag: &str| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[0].node.unwrap()).unwrap().1.w;
+        assert_eq!((width_of("article"), width_of("p")), (track, track), "{item}");
+    }
+}
+
+#[test]
+fn min_content_tracks_use_the_min_content_contribution_not_the_minimum_contribution() {
+    // Grid2 §12.5 step 2: an `auto` minimum takes the minimum contribution
+    // (the item's min-width / min-height, 12px), a min-content minimum the
+    // min-content contribution (the 30x40 content).
+    for (tracks, w, h) in [("min-content", 30.0, 40.0), ("minmax(min-content,10px)", 30.0, 40.0), ("minmax(auto,10px)", 12.0, 12.0)] {
+        let fx = Fixture::new(
+            "<section><article><p></p></article></section>",
+            &format!("body{{margin:0}} section{{display:grid;width:120px;height:120px;grid-template-columns:{tracks};grid-template-rows:{tracks}}} article{{min-width:12px;min-height:12px}} p{{margin:0;width:30px;height:40px}}"),
+        );
+        let tree = fx.layout();
+        let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+        assert_eq!((r.w, r.h), (w, h), "{tracks}");
+    }
+}
+
+#[test]
+fn percentage_minimum_size_is_cyclic_in_the_minimum_contribution() {
+    // Grid2 §6.6: the minimum contribution is the minimum size with a
+    // percentage resolved against zero: calc(100% + 50px) is 50px, not the
+    // 100px content. The sibling stretches to the resulting track.
+    let fx = Fixture::new(
+        "<section><article><p></p></article><i></i></section>",
+        "body{margin:0} section{display:grid;width:50px;height:50px;grid:auto auto/auto} article{min-width:calc(100% + 50px)} p{margin:0;width:100px;height:100px} i{height:5px}",
+    );
+    let tree = fx.layout();
+    let w = tree.box_in_document(&fx.doc, fx.find(&tree, "i")[0].node.unwrap()).unwrap().1.w;
+    assert_eq!(w, 50.0);
+    let fx = Fixture::new(
+        "<section><article><p></p></article><i></i></section>",
+        "body{margin:0} section{display:grid;width:50px;height:50px;grid-auto-flow:column;grid:auto/auto auto} article{min-height:calc(100% + 50px);height:calc(100% + 10px)} p{margin:0;width:100px;height:100px} i{width:5px}",
+    );
+    let tree = fx.layout();
+    let h = tree.box_in_document(&fx.doc, fx.find(&tree, "i")[0].node.unwrap()).unwrap().1.h;
+    assert_eq!(h, 50.0);
+}
+
+#[test]
+fn max_content_minimum_width_sizes_a_fixed_maximum_column() {
+    // Grid2 §6.6: min-width: max-content is the minimum contribution, which
+    // an explicit minimum is not clamped by the fixed maximum track
+    // (minmax(auto, 0px)): two 30px atoms side by side give 60px.
+    let fx = Fixture::new(
+        "<section><article><b></b><b></b></article><i></i></section>",
+        "body{margin:0} section{display:grid;width:150px;grid-template-columns:minmax(auto,0px)}
+         article{min-width:max-content;font-size:0} b{display:inline-block;width:30px;height:5px} i{height:5px}",
+    );
+    let tree = fx.layout();
+    let w = tree.box_in_document(&fx.doc, fx.find(&tree, "i")[0].node.unwrap()).unwrap().1.w;
+    assert_eq!(w, 60.0);
+}

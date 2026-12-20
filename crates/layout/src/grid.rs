@@ -788,8 +788,11 @@ fn distribute_extra(tracks: &mut [Track], candidates: &[usize], extra: f32, beyo
 #[derive(Clone, Copy, PartialEq)]
 enum SpanPhase {
     /// Base sizes of tracks with intrinsic minimums, from the items'
-    /// minimum contributions (steps 3.1-3.2).
+    /// minimum contributions (step 3.1).
     IntrinsicMinimums,
+    /// Base sizes of tracks with min-content or max-content minimums, from
+    /// the items' min-content contributions (step 3.2).
+    ContentMinimums,
     /// Base sizes of tracks with max-content minimums, from max-content
     /// contributions (step 3.3).
     MaxContentMinimums,
@@ -812,6 +815,7 @@ fn distribute_span(tracks: &[Track], c: &Contribution, gap: f32, phase: SpanPhas
             let t = &tracks[i];
             match phase {
                 SpanPhase::IntrinsicMinimums => t.min.is_intrinsic(),
+                SpanPhase::ContentMinimums => matches!(t.min, Sizing::MinContent | Sizing::MaxContent),
                 SpanPhase::MaxContentMinimums => matches!(t.min, Sizing::MaxContent),
                 SpanPhase::IntrinsicMaximums => t.max.is_intrinsic(),
                 SpanPhase::MaxContentMaximums => max_content_max(t),
@@ -824,7 +828,8 @@ fn distribute_span(tracks: &[Track], c: &Contribution, gap: f32, phase: SpanPhas
     let limits_phase = matches!(phase, SpanPhase::IntrinsicMaximums | SpanPhase::MaxContentMaximums);
     let size = |t: &Track| if limits_phase { t.limit.unwrap_or(t.base) } else { t.base };
     let contribution = match phase {
-        SpanPhase::IntrinsicMinimums | SpanPhase::IntrinsicMaximums => c.min,
+        SpanPhase::IntrinsicMinimums => c.minimum,
+        SpanPhase::ContentMinimums | SpanPhase::IntrinsicMaximums => c.min,
         SpanPhase::MaxContentMinimums | SpanPhase::MaxContentMaximums => c.max,
     };
     let gaps = gap * ((c.end - c.start) as f32 - 1.0);
@@ -872,7 +877,7 @@ fn distribute_span(tracks: &[Track], c: &Contribution, gap: f32, phase: SpanPhas
     // Beyond the limits.
     if space > 0.001 {
         let beyond: Vec<usize> = match phase {
-            SpanPhase::IntrinsicMinimums => (0..affected.len()).filter(|&k| tracks[affected[k]].max.is_intrinsic()).collect(),
+            SpanPhase::IntrinsicMinimums | SpanPhase::ContentMinimums => (0..affected.len()).filter(|&k| tracks[affected[k]].max.is_intrinsic()).collect(),
             SpanPhase::MaxContentMinimums => (0..affected.len()).filter(|&k| max_content_max(&tracks[affected[k]])).collect(),
             _ => (0..affected.len()).filter(|&k| {
                 let t = &tracks[affected[k]];
@@ -901,6 +906,16 @@ fn size_tracks(tracks: &mut [Track], contribs: &[Contribution], avail: Option<f3
 }
 
 fn size_tracks_with_space(tracks: &mut [Track], contribs: &[Contribution], space: GridSpace, gap: f32, stretch: bool) {
+    if space == GridSpace::LegacyIndefinite {
+        // The compatibility sizing of an axis crossed with an inherited one
+        // never maximizes its tracks: automatic minimums take the full
+        // (min-content) contribution, as they did before the minimum
+        // contribution was kept apart from it.
+        let legacy: Vec<Contribution> = contribs.iter().map(|c| Contribution { minimum: c.min, ..*c }).collect();
+        resolve_intrinsic_tracks(tracks, &legacy, gap);
+        complete_track_sizing(tracks, &legacy, space, gap, stretch);
+        return;
+    }
     resolve_intrinsic_tracks(tracks, contribs, gap);
     complete_track_sizing(tracks, contribs, space, gap, stretch);
 }
@@ -935,7 +950,10 @@ fn resolve_intrinsic_tracks(tracks: &mut [Track], contribs: &[Contribution], gap
             continue;
         }
         match t.min {
-            Sizing::MinContent | Sizing::Auto => t.base = t.base.max(c.min),
+            // §12.5 step 2: an automatic minimum takes the item's minimum
+            // contribution, a min-content minimum its min-content one.
+            Sizing::Auto => t.base = t.base.max(c.minimum),
+            Sizing::MinContent => t.base = t.base.max(c.min),
             Sizing::MaxContent => t.base = t.base.max(c.max),
             _ => {}
         }
@@ -964,7 +982,7 @@ fn resolve_intrinsic_tracks(tracks: &mut [Track], contribs: &[Contribution], gap
         if group.is_empty() {
             continue;
         }
-        for phase in [SpanPhase::IntrinsicMinimums, SpanPhase::MaxContentMinimums, SpanPhase::IntrinsicMaximums, SpanPhase::MaxContentMaximums] {
+        for phase in [SpanPhase::IntrinsicMinimums, SpanPhase::ContentMinimums, SpanPhase::MaxContentMinimums, SpanPhase::IntrinsicMaximums, SpanPhase::MaxContentMaximums] {
             planned.iter_mut().for_each(|p| *p = 0.0);
             let mut any = false;
             for c in &group {
@@ -978,7 +996,7 @@ fn resolve_intrinsic_tracks(tracks: &mut [Track], contribs: &[Contribution], gap
                     continue;
                 }
                 match phase {
-                    SpanPhase::IntrinsicMinimums | SpanPhase::MaxContentMinimums => t.base += planned[i],
+                    SpanPhase::IntrinsicMinimums | SpanPhase::ContentMinimums | SpanPhase::MaxContentMinimums => t.base += planned[i],
                     SpanPhase::IntrinsicMaximums => {
                         if t.limit.is_none() {
                             t.infinitely_growable = true;
@@ -2259,16 +2277,28 @@ impl<'a> Layouter<'a> {
         };
         // Grid2 §12.5: a definite preferred size supplies the min-content
         // contribution. A smaller minimum only affects auto-sized items.
-        let min=match child.style.min_width {
+        // An orthogonal item's wrapper carries no padding or border of its
+        // own and its intrinsic widths include the item's: split them off so
+        // that content-box limits apply to the content only (Grid2 §6.6).
+        let wpb=if child.wm_wrapper&&it.edges.pb_h==0. {wrapped_padding_border(child,cbw)} else {0.};
+        // The minimum contribution (§6.6) is the item's minimum size when
+        // its preferred size is automatic or depends on the grid area, and
+        // the automatic minimum otherwise. A percentage minimum size is
+        // cyclic here and resolves against zero. The min-content
+        // contribution keeps the unclamped `min` (§12.5 step 2).
+        let minimum=match child.style.min_width {
             _ if preferred.is_some() => min,
-            Length::Px(m) if child.kind!=BoxKind::Image=>if bb {(m-it.edges.pb_h).max(0.).min(min)} else {m.min(min)},
+            Length::Px(m) if child.kind!=BoxKind::Image=>if bb {(m-it.edges.pb_h).max(0.).min(min)} else {(m+wpb).min(min)},
+            Length::Percent(_)|Length::Calc(..)|Length::Math(_) if child.kind!=BoxKind::Image=>resolve_size(child.style.min_width,Some(0.),bb,it.edges.pb_h).map_or(min,|m|if bb {m} else {m+wpb}),
+            // A max-content minimum size is the item's max-content size.
+            Length::MaxContent if child.kind!=BoxKind::Image=>max.max(min),
             Length::Auto if child.kind!=BoxKind::Image&&crate::flex::is_scroll_container(&child.style)=>0.,
             // The automatic minimum fits an area of fixed maximum tracks.
-            Length::Auto if child.style.width.is_auto()||pct(child.style.width)=>match bases.min_limit {Some(limit)=>min.min((limit-extras).max(0.)),None=>min},
+            Length::Auto if child.style.width.is_auto()||pct(child.style.width)=>match bases.min_limit {Some(limit)=>(min-wpb).max(0.).min((limit-extras-wpb).max(0.))+wpb,None=>min},
             _=>min,
         };
         let auto_min=child.kind!=BoxKind::Image&&child.style.min_width.is_auto()&&(child.style.width.is_auto()||pct(child.style.width))&&ratio_width.is_none();
-        Contribution{start:it.area.col.0.max(0)as usize,end:it.area.col.1.max(1)as usize,min:min+extras,max:max.max(min)+extras,auto_min,minimum:min+extras,baseline:None}
+        Contribution{start:it.area.col.0.max(0)as usize,end:it.area.col.1.max(1)as usize,min:min+extras,max:max.max(min)+extras,auto_min,minimum:minimum+extras,baseline:None}
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2354,17 +2384,23 @@ impl<'a> Layouter<'a> {
             // minimum in `auto` minimum tracks is clamped as well.)
             let auto_minimum_tracks = rows.tracks.get(it.area.row.0.max(0) as usize..(it.area.row.1.max(0) as usize).min(rows.tracks.len())).is_some_and(|t| t.iter().all(|t| t.min == Sizing::Auto));
             let auto_height = child.style.height.is_auto() || (auto_minimum_tracks && resolve_size(child.style.height, cbh, bb, it.edges.pb_v).is_none());
-            let min = match fixed_max_span(&rows.tracks, it.area.row.0, it.area.row.1, row_gap).filter(|_| rows.sized()) {
+            let clamped = match fixed_max_span(&rows.tracks, it.area.row.0, it.area.row.1, row_gap).filter(|_| rows.sized()) {
                 Some(limit) if auto_height && child.style.min_height.is_auto() && !crate::flex::is_scroll_container(&child.style) => h.min(limit.max(extras_v)),
                 _ => h,
             };
             // With an automatic preferred height, an explicit minimum height
             // is the minimum contribution (Grid2 §6.6), which items spanning
-            // flexible tracks contribute.
-            let minimum = match resolve_size(child.style.min_height, cbh, bb, it.edges.pb_v) {
-                Some(m) if child.style.height.is_auto() && !child.style.min_height.is_auto() && !baseline => (m + extras_v).min(min),
-                _ => min,
+            // flexible tracks contribute. A percentage minimum height is
+            // cyclic against rows that are not fixed and resolves against
+            // zero. The min-content contribution stays `h` (§12.5 step 2).
+            // (A percentage height that cannot resolve behaves as `auto`.)
+            let height_auto_like = child.style.height.is_auto() || (child.style.height.has_percent() && resolve_size(child.style.height, cbh, bb, it.edges.pb_v).is_none());
+            let min_height_basis = cbh.or_else(|| matches!(child.style.min_height, Length::Percent(_) | Length::Calc(..) | Length::Math(_)).then_some(0.0));
+            let minimum = match resolve_size(child.style.min_height, min_height_basis, bb, it.edges.pb_v) {
+                Some(m) if height_auto_like && !child.style.min_height.is_auto() && !baseline => (m + extras_v).min(h),
+                _ => clamped,
             };
+            let min = h;
             out.push(Contribution {
                 start: it.area.row.0.max(0) as usize,
                 end: it.area.row.1.max(1) as usize,
