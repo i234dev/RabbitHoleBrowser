@@ -78,7 +78,9 @@ pub fn calc_context() -> LengthContext {
 pub fn calc_relative_px(v: f64, unit: &str) -> Option<f64> {
     let ctx = CALC_CONTEXT.with(|c| c.get());
     let lv = dimension(v as f32, unit)?;
-    Some(f64::from(lin_of(&lv)?.px_part(&ctx)))
+    let px = f64::from(lin_of(&lv)?.px_part(&ctx));
+    // A zero stays a zero of its own sign (`1 / sign(-0em)` is -infinity).
+    Some(if v == 0.0 && px == 0.0 { v } else { px })
 }
 
 /// Evaluate a math function without percentages to a value of type
@@ -1164,7 +1166,7 @@ pub fn set_container_unit_basis(width: f32, height: f32) {
     CONTAINER_UNITS.with(|c| c.set((width, height)));
 }
 
-fn dimension(v: f32, unit: &str) -> Option<LengthValue> {
+pub(crate) fn dimension(v: f32, unit: &str) -> Option<LengthValue> {
     Some(match unit {
         "px" => LengthValue::Px(v),
         "em" => LengthValue::Em(v),
@@ -1220,7 +1222,12 @@ fn lin_of(lv: &LengthValue) -> Option<Lin> {
         LengthValue::Ic(v) => l.ic = *v,
         LengthValue::Lh(v) => l.lh = *v,
         LengthValue::Calc(lin) => l = *lin,
-        LengthValue::Math(_, args) => l = *args.first()?,
+        // (A min()/max()/clamp() of several arguments is not one linear
+        // combination: the caller builds the expression tree instead.)
+        LengthValue::Math(_, args) => match args.as_slice() {
+            [only] => l = *only,
+            _ => return None,
+        },
         LengthValue::Tree(_) | LengthValue::Auto => return None,
     }
     Some(l)
@@ -1724,6 +1731,41 @@ mod tests {
         assert_eq!(col("currentColor"), ColorValue::CurrentColor);
         assert_eq!(col("transparent"), ColorValue::Color(Color::TRANSPARENT));
         assert!(parse_color(&Tokenizer::tokenize("notacolor")).is_none());
+    }
+
+    #[test]
+    fn a_zero_relative_length_keeps_its_sign_through_sign() {
+        // CSS Values 4 §10.9: sign() keeps the sign of a zero, so
+        // 1 / sign(-0em) is -infinity (and +0 gives +infinity).
+        for unit in ["em", "rem", "ex", "ch", "vw", "vh", "vmin", "vmax"] {
+            let eval = |zero: &str| math(&Tokenizer::tokenize(&format!("calc(1 / sign(sign({zero}{unit})))")), crate::color_calc::Ty::NUMBER).unwrap();
+            assert_eq!(eval("-0"), f64::NEG_INFINITY, "-0{unit}");
+            assert_eq!(eval("0"), f64::INFINITY, "0{unit}");
+        }
+    }
+
+    #[test]
+    fn progress_over_an_empty_range_clamps_to_zero() {
+        // CSS Values 5 §progress: progress() is clamped; with from == to the range is empty.
+        let num = |s: &str| math(&Tokenizer::tokenize(s), crate::color_calc::Ty::NUMBER).unwrap();
+        assert_eq!(num("progress(100px, 10px, 10px)"), 0.0);
+        assert_eq!(num("progress(1px, 10px, 10px)"), 0.0);
+        assert_eq!(num("progress(no-clamp 100px, 10px, 10px)"), f64::INFINITY);
+        assert_eq!(num("progress(no-clamp 1px, 10px, 10px)"), f64::NEG_INFINITY);
+        assert_eq!(num("progress(15px, 10px, 20px)"), 0.5);
+    }
+
+    #[test]
+    fn a_min_or_max_inside_a_sum_keeps_all_its_arguments() {
+        // CSS Values 4 §10: calc(min(1em, 21px) + max(0.9em, 20px)) with 1em = 20px is 40px.
+        let ctx = LengthContext { font_size: 20.0, ..ctx() };
+        let r = |s: &str| {
+            let t = Tokenizer::tokenize(s);
+            parse_length(components(&t)[0]).expect("length").resolve(&ctx)
+        };
+        assert_eq!(r("calc(min(1em, 21px) + max(0.9em, 20px))"), Length::Px(40.0));
+        assert_eq!(r("calc(min(1em + 1px, 22px) - max(0.9em, 20px))"), Length::Px(1.0));
+        assert_eq!(r("calc(max(0.9em, 20px) * 2)"), Length::Px(40.0));
     }
 
     #[test]

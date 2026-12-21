@@ -110,7 +110,8 @@ pub fn px_signed(c: &[Token], ctx: &LengthContext) -> Option<f32> {
 pub fn angle(c: &[Token]) -> Option<f32> {
     if let Some(Token::Function(_)) = c.first() {
         if let Some(deg) = values::math(c, crate::color_calc::Ty::ANGLE) {
-            return Some(if deg.is_nan() { 0.0 } else { deg.to_radians() as f32 });
+            // (A NaN or infinite angle is a zero angle: it has no direction.)
+            return Some(if !deg.is_finite() { 0.0 } else { deg.to_radians() as f32 });
         }
         return math_value(c, &|t| angle_unit(t, None));
     }

@@ -207,6 +207,25 @@ fn transforms_and_matrix() {
 }
 
 #[test]
+fn a_non_finite_rotation_angle_is_a_zero_angle() {
+    // CSS Values 4 §10.9.1: infinite and NaN angles have no direction.
+    for angle in ["calc(infinity * 1deg)", "calc(-infinity * 1turn)", "calc(NaN * 1rad)", "calc(1deg / sign(1em - 16px))"] {
+        let s = one(&format!("transform: rotate({angle})"));
+        let m = transform_matrix(&s.transform, 100.0, 50.0, 16.0);
+        assert!(m.iter().all(|v| v.is_finite()), "{angle}: {m:?}");
+        assert!((m[0] - 1.0).abs() < 1e-4 && m[1].abs() < 1e-4, "{angle}: {m:?}");
+    }
+}
+
+#[test]
+fn a_negative_calculation_clamps_tab_size_to_zero() {
+    assert_eq!(one("tab-size: calc(2 * -4)").tab_size, 0.0);
+    assert_eq!(one("tab-size: calc(2 * 3)").tab_size, 6.0);
+    // A negative literal is invalid and leaves the inherited value.
+    assert_eq!(one("tab-size: -4").tab_size, ComputedStyle::initial().tab_size);
+}
+
+#[test]
 fn shadows_outline_filter() {
     let s = one("box-shadow: 0 2px 4px rgba(0,0,0,.5), inset 0 0 0 1px red; text-shadow: 1px 1px 2px black; outline: 2px dashed blue; outline-offset: 3px; opacity: 0.8; filter: opacity(0.5) blur(2px)");
     assert_eq!(s.box_shadow.len(), 2);

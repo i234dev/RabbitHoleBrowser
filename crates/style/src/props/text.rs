@@ -432,14 +432,17 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             }
         }
         "tab-size" => {
+            // (A negative literal is invalid; a calculation that comes out
+            // negative clamps to zero, CSS Values 4 §10.8.)
+            let calculation = matches!(c0.first(), Some(Token::Function(_)));
             if let Some(n) = values::number(c0) {
-                if n >= 0.0 {
-                    style.tab_size = n;
+                if n >= 0.0 || calculation {
+                    style.tab_size = n.max(0.0);
                     style.tab_size_length = false;
                 }
             } else if let Some(px) = super::px(c0, ctx) {
-                if px >= 0.0 {
-                    style.tab_size = px;
+                if px >= 0.0 || calculation {
+                    style.tab_size = px.max(0.0);
                     style.tab_size_length = true;
                 }
             }

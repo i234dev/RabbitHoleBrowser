@@ -647,7 +647,8 @@ impl Calc {
                         let p = (v - from) / (to - from);
                         // (A zero-length range gives 0 rather than NaN.)
                         let p = if p.is_nan() { 0.0 } else { p };
-                        if name == "progress" { p.clamp(0.0, 1.0) } else { p }
+                        // (progress() clamps to the range, which is empty when from == to.)
+                        if name == "progress" { if from == to { 0.0 } else { p.clamp(0.0, 1.0) } } else { p }
                     }
                     n => {
                         let x = a(0)?;
