@@ -3,6 +3,7 @@
 //! onto a `Canvas`.
 
 pub mod display_list;
+pub mod view_transition;
 pub mod button_hit;
 pub mod paint;
 pub mod tree;
@@ -164,6 +165,18 @@ pub fn build_display_list_with_resources(tree: &LayoutTree, ctx: &LayoutContext,
 /// `promoted` in [`DisplayList::animated`] (see [`display_list::build_promoting`]).
 pub fn build_display_list_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, resources: Option<&dyn rabbithole_svg::FilterResources>, promoted: &std::collections::HashSet<rabbithole_dom::NodeId>) -> DisplayList {
     display_list::build_promoting(tree, ctx, highlights, resources, Some(promoted))
+}
+
+/// [`build_display_list_promoting`] while a view transition runs: the page
+/// without the elements `vt` hides, then its pseudo-element tree.
+pub fn build_display_list_view_transition(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, resources: Option<&dyn rabbithole_svg::FilterResources>, vt: &view_transition::VtPaint) -> DisplayList {
+    display_list::build_with_vt(tree, ctx, highlights, resources, None, Some((vt, view_transition::VtMode::Page)))
+}
+
+/// The snapshot of a view transition's element (see
+/// [`display_list::capture_snapshot`]).
+pub fn capture_view_transition_snapshot(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, resources: Option<&dyn rabbithole_svg::FilterResources>, vt: &view_transition::VtPaint, node: rabbithole_dom::NodeId) -> Option<view_transition::VtSnapshot> {
+    display_list::capture_snapshot(tree, ctx, highlights, resources, vt, node)
 }
 
 /// Rasterize a display list. `scroll_x/scroll_y` are subtracted from every

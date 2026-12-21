@@ -327,3 +327,11 @@ pub(crate) fn convert(
     }
     Ok(out)
 }
+
+/// The transform from the border box of `node` (origin at its top left
+/// corner, `rect` in document coordinates) to the viewport, ancestors'
+/// transforms and the page scroll included, as a 2D matrix.
+pub(crate) fn border_box_to_viewport(page: &Page, node: NodeId, rect: Rect) -> [f32; 6] {
+    let m = ancestor_transform(page, node, mat4::IDENTITY4, Destination::Viewport);
+    mat4::flatten_2d(&mat4::mul(&m, &mat4::translate(rect.x, rect.y, 0.0)))
+}

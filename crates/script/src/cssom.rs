@@ -5296,7 +5296,8 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     let pseudo = if matches!(arg(args, 1).v(), V::Null | V::Undefined) {
         None
     } else {
-        match arg_str(realm, args, 1)?.to_ascii_lowercase().as_str() {
+        let text = arg_str(realm, args, 1)?;
+        match text.to_ascii_lowercase().as_str() {
             ":before" | "::before" => Some(PseudoElement::Before),
             ":after" | "::after" => Some(PseudoElement::After),
             ":first-letter" | "::first-letter" => Some(PseudoElement::FirstLetter),
@@ -5308,6 +5309,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
             "::target-text" => Some(PseudoElement::TargetText),
             "::spelling-error" => Some(PseudoElement::SpellingError),
             "::grammar-error" => Some(PseudoElement::GrammarError),
+            name if name.trim_start().starts_with("::view-transition") => rabbithole_css::selector::parse_view_transition_pseudo(&text),
             name => highlight_pseudo_name(name).map(|n| PseudoElement::Highlight(rabbithole_css::selector::highlight_atom(&n))),
         }
     };

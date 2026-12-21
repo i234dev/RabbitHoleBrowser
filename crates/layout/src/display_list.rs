@@ -869,6 +869,27 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
 /// transform, nothing fixed or sticky inside). Their transform and group
 /// are always emitted, so the list keeps its shape while they animate.
 pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, promoted: Option<&std::collections::HashSet<NodeId>>) -> DisplayList {
+    build_with_vt(tree, ctx, highlights, filter_resources, promoted, None)
+}
+
+/// The snapshot of element `n` for the transition `vt`: what it paints
+/// (the whole page for the root element) without the elements `vt` hides.
+pub fn capture_snapshot(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, vt: &crate::view_transition::VtPaint, n: NodeId) -> Option<crate::view_transition::VtSnapshot> {
+    use crate::view_transition::VtMode;
+    let root = n == vt.root_node;
+    let rect = if root { Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height) } else { tree.box_of(ctx.doc, n)?.rect };
+    let mode = if root { VtMode::CaptureRoot } else { VtMode::Capture(n) };
+    let mut items = build_with_vt(tree, ctx, highlights, filter_resources, None, Some((vt, mode))).items;
+    // (Fixed parts of a snapshot are flattened.)
+    items.retain(|i| !matches!(i, DisplayItem::PushFixed | DisplayItem::PopFixed));
+    Some(crate::view_transition::VtSnapshot { rect, items })
+}
+
+/// [`build_promoting`] during a view transition (see
+/// [`crate::view_transition`]): `vt` is the pseudo-element tree and what to
+/// build, where the elements it hides are left out of the page.
+pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, promoted: Option<&std::collections::HashSet<NodeId>>, vt: Option<(&crate::view_transition::VtPaint, crate::view_transition::VtMode)>) -> DisplayList {
+    use crate::view_transition::VtMode;
     let mut list = DisplayList::default();
     // The selection and custom highlights (nothing to do, and no
     // per-fragment cost, without them).
@@ -996,13 +1017,43 @@ pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Optio
         any_inline_outline,
         sel,
         promoted,
+        vt_hidden: vt.map(|(v, _)| &v.hidden),
+        vt_keep: vt.and_then(|(v, m)| match m {
+            VtMode::Page => None,
+            VtMode::CaptureRoot => Some(v.root_node),
+            VtMode::Capture(n) => Some(n),
+        }),
     };
-    p.paint_stacking_context(root, bounds);
-    for (node, b) in top_layer {
-        p.paint_top_layer(node, b);
+    if let Some((_, VtMode::Capture(n))) = vt {
+        // One element: what it paints without its own transform (the
+        // group of the transition carries it).
+        let Some(b) = tree.box_of(ctx.doc, n) else { return DisplayList::default() };
+        p.list.items.clear();
+        let start = p.list.items.len();
+        p.paint_stacking_context(b, bounds);
+        if let Some(inverse) = b.transform_matrix().and_then(crate::tree::invert_matrix) {
+            p.list.items.insert(start, DisplayItem::PushTransform(inverse));
+            p.list.items.push(DisplayItem::PopTransform);
+        }
+    } else {
+        p.paint_stacking_context(root, bounds);
+        for (node, b) in top_layer {
+            p.paint_top_layer(node, b);
+        }
     }
     let hits = std::mem::take(&mut p.hits);
     list.hits = hits;
+    if let Some((v, VtMode::Page)) = vt {
+        // The root group shows the whole page: nothing of it is painted
+        // here, not even its canvas.
+        if v.hidden.contains(&v.root_node) {
+            list.items.clear();
+        }
+        let viewport = (ctx.viewport_width, ctx.viewport_height);
+        let mut capture = |n: NodeId| capture_snapshot(tree, ctx, highlights, filter_resources, v, n);
+        let overlay = crate::view_transition::overlay(v, viewport, &mut capture);
+        list.items.extend(overlay);
+    }
     list.validate_animated();
     list
 }
@@ -1062,6 +1113,10 @@ struct Painter<'l, 't, 'a> {
     list: &'l mut DisplayList,
     /// Elements to record as [`AnimatedRun`]s.
     promoted: Option<&'l std::collections::HashSet<NodeId>>,
+    /// Elements a view transition paints through its pseudo-elements
+    /// instead (left out here), except `vt_keep`.
+    vt_hidden: Option<&'l std::collections::HashSet<NodeId>>,
+    vt_keep: Option<NodeId>,
     /// While painting an inline element with opacity as a group: only its
     /// fragments (and floats) are painted.
     inline_group: Option<NodeId>,
@@ -1408,6 +1463,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// Paint `root` as a stacking context (CSS 2.1 Appendix E).
     fn paint_stacking_context(&mut self, root: &'t LayoutBox, cb: Rect) {
         let split = self.split_clips.take();
+        if let (Some(hidden), Some(n)) = (self.vt_hidden, root.node) {
+            if root.pseudo.is_none() && hidden.contains(&n) && self.vt_keep != Some(n) {
+                return;
+            }
+        }
         // (`url()` filters can paint without any content: feFlood.)
         if root.is_fully_collapsed_table_cell() {
             return;

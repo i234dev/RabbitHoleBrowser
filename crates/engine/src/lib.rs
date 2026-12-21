@@ -3040,6 +3040,7 @@ impl Engine {
     /// Rebuild only the display list (after scrolling: sticky/fixed boxes
     /// and inner scroll offsets).
     pub fn rebuild_display_list(&self, page: &mut Page) {
+        let vt_paint = self.vt_paint(page);
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, url, frame_origin, referrer_policy, svg_filters, anim, .. } = page;
         let ctx = LayoutContext {
@@ -3064,7 +3065,9 @@ impl Engine {
         // With a compositor: simple elements whose transform / opacity
         // animate become runs it can move without a repaint.
         let promoted = if anim.promote_layers { anim.compositor_nodes() } else { Default::default() };
-        let built = if promoted.is_empty() {
+        let built = if let Some(vt) = &vt_paint {
+            rabbithole_layout::build_display_list_view_transition(layout, &ctx, highlights.as_ref(), Some(&filters), vt)
+        } else if promoted.is_empty() {
             rabbithole_layout::build_display_list_with_resources(layout, &ctx, highlights.as_ref(), &filters)
         } else {
             rabbithole_layout::build_display_list_promoting(layout, &ctx, highlights.as_ref(), Some(&filters), &promoted)
@@ -3072,6 +3075,31 @@ impl Engine {
         let old = std::mem::replace(display_list, built);
         incr.display_list_replaced(old);
         incr.mark_display_list_clean();
+    }
+
+    /// The snapshots of the view transition elements `nodes` (see
+    /// `rabbithole_layout::view_transition`): their painting without the
+    /// `hidden` elements, `root` being the root element.
+    pub(crate) fn vt_snapshots(&self, page: &mut Page, root: NodeId, hidden: &HashSet<NodeId>, nodes: &[NodeId]) -> Vec<Option<rabbithole_layout::view_transition::VtSnapshot>> {
+        let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, url, frame_origin, referrer_policy, svg_filters, base_url: page_base, .. } = page;
+        let ctx = LayoutContext {
+            doc,
+            styles,
+            fonts,
+            images,
+            background_images,
+            viewport_width: viewport.width,
+            viewport_height: viewport.height,
+            scroll_offsets,
+            page_scroll: *page_scroll,
+        };
+        let filters = svg_filters::Resolver {
+            loader: &self.loader, page_url: url, inherited_origin: frame_origin.as_deref(),
+            document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters,
+        };
+        let vt = rabbithole_layout::view_transition::VtPaint { root_style: layout.root.style.clone(), root_node: root, groups: Vec::new(), hidden: hidden.clone() };
+        nodes.iter().map(|&n| rabbithole_layout::capture_view_transition_snapshot(layout, &ctx, None, Some(&filters), &vt, n)).collect()
     }
 
     /// Repaint when the document selection or the custom highlights

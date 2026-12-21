@@ -1158,6 +1158,17 @@ impl HostEnv for EngineEnv<'_> {
                 };
                 se.highlight_computed(&page.doc, &opts, &page.styles, node, pseudo)
             }
+            ViewTransition(atom) => {
+                let page = &*self.page;
+                if page.doc.html_element() != Some(node) {
+                    return None;
+                }
+                let se = page.incr.style_engine()?;
+                let opts = rabbithole_style::StyleOptions {
+                    state: &page.state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string(),
+                };
+                se.view_transition_computed(&page.doc, &opts, &page.styles, node, atom)
+            }
             Before | After | Backdrop => styles.pseudo(node, pseudo).cloned().or_else(|| {
                 // No box: the style the rules give it all the same.
                 let page = &*self.page;

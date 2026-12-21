@@ -3277,6 +3277,11 @@ fn bezier64(p1: f64, p2: f64, t: f64) -> f64 {
     3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t
 }
 
+/// The output progress of the timing function `timing` (CSS text) at input progress `x`.
+pub(crate) fn timing_progress(timing: &str, x: f32) -> f32 {
+    ease(&parse_easing(timing), x)
+}
+
 fn ease(e: &Easing, x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     match *e {
@@ -3606,6 +3611,8 @@ struct QueuedEvent {
 /// Running transitions and animations of one page.
 #[derive(Debug, Default)]
 pub struct AnimationState {
+    /// The view transition of the page, if one captured its old state.
+    pub(crate) vt: Option<Box<crate::view_transition::VtState>>,
     transitions: Vec<Transition>,
     animations: Vec<Animation>,
     /// Base (un-animated) style of elements with effects.

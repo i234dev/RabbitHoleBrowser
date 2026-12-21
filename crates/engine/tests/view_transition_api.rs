@@ -175,3 +175,64 @@ fn scoped_capture_keeps_callbacks_in_creation_order_for_overlapping_roots() {
     "#);
     assert_eq!(r, "012");
 }
+
+#[test]
+fn pseudo_elements_have_user_agent_styles_without_a_transition() {
+    let (e, mut page) = load("<!doctype html><style>:root.k::view-transition-group(foo) { border-radius: 3px; animation-duration: 3s }</style><div></div>");
+    let r = run(&e, &mut page, r#"
+        const cs = (p) => getComputedStyle(document.documentElement, p);
+        const log = [cs('::view-transition').position, cs('::view-transition').top,
+            cs('::view-transition-group(root)').position, cs('::view-transition-group(root)').animationDuration,
+            cs('::view-transition-old(root)').position];
+        document.documentElement.className = 'k';
+        log.push(cs('::view-transition-group(foo)').borderRadius, cs('::view-transition-group(foo)').animationDuration, cs('::view-transition-image-pair(foo)').animationDuration);
+        window.result = log.join(' ');
+    "#);
+    assert_eq!(r, "fixed 0px absolute 0.25s absolute 3px 3s 3s");
+}
+
+fn paint(e: &Engine, page: &mut Page) -> rabbithole_engine::gfx::Canvas {
+    let mut canvas = rabbithole_engine::gfx::Canvas::new(300, 200);
+    let _ = e.render_damage(page, &mut canvas);
+    canvas
+}
+
+const VT_PAGE: &str = "<!doctype html><style>
+  body { margin: 0; background: white }
+  #a { position: absolute; left: 20px; top: 30px; width: 100px; height: 50px; background: rgb(255, 0, 0); view-transition-name: card; }
+  #a.next { background: rgb(0, 128, 0); left: 150px }
+  html::view-transition-group(*) { animation-duration: 300s; }
+  html::view-transition-group(root) { animation: unset; opacity: 0; }
+  html::view-transition { background: rgb(255, 192, 203); }
+</style><div id=a></div>";
+
+#[test]
+fn the_old_snapshot_is_painted_until_the_animation_moves_it() {
+    let (e, mut page) = load(VT_PAGE);
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition(() => { document.getElementById('a').className = 'next'; });
+        t.ready.then(() => { window.result = 'ready'; });
+    "#);
+    assert_eq!(r, "ready");
+    let _ = e.tick(&mut page);
+    let canvas = paint(&e, &mut page);
+    let px = |x: usize, y: usize| canvas.data[y * 300 + x] & 0xffffff;
+    // The pseudo-element tree's background, the old snapshot at the old place, nothing at the new one.
+    assert_eq!(px(5, 5), 0xffc0cb, "::view-transition background");
+    assert_eq!(px(30, 40), 0xff0000, "old image at the old position");
+    assert_eq!(px(200, 40), 0xffc0cb, "new image is invisible at its start");
+}
+
+#[test]
+fn the_new_element_is_not_painted_by_the_page_during_the_transition() {
+    let (e, mut page) = load(VT_PAGE);
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition(() => { document.getElementById('a').className = 'next'; });
+        t.ready.then(() => { window.result = 'ready'; });
+    "#);
+    assert_eq!(r, "ready");
+    let _ = e.tick(&mut page);
+    let canvas = paint(&e, &mut page);
+    // The live element is at x=150 and green: only its group (at the old place) shows.
+    assert_ne!(canvas.data[40 * 300 + 200] & 0xffffff, 0x008000);
+}

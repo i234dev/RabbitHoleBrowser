@@ -1,0 +1,192 @@
+//! Painting of a view transition's pseudo-element tree (CSS View
+//! Transitions 1 §3): `::view-transition` over the whole viewport, a group
+//! per captured name, each holding an isolated image pair of the old and
+//! new snapshots. The engine decides the tree, the styles and the animated
+//! geometry of each frame ([`VtPaint`]); this module turns it into display
+//! items, replaying the snapshots (display items of the captured elements).
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use rabbithole_dom::NodeId;
+use rabbithole_gfx::{Matrix, Rect};
+use rabbithole_style::{ComputedStyle, Display, Visibility};
+
+use crate::display_list::DisplayItem;
+
+/// What was captured of an element: its border box (document coordinates)
+/// and the display items that paint it, without its own transform.
+#[derive(Debug, Clone)]
+pub struct VtSnapshot {
+    pub rect: Rect,
+    pub items: Vec<DisplayItem>,
+}
+
+/// One group of the transition at this frame.
+#[derive(Debug, Clone)]
+pub struct VtGroupPaint {
+    pub group: Rc<ComputedStyle>,
+    pub pair: Rc<ComputedStyle>,
+    pub old: Option<Rc<ComputedStyle>>,
+    pub new: Option<Rc<ComputedStyle>>,
+    /// The group's box size and its transform to the viewport (the UA
+    /// animation's current values).
+    pub size: (f32, f32),
+    pub matrix: Matrix,
+    pub old_snapshot: Option<Rc<VtSnapshot>>,
+    /// The element whose live painting is the new image.
+    pub new_node: Option<NodeId>,
+    /// The animated `opacity` of the old and new images, where an animation
+    /// controls it (else the computed `opacity` applies).
+    pub old_opacity: Option<f32>,
+    pub new_opacity: Option<f32>,
+}
+
+/// The pseudo-element tree to paint over the page.
+#[derive(Debug, Clone)]
+pub struct VtPaint {
+    pub root_style: Rc<ComputedStyle>,
+    /// The root element (its group paints the whole page).
+    pub root_node: NodeId,
+    pub groups: Vec<VtGroupPaint>,
+    /// The elements of the new state with a name: painted through their
+    /// group only.
+    pub hidden: HashSet<NodeId>,
+}
+
+/// What a display list build paints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VtMode {
+    /// The page without the hidden elements, then the pseudo-element tree.
+    Page,
+    /// The root element's painting without the hidden elements.
+    CaptureRoot,
+    /// Only this element's painting (the other hidden elements left out).
+    Capture(NodeId),
+}
+
+const EVERYWHERE: Rect = Rect { x: -1.0e6, y: -1.0e6, w: 2.0e6, h: 2.0e6 };
+
+/// A positioned box of `s` in the containing block `cb`: the used size
+/// (`auto` fills the containing block, or follows `aspect`, the height
+/// over the width, for the height) at `inset-*` offsets (zero when `auto`).
+fn abs_rect(s: &ComputedStyle, cb: Rect, aspect: Option<f32>) -> Rect {
+    let (l, r) = (s.inset.left.resolve(cb.w), s.inset.right.resolve(cb.w));
+    let (t, b) = (s.inset.top.resolve(cb.h), s.inset.bottom.resolve(cb.h));
+    let w = s.width.resolve(cb.w).unwrap_or_else(|| cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0));
+    let h = s.height.resolve(cb.h).unwrap_or_else(|| match aspect {
+        Some(a) => w * a,
+        None => cb.h - t.unwrap_or(0.0) - b.unwrap_or(0.0),
+    });
+    let x = l.or_else(|| r.map(|r| cb.w - r - w)).unwrap_or(0.0);
+    let y = t.or_else(|| b.map(|b| cb.h - b - h)).unwrap_or(0.0);
+    Rect::new(cb.x + x, cb.y + y, w.max(0.0), h.max(0.0))
+}
+
+/// The background (and border radius) of a pseudo-element box.
+fn paint_box(out: &mut Vec<DisplayItem>, s: &ComputedStyle, rect: Rect) {
+    if s.visibility != Visibility::Visible || s.background_color.is_transparent() || rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    out.push(DisplayItem::Rect { rect, color: s.background_color, radius: s.border_radius });
+}
+
+/// Wrap `inner` in an offscreen layer for `opacity` and `blend` (as the
+/// painting of an element with these does).
+fn layered(out: &mut Vec<DisplayItem>, opacity: f32, blend: u8, inner: Vec<DisplayItem>) {
+    if inner.is_empty() {
+        return;
+    }
+    if opacity >= 1.0 && blend == 0 {
+        out.extend(inner);
+        return;
+    }
+    out.push(DisplayItem::PushLayer(EVERYWHERE));
+    out.extend(inner);
+    if blend != 0 {
+        out.push(DisplayItem::LayerBlend(blend));
+    }
+    out.push(DisplayItem::PopLayer(opacity.clamp(0.0, 1.0)));
+}
+
+/// The items of the pseudo-element tree, in viewport coordinates (inside
+/// `PushFixed`). `capture` paints the live element a new image shows.
+pub(crate) fn overlay(vt: &VtPaint, viewport: (f32, f32), capture: &mut dyn FnMut(NodeId) -> Option<VtSnapshot>) -> Vec<DisplayItem> {
+    let mut out = Vec::new();
+    let s = &*vt.root_style;
+    if s.display == Display::None {
+        return out;
+    }
+    let vp = Rect::new(0.0, 0.0, viewport.0, viewport.1);
+    out.push(DisplayItem::PushFixed);
+    let root = abs_rect(s, vp, None);
+    let mut tree = Vec::new();
+    paint_box(&mut tree, s, root);
+    for g in &vt.groups {
+        group(&mut tree, g, capture);
+    }
+    layered(&mut out, s.opacity, s.mix_blend_mode, tree);
+    out.push(DisplayItem::PopFixed);
+    out
+}
+
+fn group(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, capture: &mut dyn FnMut(NodeId) -> Option<VtSnapshot>) {
+    let s = &*g.group;
+    if s.display == Display::None {
+        return;
+    }
+    let local = Rect::new(0.0, 0.0, g.size.0, g.size.1);
+    let mut inner = Vec::new();
+    paint_box(&mut inner, s, local);
+    pair(&mut inner, g, local, capture);
+    if inner.is_empty() {
+        return;
+    }
+    out.push(DisplayItem::PushTransform(g.matrix));
+    // The group is its own stacking context: its opacity and blend apply to all of it.
+    layered(out, s.opacity, s.mix_blend_mode, inner);
+    out.push(DisplayItem::PopTransform);
+}
+
+fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, capture: &mut dyn FnMut(NodeId) -> Option<VtSnapshot>) {
+    let s = &*g.pair;
+    if s.display == Display::None {
+        return;
+    }
+    let rect = abs_rect(s, group, None);
+    let mut inner = Vec::new();
+    paint_box(&mut inner, s, rect);
+    if let (Some(style), Some(snap)) = (g.old.as_ref(), g.old_snapshot.as_ref()) {
+        image(&mut inner, style, g.old_opacity, snap, rect);
+    }
+    if let (Some(style), Some(node)) = (g.new.as_ref(), g.new_node) {
+        if let Some(snap) = capture(node) {
+            image(&mut inner, style, g.new_opacity, &snap, rect);
+        }
+    }
+    if inner.is_empty() {
+        return;
+    }
+    // The image pair is isolated: the images blend with each other only.
+    layered(out, s.opacity, s.mix_blend_mode, vec![DisplayItem::Isolated { bounds: EVERYWHERE, items: inner }]);
+}
+
+/// An old or new image: the snapshot scaled to the box the style gives
+/// (by default the width of the pair and the height of the snapshot's
+/// aspect ratio).
+fn image(out: &mut Vec<DisplayItem>, s: &ComputedStyle, animated: Option<f32>, snap: &VtSnapshot, pair: Rect) {
+    if s.display == Display::None {
+        return;
+    }
+    let aspect = if snap.rect.w > 0.0 { snap.rect.h / snap.rect.w } else { 0.0 };
+    let rect = abs_rect(s, pair, Some(aspect));
+    paint_box(out, s, rect);
+    if s.visibility != Visibility::Visible || snap.rect.w <= 0.0 || snap.rect.h <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    let (sx, sy) = (rect.w / snap.rect.w, rect.h / snap.rect.h);
+    let mut inner = vec![DisplayItem::PushTransform([sx, 0.0, 0.0, sy, rect.x - sx * snap.rect.x, rect.y - sy * snap.rect.y])];
+    inner.extend(snap.items.iter().cloned());
+    inner.push(DisplayItem::PopTransform);
+    layered(out, animated.unwrap_or(s.opacity), s.mix_blend_mode, inner);
+}
