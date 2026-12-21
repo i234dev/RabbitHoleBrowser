@@ -14,7 +14,7 @@ use crate::tokenizer::Token;
 const UNSUPPORTED_PROPERTIES: &[&str] = &[
     "inset-area",
     "initial-letter", "-webkit-initial-letter", "math-depth", "math-shift",
-    "text-box", "text-box-trim", "text-box-edge", "hanging-punctuation", "-webkit-box-reflect",
+    "hanging-punctuation", "-webkit-box-reflect",
     "dynamic-range-limit", "container-name-x",
 ];
 

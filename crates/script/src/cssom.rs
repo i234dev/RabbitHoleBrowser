@@ -281,6 +281,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
             (BORDER_IMAGE[3], None), (BORDER_IMAGE[4], None)],
         "flex" => &[("flex-grow", None), ("flex-shrink", None), ("flex-basis", None)],
         "flex-flow" => &[("flex-direction", Some("row")), ("flex-wrap", Some("nowrap"))],
+        "text-box" => &[("text-box-trim", None), ("text-box-edge", None)],
         "overflow" => &[("overflow-x", None), ("overflow-y", None)],
         "marker" => &[("marker-start", None), ("marker-mid", None), ("marker-end", None)],
         "-webkit-text-stroke" => &[("-webkit-text-stroke-width", Some("0px")), ("-webkit-text-stroke-color", Some("currentcolor"))],
@@ -291,7 +292,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
 }
 
 fn simple_shorthand_of(longhand: &str) -> Option<&'static str> {
-    ["overflow", "outline", "list-style", "marker", "flex", "flex-flow", "-webkit-text-stroke", "border-image"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
+    ["overflow", "outline", "list-style", "marker", "flex", "flex-flow", "-webkit-text-stroke", "border-image", "text-box"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
 }
 
 /// The longhands of a box shorthand: four sides (top, right, bottom,
@@ -838,6 +839,20 @@ impl DeclList {
                 return;
             }
         }
+        if name == "text-box" {
+            let values = if css_wide(&value) {
+                Some((value.clone(), value.clone()))
+            } else {
+                let tokens = rabbithole_css::Tokenizer::tokenize(&value);
+                rabbithole_style::props::keyword_props::text_box_values(&rabbithole_style::values::components(&tokens))
+            };
+            if let Some((trim, edge)) = values {
+                self.items.retain(|(n, _, _)| n != "text-box" && n != "text-box-trim" && n != "text-box-edge");
+                self.items.push(("text-box-trim".into(), trim, important));
+                self.items.push(("text-box-edge".into(), edge, important));
+                return;
+            }
+        }
         if name == "flex-flow" {
             if let Some(values) = flex_flow_values(&rabbithole_css::Tokenizer::tokenize(&value)) {
                 self.items.retain(|(n, _, _)| n != "flex-flow" && n != "flex-direction" && n != "flex-wrap");
@@ -1082,6 +1097,8 @@ impl DeclList {
             border_image::combine(std::array::from_fn(|i| values[i].0))
         } else if prop == "list-style" {
             generated::list_shorthand(values[0].0, values[1].0, values[2].0)
+        } else if prop == "text-box" {
+            rabbithole_style::props::keyword_props::text_box_text(values[0].0, values[1].0)
         } else if prop == "overflow" {
             if values[0].0 == values[1].0 { values[0].0.to_string() } else { format!("{} {}", values[0].0, values[1].0) }
         } else {

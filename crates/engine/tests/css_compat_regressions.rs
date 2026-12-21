@@ -3012,3 +3012,23 @@ fn image_functions_the_style_crate_does_not_render_stay_valid_background_images(
     let js = "const u = document.getElementById('t'); u.style.backgroundImage = ''; u.style.backgroundImage = 'foo(bar)'; u.style.backgroundImage === ''";
     assert_eq!(eval(&e, &mut page, js), "true");
 }
+
+#[test]
+fn text_box_shorthand_and_text_edge_serialize_canonically() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); const out = []; \
+        for (const v of ['none', 'auto', 'trim-start auto', 'none cap text', 'text alphabetic trim-both', 'cap alphabetic none', 'text text trim-end', 'em', 'cap none alphabetic', 'normal text']) { t.style.cssText = ''; t.style.textBox = v; out.push(t.style.textBox + '=' + t.style.textBoxTrim + '/' + t.style.textBoxEdge); } \
+        for (const v of ['text text', 'cap text', 'text alphabetic', 'alphabetic', 'ideographic ideographic', 'text ideographic', 'ideographic text', 'none', 'text cap']) { t.style.textBoxEdge = ''; t.style.textBoxEdge = v; out.push(t.style.textBoxEdge); } \
+        out.join('|')";
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "normal=none/auto|trim-both=trim-both/auto|trim-start=trim-start/auto|none cap=none/cap|alphabetic=trim-both/alphabetic|none cap alphabetic=none/cap alphabetic|trim-end text=trim-end/text|=/|=/|=/|text|cap|alphabetic|alphabetic|ideographic|text ideographic|ideographic text||"
+    );
+}
+
+#[test]
+fn text_box_properties_are_supported_and_computed() {
+    let (e, mut page) = load("<!doctype html><div id=t style='text-box: trim-start cap alphabetic'></div>");
+    let js = "const c = getComputedStyle(document.getElementById('t')); ['text-box', 'text-box-trim', 'text-box-edge'].map(p => (p in c) + ':' + c[p]).join('|') + '|' + CSS.supports('text-box-trim: trim-both')";
+    assert_eq!(eval(&e, &mut page, js), "true:trim-start cap alphabetic|true:trim-start|true:cap alphabetic|true");
+}

@@ -1212,6 +1212,8 @@ impl<'a> Layouter<'a> {
         let under = match parts.next() {
             Some(u) => u,
             None if matches!(over, "ideographic" | "ideographic-ink") => over,
+            // A lone `alphabetic` is the under edge (the over edge is `text`).
+            None if over == "alphabetic" => "alphabetic",
             None => "text",
         };
         let m = self.text_metrics(&b.style);

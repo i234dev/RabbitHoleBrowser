@@ -167,6 +167,9 @@ fn autospace(comps: &[&[Token]]) -> Option<String> {
 /// `None` when `name` is not one of them, `Some(None)` when the value is
 /// invalid.
 pub fn specified_checked(name: &str, comps: &[&[Token]]) -> Option<Option<String>> {
+    if name == "text-box" {
+        return Some(text_box(comps, &|_| None).map(|(trim, edge)| text_box_text(&trim, &edge)));
+    }
     let name = canonical(name);
     index(name)?;
     Some(parse(name, comps, &|_| None))
@@ -305,11 +308,11 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "shape-rendering" => single(comps, &["auto", "optimizespeed", "crispedges", "geometricprecision"])?,
         "text-box-edge" => match comps {
             [a] if values::is_ident(a, "auto") => "auto".into(),
-            [a] => one_of(a, &["text", "cap", "ex", "ideographic", "ideographic-ink"])?,
+            [a] => one_of(a, &["text", "cap", "ex", "ideographic", "ideographic-ink", "alphabetic"])?,
             [a, b] => {
                 let over = one_of(a, &["text", "cap", "ex", "ideographic", "ideographic-ink"])?;
                 let under = one_of(b, &["text", "alphabetic", "ideographic", "ideographic-ink"])?;
-                if over == under || (over == "ideographic" && under == "ideographic") { over } else { format!("{over} {under}") }
+                text_edge_text(&over, &under)
             }
             _ => return None,
         },
@@ -417,9 +420,39 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
 /// Are the declared components a valid value of `name`? `None` for other
 /// properties.
 pub fn valid(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<bool> {
+    if name == "text-box" {
+        return Some(text_box(comps, px).is_some());
+    }
     let name = canonical(name);
     index(name)?;
     Some(parse(name, comps, px).is_some())
+}
+
+/// The shortest text of a two-value `<text-edge>` (CSS Inline 3 §6.2): a
+/// `text` under edge after `cap` or `ex`, and equal edges, are left out;
+/// `text alphabetic` is `alphabetic`. (A lone `ideographic` stands for two
+/// ideographic edges, so `ideographic text` keeps its `text`.)
+fn text_edge_text(over: &str, under: &str) -> String {
+    if (under == "text" && !over.starts_with("ideographic")) || over == under {
+        over.to_string()
+    } else if over == "text" && under == "alphabetic" {
+        "alphabetic".to_string()
+    } else {
+        format!("{over} {under}")
+    }
+}
+
+/// The `text-box` shorthand text of its longhands (CSS Inline 3 §6.3):
+/// `normal` for both initial, a lone `<text-box-trim>` for the initial
+/// edge, a lone `<text-edge>` for `trim-both`.
+pub fn text_box_text(trim: &str, edge: &str) -> String {
+    if edge == "auto" {
+        if trim == "none" { "normal".to_string() } else { trim.to_string() }
+    } else if trim == "trim-both" {
+        edge.to_string()
+    } else {
+        format!("{trim} {edge}")
+    }
 }
 
 /// The longhands of the `text-box` shorthand: (trim, edge).
@@ -430,19 +463,33 @@ fn text_box(comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<
         }
     }
     let mut trim = None;
+    let mut trim_at = 0;
     let mut edge: Vec<&[Token]> = Vec::new();
-    for c in comps {
+    for (at, c) in comps.iter().enumerate() {
         if let Some(k) = values::ident(c).filter(|k| ["none", "trim-start", "trim-end", "trim-both"].contains(&k.as_str())) {
             if trim.is_some() {
                 return None;
             }
             trim = Some(k);
+            trim_at = at;
         } else {
             edge.push(c);
         }
     }
+    // The two parts are `||` components: the edge's keywords stay together.
+    if trim.is_some() && trim_at != 0 && trim_at + 1 != comps.len() {
+        return None;
+    }
+    if edge.is_empty() && trim.is_none() {
+        return None;
+    }
     let edge = if edge.is_empty() { "auto".to_string() } else { parse("text-box-edge", &edge, px)? };
     Some((trim.unwrap_or_else(|| "trim-both".into()), edge))
+}
+
+/// The (trim, edge) longhand values of a `text-box` value, canonical.
+pub fn text_box_values(comps: &[&[Token]]) -> Option<(String, String)> {
+    text_box(comps, &|_| None)
 }
 
 /// Reset `name` to its initial value (the `font` shorthand resets some).
@@ -476,6 +523,9 @@ pub fn view_transition_value(name: &str, comps: &[&[Token]]) -> Option<Option<St
 
 /// The computed value of `name`, or `None` for other properties.
 pub fn computed(style: &ComputedStyle, name: &str) -> Option<String> {
+    if name == "text-box" {
+        return Some(text_box_text(&computed(style, "text-box-trim")?, &computed(style, "text-box-edge")?));
+    }
     let i = index(canonical(name))?;
     let p = &PROPS[i as usize];
     Some(list(style, p.inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map_or_else(|| p.initial.to_string(), |(_, v)| v.to_string()))

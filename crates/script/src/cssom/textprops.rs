@@ -11,6 +11,7 @@ pub(super) fn handles(name: &str) -> bool {
         "text-transform" | "word-break" | "overflow-wrap" | "word-wrap" | "line-break" | "hyphens" | "text-justify" | "text-align-last"
             | "hyphenate-character" | "text-indent" | "tab-size" | "letter-spacing" | "word-spacing" | "text-align"
             | "text-autospace" | "text-spacing-trim" | "hanging-punctuation" | "text-group-align"
+            | "text-box" | "text-box-edge" | "text-box-trim"
     )
 }
 
