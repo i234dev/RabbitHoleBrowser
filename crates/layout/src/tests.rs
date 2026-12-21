@@ -5345,3 +5345,22 @@ fn horizontal_row_subgrid_in_a_vertical_grid_lanes_keeps_its_minimum_sized_colum
     let w = tree.box_in_document(&fx.doc, fx.find(&tree, "x")[2].node.unwrap()).unwrap().1.w;
     assert_eq!(w, 10.0);
 }
+
+#[test]
+fn spanning_item_with_zero_minimum_size_still_grows_auto_tracks_to_its_min_content() {
+    // Grid2 §6.6 / §12.5.1: the item's min-height:0 gives a minimum
+    // contribution of only its 40px border, but the growth limits of the
+    // tracks it spans still rise to its min-content contribution and an
+    // indefinite grid maximizes to them, as Chrome does: the vertical box is
+    // 52px (the horizontal box with its text and border) + 40px border = 92px
+    // high, the grid 94px.
+    let fx = Fixture::new(
+        "<div class=grid><x style=\"grid-row:1\"></x><x style=\"grid-row:2\"></x><x style=\"grid-row:3\"></x><x style=\"grid-row:4\"></x><x style=\"grid-row:5\"></x><x style=\"grid-row:6\"></x><div class=\"subgrid vr\"><div class=\"subgrid hr\">A B</div></div></div>",
+        "body{margin:0;font:12px/1 monospace} .grid{display:grid;grid:repeat(4,auto)/repeat(5,auto);place-content:start;border:1px solid} \
+         .subgrid{display:grid;grid:auto/auto;grid-column:2/span 5;grid-row:2/span 5;min-width:10px;min-height:0;border:0 solid lightblue;border-bottom-width:40px} \
+         x{min-width:10px;min-height:0} .vr{writing-mode:vertical-rl} .hr{writing-mode:horizontal-tb;direction:rtl}",
+    );
+    let tree = fx.layout();
+    let h = tree.box_in_document(&fx.doc, fx.find(&tree, "div")[0].node.unwrap()).unwrap().1.h;
+    assert_eq!(h, 94.0);
+}

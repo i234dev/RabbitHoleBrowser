@@ -897,10 +897,9 @@ fn distribute_span(tracks: &[Track], c: &Contribution, gap: f32, phase: SpanPhas
         let beyond: Vec<usize> = match phase {
             SpanPhase::IntrinsicMinimums | SpanPhase::ContentMinimums => (0..affected.len()).filter(|&k| tracks[affected[k]].max.is_intrinsic()).collect(),
             SpanPhase::MaxContentMinimums => (0..affected.len()).filter(|&k| max_content_max(&tracks[affected[k]])).collect(),
-            _ => (0..affected.len()).filter(|&k| {
-                let t = &tracks[affected[k]];
-                t.limit.is_none() || t.infinitely_growable
-            }).collect(),
+            // §12.5.1: when handling any intrinsic growth limit, the space
+            // beyond the limits goes to all the affected tracks.
+            _ => (0..affected.len()).collect(),
         };
         let beyond = if beyond.is_empty() && !limits_phase { (0..affected.len()).collect() } else { beyond };
         if !beyond.is_empty() {
