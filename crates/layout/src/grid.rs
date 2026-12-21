@@ -1228,6 +1228,7 @@ fn scrolls_in_axis(style: &ComputedStyle, rows: bool) -> bool {
 /// `max-height` (§12.7.1) when its height is indefinite.
 pub(crate) fn sized_against_containing_block(b: &LayoutBox) -> bool {
     b.formatting == crate::tree::Formatting::Grid
+        && !b.style.grid_lanes
         && (b.style.min_height.has_percent() || b.style.max_height.has_percent()
             || ((b.style.min_width.has_percent() || b.style.max_width.has_percent())
                 && b.style.grid_template_columns.iter().chain(b.style.grid_template_rows.iter()).any(|t| matches!(t, TrackListItem::Repeat { count: None, .. }))))

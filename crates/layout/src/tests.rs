@@ -5325,3 +5325,17 @@ fn text_input_is_not_a_scroll_container_for_the_automatic_minimum() {
     let h = tree.box_in_document(&fx.doc, fx.find(&tree, "input")[0].node.unwrap()).unwrap().1.h;
     assert_eq!(h, 10.0);
 }
+
+#[test]
+fn grid_lanes_safe_content_alignment_falls_back_to_start_when_the_tracks_overflow() {
+    // CSS Align 3 §4.4 as for grid: two 50px lanes in a 60px container.
+    for (value, x) in [("center", -20.0), ("safe center", 0.0), ("safe end", 0.0)] {
+        let fx = Fixture::new(
+            "<section><article></article></section>",
+            &format!("body{{margin:0}} section{{display:grid-lanes;width:60px;grid-template-columns:50px 50px;justify-content:{value}}} article{{height:10px}}"),
+        );
+        let tree = fx.layout();
+        let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+        assert_eq!(r.x, x, "{value}");
+    }
+}

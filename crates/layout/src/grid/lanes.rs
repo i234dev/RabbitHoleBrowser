@@ -678,7 +678,7 @@ impl<'a> Layouter<'a> {
             let (mut tl, items) = self.lanes_setup(b, &style, false, avail, col_gap, cbw, (cx, cy));
             let stretch = stretches_tracks(&style, false);
             self.size_column_lanes(b, &mut tl, &items, GridSpace::Definite(cbw), col_gap, cbw, stretch);
-            let (col_pos, _) = subgrid::positions(&tl, col_gap, avail, style.justify_content);
+            let (col_pos, _) = subgrid::positions(&tl, col_gap, avail, safe_fallback(style.justify_content, style.justify_content_flags, &tl, col_gap, avail));
             let mirror = mirrored(b, &tl);
             let tol = tolerance(&style, || cbw);
             let tracks = tl.tracks.clone();
@@ -803,7 +803,7 @@ impl<'a> Layouter<'a> {
                 widths=adjusted;
             }
         }
-        let (mut row_pos, rows_extent) = subgrid::positions(&tl, row_gap, row_avail, style.align_content);
+        let (mut row_pos, rows_extent) = subgrid::positions(&tl, row_gap, row_avail, safe_fallback(style.align_content, style.align_content_flags, &tl, row_gap, row_avail));
         let rows_extent = content_height.unwrap_or(rows_extent);
         // A percentage row gap of an indefinite height is zero for sizing,
         // then resolves against the resulting height (CSS Align 3 §8.1).
@@ -812,7 +812,7 @@ impl<'a> Layouter<'a> {
             // extent within its definite min-/max-height.)
             let used = style.row_gap.resolve_or_zero(intrinsic_row_content_height(&style, cbw, rows_extent)).max(0.0);
             if used != row_gap {
-                row_pos = subgrid::positions(&tl, used, row_avail, style.align_content).0;
+                row_pos = subgrid::positions(&tl, used, row_avail, safe_fallback(style.align_content, style.align_content_flags, &tl, used, row_avail)).0;
             }
             used
         } else {
@@ -1042,6 +1042,17 @@ fn stacking_shift(d: ContentDistribution, flags: rabbithole_style::AlignFlags, f
         ContentDistribution::Center | ContentDistribution::SpaceAround | ContentDistribution::SpaceEvenly => free / 2.0,
         _ => 0.0,
     };
+    // `safe` falls back to start when the stacking overflows (CSS Align 3 §4.4).
+    let shift = if flags.has(F::SAFE) && free < 0.0 { 0.0 } else { shift };
     let physical = matches!(d, ContentDistribution::FlexStart | ContentDistribution::FlexEnd) && !flags.has(F::FLEX) && !flags.has(F::NORMAL);
     if fill_reverse && physical { free - shift } else { shift }
+}
+
+/// `safe` overflow alignment of the tracks of a grid-lanes container: start
+/// alignment when they overflow the content box (CSS Align 3 section 4.4).
+fn safe_fallback(dist: ContentDistribution, flags: rabbithole_style::AlignFlags, list: &TrackList, gap: f32, avail: Option<f32>) -> ContentDistribution {
+    let Some(avail) = avail.filter(|_| flags.has(rabbithole_style::AlignFlags::SAFE)) else { return dist };
+    let visible = list.tracks.iter().filter(|t| !t.collapsed).count();
+    let sum = list.tracks.iter().map(|t| t.base).sum::<f32>() + gap * visible.saturating_sub(1) as f32;
+    if sum > avail { ContentDistribution::FlexStart } else { dist }
 }
