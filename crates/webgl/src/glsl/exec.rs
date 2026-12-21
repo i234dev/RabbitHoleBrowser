@@ -150,7 +150,9 @@ fn put<const N: usize>(mem: &mut [u32], d: usize, t: &[u32; N], n: usize) {
 pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u64) -> Outcome {
     let code = &prog.code;
     let mut pc = prog.entry as usize;
-    let mut stack: Vec<usize> = Vec::with_capacity(16);
+    // Return addresses of active calls; a fixed array, as this runs once per fragment.
+    let mut stack = [0usize; 64];
+    let mut depth = 0usize;
     let mut steps = 0u64;
     loop {
         steps += 1;
@@ -340,16 +342,20 @@ pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u
                 }
             }
             Op::Call(t) => {
-                if stack.len() >= 64 {
+                if depth >= stack.len() {
                     return Outcome::Aborted;
                 }
-                stack.push(pc);
+                stack[depth] = pc;
+                depth += 1;
                 pc = *t as usize;
             }
-            Op::Ret => match stack.pop() {
-                Some(r) => pc = r,
-                None => return Outcome::Done,
-            },
+            Op::Ret => {
+                if depth == 0 {
+                    return Outcome::Done;
+                }
+                depth -= 1;
+                pc = stack[depth];
+            }
             Op::Discard => return Outcome::Discarded,
             Op::Halt => return Outcome::Done,
             Op::Switch { sel, unsigned, cases, default } => {

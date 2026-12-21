@@ -137,3 +137,46 @@ fn optimized_code_reads_variables_before_they_change() {
     ));
     assert_eq!(v, [0.0, 10.0, 1.0, 4.0]);
 }
+
+mod allocation {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Counts the heap allocations made by the current thread.
+    pub struct Counting;
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+            unsafe { System.realloc(p, l, n) }
+        }
+    }
+    pub fn count() -> usize {
+        COUNT.with(|c| c.get())
+    }
+}
+#[cfg(test)]
+#[global_allocator]
+static COUNTING: allocation::Counting = allocation::Counting;
+
+#[test]
+fn running_a_shader_does_not_allocate() {
+    let src = es3("float f(float x) { return x * 2.0; } void main() { o = vec4(f(1.0), f(f(2.0)), 0.5, 1.0); }");
+    let c = compile(&src, false, 300, &Limits::default()).unwrap();
+    let mut mem = c.memory();
+    assert_eq!(c.run(&mut mem, &exec::NoTextures), Outcome::Done);
+    let before = allocation::count();
+    for _ in 0..10 {
+        c.run(&mut mem, &exec::NoTextures);
+    }
+    assert_eq!(allocation::count() - before, 0, "glsl::exec::run allocated on the heap");
+}
