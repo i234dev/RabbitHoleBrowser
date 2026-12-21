@@ -2235,6 +2235,56 @@ fn line_clamp_auto_clamps_by_max_height_and_hides_what_follows() {
 }
 
 #[test]
+fn line_clamp_auto_counts_the_margins_that_end_after_the_clamp_line() {
+    // CSS Overflow 4 §4.4: the end margins, borders and padding of the boxes
+    // that hold the clamp line count against the available height; the
+    // bottom margins of nested boxes collapse into one.
+    let six = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6";
+    let css = "body{margin:0} .clamp{line-clamp:auto; font:16px/32px serif; white-space:pre} .clamp>div{margin:17px}";
+    let fx = Fixture::new(&format!("<div class=clamp style='max-height:192px'><div>{six}</div></div>"), css);
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[1];
+    assert_eq!(d.lines.len(), 4, "17 + 4 lines + 17 fits in 192px, five lines do not");
+    assert!(text_of(d).ends_with('\u{2026}'), "{:?}", text_of(d));
+    assert_eq!(fx.find(&t, "div")[0].rect.h, 162.0, "outer height");
+    assert_eq!(fx.find(&t, "div")[0].rect.y, 0.0, "the contents' margins stay inside the line-clamp container");
+    // Nested margins collapse: 32 + max(64, 32) + 32 border = 128.
+    let html = "<div id=c><div style='border-bottom:32px solid'><div style='margin-bottom:64px'><div style='margin-bottom:32px'>Line 1<br>Fail</div></div></div></div>";
+    let fx = Fixture::new(html, "body{margin:0} #c{line-clamp:auto; max-height:128px; font:16px/32px serif}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    assert_eq!(divs[3].lines.len(), 1, "collapsed margins: one line fits; heights {:?}", divs.iter().map(|d| d.rect.h).collect::<Vec<_>>());
+    assert_eq!(divs[0].rect.h, 128.0, "outer height");
+}
+
+#[test]
+fn line_clamp_hides_positioned_boxes_held_by_inline_boxes_after_the_clamp_point() {
+    // A positioned inline box after the clamp point is hidden with the
+    // absolute boxes it contains; one whose containing block lies outside the
+    // hidden content keeps its place.
+    let css = "body{margin:0} #c{line-clamp:2;font:16px/32px serif;white-space:pre} #r{position:relative} #a,#b{position:absolute;width:20px;height:20px}";
+    let fx = Fixture::new("<div id=c>Line 1\nLine 2\n<span id=r><div id=a></div>Line 3</span><div id=b></div></div>", css);
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    assert!(divs[1].clamped, "the absolute box inside the hidden positioned span is hidden");
+    assert!(!divs[2].clamped, "an absolute box held by a box outside the hidden content stays");
+}
+
+#[test]
+fn line_clamp_block_ellipsis_ends_open_inline_boxes_before_the_marker() {
+    // CSS Overflow 4 §4.3: the ellipsis belongs to the block, so the border
+    // of an inline box cut by the clamp ends before it.
+    let fx = Fixture::new("<div><span>Line 3<br>Line 4</span></div>", "body{margin:0} div{line-clamp:1;font:16px/32px serif;width:200px} span{border:2px solid}");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    let text_end = d.lines[0].fragments.iter().filter(|f| matches!(f.kind, FragmentKind::Text { .. })).map(|f| f.rect.right()).fold(0.0, f32::max);
+    let ell = d.lines[0].fragments.iter().rev().find(|f| matches!(f.kind, FragmentKind::Text { .. })).unwrap();
+    let boxed = d.lines[0].fragments.iter().filter(|f| matches!(f.kind, FragmentKind::InlineBox { .. })).map(|f| f.rect.right()).fold(0.0, f32::max);
+    assert!(boxed > 0.0, "the span draws its border");
+    assert!(boxed <= ell.rect.x + 0.01, "inline box ends at {boxed}, marker starts at {} (text ends {text_end})", ell.rect.x);
+}
+
+#[test]
 fn border_image_draws_nine_slices_instead_of_the_border() {
     let fx = Fixture::new("<div></div>", "div{width:20px;height:20px;border:10px solid red;border-image:linear-gradient(green,green) 10}");
     let dl = fx.display_list();

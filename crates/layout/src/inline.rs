@@ -1,6 +1,6 @@
 //! Inline formatting: line breaking, fragment placement, vertical alignment.
 
-use crate::block::{Cb, Layouter};
+use crate::block::{Cb, Layouter, Margins};
 use crate::float::Bfc;
 use crate::linebreak as lb;
 use crate::text::{segment_tabs, transform_style_in, Collapser, Seg};
@@ -1148,6 +1148,7 @@ impl<'a> Layouter<'a> {
         if let (Some(n), Some(c)) = (outer_clamp, self.clamp.as_mut()) {
             if c.record {
                 c.bottoms.extend(lines.iter().map(|l| l.rect.bottom()));
+                c.open_margins.extend(lines.iter().map(|_| Margins::default()));
             }
             c.remaining = n.saturating_sub(lines.len());
             if c.remaining == 0 {
@@ -1366,6 +1367,9 @@ struct Line {
     align_right: f32,
     /// Space added by justification.
     justified: f32,
+    /// Where the block ellipsis starts: inline boxes end there, the marker
+    /// belongs to the block (CSS Overflow 4 §4.3).
+    ellipsis_x: Option<f32>,
     /// Per fragment, the justification space after each word separator
     /// (empty when none).
     frag_ws: Vec<f32>,
@@ -1588,6 +1592,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.cur.boxed = false;
         self.cur.break_at = None;
         self.cur.justified = 0.0;
+        self.cur.ellipsis_x = None;
         self.cur.frag_ws.clear();
         let x = self.cur.x;
         for o in &mut self.cur.open {
@@ -1631,7 +1636,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // line-clamp sets the flag: skip the walk otherwise).
         if self.max_lines.is_some() || self.children.iter().any(|c| c.clamped) {
             for p in pieces {
-                if let Piece::Float(c) | Piece::Atomic(c, _) = p {
+                if let Piece::Float(c) | Piece::Atomic(c, _) | Piece::Abs(c) = p {
                     self.children[*c].clamped = false;
                 }
             }
@@ -1646,9 +1651,19 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             if self.done {
                 // After the clamp point: floats and atomic inlines that were
                 // not placed are hidden.
+                // (An absolutely positioned box is hidden only when its
+                // containing block is a positioned inline box that starts
+                // after the clamp point; otherwise it keeps its place.)
+                let mut positioned: Vec<bool> = Vec::new();
                 for q in &pieces[i..] {
-                    if let Piece::Float(c) | Piece::Atomic(c, _) = q {
-                        self.children[*c].clamped = true;
+                    match q {
+                        Piece::Float(c) | Piece::Atomic(c, _) => self.children[*c].clamped = true,
+                        Piece::Open(it) => positioned.push(self.style(*it).position != rabbithole_style::Position::Static),
+                        Piece::Close(_) => {
+                            positioned.pop();
+                        }
+                        Piece::Abs(c) if positioned.contains(&true) && self.children[*c].style.position == rabbithole_style::Position::Absolute => self.children[*c].clamped = true,
+                        _ => {}
                     }
                 }
                 for c in std::mem::take(&mut self.pending_floats) {
@@ -2625,10 +2640,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         });
         self.cur.x = x + ell_w;
         self.cur.has_content = true;
-        // Inline boxes still open end here.
+        // Inline boxes still open end before the marker, which is part of
+        // the block, not of them.
+        self.cur.ellipsis_x = Some(x);
         for bg in &mut self.cur.bg {
-            if bg.x + bg.w > self.cur.x {
-                bg.w = (self.cur.x - bg.x).max(0.0);
+            if bg.x + bg.w > x {
+                bg.w = (x - bg.x).max(0.0);
             }
         }
     }
@@ -3439,7 +3456,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // Complete open inline fragments in the same coordinates as closed
         // ones. Bidi mirroring must transform their full widths, before it
         // updates the cursor/open markers for the next line.
-        let line_end = self.cur.x - tail;
+        let line_end = self.cur.ellipsis_x.map_or(self.cur.x - tail, |e| e.min(self.cur.x - tail));
         let closed = self.cur.bg.len();
         let mut inner_shift = 0.0;
         for idx in 0..self.cur.open.len() {

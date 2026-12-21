@@ -60,6 +60,9 @@ pub(crate) struct ClampState {
     /// Record line bottoms (first pass of `line-clamp: auto`).
     pub record: bool,
     pub bottoms: Vec<f32>,
+    /// The bottom margin still open (collapsing) after each recorded line
+    /// bottom: it collapses through the boxes that end with the line.
+    pub open_margins: Vec<Margins>,
     /// `line-clamp: auto`: independent formatting contexts in the clamped
     /// flow are clamp points of their own (one unit each).
     pub auto: bool,
@@ -1103,6 +1106,9 @@ impl<'a> Layouter<'a> {
 
     fn top_collapsible(&self, b: &LayoutBox, cbw: f32) -> bool {
         !b.bfc_root
+            // A line-clamp container contains the margins of its contents
+            // (CSS Overflow 4 §4.4).
+            && (b.style.line_clamp.is_none() || b.style.line_clamp_prefixed)
             && b.formatting == Formatting::Block
             && b.style.padding.top.resolve_or_zero(cbw) == 0.0
             && b.style.border_width.top == 0.0
@@ -1773,7 +1779,7 @@ impl<'a> Layouter<'a> {
             self.clamp = Some(ClampState { remaining: usize::MAX, record: true, auto: true, ..Default::default() });
             let h = self.layout_contents_inner(b, cb, bfc, top_collapsible, bottom_collapsible);
             let state = self.clamp.take().unwrap_or_default();
-            let fit = state.bottoms.iter().take_while(|&&y| y <= b.content_rect.y + limit + 0.01).count();
+            let fit = state.bottoms.iter().zip(&state.open_margins).take_while(|&(&y, open)| y + open.resolve() <= b.content_rect.y + limit + 0.01).count();
             if !limit.is_finite() || fit == state.bottoms.len() {
                 self.clamp = saved;
                 return h;
@@ -1958,9 +1964,17 @@ impl<'a> Layouter<'a> {
                     if let (Some(from), Some(c)) = (recorded, self.clamp.as_mut()) {
                         // Clamping inside this box ends it there, with its
                         // end padding, border and margin.
-                        let end = (child.rect.bottom() - child.content_rect.bottom()).max(0.0) + child.margin.bottom;
-                        for y in c.bottoms.iter_mut().skip(from) {
-                            *y += end;
+                        // The bottom margins of nested boxes that end together
+                        // collapse into one (CSS 2 §8.3.1).
+                        let closed = (child.rect.bottom() - child.content_rect.bottom()).max(0.0);
+                        let own = Margins::of(child.margin.bottom);
+                        for (y, open) in c.bottoms.iter_mut().zip(c.open_margins.iter_mut()).skip(from) {
+                            if closed > 0.0 {
+                                *y += open.resolve() + closed;
+                                *open = own;
+                            } else {
+                                *open = open.join(own);
+                            }
                         }
                     }
                     if child.bfc_root && child.formatting != Formatting::None {
@@ -1970,6 +1984,7 @@ impl<'a> Layouter<'a> {
                             // needs no ellipsis.
                             if c.record {
                                 c.bottoms.push(child.rect.bottom() + child.margin.bottom);
+                                c.open_margins.push(Margins::default());
                             } else {
                                 c.remaining = c.remaining.saturating_sub(1);
                                 if c.remaining == 0 {
