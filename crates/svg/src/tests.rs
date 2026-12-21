@@ -408,6 +408,26 @@ fn text_position_in_percent_and_dominant_baseline() {
 }
 
 #[test]
+fn baseline_shift_raises_a_tspan_and_its_descendants() {
+    let head = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60">"##;
+    let at = |attr: &str| format!(r##"{head}<text x="10" y="40" font-size="20" fill="#000"><tspan {attr}>H<tspan>H</tspan></tspan></text></svg>"##);
+    let rows = |attr: &str| {
+        let t = SvgTree::parse(&at(attr)).unwrap();
+        let img = t.rasterize(&fonts(), 200, 60);
+        let lit: Vec<u32> = (0..60).filter(|&y| (0..200).any(|x| img.pixel(x, y)[3] > 100)).collect();
+        (lit[0], lit[lit.len() - 1])
+    };
+    let plain = rows("");
+    let up = rows(r#"baseline-shift="10""#);
+    let sup = rows(r#"baseline-shift="super""#);
+    let sub = rows(r#"baseline-shift="sub""#);
+    // (The inner tspan moves with the shifted one.)
+    assert_eq!(plain.1 - up.1, 10);
+    assert_eq!(plain.0 - up.0, 10);
+    assert!(sup.0 < plain.0 && sub.1 > plain.1);
+}
+
+#[test]
 fn markers_use_path_vertices_and_inherit_from_the_definition() {
     let svg = r##"<svg width="100" height="60">
       <defs fill="blue"><marker id="dot" markerWidth="8" markerHeight="8" refX="4" refY="4" markerUnits="userSpaceOnUse">

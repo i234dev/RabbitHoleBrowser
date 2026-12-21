@@ -1354,7 +1354,7 @@ pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNo
                 }
             }
             item.x = cursor_x;
-            item.y = cursor_y + baseline_shift;
+            item.y = cursor_y + baseline_shift - item.style.props.baseline_raise;
             cursor_x += item.advance();
         }
         i = j;

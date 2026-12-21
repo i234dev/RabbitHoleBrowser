@@ -51,6 +51,14 @@ pub enum TextAnchor {
     End,
 }
 
+/// `baseline-shift` of text in SVG: the baseline moves up by this much.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BaselineShift {
+    Sub,
+    Super,
+    Px(f32),
+}
+
 /// The `dominant-baseline` values that move the text's alignment point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DominantBaseline {
@@ -92,6 +100,8 @@ pub struct Specified {
     pub text_transform: Option<(rabbithole_style::TextTransform, u8)>,
     pub lang: Option<u8>,
     pub dominant_baseline: Option<DominantBaseline>,
+    /// `baseline-shift` (not inherited).
+    pub baseline_shift: Option<BaselineShift>,
     pub visibility: Option<bool>,
     pub display_none: bool,
     pub paint_order_stroke_first: Option<bool>,
@@ -138,6 +148,9 @@ pub struct Props {
     pub text_transform: (rabbithole_style::TextTransform, u8),
     pub lang: u8,
     pub dominant_baseline: DominantBaseline,
+    /// The `baseline-shift` of this element and its ancestors added up: how
+    /// far its text moves up (a shifted element carries its descendants).
+    pub baseline_raise: f32,
     pub visible: bool,
     pub paint_order_stroke_first: bool,
     pub marker_order: u8,
@@ -170,6 +183,7 @@ impl Default for Props {
             text_transform: (rabbithole_style::TextTransform::None, 0),
             lang: 0,
             dominant_baseline: DominantBaseline::Auto,
+            baseline_raise: 0.0,
             visible: true,
             paint_order_stroke_first: false,
             marker_order: 2,
@@ -250,6 +264,13 @@ impl Props {
         }
         if let Some(v) = spec.dominant_baseline {
             p.dominant_baseline = v;
+        }
+        if let Some(v) = spec.baseline_shift {
+            p.baseline_raise += match v {
+                BaselineShift::Sub => -0.25 * p.font_size,
+                BaselineShift::Super => 0.35 * p.font_size,
+                BaselineShift::Px(px) => px,
+            };
         }
         if let Some(v) = spec.visibility {
             p.visible = v;
@@ -625,6 +646,17 @@ impl Specified {
                     _ => None,
                 }
             }
+            "baseline-shift" => {
+                self.baseline_shift = match v.trim().to_ascii_lowercase().as_str() {
+                    "sub" => Some(BaselineShift::Sub),
+                    "super" => Some(BaselineShift::Super),
+                    "baseline" => Some(BaselineShift::Px(0.0)),
+                    t => match parse_length(t) {
+                        Some(Length::Px(px)) => Some(BaselineShift::Px(px)),
+                        _ => None,
+                    },
+                }
+            }
             "text-transform" => {
                 let tokens = rabbithole_css::Tokenizer::tokenize(v);
                 let comps = rabbithole_style::values::components(&tokens);
@@ -730,7 +762,7 @@ impl Specified {
 pub const PRESENTATION_ATTRS: &[&str] = &[
     "fill", "fill-color", "fill-opacity", "fill-rule", "stroke", "stroke-color", "stroke-width", "stroke-opacity", "stroke-linecap",
     "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "color", "opacity",
-    "font-size", "font-family", "font-weight", "font-style", "text-anchor", "dominant-baseline", "visibility", "display",
+    "font-size", "font-family", "font-weight", "font-style", "text-anchor", "dominant-baseline", "baseline-shift", "visibility", "display",
     "paint-order", "vector-effect", "clip-path", "stop-color", "stop-opacity", "overflow", "clip-rule", "filter", "mask",
     "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "pointer-events", "path-length", "d", "marker-start", "marker-mid", "marker-end",
 ];
