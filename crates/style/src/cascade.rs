@@ -2842,14 +2842,15 @@ fn attr_type_matches(syntax: &[Token], source: &[Token]) -> bool {
                 }),
             "percentage" => matches!(v, [Token::Percentage(_)]),
             "length-percentage" => matches!(v, [Token::Percentage(_)]) || (matches!(v, [Token::Dimension(..)] | [Token::Number(..)]) && values::parse_length(v).is_some()),
-            "number" => matches!(v, [Token::Number(..)]),
+            "number" => matches!(v, [Token::Number(..)]) || (matches!(v, [Token::Function(f), ..] if f.eq_ignore_ascii_case("calc")) && values::number(v).is_some()),
             "integer" => matches!(v, [Token::Number(_, rabbithole_css::NumberType::Integer)]),
             "angle" => matches!(v, [Token::Dimension(_, u)] if matches!(u.to_ascii_lowercase().as_str(), "deg" | "rad" | "grad" | "turn")),
             "time" => matches!(v, [Token::Dimension(_, u)] if matches!(u.to_ascii_lowercase().as_str(), "s" | "ms")),
             "resolution" => matches!(v, [Token::Dimension(_, u)] if matches!(u.to_ascii_lowercase().as_str(), "dpi" | "dpcm" | "dppx" | "x")),
             "custom-ident" | "ident" => matches!(v, [Token::Ident(_)]),
             "string" => matches!(v, [Token::String(_)]),
-            _ => false,
+            // A keyword alternative (`type(<number> | lighter | bold)`).
+            keyword => keyword.strip_prefix("kw:").is_some_and(|k| matches!(v, [Token::Ident(i)] if i.eq_ignore_ascii_case(k))),
         }
     };
     // `<a> | <b>`: any alternative.
@@ -2867,11 +2868,19 @@ fn attr_type_matches(syntax: &[Token], source: &[Token]) -> bool {
                 }
             }
             Token::Delim('|') | Token::Whitespace => {}
+            Token::Ident(keyword) => alternatives.push(format!("kw:{keyword}")),
             _ => return false,
         }
         i += 1;
     }
     !value.is_empty() && alternatives.iter().any(|a| one(a))
+}
+
+/// Whether `unit` is a CSS dimension unit (`attr(data-x <unit>)`).
+fn attr_unit_known(unit: &str) -> bool {
+    let unit = unit.to_ascii_lowercase();
+    values::dimension(1.0, &unit).is_some()
+        || matches!(unit.as_str(), "deg" | "grad" | "rad" | "turn" | "s" | "ms" | "hz" | "khz" | "dpi" | "dpcm" | "dppx" | "x" | "fr")
 }
 
 enum AttrKind {
@@ -2914,11 +2923,31 @@ fn attr_descriptor(inner: &[Token]) -> Option<(String, AttrKind, Option<&[Token]
 /// The substitution of `attr(<name> <type>?, <fallback>?)` (CSS Values 5
 /// §7.7); `None` when it is invalid at computed-value time.
 fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
+    // `var()` in the name and type of attr() substitutes first
+    // (`attr(var(--x))` with `--x: data-foo type(<number>)`); a substituted
+    // value with a top-level comma is not an attribute descriptor.
+    let substituted: Vec<Token>;
+    let inner = if inner.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
+        let (head, fallback) = rabbithole_css::function::split_at_first(inner, &Token::Comma).map_or((inner, None), |(head, rest)| (head, Some(rest)));
+        let mut tokens = substitute_value(head, vars, depth + 1, evaluation)?;
+        if rabbithole_css::function::split_at_first(&tokens, &Token::Comma).is_some() {
+            return None;
+        }
+        if let Some(fallback) = fallback {
+            tokens.push(Token::Comma);
+            tokens.extend_from_slice(fallback);
+        }
+        substituted = tokens;
+        &substituted[..]
+    } else {
+        inner
+    };
     let (name, kind, fallback) = attr_descriptor(inner)?;
     attr_origin::note();
     if evaluation.is_some_and(|e| !e.reads_attribute(&name)) { return None; }
     let raw = ELEMENT_ATTRS.with(|a| a.borrow().as_ref().and_then(|attrs| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())));
-    let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_value(fb?, vars, depth + 1, evaluation) };
+    // (A fallback in braces may contain bare commas: `{Arial, sans-serif}`.)
+    let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_value(rabbithole_css::function::unbrace(fb?), vars, depth + 1, evaluation) };
     let Some(raw) = raw else {
         return match (kind, fallback) {
             (_, Some(fb)) => use_fallback(Some(fb)),
@@ -2953,7 +2982,8 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
         }
         AttrKind::Unit(unit) => match rabbithole_css::Tokenizer::tokenize(raw.trim()).as_slice() {
             [number @ Token::Number(..)] if unit == "number" => Some(vec![number.clone()]),
-            [Token::Number(n, _)] => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { Token::Dimension(*n as f32, unit) }]),
+            // (An unknown unit is invalid at computed-value time: the fallback applies.)
+            [Token::Number(n, _)] if unit == "%" || attr_unit_known(&unit) => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { Token::Dimension(*n as f32, unit) }]),
             _ => use_fallback(fallback),
         },
     }

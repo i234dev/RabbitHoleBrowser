@@ -1605,6 +1605,39 @@ fn typed_attr_substitution() {
 }
 
 #[test]
+fn attr_takes_var_in_its_descriptor_and_a_braced_fallback() {
+    // CSS Values 5 §7.7: var() substitutes in the name and type; a braced
+    // fallback may hold bare commas.
+    let (doc, t) = styled(
+        "<div data-foo=10 style='--x: data-foo type(<number>); --bad: data-foo type(<number>), 10'><p>x</p><span>y</span><i>z</i></div>",
+        "div { width: calc(attr(var(--x)) * 1px) } p { height: attr(var(--bad), 9px) } \
+         span { background-color: attr(data-missing type(<color>), {rgb(1, 2, 3)}) } \
+         i { font-family: attr(data-missing, {Arial, sans-serif}) }",
+    );
+    assert_eq!(style_of(&doc, &t, "div").width, Length::Px(10.0));
+    assert_eq!(style_of(&doc, &t, "span").background_color, rabbithole_gfx::Color::rgb(1, 2, 3));
+    assert_eq!(style_of(&doc, &t, "i").font_family_list, vec!["Arial".to_string()]);
+    // A substituted descriptor with a top-level comma is invalid.
+    assert_eq!(style_of(&doc, &t, "p").height, Length::Auto);
+}
+
+#[test]
+fn attr_type_keywords_calculations_and_unknown_units() {
+    let (doc, t) = styled(
+        "<div><a data-w=lighter>x</a><b data-n='calc(3 + 3)'>y</b><i data-u=10>z</i></div>",
+        "div a { font-weight: attr(data-w type(<number> | lighter | bold), bold) } \
+         div b { z-index: attr(data-n type(<number>), 7); position: relative } \
+         div i { width: attr(data-u xx, 3px) }",
+    );
+    // A keyword alternative of type() matches an identifier of the attribute.
+    assert_eq!(style_of(&doc, &t, "a").font_weight, 100);
+    // A calculation is a <number>.
+    assert_eq!(style_of(&doc, &t, "b").z_index, Some(6));
+    // An unknown unit is invalid at computed-value time: the fallback applies.
+    assert_eq!(style_of(&doc, &t, "i").width, Length::Px(3.0));
+}
+
+#[test]
 fn stepped_and_trigonometric_math_functions() {
     assert_eq!(one("width: round(12.4px, 5px)").width, Length::Px(10.0));
     assert_eq!(one("width: round(up, 12.4px, 5px)").width, Length::Px(15.0));
