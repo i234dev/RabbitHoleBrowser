@@ -662,7 +662,7 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
             continue;
         }
         let Some(anchor) = lookup(None) else { continue };
-        let Some((_,coordinates)) = tree.box_and_coordinates(ctx.doc,id) else { continue };
+        let Some((_,coordinates)) = tree.box_and_placed_coordinates(ctx.doc,id) else { continue };
         let Some(regions) = s.position_area.physical(writing,(s.writing_mode,s.direction)) else { continue };
         let [x,y] = axes.regions(regions);
         let (left,right,ax) = interval(x,cb.x,cb.right(),anchor.x,anchor.right());

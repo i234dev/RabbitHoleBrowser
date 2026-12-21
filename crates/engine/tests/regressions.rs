@@ -2363,3 +2363,15 @@ fn a_shadow_tree_resolves_position_try_names_in_its_outer_trees() {
     let mut page = load(&mut e, "<style>body{margin:0}@position-try --doc{left:100px}.abs{position:absolute;width:10px;left:999999px}</style><div id=host><template shadowrootmode=open><style>@position-try --own{left:200px}.abs{position:absolute;left:999999px}#a{position-try-fallbacks:--doc}#b{position-try-fallbacks:--own}#c{position-try-fallbacks:--missing}</style><div id=a class=abs></div><div id=b class=abs></div><div id=c class=abs></div></template></div>");
     assert_eq!(eval(&e, &mut page, "['a','b','c'].map(i => host.shadowRoot.getElementById(i).offsetLeft).join()"), "100,200,999999");
 }
+
+#[test]
+fn a_position_area_target_in_an_orthogonal_writing_mode_fills_its_area() {
+    let css = "#c{position:absolute;left:50px;top:30px;width:400px;height:400px}#t{position:absolute;position-anchor:--a;align-self:stretch;justify-self:stretch;position-area:start start}#a{margin:150px 175px 0 100px;width:150px;height:75px;anchor-name:--a}";
+    let mut e = engine(true);
+    // A vertical target in a horizontal container.
+    let mut page = load(&mut e, &format!("<style>body{{margin:0}}{css}#t{{writing-mode:vertical-lr}}</style><div id=c><div id=t></div><div id=a></div></div>"));
+    assert_eq!(eval(&e, &mut page, "(() => { const r = t.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(','); })()"), "50,30,100,150");
+    // A horizontal target in a vertical container.
+    let mut page = load(&mut e, &format!("<style>body{{margin:0}}{css}#c{{writing-mode:vertical-lr}}</style><div id=c><div id=t style='writing-mode:horizontal-tb'></div><div id=a></div></div>"));
+    assert_eq!(eval(&e, &mut page, "(() => { const r = t.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(','); })()"), "50,30,100,150");
+}

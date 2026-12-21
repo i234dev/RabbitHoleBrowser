@@ -1961,6 +1961,30 @@ impl LayoutTree {
         Some((b, coordinates))
     }
 
+    /// Like [`LayoutTree::box_and_coordinates`], but a box inside the wrapper of an
+    /// orthogonal writing mode comes with the coordinates of the wrapper itself:
+    /// the wrapper, not the box inside it, is what an absolutely positioned
+    /// target lays out in its containing block.
+    pub(crate) fn box_and_placed_coordinates(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<(&LayoutBox, Option<Matrix>)> {
+        let path = guided_path(&self.root, doc, node)?;
+        let mut b = &self.root;
+        let mut coordinates = None;
+        let mut before = None;
+        let mut wrapped = false;
+        for index in path {
+            before = coordinates;
+            coordinates = b.child_coordinates(coordinates);
+            wrapped = b.wm_wrapper;
+            b = &b.children[index];
+            if b.is_top_layer_root() {
+                coordinates = None;
+                before = None;
+                wrapped = false;
+            }
+        }
+        Some((b, if wrapped { before } else { coordinates }))
+    }
+
     /// Whether `node`'s box is laid out turned a quarter (inside a
     /// vertical writing-mode wrapper): its width and height are the
     /// physical height and width.
