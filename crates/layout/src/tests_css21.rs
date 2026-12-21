@@ -1153,3 +1153,73 @@ fn calc_size_uses_intrinsic_replaced_sizes_on_both_axes() {
     assert!(close(fx.rect(&t, "shrink").w, 125.0), "{}", t.dump());
     assert!(close(fx.rect(&t, "minimum").w, 120.0), "{}", t.dump());
 }
+
+/// CSS Values 5 calc-size(): a shrink-to-fit container sees the calc-size()
+/// width of its child, and a calc-size() min/max-width limits the box with
+/// the box's content size as `size`, in the box-sizing box.
+#[test]
+fn calc_size_widths_contribute_to_shrink_to_fit_and_limit_the_box() {
+    let css = "body { margin: 0 } #c { display: inline-block; font-size: 20px }
+        #t { display: inline-block; height: 123px; border-style: solid; border-width: 20px 1px 20px 3px;
+             padding: 20px 3px 20px 5px; margin: 20px 2px 20px 1px }
+        #k { height: 20px; width: 7px }";
+    let cases = [
+        ("width: calc-size(auto, size * 2)", 29.0, 26.0),
+        ("width: calc-size(auto, size * 2); box-sizing: border-box", 41.0, 38.0),
+        ("width: calc-size(min-content, size * 2)", 29.0, 26.0),
+        ("width: calc-size(fit-content, size * 2); box-sizing: border-box", 41.0, 38.0),
+        ("width: calc-size(11px, size * 2)", 37.0, 34.0),
+        ("width: calc-size(11px, size * 2); box-sizing: border-box", 25.0, 22.0),
+        ("min-width: calc-size(min-content, size * 2)", 29.0, 26.0),
+        ("min-width: calc-size(max-content, size * 2); box-sizing: border-box", 41.0, 38.0),
+        ("width: 200px; max-width: calc-size(max-content, size * 2)", 29.0, 26.0),
+        ("width: 200px; max-width: calc-size(min-content, size * 2); box-sizing: border-box", 41.0, 38.0),
+    ];
+    for (style, container, target) in cases {
+        let html = format!("<!DOCTYPE html><div id=c><div id=t style='{style}'><div id=k></div></div></div>");
+        let fx = Fx::new(&html, &format!("{RESET} {css}"));
+        let t = fx.layout();
+        let (c, tg) = (fx.rect(&t, "c"), fx.rect(&t, "t"));
+        assert!(close(tg.w, target) && close(c.w, container), "{style}: container {} target {}", c.w, tg.w);
+    }
+}
+
+#[test]
+fn calc_size_auto_basis_follows_the_aspect_ratio_width() {
+    // The `auto` basis is the width an auto width would have: 50px through the 1/2 ratio.
+    let fx = Fx::new(
+        "<!DOCTYPE html><div id=a style='aspect-ratio: 1/2; height: 100px; width: calc-size(auto, size + 50px)'></div>
+         <div id=b style='aspect-ratio: 1/2; height: 100px; width: calc-size(auto, size + 50px); box-sizing: border-box; padding: 0 10px'></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "a").w, 100.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "b").w, 100.0), "{}", t.dump());
+}
+
+#[test]
+fn calc_size_min_size_of_a_flex_item_uses_the_content_minimum() {
+    // The automatic minimum is 80px, 100px through calc-size() (CSS Values 5 calc-size()).
+    let fx = Fx::new(
+        "<!DOCTYPE html>
+         <div style='display:flex;width:0;height:100px'><div id=r style='min-width: calc-size(auto, size + 20px)'><div style='width:80px;height:10px'></div></div></div>
+         <div style='display:flex;flex-direction:column;width:100px;height:0'><div id=c style='min-height: calc-size(auto, size + 20px)'><div style='height:80px'></div></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "r").w, 100.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "c").h, 100.0), "{}", t.dump());
+}
+
+#[test]
+fn calc_size_min_and_max_height_use_the_content_height() {
+    let fx = Fx::new(
+        "<!DOCTYPE html>
+         <div id=a style='min-height: calc-size(auto, size + 20px)'><div style='height:80px'></div></div>
+         <div id=b style='max-height: calc-size(max-content, size / 2)'><div style='height:80px'></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "a").h, 100.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "b").h, 40.0), "{}", t.dump());
+}

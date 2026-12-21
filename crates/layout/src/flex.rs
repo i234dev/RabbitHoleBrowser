@@ -1021,7 +1021,25 @@ impl<'a> Layouter<'a> {
             Length::FitContent => Some(avail_main.map(|a| content_max.min((a - pb_main - edges.margin_sum(axis)).max(0.0)).max(content_min)).unwrap_or(content_max)),
             _ => None,
         };
-        let max = resolve_main(max_prop).or_else(|| keyword(max_prop)).unwrap_or(f32::INFINITY);
+        // `min-width: calc-size(auto, size + 20px)`: the expression of the
+        // basis' size in the main axis (`auto` is the contents' minimum for
+        // a minimum and the max-content size for a maximum).
+        let calc_limit = |l: Length, auto_min: Option<f32>| -> Option<f32> {
+            let kw = match rabbithole_style::calc_size_of(l).as_deref() {
+                Some(rabbithole_style::MathNode::CalcSize(c)) => crate::block::innermost_keyword(&c.0),
+                _ => return None,
+            };
+            let fit = avail_main.map(|space| content_max.min((space - pb_main - edges.margin_sum(axis)).max(0.0)).max(content_min)).unwrap_or(content_max);
+            let c = match kw {
+                Some("min-content") => content_min,
+                Some("fit-content") => fit,
+                Some("auto") if auto_min.is_some() => auto_min.unwrap_or(content_min),
+                _ => content_max,
+            };
+            let size = if bb { c + pb_main } else { c };
+            rabbithole_style::resolve_calc_size(l, avail_main, Some(size)).map(|v| if bb { (v - pb_main).max(0.0) } else { v.max(0.0) })
+        };
+        let max = if rabbithole_style::is_calc_size(max_prop) { calc_limit(max_prop, None) } else { resolve_main(max_prop) }.or_else(|| keyword(max_prop)).unwrap_or(f32::INFINITY);
         let base = match used_basis {
             // `calc-size()`: its expression of the basis' size.
             l if rabbithole_style::is_calc_size(l) => {
@@ -1049,33 +1067,33 @@ impl<'a> Layouter<'a> {
         }
         .max(0.0);
 
-        let min = match resolve_main(min_prop) {
+        // §4.5 automatic minimum size.
+        let auto_min = || -> f32 {
+            if is_scroll_container(&child_style) {
+                return 0.0;
+            }
+            let mut content_based = content_min;
+            // Definite min/max cross sizes limit it through the ratio.
+            if ratio.is_some() {
+                if let Some(hi) = transfer(cross_max).filter(|v| v.is_finite()) {
+                    content_based = content_based.min(hi);
+                }
+                if let Some(lo) = transfer(cross_min).filter(|_| cross_min > 0.0) {
+                    content_based = content_based.max(lo);
+                }
+            }
+            let content_based = content_based.min(max);
+            match specified {
+                Some(s) => content_based.min(s),
+                None => content_based,
+            }
+        };
+        let min = match if rabbithole_style::is_calc_size(min_prop) { calc_limit(min_prop, Some(auto_min())) } else { resolve_main(min_prop) } {
             Some(m) => m,
             // Items of a legacy `-webkit-box` have no automatic minimum
             // size (Compat §5), except fieldsets (as in browsers).
             None if min_prop == Length::Auto && b.style.webkit_box && b.children[idx].abs_node().and_then(|n| self.ctx.doc.tag(n)) != Some("fieldset") => 0.0,
-            None if min_prop == Length::Auto => {
-                // §4.5 automatic minimum size.
-                if is_scroll_container(&child_style) {
-                    0.0
-                } else {
-                    let mut content_based = content_min;
-                    // Definite min/max cross sizes limit it through the ratio.
-                    if ratio.is_some() {
-                        if let Some(hi) = transfer(cross_max).filter(|v| v.is_finite()) {
-                            content_based = content_based.min(hi);
-                        }
-                        if let Some(lo) = transfer(cross_min).filter(|_| cross_min > 0.0) {
-                            content_based = content_based.max(lo);
-                        }
-                    }
-                    let content_based = content_based.min(max);
-                    match specified {
-                        Some(s) => content_based.min(s),
-                        None => content_based,
-                    }
-                }
-            }
+            None if min_prop == Length::Auto => auto_min(),
             None => keyword(min_prop).unwrap_or(0.0),
         };
         let max = max.max(min);
