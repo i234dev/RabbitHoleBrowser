@@ -818,7 +818,7 @@ impl<'a> Layouter<'a> {
             } else if !choices.is_empty() || !tree.resolved_anchor_styles.is_empty() {
                 tree = Self::new(self.ctx).layout_pass(None);
             }
-            if !crate::anchor::advance_fallbacks(self.ctx,&tree,&mut pending,&mut choices,&available,&mut best) {
+            if !crate::anchor::advance_fallbacks(self.ctx,&tree,&mut pending,&mut choices,&available,&mut best,&physical) {
                 crate::anchor::hide_targets(self.ctx,&mut tree,&physical);
                 tree.applied_fallbacks = crate::anchor::applied_fallbacks(self.ctx,&choices);
                 return tree;

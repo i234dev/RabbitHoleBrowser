@@ -492,7 +492,7 @@ pub(crate) fn applied_fallbacks(ctx: &LayoutContext, choices: &HashMap<NodeId,us
 
 pub(crate) fn advance_fallbacks(ctx: &LayoutContext, tree: &LayoutTree, pending: &mut Vec<NodeId>,
                                 choices: &mut HashMap<NodeId, usize>, available: &HashMap<NodeId,f32>,
-                                best: &mut HashMap<NodeId,(Option<usize>,f32)>) -> bool {
+                                best: &mut HashMap<NodeId,(Option<usize>,f32)>, areas: &HashMap<NodeId,Rect>) -> bool {
     let mut changed = false;
     pending.retain(|&id| {
         let Some(style) = ctx.styles.get(id) else { return false; };
@@ -501,6 +501,8 @@ pub(crate) fn advance_fallbacks(ctx: &LayoutContext, tree: &LayoutTree, pending:
         let rect = b.margin_rect();
         let rect = matrix.map_or(rect, |m| rabbithole_gfx::path::transform_rect_bounds(&m,rect));
         let (cb,_) = container(ctx,tree,containing_node(ctx,id,style));
+        // With a `position-area` the box must fit the area, its inset-modified containing block.
+        let cb = areas.get(&id).copied().unwrap_or(cb);
         if rect.x >= cb.x-0.01 && rect.y >= cb.y-0.01 && rect.right() <= cb.right()+0.01 && rect.bottom() <= cb.bottom()+0.01 {
             let Some(&space) = available.get(&id) else { return false; };
             if best.get(&id).is_none_or(|(_,previous)| space > *previous) {

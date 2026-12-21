@@ -2375,3 +2375,10 @@ fn a_position_area_target_in_an_orthogonal_writing_mode_fills_its_area() {
     let mut page = load(&mut e, &format!("<style>body{{margin:0}}{css}#c{{writing-mode:vertical-lr}}</style><div id=c><div id=t style='writing-mode:horizontal-tb'></div><div id=a></div></div>"));
     assert_eq!(eval(&e, &mut page, "(() => { const r = t.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(','); })()"), "50,30,100,150");
 }
+
+#[test]
+fn an_anchored_container_query_sees_the_applied_position_try_fallback() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#anchor{anchor-name:--a;margin-top:100px;width:100px;height:100px}.anchored{position:absolute;position-anchor:--a;position-area:top;position-try-fallbacks:flip-block;width:100px;height:100px;container-type:anchored}.anchored+.anchored{height:200px}@container anchored(fallback: none){div{--f:no}}@container anchored(fallback: flip-block){div{--f:yes}}</style><div id=anchor></div><div class=anchored><div id=t1></div></div><div class=anchored><div id=t2></div></div>");
+    assert_eq!(eval(&e, &mut page, "[getComputedStyle(t1).getPropertyValue('--f'), getComputedStyle(t2).getPropertyValue('--f'), getComputedStyle(t1.parentNode).containerType].join()"), "no,yes,anchored");
+}
