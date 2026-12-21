@@ -740,8 +740,24 @@ impl Engine {
                 || out.changes.iter().any(crate::images::css_images_changed)
                 || log.entries.iter().any(|m| matches!(m, Mutation::Children { child, .. } if !page.doc.is_connected(*child))));
             damaged |= out.full || !out.changes.is_empty() || !out.flat_changed.is_empty();
-            if !out.full && (!page.anim.is_idle() || out.changes.iter().any(|c| c.new.as_ref().map(|s| !s.transitions.is_empty() || !s.animations.is_empty()).unwrap_or(false))) {
+            // Pseudo-elements are animation targets of their own.
+            let pseudo_targets = |c: &rabbithole_style::StyleChange| -> Vec<crate::animations::Change> {
+                c.pseudo_old.iter().filter_map(|(which, old)| {
+                    let which = if *which == rabbithole_css::PseudoElement::Marker && page.doc.top_layer.contains(&c.node) { rabbithole_css::PseudoElement::Backdrop } else { *which };
+                    let key = rabbithole_script::pseudo_key(c.node, Some(which))?;
+                    let new = page.styles.pseudo_slot_ref(c.node, which).cloned().flatten();
+                    Some((key, old.clone(), new))
+                }).collect()
+            };
+            let styled_for_effects = |s: &rabbithole_style::ComputedStyle| !s.transitions.is_empty() || !s.animations.is_empty();
+            if !out.full && (!page.anim.is_idle() || out.changes.iter().any(|c| c.new.as_ref().is_some_and(|s| styled_for_effects(s))
+                || pseudo_targets(c).iter().any(|(_, old, new)| new.as_ref().is_some_and(|s| styled_for_effects(s)) || old.as_ref().is_some_and(|s| styled_for_effects(s))))) {
                 anim_changes = out.changes.iter().map(|c| (c.node, c.old.clone(), c.new.clone())).collect();
+                if out.changes.iter().any(|c| !c.pseudo_old.is_empty()) {
+                    for c in &out.changes {
+                        anim_changes.extend(pseudo_targets(c));
+                    }
+                }
             }
             if out.full {
                 incr.stats.style_full += 1;
@@ -913,7 +929,7 @@ impl Engine {
             // transitions against their styles before it.
             let snapshotted: HashSet<NodeId> = anim_snapshot.iter().map(|c| c.0).collect();
             for (n, old) in anim_snapshot {
-                let new = page.styles.get(n).cloned();
+                let new = crate::animations::style_of_key(&page.styles, n).cloned();
                 if new.as_ref().map(|s| **s != *old).unwrap_or(true) {
                     anim_changes.push((n, Some(old), new));
                 }

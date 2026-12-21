@@ -1423,7 +1423,7 @@
     if (!e || st.external) return;
     const es = e[S];
     // (The engine skips disconnected targets.)
-    const target = es.target && !es.pseudo ? es.target : null;
+    const target = es.target || null;
     let r = target ? effectState(a) : null;
     // commitStyles: an effect finished exactly at an end of its active
     // interval commits its final value.
@@ -1438,9 +1438,9 @@
     }
     let rows = null, sig = '';
     if (es.frames.some((f) => isTlOffset(f.offset))) { rows = framesForEngine(e); sig = rows.map((x) => x[0]).join(','); }
-    if (!es.pushed || es.pushedVersion !== es.version || es.pushedTarget !== target || es.pushedSig !== sig) {
-      N.animFrames(es.id, target, rows || framesForEngine(e));
-      es.pushed = true; es.pushedVersion = es.version; es.pushedTarget = target; es.pushedSig = sig;
+    if (!es.pushed || es.pushedVersion !== es.version || es.pushedTarget !== target || es.pushedPseudo !== es.pseudo || es.pushedSig !== sig) {
+      N.animFrames(es.id, target, rows || framesForEngine(e), es.pseudo || '');
+      es.pushed = true; es.pushedVersion = es.version; es.pushedTarget = target; es.pushedPseudo = es.pseudo; es.pushedSig = sig;
     }
     N.animProgress(es.id, progress, r.iteration === Infinity ? 1e9 : r.iteration, st.seq, es.composite + (es.iterationComposite === 'accumulate' ? ' accumulate' : '') + (r.before ? ' before' : ''));
   }

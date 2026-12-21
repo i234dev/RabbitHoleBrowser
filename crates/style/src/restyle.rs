@@ -1206,6 +1206,9 @@ pub struct StyleChange {
     pub new: Option<Rc<ComputedStyle>>,
     /// `::before` / `::after` / `::marker` changed.
     pub pseudo_changed: bool,
+    /// The styles the pseudo-elements that changed had before (the new ones
+    /// are in the tree); `::backdrop` shares the marker slot.
+    pub pseudo_old: Vec<(rabbithole_css::PseudoElement, Option<Rc<ComputedStyle>>)>,
 }
 
 /// What [`StyleEngine::update`] did.
@@ -2285,17 +2288,21 @@ impl StyleEngine {
                 }
                 let hidden = style.display.is_none();
                 let mut pseudo_changed = false;
-                for (slot, new) in [
-                    (&mut tree.before[node], if hidden { None } else { out.before }),
-                    (&mut tree.after[node], if hidden { None } else { out.after }),
-                    (&mut tree.marker[node], if hidden { None } else { out.marker }),
-                    (&mut tree.first_letter[node], if hidden { None } else { out.first_letter }),
-                    (&mut tree.first_line[node], if hidden { None } else { out.first_line }),
+                let mut pseudo_old = Vec::new();
+                for (which, slot, new) in [
+                    (rabbithole_css::PseudoElement::Before, &mut tree.before[node], if hidden { None } else { out.before }),
+                    (rabbithole_css::PseudoElement::After, &mut tree.after[node], if hidden { None } else { out.after }),
+                    (rabbithole_css::PseudoElement::Marker, &mut tree.marker[node], if hidden { None } else { out.marker }),
+                    (rabbithole_css::PseudoElement::FirstLetter, &mut tree.first_letter[node], if hidden { None } else { out.first_letter }),
+                    (rabbithole_css::PseudoElement::FirstLine, &mut tree.first_line[node], if hidden { None } else { out.first_line }),
                 ] {
                     match (slot.as_ref(), new) {
                         (Some(o), Some(nw)) if Rc::ptr_eq(o, &nw) || **o == *nw => {}
                         (None, None) => {}
                         (_, nw) => {
+                            if !all {
+                                pseudo_old.push((which, slot.clone()));
+                            }
                             *slot = nw;
                             pseudo_changed = true;
                         }
@@ -2311,7 +2318,7 @@ impl StyleEngine {
                     || tree.after[node].as_ref().is_some_and(|s| s.has_motion_path());
                 let changed = !old.as_ref().map(|o| Rc::ptr_eq(o, &style)).unwrap_or(false);
                 if !all && (changed || pseudo_changed) {
-                    changes.push(StyleChange { node, old: old.clone(), new: Some(style.clone()), pseudo_changed });
+                    changes.push(StyleChange { node, old: old.clone(), new: Some(style.clone()), pseudo_changed, pseudo_old });
                 }
                 tree.styles[node] = Some(style.clone());
                 (style, vars)

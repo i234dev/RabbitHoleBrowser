@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::{path::SvgPathCommand, Color};
-use rabbithole_script::{EventDetail, EventInit};
+use rabbithole_script::{key_node, key_pseudo, EventDetail, EventInit};
 use rabbithole_style::{BorderImageWidth, AlignFlags, ContentDistribution, ItemAlign, BasicShape, ClipPath, ComputedStyle, ControlPoint, FilterOp, Length, ShapeCommand, ShapeRadius, TransformOp, Visibility};
 
 use crate::scripting::ScriptOutcome;
@@ -3759,7 +3759,7 @@ impl AnimationState {
     /// Current (base) styles of the elements with transitions, before a
     /// restyle.
     pub(crate) fn snapshot(&self, styles: &rabbithole_style::StyledTree) -> Vec<(NodeId, Rc<ComputedStyle>)> {
-        self.with_transitions.iter().filter_map(|n| self.base.get(n).cloned().or_else(|| styles.get(*n).cloned()).map(|s| (*n, s))).collect()
+        self.with_transitions.iter().filter_map(|n| self.base.get(n).cloned().or_else(|| tree_style(styles, *n).cloned()).map(|s| (*n, s))).collect()
     }
 
     /// The style of `node` without animation effects, when it has any.
@@ -3784,7 +3784,7 @@ impl AnimationState {
         for n in &self.script_nodes {
             ok.insert(*n, false);
         }
-        let mut nodes: Vec<NodeId> = ok.into_iter().filter(|(_, v)| *v).map(|(n, _)| n).collect();
+        let mut nodes: Vec<NodeId> = ok.into_iter().filter(|(n, v)| *v && !is_pseudo(*n)).map(|(n, _)| n).collect();
         nodes.sort_unstable();
         nodes.truncate(Self::MAX_PROMOTED);
         nodes.into_iter().collect()
@@ -3800,6 +3800,55 @@ impl AnimationState {
 
 /// One style change seen by a restyle: (element, before, after).
 pub(crate) type Change = (NodeId, Option<Rc<ComputedStyle>>, Option<Rc<ComputedStyle>>);
+
+// A pseudo-element is an animation target of its own: its key packs the
+// originating element and the pseudo-element into one `NodeId` (see
+// `rabbithole_script::pseudo_key`), so effects, bases and events of both
+// kinds share the same maps. These helpers resolve a key.
+
+fn is_pseudo(key: NodeId) -> bool {
+    key_pseudo(key).is_some()
+}
+
+/// The style a target key names.
+pub(crate) fn style_of_key(tree: &rabbithole_style::StyledTree, key: NodeId) -> Option<&Rc<ComputedStyle>> {
+    tree_style(tree, key)
+}
+
+fn tree_style(tree: &rabbithole_style::StyledTree, key: NodeId) -> Option<&Rc<ComputedStyle>> {
+    match key_pseudo(key) {
+        None => tree.get(key),
+        Some(rabbithole_css::PseudoElement::Backdrop) => tree.marker.get(key_node(key)).and_then(|s| s.as_ref()),
+        Some(p) => tree.pseudo(key_node(key), p),
+    }
+}
+
+fn style_of(page: &Page, key: NodeId) -> Option<&Rc<ComputedStyle>> {
+    tree_style(&page.styles, key)
+}
+
+fn style_slot(page: &mut Page, key: NodeId) -> Option<&mut Option<Rc<ComputedStyle>>> {
+    match key_pseudo(key) {
+        None => page.styles.styles.get_mut(key),
+        Some(p) => page.styles.pseudo_slot_mut(key_node(key), p),
+    }
+}
+
+/// The target whose style `key` inherits: the originating element of a
+/// pseudo-element, the parent of an element.
+fn parent_key(page: &Page, key: NodeId) -> Option<NodeId> {
+    if is_pseudo(key) { Some(key_node(key)) } else { page.doc.parent(key) }
+}
+
+/// Whether a property applies to the pseudo-element `key` names (only some
+/// do for `::marker` and `::first-line`, CSS Pseudo 4 sections 2.3 and 2.2).
+fn key_allows(key: NodeId, name: &str) -> bool {
+    match key_pseudo(key) {
+        Some(rabbithole_css::PseudoElement::Marker) => rabbithole_style::cascade::marker_property(name),
+        Some(rabbithole_css::PseudoElement::FirstLine) => rabbithole_style::cascade::first_line_property(name),
+        _ => true,
+    }
+}
 
 fn now_ms(engine: &Engine) -> f64 {
     engine.start.elapsed().as_secs_f64() * 1000.0
@@ -3848,13 +3897,13 @@ impl Engine {
         if page.anim.animations.iter().any(|a| a.cq.is_some()) {
             let env = crate::media_env(page.viewport, false);
             let mut stale: Vec<NodeId> = page.anim.animations.iter()
-                .filter(|a| a.cq.is_some_and(|b| b != rabbithole_css::container::unit_basis(&page.doc, a.node, &page.state, &env)))
+                .filter(|a| a.cq.is_some_and(|b| b != rabbithole_css::container::unit_basis(&page.doc, key_node(a.node), &page.state, &env)))
                 .map(|a| a.node)
                 .collect();
             stale.sort_unstable();
             stale.dedup();
             for node in stale {
-                if let Some(base) = page.anim.base.get(&node).cloned().or_else(|| page.styles.get(node).cloned()) {
+                if let Some(base) = page.anim.base.get(&node).cloned().or_else(|| style_of(page, node).cloned()) {
                     self.sync_animations(page, node, None, &base, now);
                     touched.push(node);
                 }
@@ -3867,7 +3916,7 @@ impl Engine {
             let changed: std::collections::HashSet<NodeId> = changes.iter().map(|c| c.0).collect();
             let nodes: Vec<NodeId> = page.anim.base.keys().copied().filter(|n| !changed.contains(n)).collect();
             for n in nodes {
-                match page.styles.get(n).cloned() {
+                match style_of(page, n).cloned() {
                     Some(s) => {
                         page.anim.base.insert(n, s);
                     }
@@ -3877,8 +3926,28 @@ impl Engine {
             }
             let count = page.styles.styles.len();
             page.anim.with_transitions.clear();
+            // Every target with a style: the elements, then their
+            // pseudo-elements.
+            let mut keys: Vec<(NodeId, Rc<ComputedStyle>)> = Vec::new();
             for i in 0..count {
-                let Some(Some(s)) = page.styles.styles.get(i) else { continue };
+                if let Some(Some(s)) = page.styles.styles.get(i) {
+                    keys.push((i, s.clone()));
+                }
+            }
+            {
+                use rabbithole_css::PseudoElement::*;
+                let tree = &page.styles;
+                for (pseudo, list) in [(Before, &tree.before), (After, &tree.after), (Marker, &tree.marker), (FirstLetter, &tree.first_letter), (FirstLine, &tree.first_line)] {
+                    for (i, s) in list.iter().enumerate() {
+                        let Some(s) = s.as_ref().filter(|s| !s.animations.is_empty() || !s.transitions.is_empty()) else { continue };
+                        let which = if pseudo == Marker && page.doc.top_layer.contains(&i) { Backdrop } else { pseudo };
+                        if let Some(key) = rabbithole_script::pseudo_key(i, Some(which)) {
+                            keys.push((key, s.clone()));
+                        }
+                    }
+                }
+            }
+            for (i, s) in keys {
                 if !s.transitions.is_empty() {
                     page.anim.with_transitions.insert(i);
                 }
@@ -3886,7 +3955,6 @@ impl Engine {
                     continue;
                 }
                 let node: NodeId = i;
-                let s = s.clone();
                 let base = page.anim.base.get(&node).cloned().unwrap_or(s);
                 self.sync_animations(page, node, None, &base, now);
                 // The overlay is applied over the base style.
@@ -4009,6 +4077,10 @@ impl Engine {
         }).collect() };
         let candidates = ALL.iter().cloned().enumerate().filter(|(i, _)| wanted[*i]).map(|(i, p)| (Some(i), p)).chain(discrete.into_iter().map(|p| (None, p)));
         for (pi, p) in candidates {
+            // Only the properties that apply to the pseudo-element transition.
+            if !key_allows(node, p.name()) {
+                continue;
+            }
             // A script animation overrides both the before- and the
             // after-change value: no transition.
             if scripted.contains(&p) {
@@ -4073,7 +4145,7 @@ impl Engine {
             // transitioning the same property starts no transition of its own.
             // (Or whose font-relative length moves with a `font-size` transition the parent starts in the same change.)
             let generation = page.anim.generation;
-            let follows = page.doc.parent(node).is_some_and(|parent| {
+            let follows = parent_key(page, node).is_some_and(|parent| {
                 page.anim.transitions.iter().any(|t| {
                     t.node == parent
                         && !t.hidden
@@ -4147,7 +4219,7 @@ impl Engine {
             // when it changed the keyframes are resolved again (the
             // animation keeps its time).
             let cq_now = existing.filter(|&i| page.anim.animations[i].cq.is_some()).map(|_| {
-                rabbithole_css::container::unit_basis(&page.doc, node, &page.state, &crate::media_env(page.viewport, false))
+                rabbithole_css::container::unit_basis(&page.doc, key_node(node), &page.state, &crate::media_env(page.viewport, false))
             });
             if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope && (a.cq.is_none() || a.cq == cq_now)) {
                 a.set_paused(spec.paused, now);
@@ -4174,7 +4246,7 @@ impl Engine {
                         a.phase = Phase::Active;
                     }
                 }
-                let fresh = TlBinding::for_spec(spec);
+                let fresh = TlBinding::for_spec(spec).filter(|_| !is_pseudo(node));
                 if a.tl.as_ref().map(|t| (&t.spec, t.start, t.end)) != fresh.as_ref().map(|t| (&t.spec, t.start, t.end)) {
                     // (A change of timeline restarts the sampling.)
                     a.tl = fresh;
@@ -4195,7 +4267,7 @@ impl Engine {
                 continue;
             }
             let Some((definition_scope, raw)) = page.styles.keyframes_for(&page.doc, name_scope, &spec.name) else { continue };
-            let parent = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+            let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
             let viewport = (page.viewport.width, page.viewport.height);
             let root_fs = page.styles.root_font_size;
             let mut frames: Vec<Keyframe> = Vec::new();
@@ -4203,15 +4275,21 @@ impl Engine {
             let uses_cq = raw.iter().any(|(_, decls)| {
                 decls.iter().any(|d| d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))))
             });
-            let cq = uses_cq.then(|| rabbithole_css::container::unit_basis(&page.doc, node, &page.state, &crate::media_env(page.viewport, false)));
+            let cq = uses_cq.then(|| rabbithole_css::container::unit_basis(&page.doc, key_node(node), &page.state, &crate::media_env(page.viewport, false)));
             for (offsets, decls) in raw {
                 if let Some((w, h)) = cq {
                     rabbithole_style::values::set_container_unit_basis(w, h);
                 }
                 let decls = page.incr.style_engine().map_or_else(
                     || std::borrow::Cow::Borrowed(decls.as_slice()),
-                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, definition_scope, decls),
+                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(node), definition_scope, decls),
                 );
+                // Only some properties animate on a pseudo-element.
+                let decls: std::borrow::Cow<[rabbithole_css::Declaration]> = if is_pseudo(node) && decls.iter().any(|d| !key_allows(node, &d.name)) {
+                    std::borrow::Cow::Owned(decls.iter().filter(|d| key_allows(node, &d.name)).cloned().collect())
+                } else {
+                    decls
+                };
                 let styled = rabbithole_style::cascade::apply_over_resolving(after, &parent, &decls, root_fs, viewport,
                     &|raw| animation_url(page, page.styles.keyframe_base(definition_scope, &spec.name), raw));
                 let mut declared: Vec<Prop> = Vec::new();
@@ -4243,7 +4321,7 @@ impl Engine {
                 }
                 (page.anim.next_id, clock, Phase::Idle, 0, false)
             };
-            let tl = TlBinding::for_spec(spec);
+            let tl = TlBinding::for_spec(spec).filter(|_| !is_pseudo(node));
             let animation = Animation {
                 id,
                 node,
@@ -4332,7 +4410,7 @@ impl Engine {
             // A follower keeps the pace of the parent transition it mirrors
             // (scripts seek that one).
             let clock = if t.hidden {
-                page.doc.parent(node).and_then(|p| page.anim.transitions.iter().find(|q| q.node == p && q.prop == t.prop && !q.hidden)).map_or(&t.clock, |q| &q.clock)
+                parent_key(page, node).and_then(|p| page.anim.transitions.iter().find(|q| q.node == p && q.prop == t.prop && !q.hidden)).map_or(&t.clock, |q| &q.clock)
             } else {
                 &t.clock
             };
@@ -4378,7 +4456,8 @@ impl Engine {
         if page.anim.script_nodes.contains(&node) {
             self.apply_script_effects(page, node, &base, &mut style, None);
         }
-        let samples = style.sampled_declarations(&base);
+        // (Animated custom properties are not sampled on pseudo-elements.)
+        let samples = if is_pseudo(node) { Vec::new() } else { style.sampled_declarations(&base) };
         let restore = samples.is_empty() && page.anim.sampled.remove(&node);
         let mut recascaded = false;
         if !samples.is_empty() || restore {
@@ -4418,10 +4497,18 @@ impl Engine {
                 }
             }
         }
-        let changed = page.styles.get(node).map(|s| **s != style).unwrap_or(true);
+        let changed = style_of(page, node).map(|s| **s != style).unwrap_or(true);
         if changed {
             page.styles.any_position_area |= style.needs_anchor_layout();
             page.styles.any_motion_path |= style.has_motion_path();
+            if is_pseudo(node) {
+                // The originating element rebuilds its boxes, generated ones included.
+                if let Some(slot) = style_slot(page, node) {
+                    *slot = Some(Rc::new(style));
+                    page.incr.style_patched(key_node(node));
+                }
+                return true;
+            }
             if let Some(slot) = page.styles.styles.get_mut(node) {
                 let style = Rc::new(style);
                 let old = slot.replace(style.clone());
@@ -4482,7 +4569,7 @@ impl Engine {
         let Some(reg) = page.anim.script.clone() else { return false };
         let reg = reg.borrow();
         let base_key = Rc::as_ptr(base) as usize;
-        let parent_rc = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned());
+        let parent_rc = parent_key(page, node).and_then(|p| style_of(page, p).cloned());
         let parent_key = parent_rc.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
         // The per-element index (linear scan when the registry changed
         // since it was built).
@@ -4548,19 +4635,19 @@ impl Engine {
     /// computed for CSS animations.
     fn resolve_script_frames(&self, page: &Page, node: NodeId, base: &ComputedStyle, frames: &[rabbithole_script::WebAnimKeyframe]) -> Vec<ScriptKeyframe> {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let parent = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+        let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let viewport = (page.viewport.width, page.viewport.height);
         let root_fs = page.styles.root_font_size;
         frames
             .iter()
             .map(|f| {
-                let text: String = f.decls.iter().map(|(p, v)| format!("{p}: {v};")).collect();
+                let text: String = f.decls.iter().filter(|(p, _)| key_allows(node, p)).map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
                 // Script keyframes have no originating stylesheet. Resolve
                 // element-dependent functions in the target's tree scope.
                 let decls = page.incr.style_engine().map_or_else(
                     || std::borrow::Cow::Borrowed(decls.as_slice()),
-                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, page.doc.containing_shadow_root(node), &decls),
+                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(node), page.doc.containing_shadow_root(key_node(node)), &decls),
                 );
                 let styled = rabbithole_style::cascade::apply_over_resolving(base, &parent, &decls, root_fs, viewport,
                     &|raw| animation_url(page, None, raw));
@@ -4610,12 +4697,12 @@ impl Engine {
             let r = reg.borrow();
             page.anim.script_frames.retain(|id, _| r.effects.iter().any(|e| e.id == *id));
         }
-        let connected: Vec<NodeId> = nodes.into_iter().filter(|n| page.doc.is_connected(*n)).collect();
+        let connected: Vec<NodeId> = nodes.into_iter().filter(|n| page.doc.is_connected(key_node(*n))).collect();
         // Elements not styled yet (inserted since the last restyle) get
         // their effects once styled: apply this generation again then.
-        let unstyled = connected.iter().any(|n| page.styles.get(*n).is_none());
+        let unstyled = connected.iter().any(|n| style_of(page, *n).is_none());
         page.anim.script_gen = if unstyled { generation.wrapping_sub(1) } else { generation };
-        let nodes: std::collections::HashSet<NodeId> = connected.into_iter().filter(|n| page.styles.get(*n).is_some()).collect();
+        let nodes: std::collections::HashSet<NodeId> = connected.into_iter().filter(|n| style_of(page, *n).is_some()).collect();
         let old = std::mem::replace(&mut page.anim.script_nodes, nodes);
         let mut all: Vec<NodeId> = old.union(&page.anim.script_nodes).copied().collect();
         all.sort_unstable();
@@ -4627,16 +4714,16 @@ impl Engine {
                     self.apply_overlay(page, n, now);
                 }
                 if let Some(base) = page.anim.base.remove(&n) {
-                    if let Some(slot) = page.styles.styles.get_mut(n) {
+                    if let Some(slot) = style_slot(page, n) {
                         *slot = Some(base);
-                        page.incr.style_patched(n);
-                        crate::incremental::redraw_inline_svg(page, n);
+                        page.incr.style_patched(key_node(n));
+                        crate::incremental::redraw_inline_svg(page, key_node(n));
                     }
                 }
                 continue;
             }
             if !page.anim.base.contains_key(&n) {
-                let Some(s) = page.styles.get(n).cloned() else { continue };
+                let Some(s) = style_of(page, n).cloned() else { continue };
                 page.anim.base.insert(n, s);
             }
             self.apply_overlay(page, n, now);
@@ -4648,7 +4735,7 @@ impl Engine {
     /// composite order `order` applied (`commitStyles`).
     pub(crate) fn script_animation_style(&self, page: &mut Page, node: NodeId, order: u64) -> Option<Rc<ComputedStyle>> {
         self.sync_script_animations(page);
-        let base = page.anim.base.get(&node).cloned().or_else(|| page.styles.get(node).cloned())?;
+        let base = page.anim.base.get(&node).cloned().or_else(|| style_of(page, node).cloned())?;
         let now = now_ms(self);
         let mut style = self.css_animation_style(page, node, &base, now);
         self.apply_script_effects(page, node, &base, &mut style, Some(order));
@@ -4663,7 +4750,7 @@ impl Engine {
             if !page.anim.base.contains_key(&n) {
                 continue;
             }
-            let Some(s) = page.styles.get(n).cloned() else { continue };
+            let Some(s) = style_of(page, n).cloned() else { continue };
             page.anim.base.insert(n, s);
             self.apply_overlay(page, n, now);
         }
@@ -4699,8 +4786,8 @@ impl Engine {
     fn css_keyframe_rows(&self, page: &Page, a: &Animation) -> (Vec<(f64, String, String, Vec<(String, String)>)>, Vec<(String, String)>) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Some((scope, raw)) = page.styles.keyframes_for(&page.doc, a.name_scope, &a.name) else { return (Vec::new(), Vec::new()) };
-        let Some(base) = page.anim.base.get(&a.node).cloned().or_else(|| page.styles.get(a.node).cloned()) else { return (Vec::new(), Vec::new()) };
-        let parent = page.doc.parent(a.node).and_then(|p| page.styles.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+        let Some(base) = page.anim.base.get(&a.node).cloned().or_else(|| style_of(page, a.node).cloned()) else { return (Vec::new(), Vec::new()) };
+        let parent = parent_key(page, a.node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let viewport = (page.viewport.width, page.viewport.height);
         let root_fs = page.styles.root_font_size;
         let mut rows = Vec::new();
@@ -4708,7 +4795,7 @@ impl Engine {
         for (offsets, decls) in raw {
             let decls = page.incr.style_engine().map_or_else(
                 || std::borrow::Cow::Borrowed(decls.as_slice()),
-                |style| style.resolve_keyframe_functions(&page.doc, &page.styles, a.node, scope, decls),
+                |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(a.node), scope, decls),
             );
             let mut easing = String::new();
             let mut composite = String::new();
@@ -4840,9 +4927,9 @@ impl Engine {
             .anim
             .transitions
             .iter()
-            .filter(|t| !t.hidden && !(t.finished && t.phase == Phase::After) && rendered(page, t.node))
+            .filter(|t| !t.hidden && !is_pseudo(t.node) && !(t.finished && t.phase == Phase::After) && rendered(page, t.node))
             .map(|t| t.id)
-            .chain(page.anim.animations.iter().filter(|a| !(a.finished && a.phase == Phase::After && !matches!(a.fill.as_str(), "forwards" | "both")) && rendered(page, a.node)).map(|a| a.id))
+            .chain(page.anim.animations.iter().filter(|a| !is_pseudo(a.node) && !(a.finished && a.phase == Phase::After && !matches!(a.fill.as_str(), "forwards" | "both")) && rendered(page, a.node)).map(|a| a.id))
             .collect();
         ids.into_iter().filter_map(|id| self.css_info_of(page, id)).collect()
     }
@@ -4878,13 +4965,13 @@ impl Engine {
         }
         let Some(node) = node else { return false };
         if !page.anim.base.contains_key(&node) {
-            let Some(s) = page.styles.get(node).cloned() else { return false };
+            let Some(s) = style_of(page, node).cloned() else { return false };
             page.anim.base.insert(node, s);
         }
         let before = page.incr.generation();
         self.apply_overlay(page, node, now);
         // Elements that inherit a transitioning value follow its clock.
-        let followers: Vec<NodeId> = page.anim.transitions.iter().filter(|t| t.hidden && page.doc.parent(t.node) == Some(node)).map(|t| t.node).collect();
+        let followers: Vec<NodeId> = page.anim.transitions.iter().filter(|t| t.hidden && parent_key(page, t.node) == Some(node)).map(|t| t.node).collect();
         for f in followers {
             self.apply_overlay(page, f, now);
         }
@@ -4935,7 +5022,7 @@ impl Engine {
             if t.hidden {
                 // A follower ends with the parent transition it mirrors.
                 let (node, prop) = (t.node, t.prop.clone());
-                let alive = page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
+                let alive = parent_key(page, node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
                 if !alive {
                     page.anim.transitions.remove(i);
                     nodes.push(node);
@@ -5003,7 +5090,7 @@ impl Engine {
         while j < page.anim.transitions.len() {
             let t = &page.anim.transitions[j];
             let (node, prop) = (t.node, t.prop.clone());
-            let orphan = t.hidden && !page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
+            let orphan = t.hidden && !parent_key(page, node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
             if orphan {
                 page.anim.transitions.remove(j);
                 nodes.push(node);
@@ -5076,20 +5163,27 @@ impl Engine {
         let _font_units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         if let Some(engine) = page.incr.style_engine_mut() { engine.begin_sample_frame(); }
         for n in &nodes {
-            let previous = page.styles.get(*n).cloned();
+            let previous = style_of(page, *n).cloned();
             if !page.anim.has_effects(*n) {
                 // Last effect ended: back to the base style.
                 if page.anim.sampled.contains(n) {
                     self.apply_overlay(page, *n, now);
                 }
                 if let Some(base) = page.anim.base.remove(n) {
-                    if let Some(slot) = page.styles.styles.get_mut(*n) {
+                    if let Some(slot) = style_slot(page, *n) {
                         *slot = Some(base);
-                        page.incr.style_patched(*n);
-                        crate::incremental::redraw_inline_svg(page, *n);
+                        page.incr.style_patched(key_node(*n));
+                        crate::incremental::redraw_inline_svg(page, key_node(*n));
                     }
                 }
             } else if !self.apply_overlay(page, *n, now) {
+                continue;
+            }
+            if is_pseudo(*n) {
+                // (Its boxes belong to the originating element: observers see a full change.)
+                if let Some(host) = page.script.host.as_mut() {
+                    host.invalidate_animated_box(&page.doc, key_node(*n), || false);
+                }
                 continue;
             }
             // Changes to a running 2D transform keep its containing block.
@@ -5223,19 +5317,35 @@ impl Engine {
         let mut out = ScriptOutcome::default();
         for e in events {
             // (A removed element still gets its cancel events.)
-            if !page.doc.is_connected(e.node) && !e.ty.ends_with("cancel") {
+            if !page.doc.is_connected(key_node(e.node)) && !e.ty.ends_with("cancel") {
                 continue;
             }
+            let pseudo = key_pseudo(e.node).map(pseudo_event_name).unwrap_or_default();
             let init = EventInit {
                 bubbles: true,
                 cancelable: matches!(e.ty, "transitionrun" | "transitionstart" | "transitionend" | "transitioncancel") && false,
-                detail: Some(EventDetail::Animation { name: e.name, elapsed: e.elapsed, pseudo: String::new(), transition: e.transition }),
+                detail: Some(EventDetail::Animation { name: e.name, elapsed: e.elapsed, pseudo, transition: e.transition }),
             };
-            let o = self.dispatch_event(page, e.node, e.ty, init);
+            let o = self.dispatch_event(page, key_node(e.node), e.ty, init);
             out.merge(o);
         }
         out
     }
+}
+
+/// The `pseudoElement` an animation or transition event reports.
+fn pseudo_event_name(p: rabbithole_css::PseudoElement) -> String {
+    use rabbithole_css::PseudoElement::*;
+    match p {
+        Before => "::before",
+        After => "::after",
+        Marker => "::marker",
+        FirstLetter => "::first-letter",
+        FirstLine => "::first-line",
+        Backdrop => "::backdrop",
+        _ => "",
+    }
+    .to_string()
 }
 
 fn length_css(l: Length) -> String {
@@ -5249,7 +5359,7 @@ fn length_css(l: Length) -> String {
 
 /// Is `node` connected and rendered (not `display: none`)?
 fn rendered(page: &Page, node: NodeId) -> bool {
-    page.doc.is_connected(node) && page.styles.get(node).is_some_and(|s| !s.display.is_none())
+    page.doc.is_connected(key_node(node)) && style_of(page, node).is_some_and(|s| !s.display.is_none())
 }
 
 /// `under` accumulated with `v`: as `add`, except that lists combine

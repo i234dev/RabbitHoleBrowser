@@ -1605,7 +1605,7 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
 /// Whether a property applies to `::first-line`: font, color, opacity,
 /// background, spacing, text decoration and transform properties, line
 /// layout and animations (and custom properties).
-fn first_line_property(name: &str) -> bool {
+pub fn first_line_property(name: &str) -> bool {
     name.starts_with("--")
         || name.starts_with("font")
         || name.starts_with("background")
@@ -1623,7 +1623,7 @@ fn first_line_property(name: &str) -> bool {
 /// and transition properties, inherited text properties, text decoration
 /// emphasis and shadows, and cursor (CSS Pseudo 4 §2.3). The list
 /// properties are not among them: they apply to the list item.
-fn marker_property(name: &str) -> bool {
+pub fn marker_property(name: &str) -> bool {
     name.starts_with("--")
         || name.starts_with("font")
         || name.starts_with("animation")

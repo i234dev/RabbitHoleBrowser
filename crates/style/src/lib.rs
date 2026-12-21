@@ -200,6 +200,33 @@ impl StyledTree {
         v.get(id).and_then(|s| s.as_ref())
     }
 
+    /// The slot holding the style of `which` for `id`: `::backdrop` lives in
+    /// the marker slot (a top-layer element has no `::marker`).
+    /// Like [`StyledTree::pseudo_slot_mut`], shared.
+    pub fn pseudo_slot_ref(&self, id: NodeId, which: PseudoElement) -> Option<&Option<Rc<ComputedStyle>>> {
+        let v = match which {
+            PseudoElement::Before => &self.before,
+            PseudoElement::After => &self.after,
+            PseudoElement::Marker | PseudoElement::Backdrop => &self.marker,
+            PseudoElement::FirstLetter => &self.first_letter,
+            PseudoElement::FirstLine => &self.first_line,
+            _ => return None,
+        };
+        v.get(id)
+    }
+
+    pub fn pseudo_slot_mut(&mut self, id: NodeId, which: PseudoElement) -> Option<&mut Option<Rc<ComputedStyle>>> {
+        let v = match which {
+            PseudoElement::Before => &mut self.before,
+            PseudoElement::After => &mut self.after,
+            PseudoElement::Marker | PseudoElement::Backdrop => &mut self.marker,
+            PseudoElement::FirstLetter => &mut self.first_letter,
+            PseudoElement::FirstLine => &mut self.first_line,
+            _ => return None,
+        };
+        v.get_mut(id)
+    }
+
     pub fn empty() -> StyledTree {
         StyledTree {
             styles: Vec::new(),

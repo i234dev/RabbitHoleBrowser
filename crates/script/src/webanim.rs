@@ -19,6 +19,52 @@ use rabbithole_js::{JsResult, Realm, Value, V};
 use crate::env::with_env;
 use crate::host::*;
 
+/// An animation target that is a pseudo-element is keyed by its originating
+/// element and the pseudo-element in the top bits of one `NodeId`; an
+/// element keeps its plain id.
+const PSEUDO_SHIFT: u32 = usize::BITS - 3;
+
+fn pseudo_code(pseudo: rabbithole_css::PseudoElement) -> Option<usize> {
+    use rabbithole_css::PseudoElement::*;
+    Some(match pseudo {
+        Before => 1,
+        After => 2,
+        Marker => 3,
+        FirstLetter => 4,
+        FirstLine => 5,
+        Backdrop => 6,
+        _ => return None,
+    })
+}
+
+/// The animation target key of `node`, or of its pseudo-element (`None`
+/// when the pseudo-element cannot be animated).
+pub fn pseudo_key(node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>) -> Option<NodeId> {
+    match pseudo {
+        None => Some(node),
+        Some(p) => pseudo_code(p).map(|c| node | (c << PSEUDO_SHIFT)),
+    }
+}
+
+/// The element of an animation target key.
+pub fn key_node(key: NodeId) -> NodeId {
+    key & ((1usize << PSEUDO_SHIFT) - 1)
+}
+
+/// The pseudo-element of an animation target key, if it names one.
+pub fn key_pseudo(key: NodeId) -> Option<rabbithole_css::PseudoElement> {
+    use rabbithole_css::PseudoElement::*;
+    match key >> PSEUDO_SHIFT {
+        1 => Some(Before),
+        2 => Some(After),
+        3 => Some(Marker),
+        4 => Some(FirstLetter),
+        5 => Some(FirstLine),
+        6 => Some(Backdrop),
+        _ => None,
+    }
+}
+
 /// One keyframe of a script effect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WebAnimKeyframe {
@@ -266,6 +312,19 @@ fn anim_frames(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     let id = num(realm, arg(args, 0))? as u64;
     let node = element_node(realm, &arg(args, 1));
     let list = arg(args, 2);
+    // The effect's pseudo-element: its target key replaces the element's. One
+    // that cannot be animated (or styled here) has no effect on rendering.
+    let pseudo = if arg(args, 3).is_undefined() { String::new() } else { let v = arg(args, 3); realm.to_rust_string(v)? };
+    let node = match pseudo.as_str() {
+        "" => node,
+        "::before" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::Before))),
+        "::after" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::After))),
+        "::marker" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::Marker))),
+        "::first-letter" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::FirstLetter))),
+        "::first-line" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::FirstLine))),
+        "::backdrop" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::Backdrop))),
+        _ => None,
+    };
     let mut frames = Vec::new();
     for i in 0..length(realm, &list)? {
         let f = get_index(realm, &list, i)?;
@@ -557,7 +616,7 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "animSetActive", 1, anim_set_active);
     realm.define_method(o, "animWatch", 1, anim_watch);
     realm.define_method(o, "animWake", 0, anim_wake);
-    realm.define_method(o, "animFrames", 3, anim_frames);
+    realm.define_method(o, "animFrames", 4, anim_frames);
     realm.define_method(o, "animProgress", 5, anim_progress);
     realm.define_method(o, "animDrop", 1, anim_drop);
     realm.define_method(o, "animCommit", 3, anim_commit);

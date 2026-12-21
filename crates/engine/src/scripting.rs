@@ -1146,6 +1146,10 @@ impl HostEnv for EngineEnv<'_> {
     fn computed_pseudo_style(&mut self, node: NodeId, pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
         use rabbithole_css::PseudoElement::*;
         self.engine.flush_computed_style(self.page);
+        // Script animations of pseudo-elements take effect on the read.
+        if self.page.anim.script.is_some() && self.engine.sync_script_animations(self.page) {
+            self.page.script.dom_dirty = true;
+        }
         let styles = &self.page.styles;
         match pseudo {
             Placeholder | SliderThumb | ProgressValue | FileSelectorButton => styles.marker.get(node)?.clone(),

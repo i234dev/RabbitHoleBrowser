@@ -401,3 +401,36 @@ fn size_limits_never_interpolate_below_zero() {
     );
     assert_eq!(logs(&mut p), vec!["minWidth 0px", "maxWidth 0px", "minHeight 0px", "maxHeight 0px"]);
 }
+
+#[test]
+fn css_animations_run_on_pseudo_elements() {
+    // CSS Pseudo 4: ::marker, ::before and ::after animate; only the
+    // properties that apply to ::marker do (opacity does not).
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>
+         @keyframes c { from { color: rgb(0, 100, 200); opacity: .2 } to { color: rgb(200, 0, 100); opacity: .8 } }
+         #m::marker { animation: c 2s -1s paused linear }
+         #b::before { content: ''; display: inline-block; width: 4px; height: 4px; animation: c 2s -1s paused linear }
+         </style><ul><li id=m>x</li></ul><div id=b></div><script>
+         const cs = (id, p) => getComputedStyle(document.getElementById(id), p);
+         console.log([cs('m', '::marker').color, cs('m', '::marker').opacity, cs('b', '::before').color, cs('b', '::before').opacity].join('|'));
+         </script>",
+    );
+    assert_eq!(logs(&mut p), vec!["rgb(100, 50, 150)|1|rgb(100, 50, 150)|0.5"]);
+}
+
+#[test]
+fn css_transitions_run_on_pseudo_elements() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>
+         #t::before { content: ''; display: inline-block; width: 4px; height: 4px; color: rgb(0, 0, 0); transition: color 60s -30s linear }
+         #t.go::before { color: rgb(100, 200, 50) }
+         </style><div id=t></div>",
+    );
+    let js = "const t = document.getElementById('t'); getComputedStyle(t, '::before').color; t.classList.add('go'); getComputedStyle(t, '::before').color";
+    assert_eq!(e.eval_in_page(&mut p, js).trim_matches('\''), "rgb(50, 100, 25)");
+}

@@ -676,3 +676,23 @@ fn reversed_flex_scroll_and_view_timelines_progress_from_the_scroll_origin() {
         assert_eq!(got.trim_matches(|c| c == '\'' || c == '"'), "0,0|50,50|100,100", "{style}");
     }
 }
+
+#[test]
+fn script_animations_apply_to_pseudo_elements() {
+    // Element.animate({ pseudoElement }) animates the pseudo-element; only the
+    // properties that apply to ::marker take effect.
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>#b::before { content: ''; display: inline-block; width: 4px; height: 4px }</style>
+         <ul><li id=m>x</li></ul><div id=b></div><script>
+         const m = document.getElementById('m'), b = document.getElementById('b');
+         const cm = getComputedStyle(m, '::marker'), cb = getComputedStyle(b, '::before');
+         const o = (pseudo) => ({ pseudoElement: pseudo, duration: 2, delay: -1 });
+         m.animate([{ color: 'rgb(0, 100, 200)', opacity: .2 }, { color: 'rgb(200, 0, 100)', opacity: .8 }], o('::marker'));
+         b.animate([{ opacity: .2 }, { opacity: .8 }], o('::before'));
+         console.log([cm.color, cm.opacity, cb.opacity, getComputedStyle(m).color].join('|'));
+         </script>",
+    );
+    assert_eq!(logs(&mut p), vec!["rgb(100, 50, 150)|1|0.5|rgb(0, 0, 0)"]);
+}
