@@ -199,17 +199,9 @@ impl Running {
                 (Some(o), None, _) => o,
                 (None, None, _) => ((0.0, 0.0), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
             };
-            // Author rules for the group's box and transform win over the
-            // user-agent ones, unless the animation controls them.
-            let overridden = progress.is_none() && g.geometry.is_some_and(|((w, h), m)| {
-                let gs = &s.group;
-                let ours = rabbithole_style::vt_group_transform(w, h, m);
-                let theirs = rabbithole_style::transform_matrix(&gs.transform_ops(), w, h, gs.font_size);
-                let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
-                !(matches!(gs.width, rabbithole_style::Length::Px(x) if near(x, w))
-                    && matches!(gs.height, rabbithole_style::Length::Px(y) if near(y, h))
-                    && ours.iter().zip(theirs.iter()).all(|(a, b)| near(*a, *b)))
-            });
+            // Author rules for the group's box, placement or transform win
+            // over the user-agent ones, unless the animation controls them.
+            let overridden = progress.is_none() && s.group.vt_author_box;
             let fade = |style: &Option<Rc<rabbithole_style::ComputedStyle>>, name: &str, rising: bool| {
                 let a = style.as_ref().and_then(|st| st.animations.first()).filter(|a| a.name == name);
                 // The UA keyframes give only one end (`from` 0 / `to` 0): the

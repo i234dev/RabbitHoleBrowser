@@ -7587,6 +7587,12 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
 /// (a view transition part: the rules of several selectors apply), plus
 /// `extra` user-agent declarations generated for the pseudo-element.
 pub(crate) fn pseudo_style_by(doc: &Document, node: NodeId, parent: &ComputedStyle, vars: &Rc<Vars>, root_font_size: f32, cx: &MatchCtx<'_, '_, '_>, accept: &dyn Fn(Option<PseudoElement>) -> bool, extra: &[Declaration], with_font: bool) -> Option<(ComputedStyle, Vec<String>)> {
+    pseudo_style_authored(doc, node, parent, vars, root_font_size, cx, accept, extra, with_font).map(|(s, n, _)| (s, n))
+}
+
+/// [`pseudo_style_by`], also returning the properties whose winning
+/// declaration comes from an author rule (not the user-agent ones or `extra`).
+pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &ComputedStyle, vars: &Rc<Vars>, root_font_size: f32, cx: &MatchCtx<'_, '_, '_>, accept: &dyn Fn(Option<PseudoElement>) -> bool, extra: &[Declaration], with_font: bool) -> Option<(ComputedStyle, Vec<String>, Vec<String>)> {
     let index = cx.scopes.for_scope(doc.containing_shadow_root(node));
     let mut candidates = Vec::new();
     index.candidates(doc, node, &mut candidates);
@@ -7630,11 +7636,14 @@ pub(crate) fn pseudo_style_by(doc: &Document, node: NodeId, parent: &ComputedSty
     // The properties the highlight sets: the winning declaration of each,
     // unless it is invalid or rolls back (`unset`, `revert`).
     let mut winners: HashMap<String, &Declaration> = HashMap::new();
+    let mut authored: HashMap<String, bool> = HashMap::new();
     for m in &local {
         if !m.decl.name.starts_with("--") && supports_declaration(&m.decl.name, &m.decl.value) != Some(false) {
             winners.insert(m.decl.name.to_ascii_lowercase(), m.decl);
+            authored.insert(m.decl.name.to_ascii_lowercase(), matches!(m.rank, Rank::AuthorNormal | Rank::AuthorImportant));
         }
     }
+    let authored: Vec<String> = authored.into_iter().filter(|(_, a)| *a).map(|(n, _)| n).collect();
     let is_ident = |d: &Declaration, words: &[&str]| matches!(&d.value[..], [Token::Ident(w)] if words.iter().any(|x| w.eq_ignore_ascii_case(x)));
     let names = winners
         .into_iter()
@@ -7644,7 +7653,7 @@ pub(crate) fn pseudo_style_by(doc: &Document, node: NodeId, parent: &ComputedSty
         .filter(|(n, d)| !(n == "color" && is_ident(d, &["currentcolor", "inherit"])))
         .map(|(n, d)| if (n == "background-color" || n == "background") && is_ident(d, &["currentcolor"]) { "background-color:currentcolor".to_string() } else { n })
         .collect();
-    Some((apply_declarations(doc, node, &local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, None), names))
+    Some((apply_declarations(doc, node, &local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, None), names, authored))
 }
 
 /// Whether any rule of the index styles the pseudo-element `which`.

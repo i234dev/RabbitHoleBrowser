@@ -353,3 +353,28 @@ fn an_image_pair_member_honours_object_view_box() {
     // Only the red left half is shown, stretched over the whole box.
     assert_eq!(px(190, 30), 0xff0000);
 }
+
+#[test]
+fn an_author_inset_on_a_group_is_honoured_even_when_the_size_matches() {
+    // The element is 100x100 at the origin (identity transform), the same
+    // size the author gives the group: the author's `left` still places it.
+    let (e, mut page) = load("<!doctype html><style>
+        body { margin: 0; background: white }
+        #a { position: absolute; left: 0; top: 0; width: 100px; height: 100px; background: rgb(255, 0, 0); view-transition-name: a }
+        html::view-transition-group(a) { animation: unset; transform: unset; position: absolute; left: 100px; top: 10px; width: 100px; height: 100px }
+        html::view-transition-group(root) { animation-duration: 300s; opacity: 0; }
+        html::view-transition-new(a) { animation: unset; opacity: 0 }
+        html::view-transition-old(a) { animation: unset; opacity: 1 }
+        html::view-transition { background: rgb(255, 192, 203) }
+    </style><div id=a></div>");
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition(() => {});
+        t.ready.then(() => { window.result = 'ready'; });
+    "#);
+    assert_eq!(r, "ready");
+    let _ = e.tick(&mut page);
+    let canvas = paint(&e, &mut page);
+    let px = |x: usize, y: usize| canvas.data[y * 300 + x] & 0xffffff;
+    assert_eq!(px(150, 50), 0xff0000, "at the author's left/top");
+    assert_eq!(px(50, 50), 0xffc0cb, "not at the element's own place");
+}

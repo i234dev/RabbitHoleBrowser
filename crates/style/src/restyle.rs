@@ -2659,8 +2659,9 @@ impl StyleEngine {
                 }
                 _ => false,
             };
-            match crate::cascade::pseudo_style_by(doc, root, parent, &vars, tree.root_font_size, &cx, &accept, extra, true) {
-                Some((mut st, _)) => {
+            match crate::cascade::pseudo_style_authored(doc, root, parent, &vars, tree.root_font_size, &cx, &accept, extra, true) {
+                Some((mut st, _, authored)) => {
+                    st.vt_author_box = authored.iter().any(|n| matches!(n.as_str(), "width" | "height" | "transform" | "translate" | "rotate" | "scale" | "transform-origin" | "top" | "left" | "right" | "bottom" | "inset" | "inset-block" | "inset-inline" | "inset-block-start" | "inset-block-end" | "inset-inline-start" | "inset-inline-end" | "position" | "margin" | "margin-top" | "margin-left" | "margin-right" | "margin-bottom" | "box-sizing" | "padding" | "border-width" | "writing-mode" | "direction"));
                     // Font metrics and the text color follow the originating element.
                     st.font_size = origin.font_size;
                     st.line_height = origin.line_height;
