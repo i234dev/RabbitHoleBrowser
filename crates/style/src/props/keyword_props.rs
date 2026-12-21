@@ -326,6 +326,8 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
                 num_css(v)
             }
             [n, m] => {
+                // (`<number> && [ drop | raise ]` takes its parts in either order.)
+                let (n, m) = if values::ident(n).is_some() { (m, n) } else { (n, m) };
                 let v = number(n)?;
                 if v < 1.0 { return None; }
                 match values::ident(m).as_deref() {

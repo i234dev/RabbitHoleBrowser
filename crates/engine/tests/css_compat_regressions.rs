@@ -3172,3 +3172,12 @@ fn baseline_shift_validates_values_set_through_cssom() {
         out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "|||||0px|calc(2em + 3ex)|20%|center|false|true");
 }
+
+#[test]
+fn initial_letter_accepts_drop_and_raise_before_or_after_the_size() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); const out = []; \
+        for (const v of ['drop 1.23', 'raise 1.23', '1.23 drop', 'drop', 'drop 1 2', '1 drop 3', '1 foobar 3', '0.5 drop']) { t.style.initialLetter = ''; t.style.initialLetter = v; out.push(t.style.initialLetter); } \
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "1.23 drop|1.23 raise|1.23 drop|||||");
+}
