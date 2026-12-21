@@ -1258,3 +1258,14 @@ fn calc_size_max_height_limits_a_definite_height_by_the_content_height() {
     let t = fx.layout();
     assert!(close(fx.rect(&t, "a").h, 14.0), "{}", t.dump());
 }
+
+#[test]
+fn calc_size_auto_minimum_of_an_aspect_ratio_box_is_its_content_minimum() {
+    // The ratio gives 50px, the automatic minimum is the 150px contents: 150 - 50 = 100px.
+    let fx = Fx::new(
+        "<!DOCTYPE html><div id=a style='aspect-ratio: 1/2; height: 100px; min-width: calc-size(auto, size - 50px)'><div style='width:150px'></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "a").w, 100.0), "{}", t.dump());
+}

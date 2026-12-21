@@ -2165,7 +2165,19 @@ impl<'a> Layouter<'a> {
     fn compute_width_with_limits(&mut self, b: &mut LayoutBox, cbw: f32, cb_h: Option<f32>, pb_h: f32, ml: Option<f32>, mr: Option<f32>, mode: WidthMode) -> (f32, f32, f32) {
         // The limits need the contents' sizes, not the box's own preferred
         // width (a fixed `width` would answer for itself).
-        let sizes = if (matches!(b.style.width, Length::Px(_) | Length::Percent(_) | Length::Calc(..)) || rabbithole_style::is_calc_size(b.style.width) || rabbithole_style::is_calc_size(b.style.min_width) || rabbithole_style::is_calc_size(b.style.max_width)) && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+        // (A calc-size() width or limit works on the contents' sizes, which
+        // the measurement must not already apply.)
+        let calc_limits = rabbithole_style::is_calc_size(b.style.width) || rabbithole_style::is_calc_size(b.style.min_width) || rabbithole_style::is_calc_size(b.style.max_width);
+        let original = calc_limits.then(|| {
+            let original = (b.style.clone(), b.intrinsic_cache.take());
+            let mut style = (*b.style).clone();
+            if rabbithole_style::is_calc_size(style.width) { style.width = Length::Auto; }
+            if rabbithole_style::is_calc_size(style.min_width) { style.min_width = Length::Px(0.0); }
+            if rabbithole_style::is_calc_size(style.max_width) { style.max_width = Length::Auto; }
+            b.style = std::rc::Rc::new(style);
+            original
+        });
+        let sizes = if matches!(b.style.width, Length::Px(_) | Length::Percent(_) | Length::Calc(..)) && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
             let saved = std::mem::replace(&mut self.intrinsic_cb_h, cb_h);
             let r = self.intrinsic_contents(b, cb_h);
             self.intrinsic_cb_h = saved;
@@ -2173,6 +2185,10 @@ impl<'a> Layouter<'a> {
         } else {
             self.intrinsic_for_width(b, cbw, cb_h)
         };
+        if let Some((style, cache)) = original {
+            b.style = style;
+            b.intrinsic_cache = cache;
+        }
         let saved = self.width_intrinsic.replace(sizes);
         let r = self.compute_width_inner(b, cbw, cb_h, pb_h, ml, mr, mode);
         self.width_intrinsic = saved;
@@ -2480,7 +2496,8 @@ impl<'a> Layouter<'a> {
                         Some("min-content") => mn,
                         Some("max-content") => mx,
                         Some("fit-content") => mx.min(avail.max(mn)),
-                        Some("auto") if is_min => 0.0,
+                        // (An aspect-ratio box's automatic minimum is its min-content size.)
+                        Some("auto") if is_min => if style.aspect_ratio().is_some() { mn } else { 0.0 },
                         // (`max-width` has no `auto` to take the size of.)
                         Some("auto") => return Some(f32::INFINITY),
                         _ => avail,
