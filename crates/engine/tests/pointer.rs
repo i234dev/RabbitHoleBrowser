@@ -888,3 +888,28 @@ fn inner_scroll_under_a_resting_pointer_updates_hover_then_idles() {
     }
     assert_eq!(page.pointer.frame_refreshes, settled, "idle ticks must not hit-test");
 }
+
+#[test]
+fn pressed_element_and_ancestor_match_active_inside_pointerdown_and_mousedown_listeners() {
+    for button in [0u8, 1, 2] {
+        let mut engine = engine(true);
+        let mut page = load(&mut engine, r#"
+            <div id=outer><div id=target style="width:100px;height:80px">Press</div></div>
+            <script>
+            const log = [];
+            const target = document.getElementById('target');
+            for (const type of ['pointerdown', 'mousedown']) {
+                target.addEventListener(type, event => {
+                    log.push(type + ':' + target.matches(':active') + ':' + document.getElementById('outer').matches(':active'));
+                    event.preventDefault();
+                });
+            }
+            </script>"#);
+        engine.pointer_down(&mut page, 10.0, 10.0, button, Modifiers::default());
+        let out = eval(&engine, &mut page, "log.join(' ')");
+        assert!(out.starts_with("pointerdown:true:true"), "button {button}: {out}");
+        assert_eq!(eval(&engine, &mut page, "String(target.matches(':active'))"), "true", "held, button {button}");
+        engine.pointer_up(&mut page, 10.0, 10.0, button, Modifiers::default());
+        assert_eq!(eval(&engine, &mut page, "String(target.matches(':active'))"), "false", "released, button {button}");
+    }
+}

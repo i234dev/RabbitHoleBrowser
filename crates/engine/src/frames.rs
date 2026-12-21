@@ -3045,10 +3045,29 @@ impl Engine {
         if ordinary_key_press {
             page.pointer.pointer_modality = false;
         }
-        if let Some(outcome) = self.frame_key_event(page, key, code, pressed, m) {
-            return outcome;
+        // Using the keyboard makes the focused element :focus-visible at
+        // once, also when the focus came from the pointer or a script
+        // (Selectors 4 "the :focus-visible pseudo-class"). A modifier alone
+        // does not count.
+        let mut restyled = false;
+        if ordinary_key_press && !matches!(key, "Shift" | "Control" | "Alt" | "Meta" | "AltGraph" | "CapsLock" | "Fn" | "OS") {
+            if let Some(focused) = page.state.focused {
+                let visible = page.focus_should_be_visible(focused);
+                if page.state.focus_visible != visible {
+                    page.state.focus_visible = visible;
+                    if page.has_dynamic_rules {
+                        self.restyle(page);
+                        restyled = true;
+                    }
+                }
+            }
         }
-        key_into_page(self, page, key, code, pressed, m, None)
+        let mut outcome = match self.frame_key_event(page, key, code, pressed, m) {
+            Some(outcome) => outcome,
+            None => key_into_page(self, page, key, code, pressed, m, None),
+        };
+        outcome.relayout |= restyled;
+        outcome
     }
 }
 

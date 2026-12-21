@@ -1242,12 +1242,17 @@ impl Engine {
         page.pointer.pressed = true;
         page.pointer.buttons |= buttons_mask(button);
         set_pressed_buttons(page.pointer.buttons);
+        // The element is :active (with its ancestors) from the press on,
+        // also inside the pointerdown and mousedown listeners (HTML "the
+        // :active pseudo-class"; every button activates it).
+        page.state.active = Some(target);
         if !page.pointer.touch_compat && self.dispatch_into(page, &mut out, target, "pointerdown", mouse(x, y, button, m, true, true)) {
             page.pointer.suppress_mouse = true;
             prevented = true;
         }
         if !document.is_for(&page.doc) {
             page.pointer.down = None;
+            page.state.active = None;
             return PointerDown { prevented: true, outcome: out, ..PointerDown::default() };
         }
         // A pointerdown listener removed the target: the press continues on
@@ -1270,6 +1275,10 @@ impl Engine {
         }
         page.pointer.down = Some((target, button));
         page.pointer.details_summary_press = summary;
+        if button != BUTTON_PRIMARY && page.has_dynamic_rules {
+            self.restyle(page);
+            out.relayout = true;
+        }
         if button == BUTTON_SECONDARY {
             // Cancelled pointerdown suppresses compatibility mouse events,
             // but contextmenu is a PointerEvent with a separate default.

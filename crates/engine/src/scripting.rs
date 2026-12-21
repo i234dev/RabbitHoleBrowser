@@ -3080,6 +3080,23 @@ impl Engine {
         if event_type == "scroll" {
             page.script.consume_element_scroll(target);
         }
+        // The engine dispatches `input` for the user's edits and `change`
+        // for the user's selections only: they give a control its user
+        // validity (`:user-valid`, `:user-invalid`), a text edit once the
+        // control loses focus.
+        if matches!(event_type, "input" | "change" | "blur") && page.doc.is_connected(target) {
+            let validity = rabbithole_css::selector::USER_VALIDITY_ATTR;
+            let control = matches!(page.doc.tag(target), Some("input" | "textarea" | "select"));
+            match event_type {
+                "input" if control => page.doc.set_attr(target, rabbithole_css::selector::USER_EDITED_ATTR, Some("")),
+                "change" if control => page.doc.set_attr(target, validity, Some("")),
+                "blur" if page.doc.attr(target, rabbithole_css::selector::USER_EDITED_ATTR).is_some() => {
+                    page.doc.set_attr(target, rabbithole_css::selector::USER_EDITED_ATTR, None);
+                    page.doc.set_attr(target, validity, Some(""));
+                }
+                _ => {}
+            }
+        }
         self.dispatch_dom_event(page, target, event_type, init)
     }
 

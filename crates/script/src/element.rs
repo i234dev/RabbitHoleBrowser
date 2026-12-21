@@ -2364,6 +2364,15 @@ impl crate::focus::FocusContext for Realm {
 
     fn dispatch_focus_event(&mut self, node: NodeId, related: Option<NodeId>, event_type: &str) {
         let target = TargetKey::Node(NodeRef::main(node));
+        if event_type == "blur" {
+            // Leaving a control the user edited gives it user validity.
+            with_doc(0, |doc| {
+                if doc.attr(node, rabbithole_css::selector::USER_EDITED_ATTR).is_some() {
+                    doc.set_attr(node, rabbithole_css::selector::USER_EDITED_ATTR, None);
+                    doc.set_attr(node, rabbithole_css::selector::USER_VALIDITY_ATTR, Some(""));
+                }
+            });
+        }
         crate::events::dispatch(self, target, event_type, crate::EventInit::focus(event_type, related), true);
     }
 
@@ -2854,6 +2863,18 @@ fn input_value_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
 pub(crate) fn mark_focusable(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     if let Some(n) = node_of(realm, &arg(args, 0)) {
         state().borrow_mut().implicitly_focusable.insert(n);
+    }
+    Ok(Value::Undefined)
+}
+
+/// `setCustomStates(element, states)`: the custom states of a custom element
+/// (`ElementInternals.states`), joined by U+001F, for `:state()`.
+pub(crate) fn set_custom_states(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Undefined) };
+    let states = arg_str(realm, args, 1)?;
+    with_doc(n.doc, |doc| doc.set_attr(n.node, rabbithole_css::selector::STATES_ATTR, (!states.is_empty()).then_some(states.as_str())));
+    if n.doc == 0 {
+        mark_dirty();
     }
     Ok(Value::Undefined)
 }
@@ -3608,6 +3629,14 @@ pub(crate) fn form_reset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResul
         return Ok(Value::Undefined);
     }
     let controls: Vec<NodeId> = with_doc(n.doc, |doc| doc.form_controls(n.node).filter(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea"))).collect());
+    // Resetting clears the user validity (HTML "reset algorithm").
+    with_doc(n.doc, |doc| {
+        for &c in &controls {
+            if doc.attr(c, rabbithole_css::selector::USER_VALIDITY_ATTR).is_some() {
+                doc.set_attr(c, rabbithole_css::selector::USER_VALIDITY_ATTR, None);
+            }
+        }
+    });
     for c in controls {
         let cr = NodeRef { doc: n.doc, node: c };
         let tag = tag_of(cr).unwrap_or_default();
