@@ -282,3 +282,25 @@ fn groups_follow_the_paint_order_not_the_tree_order() {
     let canvas = paint(&e, &mut page);
     assert_eq!(canvas.data[40 * 300 + 30] & 0xffffff, 0xff0000);
 }
+
+#[test]
+fn a_fixed_element_past_the_end_of_the_page_is_captured() {
+    // The element lies far right of the page's extent (a fixed box does
+    // not extend it); its group shows it at the top left all the same.
+    let (e, mut page) = load("<!doctype html><style>
+        body { margin: 0; background: white }
+        #a { position: fixed; left: 5000px; top: 0; width: 100px; height: 50px; background: rgb(255, 0, 0); view-transition-name: a }
+        html::view-transition-group(a) { animation: unset; transform: unset; position: fixed; left: 0; top: 0 }
+        html::view-transition-group(root) { animation-duration: 300s; opacity: 0; }
+        html::view-transition-old(a) { animation: unset; opacity: 0 }
+        html::view-transition-new(a) { animation: unset; opacity: 1 }
+    </style><div id=a></div>");
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition(() => {});
+        t.ready.then(() => { window.result = 'ready'; });
+    "#);
+    assert_eq!(r, "ready");
+    let _ = e.tick(&mut page);
+    let canvas = paint(&e, &mut page);
+    assert_eq!(canvas.data[25 * 300 + 50] & 0xffffff, 0xff0000);
+}

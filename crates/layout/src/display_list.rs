@@ -912,7 +912,16 @@ pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<
     let sel = crate::selection::highlight_paint(&tree.root, ctx.doc, ctx.styles, highlights);
     list.selection = ctx.doc.selection().filter(|s| !s.is_collapsed());
     list.highlights_key = ctx.doc.custom_highlights_key();
-    let bounds = Rect::new(0.0, 0.0, tree.width, tree.height);
+    let mut bounds = Rect::new(0.0, 0.0, tree.width, tree.height);
+    // A captured element may lie outside the page (a fixed one past its
+    // end): culling must not drop it.
+    if let Some((_, VtMode::Capture(n))) = vt {
+        if let Some((_, r)) = tree.box_in_document(ctx.doc, n) {
+            let (x0, y0) = (bounds.x.min(r.x), bounds.y.min(r.y));
+            let (x1, y1) = (bounds.right().max(r.right()), bounds.bottom().max(r.bottom()));
+            bounds = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        }
+    }
     // Canvas background: the root's background propagates to the viewport,
     // falling back to the body's.
     let root = &tree.root;
