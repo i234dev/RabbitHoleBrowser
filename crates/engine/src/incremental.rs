@@ -1076,7 +1076,7 @@ impl Engine {
             let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
             let html = page.doc.html_element();
             let root_style = html.and_then(|h| page.styles.get(h).cloned());
-            let found = collect_containers(&page.layout.root, html, root_style.as_deref(), &page.state.containers, motion);
+            let found = collect_containers(&page.layout.root, html, root_style.as_deref(), &page.state.containers, motion, &page.layout.applied_fallbacks);
             if *page.state.containers == found {
                 break;
             }
@@ -1584,8 +1584,9 @@ fn collect_containers(
     root_style: Option<&rabbithole_style::ComputedStyle>,
     previous: &HashMap<NodeId, rabbithole_css::container::ContainerInfo>,
     motion: Option<(NodeId, (f32, f32))>,
+    applied_fallbacks: &HashMap<NodeId, String>,
 ) -> HashMap<NodeId, rabbithole_css::container::ContainerInfo> {
-    use rabbithole_css::container::{ContainerInfo, ScrollInfo};
+    use rabbithole_css::container::{AnchoredInfo, ContainerInfo, ScrollInfo};
     let mut out = HashMap::new();
     let mut stack = vec![root];
     // `ch`, `ex` and `ic` come in em: container queries want px.
@@ -1608,7 +1609,7 @@ fn collect_containers(
                 | rabbithole_style::Display::TableRowGroup | rabbithole_style::Display::TableHeaderGroup | rabbithole_style::Display::TableFooterGroup
                 | rabbithole_style::Display::TableColumn | rabbithole_style::Display::TableColumnGroup
         );
-        if (s.container_inline && !table_like) || s.container_scroll_state {
+        if (s.container_inline && !table_like) || s.container_scroll_state || s.container_anchored {
             if let Some(n) = b.node {
                 // Vertical subtrees are laid out transposed (logical
                 // width = inline size).
@@ -1689,6 +1690,7 @@ fn collect_containers(
                     root_cap: root_units.3,
                     root_lh: root_units.4,
                     scroll_state,
+                    anchored: s.container_anchored.then(|| AnchoredInfo { fallback: applied_fallbacks.get(&n).cloned() }),
                 });
             }
         }

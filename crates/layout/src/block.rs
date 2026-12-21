@@ -820,6 +820,7 @@ impl<'a> Layouter<'a> {
             }
             if !crate::anchor::advance_fallbacks(self.ctx,&tree,&mut pending,&mut choices,&available,&mut best) {
                 crate::anchor::hide_targets(self.ctx,&mut tree,&physical);
+                tree.applied_fallbacks = crate::anchor::applied_fallbacks(self.ctx,&choices);
                 return tree;
             }
             areas = crate::anchor::placements(self.ctx,&tree,&choices);
@@ -870,6 +871,7 @@ impl<'a> Layouter<'a> {
             viewport: (vp_w, vp_h),
             uses_counters,
             resolved_anchor_styles: Default::default(),
+            applied_fallbacks: Default::default(),
             viewport_anchored: false,
             clamped_scroll: self.clamped_scroll,
             fragmented: Default::default(),

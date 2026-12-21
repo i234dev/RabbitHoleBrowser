@@ -42,6 +42,16 @@ pub struct ContainerInfo {
     pub root_lh: f32,
     /// The scroll state of a `container-type: scroll-state` container.
     pub scroll_state: Option<ScrollInfo>,
+    /// The state of a `container-type: anchored` container.
+    pub anchored: Option<AnchoredInfo>,
+}
+
+/// What `anchored()` queries ask about an anchor-positioned container.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AnchoredInfo {
+    /// The canonical text of the `position-try-fallbacks` option in use
+    /// (`None`: the base position).
+    pub fallback: Option<String>,
 }
 
 /// What `scroll-state()` queries ask about a scroll container. Sides are
@@ -99,6 +109,7 @@ struct Axes {
     b: bool,
     style: bool,
     scroll: bool,
+    anchored: bool,
 }
 
 impl Axes {
@@ -171,6 +182,9 @@ pub enum Condition {
     Group(Box<Condition>),
     /// `(stuck: top)`, `(scrollable)`... inside `scroll-state()`.
     Scroll(ScrollFeature, Option<String>),
+    /// `(fallback)` / `(fallback: <value>)` inside `anchored()`: the
+    /// canonical value text.
+    Anchored(Option<String>),
     /// `style(...)` / `scroll-state(...)` around a condition.
     Wrapped(&'static str, Box<Condition>),
     /// Unknown syntax (`general-enclosed`) and style queries on standard
@@ -290,6 +304,8 @@ enum Mode {
     Style,
     /// Inside `scroll-state()`.
     Scroll,
+    /// Inside `anchored()`.
+    Anchored,
 }
 
 struct Parser<'a, 'b> {
@@ -392,23 +408,31 @@ impl<'a> Parser<'a, '_> {
                             Some(self.bad(text))
                         }
                     },
+                    Mode::Anchored => match anchored_feature(&inner) {
+                        Some(c) => Some(Condition::Group(Box::new(c))),
+                        None => {
+                            let text = format!("({})", ser(&inner));
+                            Some(self.bad(text))
+                        }
+                    },
                     Mode::Size => match feature(&inner) {
                         Some(c) => Some(c),
                         None => Some(Condition::Unknown(format!("({})", ser(&inner)))),
                     },
                 }
             }
-            Token::Function(f) if self.mode == Mode::Size && (f.eq_ignore_ascii_case("style") || f.eq_ignore_ascii_case("scroll-state")) => {
+            Token::Function(f) if self.mode == Mode::Size && (f.eq_ignore_ascii_case("style") || f.eq_ignore_ascii_case("scroll-state") || f.eq_ignore_ascii_case("anchored")) => {
                 // `style(<style-query>)` / `scroll-state(<query>)`: one
                 // feature or a condition.
                 let style = f.eq_ignore_ascii_case("style");
                 let fname = f.clone();
                 self.pos += 1;
                 let inner = self.group()?;
-                let (mode, wrap) = if style { (Mode::Style, "style") } else { (Mode::Scroll, "scroll-state") };
+                let anchored = f.eq_ignore_ascii_case("anchored");
+                let (mode, wrap) = if style { (Mode::Style, "style") } else if anchored { (Mode::Anchored, "anchored") } else { (Mode::Scroll, "scroll-state") };
                 let unknown = |inner: &[&Token]| Condition::Unknown(format!("{}({})", fname, ser(inner)));
                 if !matches!(inner.first(), Some(Token::OpenParen)) && !matches!(inner.first(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("not")) {
-                    let leaf = if style { style_feature(&inner) } else { scroll_feature(&inner) };
+                    let leaf = if style { style_feature(&inner) } else if anchored { anchored_feature(&inner) } else { scroll_feature(&inner) };
                     return Some(match leaf {
                         Some(c) => Condition::Wrapped(wrap, Box::new(c)),
                         None => unknown(&inner),
@@ -858,6 +882,37 @@ fn scroll_feature(inner: &[&Token]) -> Option<Condition> {
     }
 }
 
+/// A fallback value of `anchored(fallback: ...)`: `none`, a `@position-try`
+/// name with try tactics, or a `position-area`. Returns its canonical text.
+fn anchored_fallback_value(rest: &[&Token]) -> Option<String> {
+    if rest.is_empty() { return None; }
+    let words: Vec<String> = rest.iter().map(|t| match t { Token::Ident(w) => Some(if w.starts_with("--") { w.clone() } else { w.to_ascii_lowercase() }), _ => None }).collect::<Option<_>>()?;
+    if words.len() == 1 && words[0] == "none" { return Some("none".into()); }
+    let tactic = |w: &str| matches!(w, "flip-block" | "flip-inline" | "flip-start" | "flip-x" | "flip-y");
+    let dashed = words.iter().filter(|w| w.starts_with("--")).count();
+    if words.iter().all(|w| w.starts_with("--") || tactic(w)) {
+        let unique = words.iter().enumerate().all(|(i, w)| !words[..i].contains(w));
+        let name_at_edge = dashed == 0 || words.first().is_some_and(|w| w.starts_with("--")) || words.last().is_some_and(|w| w.starts_with("--"));
+        return (dashed <= 1 && unique && name_at_edge).then(|| words.join(" "));
+    }
+    let area_word = |w: &str| {
+        let w = w.strip_prefix("span-").unwrap_or(w);
+        let w = w.strip_prefix("self-").unwrap_or(w);
+        matches!(w, "left" | "right" | "top" | "bottom" | "center" | "start" | "end" | "all" | "x-start" | "x-end" | "y-start" | "y-end"
+            | "block-start" | "block-end" | "inline-start" | "inline-end")
+    };
+    (words.len() <= 2 && words.iter().all(|w| area_word(w))).then(|| words.join(" "))
+}
+
+/// An `anchored()` feature: `fallback` with an optional value.
+fn anchored_feature(inner: &[&Token]) -> Option<Condition> {
+    match inner {
+        [Token::Ident(n)] if n.eq_ignore_ascii_case("fallback") => Some(Condition::Anchored(None)),
+        [Token::Ident(n), Token::Colon, rest @ ..] if n.eq_ignore_ascii_case("fallback") => anchored_fallback_value(rest).map(|v| Condition::Anchored(Some(v))),
+        _ => None,
+    }
+}
+
 /// `(name)`, `(name: value)` or the range forms.
 fn feature(inner: &[&Token]) -> Option<Condition> {
     let name_text = |n: &str| n.to_ascii_lowercase();
@@ -958,6 +1013,13 @@ impl Condition {
                 };
                 if nested { format!("({t})") } else { t }
             }
+            Condition::Anchored(v) => {
+                let t = match v {
+                    None => "fallback".to_string(),
+                    Some(v) => format!("fallback: {v}"),
+                };
+                if nested { format!("({t})") } else { t }
+            }
             Condition::Wrapped(name, c) => format!("{name}({})", c.text(false)),
         }
     }
@@ -979,7 +1041,7 @@ impl Condition {
                 let b = c.uses();
                 (a.0 || b.0, a.1 || b.1)
             }),
-            Condition::Size(..) | Condition::Scroll(..) => (true, false),
+            Condition::Size(..) | Condition::Scroll(..) | Condition::Anchored(..) => (true, false),
             Condition::Style(..) | Condition::StyleRange(..) => (false, true),
             Condition::Unknown(_) => (false, false),
         }
@@ -1002,6 +1064,7 @@ impl Condition {
             },
             Condition::Style(..) | Condition::StyleRange(..) => a.style = true,
             Condition::Scroll(..) => a.scroll = true,
+            Condition::Anchored(..) => a.anchored = true,
             Condition::Unknown(_) => {}
         }
     }
@@ -1093,6 +1156,14 @@ impl Condition {
                     None => {}
                 }
                 Some(src.same_value(&w, &h))
+            }
+            Condition::Anchored(want) => {
+                let applied = ev.size?.anchored.as_ref()?.fallback.as_deref();
+                Some(match want.as_deref() {
+                    None => applied.is_some(),
+                    Some("none") => applied.is_none(),
+                    Some(v) => applied == Some(v),
+                })
             }
             Condition::Scroll(kind, want) => {
                 let c = ev.size?;
@@ -1327,7 +1398,7 @@ fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state
             return false;
         }
         c.axes(&mut axes);
-        if !axes.size() && !axes.style && !axes.scroll {
+        if !axes.size() && !axes.style && !axes.scroll && !axes.anchored {
             return false;
         }
     }
@@ -1337,11 +1408,12 @@ fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state
         // (A container the styles now give no box has a stale measurement.)
         let size = state.containers.get(&n).filter(|_| !style.and_then(|s| s.size_container(n)).is_some_and(|(is_container, no_box)| is_container && no_box));
         let name_ok = |names: &[String]| cl.name.as_ref().is_none_or(|name| names.iter().any(|x| x == name));
-        let candidate = if needs_size || axes.scroll {
+        let candidate = if needs_size || axes.scroll || axes.anchored {
             size.is_some_and(|c| {
                 name_ok(&c.names)
                     && (!needs_size || c.has_axes(&axes))
                     && (!axes.scroll || c.scroll_state.is_some())
+                    && (!axes.anchored || c.anchored.is_some())
             })
         } else {
             // Every element is a style container.
@@ -1492,6 +1564,29 @@ mod tests {
         let vertical = ContainerInfo { vertical: true, ..inline };
         assert!(!vertical.has_axes(&axes("(width > 1px)")));
         assert!(vertical.has_axes(&axes("(height > 1px)")));
+    }
+
+    #[test]
+    fn anchored_queries_parse_serialize_and_match_the_applied_fallback() {
+        assert_eq!(text("anchored(fallback)"), "anchored(fallback)");
+        assert_eq!(text("anchored(  (fallback: flip-INLINE) OR ( FALLBACK : --bar  ) )"), "anchored((fallback: flip-inline) or (fallback: --bar))");
+        assert_eq!(text("anchored(fallback:--foo)"), "anchored(fallback: --foo)");
+        for ok in ["anchored(fallback: none)", "(anchored(fallback: inline-start block-end))", "anchored(not ((fallback: --foo) or (fallback: --bar flip-inline)))",
+            "anchored(fallback: flip-x flip-y flip-start flip-block flip-inline)"] {
+            assert!(!parse(&Tokenizer::tokenize(ok)).unwrap().has_unknown(), "{ok}");
+        }
+        for bad in ["anchored(fallback < none)", "anchored(fallback: 0)", "anchored(fallback:)", "anchored(fallback: x-self-start)", "style(anchored(fallback: --foo))", "anchored(style(fallback: top left))"] {
+            assert!(parse(&Tokenizer::tokenize(bad)).unwrap().has_unknown(), "{bad}");
+        }
+        let mut c = ContainerInfo { anchored: Some(AnchoredInfo::default()), ..Default::default() };
+        assert_eq!(eval("anchored(fallback)", &c), Some(false));
+        assert_eq!(eval("anchored(fallback: none)", &c), Some(true));
+        c.anchored = Some(AnchoredInfo { fallback: Some("--bar flip-block".into()) });
+        assert_eq!(eval("anchored(fallback)", &c), Some(true));
+        assert_eq!(eval("anchored(fallback: --bar flip-block)", &c), Some(true));
+        assert_eq!(eval("anchored(fallback: --bar)", &c), Some(false));
+        assert_eq!(eval("anchored(fallback: none)", &c), Some(false));
+        assert_eq!(eval("anchored(fallback)", &ContainerInfo::default()), None);
     }
 
     #[test]

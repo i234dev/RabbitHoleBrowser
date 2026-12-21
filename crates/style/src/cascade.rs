@@ -4458,6 +4458,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
                 to.container_size = from.container_size;
                 to.container_inline = from.container_inline;
                 to.container_scroll_state = from.container_scroll_state;
+                to.container_anchored = from.container_anchored;
             }
             if prop != "container-type" {
                 to.container_names = from.container_names.clone();

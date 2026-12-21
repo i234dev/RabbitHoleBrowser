@@ -482,6 +482,14 @@ fn try_rule<'a>(ctx: &'a LayoutContext, id: NodeId, name: &str) -> Option<&'a Ve
     }
 }
 
+/// The canonical text of the fallback option each box in `choices` uses.
+pub(crate) fn applied_fallbacks(ctx: &LayoutContext, choices: &HashMap<NodeId,usize>) -> HashMap<NodeId,String> {
+    choices.iter().filter_map(|(&id,&i)| {
+        let option = ctx.styles.get(id)?.position_try_fallbacks.as_deref()?.get(i)?;
+        Some((id,rabbithole_style::props::anchor::TryOption::list_css(std::slice::from_ref(option),true)))
+    }).collect()
+}
+
 pub(crate) fn advance_fallbacks(ctx: &LayoutContext, tree: &LayoutTree, pending: &mut Vec<NodeId>,
                                 choices: &mut HashMap<NodeId, usize>, available: &HashMap<NodeId,f32>,
                                 best: &mut HashMap<NodeId,(Option<usize>,f32)>) -> bool {

@@ -3108,6 +3108,8 @@ pub struct ComputedStyle {
     pub container_inline: bool,
     /// `container-type: scroll-state`: a scroll-state query container.
     pub container_scroll_state: bool,
+    /// `container-type: anchored`: an anchored query container.
+    pub container_anchored: bool,
     /// `container-name`s.
     pub container_names: Option<std::rc::Rc<Vec<String>>>,
     /// `contain-intrinsic-width` / `-height` (px; `None` = `none`): the
@@ -3505,6 +3507,7 @@ impl ComputedStyle {
             container_size: false,
             container_inline: false,
             container_scroll_state: false,
+            container_anchored: false,
             container_names: None,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,

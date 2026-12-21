@@ -841,11 +841,12 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "zoom" => {}
         // Only the size containment of size containers matters to layout.
         "container-type" => {
-            if let Some((size, inline, scroll)) = container_type(comps) {
+            if let Some((size, inline, scroll, anchored)) = container_type_anchored(comps) {
                 style.container_size = size;
                 style.container_inline = inline;
                 style.container_scroll_state = scroll;
-                note_container(inline || scroll);
+                style.container_anchored = anchored;
+                note_container(inline || scroll || anchored);
             }
         }
         "margin-trim" => {
@@ -884,12 +885,13 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 Some(i) => (&comps[..i], Some(&comps[i + 1..])),
                 None => (comps, None),
             };
-            let (Some(names), Some((size, inline, scroll))) = (container_names(names), ty.map_or(Some((false, false, false)), container_type)) else { return true };
+            let (Some(names), Some((size, inline, scroll, anchored))) = (container_names(names), ty.map_or(Some((false, false, false, false)), container_type_anchored)) else { return true };
             style.container_names = names;
             style.container_size = size;
             style.container_inline = inline;
             style.container_scroll_state = scroll;
-            note_container(inline || scroll);
+            style.container_anchored = anchored;
+            note_container(inline || scroll || anchored);
         }
         "caret-color" => match comps {
             [c] if values::is_ident(c, "auto") => {
