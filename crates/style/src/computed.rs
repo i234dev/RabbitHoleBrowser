@@ -750,6 +750,10 @@ pub enum VerticalAlign {
     Super,
     /// Offset in px above the baseline.
     Length(f32),
+    /// The center of the box on the center of the line box. Never a
+    /// computed `vertical-align`: it comes from `baseline-shift: center`
+    /// through [`ComputedStyle::layout_vertical_align`].
+    Center,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1900,11 +1904,43 @@ impl ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// The alignment layout applies to this box: `vertical-align`, with a
+    /// `baseline-shift` (CSS Inline 3 section 4.2) taking the place of a
+    /// `baseline` alignment or adding to a length one.
+    #[inline]
+    pub fn layout_vertical_align(&self) -> VerticalAlign {
+        if self.rare.is_none() {
+            return self.vertical_align;
+        }
+        self.shifted_vertical_align()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shifted_vertical_align(&self) -> VerticalAlign {
+        use crate::props::keyword_props::BaselineShift as B;
+        let Some(shift) = crate::props::keyword_props::baseline_shift(self) else { return self.vertical_align };
+        let raise = match shift {
+            B::Length(v) => v,
+            B::Percent(p) => self.line_height_px() * p / 100.0,
+            B::Sub => return if self.vertical_align == VerticalAlign::Baseline { VerticalAlign::Sub } else { self.vertical_align },
+            B::Super => return if self.vertical_align == VerticalAlign::Baseline { VerticalAlign::Super } else { self.vertical_align },
+            B::Top => return if self.vertical_align == VerticalAlign::Baseline { VerticalAlign::Top } else { self.vertical_align },
+            B::Bottom => return if self.vertical_align == VerticalAlign::Baseline { VerticalAlign::Bottom } else { self.vertical_align },
+            B::Center => return if self.vertical_align == VerticalAlign::Baseline { VerticalAlign::Center } else { self.vertical_align },
+        };
+        match self.vertical_align {
+            VerticalAlign::Baseline => VerticalAlign::Length(raise),
+            VerticalAlign::Length(v) => VerticalAlign::Length(v + raise),
+            other => other,
+        }
+    }
+
     /// Baseline adjustments that move an entire inline subtree by a
     /// fixed amount, before positioning groups aligned to a line edge.
     pub fn inline_baseline_raise(&self) -> f32 {
         if self.display != Display::Inline { return 0.0; }
-        match self.vertical_align {
+        match self.layout_vertical_align() {
             VerticalAlign::Sub => -0.25 * self.font_size,
             VerticalAlign::Super => 0.35 * self.font_size,
             VerticalAlign::Length(v) => v,

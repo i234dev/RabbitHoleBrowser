@@ -253,7 +253,7 @@ fn paint_text(text: &str, item: Option<&InlineItem>) -> Rc<str> {
 
 /// An inline box whose `vertical-align` moves it (and its text) as a whole.
 fn aligns_as_a_whole(s: &ComputedStyle) -> bool {
-    matches!(s.vertical_align, VerticalAlign::Top | VerticalAlign::Bottom | VerticalAlign::TextTop | VerticalAlign::TextBottom | VerticalAlign::Middle)
+    matches!(s.layout_vertical_align(), VerticalAlign::Top | VerticalAlign::Bottom | VerticalAlign::TextTop | VerticalAlign::TextBottom | VerticalAlign::Middle | VerticalAlign::Center)
 }
 
 /// Placement shared by every fragment of an inline, including across
@@ -670,7 +670,7 @@ impl<'a> Layouter<'a> {
                 .collect()
         };
         let pieces = self.build_pieces(&b.items, &b.style, &tcy);
-        b.aligned_inline = b.items.iter().any(|it| matches!(it, InlineItem::Open { style, .. } if style.vertical_align != VerticalAlign::Baseline));
+        b.aligned_inline = b.items.iter().any(|it| matches!(it, InlineItem::Open { style, .. } if style.layout_vertical_align() != VerticalAlign::Baseline));
         b.fallback_text = b.items.iter().any(|it| match it {
             InlineItem::Text { text, style, .. } if style.line_height.is_none() && !style.line_height_tight => {
                 let font = self.font_for(style);
@@ -1807,7 +1807,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if (end != self.cur.x || margin != 0.0) && o.started_here {
             self.cur.boxed = true;
         }
-        if o.started_here && style.vertical_align == VerticalAlign::Baseline && !needs_bg(&style) && (style.line_height != self.cstyle.line_height || style.font_size != self.cstyle.font_size) && !self.cstyle.line_height_tight {
+        if o.started_here && style.layout_vertical_align() == VerticalAlign::Baseline && !needs_bg(&style) && (style.line_height != self.cstyle.line_height || style.font_size != self.cstyle.font_size) && !self.cstyle.line_height_tight {
             self.cur.struts.push(i);
         }
         // An empty inline on a real line has a zero-width box, even
@@ -3384,7 +3384,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let (asc_p, desc_p, c_p) = (self.strut.asc, self.strut.desc, central_shift(&self.strut));
         for grp in &mut groups {
             let (ga, gb) = (grp.3, grp.4);
-            let va = match (self.style(grp.0).vertical_align, line_over_bottom) {
+            let va = match (self.style(grp.0).layout_vertical_align(), line_over_bottom) {
                 (VerticalAlign::Top, true) => VerticalAlign::Bottom,
                 (VerticalAlign::Bottom, true) => VerticalAlign::Top,
                 (VerticalAlign::TextTop, true) => VerticalAlign::TextBottom,
@@ -3394,6 +3394,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             (grp.1, grp.2) = match va {
                 VerticalAlign::Top => (1, 0.0),
                 VerticalAlign::Bottom => (2, 0.0),
+                VerticalAlign::Center => (3, 0.0),
                 VerticalAlign::TextTop => (0, asc_p - c_p - ga),
                 VerticalAlign::TextBottom => (0, gb - desc_p - c_p),
                 VerticalAlign::Middle if central => (0, -(ga - gb) / 2.0),
@@ -3552,6 +3553,8 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let mut extra_h: f32 = 0.0;
         // Whether the tallest `top` / `bottom` aligned box is a `bottom` one.
         let mut extra_bottom = false;
+        // (Or a `center` one: the line grows on both sides.)
+        let mut extra_center = false;
         // (Consecutive fragments of one text item share their metrics:
         // justified lines have one per word.)
         let mut last_text: Option<(usize, FM)> = None;
@@ -3627,7 +3630,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                         .last()
                         .map(|o| self.style(o.item).font_size)
                         .unwrap_or(self.cstyle.font_size);
-                    let mut fm = match child.style.vertical_align {
+                    let mut fm = match child.style.layout_vertical_align() {
                         VerticalAlign::Top => FM {
                             above: 0.0,
                             below: 0.0,
@@ -3644,6 +3647,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                             tm: None,
                             rel: 0.0,
                         },
+                        VerticalAlign::Center => FM { above: 0.0, below: 0.0, mode: 3, shift: 0.0, tm: None, rel: 0.0 },
                         VerticalAlign::Middle => {
                             let above = h / 2.0 + if central { 0.0 } else { 0.25 * fs };
                             FM { above, below: h - above, mode: 0, shift: 0.0, tm: None, rel: 0.0 }
@@ -3698,6 +3702,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 if e > extra_h {
                     extra_h = e;
                     extra_bottom = fm.mode == 2;
+                    extra_center = fm.mode == 3;
                 }
             }
             fms.push(fm);
@@ -3729,7 +3734,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let y = self.cur.y;
         // A `bottom` aligned box taller than the rest of the line extends
         // it upwards: the line's own content stays at the bottom.
-        let baseline = y + a + if extra_bottom && extra_h > a + d { extra_h - (a + d) } else { 0.0 };
+        let baseline = y + a + if extra_bottom && extra_h > a + d { extra_h - (a + d) } else if extra_center && extra_h > a + d { (extra_h - (a + d)) / 2.0 } else { 0.0 };
 
         // Horizontal alignment. Preserved spaces at the end of a `pre-wrap`
         // line, and other space separators (U+3000...) at the end of any
@@ -3859,6 +3864,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     let fm = match fm.mode {
                         1 => FM { shift: baseline - (y + fm.above + fm.rel), ..fm },
                         2 => FM { shift: baseline - (y + h - fm.below + fm.rel), ..fm },
+                        3 => FM { shift: baseline - (y + (h - fm.above - fm.below) / 2.0 + fm.above + fm.rel), ..fm },
                         _ => fm,
                     };
                     let bl = baseline - fm.shift + ry;
@@ -3906,6 +3912,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     let top = match fm.mode {
                         1 => y,
                         2 => y + h - mr.h,
+                        3 => y + (h - mr.h) / 2.0,
                         _ => baseline - fm.above,
                     };
                     let m = child.margin;

@@ -4293,6 +4293,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::VerticalAlign::TextBottom => "text-bottom".into(),
             rabbithole_style::VerticalAlign::Sub => "sub".into(),
             rabbithole_style::VerticalAlign::Super => "super".into(),
+            rabbithole_style::VerticalAlign::Center => "baseline".into(),
             rabbithole_style::VerticalAlign::Length(v) => px(v),
         },
         "filter" => effects::filters(&s.filters),

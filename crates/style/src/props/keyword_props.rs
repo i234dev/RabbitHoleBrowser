@@ -71,6 +71,7 @@ props! {
     37 "view-transition-group", false, "normal";
     38 "page", false, "auto";
     39 "baseline-source", false, "auto";
+    40 "baseline-shift", false, "0px";
 }
 
 /// The property a name stands for (aliases included).
@@ -164,6 +165,73 @@ fn autospace(comps: &[&[Token]]) -> Option<String> {
     (!out.is_empty()).then(|| out.join(" "))
 }
 
+/// `baseline-shift` (CSS Inline 3 section 4.2): `<length-percentage> | sub |
+/// super | top | center | bottom`. A unitless number is invalid (CSS Inline
+/// 3 does not take the SVG 1.1 form).
+fn baseline_shift_text(comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<String> {
+    let [c] = comps else { return None };
+    if let Some(k) = one_of(c, &["sub", "super", "top", "center", "bottom"]) {
+        return Some(k);
+    }
+    if let [Token::Percentage(p)] = c {
+        return Some(format!("{}%", num_css(*p)));
+    }
+    Some(format!("{}px", num_css(px(c)?)))
+}
+
+/// The value of `baseline-shift`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BaselineShift {
+    /// Raise in px.
+    Length(f32),
+    /// Raise in percent of the line-height of the element.
+    Percent(f32),
+    Sub,
+    Super,
+    Top,
+    Center,
+    Bottom,
+}
+
+impl BaselineShift {
+    fn parse(text: &str) -> Option<BaselineShift> {
+        Some(match text {
+            "sub" => BaselineShift::Sub,
+            "super" => BaselineShift::Super,
+            "top" => BaselineShift::Top,
+            "center" => BaselineShift::Center,
+            "bottom" => BaselineShift::Bottom,
+            _ => match text.strip_suffix('%') {
+                Some(p) => BaselineShift::Percent(p.parse().ok()?),
+                None => BaselineShift::Length(text.strip_suffix("px")?.parse().ok()?),
+            },
+        })
+    }
+
+    fn text(self) -> String {
+        match self {
+            BaselineShift::Sub => "sub".into(),
+            BaselineShift::Super => "super".into(),
+            BaselineShift::Top => "top".into(),
+            BaselineShift::Center => "center".into(),
+            BaselineShift::Bottom => "bottom".into(),
+            BaselineShift::Percent(p) => format!("{}%", num_css(p)),
+            BaselineShift::Length(v) => format!("{}px", num_css(v)),
+        }
+    }
+}
+
+/// The `baseline-shift` of a style that declares one other than `0px`.
+pub fn baseline_shift(style: &ComputedStyle) -> Option<BaselineShift> {
+    style.rare.as_ref()?;
+    BaselineShift::parse(declared(style, "baseline-shift")?)
+}
+
+/// Set the `baseline-shift` of a style (animations).
+pub fn set_baseline_shift(style: &mut ComputedStyle, v: BaselineShift) {
+    store(style, 40, Some(Rc::from(v.text())));
+}
+
 /// The canonical text of a specified value of one of these properties:
 /// `None` when `name` is not one of them, `Some(None)` when the value is
 /// invalid.
@@ -231,6 +299,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         },
         "buffered-rendering" => single(comps, &["auto", "dynamic", "static"])?,
         "baseline-source" => single(comps, &["auto", "first", "last"])?,
+        "baseline-shift" => baseline_shift_text(comps, px)?,
         "dominant-baseline" => single(comps, &["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "field-sizing" => single(comps, &["fixed", "content"])?,
         "text-decoration-skip-spaces" => match comps {

@@ -124,6 +124,7 @@ enum Prop {
     Order,
     LineHeight,
     VerticalAlign,
+    BaselineShift,
     Perspective,
     BorderTopWidth,
     BorderRightWidth,
@@ -639,6 +640,7 @@ const ALL: &[Prop] = &[
     Prop::Order,
     Prop::LineHeight,
     Prop::VerticalAlign,
+    Prop::BaselineShift,
     Prop::Perspective,
     Prop::BorderTopWidth,
     Prop::BorderRightWidth,
@@ -797,6 +799,7 @@ impl Prop {
             Prop::Order => "order",
             Prop::LineHeight => "line-height",
             Prop::VerticalAlign => "vertical-align",
+            Prop::BaselineShift => "baseline-shift",
             Prop::Perspective => "perspective",
             Prop::BorderTopWidth => "border-top-width",
             Prop::BorderRightWidth => "border-right-width",
@@ -1030,6 +1033,7 @@ enum Val {
     /// multiplier); lengths and numbers do not interpolate together.
     LineHeight(Option<f32>, Option<f32>),
     VerticalAlign(rabbithole_style::VerticalAlign),
+    BaselineShift(rabbithole_style::props::keyword_props::BaselineShift),
     Corner(rabbithole_style::CornerShape),
     /// A corner radius (horizontal, vertical).
     Radius((Length, Length)),
@@ -1397,6 +1401,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         Order => Val::Int(Some(s.order)),
         LineHeight => Val::LineHeight(s.line_height, s.line_height_number),
         VerticalAlign => Val::VerticalAlign(s.vertical_align),
+        BaselineShift => Val::BaselineShift(rabbithole_style::props::keyword_props::baseline_shift(s).unwrap_or(rabbithole_style::props::keyword_props::BaselineShift::Length(0.0))),
         Perspective => Val::OptPx(s.perspective()),
         BorderTopWidth => Val::F(s.border_width.top),
         BorderRightWidth => Val::F(s.border_width.right),
@@ -1761,6 +1766,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             };
         }
         (VerticalAlign, Val::VerticalAlign(v)) => s.vertical_align = *v,
+        (BaselineShift, Val::BaselineShift(v)) => rabbithole_style::props::keyword_props::set_baseline_shift(s, *v),
         (Perspective, Val::OptPx(d)) => {
             let d = d.map(|d| d.max(0.0));
             if d.is_some() || s.transform3d.is_some() {
@@ -3082,6 +3088,10 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::VerticalAlign(x), Val::VerticalAlign(y)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
             Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(vertical_align_px(x).unwrap_or(0.0), vertical_align_px(y).unwrap_or(0.0), t)))
         }
+        (Val::BaselineShift(x), Val::BaselineShift(y)) => match baseline_shift_lerp(*x, *y, t) {
+            Some(v) => Val::BaselineShift(v),
+            None => discrete(),
+        },
         (Val::Corner(x), Val::Corner(y)) => Val::Corner(x.interpolate(*y, t)),
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
         (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
@@ -5621,6 +5631,10 @@ fn add_values(under: &Val, v: &Val) -> Val {
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(a)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(b))) => {
             Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(a + b))
         }
+        (Val::BaselineShift(a), Val::BaselineShift(b)) => match baseline_shift_lerp(*a, *b, f32::NAN) {
+            Some(r) => Val::BaselineShift(r),
+            None => v.clone(),
+        },
         (Val::Radius(a), Val::Radius(b)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
             (Some(h), Some(v)) => Val::Radius((h, v)),
             _ => v.clone(),
@@ -5870,6 +5884,18 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
 }
 
 /// Can `a` and `b` be interpolated (not just swapped at 50%)?
+/// Two `baseline-shift` lengths of one kind (both px or both percentages)
+/// interpolated at `t`, or added when `t` is NaN.
+fn baseline_shift_lerp(a: rabbithole_style::props::keyword_props::BaselineShift, b: rabbithole_style::props::keyword_props::BaselineShift, t: f32) -> Option<rabbithole_style::props::keyword_props::BaselineShift> {
+    use rabbithole_style::props::keyword_props::BaselineShift as B;
+    let mix = |x: f32, y: f32| if t.is_nan() { x + y } else { lerp(x, y, t) };
+    match (a, b) {
+        (B::Length(x), B::Length(y)) => Some(B::Length(mix(x, y))),
+        (B::Percent(x), B::Percent(y)) => Some(B::Percent(mix(x, y))),
+        _ => None,
+    }
+}
+
 /// The offset of a `vertical-align` that interpolates as a length
 /// (`baseline` is `0px`).
 fn vertical_align_px(v: &rabbithole_style::VerticalAlign) -> Option<f32> {
@@ -5915,6 +5941,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
         (Val::VerticalAlign(x), Val::VerticalAlign(y)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
+        (Val::BaselineShift(x), Val::BaselineShift(y)) => baseline_shift_lerp(*x, *y, 0.5).is_some(),
         (Val::Corner(_), Val::Corner(_)) => true,
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,

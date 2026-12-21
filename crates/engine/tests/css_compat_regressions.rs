@@ -3131,3 +3131,34 @@ fn default_anchor_uses_the_scrollable_overflow_area_of_a_scroll_container() {
     }).join('|')"#;
     assert_eq!(eval(&e, &mut page, js), "0,0,200,200|-100,0,200,200|-100,0,200,200|0,0,100,100");
 }
+
+#[test]
+fn baseline_shift_parses_computes_and_shifts_inline_boxes() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; font: 20px/20px monospace; } .b { display: inline-block; width: 20px; height: 20px; } #t { font-size: 40px; }</style>\
+         <div id=t></div><div id=l><span id=a class=b></span><span id=s class=b style='baseline-shift: sub'></span><span id=u class=b style='baseline-shift: super'></span>\
+         <span id=n class=b style='baseline-shift: -10px'></span><span id=p class=b style='baseline-shift: -100%'></span></div>\
+         <div id=m><span id=big class=b style='height: 100px'></span><span id=c class=b style='baseline-shift: center'></span><span id=tp class=b style='baseline-shift: top'></span><span id=bt class=b style='baseline-shift: bottom'></span></div>",
+    );
+    let js = "const t = document.getElementById('t'); const out = [getComputedStyle(t).baselineShift]; \
+        for (const v of ['-10px', '20%', 'calc(10px - 0.5em)', 'sub', 'super', 'bottom', 'center', 'top', '0', '5', '-10px 20%', 'sub super', '20px sub']) { t.style.baselineShift = ''; t.style.baselineShift = v; out.push(getComputedStyle(t).baselineShift); } \
+        const top = id => document.getElementById(id).getBoundingClientRect().top; \
+        const d = id => Math.round(top(id) - top('a')); \
+        out.push(d('s') > 0, d('u') < 0, d('n'), d('p')); \
+        const m = document.getElementById('m').getBoundingClientRect(); \
+        out.push(Math.abs(top('c') + 10 - (m.top + m.height / 2)) < 0.5, Math.abs(top('tp') - m.top) < 0.5, Math.abs(top('bt') + 20 - m.bottom) < 0.5); \
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "0px|-10px|20%|-10px|sub|super|bottom|center|top|0px|0px|0px|0px|0px|true|true|10|20|true|true|true");
+}
+
+#[test]
+fn baseline_shift_animates_and_composes_lengths() {
+    let (e, mut page) = load("<!doctype html><div id=t style='baseline-shift: 50px'></div>");
+    let js = "const t = document.getElementById('t'); const out = []; \
+        const a = t.animate([{ baselineShift: '100px', composite: 'add' }, { baselineShift: '200px', composite: 'add' }], { duration: 1000, fill: 'both' }); \
+        a.pause(); for (const p of [0, 0.5, 1]) { a.currentTime = p * 1000; out.push(getComputedStyle(t).baselineShift); } a.cancel(); \
+        const b = t.animate([{ baselineShift: '0px' }, { baselineShift: '40px' }], { duration: 1000, fill: 'both' }); \
+        b.pause(); b.currentTime = 250; out.push(getComputedStyle(t).baselineShift); \
+        out.join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "150px 200px 250px 10px");
+}
