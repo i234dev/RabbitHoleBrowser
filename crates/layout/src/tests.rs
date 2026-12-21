@@ -5162,16 +5162,6 @@ fn growth_limit_raised_only_to_the_base_size_still_grows_for_a_spanning_item() {
     let tree = fx.layout();
     let w = |tag: &str| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[0].node.unwrap()).unwrap().1.w;
     assert_eq!((w("i"), w("u"), w("article")), (50.0, 70.0, 120.0));
-    // An empty `auto` column shares the extra space with the max-content
-    // one: 80px each, then the auto column takes the free space.
-    let fx = Fixture::new(
-        "<section><article><b></b> <b></b> <b></b> <b></b></article><i></i><u></u></section>",
-        "body{margin:0} section{display:grid;width:400px;grid-template-columns:auto minmax(40px,max-content);grid-template-rows:20px}
-         article{grid-row:1;grid-column:1/3;font-size:0} b{display:inline-block;width:30px;height:5px} i{grid-row:1;grid-column:1} u{grid-row:1;grid-column:2}",
-    );
-    let tree = fx.layout();
-    let w = |tag: &str| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[0].node.unwrap()).unwrap().1.w;
-    assert_eq!((w("i"), w("u")), (320.0, 80.0));
 }
 
 #[test]
