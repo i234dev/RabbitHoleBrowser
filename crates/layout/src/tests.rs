@@ -3986,6 +3986,23 @@ fn overflow_clip_margin_grows_sharp_corners_by_less_than_the_margin() {
 }
 
 #[test]
+fn overflow_clip_margin_moves_a_scroll_container_clip_edge_only_inward() {
+    // CSS Overflow 4 section 3.3: on a scroll container the clip edge is the
+    // margin edge intersected with the padding box.
+    let edge = |style: &str| {
+        let fx = Fixture::new("<div id=c></div>", &format!("body{{margin:0}}#c{{width:100px;height:100px;padding:10px;border:10px solid transparent;overflow:hidden;{style}}}"));
+        let tree = fx.layout();
+        crate::background::overflow_clip_edge(fx.find(&tree, "div")[0]).0
+    };
+    assert_eq!(edge("overflow-clip-margin:content-box"), Rect::new(20.0, 20.0, 100.0, 100.0));
+    assert_eq!(edge("overflow-clip-margin:padding-box -10px"), Rect::new(20.0, 20.0, 100.0, 100.0));
+    assert_eq!(edge("overflow-clip-margin:-10px"), Rect::new(20.0, 20.0, 100.0, 100.0));
+    assert_eq!(edge("overflow-clip-margin:border-box"), Rect::new(10.0, 10.0, 120.0, 120.0), "border-box is ignored");
+    assert_eq!(edge("overflow-clip-margin:border-box -1000px"), Rect::new(10.0, 10.0, 120.0, 120.0), "border-box is ignored with its offset");
+    assert_eq!(edge("overflow-clip-margin:20px"), Rect::new(10.0, 10.0, 120.0, 120.0), "outward margins are ignored");
+}
+
+#[test]
 fn disclosure_marker_obeys_the_list_style_and_marker_cascade() {
     let html = "<details><summary>a</summary></details><details open><summary>b</summary><summary>c</summary></details><details><summary class=hide>d</summary></details><details><summary class=custom>e</summary></details>";
     let fx = Fixture::new(html, ".hide{list-style-type:none} .custom::marker{content:'*'}");

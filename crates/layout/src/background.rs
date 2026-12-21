@@ -174,9 +174,16 @@ pub(crate) fn overflow_clip_edge(b: &LayoutBox) -> (Rect, Radii) {
     // without a scroll container); replaced elements never scroll, so
     // any clipping overflow value clips at that edge.
     let scrolls = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+    // A scroll container takes the margin only inward: its clip edge is
+    // that of the margin intersected with its padding box (CSS Overflow 4
+    // §3.3), so positive lengths have no effect on it and `border-box` is
+    // ignored altogether.
+    let scroller = b.kind != crate::tree::BoxKind::Image && (scrolls(s.overflow_x) || scrolls(s.overflow_y));
     let clip_kind = b.kind == crate::tree::BoxKind::Image && (s.overflow_x.clips() || s.overflow_y.clips())
-        || !scrolls(s.overflow_x) && !scrolls(s.overflow_y) && (s.contain_paint || s.overflow_x == Overflow::Clip || s.overflow_y == Overflow::Clip);
-    if !clip_kind || s.overflow_clip_margin == (BoxArea::PaddingBox, 0.0) {
+        || !scroller && (s.contain_paint || s.overflow_x == Overflow::Clip || s.overflow_y == Overflow::Clip)
+        || scroller;
+    // (`border-box` is ignored on a scroll container, offset included.)
+    if !clip_kind || s.overflow_clip_margin == (BoxArea::PaddingBox, 0.0) || scroller && s.overflow_clip_margin.0 == BoxArea::BorderBox {
         return (b.padding_rect(), padding_radii());
     }
     let (area, margin) = s.overflow_clip_margin;
@@ -192,6 +199,13 @@ pub(crate) fn overflow_clip_edge(b: &LayoutBox) -> (Rect, Radii) {
     };
     let grown = rabbithole_gfx::path::outset_radii(rect, radii, margin);
     let rect = Rect::new(rect.x - margin, rect.y - margin, (rect.w + 2.0 * margin).max(0.0), (rect.h + 2.0 * margin).max(0.0));
+    if scroller {
+        let p = b.padding_rect();
+        let inside = rect.x >= p.x && rect.y >= p.y && rect.right() <= p.right() && rect.bottom() <= p.bottom();
+        let cut = rect.intersect(&p);
+        let cut = Rect::new(cut.x, cut.y, cut.w.max(0.0), cut.h.max(0.0));
+        return if inside { (rect, grown) } else { (cut, padding_radii()) };
+    }
     let rect = if b.clips_collapsed_table_cell() { rect.intersect(&b.rect) } else { rect };
     (rect, grown)
 }
