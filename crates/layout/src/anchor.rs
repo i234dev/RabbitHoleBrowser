@@ -32,6 +32,10 @@ pub(crate) struct Placement {
     pub physical: Rect,
     pub center: (f32,f32),
     pub align: [Alignment;2],
+    /// Where the target's containing block ends up in the document. A box
+    /// inside an absolutely positioned container is laid out before the
+    /// container is moved to its position: the area follows that later move.
+    pub origin: Option<(f32,f32)>,
 }
 
 fn interval(region: Region, start: f32, end: f32, a: f32, b: f32) -> (f32,f32,Alignment) {
@@ -57,6 +61,7 @@ impl Placement {
             area: rabbithole_gfx::path::transform_rect_bounds(&inverse,self.area),
             center: crate::tree::map_point(inverse,self.center.0,self.center.1),
             align: [axis(inverse[0],inverse[2]),axis(inverse[1],inverse[3])],
+            origin: self.origin,
         }
     }
 }
@@ -250,7 +255,7 @@ fn name_scope(ctx: &LayoutContext, mut node: NodeId, name: &str) -> Option<NodeI
 /// Where `anchor-center` aligns a box: the center of its default anchor in
 /// each physical axis the keyword applies to.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct AnchorCenter { pub x: Option<f32>, pub y: Option<f32> }
+pub(crate) struct AnchorCenter { pub x: Option<f32>, pub y: Option<f32>, pub origin: Option<(f32,f32)> }
 
 #[derive(Default)]
 pub(crate) struct AnchoredLayout {
@@ -612,6 +617,10 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
             ctx.doc.popover_invoker(id).and_then(bounds)
         };
         let (cb,writing) = container(ctx,tree,cb_node);
+        // Only an absolutely positioned container is moved after its contents
+        // are laid out (not one that is fragmented or in another writing mode).
+        let origin = cb_node.filter(|&n| ctx.styles.get(n).is_some_and(|c| matches!(c.position,Position::Absolute | Position::Fixed)
+            && !c.writing_mode.is_vertical()) && cb_pieces.is_none()).map(|_| (cb.x,cb.y));
         let cb = cb.translate(frame.0-own_scroll.0,frame.1-own_scroll.1);
         let flips = match option { Some(rabbithole_style::props::anchor::TryOption::Rule { flips, .. }) => flips.as_slice(), _ => &[] };
         let axes = AxisMap::new(flips,writing);
@@ -629,7 +638,7 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
                     let (cx,cy) = (anchor.x+anchor.w/2.,anchor.y+anchor.h/2.);
                     // `justify-self` aligns along the containing block's inline axis.
                     let inline_horizontal = !writing.0.is_vertical();
-                    let mut center = AnchorCenter::default();
+                    let mut center = AnchorCenter { origin, ..Default::default() };
                     for (flagged,horizontal) in [(centered(s.justify_self_flags),inline_horizontal),(centered(s.align_self_flags),!inline_horizontal)] {
                         if !flagged { continue; }
                         if horizontal { center.x = Some(cx) } else { center.y = Some(cy) }
@@ -648,7 +657,7 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
         let area = Rect::new(left,top,right-left,bottom-top);
         result.record_space(id,inset_style,area,writing);
         result.areas.insert(id,Placement { area, physical: area,
-            center:(anchor.x+anchor.w/2.,anchor.y+anchor.h/2.),align:[ax,ay] }.in_box_space(coordinates));
+            center:(anchor.x+anchor.w/2.,anchor.y+anchor.h/2.),align:[ax,ay],origin }.in_box_space(coordinates));
     }
     result.viewport_anchored = viewport_shift.get();
     result.chained = chained.get();

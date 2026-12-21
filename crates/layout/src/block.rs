@@ -3215,11 +3215,27 @@ impl<'a> Layouter<'a> {
             c.abs_node().and_then(|n| self.anchor_areas.areas.get(&n)).copied()
         };
         let containing = cb;
+        // The area is in final document coordinates, while this box is laid
+        // out with its containing block where it stands during layout: an
+        // absolutely positioned container is moved into place afterwards.
+        let anchored = anchored.map(|mut a| {
+            let (dx,dy) = a.origin.map_or((0.,0.),|o| (containing.x - o.0,containing.y - o.1));
+            if dx.abs() > 0.001 || dy.abs() > 0.001 {
+                a.area = a.area.translate(dx,dy);
+                a.center = (a.center.0 + dx,a.center.1 + dy);
+            }
+            a
+        });
         let cb = anchored.map_or(cb,|a| a.area);
         // `anchor-center` aligns in the inset-modified containing block, whose
         // auto insets are zero.
         let centered = if self.anchor_areas.is_empty() || anchored.is_some() { None } else {
-            c.abs_node().and_then(|n| self.anchor_areas.centers.get(&n)).copied()
+            c.abs_node().and_then(|n| self.anchor_areas.centers.get(&n)).copied().map(|mut k| {
+                let (dx,dy) = k.origin.map_or((0.,0.),|o| (containing.x - o.0,containing.y - o.1));
+                k.x = k.x.map(|x| x + dx);
+                k.y = k.y.map(|y| y + dy);
+                k
+            })
         };
         let auto = anchored.map(|_| 0.0);
         let auto_x = auto.or(centered.and_then(|k| k.x).map(|_| 0.0));

@@ -2339,3 +2339,11 @@ fn svg_presentation_attribute_with_var() {
     let fill = s.svg_props.iter().find(|(n, _)| n == "fill").map(|(_, v)| rabbithole_svg::tokens_to_string(v));
     assert_eq!(fill.as_deref().map(str::trim), Some("rgb(255, 0, 0)"));
 }
+
+#[test]
+fn a_position_area_inside_an_absolutely_positioned_container_is_placed_in_the_document() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>#c{position:absolute;left:50px;top:30px;width:400px;height:400px;border:2px solid}#t{position:absolute;position-anchor:--a;position-area:top left;align-self:stretch;justify-self:stretch}#a{margin:150px 0 0 100px;width:150px;height:75px;anchor-name:--a}#u{position:absolute;position-anchor:--a;justify-self:anchor-center;width:20px;height:10px;top:0}</style><div id=c><div id=t></div><div id=u></div><div id=a></div></div>");
+    let r = eval(&e, &mut page, "(() => { const r = t.getBoundingClientRect(), u = document.getElementById('u').getBoundingClientRect(); return [r.x, r.y, r.width, r.height, u.x].join(','); })()");
+    assert_eq!(r, "52,32,100,150,217");
+}
