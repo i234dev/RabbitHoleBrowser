@@ -70,6 +70,7 @@ props! {
     36 "interactivity", true, "auto";
     37 "view-transition-group", false, "normal";
     38 "page", false, "auto";
+    39 "baseline-source", false, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -229,6 +230,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             _ => return None,
         },
         "buffered-rendering" => single(comps, &["auto", "dynamic", "static"])?,
+        "baseline-source" => single(comps, &["auto", "first", "last"])?,
         "dominant-baseline" => single(comps, &["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "field-sizing" => single(comps, &["fixed", "content"])?,
         "text-decoration-skip-spaces" => match comps {

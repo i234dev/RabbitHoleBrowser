@@ -3051,3 +3051,28 @@ fn text_box_trim_reaches_the_first_and_last_line_of_nested_blocks() {
         [trim > 0, nested === direct, Math.abs(bordered - (h('endonly') + 5)) < 0.01, Math.abs(h('late') - direct) < 0.01].join(' ')";
     assert_eq!(eval(&e, &mut page, js), "true true true true");
 }
+
+#[test]
+fn baseline_source_picks_the_first_or_last_line_of_an_inline_block() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; font: 20px/20px monospace; }</style>\
+         <div><span id=s>x</span><span id=b style='display: inline-block'>a<br>b</span></div>\
+         <div><span id=t>x</span><span id=c style='display: inline-block; overflow: hidden'>a<br>b</span></div>",
+    );
+    let js = "const top = id => document.getElementById(id).getBoundingClientRect().top; \
+        const off = (s, b) => Math.round(top(s) - top(b)); \
+        const b = document.getElementById('b'), c = document.getElementById('c'); \
+        const auto = off('s', 'b'), clipped = off('t', 'c'); const out = [getComputedStyle(b).baselineSource]; \
+        const set = v => { b.style.baselineSource = v; return b.style.baselineSource + ':' + (off('s', 'b') - auto); }; \
+        out.push(set('first'), set('last'), set('foo'), set('auto')); \
+        c.style.baselineSource = 'first'; out.push(off('t', 'c') - clipped); \
+        out.join(' ')";
+    // (An inline block takes the baseline of its last line, a scroll container
+    // one synthesized from its margin box unless `first` or `last` is asked for.)
+    let result = eval(&e, &mut page, js);
+    let parts: Vec<&str> = result.split(' ').collect();
+    assert_eq!(parts[0], "auto");
+    // (`foo` is invalid: the value stays `last`.)
+    assert!(parts[1].starts_with("first:-") && parts[2] == "last:0" && parts[3] == "last:0" && parts[4] == "auto:0", "{result}");
+    assert!(parts[5].starts_with('-'), "{result}");
+}

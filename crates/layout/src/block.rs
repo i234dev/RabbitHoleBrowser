@@ -1702,7 +1702,13 @@ impl<'a> Layouter<'a> {
         // A scroll container's baseline is synthesized from its margin box,
         // except for flex and grid containers (CSS Align §9.1).
         let content_baseline = matches!(b.formatting, Formatting::Flex | Formatting::Grid) && !style.contain_size && !style.container_size;
-        b.baseline = if b.clips && !control_baseline && !content_baseline {
+        // `baseline-source` (CSS Inline 3 §5.3): an explicit `first` or
+        // `last` takes the box's baseline from its first or last line, even
+        // for a scroll container.
+        let source = if b.style.rare.is_some() { rabbithole_style::props::keyword_props::declared(style, "baseline-source") } else { None };
+        b.baseline = if let Some(first) = source.map(|s| s == "first").filter(|_| matches!(source, Some("first" | "last"))) {
+            if first { b.first_baseline() } else { b.last_baseline() }.map(|bl| bl - b.rect.y)
+        } else if b.clips && !control_baseline && !content_baseline {
             None
         } else if b.ruby == 1 {
             // A ruby pair aligns by its base.
