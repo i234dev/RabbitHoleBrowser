@@ -50,6 +50,7 @@ struct Running {
     start: Instant,
     groups: Vec<Group>,
     styles: VtStyles,
+    specs: Vec<VtGroupSpec>,
     hidden: HashSet<NodeId>,
     root: NodeId,
 }
@@ -91,6 +92,14 @@ fn collect_names(page: &Page) -> Result<Vec<Named>, String> {
         out.push(Named { node, name, classes });
     }
     Ok(out)
+}
+
+/// The styles of the pseudo-element tree for `specs` (see
+/// `StyleEngine::view_transition_styles`).
+fn vt_styles(page: &Page, root: NodeId, specs: &[VtGroupSpec]) -> Option<VtStyles> {
+    let se = page.incr.style_engine()?;
+    let opts = rabbithole_style::StyleOptions { state: &page.state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string() };
+    se.view_transition_styles(&page.doc, &opts, &page.styles, root, specs)
 }
 
 /// The size and the viewport transform of the border box of `node`.
@@ -302,12 +311,8 @@ impl Engine {
                 geometry: g.geometry,
             })
             .collect();
-        let styles = {
-            let se = page.incr.style_engine().ok_or("InvalidStateError: no style engine")?;
-            let opts = rabbithole_style::StyleOptions { state: &page.state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string() };
-            se.view_transition_styles(&page.doc, &opts, &page.styles, root, &specs).ok_or("InvalidStateError: no root element style")?
-        };
-        page.anim.vt = Some(Box::new(VtState { old: Vec::new(), running: Some(Running { start: Instant::now(), groups, styles, hidden, root }) }));
+        let styles = vt_styles(page, root, &specs).ok_or("InvalidStateError: no root element style")?;
+        page.anim.vt = Some(Box::new(VtState { old: Vec::new(), running: Some(Running { start: Instant::now(), groups, styles, specs, hidden, root }) }));
         page.incr.dl_dirty = true;
         Ok(())
     }
@@ -331,6 +336,15 @@ impl Engine {
         });
         if let Some(Some(why)) = lost {
             return Err(format!("InvalidStateError: Skipped view transition because {why}"));
+        }
+        // Rules and classes may have changed since the last frame.
+        if let Some((root, specs)) = page.anim.vt.as_ref().and_then(|s| s.running.as_ref()).map(|r| (r.root, r.specs.clone())) {
+            self.flush_layout(page);
+            if let Some(styles) = vt_styles(page, root, &specs) {
+                if let Some(r) = page.anim.vt.as_mut().and_then(|s| s.running.as_mut()) {
+                    r.styles = styles;
+                }
+            }
         }
         let running = page.anim.vt.as_ref().and_then(|s| s.running.as_ref()).is_some_and(Running::running);
         // The tree repaints at each frame.
