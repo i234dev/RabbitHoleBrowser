@@ -169,29 +169,36 @@ fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, capture: &mut
     let rect = abs_rect(s, group, None);
     let mut inner = Vec::new();
     paint_box(&mut inner, s, rect);
+    // An image that is not shown takes no part: the other one then paints
+    // plainly (blending a single image with nothing changes no pixel).
+    let shown = |style: &Option<Rc<ComputedStyle>>, animated: Option<f32>| {
+        style.as_ref().is_some_and(|st| st.display != Display::None && st.visibility == Visibility::Visible && animated.unwrap_or(st.opacity) > 0.0)
+    };
+    let (old_shown, new_shown) = (shown(&g.old, g.old_opacity) && g.old_snapshot.is_some(), shown(&g.new, g.new_opacity) && g.new_node.is_some());
+    let alone = old_shown != new_shown;
     let mut backdrop = false;
-    if let (Some(style), Some(snap)) = (g.old.as_ref(), g.old_snapshot.as_ref()) {
+    if let (true, Some(style), Some(snap)) = (old_shown, g.old.as_ref(), g.old_snapshot.as_ref()) {
         backdrop |= snap.backdrop;
-        image(&mut inner, style, g.old_opacity, snap, rect);
+        image(&mut inner, style, g.old_opacity, snap, rect, alone);
     }
-    if let (Some(style), Some(node)) = (g.new.as_ref(), g.new_node) {
+    if let (true, Some(style), Some(node)) = (new_shown, g.new.as_ref(), g.new_node) {
         if let Some(snap) = capture(node) {
             backdrop |= snap.backdrop;
-            image(&mut inner, style, g.new_opacity, &snap, rect);
+            image(&mut inner, style, g.new_opacity, &snap, rect, alone);
         }
     }
     if inner.is_empty() {
         return;
     }
     // The image pair is isolated: the images blend with each other only.
-    let inner = if backdrop { inner } else { vec![DisplayItem::Isolated { bounds: EVERYWHERE, items: inner }] };
+    let inner = if backdrop || alone { inner } else { vec![DisplayItem::Isolated { bounds: EVERYWHERE, items: inner }] };
     layered(out, s.opacity, s.mix_blend_mode, inner);
 }
 
 /// An old or new image: the snapshot scaled to the box the style gives
 /// (by default the width of the pair and the height of the snapshot's
 /// aspect ratio).
-fn image(out: &mut Vec<DisplayItem>, s: &ComputedStyle, animated: Option<f32>, snap: &VtSnapshot, pair: Rect) {
+fn image(out: &mut Vec<DisplayItem>, s: &ComputedStyle, animated: Option<f32>, snap: &VtSnapshot, pair: Rect, alone: bool) {
     if s.display == Display::None {
         return;
     }
@@ -206,5 +213,5 @@ fn image(out: &mut Vec<DisplayItem>, s: &ComputedStyle, animated: Option<f32>, s
     inner.extend(snap.items.iter().cloned());
     inner.push(DisplayItem::PopTransform);
     // (A snapshot that filters its backdrop already holds the result of the page below.)
-    layered(out, animated.unwrap_or(s.opacity), if snap.backdrop { 0 } else { s.mix_blend_mode }, inner);
+    layered(out, animated.unwrap_or(s.opacity), if snap.backdrop || alone { 0 } else { s.mix_blend_mode }, inner);
 }
