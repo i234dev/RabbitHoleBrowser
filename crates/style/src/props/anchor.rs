@@ -129,13 +129,14 @@ mod tests {
             assert!(parse(bad).is_none(),"{bad}");
         }
         for (text,css) in [
-            ("always","always"),("anchors-visible","anchors-visible"),("no-overflow","no-overflow"),
-            ("no-overflow anchors-visible","anchors-visible no-overflow"),
-            ("anchors-valid no-overflow anchors-visible","anchors-valid anchors-visible no-overflow"),
+            ("always","always"),("anchors-visible","anchor-visible"),("no-overflow","no-overflow"),
+            ("no-overflow anchors-visible","anchor-visible no-overflow"),
+            ("anchors-valid no-overflow anchors-visible","anchor-valid anchor-visible no-overflow"),
+            ("anchor-visible anchor-valid","anchor-valid anchor-visible"),("no-overflow anchor-valid","anchor-valid no-overflow"),
         ] {
             assert_eq!(parse(text).expect(text).css(),css);
         }
-        assert_eq!(PositionVisibility::default().css(),"anchors-visible");
+        assert_eq!(PositionVisibility::default().css(),"anchor-visible");
     }
 
 }
@@ -282,7 +283,7 @@ impl PositionVisibility {
             let word = crate::values::ident(part)?;
             match word.as_str() {
                 "always" => always = true,
-                "anchors-visible" if !result.anchors_visible => result.anchors_visible = true,
+                "anchors-visible" | "anchor-visible" if !result.anchors_visible => result.anchors_visible = true,
                 "anchors-valid" | "anchor-valid" if !result.anchors_valid => result.anchors_valid = true,
                 "no-overflow" if !result.no_overflow => result.no_overflow = true,
                 _ => return None,
@@ -295,10 +296,10 @@ impl PositionVisibility {
 
     pub fn css(self) -> &'static str {
         match (self.anchors_valid,self.anchors_visible,self.no_overflow) {
-            (false,false,false) => "always", (false,true,false) => "anchors-visible",
-            (false,false,true) => "no-overflow", (false,true,true) => "anchors-visible no-overflow",
-            (true,false,false) => "anchors-valid", (true,true,false) => "anchors-valid anchors-visible",
-            (true,false,true) => "anchors-valid no-overflow", (true,true,true) => "anchors-valid anchors-visible no-overflow",
+            (false,false,false) => "always", (false,true,false) => "anchor-visible",
+            (false,false,true) => "no-overflow", (false,true,true) => "anchor-visible no-overflow",
+            (true,false,false) => "anchor-valid", (true,true,false) => "anchor-valid anchor-visible",
+            (true,false,true) => "anchor-valid no-overflow", (true,true,true) => "anchor-valid anchor-visible no-overflow",
         }
     }
 }

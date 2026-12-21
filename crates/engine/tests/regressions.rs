@@ -2109,7 +2109,7 @@ fn position_visibility_is_a_supported_property() {
     let mut e = engine(true);
     let mut page = load(&mut e, "<div id=a style='position-visibility:no-overflow anchors-visible'></div><div id=b style='position-visibility:always no-overflow'></div><div id=c></div>");
     assert_eq!(eval(&e, &mut page, "[CSS.supports('position-visibility','always'),getComputedStyle(a).positionVisibility,getComputedStyle(b).positionVisibility,getComputedStyle(c).positionVisibility].join('|')"),
-        "true|anchors-visible no-overflow|anchors-visible|anchors-visible");
+        "true|anchor-visible no-overflow|anchor-visible|anchor-visible");
 }
 
 #[test]
