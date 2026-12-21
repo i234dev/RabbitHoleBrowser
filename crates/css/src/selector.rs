@@ -1395,6 +1395,34 @@ pub fn serialize_type_selectors(source: &str, declarations: &[Token]) -> String 
 /// value (`[att="val" i]`). Arguments of other functions (`:nth-child()`,
 /// `:lang()`, ...) keep their source text.
 pub fn canonical_selector_spacing(source: &str) -> String {
+    // A selector with an invalid alternative inside a forgiving `:is()` or
+    // `:where()` is serialized as written (the invalid part is kept as-is).
+    let tokens = crate::Tokenizer::tokenize(source);
+    // The text comes from a rule that parsed with its sheet's `@namespace`
+    // rules, which are not known here: declare every prefix it uses.
+    let prefixes: HashMap<String, Arc<str>> = tokens.windows(2).filter_map(|w| match (&w[0], &w[1]) {
+        (Token::Ident(p), Token::Delim('|')) => Some((p.clone(), Arc::from(""))),
+        _ => None,
+    }).collect();
+    let namespaces: Namespaces = (!prefixes.is_empty()).then(|| Arc::new(prefixes));
+    let strict_ok = |mut parser: SelectorParser| {
+        parser.support_query = true;
+        if parser.namespaces.is_none() {
+            parser.namespaces = namespaces.clone();
+        }
+        let Some(list) = parser.parse_list() else { return false };
+        // After `::part()` the nested logical lists take compounds of
+        // pseudo-classes only.
+        let part_ok = list.iter().all(|sel| {
+            sel.compounds.iter().all(|c| match c.pseudos.iter().position(|p| matches!(p, Pseudo::Part(_))) {
+                Some(at) => c.pseudos[at + 1..].iter().all(|p| allowed_after_part(p, true)),
+                None => true,
+            })
+        });
+        part_ok && !parser.unknown_pseudo
+    };
+    // Only the spacing of the list entries is normalized then.
+    let minimal = !(strict_ok(SelectorParser::new(&tokens)) || strict_ok(SelectorParser::nested(&tokens, Arc::new(Vec::new()))));
     #[derive(PartialEq, Clone, Copy)]
     enum Ctx {
         Sel,
@@ -1457,7 +1485,7 @@ pub fn canonical_selector_spacing(source: &str) -> String {
                 i += 1;
                 continue;
             }
-            Token::Delim(c @ ('>' | '+' | '~')) => {
+            Token::Delim(c @ ('>' | '+' | '~')) if !minimal => {
                 if !(out.is_empty() || out.ends_with(' ') || out.ends_with('(')) {
                     out.push(' ');
                 }
@@ -1495,7 +1523,7 @@ pub fn canonical_selector_spacing(source: &str) -> String {
             Token::OpenBracket => {
                 // An attribute selector: find its end and rebuild it.
                 let close = tokens[i..].iter().position(|(t, _)| matches!(t, Token::CloseBracket)).map(|k| k + i);
-                let rebuilt = close.and_then(|close| {
+                let rebuilt = close.filter(|_| !minimal).and_then(|close| {
                     let inner: Vec<&(Token, &str)> = tokens[i + 1..close].iter().filter(|(t, _)| *t != Token::Whitespace).collect();
                     if inner.iter().any(|(_, r)| r.starts_with("/*")) {
                         return None;
@@ -3350,6 +3378,11 @@ mod serialization_spacing_tests {
         assert_eq!(c(":host(:is(div ))"), ":host(:is(div))");
         assert_eq!(c(":is(,,,)"), ":is(, , , )");
         assert_eq!(c(":is(::before:HOVER  )"), ":is(::before:HOVER)");
+        // An invalid selector keeps its combinators and quotes as written.
+        assert_eq!(c("::part(foo):is([attr='value'])"), "::part(foo):is([attr='value'])");
+        assert_eq!(c(":has(:is(:has(.a+.b)))"), ":has(:is(:has(.a+.b)))");
+        // Namespace prefixes declared by the sheet do not make it invalid.
+        assert_eq!(c("a|*.x>b|*[*|key='a  b']"), "a|*.x > b|*[*|key=\"a  b\"]");
     }
 
     #[test]
