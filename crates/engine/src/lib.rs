@@ -865,7 +865,8 @@ impl Loader {
         let ct = resp.content_type.as_str();
         let url = resp.url.clone();
         let essence = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        let xml = matches!(essence.as_str(), "application/xhtml+xml" | "image/svg+xml") || (self.xml_documents && (essence == "text/xml" || essence == "application/xml" || (essence.ends_with("+xml") && essence.starts_with("application/"))));
+        let xml = matches!(essence.as_str(), "application/xhtml+xml" | "image/svg+xml") || (self.xml_documents && (essence == "text/xml" || essence == "application/xml" || (essence.ends_with("+xml") && essence.starts_with("application/"))))
+            || (matches!(essence.as_str(), "text/xml" | "application/xml") && xml_root_is_xhtml(&resp.body));
         let mut page = if xml {
             let (text, encoding) = rabbithole_net::decode_text_with_encoding(&resp.body, resp.charset.as_deref());
             // Bytes invalid in the document's encoding are a fatal error.
@@ -4206,6 +4207,50 @@ fn canvas_background(doc: &Document, styles: &StyledTree) -> Color {
         }
     }
     Color::TRANSPARENT
+}
+
+/// Does this XML source have an XHTML-namespace `html` root element? Such a
+/// `text/xml` or `application/xml` response is an XHTML document (HTML
+/// "Loading XML documents"), also at top level, where other XML is shown as
+/// source text.
+pub(crate) fn xml_root_is_xhtml(body: &[u8]) -> bool {
+    let head = &body[..body.len().min(4096)];
+    let text = String::from_utf8_lossy(head);
+    let mut rest = text.as_ref();
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if let Some(r) = rest.strip_prefix("<?") {
+            let Some(i) = r.find("?>") else { return false };
+            rest = &r[i + 2..];
+        } else if let Some(r) = rest.strip_prefix("<!--") {
+            let Some(i) = r.find("-->") else { return false };
+            rest = &r[i + 3..];
+        } else if let Some(r) = rest.strip_prefix("<!") {
+            // DOCTYPE, possibly with an internal subset.
+            let mut depth = 0usize;
+            let mut end = None;
+            for (i, c) in r.char_indices() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth = depth.saturating_sub(1),
+                    '>' if depth == 0 => {
+                        end = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(i) = end else { return false };
+            rest = &r[i + 1..];
+        } else {
+            break;
+        }
+    }
+    let Some(tag) = rest.strip_prefix('<') else { return false };
+    let Some(end) = tag.find('>') else { return false };
+    let tag = &tag[..end];
+    let name = tag.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+    (name == "html" || name.ends_with(":html")) && tag.contains("http://www.w3.org/1999/xhtml")
 }
 
 fn escape_html(s: &str) -> String {
