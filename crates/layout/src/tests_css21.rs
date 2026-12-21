@@ -1223,3 +1223,38 @@ fn calc_size_min_and_max_height_use_the_content_height() {
     assert!(close(fx.rect(&t, "a").h, 100.0), "{}", t.dump());
     assert!(close(fx.rect(&t, "b").h, 40.0), "{}", t.dump());
 }
+
+#[test]
+fn calc_size_auto_height_follows_the_aspect_ratio_height() {
+    // The `auto` basis of a height is 50px through the 2/1 ratio.
+    let fx = Fx::new(
+        "<!DOCTYPE html><div id=a style='aspect-ratio: 2/1; width: 100px; height: calc-size(auto, size + 50px)'></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "a").h, 100.0), "{}", t.dump());
+}
+
+#[test]
+fn calc_size_auto_minimum_and_maximum_widths_do_not_limit_a_block() {
+    // `auto` is no minimum outside flex items (so size is 0) and max-width has no auto at all.
+    let fx = Fx::new(
+        "<!DOCTYPE html><div id=a style='width: 100px; min-width: calc-size(auto, size + 20px)'></div>
+         <div id=b style='width: 100px; max-width: calc-size(auto, size / 2)'></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "a").w, 100.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "b").w, 100.0), "{}", t.dump());
+}
+
+#[test]
+fn calc_size_max_height_limits_a_definite_height_by_the_content_height() {
+    // size is the contents' height (7px), not the 200px height.
+    let fx = Fx::new(
+        "<!DOCTYPE html><div id=a style='height: 200px; max-height: calc-size(min-content, size * 2)'><div style='height:7px'></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "a").h, 14.0), "{}", t.dump());
+}

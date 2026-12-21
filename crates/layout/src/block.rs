@@ -1293,7 +1293,18 @@ impl<'a> Layouter<'a> {
         if explicit_h.is_none() && b.kind != BoxKind::Image {
             if let Some(ratio) = style.aspect_ratio() {
                 let (w, h_extra) = if style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto { (content_w + pb_h, pb_v) } else { (content_w, 0.0) };
-                explicit_h = Some((w / ratio - h_extra).max(0.0));
+                let auto_h = (w / ratio - h_extra).max(0.0);
+                // `height: calc-size(auto, ...)`: the expression of the height
+                // the ratio gives (in the box-sizing box).
+                let by_ratio = match rabbithole_style::calc_size_of(style.height).as_deref() {
+                    Some(rabbithole_style::MathNode::CalcSize(c)) if innermost_keyword(&c.0) == Some("auto") => {
+                        let border_box = style.box_sizing == BoxSizing::BorderBox;
+                        let size = if border_box { auto_h + pb_v } else { auto_h };
+                        rabbithole_style::resolve_calc_size(style.height, cb.height, Some(size)).map(|v| if border_box { (v - pb_v).max(0.0) } else { v.max(0.0) })
+                    }
+                    _ => None,
+                };
+                explicit_h = Some(by_ratio.unwrap_or(auto_h));
             }
         }
         // The base of the contents' percentage heights. Anonymous block
@@ -1572,8 +1583,8 @@ impl<'a> Layouter<'a> {
             }
         }
         // `min-height: calc-size(auto, size + 20px)`: the expression of the
-        // contents' height (in the box-sizing box), when the height is auto.
-        if forced_h.is_none() && explicit_h.is_none() && b.kind != BoxKind::Image
+        // contents' height (in the box-sizing box).
+        if forced_h.is_none() && b.kind != BoxKind::Image
             && (rabbithole_style::is_calc_size(style.min_height) || rabbithole_style::is_calc_size(style.max_height))
         {
             let auto = float_extent.map_or(content_h, |fe| content_h.max(fe));
@@ -2447,7 +2458,7 @@ impl<'a> Layouter<'a> {
         let mut w = w;
         // Intrinsic keywords and fit-content() need the box's min/max-content
         // widths, which `compute_width` provides.
-        let intrinsic = |l: Length| -> Option<f32> {
+        let intrinsic = |l: Length, is_min: bool| -> Option<f32> {
             if rabbithole_style::is_stretch(l) {
                 let m = style.margin.left.resolve_or_zero(cbw) + style.margin.right.resolve_or_zero(cbw);
                 return Some((cbw - m - pb_h).max(0.0));
@@ -2463,10 +2474,15 @@ impl<'a> Layouter<'a> {
                         Some(rabbithole_style::MathNode::CalcSize(c)) => innermost_keyword(&c.0),
                         _ => None,
                     };
+                    // (`auto` is what the property's own `auto` would be: no
+                    // minimum outside flex items, which size theirs themselves.)
                     let content = match kw {
                         Some("min-content") => mn,
                         Some("max-content") => mx,
-                        Some("fit-content" | "auto") => mx.min(avail.max(mn)),
+                        Some("fit-content") => mx.min(avail.max(mn)),
+                        Some("auto") if is_min => 0.0,
+                        // (`max-width` has no `auto` to take the size of.)
+                        Some("auto") => return Some(f32::INFINITY),
                         _ => avail,
                     };
                     let size = if style.box_sizing == BoxSizing::BorderBox { content + pb_h } else { content };
@@ -2482,10 +2498,10 @@ impl<'a> Layouter<'a> {
                 _ => None,
             }
         };
-        if let Some(max) = intrinsic(style.max_width).or_else(|| style.max_width.resolve(cbw).map(adj)) {
+        if let Some(max) = intrinsic(style.max_width, false).or_else(|| style.max_width.resolve(cbw).map(adj)) {
             w = w.min(max);
         }
-        if let Some(min) = intrinsic(style.min_width).or_else(|| style.min_width.resolve(cbw).map(adj)) {
+        if let Some(min) = intrinsic(style.min_width, true).or_else(|| style.min_width.resolve(cbw).map(adj)) {
             w = w.max(min);
         }
         w.max(0.0)
