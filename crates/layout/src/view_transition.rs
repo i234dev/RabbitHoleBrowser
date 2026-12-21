@@ -205,5 +205,6 @@ fn image(out: &mut Vec<DisplayItem>, s: &ComputedStyle, animated: Option<f32>, s
     let mut inner = vec![DisplayItem::PushTransform([sx, 0.0, 0.0, sy, rect.x - sx * snap.rect.x, rect.y - sy * snap.rect.y])];
     inner.extend(snap.items.iter().cloned());
     inner.push(DisplayItem::PopTransform);
-    layered(out, animated.unwrap_or(s.opacity), s.mix_blend_mode, inner);
+    // (A snapshot that filters its backdrop already holds the result of the page below.)
+    layered(out, animated.unwrap_or(s.opacity), if snap.backdrop { 0 } else { s.mix_blend_mode }, inner);
 }

@@ -877,7 +877,7 @@ pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Optio
 pub fn capture_snapshot(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, vt: &crate::view_transition::VtPaint, n: NodeId) -> Option<crate::view_transition::VtSnapshot> {
     use crate::view_transition::VtMode;
     let root = n == vt.root_node;
-    let rect = if root { Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height) } else { tree.box_of(ctx.doc, n)?.rect };
+    let rect = if root { Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height) } else { tree.box_in_document(ctx.doc, n)?.1 };
     let mode = if root { VtMode::CaptureRoot } else { VtMode::Capture(n) };
     let mut items = build_with_vt(tree, ctx, highlights, filter_resources, None, Some((vt, mode))).items;
     let (sx, sy) = ctx.page_scroll;
