@@ -6788,6 +6788,12 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if matches!(name, "box-shadow" | "text-shadow") {
         return Some(props::effects::shadow_valid(name, &values::components(value)));
     }
+    if name == "line-height" && !matches!(values::components(value).as_slice(), [[Token::Function(_), ..]]) {
+        // `normal | <number [0,∞]> | <length-percentage [0,∞]>` (math functions,
+        // typed arithmetic included, are left to the generic path).
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        return Some(matches!(values::components(value).as_slice(), [c] if line_height_of(c, 16.0, &ctx).is_some()));
+    }
     if props::keyword_props::handles(name) {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return props::keyword_props::valid(name, &values::components(value), &|c| props::px(c, &ctx));

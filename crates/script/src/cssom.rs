@@ -1781,6 +1781,18 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis") {
         return specified_flex(name, tokens);
     }
+    if name == "line-height" && !rabbithole_style::specified_math::pending_substitution(tokens) && !matches!(rabbithole_style::values::components(tokens).as_slice(), [[Token::Function(_), ..]]) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        rabbithole_style::install_supports_validator();
+        if rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) { return None; }
+        if let [c] = parts.as_slice() {
+            if let Some(result) = rabbithole_style::specified_math::specified(name, c, &tokens_to_css) { return result; }
+        }
+        return Some(tokens_to_css(tokens).to_ascii_lowercase());
+    }
     if matches!(name, "flex-direction" | "flex-wrap" | "flex-flow") {
         let parts = rabbithole_style::values::components(tokens);
         if let [c] = parts.as_slice() {

@@ -3076,3 +3076,14 @@ fn baseline_source_picks_the_first_or_last_line_of_an_inline_block() {
     assert!(parts[1].starts_with("first:-") && parts[2] == "last:0" && parts[3] == "last:0" && parts[4] == "auto:0", "{result}");
     assert!(parts[5].starts_with('-'), "{result}");
 }
+
+#[test]
+fn line_height_and_the_baseline_keyword_properties_reject_invalid_values() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); const out = []; \
+        for (const v of ['auto', '-2', '-10px', '-200%', '2 10px', '200% 3', 'normal', '1.5', '10px', '50%', '0']) { t.style.lineHeight = ''; t.style.lineHeight = v; out.push(t.style.lineHeight); } \
+        out.push(CSS.supports('line-height', 'auto'), CSS.supports('line-height', '1.2'), CSS.supports('line-height', 'calc(10% / 10%)')); \
+        for (const [p, v] of [['dominantBaseline', 'normal'], ['dominantBaseline', 'hanging'], ['alignmentBaseline', 'hanging'], ['alignmentBaseline', 'first']]) { t.style.cssText = ''; t.style[p] = v; out.push(t.style[p]); } \
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "||||||normal|1.5|10px|50%|0|false|true|true||hanging|hanging|");
+}

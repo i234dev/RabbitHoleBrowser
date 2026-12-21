@@ -216,7 +216,7 @@ fn num_css(v: f32) -> String {
 /// when they are invalid.
 fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<String> {
     Some(match name {
-        "alignment-baseline" => single(comps, &["baseline", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "text-top"])?,
+        "alignment-baseline" => single(comps, &["baseline", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "block-step-align" => single(comps, &["auto", "center", "start", "end"])?,
         "block-step-insert" => single(comps, &["margin-box", "padding-box", "content-box"])?,
         "block-step-round" => single(comps, &["up", "down", "nearest"])?,
