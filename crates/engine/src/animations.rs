@@ -3474,6 +3474,9 @@ struct Animation {
     /// The size `cq*` units of its keyframes resolved against (`None`: the
     /// keyframes have no container units).
     cq: Option<(f32, f32)>,
+    /// The `@keyframes` blocks its frames were resolved from: a changed rule
+    /// resolves them again.
+    raw: Option<Rc<[(Vec<f32>, Vec<rabbithole_css::Declaration>)]>>,
 }
 
 /// Where an animation's current time lies relative to its active interval.
@@ -3841,11 +3844,12 @@ fn parent_key(page: &Page, key: NodeId) -> Option<NodeId> {
 }
 
 /// Whether a property applies to the pseudo-element `key` names (only some
-/// do for `::marker` and `::first-line`, CSS Pseudo 4 sections 2.3 and 2.2).
+/// do for `::marker`, `::first-line` and `::first-letter`, CSS Pseudo 4 section 2).
 fn key_allows(key: NodeId, name: &str) -> bool {
     match key_pseudo(key) {
         Some(rabbithole_css::PseudoElement::Marker) => rabbithole_style::cascade::marker_property(name),
         Some(rabbithole_css::PseudoElement::FirstLine) => rabbithole_style::cascade::first_line_property(name),
+        Some(rabbithole_css::PseudoElement::FirstLetter) => rabbithole_style::cascade::first_letter_property(name),
         _ => true,
     }
 }
@@ -4221,7 +4225,13 @@ impl Engine {
             let cq_now = existing.filter(|&i| page.anim.animations[i].cq.is_some()).map(|_| {
                 rabbithole_css::container::unit_basis(&page.doc, key_node(node), &page.state, &crate::media_env(page.viewport, false))
             });
-            if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope && (a.cq.is_none() || a.cq == cq_now)) {
+            let current_raw = page.styles.keyframes_shared(&page.doc, name_scope, &spec.name);
+            let same_rule = |a: &Animation| match (&a.raw, &current_raw) {
+                (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
+                (None, None) => true,
+                _ => false,
+            };
+            if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope && (a.cq.is_none() || a.cq == cq_now) && same_rule(a)) {
                 a.set_paused(spec.paused, now);
                 a.index = index;
                 if a.tl.is_none() && !a.clock.api {
@@ -4344,6 +4354,7 @@ impl Engine {
                 tl,
                 exposed: std::cell::Cell::new(existing.is_some_and(|i| page.anim.animations[i].exposed.get())),
                 cq,
+                raw: current_raw,
             };
             let mut animation = animation;
             if animation.tl.is_some() {

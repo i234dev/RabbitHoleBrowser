@@ -1618,6 +1618,32 @@ pub fn first_line_property(name: &str) -> bool {
             | "vertical-align" | "line-height" | "ruby-position" | "all" | "-webkit-animation")
 }
 
+/// Whether a property applies to `::first-letter`: font, background, margin,
+/// padding, border, color, opacity, text decoration and emphasis, spacing,
+/// line height, float and vertical alignment, text shadow, initial letters,
+/// animations and transitions (CSS Pseudo 4 section 2.1; Chrome also applies
+/// opacity).
+pub fn first_letter_property(name: &str) -> bool {
+    name.starts_with("--")
+        || name.starts_with("font")
+        || name.starts_with("background")
+        || name.starts_with("margin")
+        || name.starts_with("padding")
+        || name.starts_with("border")
+        || name.starts_with("animation")
+        || name.starts_with("transition")
+        || name.starts_with("text-decoration")
+        || name.starts_with("text-emphasis")
+        || name.starts_with("text-underline")
+        || name.starts_with("-webkit-text")
+        || name.starts_with("-webkit-animation")
+        || name.starts_with("-webkit-transition")
+        || name.starts_with("initial-letter")
+        || name.starts_with("box-decoration")
+        || matches!(name, "color" | "opacity" | "word-spacing" | "letter-spacing" | "text-shadow" | "text-transform" | "text-justify"
+            | "vertical-align" | "line-height" | "float" | "clear" | "ruby-position" | "box-shadow" | "all")
+}
+
 /// Whether a property applies to `::marker`: font, white-space, color,
 /// text-combine-upright, unicode-bidi, direction, content, quotes, animation
 /// and transition properties, inherited text properties, text decoration

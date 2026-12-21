@@ -434,3 +434,40 @@ fn css_transitions_run_on_pseudo_elements() {
     let js = "const t = document.getElementById('t'); getComputedStyle(t, '::before').color; t.classList.add('go'); getComputedStyle(t, '::before').color";
     assert_eq!(e.eval_in_page(&mut p, js).trim_matches('\''), "rgb(50, 100, 25)");
 }
+
+#[test]
+fn running_pseudo_element_animation_follows_edits_of_its_keyframes_rule() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style id=s>@keyframes a { from {} to {} } li::marker { animation: a 2s -1s paused linear }</style>
+         <ul><li id=t>x</li></ul><script>
+         const cs = getComputedStyle(document.getElementById('t'), '::marker');
+         const rule = document.getElementById('s').sheet.cssRules[0];
+         const out = [cs.letterSpacing];
+         rule.cssRules[0].style.setProperty('letter-spacing', '0px');
+         rule.cssRules[1].style.setProperty('letter-spacing', '20px');
+         out.push(cs.letterSpacing);
+         rule.cssRules[1].style.setProperty('letter-spacing', '40px');
+         out.push(cs.letterSpacing);
+         console.log(out.join('|'));
+         </script>",
+    );
+    assert_eq!(logs(&mut p), vec!["normal|10px|20px"]);
+}
+
+#[test]
+fn first_letter_animates_only_the_properties_that_apply_to_it() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>
+         @keyframes c { from { color: rgb(0, 100, 200); transform: translateX(0) } to { color: rgb(200, 0, 100); transform: translateX(100px) } }
+         #t::first-letter { animation: c 2s -1s paused linear }
+         </style><p id=t>hello</p><script>
+         const c = getComputedStyle(document.getElementById('t'), '::first-letter');
+         console.log(c.color + '|' + c.transform);
+         </script>",
+    );
+    assert_eq!(logs(&mut p), vec!["rgb(100, 50, 150)|none"]);
+}
