@@ -378,3 +378,24 @@ fn an_author_inset_on_a_group_is_honoured_even_when_the_size_matches() {
     assert_eq!(px(150, 50), 0xff0000, "at the author's left/top");
     assert_eq!(px(50, 50), 0xffc0cb, "not at the element's own place");
 }
+
+#[test]
+fn a_fixed_element_past_the_end_of_a_vertical_page_is_captured() {
+    let (e, mut page) = load("<!doctype html><style>
+        :root { writing-mode: vertical-lr }
+        body { margin: 0; background: white }
+        #a { position: fixed; inset-block-start: 5000px; inset-inline-start: 0; inline-size: 50px; block-size: 100px; background: rgb(255, 0, 0); view-transition-name: a }
+        html::view-transition-group(a) { animation: unset; transform: unset; position: fixed; left: 0; top: 0 }
+        html::view-transition-group(root) { animation-duration: 300s; opacity: 0; }
+        html::view-transition-old(a) { animation: unset; opacity: 0 }
+        html::view-transition-new(a) { animation: unset; opacity: 1 }
+    </style><div id=a></div>");
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition(() => {});
+        t.ready.then(() => { window.result = 'ready'; });
+    "#);
+    assert_eq!(r, "ready");
+    let _ = e.tick(&mut page);
+    let canvas = paint(&e, &mut page);
+    assert_eq!(canvas.data[25 * 300 + 50] & 0xffffff, 0xff0000);
+}

@@ -896,6 +896,13 @@ pub fn capture_snapshot(tree: &LayoutTree, ctx: &LayoutContext, highlights: Opti
     } else {
         // (Fixed parts of an element's snapshot are flattened.)
         items.retain(|i| !matches!(i, DisplayItem::PushFixed | DisplayItem::PopFixed));
+        // Inside the wrapper of a vertical writing mode the element paints
+        // in its logical coordinates: the wrappers around it turn them to
+        // the physical ones its rect is in.
+        if let Some((_, Some(m))) = tree.box_and_coordinates(ctx.doc, n) {
+            items.insert(0, DisplayItem::PushTransform(m));
+            items.push(DisplayItem::PopTransform);
+        }
     }
     let backdrop = items.iter().any(|i| matches!(i, DisplayItem::BackdropFilter { .. }));
     Some(crate::view_transition::VtSnapshot { rect, items, backdrop })
@@ -914,13 +921,9 @@ pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<
     list.highlights_key = ctx.doc.custom_highlights_key();
     let mut bounds = Rect::new(0.0, 0.0, tree.width, tree.height);
     // A captured element may lie outside the page (a fixed one past its
-    // end): culling must not drop it.
-    if let Some((_, VtMode::Capture(n))) = vt {
-        if let Some((_, r)) = tree.box_in_document(ctx.doc, n) {
-            let (x0, y0) = (bounds.x.min(r.x), bounds.y.min(r.y));
-            let (x1, y1) = (bounds.right().max(r.right()), bounds.bottom().max(r.bottom()));
-            bounds = Rect::new(x0, y0, x1 - x0, y1 - y0);
-        }
+    // end, in any writing mode): culling must not drop it.
+    if let Some((_, VtMode::Capture(_))) = vt {
+        bounds = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
     }
     // Canvas background: the root's background propagates to the viewport,
     // falling back to the body's.
