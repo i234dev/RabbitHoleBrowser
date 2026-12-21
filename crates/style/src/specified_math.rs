@@ -69,7 +69,7 @@ pub fn property_expect(name: &str, components: usize) -> Expect {
         | "padding-block-end" | "padding-inline-start" | "padding-inline-end" | "top" | "right" | "bottom" | "left"
         | "inset" | "inset-block" | "inset-inline" | "inset-block-start" | "inset-block-end" | "inset-inline-start"
         | "inset-inline-end" | "flex-basis" | "text-indent" | "gap" | "row-gap" | "column-gap" | "grid-gap"
-        | "grid-row-gap" | "grid-column-gap" | "vertical-align" | "border-top-left-radius" | "border-top-right-radius"
+        | "grid-row-gap" | "grid-column-gap" | "vertical-align" | "baseline-shift" | "border-top-left-radius" | "border-top-right-radius"
         | "border-bottom-left-radius" | "border-bottom-right-radius" | "border-start-start-radius"
         | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius" | "border-radius"
         | "background-position-x" | "background-position-y" | "translate" | "font-size" | "letter-spacing"

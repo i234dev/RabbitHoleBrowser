@@ -11,7 +11,7 @@ pub(super) fn handles(name: &str) -> bool {
         "text-transform" | "word-break" | "overflow-wrap" | "word-wrap" | "line-break" | "hyphens" | "text-justify" | "text-align-last"
             | "hyphenate-character" | "text-indent" | "tab-size" | "letter-spacing" | "word-spacing" | "text-align"
             | "text-autospace" | "text-spacing-trim" | "hanging-punctuation" | "text-group-align"
-            | "text-box" | "text-box-edge" | "text-box-trim" | "baseline-source" | "alignment-baseline" | "dominant-baseline"
+            | "text-box" | "text-box-edge" | "text-box-trim" | "baseline-source" | "baseline-shift" | "alignment-baseline" | "dominant-baseline"
     )
 }
 
@@ -109,6 +109,16 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
             }
         }
         "text-indent" => text_indent(&parts),
+        // `<length-percentage> | sub | super | top | center | bottom`.
+        "baseline-shift" => match parts.as_slice() {
+            [c @ [Token::Function(_), ..]] => match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) {
+                Some(Some(v)) => Some(v),
+                Some(None) => None,
+                None => Some(tokens_to_css(c)),
+            },
+            [c] => keyword(&parts, &["sub", "super", "top", "center", "bottom"]).or_else(|| length(c, true, true)),
+            _ => None,
+        },
         // Valid values serialize as written.
         "hanging-punctuation" => {
             rabbithole_style::props::keyword_props::specified_checked(name, &parts)?.map(|_| tokens_to_css(tokens))

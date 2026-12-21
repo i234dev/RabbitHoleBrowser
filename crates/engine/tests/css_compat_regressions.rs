@@ -3162,3 +3162,13 @@ fn baseline_shift_animates_and_composes_lengths() {
         out.join(' ')";
     assert_eq!(eval(&e, &mut page, js), "150px 200px 250px 10px");
 }
+
+#[test]
+fn baseline_shift_validates_values_set_through_cssom() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); const out = []; \
+        for (const v of ['5', '-10px 20%', 'calc(2em + 3ex), 0', 'sub super', '20px sub', '0', 'calc(2em + 3ex)', '20%', 'center']) { t.style.baselineShift = ''; t.style.baselineShift = v; out.push(t.style.baselineShift); } \
+        out.push(CSS.supports('baseline-shift', '5'), CSS.supports('baseline-shift', 'top')); \
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "|||||0px|calc(2em + 3ex)|20%|center|false|true");
+}
