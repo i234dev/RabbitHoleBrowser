@@ -327,6 +327,31 @@ enum Kind {
     Num,
     Len,
     Res,
+    /// A product or quotient of dimensions that is none of the above
+    /// (`1px * 1em`): the exponents of the length and the resolution
+    /// (CSS Values 4 §10.9.2, type checking). Only usable as an
+    /// intermediate; dividing it back gives `Len` again.
+    Mixed(i8, i8),
+}
+
+impl Kind {
+    fn exponents(self) -> (i8, i8) {
+        match self {
+            Kind::Num => (0, 0),
+            Kind::Len => (1, 0),
+            Kind::Res => (0, 1),
+            Kind::Mixed(l, r) => (l, r),
+        }
+    }
+
+    fn of(len: i8, res: i8) -> Kind {
+        match (len, res) {
+            (0, 0) => Kind::Num,
+            (1, 0) => Kind::Len,
+            (0, 1) => Kind::Res,
+            (l, r) => Kind::Mixed(l, r),
+        }
+    }
 }
 
 type Quantity = (f64, Kind);
@@ -415,10 +440,11 @@ fn math_product(t: &[&Token], pos: &mut usize, env: Option<&MediaEnv>) -> Option
     while let Some(Token::Delim(op @ ('*' | '/'))) = t.get(*pos).map(|t| *t) {
         *pos += 1;
         let r = math_unit(t, pos, env)?;
+        let ((al, ar), (rl, rr)) = (acc.1.exponents(), r.1.exponents());
+        // Dimensions multiply (exponents add) and divide (exponents subtract).
         acc = match *op {
-            '*' if acc.1 == Kind::Num => (acc.0 * r.0, r.1),
-            '*' if r.1 == Kind::Num => (acc.0 * r.0, acc.1),
-            '/' if r.1 == Kind::Num && r.0 != 0.0 => (acc.0 / r.0, acc.1),
+            '*' => (acc.0 * r.0, Kind::of(al.checked_add(rl)?, ar.checked_add(rr)?)),
+            '/' if r.0 != 0.0 => (acc.0 / r.0, Kind::of(al.checked_sub(rl)?, ar.checked_sub(rr)?)),
             _ => return None,
         };
     }
@@ -1358,6 +1384,15 @@ mod tests {
         assert!(m("(width: calc(50vw + 400px))") && !m("(width: calc(50vw + 401px))"));
         assert!(m("(height: calc(50vh + 300px))") && m("(min-height: calc(100vh - 5em))") && m("(min-width: calc(100vw - 1px))") && m("(width: calc(100vw))"));
         assert!(!m("(width: calc(1vw + 1))"));
+    }
+
+    #[test]
+    fn products_and_quotients_of_lengths_type_check_by_dimension() {
+        // CSS Values 4 §10.9.2: length * length / length is a length; length / length a number.
+        assert!(m("(width: calc(800px / 1em * 1em))"));
+        assert!(m("(width: calc(100vw * 1px / 1px))"));
+        assert!(m("(width: calc(100vw / 1px * 1px))") && m("(width: calc(100vh / 1px * 1px + 200px))"));
+        assert!(!m("(width: calc(800px * 1px))") && !m("(width: calc(800px / 1px))"));
     }
 
     /// Sets the thread's device pixel ratio and restores it on drop (tests
