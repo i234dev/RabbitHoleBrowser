@@ -36,14 +36,23 @@ fn restyle_time_with_many_attribute_and_logical_selectors() {
     let mut e = Engine::new_bundled_fonts_only();
     e.scripting = true;
     e.loader.load_scripts = true;
-    let mut page = e.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
-    let mut times = Vec::new();
-    for i in 0..7 {
+    let url = Url::parse("https://example.test/").unwrap();
+    let mut loads = Vec::new();
+    let mut page = None;
+    for _ in 0..4 {
+        let start = Instant::now();
+        page = Some(e.load_html(&html, url.clone(), Viewport { width: 800.0, height: 600.0 }));
+        loads.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut page = page.unwrap();
+    let mut restyles = Vec::new();
+    for i in 0..5 {
         e.eval_in_page(&mut page, &format!("document.body.setAttribute('data-t', '{i}'); void 0"));
         let start = Instant::now();
-        let out = e.eval_in_page(&mut page, "getComputedStyle(document.querySelector('section:nth-child(7) div:nth-child(9)')).marginLeft");
-        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        let out = e.eval_in_page(&mut page, "String(document.body.offsetHeight)");
+        restyles.push(start.elapsed().as_secs_f64() * 1000.0);
         assert!(!out.is_empty());
     }
-    eprintln!("PERF restyle_ms {:?}", times.iter().map(|t| (t * 10.0).round() / 10.0).collect::<Vec<_>>());
+    let r = |v: &[f64]| v.iter().map(|t| (t * 10.0).round() / 10.0).collect::<Vec<_>>();
+    eprintln!("PERF load_ms {:?} restyle_ms {:?}", r(&loads), r(&restyles));
 }
