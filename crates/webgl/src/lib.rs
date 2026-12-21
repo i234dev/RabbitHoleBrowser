@@ -4,6 +4,7 @@ mod blend;
 mod format;
 mod framebuffer;
 pub mod gl;
+mod pool;
 mod preprocessor;
 mod raster;
 mod glsl;

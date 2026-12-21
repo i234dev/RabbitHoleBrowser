@@ -436,6 +436,14 @@ impl Context {
             }
             let ctx: &Context = self;
             let run = |band: &mut Band, fmem: &mut [u32]| {
+                #[cfg(test)]
+                if parallel {
+                    let mut seen = PARALLEL_THREADS.lock().unwrap();
+                    let id = std::thread::current().id();
+                    if !seen.contains(&id) {
+                        seen.push(id);
+                    }
+                }
                 for t in triangles {
                     if t.bounds[1] < band.rows.1 && t.bounds[3] > band.rows.0 {
                         ctx.rasterize_band(t, e, fmem, band, parallel);
@@ -451,17 +459,13 @@ impl Context {
             } else {
                 let queue = std::sync::Mutex::new(bands.into_iter());
                 let total = std::sync::atomic::AtomicU64::new(0);
-                std::thread::scope(|s| {
-                    for _ in 0..threads {
-                        s.spawn(|| {
-                            let mut local = fmem.to_vec();
-                            loop {
-                                let next = queue.lock().unwrap().next();
-                                let Some(mut band) = next else { break };
-                                run(&mut band, &mut local);
-                                total.fetch_add(band.samples, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        });
+                crate::pool::run_parallel(threads, &|| {
+                    let mut local = fmem.to_vec();
+                    loop {
+                        let next = queue.lock().unwrap().next();
+                        let Some(mut band) = next else { break };
+                        run(&mut band, &mut local);
+                        total.fetch_add(band.samples, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
                 total.into_inner()
@@ -631,7 +635,7 @@ const BAND_ROWS: usize = 16;
 /// Estimated shading work (samples × fragment code size) above which a draw
 /// runs on several threads.
 const PARALLEL_WORK: usize = 4 * 1024 * 1024;
-const MAX_THREADS: usize = 8;
+pub(crate) const MAX_THREADS: usize = 8;
 
 /// The framebuffer images of one band of rows during a triangle pass.
 struct Band<'a> {
@@ -1051,5 +1055,81 @@ impl glsl::Textures for TexAccess<'_> {
         d.rows.insert((site, x), (y, v));
         d.est.insert(site, (dx, dy));
         (dx, dy)
+    }
+}
+
+/// Threads that shaded a band of a parallel draw (test builds only).
+#[cfg(test)]
+static PARALLEL_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::gl::*;
+
+    /// Both tests run parallel draws; the thread count is only meaningful alone.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn heavy_context() -> Context {
+        let mut c = Context::new_webgl2(512, 512).unwrap();
+        let p = c.create_program();
+        let mut body = String::new();
+        for i in 0..40 {
+            body.push_str(&format!("x = sin(x * {}.5 + uv.x) * 0.5 + 0.5;", i + 1));
+        }
+        let fs = format!("#version 300 es\nprecision highp float;in vec2 uv;out vec4 o;void main(){{float x = uv.y;{body}o=vec4(x,uv,1.0);}}");
+        for (kind, src) in [
+            (VERTEX_SHADER, "#version 300 es\nlayout(location=0) in vec2 a;out vec2 uv;void main(){uv=a*0.5+0.5;gl_Position=vec4(a,0.0,1.0);}".to_string()),
+            (FRAGMENT_SHADER, fs),
+        ] {
+            let s = c.create_shader(kind).unwrap();
+            c.shader_source(s, &src).unwrap();
+            c.compile_shader(s).unwrap();
+            assert!(c.shader_compile_status(s).unwrap(), "{}", c.shader_info_log(s).unwrap());
+            c.attach_shader(p, s).unwrap();
+        }
+        c.link_program(p).unwrap();
+        c.use_program(p).unwrap();
+        let b = c.create_buffer();
+        c.bind_buffer(ARRAY_BUFFER, b).unwrap();
+        let v: Vec<u8> = [-1f32, -1., 1., -1., -1., 1., 1., -1., 1., 1., -1., 1.].iter().flat_map(|x| x.to_le_bytes()).collect();
+        c.buffer_data(ARRAY_BUFFER, &v).unwrap();
+        c.vertex_attrib_pointer(0, 2, FLOAT, false, 0, 0).unwrap();
+        c.enable_vertex_attrib_array(0, true).unwrap();
+        c
+    }
+
+    #[test]
+    fn parallel_draws_reuse_a_fixed_set_of_threads() {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            return;
+        }
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        PARALLEL_THREADS.lock().unwrap().clear();
+        let mut c = heavy_context();
+        for _ in 0..12 {
+            c.draw_arrays(TRIANGLES, 0, 6).unwrap();
+        }
+        let used = PARALLEL_THREADS.lock().unwrap().len();
+        assert!(used > 1, "the draw never ran in parallel");
+        assert!(used <= MAX_THREADS, "12 parallel draws ran on {used} different threads (limit {MAX_THREADS})");
+    }
+
+    #[test]
+    fn parallel_result_matches_the_serial_pass() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = heavy_context();
+        c.draw_arrays(TRIANGLES, 0, 6).unwrap();
+        let parallel = c.read_pixels(0, 0, 512, 512).unwrap();
+        // A 16-row viewport scissor draws the same pixels as a serial pass.
+        let mut d = heavy_context();
+        d.enable_scissor(true);
+        let mut serial = Vec::new();
+        for y in 0..32 {
+            d.scissor(0, y * 16, 512, 16).unwrap();
+            d.draw_arrays(TRIANGLES, 0, 6).unwrap();
+        }
+        serial.extend(d.read_pixels(0, 0, 512, 512).unwrap());
+        assert!(parallel == serial, "parallel and serial passes differ");
     }
 }
