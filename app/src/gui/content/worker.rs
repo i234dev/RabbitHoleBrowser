@@ -1349,6 +1349,11 @@ impl Worker {
                     self.reset_scale_tracking();
                 }
                 self.apply_offscreen();
+                if !active {
+                    // What the hidden tab gives up below stays resident in the
+                    // allocator (S8 idle renderers held ~20 MB free) until a purge.
+                    crate::gui::memlog::purge_later();
+                }
                 if active {
                     self.dirty = true;
                 }

@@ -158,6 +158,23 @@ fn content_thread_panic_reports_crash() {
 }
 
 #[test]
+fn a_tab_sent_to_the_background_asks_for_a_purge() {
+    // Dropping the hidden tab's paint cache frees memory the allocator keeps
+    // resident until it is purged (S8 idle renderers held ~20 MB free).
+    let (sink, rx) = sink();
+    let h = spawn(61, &sink);
+    load(&h, "<p>hello</p>");
+    assert!(wait_for(&rx, 61, Duration::from_secs(20), is_frame).is_some(), "first frame");
+    let before = crate::gui::memlog::purge_requests();
+    h.send(ToContent::SetActive(false));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while crate::gui::memlog::purge_requests() == before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(crate::gui::memlog::purge_requests() > before, "no purge was requested when the tab went to the background");
+}
+
+#[test]
 fn first_frame_and_commit_for_html() {
     let (sink, rx) = sink();
     let h = spawn(1, &sink);

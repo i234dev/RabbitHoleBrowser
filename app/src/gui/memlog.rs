@@ -70,19 +70,38 @@ pub fn heap_in_use() -> (usize, usize) {
     (0, 0)
 }
 
+static PURGE_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many purges were requested in this process (tests, diagnostics).
+pub fn purge_requests() -> u64 {
+    PURGE_REQUESTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Hand freed allocator memory back to the OS (bionic `M_PURGE`).
 pub fn purge() {
     #[cfg(target_os = "android")]
     {
         const M_PURGE: i32 = -101;
-        // SAFETY: plain libc call.
-        unsafe { mallopt(M_PURGE, 0) };
+        const M_DECAY_TIME: i32 = -100;
+        // SAFETY: plain libc calls.
+        unsafe {
+            if mallopt(M_PURGE, 0) == 0 {
+                // Android 9 and older (jemalloc) do not know M_PURGE: the call
+                // does nothing and an idle process keeps its dirty pages (the
+                // decay runs on allocation activity). Switching the decay time
+                // off purges every arena at once; then decay goes back on.
+                mallopt(M_DECAY_TIME, 0);
+                mallopt(M_DECAY_TIME, 1);
+            }
+        }
     }
 }
 
 /// Purge a moment from now, once threads that were told to free their
 /// memory have done so.
 pub fn purge_later() {
+    PURGE_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "android")]
     let _ = std::thread::Builder::new().name("purge".into()).spawn(|| {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         purge();
