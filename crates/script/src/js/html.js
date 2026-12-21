@@ -276,14 +276,20 @@
     constructor() { ILLEGAL(); }
     get size() { return this[S].size; }
     has(v) { return this[S].has(String(v)); }
-    add(v) { this[S].add(String(v)); return this; }
-    delete(v) { return this[S].delete(String(v)); }
-    clear() { this[S].clear(); }
+    add(v) { this[S].add(String(v)); syncStates(this); return this; }
+    delete(v) { const r = this[S].delete(String(v)); syncStates(this); return r; }
+    clear() { this[S].clear(); syncStates(this); }
     forEach(cb, t) { this[S].forEach((v) => cb.call(t, v, v, this)); }
     entries() { return this[S].entries(); } keys() { return this[S].keys(); } values() { return this[S].values(); }
     [Symbol.iterator]() { return this[S].values(); }
   }
   tag(CustomStateSet, 'CustomStateSet');
+  // `:state()` reads the states from the element (see setCustomStates).
+  const statesOwner = new WeakMap();
+  function syncStates(set) {
+    const el = statesOwner.get(set);
+    if (el) N.setCustomStates(el, Array.from(set[S]).join('\u001f'));
+  }
   const internalsOf = new WeakMap();
   const getInternals = internalsOf.get.bind(internalsOf);
   const setInternals = internalsOf.set.bind(internalsOf);
@@ -367,6 +373,7 @@
     if (!this.localName.includes('-')) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", 'NotSupportedError');
     const states = Object.create(CustomStateSet.prototype);
     hidden(states, S, new Set());
+    statesOwner.set(states, this);
     const i = Object.create(ElementInternals.prototype);
     hidden(i, S, { el: this, state: null, flags: {}, message: '', anchor: null, aria: {}, states });
     setInternals(this, i);

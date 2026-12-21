@@ -1172,6 +1172,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "readFetchBody", 1, crate::fetch::fetch_read_body);
     realm.define_method(o, "cancelFetchBody", 1, crate::fetch::fetch_cancel_body);
     realm.define_method(o, "markFocusable", 1, crate::element::mark_focusable);
+    realm.define_method(o, "setCustomStates", 2, crate::element::set_custom_states);
     realm.define_method(o, "imageLoadNow", 1, crate::element::image_load_now);
     realm.define_method(o, "documentNode", 0, document_root);
     realm.define_method(o, "incumbentWindow", 0, incumbent_window);

@@ -691,7 +691,7 @@
       const selector = this[S].selector;
       const nested = !!styleAncestor(this[S].parentRule, true);
       const legacy = /:(?:before|after|first-line|first-letter)\b/i.test(selector);
-      if (!nested && !legacy && !/[\s*|]/.test(selector) && !/:nth-/i.test(selector)) return selector;
+      if (!nested && !legacy && !/[\s*|,>+~\[(]/.test(selector) && !/:nth-/i.test(selector)) return selector;
       let out = N.cssomSerializeSelector(selector, selector.includes('|') || selector.includes('*') ? selectorNamespaces(this) : '', nested);
       // The legacy single-colon pseudo-elements serialize with two colons,
       // and an attribute in "no namespace" drops its empty prefix.

@@ -2362,6 +2362,7 @@ pub(crate) fn cssom_serialize_selector(realm: &mut Realm, _: Value, args: &[Valu
     let selector = rabbithole_css::selector::serialize_type_selectors(&selector, &namespaces);
     let nested = realm.to_boolean(&arg(args, 2));
     let selector = if nested { rabbithole_css::selector::serialize_nested_selectors(&selector) } else { selector };
+    let selector = rabbithole_css::selector::canonical_selector_spacing(&selector);
     Ok(Value::str(&rabbithole_css::selector::canonical_nth(&selector)))
 }
 

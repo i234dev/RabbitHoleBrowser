@@ -26,7 +26,12 @@ pub enum AttrOp {
 pub struct AttrSelector {
     pub any_namespace: bool,
     pub namespace: Option<Arc<str>>,
+    /// The attribute name, ASCII-lowercased (what an HTML element in an HTML
+    /// document is matched with).
     pub name: String,
+    /// The name as written when it has uppercase letters: any other element
+    /// (SVG, XML documents) is matched case-sensitively with it.
+    pub exact_name: Option<Box<str>>,
     pub op: AttrOp,
     pub value: String,
     pub case_insensitive: bool,
@@ -95,6 +100,8 @@ pub enum Pseudo {
     /// to submit their form).
     UserValid,
     UserInvalid,
+    /// `:state(<ident>)`: a custom state of a custom element.
+    State(String),
     InRange,
     OutOfRange,
     Default,
@@ -452,6 +459,9 @@ pub struct SelectorParser<'a> {
     in_has: bool,
     /// Feature queries must detect invalid branches even inside :is() and :where().
     pub(crate) support_query: bool,
+    /// Inside `:host()` or `::slotted()`: only a compound selector (no
+    /// combinators), also within nested `:is()`, `:where()` and `:not()`.
+    compound_only: bool,
     toks: &'a [Token],
     pos: usize,
     /// An unknown pseudo-class was read (it never matches; the rule does
@@ -472,11 +482,11 @@ pub struct SelectorParser<'a> {
 
 impl<'a> SelectorParser<'a> {
     pub fn new(toks: &'a [Token]) -> Self {
-        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, support_query: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, support_query: false, compound_only: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
     }
 
     pub(crate) fn nested(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
-        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, support_query: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, support_query: false, compound_only: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
     }
 
     pub(crate) fn scoped(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
@@ -484,7 +494,7 @@ impl<'a> SelectorParser<'a> {
     }
 
     fn subparser(&self, toks: &'a [Token]) -> Self {
-        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, support_query: self.support_query, unknown_pseudo: false, eof_closes: self.eof_closes, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, support_query: self.support_query, compound_only: self.compound_only, unknown_pseudo: false, eof_closes: self.eof_closes, vt_pseudo: 0, vt_seen: false, vt_last: false }
     }
 
     fn nesting(&self) -> Pseudo {
@@ -586,6 +596,9 @@ impl<'a> SelectorParser<'a> {
             if self.vt_last {
                 return None;
             }
+            if self.compound_only {
+                return None;
+            }
             let c = self.parse_compound()?;
             compounds.push(c);
             combinators.push(comb);
@@ -596,6 +609,13 @@ impl<'a> SelectorParser<'a> {
         for (i, c) in compounds.iter().enumerate() {
             if c.pseudo_element.is_some() && i != n - 1 {
                 return None;
+            }
+            // `::slotted()` ends the selector, except for pseudo-elements
+            // (`::slotted(a)::before`).
+            if let Some(at) = c.pseudos.iter().position(|p| matches!(p, Pseudo::Slotted(_))) {
+                if i != n - 1 || c.pseudos[at + 1..].iter().any(|p| !matches!(p, Pseudo::Never)) {
+                    return None;
+                }
             }
             if let Some(at) = c.pseudos.iter().position(|p| matches!(p, Pseudo::Part(_))) {
                 if i != n - 1 || c.pseudos[at + 1..].iter().any(|p| !allowed_after_part(p, false)) {
@@ -679,7 +699,7 @@ impl<'a> SelectorParser<'a> {
                     if cls.ends_with('-') && self.peek() == Some(&Token::Delim('*')) {
                         self.pos += 1;
                         attrs.push(AttrSelector {
-                            any_namespace: false, namespace: None, name: "class".into(),
+                            any_namespace: false, namespace: None, name: "class".into(), exact_name: None,
                             op: AttrOp::ClassPrefix, value: cls, case_insensitive: false, html_case_insensitive: false,
                         });
                     } else {
@@ -707,6 +727,10 @@ impl<'a> SelectorParser<'a> {
                     }
                     match parsed {
                         PseudoParse::Class(p) => {
+                            // `:state()` follows `::part()`, not another pseudo-element.
+                            if c.pseudo_element.is_some() && matches!(p, Pseudo::State(_)) {
+                                return None;
+                            }
                             // Highlight pseudo-elements take no user-action
                             // pseudo-classes (CSS Pseudo-Elements 4 §3.2).
                             if matches!(c.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::Highlight(_)))
@@ -750,20 +774,21 @@ impl<'a> SelectorParser<'a> {
             Some([Token::Delim('|'), ..]) => self.pos += 1,
             _ => {}
         }
-        let name = match self.bump() {
-            Some(Token::Ident(n)) => n.to_ascii_lowercase(),
+        let (name, exact_name) = match self.bump() {
+            Some(Token::Ident(n)) => (n.to_ascii_lowercase(), n.bytes().any(|b| b.is_ascii_uppercase()).then(|| n.as_str().into())),
             _ => return None,
         };
         self.skip_ws();
         let op = match self.peek() {
             None if self.eof_closes => {
-                return Some(AttrSelector { any_namespace, namespace, name, op: AttrOp::Exists, value: String::new(), case_insensitive: false, html_case_insensitive: false });
+                return Some(AttrSelector { any_namespace, namespace, name, exact_name, op: AttrOp::Exists, value: String::new(), case_insensitive: false, html_case_insensitive: false });
             }
             Some(Token::CloseBracket) => {
                 self.pos += 1;
                 return Some(AttrSelector {
                     any_namespace, namespace,
                     name,
+                    exact_name,
                     op: AttrOp::Exists,
                     value: String::new(),
                     case_insensitive: false,
@@ -816,6 +841,7 @@ impl<'a> SelectorParser<'a> {
         Some(AttrSelector {
             any_namespace, namespace,
             name,
+            exact_name,
             op,
             html_case_insensitive,
             value,
@@ -856,9 +882,10 @@ impl<'a> SelectorParser<'a> {
                 if pseudo_element {
                     // Pseudo-elements without styling here (::-webkit-scrollbar,
                     // ::cue, ...) never match; other names are invalid.
-                    let valid = lname.starts_with('-')
+                    // Only the `-webkit-` prefix is accepted for compatibility.
+                    let valid = lname.starts_with("-webkit-")
                         || matches!(lname.as_str(), "cue" | "cue-region" | "view-transition" | "details-content" | "checkmark" | "picker-icon"
-                            | "column" | "scroll-marker" | "scroll-marker-group" | "search-text" | "first-letter" | "first-line" | "spelling-error"
+                            | "column" | "scroll-marker" | "scroll-marker-group" | "search-text" | "slider-thumb" | "slider-track" | "slider-fill" | "first-letter" | "first-line" | "spelling-error"
                             | "grammar-error" | "target-text");
                     if !valid {
                         self.unknown_pseudo = true;
@@ -955,8 +982,14 @@ impl<'a> SelectorParser<'a> {
                         };
                     }
                     if lname == "slotted" {
+                        // `::slotted( <compound-selector> )` (CSS Scoping 1 §3.2.2).
                         let mut sub = self.subparser(inner);
-                        return Some(PseudoParse::Class(Pseudo::Slotted(sub.parse_list_forgiving())));
+                        sub.compound_only = true;
+                        let list = sub.parse_list()?;
+                        if list.len() != 1 || list[0].pseudo_element.is_some() || sub.unknown_pseudo {
+                            return None;
+                        }
+                        return Some(PseudoParse::Class(Pseudo::Slotted(list)));
                     }
                     if lname == "view-transition" {
                         return None;
@@ -1009,8 +1042,10 @@ impl<'a> SelectorParser<'a> {
                 }
                 Some(PseudoParse::Class(match lname.as_str() {
                     "host" | "host-context" => {
+                        // `:host( <compound-selector> )` (CSS Scoping 1 §3.1).
                         let mut sub = self.subparser(inner);
-                        let list = sub.parse_list_forgiving();
+                        sub.compound_only = true;
+                        let list = sub.parse_list()?;
                         if lname == "host" {
                             Pseudo::Host(list)
                         } else {
@@ -1065,6 +1100,7 @@ impl<'a> SelectorParser<'a> {
                             if lname != "nth-child" && lname != "nth-last-child" { return None; }
                             let (a, b) = parse_nth(&inner[..i])?;
                             let mut sub = self.subparser(&inner[i + 1..]);
+                            sub.compound_only = false;
                             let list = sub.parse_list()?;
                             if list.iter().any(|s| s.pseudo_element.is_some() || s.compounds.iter().any(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Never | Pseudo::Slotted(_))))) { return None; }
                             return Some(PseudoParse::Class(if lname == "nth-child" { Pseudo::NthChildOf(a, b, list) } else { Pseudo::NthLastChildOf(a, b, list) }));
@@ -1080,6 +1116,7 @@ impl<'a> SelectorParser<'a> {
                     "has" => {
                         let mut sub = self.subparser(inner);
                         sub.in_has = true;
+                        sub.compound_only = false;
                         Pseudo::Has(sub.parse_relative_list()?)
                     }
                     "lang" => {
@@ -1126,6 +1163,17 @@ impl<'a> SelectorParser<'a> {
                         }
                         Pseudo::Heading(levels)
                     }
+                    "state" => {
+                        // `:state( <ident> )` (HTML "custom state pseudo-class").
+                        let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                        match toks.as_slice() {
+                            [Token::Ident(name)] => {
+                                if pseudo_element { return None; }
+                                Pseudo::State(name.clone())
+                            }
+                            _ => return None,
+                        }
+                    }
                     "dir" => {
                         let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
                         match toks.as_slice() {
@@ -1137,7 +1185,12 @@ impl<'a> SelectorParser<'a> {
                         }
                     }
                     _ if self.in_has => return None,
-                    _ => Pseudo::Never,
+                    // An unknown functional pseudo-class is invalid, like an
+                    // unknown identifier one.
+                    _ => {
+                        self.unknown_pseudo = true;
+                        Pseudo::Never
+                    }
                 }))
             }
             _ => None,
@@ -1187,13 +1240,20 @@ impl<'a> SelectorParser<'a> {
             if self.peek().is_none() {
                 break;
             }
+            let entry_start = self.pos;
             match self.parse_complex() {
                 Some(s) => list.push(s),
                 None => {
-                    // skip to next comma
+                    // Skip to the next comma outside of any block (a comma
+                    // inside `[...]` or `(...)` does not separate entries).
+                    self.pos = entry_start;
+                    let mut depth = 0usize;
                     while let Some(t) = self.peek() {
-                        if *t == Token::Comma {
-                            break;
+                        match t {
+                            Token::Comma if depth == 0 => break,
+                            Token::Function(_) | Token::OpenParen | Token::OpenBracket | Token::OpenBrace => depth += 1,
+                            Token::CloseParen | Token::CloseBracket | Token::CloseBrace => depth = depth.saturating_sub(1),
+                            _ => {}
                         }
                         self.pos += 1;
                     }
@@ -1328,6 +1388,160 @@ pub fn serialize_type_selectors(source: &str, declarations: &[Token]) -> String 
     result.trim().to_owned()
 }
 
+/// CSSOM "serialize a selector" spacing (Selectors 4 §19): a single space
+/// for a descendant combinator, a space on both sides of `>`, `+` and `~`,
+/// `, ` between list entries, no space inside the parentheses of the
+/// selector-taking pseudo-classes, and attribute selectors with a quoted
+/// value (`[att="val" i]`). Arguments of other functions (`:nth-child()`,
+/// `:lang()`, ...) keep their source text.
+pub fn canonical_selector_spacing(source: &str) -> String {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Ctx {
+        Sel,
+        Raw,
+    }
+    let mut lexer = crate::Tokenizer::new(source);
+    let mut tokens: Vec<(Token, &str)> = Vec::new();
+    let mut start = 0;
+    while let Some(token) = lexer.next_token() {
+        let end = lexer.position();
+        tokens.push((token, &source[start..end]));
+        start = end;
+    }
+    let quote = |v: &str| {
+        let mut q = String::from("\"");
+        for c in v.chars() {
+            match c {
+                '"' | '\\' => {
+                    q.push('\\');
+                    q.push(c);
+                }
+                c if (c as u32) < 0x20 || c as u32 == 0x7f => q.push_str(&format!("\\{:x} ", c as u32)),
+                c => q.push(c),
+            }
+        }
+        q.push('"');
+        q
+    };
+    let mut out = String::with_capacity(source.len() + 8);
+    let mut stack = vec![Ctx::Sel];
+    let mut pending_ws = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let (t, raw) = &tokens[i];
+        let ctx = *stack.last().unwrap_or(&Ctx::Sel);
+        if ctx == Ctx::Raw {
+            match t {
+                Token::Function(_) | Token::OpenParen | Token::OpenBracket => stack.push(Ctx::Raw),
+                Token::CloseParen | Token::CloseBracket => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+            match t {
+                Token::Whitespace => out.push(' '),
+                _ => out.push_str(raw),
+            }
+            i += 1;
+            continue;
+        }
+        match t {
+            Token::Whitespace => {
+                pending_ws = true;
+                i += 1;
+                continue;
+            }
+            Token::Comma => {
+                out.push_str(", ");
+                pending_ws = false;
+                i += 1;
+                continue;
+            }
+            Token::Delim(c @ ('>' | '+' | '~')) => {
+                if !(out.is_empty() || out.ends_with(' ') || out.ends_with('(')) {
+                    out.push(' ');
+                }
+                out.push(*c);
+                out.push(' ');
+                pending_ws = false;
+                i += 1;
+                continue;
+            }
+            Token::CloseParen => {
+                pending_ws = false;
+                stack.pop();
+                out.push(')');
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if pending_ws && !out.is_empty() && !out.ends_with(' ') && !out.ends_with('(') {
+            out.push(' ');
+        }
+        pending_ws = false;
+        match t {
+            Token::Function(name) => {
+                let selector_args = ["is", "not", "has", "where", "host", "host-context", "slotted", "matches", "-webkit-any", "-moz-any"]
+                    .iter()
+                    .any(|n| name.eq_ignore_ascii_case(n));
+                stack.push(if selector_args { Ctx::Sel } else { Ctx::Raw });
+                out.push_str(raw);
+            }
+            Token::OpenParen => {
+                stack.push(Ctx::Raw);
+                out.push_str(raw);
+            }
+            Token::OpenBracket => {
+                // An attribute selector: find its end and rebuild it.
+                let close = tokens[i..].iter().position(|(t, _)| matches!(t, Token::CloseBracket)).map(|k| k + i);
+                let rebuilt = close.and_then(|close| {
+                    let inner: Vec<&(Token, &str)> = tokens[i + 1..close].iter().filter(|(t, _)| *t != Token::Whitespace).collect();
+                    if inner.iter().any(|(_, r)| r.starts_with("/*")) {
+                        return None;
+                    }
+                    let eq = inner.iter().position(|(t, _)| *t == Token::Delim('='));
+                    let Some(eq) = eq else {
+                        return Some(inner.iter().map(|(_, r)| *r).collect::<String>());
+                    };
+                    let mut name_end = eq;
+                    if eq > 0 && matches!(inner[eq - 1].0, Token::Delim('~' | '|' | '^' | '$' | '*')) && eq > 1 {
+                        name_end = eq - 1;
+                    }
+                    let name: String = inner[..name_end].iter().map(|(_, r)| *r).collect();
+                    let op: String = inner[name_end..=eq].iter().map(|(_, r)| *r).collect();
+                    let value = match inner.get(eq + 1).map(|(t, _)| t) {
+                        Some(Token::Ident(v) | Token::String(v)) => quote(v),
+                        _ => return None,
+                    };
+                    let flag = match inner.get(eq + 2).map(|(t, _)| t) {
+                        None => String::new(),
+                        Some(Token::Ident(f)) if inner.len() == eq + 3 => format!(" {f}"),
+                        _ => return None,
+                    };
+                    Some(format!("{name}{op}{value}{flag}"))
+                });
+                match (rebuilt, close) {
+                    (Some(text), Some(close)) => {
+                        out.push('[');
+                        out.push_str(&text);
+                        out.push(']');
+                        i = close + 1;
+                        continue;
+                    }
+                    _ => {
+                        stack.push(Ctx::Raw);
+                        out.push_str(raw);
+                    }
+                }
+            }
+            _ => out.push_str(raw),
+        }
+        i += 1;
+    }
+    out
+}
+
 /// CSSOM exposes the implicit nesting selector in each alternative.
 pub fn serialize_nested_selectors(source: &str) -> String {
     let mut lexer = crate::Tokenizer::new(source);
@@ -1374,8 +1588,10 @@ fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
     let mut t: &[Token] = toks;
     while let [Token::Whitespace, rest @ ..] = t { t = rest; }
     while let [rest @ .., Token::Whitespace] = t { t = rest; }
-    let int = |n: f64| (n.is_finite() && n.fract() == 0.0 && n.abs() <= i32::MAX as f64).then_some(n as i32);
-    let digits = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i32>().ok()).flatten();
+    // Integers beyond the 32-bit range are clamped (CSS Syntax 3 §4.3.12 and
+    // the engines' behavior), not rejected.
+    let int = |n: f64| (n.is_finite() && n.fract() == 0.0).then(|| n.clamp(-f64::from(i32::MAX), f64::from(i32::MAX)) as i32);
+    let digits = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i32>().unwrap_or(i32::MAX));
     // The `A` part and what follows the `n` in the same token.
     let (a, rest, after): (i32, String, &[Token]) = match t {
         [Token::Ident(k)] if k.eq_ignore_ascii_case("odd") => return Some((2, 1)),
@@ -1390,6 +1606,7 @@ fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
         _ => return None,
     };
     let mut after = after;
+    let signless_gap = matches!(after, [Token::Whitespace, ..]);
     while let [Token::Whitespace, r @ ..] = after { after = r; }
     match rest.as_str() {
         "" => match after {
@@ -1409,8 +1626,10 @@ fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
             [Token::Number(n, crate::NumberType::Integer)] => Some((a, int(*n)?)),
             _ => None,
         },
+        // `n-` then an unsigned integer after whitespace (`n-+1` is invalid:
+        // without the whitespace the number can only carry a sign).
         "-" => match after {
-            [Token::Number(n, crate::NumberType::Integer)] if *n >= 0.0 => Some((a, -int(*n)?)),
+            [Token::Number(n, crate::NumberType::Integer)] if *n >= 0.0 && signless_gap => Some((a, -int(*n)?)),
             _ => None,
         },
         r if r.starts_with('-') => {
@@ -2088,8 +2307,17 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
         }
     }
     for a in &c.attrs {
-        let ci = a.case_insensitive || (a.html_case_insensitive && doc.is_html && el.ns == rabbithole_dom::Namespace::Html);
-        let matches_value = |v: &str| a.op == AttrOp::Exists || if ci {
+        // The name of an attribute selector is lowercased only for an HTML
+        // element in an HTML document (Selectors 4 §6.3).
+        let html_el = doc.is_html && el.ns == rabbithole_dom::Namespace::Html;
+        let sel_name: &str = match &a.exact_name {
+            Some(exact) if !html_el => exact,
+            _ => &a.name,
+        };
+        // The HTML list of case-insensitive values applies to attributes
+        // without a namespace only.
+        let value_ci = |no_ns: bool| a.case_insensitive || (a.html_case_insensitive && html_el && no_ns);
+        let matches_value = |v: &str, ci: bool| a.op == AttrOp::Exists || if ci {
             attr_op_matches_ci(&a.op, v, &a.value)
         } else {
             attr_op_matches(&a.op, v, &a.value)
@@ -2099,10 +2327,10 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 let ns = doc.attr_namespace(node, name);
                 if !a.any_namespace && ns.unwrap_or("") != a.namespace.as_deref().unwrap_or("") { return false; }
                 let local = if ns.is_some() { name.rsplit(':').next().unwrap_or(name) } else { name };
-                local == a.name && matches_value(value)
+                local == sel_name && matches_value(value, value_ci(ns.is_none()))
             })
         } else {
-            el.attr(&a.name).is_some_and(|v| matches_value(v) && doc.attr_namespace(node, &a.name).is_none())
+            el.attr(sel_name).is_some_and(|v| matches_value(v, value_ci(true)) && doc.attr_namespace(node, sel_name).is_none())
         };
         if !ok {
             return false;
@@ -2164,8 +2392,13 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::Enabled | Pseudo::Disabled => {
                 let disabled = match el.tag.as_str() {
                     "input" | "button" | "select" | "textarea" | "fieldset" => Some(is_disabled_control(doc, node)),
-                    "optgroup" => Some(el.attr("disabled").is_some()),
-                    "option" => Some(el.attr("disabled").is_some() || doc.parent(node).is_some_and(|p| doc.is_element(p, "optgroup") && doc.attr(p, "disabled").is_some())),
+                    // An option or optgroup is also disabled by a disabled
+                    // select ancestor or a disabled fieldset (HTML
+                    // "selector-disabled").
+                    "optgroup" => Some(el.attr("disabled").is_some() || in_disabled_select(doc, node)),
+                    "option" => Some(el.attr("disabled").is_some()
+                        || doc.parent(node).is_some_and(|p| doc.is_element(p, "optgroup") && doc.attr(p, "disabled").is_some())
+                        || in_disabled_select(doc, node)),
                     _ => None,
                 };
                 disabled == Some(matches!(p, Pseudo::Disabled))
@@ -2202,6 +2435,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 };
                 candidate && (invalid == matches!(p, Pseudo::Invalid))
             }
+            Pseudo::State(name) => el.attr(STATES_ATTR).is_some_and(|v| v.split('\u{1f}').any(|s| s == name)),
             Pseudo::UserValid | Pseudo::UserInvalid => {
                 el.attr(USER_VALIDITY_ATTR).is_some()
                     && matches!(el.tag.as_str(), "input" | "textarea" | "select")
@@ -2312,6 +2546,19 @@ fn is_disabled_control(doc: &Document, node: NodeId) -> bool {
     false
 }
 
+/// Is the nearest `select` ancestor of an option or optgroup disabled
+/// (itself or by a disabled fieldset)?
+fn in_disabled_select(doc: &Document, node: NodeId) -> bool {
+    let mut cur = doc.parent(node);
+    while let Some(p) = cur {
+        if doc.is_element(p, "select") {
+            return is_disabled_control(doc, p);
+        }
+        cur = doc.parent(p);
+    }
+    false
+}
+
 fn is_read_write(doc: &Document, node: NodeId) -> bool {
     let Some(el) = doc.element(node) else { return false };
     match el.tag.as_str() {
@@ -2390,6 +2637,12 @@ fn range_state(doc: &Document, node: NodeId) -> Option<bool> {
 
 /// The internal attribute marking a control's user validity as set.
 pub const USER_VALIDITY_ATTR: &str = "data-rh-user-validity";
+/// A text control the user edited and has not left yet: its user validity
+/// is set on blur.
+pub const USER_EDITED_ATTR: &str = "data-rh-user-edited";
+/// The custom states of a custom element (`ElementInternals.states`),
+/// separated by U+001F; read by `:state()`.
+pub const STATES_ATTR: &str = "data-rh-states";
 
 /// Does the control suffer from a constraint violation (a validation
 /// candidate that is not valid)?
@@ -3026,6 +3279,9 @@ pub fn is_rtl(doc: &Document, node: NodeId) -> bool {
             Some("ltr") => return false,
             Some("auto") => return auto_rtl(doc, cur),
             _ if el.tag == "bdi" => return auto_rtl(doc, cur),
+            // An `input type=tel` without a valid `dir` is left-to-right
+            // whatever its parent's direction (HTML "the directionality").
+            _ if el.tag == "input" && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("tel")) => return false,
             _ => {}
         }
         match shadow_including_parent(doc, cur) {
@@ -3037,8 +3293,18 @@ pub fn is_rtl(doc: &Document, node: NodeId) -> bool {
 
 fn auto_rtl(doc: &Document, node: NodeId) -> bool {
     let Some(el) = doc.element(node) else { return false };
-    if el.tag == "textarea" || (el.tag == "input" && el.attr("type").is_none_or(|t| matches!(t.to_ascii_lowercase().as_str(), "text" | "search" | "tel" | "url" | "email"))) {
-        return el.attr("value").and_then(first_strong_rtl).unwrap_or(false);
+    // Auto-directionality form-associated elements use their (current) value.
+    let value_based = el.tag == "textarea"
+        || (el.tag == "input"
+            && match el.attr("type").map(str::to_ascii_lowercase) {
+                None => true,
+                Some(t) => {
+                    matches!(t.as_str(), "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "submit" | "reset" | "button")
+                        || !KNOWN_INPUT_TYPES.contains(&t.as_str())
+                }
+            });
+    if value_based {
+        return first_strong_rtl(&control_value_of(doc, node)).unwrap_or(false);
     }
     auto_direction(doc, node).unwrap_or(false)
 }
@@ -3061,5 +3327,164 @@ mod highlight_selector_tests {
         assert!(!valid("::highlight(x):active"));
         assert!(!valid(":not(::selection)"));
         assert!(valid("::before:hover"));
+    }
+}
+
+#[cfg(test)]
+mod serialization_spacing_tests {
+    use super::canonical_selector_spacing as c;
+
+    #[test]
+    fn combinators_and_lists_get_canonical_spacing() {
+        assert_eq!(c("div ol>li p"), "div ol > li p");
+        assert_eq!(c("a+b~c"), "a + b ~ c");
+        assert_eq!(c("a,b ,  c"), "a, b, c");
+        assert_eq!(c(":is(ul,ol,.list) > [hidden]"), ":is(ul, ol, .list) > [hidden]");
+        assert_eq!(c(":has(>a)"), ":has(> a)");
+    }
+
+    #[test]
+    fn logical_pseudo_classes_drop_inner_edge_whitespace() {
+        assert_eq!(c(":is(div )"), ":is(div)");
+        assert_eq!(c(":where( div )"), ":where(div)");
+        assert_eq!(c(":host(:is(div ))"), ":host(:is(div))");
+        assert_eq!(c(":is(,,,)"), ":is(, , , )");
+        assert_eq!(c(":is(::before:HOVER  )"), ":is(::before:HOVER)");
+    }
+
+    #[test]
+    fn attribute_values_are_quoted() {
+        assert_eq!(c("[att=val]"), "[att=\"val\"]");
+        assert_eq!(c("[att~=val]"), "[att~=\"val\"]");
+        assert_eq!(c("[att|=val]"), "[att|=\"val\"]");
+        assert_eq!(c("a[hreflang|='en']"), "a[hreflang|=\"en\"]");
+        assert_eq!(c("[ att = 'v' i ]"), "[att=\"v\" i]");
+        assert_eq!(c("[*|att^=v]"), "[*|att^=\"v\"]");
+        assert_eq!(c("[att]"), "[att]");
+    }
+
+    #[test]
+    fn other_function_arguments_are_untouched() {
+        assert_eq!(c(":nth-child(2n+1)"), ":nth-child(2n+1)");
+        assert_eq!(c(":lang(en,fr)"), ":lang(en,fr)");
+    }
+}
+
+#[cfg(test)]
+mod parse_validity_tests {
+    use super::*;
+    use crate::tokenizer::Tokenizer;
+
+    fn strict(s: &str) -> Option<Vec<Selector>> {
+        let toks = Tokenizer::tokenize(s);
+        SelectorParser::new(&toks).parse_list_strict()
+    }
+
+    #[test]
+    fn slotted_takes_one_compound_and_ends_the_selector() {
+        for ok in ["::slotted(bar)", "::slotted(*)", "::slotted(:not(foo))", "::slotted(:hover)", "::slotted(a)::before", "::slotted([attr=\"x\"])"] {
+            assert!(strict(ok).is_some(), "{ok}");
+        }
+        for bad in ["::slotted()", "::slotted(0)", ":slotted(foo)", "::slotted(foo):first-child", "::slotted(foo):hover", "::slotted(foo) + ::slotted(bar)", "::slotted(a b)"] {
+            assert!(strict(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn host_takes_a_compound_selector() {
+        assert!(strict(":host(.a:not(.b))").is_some());
+        assert!(strict(":host(:has(a b))").is_some());
+        for bad in [":host()", ":host(.a .b)", ":host(:not(.a .b))", ":host-context(a > b)"] {
+            assert!(strict(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unknown_functional_pseudo_classes_and_internal_pseudo_elements_are_invalid() {
+        for bad in [":part()", ":part(foo)", ":foo(bar)", "::-apple-attachment-controls-container", "::-internal-loading-auto-fill-button"] {
+            assert!(strict(bad).is_none(), "{bad}");
+        }
+        assert!(strict("::-webkit-scrollbar").is_some());
+    }
+
+    #[test]
+    fn anplusb_rejects_a_signed_number_after_a_minus_and_clamps_large_values() {
+        for bad in [":nth-child(n-+1)", ":nth-child(-n-+1)", ":nth-of-type(n-+1)"] {
+            assert!(strict(bad).is_none(), "{bad}");
+        }
+        assert!(strict(":nth-child(n- 1)").is_some());
+        assert_eq!(parse_nth(&Tokenizer::tokenize("99999999999999999999")), Some((0, i32::MAX)));
+        assert_eq!(parse_nth(&Tokenizer::tokenize("99999999999999999999n")), Some((i32::MAX, 0)));
+        assert_eq!(parse_nth(&Tokenizer::tokenize("2n+99999999999999999999")), Some((2, i32::MAX)));
+    }
+
+    #[test]
+    fn state_takes_one_identifier_and_follows_part_not_other_pseudo_elements() {
+        for ok in [":state(--foo)", ":state(bar)", ":state(--)", ":state(--0)", ":host(:state(--foo))", "my-input[type=\"foo\"]:state(--0)::before",
+            "::part(inner):state(bar)", "::part(inner):state(bar)::after"] {
+            assert!(strict(ok).is_some(), "{ok}");
+        }
+        for bad in [":state", ":state(", ":state()", ":state(0)", ":state(0rem)", ":state(url())", ":state(foo(1))", ":state(:host)", "my-input::after:state(foo)",
+            "::part(inner):state(bar)::before:state(foo)", "my-input::first-letter:state(foo)", "::slotted(foo):state(foo)"] {
+            assert!(strict(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_forgiving_list_entry_skips_commas_inside_blocks() {
+        let list = strict(":is(.x[a, .b, .c])").expect("valid");
+        let Some(Pseudo::Is(inner)) = list[0].compounds[0].pseudos.first() else { panic!("not :is()") };
+        assert!(inner.is_empty(), "{inner:?}");
+    }
+}
+
+#[cfg(test)]
+mod attribute_name_case_tests {
+    use super::*;
+    use crate::tokenizer::Tokenizer;
+
+    fn parse(s: &str) -> Selector {
+        SelectorParser::new(&Tokenizer::tokenize(s)).parse_list().expect("valid").remove(0)
+    }
+
+    #[test]
+    fn attribute_names_are_matched_case_sensitively_outside_html_documents() {
+        let xml = rabbithole_html::xml::parse_xml(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><div id="d" fooBar="1"/></body></html>"#);
+        let d = xml.element_by_id("d").unwrap();
+        assert!(matches(&parse("[fooBar]"), &xml, d));
+        assert!(!matches(&parse("[foobar]"), &xml, d));
+        // An HTML element in an HTML document lowercases the selector's name.
+        let html = rabbithole_html::parse("<div id=d fooBar=1></div>");
+        let d = html.element_by_id("d").unwrap();
+        assert!(matches(&parse("[fooBar]"), &html, d));
+        assert!(matches(&parse("[foobar]"), &html, d));
+    }
+
+    #[test]
+    fn html_case_insensitive_values_do_not_apply_to_namespaced_attributes() {
+        let mut doc = rabbithole_html::parse("<div id=d></div>");
+        let d = doc.element_by_id("d").unwrap();
+        doc.set_attr(d, "xml:lang", Some("A"));
+        doc.set_attr_namespace(d, "xml:lang", Some("http://www.w3.org/XML/1998/namespace"));
+        assert!(!matches(&parse("[*|lang='a']"), &doc, d));
+        assert!(matches(&parse("[*|lang='A']"), &doc, d));
+        assert!(matches(&parse("[*|lang='a' i]"), &doc, d));
+    }
+}
+
+#[cfg(test)]
+mod input_directionality_tests {
+    use super::*;
+
+    #[test]
+    fn dir_auto_on_inputs_uses_the_current_value_and_tel_is_left_to_right() {
+        let mut doc = rabbithole_html::parse("<div dir=rtl><input id=t type=tel><input id=x type=text dir=auto><input id=r type=radio dir=auto></div>");
+        let (t, x, r) = (doc.element_by_id("t").unwrap(), doc.element_by_id("x").unwrap(), doc.element_by_id("r").unwrap());
+        assert!(!is_rtl(&doc, t), "tel ignores an inherited dir");
+        assert!(!is_rtl(&doc, x), "no strong character yet");
+        doc.set_control_value(x, Some("\u{05EA}"));
+        doc.set_control_value(r, Some("\u{05EA}"));
+        assert!(is_rtl(&doc, x), "the dirty value decides");
+        assert!(!is_rtl(&doc, r), "a radio button's value is not used");
     }
 }

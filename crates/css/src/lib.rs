@@ -1025,8 +1025,10 @@ impl<'a> Parser<'a> {
                         None => selector::SelectorParser::new(prelude),
                     };
                     sp.namespaces = self.namespaces.clone();
-                    if let Some(selectors) = sp.parse_list() {
-                        allow_import &= sp.unknown_pseudo;
+                    // An unknown pseudo-class or pseudo-element makes the whole
+                    // selector list, so the rule, invalid (Selectors 4 §3.6).
+                    if let Some(selectors) = sp.parse_list().filter(|_| !sp.unknown_pseudo) {
+                        allow_import = false;
                         let mut dp = self.subparser(inner);
                         let context = StyleContext { selectors: std::sync::Arc::new(selectors), scoped: false };
                         rules.extend(dp.parse_style_body(context, depth + 1));

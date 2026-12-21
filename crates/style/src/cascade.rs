@@ -311,7 +311,12 @@ fn subject_cover(c: &Compound, depth: usize) -> Option<Vec<SubjectKey>> {
     if let Some(id) = &c.id { return Some(vec![SubjectKey::Id(id.to_string())]); }
     if let Some(class) = c.classes.first() { return Some(vec![SubjectKey::Class(class.to_string())]); }
     if let Some(tag) = c.tag.as_ref().filter(|t| &***t != "*") { return Some(vec![SubjectKey::Tag(tag.to_string())]); }
-    if let Some(attr) = c.attrs.first() { return Some(vec![SubjectKey::Attr(attr.name.clone())]); }
+    if let Some(attr) = c.attrs.first() {
+        // Elements outside HTML documents match the name as written.
+        let mut keys = vec![SubjectKey::Attr(attr.name.clone())];
+        if let Some(exact) = &attr.exact_name { keys.push(SubjectKey::Attr(exact.to_string())); }
+        return Some(keys);
+    }
     if depth >= 32 { return None; }
     for pseudo in &c.pseudos {
         let list: &[Selector] = match pseudo {

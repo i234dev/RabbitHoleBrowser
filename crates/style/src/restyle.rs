@@ -454,6 +454,9 @@ impl InvalidationMap {
             }
             for a in &c.attrs {
                 attrs.insert(a.name.clone());
+                if let Some(exact) = &a.exact_name {
+                    attrs.insert(exact.to_string());
+                }
             }
         }
         let subject = self.subject.clone();
@@ -465,13 +468,19 @@ impl InvalidationMap {
             self.ids.entry(id.to_string()).or_default().add(rel, subject);
         }
         for a in &c.attrs {
-            let sels = self.attr_sels.entry(a.name.clone()).or_default();
-            if let Some(e) = sels.iter_mut().find(|(s, _)| s == a) {
-                e.1.add(rel, subject);
-            } else {
-                let mut d = Dep::default();
-                d.add(rel, subject);
-                sels.push((a.clone(), d));
+            let mut keys = vec![a.name.clone()];
+            if let Some(exact) = &a.exact_name {
+                keys.push(exact.to_string());
+            }
+            for key in keys {
+                let sels = self.attr_sels.entry(key).or_default();
+                if let Some(e) = sels.iter_mut().find(|(s, _)| s == a) {
+                    e.1.add(rel, subject);
+                } else {
+                    let mut d = Dep::default();
+                    d.add(rel, subject);
+                    sels.push((a.clone(), d));
+                }
             }
         }
         for p in &c.pseudos {
@@ -510,7 +519,9 @@ impl InvalidationMap {
                 }
                 Pseudo::Defined => self.defined |= rel,
                 Pseudo::Link | Pseudo::AnyLink => add_attr_dep(&mut self.attrs, "href", rel, subject),
-                Pseudo::Enabled | Pseudo::Disabled => add_attr_dep(&mut self.attrs, "disabled", rel, subject),
+                // A fieldset or select ancestor disables controls, options
+                // and optgroups, so the attribute reaches descendants.
+                Pseudo::Enabled | Pseudo::Disabled => add_attr_dep(&mut self.attrs, "disabled", rel | R_DESC, subject),
                 // Form states read the value, checkedness and validation
                 // attributes of the element, and (`:invalid` forms and
                 // fieldsets, radio groups, `:default` buttons) of other
@@ -536,6 +547,7 @@ impl InvalidationMap {
                     }
                 }
                 Pseudo::PopoverOpen => add_attr_dep(&mut self.attrs, "popover", rel, subject),
+                Pseudo::State(_) => add_attr_dep(&mut self.attrs, rabbithole_css::selector::STATES_ATTR, rel, subject),
                 Pseudo::ActiveViewTransition | Pseudo::ActiveViewTransitionType(_) => {
                     add_attr_dep(&mut self.attrs, rabbithole_dom::VIEW_TRANSITION_ATTR, rel, subject)
                 }
@@ -1953,6 +1965,16 @@ impl StyleEngine {
                     if dep.rel | dep.has_rel != 0 {
                         m.apply_state(e, &dep, &mut scoped);
                     }
+                }
+            }
+        }
+        // `:focus-visible` can flip with the same element focused (a key
+        // press after a pointer focus).
+        if old_state.focus_visible != new_state.focus_visible && !inval.focus.is_empty() {
+            if let Some(e) = new_state.focused.or(old_state.focused).filter(|&e| doc.is_connected(e)) {
+                let dep = inval.focus.relation(doc, e);
+                if dep.rel | dep.has_rel != 0 {
+                    m.apply_state(e, &dep, &mut scoped);
                 }
             }
         }

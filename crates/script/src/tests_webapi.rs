@@ -2321,7 +2321,7 @@ fn cssom_selector_text_serializes_attribute_case_flags_after_comments() {
         out,
         vec![
             r#"[data-value="a/**/b" i]"#,
-            ":is([*|data-value=AbC s]) .child :is([*|data-value=AbC s]) .child { }",
+            r#":is([*|data-value="AbC" s]) .child :is([*|data-value="AbC" s]) .child { }"#,
         ],
     );
 }

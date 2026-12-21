@@ -1935,7 +1935,7 @@ fn selector_text_preserves_namespace_matching_and_quoted_attribute_spaces() {
         plain.replaceSync('*|*#a > *|span:is(*.x) { color: red }');
         return [parsed,assigned,plain.cssRules[0].selectorText].join(' / ');
     })()"#);
-    assert_eq!(result, ".x > b|*[*|key='a  b'] / *|*.x > span / #a > span:is(.x)");
+    assert_eq!(result, ".x > b|*[*|key=\"a  b\"] / *|*.x > span / #a > span:is(.x)");
 }
 
 #[test]
