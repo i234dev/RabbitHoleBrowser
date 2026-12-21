@@ -437,7 +437,7 @@ pub(super) fn scope_reference(columns:&Option<AxisInheritance>,fallback:f32)->f3
 pub(super) fn standalone_space(b:&LayoutBox,rows:bool,available:Option<f32>)->GridSpace {
     if let Some(size)=available {return GridSpace::Definite(size);}
     if shared(b,rows).is_none()&&shared(b,!rows).is_some_and(|axis|axis.crossed_axes) {
-        GridSpace::LegacyIndefinite
+        if rows {GridSpace::LegacyIndefiniteRows} else {GridSpace::LegacyIndefinite}
     } else {GridSpace::MaxContent}
 }
 

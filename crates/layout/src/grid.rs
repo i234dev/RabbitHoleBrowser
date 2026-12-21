@@ -42,6 +42,9 @@ enum GridSpace {
     /// the shipped indefinite algorithm, including flexible-track sizing;
     /// it is not an intrinsic constraint or a completed per-axis result.
     LegacyIndefinite,
+    /// The same for a row axis, whose automatic minimums keep the
+    /// min-content contribution unclamped by an explicit minimum height.
+    LegacyIndefiniteRows,
 }
 
 /// Grid2 §12.1 permits one adjustment after the opposite axis is known.
@@ -921,12 +924,20 @@ fn size_tracks(tracks: &mut [Track], contribs: &[Contribution], avail: Option<f3
 }
 
 fn size_tracks_with_space(tracks: &mut [Track], contribs: &[Contribution], space: GridSpace, gap: f32, stretch: bool) {
-    if space == GridSpace::LegacyIndefinite {
+    if matches!(space, GridSpace::LegacyIndefinite | GridSpace::LegacyIndefiniteRows) {
         // The compatibility sizing of an axis crossed with an inherited one
         // never maximizes its tracks: automatic minimums take the full
         // (min-content) contribution, as they did before the minimum
         // contribution was kept apart from it.
-        let legacy: Vec<Contribution> = contribs.iter().map(|c| Contribution { minimum: c.min, ..*c }).collect();
+        let legacy: Vec<Contribution> = contribs
+            .iter()
+            .map(|c| {
+                // Columns took the item's min-content contribution clamped
+                // by an explicit minimum width; rows did not clamp it.
+                let min = if space == GridSpace::LegacyIndefinite { c.minimum.min(c.min) } else { c.min };
+                Contribution { min, minimum: min, ..*c }
+            })
+            .collect();
         resolve_intrinsic_tracks(tracks, &legacy, gap);
         complete_track_sizing(tracks, &legacy, space, gap, stretch);
         return;
@@ -1163,7 +1174,7 @@ fn complete_track_sizing(tracks: &mut [Track], contribs: &[Contribution], space:
                 }
                 fr
             }
-            GridSpace::MaxContent | GridSpace::LegacyIndefinite => {
+            GridSpace::MaxContent | GridSpace::LegacyIndefinite | GridSpace::LegacyIndefiniteRows => {
                 let mut fr: f32 = 0.0;
                 for &i in &flex_idx {
                     let f = factor(&tracks[i]);

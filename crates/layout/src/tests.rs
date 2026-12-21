@@ -5329,3 +5329,19 @@ fn grid_lanes_safe_content_alignment_falls_back_to_start_when_the_tracks_overflo
         assert_eq!(r.x, x, "{value}");
     }
 }
+
+#[test]
+fn horizontal_row_subgrid_in_a_vertical_grid_lanes_keeps_its_minimum_sized_column() {
+    // Grid2 §12.5: the subgrid's third item (a copy of the first) shares the
+    // spanned column whose base is the 10px minimum, not the 12px min-content
+    // contribution of the first item's wide content.
+    let fx = Fixture::new(
+        "<div class=g><div class=s><x style=\"grid-column:span 12\"><b></b> <b></b></x><x style=\"width:100px;height:30px\"></x><x id=l><b></b> <b></b></x></div></div>",
+        "body{margin:0;font-size:0} .g{display:grid-lanes;writing-mode:vertical-rl;grid-template-columns:repeat(5,auto);place-content:start} \
+         .s{display:grid;writing-mode:horizontal-tb;grid-template-rows:subgrid;grid-template-columns:none;grid-column:2/span 5;grid-row:2/span 5;min-width:10px} \
+         x{display:block;min-width:10px;min-height:0} b{display:inline-block;width:12px;height:12px}",
+    );
+    let tree = fx.layout();
+    let w = tree.box_in_document(&fx.doc, fx.find(&tree, "x")[2].node.unwrap()).unwrap().1.w;
+    assert_eq!(w, 10.0);
+}

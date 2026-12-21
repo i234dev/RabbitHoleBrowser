@@ -190,7 +190,7 @@ pub(super) struct CompletedAxis {
 }
 impl CompletedAxis {
     pub(super) fn standalone(mut tracks:TrackList,contributions:&[Contribution],space:GridSpace,gap:f32,stretch:bool,budget:&mut WorkBudget)->Self {
-        assert!(space!=GridSpace::LegacyIndefinite,"Legacy compatibility sizing is not a completed Grid axis");
+        assert!(!matches!(space,GridSpace::LegacyIndefinite|GridSpace::LegacyIndefiniteRows),"Legacy compatibility sizing is not a completed Grid axis");
         assert!(tracks.inherited.is_none(),"Standalone completion of an inherited Grid axis");
         budget.charge(tracks.tracks.len().saturating_add(contributions.len()).saturating_mul(3));
         super::size_tracks_with_space(&mut tracks.tracks,contributions,space,gap,stretch);

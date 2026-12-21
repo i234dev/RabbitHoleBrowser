@@ -35,7 +35,7 @@ impl Drop for Probe {
 }
 
 pub(super) fn capture(node: &LayoutBox, rows: bool, list: &TrackList, space: GridSpace, budget: &mut subgrid::WorkBudget) -> Option<Rc<UsedGridTrackList>> {
-    if space == GridSpace::LegacyIndefinite { return None; }
+    if matches!(space, GridSpace::LegacyIndefinite | GridSpace::LegacyIndefiniteRows) { return None; }
     budget.tracks(list);
     let template = if rows { &node.style.grid_template_rows } else { &node.style.grid_template_columns };
     let value = if list.inherited.is_some() {
