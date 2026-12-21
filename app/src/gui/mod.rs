@@ -2222,6 +2222,7 @@ impl App {
         }
         if new_tab {
             self.new_tab(Some(&link.to_string()), true);
+            self.toast_new_tab();
             return;
         }
         // A link of the current page: the page is the initiator.
@@ -2681,6 +2682,7 @@ impl App {
             }
             FromContent::OpenTab(url) => {
                 self.new_tab(Some(&url.to_string()), true);
+                self.toast_new_tab();
             }
             FromContent::Dialog(note) => self.push_toast(note),
             FromContent::ScrollTo { x, y } => {
@@ -3212,6 +3214,13 @@ impl App {
         self.request_redraw();
     }
 
+    /// Tell the user a link opened in a background tab (once, not stacked).
+    pub(crate) fn toast_new_tab(&mut self) {
+        const NOTE: &str = "Opened in a new tab";
+        self.toasts.retain(|(t, _)| t != NOTE);
+        self.push_toast(NOTE.to_string());
+    }
+
     pub(crate) fn expire_toasts(&mut self) {
         if self.drop_expired_toasts(Instant::now()) {
             self.request_redraw();
@@ -3350,7 +3359,9 @@ impl App {
     pub(crate) fn clipboard_get(&mut self) -> Option<String> {
         #[cfg(target_os = "android")]
         {
-            self.clipboard.clone()
+            // The system clipboard (text copied in other apps), then the
+            // in-process copy when it is unavailable.
+            android::app().and_then(crash_native::clipboard_get).or_else(|| self.clipboard.clone())
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -4073,5 +4084,20 @@ mod trim_tests {
             assert_eq!(trim_response(79, hidden), DiscardBackground);
         }
         assert_eq!(trim_response(100, true), DiscardAll);
+    }
+}
+
+#[cfg(test)]
+mod new_tab_toast_tests {
+    use super::snapshots::{headless_app, lock};
+
+    #[test]
+    fn opening_in_a_new_tab_shows_one_toast_even_when_repeated() {
+        let _g = lock();
+        let mut app = headless_app("newtab-toast");
+        app.toast_new_tab();
+        app.toast_new_tab();
+        let n = app.toasts.iter().filter(|(t, _)| t == "Opened in a new tab").count();
+        assert_eq!(n, 1);
     }
 }
