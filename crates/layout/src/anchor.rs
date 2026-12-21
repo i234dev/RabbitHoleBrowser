@@ -472,6 +472,16 @@ impl QueryBox {
 
 /// Normal order stops at the first fit. Size ordering considers the base
 /// style and every eligible fallback, retaining the earliest fit on ties.
+/// The `@position-try` rule `name` as seen from `id`: tree-scoped names resolve in the
+/// element's own tree, then in the trees of its shadow-including ancestor hosts.
+fn try_rule<'a>(ctx: &'a LayoutContext, id: NodeId, name: &str) -> Option<&'a Vec<rabbithole_css::Declaration>> {
+    let mut scope = ctx.doc.tree_root(id);
+    loop {
+        if let Some(rule) = ctx.styles.position_tries.get(&scope).and_then(|rules| rules.get(name)) { return Some(rule); }
+        scope = ctx.doc.tree_root(ctx.doc.shadow_host(scope)?);
+    }
+}
+
 pub(crate) fn advance_fallbacks(ctx: &LayoutContext, tree: &LayoutTree, pending: &mut Vec<NodeId>,
                                 choices: &mut HashMap<NodeId, usize>, available: &HashMap<NodeId,f32>,
                                 best: &mut HashMap<NodeId,(Option<usize>,f32)>) -> bool {
@@ -490,10 +500,9 @@ pub(crate) fn advance_fallbacks(ctx: &LayoutContext, tree: &LayoutTree, pending:
             }
         }
         let start = choices.get(&id).map_or(0, |index| index+1);
-        let scoped = ctx.styles.position_tries.get(&ctx.doc.tree_root(id));
         for (i, option) in list.iter().enumerate().skip(start) {
             if let rabbithole_style::props::anchor::TryOption::Rule { name: Some(name), .. } = option {
-                if !scoped.is_some_and(|rules| rules.contains_key(name)) { continue; }
+                if try_rule(ctx,id,name).is_none() { continue; }
             }
             choices.insert(id,i);
             changed = true;
@@ -539,9 +548,9 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
                 }
                 TryOption::Rule { name: None, .. } => Some((**base).clone()),
                 TryOption::Rule { name: Some(name), .. } => {
-                    let rules = ctx.styles.position_tries.get(&ctx.doc.tree_root(id))?;
+                    let rule = try_rule(ctx,id,name)?;
                     let parent = ctx.doc.flat_parent(id).and_then(|n| ctx.styles.get(n)).unwrap_or(base);
-                    Some(rabbithole_style::cascade::apply_over(base,parent,rules.get(name)?,
+                    Some(rabbithole_style::cascade::apply_over(base,parent,rule,
                         ctx.styles.root_font_size,(ctx.viewport_width,ctx.viewport_height)))
                 }
             }

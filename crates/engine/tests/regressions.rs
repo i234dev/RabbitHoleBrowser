@@ -2356,3 +2356,10 @@ fn position_anchor_keeps_its_keyword_and_a_number_typed_fallback_is_rejected() {
     assert_eq!(eval(&e, &mut page, "(() => { const x = document.createElement('div'); const out = []; for (const v of ['anchor-size(width, calc(0))','anchor-size(width, min(0, 0))','anchor-size(width, 0)','anchor-size(width, 10px)','anchor-size(width, calc(1px + 0px))']) { x.style.width = ''; x.style.width = v; out.push(x.style.width !== ''); } return out.join(); })()"),
         "false,false,true,true,true");
 }
+
+#[test]
+fn a_shadow_tree_resolves_position_try_names_in_its_outer_trees() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}@position-try --doc{left:100px}.abs{position:absolute;width:10px;left:999999px}</style><div id=host><template shadowrootmode=open><style>@position-try --own{left:200px}.abs{position:absolute;left:999999px}#a{position-try-fallbacks:--doc}#b{position-try-fallbacks:--own}#c{position-try-fallbacks:--missing}</style><div id=a class=abs></div><div id=b class=abs></div><div id=c class=abs></div></template></div>");
+    assert_eq!(eval(&e, &mut page, "['a','b','c'].map(i => host.shadowRoot.getElementById(i).offsetLeft).join()"), "100,200,999999");
+}
