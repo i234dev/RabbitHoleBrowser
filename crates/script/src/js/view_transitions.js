@@ -299,7 +299,9 @@
       skip(st, domError('Skipped view transition due to viewport size change.', 'InvalidStateError'));
       return;
     }
-    if (engine(st, 'running') === true) return;
+    const running = engine(st, 'running');
+    if (typeof running === 'string') { skip(st, fromEngine(running)); return; }
+    if (running === true) return;
     clearActive(st);
     st.phase = 'done';
     engine(st, 'end');

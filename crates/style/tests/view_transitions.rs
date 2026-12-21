@@ -13,7 +13,7 @@ fn styles(css: &str, groups: &[VtGroupSpec]) -> rabbithole_style::VtStyles {
 }
 
 fn both(name: &str) -> VtGroupSpec {
-    VtGroupSpec { name: name.into(), group_classes: vec![], old: Some(vec![]), new: Some(vec![]) }
+    VtGroupSpec { name: name.into(), group_classes: vec![], old: Some(vec![]), new: Some(vec![]), ..Default::default() }
 }
 
 #[test]
@@ -41,8 +41,8 @@ fn author_rules_match_by_name_class_and_only_child() {
         ::view-transition { opacity: 0.9 }
     ";
     let groups = [
-        VtGroupSpec { name: "foo".into(), group_classes: vec![], old: Some(vec![]), new: None },
-        VtGroupSpec { name: "bar".into(), group_classes: vec!["k".into()], old: Some(vec![]), new: Some(vec!["k".into()]) },
+        VtGroupSpec { name: "foo".into(), group_classes: vec![], old: Some(vec![]), new: None, ..Default::default() },
+        VtGroupSpec { name: "bar".into(), group_classes: vec!["k".into()], old: Some(vec![]), new: Some(vec!["k".into()]), ..Default::default() },
     ];
     let s = styles(css, &groups);
     assert_eq!(s.root.opacity, 0.9);
@@ -51,4 +51,20 @@ fn author_rules_match_by_name_class_and_only_child() {
     assert_eq!(s.groups[0].old.as_ref().unwrap().opacity, 0.125);
     assert_eq!(s.groups[1].old.as_ref().unwrap().opacity, 1.0);
     assert_eq!(s.groups[1].new.as_ref().unwrap().opacity, 0.75);
+}
+
+#[test]
+fn the_group_geometry_is_a_user_agent_style_the_author_can_override() {
+    let spec = VtGroupSpec { name: "a".into(), old: Some(vec![]), new: Some(vec![]), geometry: Some(((100.0, 50.0), [1.0, 0.0, 0.0, 1.0, 30.0, 40.0])), ..Default::default() };
+    let s = styles("", std::slice::from_ref(&spec));
+    let g = &s.groups[0].group;
+    assert_eq!((g.width, g.height), (rabbithole_style::Length::Px(100.0), rabbithole_style::Length::Px(50.0)));
+    let m = rabbithole_style::transform_matrix(&g.transform_ops(), 100.0, 50.0, 16.0);
+    // About the center of the box: the matrix is the translation plus the compensation of the origin.
+    let (ox, oy) = (50.0, 25.0);
+    assert_eq!(rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, ox, oy], rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy])), [1.0, 0.0, 0.0, 1.0, 30.0, 40.0]);
+    let s = styles("html::view-transition-group(a) { width: 10px; transform: rotate(90deg) }", &[spec]);
+    assert_eq!(s.groups[0].group.width, rabbithole_style::Length::Px(10.0));
+    assert_eq!(s.groups[0].group.height, rabbithole_style::Length::Px(50.0));
+    assert!(s.groups[0].group.transform_ops().len() == 1);
 }

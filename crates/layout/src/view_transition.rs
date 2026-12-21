@@ -20,6 +20,9 @@ use crate::display_list::DisplayItem;
 pub struct VtSnapshot {
     pub rect: Rect,
     pub items: Vec<DisplayItem>,
+    /// The painting filters what is behind it (`backdrop-filter`): it
+    /// cannot be isolated from the page below.
+    pub backdrop: bool,
 }
 
 /// One group of the transition at this frame.
@@ -31,8 +34,9 @@ pub struct VtGroupPaint {
     pub new: Option<Rc<ComputedStyle>>,
     /// The group's box size and its transform to the viewport (the UA
     /// animation's current values).
-    pub size: (f32, f32),
-    pub matrix: Matrix,
+    /// (`None`: the group's own `width`, `height` and `transform` apply.)
+    pub size: Option<(f32, f32)>,
+    pub matrix: Option<Matrix>,
     pub old_snapshot: Option<Rc<VtSnapshot>>,
     /// The element whose live painting is the new image.
     pub new_node: Option<NodeId>,
@@ -123,26 +127,35 @@ pub(crate) fn overlay(vt: &VtPaint, viewport: (f32, f32), capture: &mut dyn FnMu
     let mut tree = Vec::new();
     paint_box(&mut tree, s, root);
     for g in &vt.groups {
-        group(&mut tree, g, capture);
+        group(&mut tree, g, root, capture);
     }
     layered(&mut out, s.opacity, s.mix_blend_mode, tree);
     out.push(DisplayItem::PopFixed);
     out
 }
 
-fn group(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, capture: &mut dyn FnMut(NodeId) -> Option<VtSnapshot>) {
+fn group(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, root: Rect, capture: &mut dyn FnMut(NodeId) -> Option<VtSnapshot>) {
     let s = &*g.group;
     if s.display == Display::None {
         return;
     }
-    let local = Rect::new(0.0, 0.0, g.size.0, g.size.1);
+    let placed = abs_rect(s, root, None);
+    let (w, h) = g.size.unwrap_or((placed.w, placed.h));
+    let local = Rect::new(0.0, 0.0, w, h);
     let mut inner = Vec::new();
     paint_box(&mut inner, s, local);
     pair(&mut inner, g, local, capture);
     if inner.is_empty() {
         return;
     }
-    out.push(DisplayItem::PushTransform(g.matrix));
+    let matrix = g.matrix.unwrap_or_else(|| {
+        // The author's transform, about its origin (the box's center by default).
+        let m = rabbithole_style::transform_matrix(&s.transform_ops(), w, h, s.font_size);
+        let (ox, oy) = (s.transform_origin.0.resolve_or_zero(w), s.transform_origin.1.resolve_or_zero(h));
+        let about = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, ox, oy], rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy]));
+        rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, placed.x, placed.y], about)
+    });
+    out.push(DisplayItem::PushTransform(matrix));
     // The group is its own stacking context: its opacity and blend apply to all of it.
     layered(out, s.opacity, s.mix_blend_mode, inner);
     out.push(DisplayItem::PopTransform);
@@ -156,11 +169,14 @@ fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, capture: &mut
     let rect = abs_rect(s, group, None);
     let mut inner = Vec::new();
     paint_box(&mut inner, s, rect);
+    let mut backdrop = false;
     if let (Some(style), Some(snap)) = (g.old.as_ref(), g.old_snapshot.as_ref()) {
+        backdrop |= snap.backdrop;
         image(&mut inner, style, g.old_opacity, snap, rect);
     }
     if let (Some(style), Some(node)) = (g.new.as_ref(), g.new_node) {
         if let Some(snap) = capture(node) {
+            backdrop |= snap.backdrop;
             image(&mut inner, style, g.new_opacity, &snap, rect);
         }
     }
@@ -168,7 +184,8 @@ fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, capture: &mut
         return;
     }
     // The image pair is isolated: the images blend with each other only.
-    layered(out, s.opacity, s.mix_blend_mode, vec![DisplayItem::Isolated { bounds: EVERYWHERE, items: inner }]);
+    let inner = if backdrop { inner } else { vec![DisplayItem::Isolated { bounds: EVERYWHERE, items: inner }] };
+    layered(out, s.opacity, s.mix_blend_mode, inner);
 }
 
 /// An old or new image: the snapshot scaled to the box the style gives

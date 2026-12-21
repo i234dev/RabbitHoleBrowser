@@ -90,6 +90,18 @@ pub struct VtGroupSpec {
     pub group_classes: Vec<String>,
     pub old: Option<Vec<String>>,
     pub new: Option<Vec<String>>,
+    /// The group's box size and its transform to the viewport (acting from
+    /// the box's top left corner): they become the group's `width`,
+    /// `height` and `transform`, which author rules may override.
+    pub geometry: Option<((f32, f32), [f32; 6])>,
+}
+
+/// The `transform` that gives a group box of size `w` x `h` the transform
+/// `m` to the viewport, acting from its top left corner, given that
+/// transforms act about the center of the box by default.
+pub fn vt_group_transform(w: f32, h: f32, m: [f32; 6]) -> [f32; 6] {
+    let (ox, oy) = (w / 2.0, h / 2.0);
+    multiply_matrix([1.0, 0.0, 0.0, 1.0, -ox, -oy], multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, ox, oy]))
 }
 
 /// The computed styles of a group's pseudo-elements.

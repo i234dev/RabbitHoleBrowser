@@ -912,7 +912,7 @@ impl HostEnv for EngineEnv<'_> {
         match op {
             "capture-old" => self.engine.vt_capture_old(self.page).map(|()| false),
             "capture-new" => self.engine.vt_capture_new(self.page).map(|()| false),
-            "running" => Ok(self.engine.vt_running(self.page)),
+            "running" => self.engine.vt_running(self.page),
             "end" | "skip" => {
                 self.engine.vt_end(self.page);
                 Ok(false)
@@ -1162,6 +1162,9 @@ impl HostEnv for EngineEnv<'_> {
                 let page = &*self.page;
                 if page.doc.html_element() != Some(node) {
                     return None;
+                }
+                if let Some(active) = self.engine.vt_pseudo_style(page, atom) {
+                    return Some(active);
                 }
                 let se = page.incr.style_engine()?;
                 let opts = rabbithole_style::StyleOptions {

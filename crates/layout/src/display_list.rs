@@ -880,9 +880,25 @@ pub fn capture_snapshot(tree: &LayoutTree, ctx: &LayoutContext, highlights: Opti
     let rect = if root { Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height) } else { tree.box_of(ctx.doc, n)?.rect };
     let mode = if root { VtMode::CaptureRoot } else { VtMode::Capture(n) };
     let mut items = build_with_vt(tree, ctx, highlights, filter_resources, None, Some((vt, mode))).items;
-    // (Fixed parts of a snapshot are flattened.)
-    items.retain(|i| !matches!(i, DisplayItem::PushFixed | DisplayItem::PopFixed));
-    Some(crate::view_transition::VtSnapshot { rect, items })
+    let (sx, sy) = ctx.page_scroll;
+    if root && (sx != 0.0 || sy != 0.0) {
+        // The root's snapshot is the viewport: the scrolled content moves
+        // back by the scroll offset, the viewport-fixed parts stay.
+        for item in items.iter_mut() {
+            match item {
+                DisplayItem::PushFixed => *item = DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, sx, sy]),
+                DisplayItem::PopFixed => *item = DisplayItem::PopTransform,
+                _ => {}
+            }
+        }
+        items.insert(0, DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, -sx, -sy]));
+        items.push(DisplayItem::PopTransform);
+    } else {
+        // (Fixed parts of an element's snapshot are flattened.)
+        items.retain(|i| !matches!(i, DisplayItem::PushFixed | DisplayItem::PopFixed));
+    }
+    let backdrop = items.iter().any(|i| matches!(i, DisplayItem::BackdropFilter { .. }));
+    Some(crate::view_transition::VtSnapshot { rect, items, backdrop })
 }
 
 /// [`build_promoting`] during a view transition (see
@@ -1031,7 +1047,8 @@ pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<
         p.list.items.clear();
         let start = p.list.items.len();
         p.paint_stacking_context(b, bounds);
-        if let Some(inverse) = b.transform_matrix().and_then(crate::tree::invert_matrix) {
+        // (A vertical writing mode's own transform stays.)
+        if let Some(inverse) = b.transform_matrix().filter(|_| b.wm_transform.is_none()).and_then(crate::tree::invert_matrix) {
             p.list.items.insert(start, DisplayItem::PushTransform(inverse));
             p.list.items.push(DisplayItem::PopTransform);
         }

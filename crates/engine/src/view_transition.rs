@@ -39,6 +39,9 @@ struct Group {
     name: String,
     old: Option<VtOld>,
     new: Option<Named>,
+    /// The group's box size and transform to the viewport the style system
+    /// was given (the new state's, else the old state's).
+    geometry: Option<((f32, f32), [f32; 6])>,
 }
 
 /// The transition after the new state was captured: it animates.
@@ -70,7 +73,8 @@ fn collect_names(page: &Page) -> Result<Vec<Named>, String> {
         }
         let Some(style) = page.styles.get(node) else { continue };
         let Some(name) = rabbithole_style::props::keyword_props::computed(style, "view-transition-name") else { continue };
-        if name == "none" || page.layout.box_in_document(&page.doc, node).is_none() {
+        // (A fragmented element is not captured.)
+        if name == "none" || page.layout.box_in_document(&page.doc, node).is_none() || page.fragment_boxes(node).len() > 1 {
             continue;
         }
         let name = match name.as_str() {
@@ -182,6 +186,17 @@ impl Running {
                 (Some(o), None, _) => o,
                 (None, None, _) => ((0.0, 0.0), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
             };
+            // Author rules for the group's box and transform win over the
+            // user-agent ones, unless the animation controls them.
+            let overridden = progress.is_none() && g.geometry.is_some_and(|((w, h), m)| {
+                let gs = &s.group;
+                let ours = rabbithole_style::vt_group_transform(w, h, m);
+                let theirs = rabbithole_style::transform_matrix(&gs.transform_ops(), w, h, gs.font_size);
+                let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+                !(matches!(gs.width, rabbithole_style::Length::Px(x) if near(x, w))
+                    && matches!(gs.height, rabbithole_style::Length::Px(y) if near(y, h))
+                    && ours.iter().zip(theirs.iter()).all(|(a, b)| near(*a, *b)))
+            });
             let fade = |style: &Option<Rc<rabbithole_style::ComputedStyle>>, name: &str, rising: bool| {
                 let a = style.as_ref().and_then(|st| st.animations.first()).filter(|a| a.name == name);
                 animation_at(a, elapsed).0.map(|p| if rising { p } else { 1.0 - p })
@@ -191,8 +206,8 @@ impl Running {
                 pair: s.pair.clone(),
                 old: s.old.clone(),
                 new: s.new.clone(),
-                size,
-                matrix,
+                size: (!overridden).then_some(size),
+                matrix: (!overridden).then_some(matrix),
                 old_snapshot: g.old.as_ref().map(|o| o.snapshot.clone()),
                 new_node: g.new.as_ref().map(|n| n.node),
                 old_opacity: fade(&s.old, "-ua-view-transition-fade-out", false),
@@ -221,6 +236,27 @@ impl Engine {
         page.anim.vt.as_ref()?.running.as_ref().map(|r| r.paint(page))
     }
 
+    /// The style of a pseudo-element of the active transition (see
+    /// `rabbithole_css::selector::vt_pseudo`): the group of the name it
+    /// selects (the first one for `*`), `None` when no transition runs or
+    /// has no such part.
+    pub(crate) fn vt_pseudo_style(&self, page: &Page, atom: u16) -> Option<Rc<rabbithole_style::ComputedStyle>> {
+        use rabbithole_css::selector::{vt_pseudo, VtKind};
+        let r = page.anim.vt.as_ref()?.running.as_ref()?;
+        let d = vt_pseudo(atom);
+        if d.kind == VtKind::Root {
+            return Some(r.styles.root.clone());
+        }
+        let i = r.groups.iter().position(|g| d.name.as_deref().map_or(true, |n| n == g.name))?;
+        let s = &r.styles.groups[i];
+        match d.kind {
+            VtKind::Group => Some(s.group.clone()),
+            VtKind::ImagePair => Some(s.pair.clone()),
+            VtKind::Old => s.old.clone(),
+            _ => s.new.clone(),
+        }
+    }
+
     /// Capture the old state: flush style and layout, collect the named elements.
     pub(crate) fn vt_capture_old(&self, page: &mut Page) -> Result<(), String> {
         self.flush_layout(page);
@@ -245,12 +281,15 @@ impl Engine {
         let Some(root) = page.doc.html_element() else { return Ok(()) };
         let old = page.anim.vt.as_mut().map(|s| std::mem::take(&mut s.old)).unwrap_or_default();
         // The old elements in order, then the names only the new state has.
-        let mut groups: Vec<Group> = old.into_iter().map(|o| Group { name: o.name.clone(), old: Some(o), new: None }).collect();
+        let mut groups: Vec<Group> = old.into_iter().map(|o| Group { name: o.name.clone(), old: Some(o), new: None, geometry: None }).collect();
         for n in &names {
             match groups.iter_mut().find(|g| g.name == n.name) {
                 Some(g) => g.new = Some(n.clone()),
-                None => groups.push(Group { name: n.name.clone(), old: None, new: Some(n.clone()) }),
+                None => groups.push(Group { name: n.name.clone(), old: None, new: Some(n.clone()), geometry: None }),
             }
+        }
+        for g in &mut groups {
+            g.geometry = g.new.as_ref().and_then(|n| geometry(page, n.node)).or_else(|| g.old.as_ref().map(|o| (o.size, o.matrix)));
         }
         let hidden: HashSet<NodeId> = names.iter().map(|n| n.node).collect();
         let specs: Vec<VtGroupSpec> = groups
@@ -260,6 +299,7 @@ impl Engine {
                 group_classes: g.new.as_ref().map(|n| n.classes.clone()).or_else(|| g.old.as_ref().map(|o| o.classes.clone())).unwrap_or_default(),
                 old: g.old.as_ref().map(|o| o.classes.clone()),
                 new: g.new.as_ref().map(|n| n.classes.clone()),
+                geometry: g.geometry,
             })
             .collect();
         let styles = {
@@ -272,12 +312,30 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether the pseudo-element animations still run.
-    pub(crate) fn vt_running(&self, page: &mut Page) -> bool {
+    /// Whether the pseudo-element animations still run; `Err` when the
+    /// transition has to be skipped: an element of the new state got
+    /// fragmented (CSS View Transitions 1 §4.4).
+    pub(crate) fn vt_running(&self, page: &mut Page) -> Result<bool, String> {
+        let lost = page.anim.vt.as_ref().and_then(|s| s.running.as_ref()).map(|r| {
+            let mut news = r.groups.iter().filter_map(|g| g.new.as_ref());
+            // No box any more (not rendered, its content skipped) or fragmented.
+            news.find_map(|n| {
+                if page.layout.box_in_document(&page.doc, n.node).is_none() {
+                    Some("a captured element is no longer rendered")
+                } else if page.fragment_boxes(n.node).len() > 1 {
+                    Some("a captured element is fragmented")
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(Some(why)) = lost {
+            return Err(format!("InvalidStateError: Skipped view transition because {why}"));
+        }
         let running = page.anim.vt.as_ref().and_then(|s| s.running.as_ref()).is_some_and(Running::running);
         // The tree repaints at each frame.
         page.incr.dl_dirty = true;
-        running
+        Ok(running)
     }
 
     /// Tear down: drop the pseudo-element tree and stop render suppression.

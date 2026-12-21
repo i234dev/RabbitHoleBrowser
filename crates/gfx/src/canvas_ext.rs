@@ -1676,11 +1676,18 @@ impl Canvas {
                 }
                 let mixed = blend_pixel(mode, cb, cs);
                 let sa = as_ * k;
-                let ao = sa + ab - sa * ab;
+                // `plus-lighter` is a compositing operator (CSS Compositing 2): the
+                // premultiplied colours and the alphas add, up to opaque.
+                let plus = mode == 16;
+                let ao = if plus { (sa + ab).min(1.0) } else { sa + ab - sa * ab };
                 let mut out_k = [0.0f32; 3];
                 let mut out_w = [0.0f32; 3];
                 for (j, &sh) in [16u32, 8, 0].iter().enumerate() {
-                    let co = cs_p[j] * k * (1.0 - ab) + cb_p[j] * (1.0 - sa) + sa * ab * ch(mixed, sh);
+                    let co = if plus {
+                        (cs_p[j] * k + cb_p[j]).min(ao)
+                    } else {
+                        cs_p[j] * k * (1.0 - ab) + cb_p[j] * (1.0 - sa) + sa * ab * ch(mixed, sh)
+                    };
                     out_k[j] = co;
                     out_w[j] = co + (1.0 - ao);
                 }
