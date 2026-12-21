@@ -379,3 +379,25 @@ fn nested_inline_baselines_keep_each_decoration_on_its_own_box() {
     }
     assert_eq!(offsets, [("A", vec![0]), ("B", vec![6,0]), ("C", vec![9,3])]);
 }
+
+#[test]
+fn text_box_trim_on_an_inline_box_moves_the_edges_of_its_box_not_the_line() {
+    let fx = Fx::new(
+        "<div id=a><span style='background: red'>x</span></div>\
+         <div id=b><span style='background: red; text-box: trim-both cap alphabetic'>x</span></div>\
+         <div id=c><span style='background: red; text-box: trim-start cap alphabetic'>x</span></div>",
+    );
+    let tree = fx.layout();
+    let boxed = |id: &str| {
+        let b = fx.block(&tree, id);
+        let f = b.lines[0].fragments.iter().find(|f| matches!(f.kind, FragmentKind::InlineBox { .. })).expect("span box").rect;
+        (b.rect, b.lines[0].rect, Rect::new(f.x, f.y - b.rect.y, f.w, f.h))
+    };
+    let (a, a_line, a_box) = boxed("a");
+    let (b, b_line, b_box) = boxed("b");
+    let (_, _, c_box) = boxed("c");
+    assert_eq!((a.h, a_line.h), (b.h, b_line.h), "the line box is not affected");
+    assert!(b_box.y > a_box.y + 0.5 && b_box.h < a_box.h - 0.5, "{a_box:?} {b_box:?}");
+    // Trimming the start only keeps the bottom of the box.
+    assert!((c_box.y - b_box.y).abs() < 0.01 && c_box.h > b_box.h + 0.5, "{b_box:?} {c_box:?}");
+}

@@ -3795,8 +3795,24 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let pb = style.padding.bottom.resolve_or_zero(cw) + style.border_width.bottom;
             let (rx, ry) = self.rel_of(bg.item);
             let ry = ry - self.in_inline.raise(bg.item, line_over_bottom);
+            let (mut top, mut height) = (baseline + central_shift(&tm) - tm.asc - pt + ry, tm.asc + tm.desc + pt + pb);
+            // `text-box-trim` on an inline box moves the edges of its content
+            // area (and with them its padding and border) to the text edges;
+            // the line box is not affected.
+            let (trim_over, trim_under) = own_text_box_trim(&style);
+            if trim_over || trim_under {
+                let (over, under) = self.lay.text_edge_metrics(&style);
+                if trim_over {
+                    let d = tm.asc - over;
+                    top += d;
+                    height -= d;
+                }
+                if trim_under {
+                    height -= tm.desc - under;
+                }
+            }
             fragments.push(Fragment {
-                rect: Rect::new(bg.x + shift_x + rx, baseline + central_shift(&tm) - tm.asc - pt + ry, bg.w, tm.asc + tm.desc + pt + pb),
+                rect: Rect::new(bg.x + shift_x + rx, top, bg.w, height),
                 baseline: baseline + ry,
                 node: item_elem(self.items, bg.item),
                 inert: style.pointer_events == rabbithole_style::PointerEvents::None,
