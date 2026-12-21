@@ -236,3 +236,27 @@ fn the_new_element_is_not_painted_by_the_page_during_the_transition() {
     // The live element is at x=150 and green: only its group (at the old place) shows.
     assert_ne!(canvas.data[40 * 300 + 200] & 0xffffff, 0x008000);
 }
+
+const FADE_PAGE: &str = "<!doctype html><style>
+  body { margin: 0; background: white }
+  #a { position: absolute; left: 20px; top: 30px; width: 100px; height: 50px; background: rgb(0, 128, 0); display: none }
+  #a.on { display: block }
+  html::view-transition-new(*) { animation: unset; opacity: 1; }
+  html::view-transition-old(*) { animation-duration: 30s; opacity: 0; }
+</style><div id=a></div>";
+
+#[test]
+fn the_default_fade_keyframes_start_from_the_authors_opacity() {
+    // The user-agent fade-out only has a `to` keyframe: its start is the
+    // underlying `opacity`, which the author set to 0, so the old image
+    // stays invisible under the new one for the whole animation.
+    let (e, mut page) = load(FADE_PAGE);
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition(() => { document.getElementById('a').className = 'on'; });
+        t.ready.then(() => { window.result = 'ready'; });
+    "#);
+    assert_eq!(r, "ready");
+    let _ = e.tick(&mut page);
+    let canvas = paint(&e, &mut page);
+    assert_eq!(canvas.data[40 * 300 + 30] & 0xffffff, 0x008000, "new image over an invisible old one");
+}

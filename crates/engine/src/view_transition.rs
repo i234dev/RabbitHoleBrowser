@@ -208,7 +208,11 @@ impl Running {
             });
             let fade = |style: &Option<Rc<rabbithole_style::ComputedStyle>>, name: &str, rising: bool| {
                 let a = style.as_ref().and_then(|st| st.animations.first()).filter(|a| a.name == name);
-                animation_at(a, elapsed).0.map(|p| if rising { p } else { 1.0 - p })
+                // The UA keyframes give only one end (`from` 0 / `to` 0): the
+                // other is the underlying `opacity` the author may have set
+                // (CSS View Transitions 1 §3.2 default UA style sheet).
+                let base = style.as_ref().map_or(1.0, |st| st.opacity);
+                animation_at(a, elapsed).0.map(|p| if rising { base * p } else { base * (1.0 - p) })
             };
             groups.push(VtGroupPaint {
                 group: s.group.clone(),

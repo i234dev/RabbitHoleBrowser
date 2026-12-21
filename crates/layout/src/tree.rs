@@ -1721,6 +1721,31 @@ impl LayoutTree {
         Some(b)
     }
 
+    /// Where the painting of `node` falls in the paint order of the page
+    /// (CSS 2.1 Appendix E): a key to compare with the key of another node,
+    /// the smaller one painting first. One entry per positioned or stacking
+    /// ancestor (and the node itself): negative `z-index` first, then
+    /// in-flow content, then positioned and `z-index: 0` boxes in tree
+    /// order, then positive `z-index`.
+    pub fn paint_order_key(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<Vec<(u8, i32, Vec<usize>)>> {
+        let path = guided_path(&self.root, doc, node)?;
+        let mut key = Vec::new();
+        let mut parent = &self.root;
+        for (depth, &i) in path.iter().enumerate() {
+            let c = &parent.children[i];
+            let z = if c.is_positioned() || matches!(parent.formatting, Formatting::Flex | Formatting::Grid) { c.style.z_index.unwrap_or(0) } else { 0 };
+            let last = depth + 1 == path.len();
+            if c.is_positioned() || c.is_stacking_context() || z != 0 {
+                let layer = if z < 0 { 0 } else if z > 0 { 3 } else { 2 };
+                key.push((layer, z, path[..=depth].to_vec()));
+            } else if last {
+                key.push((1, 0, path.clone()));
+            }
+            parent = c;
+        }
+        Some(key)
+    }
+
     /// Padding box in document coordinates and mapping of scroll vectors.
     pub fn scrollport(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<(&LayoutBox, Rect, ScrollAxes)> {
         let (b, coordinates) = self.box_and_coordinates(doc, node)?;
