@@ -1618,6 +1618,26 @@ fn first_line_property(name: &str) -> bool {
             | "vertical-align" | "line-height" | "ruby-position" | "all" | "-webkit-animation")
 }
 
+/// Whether a property applies to `::marker`: font, white-space, color,
+/// text-combine-upright, unicode-bidi, direction, content, quotes, animation
+/// and transition properties, inherited text properties, text decoration
+/// emphasis and shadows, and cursor (CSS Pseudo 4 §2.3). The list
+/// properties are not among them: they apply to the list item.
+fn marker_property(name: &str) -> bool {
+    name.starts_with("--")
+        || name.starts_with("font")
+        || name.starts_with("animation")
+        || name.starts_with("transition")
+        || name.starts_with("text-emphasis")
+        || name.starts_with("-webkit-text")
+        || name.starts_with("-webkit-animation")
+        || name.starts_with("-webkit-transition")
+        || matches!(name, "color" | "line-height" | "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode"
+            | "text-combine-upright" | "unicode-bidi" | "direction" | "content" | "quotes" | "hyphens" | "letter-spacing"
+            | "line-break" | "overflow-wrap" | "word-wrap" | "tab-size" | "text-transform" | "word-break" | "word-spacing"
+            | "text-decoration-skip-ink" | "text-shadow" | "cursor" | "all")
+}
+
 /// Substitute the `attr()` functions of a custom property value, keeping
 /// its `var()` references for the elements that use it.
 fn substitute_attrs_only<'a>(value: &[Token], vars: &'a Vars, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
@@ -1747,6 +1767,8 @@ fn cascade_matched(
             .filter(|m| m.pseudo == Some(which))
             // (Only some properties apply to ::first-line, CSS Pseudo 4 §2.2.)
             .filter(|m| which != PseudoElement::FirstLine || first_line_property(&m.decl.name))
+            // (Only some properties apply to ::marker, CSS Pseudo 4 §2.3.)
+            .filter(|m| which != PseudoElement::Marker || slot.is_some() || marker_property(&m.decl.name))
             .copied()
             .collect();
         if decls.is_empty() {

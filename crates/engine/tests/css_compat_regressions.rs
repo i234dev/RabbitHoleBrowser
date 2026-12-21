@@ -3087,3 +3087,13 @@ fn line_height_and_the_baseline_keyword_properties_reject_invalid_values() {
         out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "||||||normal|1.5|10px|50%|0|false|true|true||hanging|hanging|");
 }
+
+#[test]
+fn marker_ignores_layout_and_list_properties() {
+    // CSS Pseudo 4 §2.3: only a few properties apply to ::marker.
+    let (e, mut page) = load(
+        "<!doctype html><style>li::marker { color: rgb(0, 100, 200); position: absolute; float: right; display: none; list-style: inside url(foo) decimal; letter-spacing: 3px; }</style><ul><li id=t>x</li></ul>",
+    );
+    let js = "const c = getComputedStyle(document.getElementById('t'), '::marker'); [c.color, c.position, c.float, c.listStyleType, c.listStylePosition, c.letterSpacing].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "rgb(0, 100, 200)|static|none|disc|outside|3px");
+}
