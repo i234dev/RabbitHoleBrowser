@@ -4547,6 +4547,8 @@ struct ComputedReference {
 
 struct HeldComputedReference {
     invalid: bool,
+    /// The pseudo-element argument is ill-formed: every property reads empty.
+    empty: bool,
     node: crate::host::HeldNode,
     pseudo: Option<PseudoElement>,
 }
@@ -4802,6 +4804,9 @@ pub(crate) fn ex_size_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsR
 fn cs_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     if let Some(value) = declaration_member(realm, args)? { return Ok(value); }
     let Some(key) = key_of(realm, args) else { return Ok(Value::Undefined) };
+    // A pseudo-element argument that does not parse has no style: every
+    // property reads as the empty string (CSSOM section 2.3).
+    if empty_computed_pseudo(realm, &arg(args, 0)) { return Ok(Value::str("")); }
     let reference = computed_reference(realm, &arg(args, 0))?;
     let prop = camel_to_kebab(&key);
     read_computed_value(realm, reference, &prop)
@@ -4835,6 +4840,7 @@ fn cs_set_trap(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
 }
 
 fn cs_get_property_value(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if empty_computed_pseudo(realm, &this) { return Ok(Value::str("")); }
     let reference = computed_reference(realm, &this)?;
     let prop = prop_name(arg_str(realm, args, 0)?.trim());
     read_computed_value(realm, reference, &prop)
@@ -5262,6 +5268,27 @@ fn cs_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Number(if rendered.is_empty() { 0.0 } else { computed_longhands().len() as f64 }))
 }
 
+fn empty_computed_pseudo(realm: &Realm, this: &Value) -> bool {
+    host_obj(realm, this).and_then(|id| realm.host_data::<HeldComputedReference>(id)).is_some_and(|s| s.empty)
+}
+
+/// Whether text is not a pseudo-element selector at all: `::name`, the
+/// legacy `:before` family, or `::name(argument)` with exactly one
+/// non-empty parenthesized argument and nothing after it.
+fn ill_formed_pseudo(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    let body = if let Some(b) = t.strip_prefix("::") { b } else if let Some(b) = t.strip_prefix(':') { b } else { return false }; // no colon: the argument is ignored
+    let name_len = body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(body.len());
+    let (name, rest) = body.split_at(name_len);
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) { return true; }
+    if rest.is_empty() { return false; }
+    let Some(arg) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else { return true };
+    if arg.trim().is_empty() || arg.contains(['(', ')']) { return true; }
+    // The pseudo-elements this engine knows without an argument take none.
+    matches!(name, "before" | "after" | "first-line" | "first-letter" | "marker" | "placeholder" | "backdrop"
+        | "selection" | "target-text" | "spelling-error" | "grammar-error")
+}
+
 fn invalid_computed_pseudo(realm: &Realm, this: &Value) -> bool {
     host_obj(realm, this).and_then(|id| realm.host_data::<HeldComputedReference>(id)).is_some_and(|s| s.invalid)
 }
@@ -5315,7 +5342,14 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     };
     // A pseudo-element argument this engine does not know has no style.
     let pseudo_invalid = pseudo.is_none() && !matches!(arg(args, 1).v(), V::Null | V::Undefined) && !arg_str(realm, args, 1)?.is_empty();
-    realm.set_host_data(target, Box::new(HeldComputedReference { node: HeldNode::new(n), pseudo, invalid: pseudo_invalid }));
+    // Ill-formed text has no style at all, unlike a well-formed pseudo-element
+    // this engine does not style, which reads as the element itself. An
+    // invalid `::highlight()` name is ill-formed as well.
+    let empty = pseudo.is_none() && pseudo_invalid && {
+        let text = arg_str(realm, args, 1)?;
+        ill_formed_pseudo(&text) || text.to_ascii_lowercase().starts_with("::highlight(")
+    };
+    realm.set_host_data(target, Box::new(HeldComputedReference { node: HeldNode::new(n), pseudo, invalid: pseudo_invalid, empty }));
     Ok(make_proxy(realm, target, &[("get", cs_get), ("set", cs_set_trap), ("has", cs_has)]))
 }
 

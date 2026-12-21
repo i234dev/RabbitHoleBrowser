@@ -3097,3 +3097,12 @@ fn marker_ignores_layout_and_list_properties() {
     let js = "const c = getComputedStyle(document.getElementById('t'), '::marker'); [c.color, c.position, c.float, c.listStyleType, c.listStylePosition, c.letterSpacing].join('|')";
     assert_eq!(eval(&e, &mut page, js), "rgb(0, 100, 200)|static|none|disc|outside|3px");
 }
+
+#[test]
+fn computed_style_of_an_ill_formed_pseudo_element_is_empty() {
+    let (e, mut page) = load(
+        "<!doctype html><style>#t::selection { color: lime; background-color: green; }</style><div id=t></div>",
+    );
+    let js = "const t = document.getElementById('t'); ['::selection', '::selection:', '::selection(foo)', ':::selection'].map(p => { const c = getComputedStyle(t, p); return c.color + '/' + c.getPropertyValue('background-color'); }).join('|')";
+    assert_eq!(eval(&e, &mut page, js), "rgb(0, 255, 0)/rgb(0, 128, 0)|/|/|/");
+}
