@@ -136,6 +136,8 @@ pub struct ActiveInfo {
 /// lower-left origin and returns rows from bottom to top.
 #[derive(Debug)]
 pub struct Context {
+    /// (unit, target slot, complete) of the textures the current draw samples; empty outside draws.
+    complete_cache: Vec<(u32, usize, bool)>,
     width: u32,
     height: u32,
     rgba: Vec<u8>,
@@ -246,6 +248,7 @@ impl Context {
     pub fn new(width: u32, height: u32) -> Result<Self> {
         let n = dimensions(width, height)?;
         Ok(Self {
+            complete_cache: Vec::new(),
             width,
             height,
             rgba: filled(n * 4, 0)?,

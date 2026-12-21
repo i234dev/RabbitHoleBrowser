@@ -146,6 +146,7 @@ impl Context {
             .clone();
         self.validate_arrays_for_instances(indices.iter().copied().max(), instances)?;
         self.validate_samplers(&executable)?;
+        self.prime_completeness(&executable);
         let lines = matches!(mode, gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP);
         let minimum = if mode == gl::POINTS { 1 } else if lines { 2 } else { 3 };
         if indices.len() < minimum || instances == 0 {
