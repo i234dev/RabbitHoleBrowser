@@ -2628,6 +2628,81 @@ impl StyleEngine {
         Some(Rc::new(out))
     }
 
+    /// The styles of the view transition pseudo-element tree of `root` (the
+    /// root element) for `groups`, from the user-agent and author rules
+    /// (CSS View Transitions 1 §3 and §6). Each part inherits from the one
+    /// above it: `::view-transition`, group, image pair, old / new.
+    pub fn view_transition_styles(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, root: NodeId, groups: &[crate::VtGroupSpec]) -> Option<crate::VtStyles> {
+        use rabbithole_css::selector::{vt_pseudo, VtKind};
+        let origin = tree.get(root)?.clone();
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let vars = self.vars.get(root).cloned().flatten().unwrap_or_else(Vars::empty);
+        let part = |parent: &ComputedStyle, kind: VtKind, name: &str, classes: &[String], only_child: bool, extra: &[rabbithole_css::Declaration]| -> Rc<ComputedStyle> {
+            let accept = |p: Option<rabbithole_css::PseudoElement>| match p {
+                Some(rabbithole_css::PseudoElement::ViewTransition(a)) => {
+                    let d = vt_pseudo(a);
+                    d.kind == kind
+                        && (kind == VtKind::Root
+                            || (d.name.as_deref().map_or(true, |n| n == name)
+                                && d.classes.iter().all(|c| classes.contains(c))
+                                && (!d.only_child || only_child)))
+                }
+                _ => false,
+            };
+            match crate::cascade::pseudo_style_by(doc, root, parent, &vars, tree.root_font_size, &cx, &accept, extra, true) {
+                Some((mut st, _)) => {
+                    // Font metrics and the text color follow the originating element.
+                    st.font_size = origin.font_size;
+                    st.line_height = origin.line_height;
+                    st.line_height_number = origin.line_height_number;
+                    Rc::new(st)
+                }
+                None => Rc::new(parent.clone()),
+            }
+        };
+        let decl = |n: &str, v: String| rabbithole_css::Declaration { name: n.to_string(), value: vec![rabbithole_css::Token::Ident(v)], important: false };
+        let top = part(&origin, VtKind::Root, "", &[], false, &[]);
+        let mut out = Vec::with_capacity(groups.len());
+        for g in groups {
+            let anim = [decl("animation-name", format!("-ua-view-transition-group-anim-{}", g.name))];
+            let group = part(&top, VtKind::Group, &g.name, &g.group_classes, false, &anim);
+            let mut pair = part(&group, VtKind::ImagePair, &g.name, &g.group_classes, false, &[]);
+            // (Inheriting its timing from the group copied the group's animation names.)
+            if pair.animations.iter().any(|a| a.name != "none") {
+                let mut st = (*pair).clone();
+                st.animations.iter_mut().for_each(|a| a.name = "none".into());
+                pair = Rc::new(st);
+            }
+            let only = g.old.is_some() != g.new.is_some();
+            let old = g.old.as_ref().map(|c| part(&pair, VtKind::Old, &g.name, c, only, &[decl("animation-name", "-ua-view-transition-fade-out".into())]));
+            let new = g.new.as_ref().map(|c| part(&pair, VtKind::New, &g.name, c, only, &[decl("animation-name", "-ua-view-transition-fade-in".into())]));
+            out.push(crate::VtGroupStyles { group, pair, old, new });
+        }
+        Some(crate::VtStyles { root: top, groups: out })
+    }
+
+    /// `getComputedStyle(root, "::view-transition-group(name)")` and the
+    /// like: the style the rules give the pseudo-element described by the
+    /// `atom` (see [`rabbithole_css::selector::vt_atom`]), as if both an old
+    /// and a new image existed for the name.
+    pub fn view_transition_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, root: NodeId, atom: u16) -> Option<Rc<ComputedStyle>> {
+        use rabbithole_css::selector::{vt_pseudo, VtKind};
+        let d = vt_pseudo(atom);
+        let spec = crate::VtGroupSpec { name: d.name.clone().unwrap_or_else(|| "*".into()), group_classes: d.classes.clone(), old: Some(d.classes.clone()), new: Some(d.classes.clone()) };
+        let styles = self.view_transition_styles(doc, opts, tree, root, std::slice::from_ref(&spec))?;
+        let g = styles.groups.into_iter().next()?;
+        Some(match d.kind {
+            VtKind::Root => styles.root,
+            VtKind::Group => g.group,
+            VtKind::ImagePair => g.pair,
+            VtKind::Old => g.old?,
+            VtKind::New => g.new?,
+        })
+    }
+
     /// The style of `::before`, `::after` or `::backdrop` of `node` when it
     /// has no box (no `content`, `display: none`, an originating element
     /// that is not rendered): what `getComputedStyle(node, "::before")`

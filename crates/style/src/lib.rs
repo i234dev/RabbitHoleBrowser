@@ -81,6 +81,34 @@ pub(crate) struct Keyframes {
     base_url: Option<Rc<str>>,
 }
 
+/// One group of a view transition's pseudo-element tree: the
+/// `view-transition-name`, the `view-transition-class`es of the group and
+/// of the old and new images that exist.
+#[derive(Debug, Clone, Default)]
+pub struct VtGroupSpec {
+    pub name: String,
+    pub group_classes: Vec<String>,
+    pub old: Option<Vec<String>>,
+    pub new: Option<Vec<String>>,
+}
+
+/// The computed styles of a group's pseudo-elements.
+#[derive(Debug, Clone)]
+pub struct VtGroupStyles {
+    pub group: Rc<ComputedStyle>,
+    pub pair: Rc<ComputedStyle>,
+    pub old: Option<Rc<ComputedStyle>>,
+    pub new: Option<Rc<ComputedStyle>>,
+}
+
+/// The computed styles of a view transition's pseudo-element tree.
+#[derive(Debug, Clone)]
+pub struct VtStyles {
+    /// `::view-transition`
+    pub root: Rc<ComputedStyle>,
+    pub groups: Vec<VtGroupStyles>,
+}
+
 /// Styles indexed by `NodeId`. Non-element nodes and `display: none`
 /// subtrees have `None`.
 pub struct StyledTree {

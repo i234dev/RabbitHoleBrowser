@@ -282,11 +282,88 @@ pub enum PseudoElement {
     /// `::highlight(name)` (CSS Custom Highlight API), by name atom (see
     /// [`highlight_atom`]).
     Highlight(u16),
+    /// A view transition pseudo-element (`::view-transition` and its
+    /// functional parts, CSS View Transitions 1 §3), by the atom of its
+    /// [`VtPseudo`] description (see [`vt_atom`]).
+    ViewTransition(u16),
     SpellingError,
     GrammarError,
     TargetText,
     /// Anonymous details summary box, with no author-facing selector.
     DetailsSummary,
+}
+
+/// The kind of a view transition pseudo-element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VtKind {
+    /// `::view-transition`
+    Root,
+    /// `::view-transition-group(...)`
+    Group,
+    /// `::view-transition-image-pair(...)`
+    ImagePair,
+    /// `::view-transition-old(...)`
+    Old,
+    /// `::view-transition-new(...)`
+    New,
+}
+
+/// What a view transition pseudo-element selector names: the part, the
+/// `view-transition-name` it selects (`None`: any, `*`), the
+/// `view-transition-class`es the element must all have, and whether it has
+/// to be an only child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VtPseudo {
+    pub kind: VtKind,
+    pub name: Option<String>,
+    pub classes: Vec<String>,
+    pub only_child: bool,
+}
+
+static VT_PSEUDOS: std::sync::Mutex<Vec<VtPseudo>> = std::sync::Mutex::new(Vec::new());
+
+/// The atom of a view transition pseudo-element description: equal
+/// descriptions get equal atoms.
+pub fn vt_atom(p: VtPseudo) -> u16 {
+    let mut all = VT_PSEUDOS.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter().position(|x| *x == p) {
+        Some(i) => i as u16,
+        None if all.len() >= u16::MAX as usize => u16::MAX,
+        None => {
+            all.push(p);
+            (all.len() - 1) as u16
+        }
+    }
+}
+
+/// The description behind a [`PseudoElement::ViewTransition`] atom.
+pub fn vt_pseudo(atom: u16) -> VtPseudo {
+    let all = VT_PSEUDOS.lock().unwrap_or_else(|e| e.into_inner());
+    all.get(atom as usize).cloned().unwrap_or(VtPseudo { kind: VtKind::Root, name: None, classes: Vec::new(), only_child: false })
+}
+
+/// The view transition pseudo-element a `getComputedStyle` argument names
+/// (`::view-transition-group(name)`, ...), as its [`PseudoElement`].
+pub fn parse_view_transition_pseudo(text: &str) -> Option<PseudoElement> {
+    let text = text.trim();
+    if !text.starts_with("::view-transition") {
+        return None;
+    }
+    let tokens = crate::Tokenizer::tokenize(text);
+    // getComputedStyle() takes a named part: the `*` wildcard of selectors does
+    // not parse there (CSSOM, "getComputedStyle" pseudo-element argument).
+    let wildcard = tokens.windows(2).any(|w| matches!(&w[0], Token::Function(_)) && matches!(&w[1], Token::Delim('*')))
+        || tokens.windows(3).any(|w| matches!(&w[0], Token::Function(_)) && matches!(&w[1], Token::Whitespace) && matches!(&w[2], Token::Delim('*')));
+    if wildcard {
+        return None;
+    }
+    let mut list = SelectorParser::new(&tokens).parse_list_strict()?;
+    let sel = (list.len() == 1).then(|| list.remove(0))?;
+    let plain = sel.compounds.len() == 1 && sel.compounds[0].tag.is_none() && sel.compounds[0].pseudos.is_empty();
+    match sel.pseudo_element {
+        Some(e @ PseudoElement::ViewTransition(_)) if plain => Some(e),
+        _ => None,
+    }
 }
 
 static HIGHLIGHT_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -388,8 +465,15 @@ impl Selector {
         for c in &self.compounds {
             add_compound_specificity(c, &mut s);
         }
-        if self.pseudo_element.is_some() {
+        if let Some(e) = self.pseudo_element {
             s.2 += 1;
+            if let PseudoElement::ViewTransition(a) = e {
+                // The name counts as a type selector (`*` as none), each
+                // class as a class selector.
+                let v = vt_pseudo(a);
+                if v.name.is_some() { s.2 += 1; }
+                s.1 += v.classes.len() as u32 + v.only_child as u32;
+            }
         }
         s
     }
@@ -737,7 +821,15 @@ impl<'a> SelectorParser<'a> {
                                 && matches!(p, Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin) {
                                 return None;
                             }
-                            pseudos.push(p);
+                            // `:only-child` of a functional view transition
+                            // pseudo-element is part of what it selects.
+                            if let (2, Some(PseudoElement::ViewTransition(a)), Pseudo::OnlyChild) = (vt, c.pseudo_element, &p) {
+                                let mut d = vt_pseudo(a);
+                                d.only_child = true;
+                                c.pseudo_element = Some(PseudoElement::ViewTransition(vt_atom(d)));
+                            } else {
+                                pseudos.push(p);
+                            }
                         }
                         PseudoParse::Element(e) => {
                             if c.pseudo_element.is_some() {
@@ -877,7 +969,7 @@ impl<'a> SelectorParser<'a> {
                 }
                 if pseudo_element && lname == "view-transition" {
                     self.vt_pseudo = 1;
-                    return Some(PseudoParse::Class(Pseudo::NeverState));
+                    return Some(PseudoParse::Element(PseudoElement::ViewTransition(vt_atom(VtPseudo { kind: VtKind::Root, name: None, classes: Vec::new(), only_child: false }))));
                 }
                 if pseudo_element {
                     // Pseudo-elements without styling here (::-webkit-scrollbar,
@@ -1025,7 +1117,24 @@ impl<'a> SelectorParser<'a> {
                             return None;
                         }
                         self.vt_pseudo = 2;
-                        return Some(PseudoParse::Class(Pseudo::NeverState));
+                        let kind = match lname.as_str() {
+                            "view-transition-group" => VtKind::Group,
+                            "view-transition-image-pair" => VtKind::ImagePair,
+                            "view-transition-old" => VtKind::Old,
+                            _ => VtKind::New,
+                        };
+                        let (mut j, mut name) = (0, None);
+                        match toks.first() {
+                            Some(Token::Delim('*')) => j = 1,
+                            Some(Token::Ident(n)) => { name = Some(n.to_string()); j = 1; }
+                            _ => {}
+                        }
+                        let mut classes = Vec::new();
+                        while let (Some(Token::Delim('.')), Some(Token::Ident(c))) = (toks.get(j), toks.get(j + 1)) {
+                            classes.push(c.to_string());
+                            j += 2;
+                        }
+                        return Some(PseudoParse::Element(PseudoElement::ViewTransition(vt_atom(VtPseudo { kind, name, classes, only_child: false }))));
                     }
                     if lname == "part" {
                         let mut names = Vec::new();
@@ -2928,6 +3037,29 @@ mod tests {
     }
 
     #[test]
+    fn view_transition_pseudo_elements_carry_their_name_classes_and_only_child() {
+        let one = |s: &str| {
+            let list = SelectorParser::new(&Tokenizer::tokenize(s)).parse_list_strict().unwrap();
+            let sel = list.into_iter().next().unwrap();
+            let Some(PseudoElement::ViewTransition(a)) = sel.pseudo_element else { panic!("{s}: not a view transition pseudo-element") };
+            (vt_pseudo(a), sel.specificity())
+        };
+        let (v, spec) = one(":root::view-transition");
+        assert_eq!((v.kind, v.name, v.classes.len(), v.only_child), (VtKind::Root, None, 0, false));
+        assert_eq!(spec, Specificity(0, 1, 1));
+        let (v, spec) = one("html::view-transition-group(foo.a.b)");
+        assert_eq!((v.kind, v.name.as_deref(), v.classes, v.only_child), (VtKind::Group, Some("foo"), vec!["a".to_string(), "b".to_string()], false));
+        assert_eq!(spec, Specificity(0, 2, 3));
+        let (v, spec) = one("::view-transition-old(*):only-child");
+        assert_eq!((v.kind, v.name, v.only_child), (VtKind::Old, None, true));
+        assert_eq!(spec, Specificity(0, 1, 1));
+        let (v, _) = one("::view-transition-new(\\*)");
+        assert_eq!(v.name.as_deref(), Some("*"));
+        let (v, _) = one("::view-transition-image-pair(.c)");
+        assert_eq!((v.kind, v.name, v.classes), (VtKind::ImagePair, None, vec!["c".to_string()]));
+    }
+
+    #[test]
     fn focus_within_and_hover_reach_shadow_hosts() {
         let mut doc = rabbithole_html::parse("<div id=host></div>");
         let host = doc.element_by_id("host").unwrap();
@@ -3355,6 +3487,17 @@ mod highlight_selector_tests {
         assert!(!valid("::highlight(x):active"));
         assert!(!valid(":not(::selection)"));
         assert!(valid("::before:hover"));
+    }
+}
+
+#[cfg(test)]
+mod view_transition_argument_tests {
+    #[test]
+    fn get_computed_style_rejects_the_wildcard_part() {
+        assert!(super::parse_view_transition_pseudo("::view-transition-group(*)").is_none());
+        assert!(super::parse_view_transition_pseudo("::view-transition-new( *)").is_none());
+        assert!(super::parse_view_transition_pseudo("::view-transition-group(root)").is_some());
+        assert!(super::parse_view_transition_pseudo("::view-transition").is_some());
     }
 }
 

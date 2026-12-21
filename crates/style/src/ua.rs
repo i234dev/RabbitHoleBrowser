@@ -215,4 +215,24 @@ mi { text-transform: math-auto; }
 mi[mathvariant="normal" i] { text-transform: none; }
 noscript { display: inline; }
 @media (scripting: enabled) { noscript { display: none !important; } }
+
+/* ---- view transitions (CSS View Transitions 1 §6) ---- */
+:root { view-transition-name: root; }
+:root::view-transition { position: fixed; inset: 0; display: block; }
+:root::view-transition-group(*) {
+  position: absolute; top: 0; left: 0; display: block;
+  animation-duration: 0.25s; animation-fill-mode: both;
+}
+:root::view-transition-image-pair(*) {
+  position: absolute; inset: 0; display: block; isolation: isolate;
+  animation-duration: inherit; animation-fill-mode: inherit; animation-delay: inherit;
+  animation-timing-function: inherit; animation-iteration-count: inherit; animation-direction: inherit;
+}
+:root::view-transition-old(*), :root::view-transition-new(*) {
+  position: absolute; inset-block-start: 0; inline-size: 100%; block-size: auto; display: block;
+  mix-blend-mode: plus-lighter;
+  animation-duration: inherit; animation-fill-mode: inherit; animation-delay: inherit;
+  animation-timing-function: inherit; animation-iteration-count: inherit; animation-direction: inherit;
+}
+:root::view-transition-old(*):only-child, :root::view-transition-new(*):only-child { mix-blend-mode: normal; }
 "#;

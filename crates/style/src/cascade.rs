@@ -7531,13 +7531,20 @@ mod subject_cover_tests {
 /// `with_font`: the pseudo-element has its own `font-size` / `line-height`
 /// (`::before`, `::after`), which highlights do not.
 pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &ComputedStyle, vars: &Rc<Vars>, root_font_size: f32, cx: &MatchCtx<'_, '_, '_>, which: PseudoElement, with_font: bool) -> Option<(ComputedStyle, Vec<String>)> {
+    pseudo_style_by(doc, node, parent, vars, root_font_size, cx, &|p| p == Some(which), &[], with_font)
+}
+
+/// [`highlight_pseudo_style`] for the rules whose pseudo-element `accept`s
+/// (a view transition part: the rules of several selectors apply), plus
+/// `extra` user-agent declarations generated for the pseudo-element.
+pub(crate) fn pseudo_style_by(doc: &Document, node: NodeId, parent: &ComputedStyle, vars: &Rc<Vars>, root_font_size: f32, cx: &MatchCtx<'_, '_, '_>, accept: &dyn Fn(Option<PseudoElement>) -> bool, extra: &[Declaration], with_font: bool) -> Option<(ComputedStyle, Vec<String>)> {
     let index = cx.scopes.for_scope(doc.containing_shadow_root(node));
     let mut candidates = Vec::new();
     index.candidates(doc, node, &mut candidates);
     let mut local: Vec<Matched> = Vec::new();
     for &ci in candidates.iter() {
         let r = &index.rules[ci];
-        if r.selector.pseudo_element != Some(which) {
+        if !accept(r.selector.pseudo_element) {
             continue;
         }
         let Some(proximity) = r.match_proximity(doc, node, cx) else { continue };
@@ -7555,6 +7562,10 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
             };
             local.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: ci as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: None, tree: DeclarationTree::Element });
         }
+    }
+    // Generated user-agent declarations win over the other user-agent rules (but not author ones).
+    for d in extra {
+        local.push(Matched { rank: Rank::UaNormal, specificity: Specificity(u32::MAX, u32::MAX, u32::MAX), proximity: 0, order: 0, decl: d, base: None, pseudo: None, tree: DeclarationTree::Element });
     }
     if local.is_empty() {
         return None;
