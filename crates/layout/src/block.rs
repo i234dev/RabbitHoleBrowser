@@ -1705,7 +1705,9 @@ impl<'a> Layouter<'a> {
         // `baseline-source` (CSS Inline 3 §5.3): an explicit `first` or
         // `last` takes the box's baseline from its first or last line, even
         // for a scroll container.
-        let source = if b.style.rare.is_some() { rabbithole_style::props::keyword_props::declared(style, "baseline-source") } else { None };
+        // (A text area keeps its own rule: its editor's lines are not where an
+        // author-visible first or last line would be.)
+        let source = if b.style.rare.is_some() && self.control_kind(b) != CONTROL_TEXTAREA { rabbithole_style::props::keyword_props::declared(style, "baseline-source") } else { None };
         b.baseline = if let Some(first) = source.map(|s| s == "first").filter(|_| matches!(source, Some("first" | "last"))) {
             if first { b.first_baseline() } else { b.last_baseline() }.map(|bl| bl - b.rect.y)
         } else if b.clips && !control_baseline && !content_baseline {

@@ -462,7 +462,7 @@ discrete_props![
     "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
     "transform-style", "display", "overflow-clip-margin",
     // (rabbithole_style::props::keyword_props.)
-    "alignment-baseline", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
+    "alignment-baseline", "baseline-source", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
     "buffered-rendering", "dominant-baseline", "field-sizing", "interactivity", "font-variant-emoji", "font-optical-sizing", "hanging-punctuation", "ime-mode",
     "initial-letter", "math-shift", "math-style", "mask-type", "print-color-adjust", "ruby-align", "scroll-snap-align",
     "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",

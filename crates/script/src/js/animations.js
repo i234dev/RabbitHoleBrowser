@@ -216,7 +216,7 @@
     'text-emphasis-style text-indent text-justify text-overflow text-rendering text-shadow text-transform text-underline-offset ' +
     'text-underline-position text-wrap top touch-action transform transform-box transform-origin transform-style translate user-select ' +
     'vector-effect vertical-align visibility white-space widows orphans width word-break word-spacing word-wrap x y z-index zoom ' +
-    'alignment-baseline anchor-name anchor-scope appearance backface-visibility block-step-align block-step-insert block-step-round ' +
+    'alignment-baseline anchor-name anchor-scope appearance backface-visibility baseline-source block-step-align block-step-insert block-step-round ' +
     'block-step-size buffered-rendering color-adjust column-height column-wrap field-sizing font-variant-alternates font-variant-emoji ' +
     'font-width hanging-punctuation ime-mode initial-letter mask-position-x mask-position-y math-depth math-shift math-style path-length ' +
     'position-anchor position-try-fallbacks position-try-order position-visibility ruby-align ruby-position stroke-color text-autospace ' +
