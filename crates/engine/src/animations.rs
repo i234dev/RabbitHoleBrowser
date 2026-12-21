@@ -460,7 +460,7 @@ discrete_props![
     "background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "cursor", "font-family", "text-decoration-line",
     "border-image-repeat", "mask-border-repeat", "mask-border-mode",
     "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
-    "transform-style", "display",
+    "transform-style", "display", "overflow-clip-margin",
     // (rabbithole_style::props::keyword_props.)
     "alignment-baseline", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
     "buffered-rendering", "dominant-baseline", "field-sizing", "interactivity", "font-variant-emoji", "font-optical-sizing", "hanging-punctuation", "ime-mode",
@@ -5997,6 +5997,24 @@ mod tests {
         assert_eq!(s.float, rabbithole_style::Float::Right);
         set(&mut s, Prop::Discrete("float"), &interpolate(&a, &b, 0.4));
         assert_eq!(s.float, rabbithole_style::Float::None);
+    }
+
+    #[test]
+    fn overflow_clip_margin_animates_discretely_clamp() {
+        // CSS Overflow 4 §3.3: `overflow-clip-margin` has a discrete
+        // animation type; the value switches at the midpoint.
+        let mut declared = Vec::new();
+        props_declared("overflow-clip-margin", &mut declared);
+        assert_eq!(declared, vec![Prop::Discrete("overflow-clip-margin")]);
+        let mut to = ComputedStyle::initial();
+        to.overflow_clip_margin.1 = 123.0;
+        let (a, b) = (get(&ComputedStyle::initial(), Prop::Discrete("overflow-clip-margin")), get(&to, Prop::Discrete("overflow-clip-margin")));
+        assert!(!interpolable(&a, &b));
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::Discrete("overflow-clip-margin"), &interpolate(&a, &b, 0.6));
+        assert_eq!(s.overflow_clip_margin.1, 123.0);
+        set(&mut s, Prop::Discrete("overflow-clip-margin"), &interpolate(&a, &b, 0.4));
+        assert_eq!(s.overflow_clip_margin.1, 0.0);
     }
 
     #[test]
