@@ -6787,9 +6787,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return props::keyword_props::valid(name, &values::components(value), &|c| props::px(c, &ctx));
     }
-    if matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" | "overflow-anchor") {
+    if matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" | "overflow-anchor" | "scroll-behavior") {
         let comps = values::components(value);
-        let words: &[&str] = if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none", "chain"] };
+        let words: &[&str] = if name == "scroll-behavior" { &["auto", "smooth"] } else if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none", "chain"] };
         let max = if name == "overscroll-behavior" { 2 } else { 1 };
         return Some(!comps.is_empty() && comps.len() <= max && comps.iter().all(|c| values::ident(c).is_some_and(|k| words.contains(&k.as_str()))));
     }

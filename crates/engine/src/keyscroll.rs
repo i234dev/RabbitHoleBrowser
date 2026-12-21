@@ -44,9 +44,9 @@ impl Step {
     }
 }
 
-/// Keep a smooth key scroll's intent through to its last frame.
+/// Keep a smooth scroll's intent through to its last frame.
 #[derive(Debug, Clone, Copy)]
-enum ScrollTarget {
+pub(crate) enum ScrollTarget {
     Viewport { relative: bool },
     Element { node: NodeId, relative: bool },
 }
@@ -60,12 +60,50 @@ impl ScrollTarget {
     }
 }
 
+/// Timing of a smooth scroll.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ease {
+    /// Key presses: a short ease-out.
+    OutCubic,
+    /// Script scrolls: ease in and out, as browsers animate them.
+    InOutCubic,
+}
+
+impl Ease {
+    fn at(self, t: f32) -> f32 {
+        match self {
+            Ease::OutCubic => 1.0 - (1.0 - t).powi(3),
+            Ease::InOutCubic if t < 0.5 => 4.0 * t * t * t,
+            Ease::InOutCubic => 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0,
+        }
+    }
+}
+
+/// Duration of a smooth script scroll over `distance` CSS px: it grows with
+/// the square root of the distance, between 120 and 300 ms.
+/// The position a script scroll aims at: an offset a hair away from a whole
+/// pixel (layout float noise) is that pixel, so it is reached exactly.
+fn snap_to_layout_units(p: (f32, f32)) -> (f32, f32) {
+    let q = |v: f32| if (v - v.round()).abs() < 0.001 { v.round() } else { v };
+    (q(p.0), q(p.1))
+}
+
+fn script_scroll_ms(distance: f32) -> f64 {
+    (f64::from(distance).sqrt() * 8.0).clamp(120.0, 300.0)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ScrollAnimation {
     target: ScrollTarget,
     from: (f32, f32),
     to: (f32, f32),
     start: f64,
+    duration: f64,
+    ease: Ease,
+    /// The position this animation set last: a different one means that
+    /// something else (the user, the embedder) moved the scroller, which
+    /// ends the animation.
+    last: Option<(f32, f32)>,
 }
 
 fn step_for(key: &str, m: Modifiers) -> Option<Step> {
@@ -178,7 +216,7 @@ impl Engine {
                 Some(n) => self.element_scroll(page, n).map_or((0.0, 0.0), |s| s.0),
                 None => page.page_scroll,
             };
-            page.scroll_animations.push(ScrollAnimation { target, from, to, start: now });
+            page.scroll_animations.push(ScrollAnimation { target, from, to, start: now, duration: SMOOTH_MS, ease: Ease::OutCubic, last: None });
             return self.advance_scroll_animations(page);
         }
         let mut out = self.set_scroll_position(page, target, to);
@@ -222,7 +260,138 @@ impl Engine {
         }
     }
 
-    /// Advance the smooth keyboard scrolls (from `tick`).
+    /// Stop the smooth scroll of `node` (`None` = the viewport): a new
+    /// scroll of that box replaces it (CSSOM View "perform a scroll").
+    pub(crate) fn cancel_scroll_animation(&self, page: &mut Page, node: Option<NodeId>) {
+        page.scroll_animations.retain(|a| a.target.node() != node);
+        if page.scroll_cancelled.len() > 64 {
+            page.scroll_cancelled.clear();
+        }
+        page.scroll_cancelled.push(node);
+    }
+
+    /// Does a script scroll of `node` (`None` = the viewport) animate? Per
+    /// the behavior the script asked for; `auto` follows `scroll-behavior`
+    /// of the scrolling box (the root element's for the viewport).
+    fn script_scroll_is_smooth(&self, page: &Page, node: Option<NodeId>) -> bool {
+        match page.script_scroll_behavior {
+            rabbithole_script::ScrollBehavior::Instant => false,
+            rabbithole_script::ScrollBehavior::Smooth => true,
+            rabbithole_script::ScrollBehavior::Auto => {
+                let n = node.or_else(|| page.doc.html_element());
+                n.and_then(|n| page.styles.get(n)).is_some_and(|s| s.scroll_smooth)
+            }
+        }
+    }
+
+    /// A script scrolls the viewport to `to` (already clamped and snapped).
+    /// Returns whether it was handled as a smooth scroll.
+    pub(crate) fn script_viewport_scroll(&self, page: &mut Page, to: (f32, f32), relative: bool) -> bool {
+        let smooth = self.script_scroll_is_smooth(page, None);
+        let to = if smooth { snap_to_layout_units(to) } else { to };
+        // A smooth scroll to where the running one is heading goes on.
+        if smooth && page.scroll_animations.iter().chain(page.scroll_in_flight.iter()).any(|a| a.target.node().is_none() && a.to == to) {
+            return true;
+        }
+        self.cancel_scroll_animation(page, None);
+        if !smooth {
+            return false;
+        }
+        let from = page.page_scroll;
+        if from != to {
+            self.start_script_animation(page, ScrollTarget::Viewport { relative }, from, to);
+        }
+        true
+    }
+
+    /// A script scrolls an element's scroll container to `(x, y)` (physical
+    /// axes, unclamped). Returns whether it was handled as a smooth scroll
+    /// (nothing moves yet), when it is not the caller scrolls at once.
+    pub(crate) fn script_element_scroll(&self, page: &mut Page, node: NodeId, x: f32, y: f32) -> bool {
+        let smooth = self.script_scroll_is_smooth(page, Some(node));
+        let Some((b, _, _)) = page.layout.scrollport(&page.doc, node) else {
+            self.cancel_scroll_animation(page, Some(node));
+            return false;
+        };
+        if !smooth || !b.scroll_container {
+            self.cancel_scroll_animation(page, Some(node));
+            return false;
+        }
+        let Some((b, _, axes)) = page.layout.scrollport(&page.doc, node) else { return false };
+        let (x, y) = axes.to_layout((x, y));
+        let area = super::scrolling_area(b);
+        let end = b.scroll_end((b.scroll_width.max(area.0), b.scroll_height.max(area.1)));
+        let to = (rabbithole_layout::tree::clamp_scroll(x, end.0), rabbithole_layout::tree::clamp_scroll(y, end.1));
+        let current = b.scroll_offset;
+        let from_snap = page.scroll_by.then_some(current);
+        let to = snap_to_layout_units(self.snap_position(page, Some(node), to, from_snap));
+        let physical_to = {
+            let Some((_, _, axes)) = page.layout.scrollport(&page.doc, node) else { return false };
+            axes.to_physical(to)
+        };
+        // A smooth scroll to where the running one is heading goes on.
+        if page.scroll_animations.iter().chain(page.scroll_in_flight.iter()).any(|a| a.target.node() == Some(node) && a.to == physical_to) {
+            return true;
+        }
+        self.cancel_scroll_animation(page, Some(node));
+        if to != current {
+            let relative = page.scroll_by;
+            let Some((b, _, axes)) = page.layout.scrollport(&page.doc, node) else { return false };
+            let (from, to) = (axes.to_physical(b.scroll_offset), axes.to_physical(to));
+            self.start_script_animation(page, ScrollTarget::Element { node, relative }, from, to);
+        }
+        true
+    }
+
+    fn start_script_animation(&self, page: &mut Page, target: ScrollTarget, from: (f32, f32), to: (f32, f32)) {
+        let now = self.start.elapsed().as_secs_f64() * 1000.0;
+        let distance = (to.0 - from.0).hypot(to.1 - from.1);
+        let animation = ScrollAnimation {
+            target,
+            from,
+            to,
+            start: now,
+            duration: script_scroll_ms(distance),
+            ease: Ease::InOutCubic,
+            last: Some(from),
+        };
+        if page.scroll_preview.is_some() {
+            self.place_scroll(page, target, to);
+            if let Some(preview) = page.scroll_preview.as_mut() {
+                preview.push(animation);
+            }
+            return;
+        }
+        page.scroll_animations.push(animation);
+        page.scroll_animation_due = now;
+    }
+
+    /// Move a scroller without events (the layout follows).
+    fn place_scroll(&self, page: &mut Page, target: ScrollTarget, to: (f32, f32)) {
+        match target {
+            ScrollTarget::Element { node, relative } => {
+                self.set_element_scroll_with_intent(page, node, to.0, to.1, relative);
+            }
+            ScrollTarget::Viewport { .. } => self.set_page_scroll(page, to.0, to.1),
+        }
+    }
+
+    /// End of a `scrollIntoView`: the scrollers go back to where they were
+    /// and start their smooth scrolls.
+    pub(crate) fn end_scroll_preview(&self, page: &mut Page) {
+        let Some(preview) = page.scroll_preview.take() else { return };
+        let now = self.start.elapsed().as_secs_f64() * 1000.0;
+        for mut a in preview.into_iter().rev() {
+            self.place_scroll(page, a.target, a.from);
+            a.start = now;
+            page.scroll_animations.push(a);
+        }
+        if !page.scroll_animations.is_empty() {
+            page.scroll_animation_due = now;
+        }
+    }
+
+    /// Advance the smooth scrolls (from `tick`).
     pub(crate) fn advance_scroll_animations(&self, page: &mut Page) -> ScriptOutcome {
         let mut out = ScriptOutcome::default();
         if page.scroll_animations.is_empty() {
@@ -230,14 +399,35 @@ impl Engine {
         }
         let now = self.start.elapsed().as_secs_f64() * 1000.0;
         let anims = std::mem::take(&mut page.scroll_animations);
+        // Listeners run below still see these as running.
+        page.scroll_in_flight = anims.clone();
         let mut keep = Vec::new();
-        for a in anims {
-            let t = ((now - a.start) / SMOOTH_MS).clamp(0.0, 1.0) as f32;
-            // Ease out (cubic).
-            let e = 1.0 - (1.0 - t).powi(3);
+        for mut a in anims {
+            // Moved by someone else since the last frame: that scroll wins.
+            let current = match a.target.node() {
+                Some(n) => self.element_scroll(page, n).map(|s| s.0),
+                None => Some(page.page_scroll),
+            };
+            if let (Some(last), Some(cur)) = (a.last, current) {
+                if (cur.0 - last.0).abs() > 1.0 || (cur.1 - last.1).abs() > 1.0 {
+                    continue;
+                }
+            }
+            let t = ((now - a.start) / a.duration).clamp(0.0, 1.0) as f32;
+            let e = a.ease.at(t);
             let pos = (a.from.0 + (a.to.0 - a.from.0) * e, a.from.1 + (a.to.1 - a.from.1) * e);
             let pos = if t >= 1.0 { a.to } else { pos };
+            page.scroll_cancelled.clear();
             out.merge(self.set_scroll_position(page, a.target, pos));
+            // A listener started another scroll of this box meanwhile: it
+            // replaces this one.
+            if page.scroll_cancelled.contains(&a.target.node()) || page.scroll_animations.iter().any(|n| n.target.node() == a.target.node()) {
+                continue;
+            }
+            a.last = match a.target.node() {
+                Some(n) => self.element_scroll(page, n).map(|s| s.0),
+                None => Some(page.page_scroll),
+            };
             if t >= 1.0 {
                 out.merge(self.fire_scrollend(page, a.target.node()));
             } else {
@@ -245,6 +435,7 @@ impl Engine {
             }
         }
         // Scrolls started by event listeners meanwhile come after these.
+        page.scroll_in_flight.clear();
         keep.append(&mut page.scroll_animations);
         page.scroll_animations = keep;
         page.scroll_animation_due = now + 16.0;

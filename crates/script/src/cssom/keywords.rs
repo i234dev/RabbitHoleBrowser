@@ -110,6 +110,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             WritingMode::VerticalLr => "vertical-lr",
             WritingMode::SidewaysLr => "sideways-lr",
         }.into(),
+        "scroll-behavior" => if s.scroll_smooth { "smooth" } else { "auto" }.into(),
         "overflow-anchor" => if s.overflow_anchor_none { "none" } else { "auto" }.into(),
         "overscroll-behavior-inline" => overscroll(if s.writing_mode.is_vertical() { s.overscroll_y } else { s.overscroll_x }),
         "overscroll-behavior-block" => overscroll(if s.writing_mode.is_vertical() { s.overscroll_x } else { s.overscroll_y }),

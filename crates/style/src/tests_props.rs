@@ -2083,6 +2083,9 @@ fn scroll_keyword_properties_validate_their_values() {
     assert_eq!(ok("overscroll-behavior", "contain none"), Some(true));
     assert_eq!(ok("overscroll-behavior", "contain contain contain"), Some(false));
     assert_eq!(ok("overscroll-behavior-x", "normal"), Some(false));
+    assert_eq!(ok("scroll-behavior", "smooth"), Some(true));
+    assert_eq!(ok("scroll-behavior", "normal"), Some(false));
+    assert_eq!(ok("scroll-behavior", "auto smooth"), Some(false));
     assert_eq!(ok("scrollbar-color", "red blue"), Some(true));
     assert_eq!(ok("scrollbar-color", "red"), Some(false));
     assert_eq!(ok("scrollbar-color", "auto auto"), Some(false));

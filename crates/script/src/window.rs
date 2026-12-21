@@ -936,42 +936,28 @@ fn win_scroll_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value
     Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll_settled().1))))
 }
 
-fn scroll_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>)> {
-    match args.first() {
-        Some(v) if v.is_object() => {
-            let x = realm.get_str(v.clone(), "left")?;
-            let y = realm.get_str(v.clone(), "top")?;
-            let x = if x.is_undefined() { None } else { Some(realm.to_number(x)?) };
-            let y = if y.is_undefined() { None } else { Some(realm.to_number(y)?) };
-            Ok((x, y))
-        }
-        Some(_) => {
-            let x = realm.to_number(arg(args, 0))?;
-            let y = realm.to_number(arg(args, 1))?;
-            Ok((Some(x), Some(y)))
-        }
-        None => Ok((None, None)),
-    }
-}
-
 fn win_scroll_to(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let (x, y) = scroll_args(realm, args)?;
-    with_env(|env| {
-        let (cx, cy) = env.scroll();
-        let nx = x.map(|v| v as f32).unwrap_or(cx);
-        let ny = y.map(|v| v as f32).unwrap_or(cy);
-        env.set_scroll(nx.max(0.0), ny.max(0.0));
+    let (x, y, behavior) = crate::element::scroll_to_args(realm, args)?;
+    crate::element::with_scroll_behavior(behavior, || {
+        with_env(|env| {
+            let (cx, cy) = env.scroll();
+            let nx = x.map(|v| v as f32).unwrap_or(cx);
+            let ny = y.map(|v| v as f32).unwrap_or(cy);
+            env.set_scroll(nx.max(0.0), ny.max(0.0));
+        })
     });
     Ok(Value::Undefined)
 }
 
 fn win_scroll_by(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let (x, y) = scroll_args(realm, args)?;
-    with_env(|env| {
-        let (cx, cy) = env.scroll();
-        env.set_scroll_relative(true);
-        env.set_scroll((cx + x.unwrap_or(0.0) as f32).max(0.0), (cy + y.unwrap_or(0.0) as f32).max(0.0));
-        env.set_scroll_relative(false);
+    let (x, y, behavior) = crate::element::scroll_to_args(realm, args)?;
+    crate::element::with_scroll_behavior(behavior, || {
+        with_env(|env| {
+            let (cx, cy) = env.scroll();
+            env.set_scroll_relative(true);
+            env.set_scroll((cx + x.unwrap_or(0.0) as f32).max(0.0), (cy + y.unwrap_or(0.0) as f32).max(0.0));
+            env.set_scroll_relative(false);
+        })
     });
     Ok(Value::Undefined)
 }

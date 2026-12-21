@@ -2307,6 +2307,14 @@ pub struct Page {
     pub(crate) snapping: bool,
     /// A `scrollBy` is in progress (snapping keeps its direction).
     pub(crate) scroll_by: bool,
+    /// The smooth scrolls being advanced right now (their listeners can ask for them again).
+    pub(crate) scroll_in_flight: Vec<keyscroll::ScrollAnimation>,
+    /// Smooth scrolls of a running `scrollIntoView`, laid out at their destination until it ends.
+    pub(crate) scroll_preview: Option<Vec<keyscroll::ScrollAnimation>>,
+    /// Boxes whose smooth scroll was replaced or cancelled since it was last cleared.
+    pub(crate) scroll_cancelled: Vec<Option<NodeId>>,
+    /// The behavior of the scrolls the running script makes.
+    pub(crate) script_scroll_behavior: rabbithole_script::ScrollBehavior,
     pub(crate) snap_sigs: Vec<snap::SnapSignature>,
     /// Smooth keyboard scrolls in progress and when the next step is due.
     pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
@@ -2803,6 +2811,10 @@ impl Engine {
             snap_layouts: 0,
             snapping: false,
             scroll_by: false,
+            scroll_in_flight: Vec::new(),
+            scroll_preview: None,
+            scroll_cancelled: Vec::new(),
+            script_scroll_behavior: rabbithole_script::ScrollBehavior::Instant,
             snap_sigs: Vec::new(),
             scroll_animations: Vec::new(),
             scroll_animation_due: 0.0,

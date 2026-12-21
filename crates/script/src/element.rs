@@ -1,7 +1,7 @@
 //! `Element`, `HTMLElement` and the tag-specific subclasses.
 
 use crate::agent::node_read;
-use crate::env::with_env;
+use crate::env::{with_env, ScrollBehavior};
 use crate::focus::{FocusContext, FocusUpdate};
 use rabbithole_js::V;
 use crate::host::*;
@@ -1610,6 +1610,8 @@ fn client_size(n: NodeRef) -> (f32, f32) {
     let (bw, bh) = if n.doc == 0 {
         with_env(|env| {
             env.computed_style(n.node)
+                // A table's box is its wrapper: it has no border of its own.
+                .filter(|s| !matches!(s.display, rabbithole_style::Display::Table | rabbithole_style::Display::InlineTable))
                 .map(|s| (s.border_width.left + s.border_width.right, s.border_width.top + s.border_width.bottom))
                 .unwrap_or((0.0, 0.0))
         })
@@ -1629,14 +1631,21 @@ pub(crate) fn scrolling_element(d: u32) -> Option<NodeId> {
         return root;
     }
     let body = body?;
-    if d == 0 {
-        let scrolls = |id: NodeId| with_env(|env| env.computed_style(id)).is_some_and(|s| {
-            let open = |o: rabbithole_style::Overflow| matches!(o, rabbithole_style::Overflow::Visible | rabbithole_style::Overflow::Clip);
-            !open(s.overflow_x) || !open(s.overflow_y)
-        });
-        if root.is_some_and(scrolls) && scrolls(body) {
-            return None;
-        }
+    let style_of = |id: NodeId| with_env(|env| match d {
+        0 => env.computed_style(id),
+        _ => frame_id_of(d).and_then(|f| env.frame_computed_style(f, id)),
+    });
+    use rabbithole_style::Overflow;
+    // The body's overflow is the viewport's unless the root's is not
+    // `visible` (CSS Overflow 3 "overflow propagation"); then the body is
+    // potentially scrollable when it is a scroll container (`clip` is not).
+    let root_not_visible = root.and_then(style_of).is_some_and(|s| s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible);
+    let body_scrolls = style_of(body).is_some_and(|s| {
+        let container = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+        container(s.overflow_x) || container(s.overflow_y)
+    });
+    if root_not_visible && body_scrolls {
+        return None;
     }
     Some(body)
 }
@@ -1719,7 +1728,7 @@ fn client_border(realm: &mut Realm, this: &Value, name: &str, top: bool) -> JsRe
     }
     let width = with_env(|env| {
         env.computed_style(n.node)
-            .filter(|s| !matches!(s.display, rabbithole_style::Display::Inline | rabbithole_style::Display::None | rabbithole_style::Display::Contents))
+            .filter(|s| !matches!(s.display, rabbithole_style::Display::Inline | rabbithole_style::Display::None | rabbithole_style::Display::Contents | rabbithole_style::Display::Table | rabbithole_style::Display::InlineTable))
             .map(|s| if top { s.border_width.top } else { s.border_width.left })
             .unwrap_or(0.0)
     });
@@ -1742,6 +1751,13 @@ fn scroll_size(n: NodeRef) -> (f32, f32) {
         let is_html = is_document_scroller(n);
         let size = with_env(|env| if is_html { env.document_scroll_size() } else { env.element_scroll(n.node).map(|(_, s)| s) });
         if let Some(s) = size {
+            // A table's box is its wrapper, whose scrolling area includes
+            // the table's own border.
+            let table = with_env(|env| env.computed_style(n.node)).is_some_and(|st| matches!(st.display, rabbithole_style::Display::Table | rabbithole_style::Display::InlineTable));
+            if table {
+                let r = node_rect(n);
+                return (s.0.max(r.w), s.1.max(r.h));
+            }
             return s;
         }
     }
@@ -1818,14 +1834,16 @@ fn e_scroll_top_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
 fn e_scroll_top_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollTop")?;
     let v = realm.to_number(arg(args, 0))?;
-    if is_document_scroller(n) {
-        with_env(|env| {
-            let (x, _) = env.scroll();
-            env.set_scroll(x, v.max(0.0) as f32);
-        });
-        return Ok(Value::Undefined);
-    }
-    set_element_scroll(realm, &this, n, None, Some(v * f64::from(element_zoom(n))));
+    with_scroll_behavior(ScrollBehavior::Auto, || {
+        if is_document_scroller(n) {
+            with_env(|env| {
+                let (x, _) = env.scroll();
+                env.set_scroll(x, v.max(0.0) as f32);
+            });
+        } else {
+            set_element_scroll(realm, &this, n, None, Some(v * f64::from(element_zoom(n))));
+        }
+    });
     Ok(Value::Undefined)
 }
 
@@ -1845,14 +1863,16 @@ fn e_scroll_left_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
 fn e_scroll_left_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollLeft")?;
     let v = realm.to_number(arg(args, 0))?;
-    if is_document_scroller(n) {
-        with_env(|env| {
-            let (_, y) = env.scroll();
-            env.set_scroll(v.max(0.0) as f32, y);
-        });
-        return Ok(Value::Undefined);
-    }
-    set_element_scroll(realm, &this, n, Some(v * f64::from(element_zoom(n))), None);
+    with_scroll_behavior(ScrollBehavior::Auto, || {
+        if is_document_scroller(n) {
+            with_env(|env| {
+                let (_, y) = env.scroll();
+                env.set_scroll(v.max(0.0) as f32, y);
+            });
+        } else {
+            set_element_scroll(realm, &this, n, Some(v * f64::from(element_zoom(n))), None);
+        }
+    });
     Ok(Value::Undefined)
 }
 
@@ -1869,10 +1889,12 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     // `false` is block "end".
     let (mut block, mut inline) = ("start".to_string(), "nearest".to_string());
     let mut ancestors = ScrollAncestors::All;
+    let mut behavior = ScrollBehavior::Auto;
     match args.first().map(Value::v) {
         Some(V::Bool(false)) => block = "end".into(),
         Some(v) if v.is_object() => {
             let o = v.to_value();
+            behavior = scroll_behavior_member(realm, &o)?;
             for key in ["block", "container", "inline"] {
                 let Some(s) = dict_str(realm, &o, key)? else { continue };
                 if key == "container" {
@@ -1891,7 +1913,11 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         }
         _ => {}
     }
-    scroll_into_view(n, &block, &inline, ancestors);
+    with_scroll_behavior(behavior, || {
+        with_env(|env| env.scroll_preview(true));
+        scroll_into_view(n, &block, &inline, ancestors);
+        with_env(|env| env.scroll_preview(false));
+    });
     Ok(Value::Undefined)
 }
 
@@ -1911,10 +1937,12 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
             ("end", true) => "start",
             (h, _) => h,
         };
+        // Layout positions carry float noise: an offset a hair away from a whole pixel is that pixel.
+        let unit = |v: f32| if (v - v.round()).abs() < 0.001 { v.round() } else { v };
         match how {
-            "start" => cur + (t0 - lo),
-            "end" => cur + (t1 - hi),
-            "center" => cur + ((t0 + t1) / 2.0 - (lo + hi) / 2.0),
+            "start" => unit(cur + (t0 - lo)),
+            "end" => unit(cur + (t1 - hi)),
+            "center" => unit(cur + ((t0 + t1) / 2.0 - (lo + hi) / 2.0)),
             _ => {
                 // nearest: no change when the target is inside; otherwise
                 // align the edge it overflows on (the start for a target
@@ -1922,9 +1950,9 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
                 if (t0 >= lo && t1 <= hi) || (t0 < lo && t1 > hi) {
                     cur
                 } else if (t0 < lo) == (t1 - t0 <= hi - lo) {
-                    cur + (t0 - lo)
+                    unit(cur + (t0 - lo))
                 } else {
-                    cur + (t1 - hi)
+                    unit(cur + (t1 - hi))
                 }
             }
         }
@@ -2017,55 +2045,93 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
     });
 }
 
-fn scroll_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>)> {
-    match args.first() {
-        Some(v) if v.is_object() => {
+/// The arguments of `scroll()` / `scrollTo()` / `scrollBy()`: either one
+/// `ScrollToOptions` dictionary or the two numbers x and y (CSSOM View
+/// §Extensions to the Element Interface). A single argument that is not
+/// undefined, null or an object is not a dictionary: TypeError.
+pub(crate) fn scroll_to_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>, ScrollBehavior)> {
+    match args.len() {
+        0 => Ok((None, None, ScrollBehavior::Auto)),
+        1 => {
+            let v = &args[0];
+            if v.is_nullish() {
+                return Ok((None, None, ScrollBehavior::Auto));
+            }
+            if !v.is_object() {
+                return Err(realm.throw_type_error("Failed to execute 'scroll' : parameter 1 ('options') is not of type 'ScrollToOptions'."));
+            }
+            // Dictionary members are read in lexicographic order.
+            let behavior = scroll_behavior_member(realm, v)?;
             let x = realm.get_str(v.clone(), "left")?;
             let y = realm.get_str(v.clone(), "top")?;
             let x = if x.is_undefined() { None } else { Some(realm.to_number(x)?) };
             let y = if y.is_undefined() { None } else { Some(realm.to_number(y)?) };
-            Ok((x, y))
+            Ok((x, y, behavior))
         }
-        Some(_) => {
+        _ => {
             let x = realm.to_number(arg(args, 0))?;
             let y = realm.to_number(arg(args, 1))?;
-            Ok((Some(x), Some(y)))
+            Ok((Some(x), Some(y), ScrollBehavior::Auto))
         }
-        None => Ok((None, None)),
     }
+}
+
+/// The `behavior` member of a `ScrollOptions` dictionary: `auto`, `instant`
+/// or `smooth`; anything else is a TypeError.
+pub(crate) fn scroll_behavior_member(realm: &mut Realm, dict: &Value) -> JsResult<ScrollBehavior> {
+    Ok(match dict_str(realm, dict, "behavior")?.as_deref() {
+        None | Some("auto") => ScrollBehavior::Auto,
+        Some("instant") => ScrollBehavior::Instant,
+        Some("smooth") => ScrollBehavior::Smooth,
+        Some(other) => {
+            return Err(realm.throw_type_error(&format!("The provided value '{other}' is not a valid enum value of type ScrollBehavior.")));
+        }
+    })
+}
+
+/// Run a script scroll with `behavior`, then go back to instant scrolls.
+pub(crate) fn with_scroll_behavior<R>(behavior: ScrollBehavior, f: impl FnOnce() -> R) -> R {
+    with_env(|env| env.set_scroll_behavior(behavior));
+    let r = f();
+    with_env(|env| env.set_scroll_behavior(ScrollBehavior::Instant));
+    r
 }
 
 fn e_scroll_to(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollTo")?;
-    let (x, y) = scroll_args(realm, args)?;
-    if is_document_scroller(n) {
-        with_env(|env| {
-            let (cx, cy) = env.scroll();
-            env.set_scroll(x.map(|v| v as f32).unwrap_or(cx), y.map(|v| v as f32).unwrap_or(cy));
-        });
-    } else {
-        let z = f64::from(element_zoom(n));
-        set_element_scroll(realm, &this, n, x.map(|v| v * z), y.map(|v| v * z));
-    }
+    let (x, y, behavior) = scroll_to_args(realm, args)?;
+    with_scroll_behavior(behavior, || {
+        if is_document_scroller(n) {
+            with_env(|env| {
+                let (cx, cy) = env.scroll();
+                env.set_scroll(x.map(|v| v as f32).unwrap_or(cx), y.map(|v| v as f32).unwrap_or(cy));
+            });
+        } else {
+            let z = f64::from(element_zoom(n));
+            set_element_scroll(realm, &this, n, x.map(|v| v * z), y.map(|v| v * z));
+        }
+    });
     Ok(Value::Undefined)
 }
 
 fn e_scroll_by(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollBy")?;
-    let (x, y) = scroll_args(realm, args)?;
-    if is_document_scroller(n) {
-        with_env(|env| {
-            let (cx, cy) = env.scroll();
-            env.set_scroll_relative(true);
-            env.set_scroll(cx + x.unwrap_or(0.0) as f32, cy + y.unwrap_or(0.0) as f32);
-            env.set_scroll_relative(false);
-        });
-    } else if let Some((cx, cy)) = element_scroll_offset(n) {
-        let z = f64::from(element_zoom(n));
-        with_env(|env| env.set_scroll_relative(true));
-        set_element_scroll(realm, &this, n, Some(cx as f64 + x.unwrap_or(0.0) * z), Some(cy as f64 + y.unwrap_or(0.0) * z));
-        with_env(|env| env.set_scroll_relative(false));
-    }
+    let (x, y, behavior) = scroll_to_args(realm, args)?;
+    with_scroll_behavior(behavior, || {
+        if is_document_scroller(n) {
+            with_env(|env| {
+                let (cx, cy) = env.scroll();
+                env.set_scroll_relative(true);
+                env.set_scroll(cx + x.unwrap_or(0.0) as f32, cy + y.unwrap_or(0.0) as f32);
+                env.set_scroll_relative(false);
+            });
+        } else if let Some((cx, cy)) = element_scroll_offset(n) {
+            let z = f64::from(element_zoom(n));
+            with_env(|env| env.set_scroll_relative(true));
+            set_element_scroll(realm, &this, n, Some(cx as f64 + x.unwrap_or(0.0) * z), Some(cy as f64 + y.unwrap_or(0.0) * z));
+            with_env(|env| env.set_scroll_relative(false));
+        }
+    });
     Ok(Value::Undefined)
 }
 

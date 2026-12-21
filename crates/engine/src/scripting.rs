@@ -102,6 +102,11 @@ pub struct ScriptState {
     /// the document (bubbling to the window) on the next task turn, once
     /// per turn however many times the position changed.
     pub scroll_event_pending: bool,
+    /// The viewport size of this frame document when it last had its
+    /// `resize` steps run (a top-level window's `resize` comes from the
+    /// embedder). A later size fires `resize` at the window (HTML "update
+    /// the rendering"), which also makes its media query lists report.
+    pub resize_seen: Option<(f32, f32)>,
     /// An instant viewport scroll completed and its `scrollend` is pending.
     scrollend_event_pending: bool,
     /// Pending instant scrolls of elements, ordered by first movement.
@@ -566,6 +571,7 @@ impl EngineEnv<'_> {
                 if let Some(r) = owner.frame_content_rect(node) {
                     let vp = Viewport { width: r.w.max(1.0), height: r.h.max(1.0) };
                     if self.page.viewport != vp {
+                        self.page.note_viewport_change();
                         self.page.viewport = vp;
                         self.page.script.dom_dirty = true;
                         let c = &mut owner.frames.children[i];
@@ -1206,6 +1212,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn set_element_scroll(&mut self, node: NodeId, x: f32, y: f32) -> bool {
         self.ensure_layout();
+        if self.engine.script_element_scroll(self.page, node, x, y) {
+            return false;
+        }
         let t = std::time::Instant::now();
         let moved = self.engine.set_element_scroll(self.page, node, x, y);
         if moved {
@@ -1238,6 +1247,16 @@ impl HostEnv for EngineEnv<'_> {
     fn set_scroll_relative(&mut self, by: bool) {
         self.page.scroll_by = by;
     }
+    fn scroll_preview(&mut self, on: bool) {
+        if on {
+            self.page.scroll_preview = Some(Vec::new());
+        } else {
+            self.engine.end_scroll_preview(self.page);
+        }
+    }
+    fn set_scroll_behavior(&mut self, b: rabbithole_script::ScrollBehavior) {
+        self.page.script_scroll_behavior = b;
+    }
     fn scroll_settled(&mut self) -> (f32, f32) {
         self.ensure_layout();
         self.engine.settle_scroll_anchoring(self.page);
@@ -1254,6 +1273,9 @@ impl HostEnv for EngineEnv<'_> {
         let (x, y) = (finite(x).clamp(0.0, max_x), finite(y).clamp(0.0, max_y));
         let from = self.page.scroll_by.then_some(self.page.page_scroll);
         let (x, y) = self.engine.snap_position(self.page, None, (x, y), from);
+        if self.engine.script_viewport_scroll(self.page, (x, y), from.is_some()) {
+            return;
+        }
         self.engine.set_instant_page_scroll(self.page, x, y);
         if let Some(from) = from {
             self.engine.viewport_scroll_motion(self.page, from);
@@ -2299,6 +2321,7 @@ impl Engine {
         }
         page.script.scripts_ran = true;
         page.script.load_complete = !page.script.waiting_for_load;
+        page.script.resize_seen = Some((page.viewport.width, page.viewport.height));
         let host = self.new_script_host(page);
         page.script.host = Some(host);
     }
@@ -2728,6 +2751,7 @@ impl Engine {
         let anim_out = self.dispatch_animation_events(page);
         let scroll_anim_out = self.advance_scroll_animations(page);
         let link_out = self.fire_link_events(page);
+        let resize_out = self.fire_resize_event(page);
         let scroll_out = self.fire_scroll_events(page);
         let mut out = self.flush_focus_fixup(page);
         let (result, script_out) = if let Some(deadline) = console_deadline {
@@ -2746,6 +2770,7 @@ impl Engine {
             images_changed = true;
         }
         out.merge(link_out);
+        out.merge(resize_out);
         out.merge(scroll_out);
         out.merge(anim_out);
         out.merge(scroll_anim_out);
@@ -2963,6 +2988,20 @@ impl Engine {
     /// Deliver the current batch before animation callbacks. Taking the
     /// queue up front also isolates any new scrolls initiated by a
     /// listener, even if they target a later entry of this same batch.
+    /// HTML "run the resize steps": a document whose viewport changed fires
+    /// `resize` at its window before the scroll steps.
+    fn fire_resize_event(&self, page: &mut Page) -> ScriptOutcome {
+        if !page.frame_resize_due() {
+            return ScriptOutcome::default();
+        }
+        let first = page.script.resize_seen.is_none();
+        page.script.resize_seen = Some((page.viewport.width, page.viewport.height));
+        if first {
+            return ScriptOutcome::default();
+        }
+        self.dispatch_window_event(page, "resize")
+    }
+
     fn fire_scroll_events(&self, page: &mut Page) -> ScriptOutcome {
         let viewport = std::mem::take(&mut page.script.scroll_event_pending);
         let viewport_end = std::mem::take(&mut page.script.scrollend_event_pending);
@@ -3443,6 +3482,21 @@ impl Page {
         self.script.host.as_mut().map(|h| h.take_session_changes()).unwrap_or_default()
     }
 
+    /// The viewport of a frame document with a script host is about to change: remember its size,
+    /// so the `resize` steps see the change (frames that get their first size before they run
+    /// scripts report none).
+    pub(crate) fn note_viewport_change(&mut self) {
+        if self.script.resize_seen.is_none() && self.script.host.is_some() {
+            self.script.resize_seen = Some((self.viewport.width, self.viewport.height));
+        }
+    }
+
+    /// A frame document whose viewport size differs from the one its
+    /// `resize` steps last saw.
+    fn frame_resize_due(&self) -> bool {
+        self.frame_depth > 0 && self.script.host.is_some() && self.script.resize_seen != Some((self.viewport.width, self.viewport.height))
+    }
+
     /// Whether this document has reached window load, including the wait
     /// for eager frames and other load-delaying resources.
     pub fn document_load_complete(&self) -> bool { self.script.load_complete }
@@ -3522,7 +3576,7 @@ impl Page {
         if !self.scroll_animations.is_empty() {
             due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
         }
-        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) || self.script.scroll_event_pending || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
+        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) || self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
             || self.script.focus_fixup_pending.is_some() || self.autofocus_due() {
             due = Some(0.0);
         }

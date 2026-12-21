@@ -14,6 +14,18 @@ pub enum FormSubmissionValue {
     File { filename: String, mime: String, bytes: Vec<u8> },
 }
 
+/// How a script-driven scroll moves (CSSOM View `ScrollBehavior`): `Instant`
+/// jumps, `Smooth` animates, `Auto` follows the `scroll-behavior` property of
+/// the scrolling box. Scripts set it around the scroll calls they make; the
+/// host treats scrolls as `Instant` otherwise.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum ScrollBehavior {
+    #[default]
+    Instant,
+    Auto,
+    Smooth,
+}
+
 /// A `window.open() call served by an auxiliary browsing context.
 #[derive(Debug, Clone)]
 pub struct AuxWindowOpen {
@@ -250,6 +262,14 @@ pub trait HostEnv {
         self.scroll()
     }
     fn set_scroll(&mut self, x: f32, y: f32);
+    /// The behavior of the scrolls the script makes next (`set_scroll`,
+    /// `set_element_scroll`) until it is set back to `Instant`.
+    fn set_scroll_behavior(&mut self, _b: ScrollBehavior) {}
+    /// A script call that scrolls several boxes in turn (`scrollIntoView`)
+    /// starts (`true`) / ends (`false`): smooth scrolls are laid out at their
+    /// destination meanwhile, so the later boxes are scrolled by where the
+    /// earlier ones end up, and they start moving at the end.
+    fn scroll_preview(&mut self, _on: bool) {}
     /// Synchronous resource fetch (same cookie jar / caches as the page).
     fn fetch(&mut self, req: Request) -> Result<Response, String>;
     /// Start a fetch on a background thread; the result arrives on the

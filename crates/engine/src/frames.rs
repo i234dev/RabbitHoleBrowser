@@ -1316,6 +1316,7 @@ impl Engine {
         }
         if let Some(p) = c.page.as_mut() {
             if p.viewport != vp {
+                p.note_viewport_change();
                 p.viewport = vp;
                 p.script.dom_dirty = true;
                 c.dirty = true;
@@ -1646,6 +1647,7 @@ impl Engine {
                 if p.script.dom_dirty || p.incr.fonts_changed(&p.fonts) || resized || visibility_changed || p.incr.dpr_differs(self.device_pixel_ratio) {
                     p.script.dom_dirty = false;
                     if resized {
+                        p.note_viewport_change();
                         p.viewport = viewport;
                     }
                     p.frame_hidden = hidden;
