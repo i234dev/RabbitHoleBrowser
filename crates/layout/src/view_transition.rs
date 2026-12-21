@@ -208,10 +208,91 @@ fn image(out: &mut Vec<DisplayItem>, s: &ComputedStyle, animated: Option<f32>, s
     if s.visibility != Visibility::Visible || snap.rect.w <= 0.0 || snap.rect.h <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
         return;
     }
-    let (sx, sy) = (rect.w / snap.rect.w, rect.h / snap.rect.h);
-    let mut inner = vec![DisplayItem::PushTransform([sx, 0.0, 0.0, sy, rect.x - sx * snap.rect.x, rect.y - sy * snap.rect.y])];
+    let placed = place(s, snap, rect);
+    // (A replaced box overflowing its box shows all of it, unless the author clips.)
+    let clipped = s.overflow_x.clips() || s.overflow_y.clips();
+    let (sx, sy) = (placed.w / snap.rect.w, placed.h / snap.rect.h);
+    let mut inner = Vec::new();
+    if clipped {
+        inner.push(DisplayItem::PushClip(rect));
+    }
+    inner.push(DisplayItem::PushTransform([sx, 0.0, 0.0, sy, placed.x - sx * snap.rect.x, placed.y - sy * snap.rect.y]));
     inner.extend(snap.items.iter().cloned());
     inner.push(DisplayItem::PopTransform);
+    if clipped {
+        inner.push(DisplayItem::PopClip);
+    }
     // (A snapshot that filters its backdrop already holds the result of the page below.)
     layered(out, animated.unwrap_or(s.opacity), if snap.backdrop || alone { 0 } else { s.mix_blend_mode }, inner);
+}
+
+/// Where the snapshot lands in the image box `rect` under `object-fit`,
+/// `object-position` and `object-view-box` (the snapshot is a replaced
+/// element of its natural size, CSS Images 3 §5.5).
+fn place(s: &ComputedStyle, snap: &VtSnapshot, rect: Rect) -> Rect {
+    use rabbithole_style::{Length, ObjectFit};
+    if s.object_fit == ObjectFit::Fill && s.object_view_box.is_none() {
+        return rect;
+    }
+    let n = (snap.rect.w, snap.rect.h);
+    let view = crate::background::object_view_box(s, n);
+    let natural = view.map_or(n, |v| (v.w, v.h));
+    let ratio = natural.0 / natural.1;
+    let boxed = (rect.w, rect.h);
+    let contain = || crate::background::fit_ratio(ratio, boxed, false);
+    let (dw, dh) = match s.object_fit {
+        ObjectFit::Fill => boxed,
+        ObjectFit::Contain => contain(),
+        ObjectFit::Cover => crate::background::fit_ratio(ratio, boxed, true),
+        ObjectFit::None => natural,
+        ObjectFit::ScaleDown => {
+            let c = contain();
+            if natural.0 * natural.1 <= c.0 * c.1 { natural } else { c }
+        }
+    };
+    let off = |l: Length, free: f32, whole: f32| match l {
+        Length::Percent(p) => free * p / 100.0,
+        l @ (Length::Calc(..) | Length::Math(_)) => l.resolve_or_zero(free),
+        other => other.resolve_or_zero(whole),
+    };
+    let (ox, oy) = (off(s.object_position.0, rect.w - dw, rect.w), off(s.object_position.1, rect.h - dh, rect.h));
+    let mut placed = Rect::new(rect.x + ox, rect.y + oy, dw, dh);
+    if let Some(v) = view {
+        // The placed rect is the view box: the whole image extends around it.
+        let (sx, sy) = (dw / v.w, dh / v.h);
+        placed = Rect::new(placed.x - v.x * sx, placed.y - v.y * sy, n.0 * sx, n.1 * sy);
+    }
+    placed
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    use rabbithole_style::{Length, ObjectFit};
+
+    fn snap() -> VtSnapshot {
+        VtSnapshot { rect: Rect::new(10.0, 20.0, 100.0, 100.0), items: Vec::new(), backdrop: false }
+    }
+
+    #[test]
+    fn fill_stretches_to_the_box() {
+        let s = ComputedStyle::initial();
+        assert_eq!(place(&s, &snap(), Rect::new(0.0, 0.0, 50.0, 80.0)), Rect::new(0.0, 0.0, 50.0, 80.0));
+    }
+
+    #[test]
+    fn none_keeps_the_natural_size_at_the_position() {
+        let mut s = ComputedStyle::initial();
+        s.object_fit = ObjectFit::None;
+        s.object_position = (Length::Px(0.0), Length::Px(0.0));
+        assert_eq!(place(&s, &snap(), Rect::new(5.0, 6.0, 50.0, 50.0)), Rect::new(5.0, 6.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn the_view_box_fills_the_box_and_the_whole_image_extends_around_it() {
+        let mut s = ComputedStyle::initial();
+        s.object_view_box = Some([Length::Px(0.0), Length::Px(50.0), Length::Px(0.0), Length::Px(0.0)]);
+        // Half the width shown over the 100px box: scaled by 2 horizontally.
+        assert_eq!(place(&s, &snap(), Rect::new(0.0, 0.0, 100.0, 100.0)), Rect::new(0.0, 0.0, 200.0, 100.0));
+    }
 }

@@ -68,3 +68,11 @@ fn the_group_geometry_is_a_user_agent_style_the_author_can_override() {
     assert_eq!(s.groups[0].group.height, rabbithole_style::Length::Px(50.0));
     assert!(s.groups[0].group.transform_ops().len() == 1);
 }
+
+#[test]
+fn an_image_part_takes_object_fit_and_object_view_box() {
+    let s = styles("html::view-transition-old(*) { object-view-box: inset(0 50px 0 0); object-fit: none; width: 100px; height: 100px }", &[both("a")]);
+    let old = s.groups[0].old.as_ref().unwrap();
+    assert_eq!(old.object_fit, rabbithole_style::ObjectFit::None);
+    assert!(old.object_view_box.is_some());
+}
