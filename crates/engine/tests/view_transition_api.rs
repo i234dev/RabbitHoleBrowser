@@ -260,3 +260,25 @@ fn the_default_fade_keyframes_start_from_the_authors_opacity() {
     let canvas = paint(&e, &mut page);
     assert_eq!(canvas.data[40 * 300 + 30] & 0xffffff, 0x008000, "new image over an invisible old one");
 }
+
+#[test]
+fn groups_follow_the_paint_order_not_the_tree_order() {
+    // #a comes first in the tree but its z-index puts it above #b, so its
+    // group is the later one and shows over the other.
+    let (e, mut page) = load("<!doctype html><style>
+        body { margin: 0; background: white }
+        #a, #b { position: absolute; left: 20px; top: 30px; width: 100px; height: 50px; }
+        #a { background: rgb(255, 0, 0); z-index: 1; view-transition-name: a }
+        #b { background: rgb(0, 128, 0); view-transition-name: b }
+        html::view-transition-group(*) { animation-duration: 300s; }
+        html::view-transition-group(root) { animation: unset; opacity: 0; }
+    </style><div id=a></div><div id=b></div>");
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition(() => {});
+        t.ready.then(() => { window.result = 'ready'; });
+    "#);
+    assert_eq!(r, "ready");
+    let _ = e.tick(&mut page);
+    let canvas = paint(&e, &mut page);
+    assert_eq!(canvas.data[40 * 300 + 30] & 0xffffff, 0xff0000);
+}

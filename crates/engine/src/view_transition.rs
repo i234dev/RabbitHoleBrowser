@@ -62,7 +62,7 @@ pub(crate) struct VtState {
     running: Option<Running>,
 }
 
-/// The names of the rendered elements, in tree order, with the root element
+/// The names of the rendered elements, in paint order, with the root element
 /// named by its `view-transition-name` (`root` by default). `Err` on a
 /// duplicate name.
 fn collect_names(page: &Page) -> Result<Vec<Named>, String> {
@@ -91,7 +91,11 @@ fn collect_names(page: &Page) -> Result<Vec<Named>, String> {
         };
         out.push(Named { node, name, classes });
     }
-    Ok(out)
+    // The groups follow the paint order of their elements, not the tree
+    // order (CSS View Transitions 1 §4.3 "capture the old state").
+    let mut keyed: Vec<_> = out.into_iter().map(|n| (page.layout.paint_order_key(&page.doc, n.node), n)).collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(keyed.into_iter().map(|(_, n)| n).collect())
 }
 
 /// The styles of the pseudo-element tree for `specs` (see
