@@ -613,7 +613,7 @@ impl<'a> SelectorParser<'a> {
             // `::slotted()` ends the selector, except for pseudo-elements
             // (`::slotted(a)::before`).
             if let Some(at) = c.pseudos.iter().position(|p| matches!(p, Pseudo::Slotted(_))) {
-                if i != n - 1 || c.pseudos[at + 1..].iter().any(|p| !matches!(p, Pseudo::Never)) {
+                if i != n - 1 || c.pseudos[at + 1..].iter().any(|p| !matches!(p, Pseudo::Never | Pseudo::Is(_) | Pseudo::Where(_))) {
                     return None;
                 }
             }
@@ -3415,7 +3415,7 @@ mod parse_validity_tests {
 
     #[test]
     fn slotted_takes_one_compound_and_ends_the_selector() {
-        for ok in ["::slotted(bar)", "::slotted(*)", "::slotted(:not(foo))", "::slotted(:hover)", "::slotted(a)::before", "::slotted([attr=\"x\"])"] {
+        for ok in ["::slotted(*):is()", "::slotted(*):where(:hover)", "::slotted(bar)", "::slotted(*)", "::slotted(:not(foo))", "::slotted(:hover)", "::slotted(a)::before", "::slotted([attr=\"x\"])"] {
             assert!(strict(ok).is_some(), "{ok}");
         }
         for bad in ["::slotted()", "::slotted(0)", ":slotted(foo)", "::slotted(foo):first-child", "::slotted(foo):hover", "::slotted(foo) + ::slotted(bar)", "::slotted(a b)"] {
