@@ -3032,3 +3032,22 @@ fn text_box_properties_are_supported_and_computed() {
     let js = "const c = getComputedStyle(document.getElementById('t')); ['text-box', 'text-box-trim', 'text-box-edge'].map(p => (p in c) + ':' + c[p]).join('|') + '|' + CSS.supports('text-box-trim: trim-both')";
     assert_eq!(eval(&e, &mut page, js), "true:trim-start cap alphabetic|true:trim-start|true:cap alphabetic|true");
 }
+
+#[test]
+fn text_box_trim_reaches_the_first_and_last_line_of_nested_blocks() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; font: 20px/60px monospace; } .t { text-box: trim-both text; }</style>\
+         <div id=plain><div>x<br>x</div></div>\
+         <div id=direct class=t>x<br>x</div>\
+         <div id=nested class=t>\n <div>\n  <div>x<br>x</div>\n </div>\n</div>\
+         <div id=bordered class=t><div style='border-top: 5px solid'><div>x<br>x</div></div></div>\
+         <div id=endonly style='text-box: trim-end text'><div>x<br>x</div></div>\
+         <div id=late style='text-box-trim: none'><div>x<br>x</div></div>",
+    );
+    let js = "const h = id => document.getElementById(id).getBoundingClientRect().height; \
+        const plain = h('plain'), direct = h('direct'), nested = h('nested'), bordered = h('bordered'); \
+        const trim = plain - direct; \
+        document.getElementById('late').style.textBoxTrim = 'trim-both'; document.getElementById('late').offsetHeight; \
+        [trim > 0, nested === direct, Math.abs(bordered - (h('endonly') + 5)) < 0.01, Math.abs(h('late') - direct) < 0.01].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "true true true true");
+}

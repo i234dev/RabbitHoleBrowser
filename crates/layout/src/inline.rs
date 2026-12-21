@@ -1161,7 +1161,7 @@ impl<'a> Layouter<'a> {
         if b.style.writing_mode == rabbithole_style::WritingMode::VerticalLr && b.style.layout_transposed {
             mirror_reflected_lines(&mut lines, &mut b.children);
         }
-        let height = self.trim_text_box(b, &mut lines, height, clear_break);
+        let height = self.trim_text_box(b, &mut lines, height, clear_break, self.trim_eff);
         // Keep the natural line for scrolling, ranges and hit testing.
         // Only a marker's metrics are shared by all overflowing lines.
         let skip_last = clamped && cstyle.block_ellipsis.is_some();
@@ -1191,19 +1191,11 @@ impl<'a> Layouter<'a> {
         }
     }
 
-    /// `text-box-trim` (CSS Inline 3 §6): remove the half-leading above the
-    /// first line and below the last one, down to the `text-box-edge`
-    /// metrics of the block's font. Returns the new content height.
-    fn trim_text_box(&mut self, b: &mut LayoutBox, lines: &mut [crate::tree::LineBox], height: f32, clear_break: bool) -> f32 {
+    /// The distances from the baseline of a line whose root inline box has
+    /// `style` to its `text-box-edge`: (over edge above, under edge below).
+    fn text_edge_metrics(&mut self, style: &Rc<ComputedStyle>) -> (f32, f32) {
         use rabbithole_style::props::keyword_props::computed;
-        if b.style.rare.is_none() || lines.is_empty() || b.style.writing_mode != rabbithole_style::WritingMode::HorizontalTb {
-            return height;
-        }
-        let trim = computed(&b.style, "text-box-trim").unwrap_or_default();
-        if trim == "none" || trim.is_empty() {
-            return height;
-        }
-        let edge = computed(&b.style, "text-box-edge").unwrap_or_default();
+        let edge = computed(style, "text-box-edge").unwrap_or_default();
         let mut parts = edge.split(' ');
         let over = match parts.next() {
             Some("auto") | None => "text",
@@ -1216,26 +1208,42 @@ impl<'a> Layouter<'a> {
             None if over == "alphabetic" => "alphabetic",
             None => "text",
         };
-        let m = self.text_metrics(&b.style);
+        let m = self.text_metrics(style);
         let size = m.size;
         let over_metric = match over {
-            "cap" => self.ctx.fonts.cap_height_em(&b.style.font_family_list, b.style.font_family, b.style.font_weight, b.style.is_italic()).map_or(m.asc, |c| c * size),
-            "ex" => self.ctx.fonts.unit_metrics(&b.style.font_family_list, b.style.font_family, b.style.font_weight, b.style.is_italic()).1 * size,
+            "cap" => self.ctx.fonts.cap_height_em(&style.font_family_list, style.font_family, style.font_weight, style.is_italic()).map_or(m.asc, |c| c * size),
+            "ex" => self.ctx.fonts.x_height_em(&style.font_family_list, style.font_family, style.font_weight, style.is_italic()).unwrap_or(0.5) * size,
             _ => m.asc,
         };
         let under_metric = match under {
             "alphabetic" => 0.0,
             _ => m.desc,
         };
+        (over_metric, under_metric)
+    }
+
+    /// `text-box-trim` (CSS Inline 3 §6): remove the half-leading above the
+    /// first line and below the last one, down to the `text-box-edge`
+    /// metrics of the block's font. Returns the new content height.
+    fn trim_text_box(&mut self, b: &mut LayoutBox, lines: &mut [crate::tree::LineBox], height: f32, clear_break: bool, eff: (bool, bool)) -> f32 {
+        if (!eff.0 && !eff.1) || lines.is_empty() || b.style.writing_mode != rabbithole_style::WritingMode::HorizontalTb {
+            return height;
+        }
+        // The first line takes its metrics from `::first-line`; the last
+        // one does too when it is the first.
+        let first_style = b.node.and_then(|n| crate::pseudo_style(self.ctx.styles, n, rabbithole_css::PseudoElement::FirstLine)).unwrap_or_else(|| b.style.clone());
+        let last_style = if lines.len() == 1 { first_style.clone() } else { b.style.clone() };
+        let over_metric = self.text_edge_metrics(&first_style).0;
+        let under_metric = self.text_edge_metrics(&last_style).1;
         let mut height = height;
-        let top = if matches!(trim.as_str(), "trim-start" | "trim-both") {
+        let top = if eff.0 {
             let first = &lines[0];
             first.baseline - first.rect.y - over_metric
         } else {
             0.0
         };
         // (A trailing clearing break keeps its line: the clearance wins.)
-        let bottom = if !clear_break && matches!(trim.as_str(), "trim-end" | "trim-both") {
+        let bottom = if !clear_break && eff.1 {
             let last = &lines[lines.len() - 1];
             last.rect.bottom() - last.baseline - under_metric
         } else {
@@ -1258,6 +1266,20 @@ impl<'a> Layouter<'a> {
             height -= top;
         }
         height - bottom
+    }
+}
+
+/// Does the box's own `text-box-trim` trim the block start and the block end
+/// of its first and last formatted line?
+pub(crate) fn own_text_box_trim(style: &rabbithole_style::ComputedStyle) -> (bool, bool) {
+    if style.rare.is_none() {
+        return (false, false);
+    }
+    match rabbithole_style::props::keyword_props::declared(style, "text-box-trim") {
+        Some("trim-start") => (true, false),
+        Some("trim-end") => (false, true),
+        Some("trim-both") => (true, true),
+        _ => (false, false),
     }
 }
 

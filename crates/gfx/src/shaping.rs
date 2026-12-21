@@ -764,6 +764,21 @@ impl FontContext {
         (upem > 0.0).then(|| cap / upem)
     }
 
+    /// x-height of the primary face in em (OS/2 sxHeight, else the height of
+    /// `x`), for the `ex` edge of `text-box-edge`. Like [`Self::cap_height_em`]
+    /// it does not skip a primary font that has no space glyph.
+    pub fn x_height_em(&self, families: &[String], generic: crate::Family, weight: u16, italic: bool) -> Option<f32> {
+        let font = if families.is_empty() { self.select(generic, weight, italic) } else { self.select_family(families, generic, weight, italic) };
+        let b = self.face_bytes(font.0)?;
+        let face = rustybuzz::ttf_parser::Face::parse(&b, b.index).ok()?;
+        let upem = face.units_per_em() as f32;
+        let x = face.x_height().map(|v| v as f32).filter(|v| *v > 0.0).or_else(|| {
+            let g = face.glyph_index('x')?;
+            face.glyph_bounding_box(g).map(|r| r.y_max as f32)
+        })?;
+        (upem > 0.0).then(|| x / upem)
+    }
+
     /// The face's SFNT bytes.
     pub(crate) fn face_bytes(&self, idx: usize) -> Option<FaceBytes> {
         self.shaping_data(idx).map(|(b, _, _)| b)

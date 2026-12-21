@@ -90,6 +90,16 @@ pub(crate) struct Layouter<'a> {
     /// The boxes being laid out are in-flow children of a block container
     /// (a `stretch` height then ignores their block-axis margins).
     pub stretch_ignores_margins: (bool, bool),
+    /// `text-box-trim` (CSS Inline 3 §6.1): set by a block container just
+    /// before it lays out the first and the last in-flow child that is the
+    /// first and the last formatted line host of a trimming ancestor.
+    trim_for_child: (bool, bool),
+    /// The inherited trim of the box whose contents are about to be laid out.
+    trim_active: (bool, bool),
+    /// The trim that applies to the first and last formatted line of the
+    /// block container whose contents are being laid out (its own trim and
+    /// the one inherited through its block-start and block-end edges).
+    pub(crate) trim_eff: (bool, bool),
     /// Flex hook: the content-box (min, max) heights of the flex container
     /// whose contents are about to be laid out with an indefinite height
     /// (single-line cross-size clamping, column main size).
@@ -622,6 +632,9 @@ impl<'a> Layouter<'a> {
             measurer: Measurer::new(ctx.fonts),
             forced_content_height: None,
             stretch_ignores_margins: (false, false),
+            trim_for_child: (false, false),
+            trim_active: (false, false),
+            trim_eff: (false, false),
             flex_limits: None,
             forced_height_indefinite: false,
             ortho_scroller: None,
@@ -1139,6 +1152,7 @@ impl<'a> Layouter<'a> {
             return content_h;
         }
         let forced_h = self.forced_content_height.take(); // grid/flex hook
+        let trim_in = std::mem::take(&mut self.trim_for_child);
         // (Only for contents that read percentages against it: a row flex or grid
         // container needs its forced height as its own content height.)
         let forced_indefinite = std::mem::take(&mut self.forced_height_indefinite)
@@ -1367,6 +1381,7 @@ impl<'a> Layouter<'a> {
                     && c.inner_w == inner_cb.width
                     && c.top_collapsible == top_collapsible
                     && c.bottom_collapsible == bottom_collapsible
+                    && c.trim_in == trim_in
                     && crate::float::same_floats(&c.float_env, &float_env)
             })
             .map(|c| (c.inner_h, crate::incremental::contents_fingerprint(b, prev_origin.0, prev_origin.1), c.content_h, c.collapsed_bottom_margin, c.bottom_margins, c.float_extent, c.escaped.clone()));
@@ -1380,6 +1395,7 @@ impl<'a> Layouter<'a> {
                 && (c.inner_h == inner_cb.height || c.alt_h == Some(inner_cb.height))
                 && c.top_collapsible == top_collapsible
                 && c.bottom_collapsible == bottom_collapsible
+                && c.trim_in == trim_in
                 && crate::float::same_floats(&c.float_env, &float_env)
         });
         crate::incremental::count(reuse.is_some(), had_cache);
@@ -1430,6 +1446,7 @@ impl<'a> Layouter<'a> {
             // repetitions, flexible rows) resolve against its containing
             // block (Grid2 §7.2.3.2, §12.7.1).
             let saved_repeat = crate::grid::sized_against_containing_block(b).then(|| std::mem::replace(&mut self.repeat_cb, (Some(cb.width), cb.height)));
+            self.trim_active = trim_in;
             let content_h = if b.bfc_root {
                 self.layout_contents(b, &inner_cb, &mut local_bfc, top_collapsible, bottom_collapsible)
             } else {
@@ -1438,6 +1455,7 @@ impl<'a> Layouter<'a> {
             if let Some(r) = saved_repeat {
                 self.repeat_cb = r;
             }
+            self.trim_active = (false, false);
             (self.ortho_scroller, self.ortho_cb_max) = saved_ortho;
             let float_extent = if b.bfc_root && !local_bfc.is_empty() { Some(local_bfc.max_bottom() - content_y) } else { None };
             let escaped = bfc.relative_since(floats_before, origin);
@@ -1459,6 +1477,7 @@ impl<'a> Layouter<'a> {
                 ortho_scroller: entry_ortho,
                 top_collapsible,
                 bottom_collapsible,
+                trim_in,
                 content_h,
                 collapsed_bottom_margin: b.collapsed_bottom_margin,
                 bottom_margins: b.bottom_margins,
@@ -1760,7 +1779,10 @@ impl<'a> Layouter<'a> {
         }
         if matches!(b.formatting, Formatting::Inline | Formatting::Block) && (b.style.multicol || b.style.line_clamp.is_some_and(|n| n > 0)) {
             if b.style.multicol {
-                return self.layout_multicol(b, cb);
+                let saved = std::mem::replace(&mut self.trim_eff, (false, false));
+                let h = self.layout_multicol(b, cb);
+                self.trim_eff = saved;
+                return h;
             }
             return self.layout_clamped(b, cb, bfc, top_collapsible, bottom_collapsible);
         }
@@ -1827,7 +1849,19 @@ impl<'a> Layouter<'a> {
         let edge = |border: f32, padding: rabbithole_style::Length| border + padding.resolve_or_zero(cb.width) == 0.0;
         let ignores = (ignore && edge(b.style.border_width.top, b.style.padding.top), ignore && edge(b.style.border_width.bottom, b.style.padding.bottom));
         let saved = std::mem::replace(&mut self.stretch_ignores_margins, ignores);
+        let inherited = std::mem::take(&mut self.trim_active);
+        let eff = if matches!(b.formatting, Formatting::Block | Formatting::Inline) && b.style.writing_mode == rabbithole_style::WritingMode::HorizontalTb {
+            // An inherited trim stops at padding and borders of this box; its
+            // own is not obstructed by them.
+            let own = crate::inline::own_text_box_trim(&b.style);
+            let edge = |border: f32, padding: rabbithole_style::Length| border + padding.resolve_or_zero(cb.width) != 0.0;
+            (own.0 || (inherited.0 && !edge(b.style.border_width.top, b.style.padding.top)), own.1 || (inherited.1 && !edge(b.style.border_width.bottom, b.style.padding.bottom)))
+        } else {
+            (false, false)
+        };
+        let saved_eff = std::mem::replace(&mut self.trim_eff, eff);
         let h = self.layout_contents_dispatch(b, cb, bfc, top_collapsible, bottom_collapsible);
+        self.trim_eff = saved_eff;
         self.stretch_ignores_margins = saved;
         h
     }
@@ -1882,6 +1916,13 @@ impl<'a> Layouter<'a> {
         let trim_end = b.style.margin_trim & rabbithole_style::MARGIN_TRIM_BLOCK_END != 0;
         let mut trailing_empty: Vec<usize> = Vec::new();
         let mut leading = true;
+        let (trim_first, trim_last) = if self.trim_eff == (false, false) {
+            (usize::MAX, usize::MAX)
+        } else {
+            let in_flow = |c: &LayoutBox| c.flow == Flow::InFlow;
+            (b.children.iter().position(in_flow).unwrap_or(usize::MAX), b.children.iter().rposition(in_flow).unwrap_or(usize::MAX))
+        };
+        let trim_eff = self.trim_eff;
         // Floats placed since the last in-flow content: their position
         // depends on the margins adjoining them.
         let mut adj = AdjFloats::default();
@@ -1967,7 +2008,9 @@ impl<'a> Layouter<'a> {
                         clearance = true;
                     }
                     let recorded = self.clamp.as_ref().filter(|c| c.record).map(|c| c.bottoms.len());
+                    self.trim_for_child = (trim_eff.0 && i == trim_first, trim_eff.1 && i == trim_last);
                     self.layout_block(&mut b.children[i], cb, top, bfc, WidthMode::Fill);
+                    self.trim_for_child = (false, false);
                     let child = &b.children[i];
                     if let (Some(from), Some(c)) = (recorded, self.clamp.as_mut()) {
                         // Clamping inside this box ends it there, with its

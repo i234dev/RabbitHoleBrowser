@@ -72,6 +72,8 @@ pub(crate) struct LayoutCache {
     pub ortho_scroller: Option<f32>,
     pub top_collapsible: bool,
     pub bottom_collapsible: bool,
+    /// The `text-box-trim` the box inherited from its parent block.
+    pub trim_in: (bool, bool),
     /// The box's content-box origin when its contents were laid out
     /// (before relative offsets / scroll offsets / later translations,
     /// which are tracked separately).
