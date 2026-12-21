@@ -2347,3 +2347,12 @@ fn a_position_area_inside_an_absolutely_positioned_container_is_placed_in_the_do
     let r = eval(&e, &mut page, "(() => { const r = t.getBoundingClientRect(), u = document.getElementById('u').getBoundingClientRect(); return [r.x, r.y, r.width, r.height, u.x].join(','); })()");
     assert_eq!(r, "52,32,100,150,217");
 }
+
+#[test]
+fn position_anchor_keeps_its_keyword_and_a_number_typed_fallback_is_rejected() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div id=a></div><div id=b style='position-anchor:none'></div><div id=c style='position-anchor:match-parent'></div><div id=d style='position-anchor:auto'></div>");
+    assert_eq!(eval(&e, &mut page, "[a,b,c,d].map(x => getComputedStyle(x).positionAnchor).join('|')"), "normal|none|match-parent|auto");
+    assert_eq!(eval(&e, &mut page, "(() => { const x = document.createElement('div'); const out = []; for (const v of ['anchor-size(width, calc(0))','anchor-size(width, min(0, 0))','anchor-size(width, 0)','anchor-size(width, 10px)','anchor-size(width, calc(1px + 0px))']) { x.style.width = ''; x.style.width = v; out.push(x.style.width !== ''); } return out.join(); })()"),
+        "false,false,true,true,true");
+}

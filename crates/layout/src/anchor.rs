@@ -603,7 +603,11 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
             let (ux,uy) = uncompensated_scroll(ctx,tree,default_anchor,a,cb_node);
             r.translate(ux,uy)
         });
-        let lookup = |name: Option<&str>| if let Some(name) = name.or(s.position_anchor.as_deref()) {
+        // `position-anchor` keywords are stored undashed: `none` has no
+        // default anchor, not even the implicit one; the others use it.
+        let dashed_default = s.position_anchor.as_deref().filter(|n| n.starts_with("--"));
+        let no_default = s.position_anchor.as_deref() == Some("none");
+        let lookup = |name: Option<&str>| if let Some(name) = name.or(dashed_default) {
             named.get(&(ctx.doc.tree_root(id), name_scope(ctx,id,name), name)).and_then(|candidates| {
                 candidates.iter().rev().find_map(|&a| {
                     acceptable(ctx,a,id,cb_node,order,&orders).then(|| {
@@ -613,7 +617,7 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
                     }).flatten()
                 })
             })
-        } else {
+        } else if no_default { None } else {
             ctx.doc.popover_invoker(id).and_then(bounds)
         };
         let (cb,writing) = container(ctx,tree,cb_node);

@@ -4008,7 +4008,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "position-area" => s.position_area.to_css(true),
         "anchor-scope" => s.anchor_scope.to_css(),
         "anchor-name" => s.anchor_names.as_ref().map_or_else(|| "none".into(),|names| names.join(", ")),
-        "position-anchor" => s.position_anchor.as_deref().unwrap_or("auto").into(),
+        "position-anchor" => s.position_anchor.as_deref().unwrap_or("normal").into(),
         "position" => match s.position {
             Position::Static => "static",
             Position::Relative => "relative",

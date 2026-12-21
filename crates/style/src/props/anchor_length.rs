@@ -101,6 +101,11 @@ fn parse(c: &[Token], inset: bool, ctx: &LengthContext, depth: usize) -> Option<
         None => None,
         Some(v) if has_query(v) => Some(expression(v,inset,ctx,depth+1)?),
         Some(v) => {
+            // Only a bare `0` is a unitless-zero length; a math function that
+            // yields a number (calc(0), min(0, 0)) is number-typed (Anchor Positioning 1).
+            let math = |f: &str| matches!(f.to_ascii_lowercase().as_str(),"calc"|"min"|"max"|"clamp"|"round"|"mod"|"rem"|"abs"|"sign");
+            if matches!(v.first(),Some(Token::Function(f)) if math(f))
+                && v.iter().all(|t| !matches!(t,Token::Dimension(..) | Token::Percentage(_)) && !matches!(t,Token::Function(f) if !math(f))) { return None; }
             let value = values::parse_length(v)?;
             if value.is_auto() { return None; }
             Some(value.resolve(ctx))

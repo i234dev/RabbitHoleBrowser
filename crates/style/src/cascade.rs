@@ -5948,7 +5948,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             if let Some(names) = props::anchor::names(&comps) { style.anchor_names = (!names.is_empty()).then(|| names.into()); }
         }
         "position-anchor" if comps.len() == 1 => {
-            if values::is_ident(c0,"auto") { style.position_anchor = None; }
+            // Keywords are stored as themselves (never dashed idents); `normal` is the initial None.
+            if values::is_ident(c0,"normal") { style.position_anchor = None; }
+            else if let Some(kw) = ["none","auto","match-parent"].into_iter().find(|k| values::is_ident(c0,k)) { style.position_anchor = Some(kw.into()); }
             else if let Some(name) = props::anchor::dashed_ident(c0) { style.position_anchor = Some(name.into()); }
         }
         "position-visibility" => {
