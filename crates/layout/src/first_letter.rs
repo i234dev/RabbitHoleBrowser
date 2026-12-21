@@ -22,17 +22,77 @@ enum Scan {
 }
 
 /// Wrap the first letter of `b` (a block container) in a box styled `fl`.
-pub(crate) fn apply(b: &mut LayoutBox, fl: &Rc<ComputedStyle>) {
+pub(crate) fn apply(b: &mut LayoutBox, fl: &Rc<ComputedStyle>, fonts: &rabbithole_gfx::FontContext) {
     if fl.display == Display::None {
         return;
     }
     let origin = b.style.clone();
-    scan(b, fl, &origin);
+    // An `initial-letter` makes the letter a float sized and placed to
+    // span its lines (CSS Inline 3 section 7).
+    if let Some((style, rows)) = initial_letter(fl, &origin, fonts) {
+        scan(b, &Rc::new(style), &origin, rows);
+        return;
+    }
+    scan(b, fl, &origin, 0);
 }
 
-fn scan(b: &mut LayoutBox, fl: &Rc<ComputedStyle>, origin: &Rc<ComputedStyle>) -> Scan {
+/// The style of an initial letter in the horizontal writing mode, and the
+/// number of lines the first line of text sinks below the top of the
+/// initial letter. The letter's cap height is the distance from the cap
+/// height of the first line to the baseline of the line it sinks to (7.4,
+/// `alphabetic` alignment): its font size follows from the cap height of its
+/// font; its baseline lies on the baseline of the sink-th line of text,
+/// which comes after the `size - sink` lines that the letter rises above.
+fn initial_letter(fl: &ComputedStyle, origin: &ComputedStyle, fonts: &rabbithole_gfx::FontContext) -> Option<(ComputedStyle, usize)> {
+    use rabbithole_style::{Length, WritingMode};
+    if fl.float != Float::None || origin.writing_mode != WritingMode::HorizontalTb || fl.writing_mode != WritingMode::HorizontalTb {
+        return None;
+    }
+    let (size, sink) = rabbithole_style::props::keyword_props::initial_letter(fl)?;
+    let root = fonts.unit_line_metrics(&origin.font_family_list, origin.font_family, origin.font_weight, origin.is_italic());
+    let (root_asc, root_desc) = (root.ascent * origin.font_size, root.descent * origin.font_size);
+    let line = origin.line_height_px();
+    let root_cap = fonts.cap_height_em(&origin.font_family_list, origin.font_family, origin.font_weight, origin.is_italic()).map_or(root_asc, |c| c * origin.font_size);
+    let letter = fonts.unit_line_metrics(&fl.font_family_list, fl.font_family, fl.font_weight, fl.is_italic());
+    let letter_cap = fonts.cap_height_em(&fl.font_family_list, fl.font_family, fl.font_weight, fl.is_italic()).unwrap_or(letter.ascent);
+    if !(line > 0.0 && letter_cap > 0.0) {
+        return None;
+    }
+    let font_size = ((size - 1.0) * line + root_cap) / letter_cap;
+    let (asc, desc) = (letter.ascent * font_size, letter.descent * font_size);
+    // The letter's cap top is at the cap height of the first line it spans, so
+    // its baseline is on the size-th line; the text starts below the lines the
+    // letter rises over. `text-box-trim` at the start cuts that space off.
+    let mut rows = (size - sink as f32 - 0.001).max(0.0).ceil();
+    let trims = rabbithole_style::props::keyword_props::declared(origin, "text-box-trim").is_some_and(|t| matches!(t, "trim-start" | "trim-both"));
+    let top = (line - (root_asc + root_desc)) / 2.0 + root_asc + (size - 1.0) * line - asc - if trims { rows * line } else { 0.0 };
+    if trims {
+        rows = 0.0;
+    }
+    let mut s = fl.clone();
+    s.font_size = font_size;
+    s.line_height = Some(asc + desc);
+    s.line_height_number = None;
+    let rtl = origin.direction == rabbithole_style::Direction::Rtl;
+    s.float = if rtl { Float::Right } else { Float::Left };
+    let margin_top = match s.margin.top {
+        Length::Px(v) => v + top,
+        _ => top,
+    };
+    s.margin.top = Length::Px(margin_top);
+    // The letter keeps text off the lines it sinks into, however short it is.
+    let bottom = match s.margin.bottom {
+        Length::Px(v) => v,
+        _ => 0.0,
+    };
+    let reach = (rows + sink as f32) * line - (margin_top + asc + desc);
+    s.margin.bottom = Length::Px(bottom.max(reach));
+    Some((s, rows as usize))
+}
+
+fn scan(b: &mut LayoutBox, fl: &Rc<ComputedStyle>, origin: &Rc<ComputedStyle>, rows: usize) -> Scan {
     match b.formatting {
-        Formatting::Inline => scan_inline(b, fl, origin),
+        Formatting::Inline => scan_inline(b, fl, origin, rows),
         Formatting::Block => {
             for c in b.children.iter_mut() {
                 if !c.flow.is_in_flow() {
@@ -41,7 +101,7 @@ fn scan(b: &mut LayoutBox, fl: &Rc<ComputedStyle>, origin: &Rc<ComputedStyle>) -
                 if !matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock) || !matches!(c.formatting, Formatting::Inline | Formatting::Block) {
                     return Scan::Stop;
                 }
-                match scan(c, fl, origin) {
+                match scan(c, fl, origin, rows) {
                     Scan::NotFound => continue,
                     r => {
                         if r == Scan::Done {
@@ -87,7 +147,7 @@ fn letter_style(fl: &Rc<ComputedStyle>, origin: &Rc<ComputedStyle>, text: &Rc<Co
     s
 }
 
-fn scan_inline(b: &mut LayoutBox, fl: &Rc<ComputedStyle>, origin: &Rc<ComputedStyle>) -> Scan {
+fn scan_inline(b: &mut LayoutBox, fl: &Rc<ComputedStyle>, origin: &Rc<ComputedStyle>, rows: usize) -> Scan {
     // Punctuation-only text before the letter (e.g. an open quote from
     // `::before`): (item, start, end).
     let mut pending: Vec<(usize, usize, usize)> = Vec::new();
@@ -152,6 +212,15 @@ fn scan_inline(b: &mut LayoutBox, fl: &Rc<ComputedStyle>, origin: &Rc<ComputedSt
         fb.items = float_items;
         // Atomic indices follow item order: insert the float at its
         // position among the container's children.
+        // An initial letter that rises above the first line of text goes
+        // to the top of the block, before the lines it rises over.
+        let at = if rows > 0 {
+            b.items.remove(at);
+            b.items.splice(0..0, std::iter::once(InlineItem::Float(usize::MAX)).chain(std::iter::repeat_n(InlineItem::Break, rows)));
+            0
+        } else {
+            at
+        };
         let pos = b.items[..at].iter().filter(|it| matches!(it, InlineItem::Atomic(_) | InlineItem::Float(_) | InlineItem::Absolute(_))).count();
         for it in b.items.iter_mut() {
             if let InlineItem::Atomic(k) | InlineItem::Float(k) | InlineItem::Absolute(k) = it {

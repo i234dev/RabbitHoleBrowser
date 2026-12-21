@@ -1098,7 +1098,7 @@ impl<'a> Builder<'a> {
                     }
                     let first_letter = self.ctx.styles.any_first_letter && !matches!(tag, "input" | "select" | "textarea");
                     if let Some(fl) = first_letter.then(|| self.ctx.styles.pseudo(node, PseudoElement::FirstLetter)).flatten() {
-                        crate::first_letter::apply(&mut b, fl);
+                        crate::first_letter::apply(&mut b, fl, self.ctx.fonts);
                     }
                 }
             }

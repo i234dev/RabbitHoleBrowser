@@ -3181,3 +3181,19 @@ fn initial_letter_accepts_drop_and_raise_before_or_after_the_size() {
         out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "1.23 drop|1.23 raise|1.23 drop|||||");
 }
+
+#[test]
+fn initial_letter_drops_the_first_letter_over_the_lines_of_text() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } p { margin: 0; width: 400px; display: flow-root; font: 20px/24px sans-serif; } p::first-letter { initial-letter: 3; color: green; }\
+         #r::first-letter { initial-letter: 3 1; } #n::first-letter { initial-letter: normal; }</style>\
+         <p id=d>A<span id=a>bc</span><br><span id=b>def</span><br><span id=c>ghi</span><br><span id=f>jkl</span><br><span id=g>mno</span></p>\
+         <p id=r>A<span id=ra>bc</span></p><p id=n>A<span id=na>bc</span></p>",
+    );
+    let js = "const r = id => document.getElementById(id).getBoundingClientRect(); \
+        const out = [CSS.supports('initial-letter', '3'), CSS.supports('initial-letter', '3 drop'), CSS.supports('initial-letter', 'foo')]; \
+        out.push(r('a').left > 20, r('b').left > 20, r('c').left > 20, r('g').left === 0, Math.abs(r('a').left - r('b').left) < 0.5, r('a').top - r('d').top < 10); \
+        out.push(r('ra').top - r('r').top > 40, r('na').left < 20, r('na').top - r('n').top < 10); \
+        out.join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "true true false true true true true true true true true true");
+}

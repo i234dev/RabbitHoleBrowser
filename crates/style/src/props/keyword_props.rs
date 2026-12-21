@@ -227,6 +227,21 @@ pub fn baseline_shift(style: &ComputedStyle) -> Option<BaselineShift> {
     BaselineShift::parse(declared(style, "baseline-shift")?)
 }
 
+/// The size (in lines) and sink (a line number) of the `initial-letter` of a
+/// style that declares one other than `normal` (CSS Inline 3 section 7.2: the
+/// sink is the number given, one for `raise`, else the size rounded down).
+pub fn initial_letter(style: &ComputedStyle) -> Option<(f32, u32)> {
+    style.rare.as_ref()?;
+    let mut parts = declared(style, "initial-letter")?.split(' ');
+    let size: f32 = parts.next()?.parse().ok()?;
+    let sink = match parts.next() {
+        None | Some("drop") => size.floor().max(1.0) as u32,
+        Some("raise") => 1,
+        Some(n) => n.parse().ok()?,
+    };
+    Some((size, sink))
+}
+
 /// Set the `baseline-shift` of a style (animations).
 pub fn set_baseline_shift(style: &mut ComputedStyle, v: BaselineShift) {
     store(style, 40, Some(Rc::from(v.text())));

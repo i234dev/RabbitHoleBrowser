@@ -13,7 +13,7 @@ use crate::tokenizer::Token;
 /// guards that test them must take the fallback branch.
 const UNSUPPORTED_PROPERTIES: &[&str] = &[
     "inset-area",
-    "initial-letter", "-webkit-initial-letter", "math-depth", "math-shift",
+    "-webkit-initial-letter", "math-depth", "math-shift",
     "hanging-punctuation", "-webkit-box-reflect",
     "dynamic-range-limit", "container-name-x",
 ];
