@@ -198,6 +198,9 @@ pub(crate) struct Layouter<'a> {
     /// out is a scroll container (its scrollable overflow extends past
     /// its end edges).
     abs_cb_scroll: bool,
+    /// The padding box and scrollable overflow area of the scroll container
+    /// whose absolutely positioned descendants are being laid out.
+    abs_cb_scrollable: Option<(Rect, Rect)>,
     /// The containing block of the absolutely positioned boxes being laid
     /// out is the initial containing block, whose scrollable overflow only
     /// extends toward the end edges of the root's writing mode.
@@ -675,6 +678,7 @@ impl<'a> Layouter<'a> {
             cb_rtl: false,
             abs_cb_rtl: false,
             abs_cb_scroll: false,
+            abs_cb_scrollable: None,
             abs_cb_icb: true,
             doc_extent: (0.0, 0.0),
             clamp: None,
@@ -3006,7 +3010,12 @@ impl<'a> Layouter<'a> {
         let saved_rtl = std::mem::replace(&mut self.abs_cb_rtl, b.style.direction == rabbithole_style::Direction::Rtl);
         let saved_scroll = std::mem::replace(&mut self.abs_cb_scroll, crate::flex::is_scroll_container(&b.style));
         let saved_icb = std::mem::replace(&mut self.abs_cb_icb, false);
+        let scrollable = if self.anchor_areas.scrollable.is_empty() || !has_abs_descendants(b) { None } else {
+            scrollable_containing_block(b).map(|sc| (cb, Rect::new(cb.x + sc.x - b.padding_rect().x, cb.y + sc.y - b.padding_rect().y, sc.w, sc.h)))
+        };
+        let saved_scrollable = std::mem::replace(&mut self.abs_cb_scrollable, scrollable);
         self.layout_abs_descendants(b, cb);
+        self.abs_cb_scrollable = saved_scrollable;
         self.abs_cb_icb = saved_icb;
         self.fixed_cb = saved;
         self.abs_cb_rtl = saved_rtl;
@@ -3228,7 +3237,12 @@ impl<'a> Layouter<'a> {
             }
             a
         });
-        let cb = anchored.map_or(cb,|a| a.area);
+        let scrolled = match self.abs_cb_scrollable {
+            Some((padding, scrollable)) if self.anchor_areas.scrollable.contains(&c.abs_node().unwrap_or_default())
+                && (padding.x - cb.x).abs() < 0.01 && (padding.y - cb.y).abs() < 0.01 && (padding.w - cb.w).abs() < 0.01 && (padding.h - cb.h).abs() < 0.01 => scrollable,
+            _ => cb,
+        };
+        let cb = anchored.map_or(scrolled,|a| a.area);
         // `anchor-center` aligns in the inset-modified containing block, whose
         // auto insets are zero.
         let centered = if self.anchor_areas.is_empty() || anchored.is_some() { None } else {
@@ -4139,26 +4153,48 @@ pub(crate) fn extend_to_scrolling_area(b: &mut LayoutBox, offset: (f32, f32)) {
 /// with its contents' bounds and end padding), measured with its contents
 /// at their unscrolled position.
 fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
+    scroll_extent_with(b, true, b.scroll_container)
+}
+
+/// The scrollable containing block of a scroll container's abspos descendants
+/// with a valid default anchor (CSS Position 4): the padding box united with
+/// the in-flow content's scrollable overflow, which can extend to the left or
+/// above for reversed flows and right-to-left. `None` when `b` does not scroll.
+pub(crate) fn scrollable_containing_block(b: &LayoutBox) -> Option<Rect> {
+    // (Vertical writing modes lay their contents out in a transposed space;
+    // they keep the padding box for now.)
+    if !crate::flex::is_scroll_container(&b.style) || b.wm_transform.is_some() || b.style.writing_mode.is_vertical() {
+        return None;
+    }
+    let pr = b.padding_rect();
+    let (w, h) = scroll_extent_with(b, false, true);
+    let (right, bottom) = scroll_origin_far_sides(&b.style);
+    let (w, h) = (w.max(pr.w), h.max(pr.h));
+    Some(Rect::new(if right { pr.right() - w } else { pr.x }, if bottom { pr.bottom() - h } else { pr.y }, w, h))
+}
+
+fn scroll_extent_with(b: &LayoutBox, include_abs: bool, scroll_container: bool) -> (f32, f32) {
     let style = &b.style;
     let pr = b.padding_rect();
     let mut bounds = ScrollBounds::new(b, pr);
+    bounds.scroll_container = scroll_container;
     // Boxes hidden after a line-clamp point add no scrollable overflow,
     // nor do out-of-flow boxes whose containing block is an ancestor
     // (CSS Overflow 3 §2.2: they are not scrolled by this box; they
     // are also positioned only after it is laid out, so their
     // geometry here would be whatever an earlier layout left).
-    let abs_in = contains_absolutes(style);
-    let fixed_in = style.establishes_fixed_containing_block();
+    let abs_in = include_abs && contains_absolutes(style);
+    let fixed_in = include_abs && style.establishes_fixed_containing_block();
     // The alignment subject must be able to reach the end padding
     // (CSS Overflow 3 §2.2). Overflow beyond it, e.g. a positioned
     // descendant, does not get another copy of that padding.
     let pad_x = if bounds.right { b.content_rect.x - pr.x } else { pr.right() - b.content_rect.right() };
     let pad_y = if bounds.bottom { b.content_rect.y - pr.y } else { pr.bottom() - b.content_rect.bottom() };
     let padding = (pad_x.max(0.), pad_y.max(0.));
-    let padded = b.scroll_container && padding != (0., 0.);
+    let padded = scroll_container && padding != (0., 0.);
     // Overflow:clip may install a paint clip, but does not make the
     // alignment space after the children a scrollable margin.
-    let margin = if b.scroll_container { MarginArea::of_items(style, MarginArea::Union) } else { MarginArea::None };
+    let margin = if scroll_container { MarginArea::of_items(style, MarginArea::Union) } else { MarginArea::None };
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
         // Relative offsets move the border box. The alignment margins
         // belong to the unshifted position below.
@@ -4180,7 +4216,7 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
         let aligns = b.content_rect.w > 0. || b.content_rect.h > 0. || !c.rect.is_empty();
         // The shifted border above can extend the overflow but must
         // not discard the unshifted margin box, even at zero padding.
-        let align_item = padded || (b.scroll_container && shifted);
+        let align_item = padded || (scroll_container && shifted);
         if align_item && aligns && c.flow.is_in_flow() && !(c.kind == BoxKind::AnonymousBlock && empty_scroll_border(c, false)) && !matches!(c.kind, BoxKind::Text | BoxKind::LineBreak | BoxKind::Inline) {
             // Use the unshifted margin box, not the transformed ink or
             // the visible overflow of its descendants.
@@ -4213,7 +4249,7 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
             bounds.add(line.rect, padding);
         }
     }
-    if let Some(extra) = b.inline_overflow.as_deref().filter(|v| b.scroll_container && v.end > 0.0) {
+    if let Some(extra) = b.inline_overflow.as_deref().filter(|v| scroll_container && v.end > 0.0) {
         bounds.size.0 = bounds.size.0.max(pr.w + extra.end);
     }
     bounds.finish(b)

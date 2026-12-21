@@ -3846,7 +3846,10 @@ impl ComputedStyle {
             (!self.position_area.is_none() || self.position_try_fallbacks.is_some() || self.has_anchor_lengths()
                 || self.justify_self_flags.has(AlignFlags::ANCHOR_CENTER) || self.align_self_flags.has(AlignFlags::ANCHOR_CENTER)
                 || self.position_visibility.no_overflow || self.position_visibility.anchors_valid
-                || (self.position_visibility.anchors_visible && self.position_anchor.as_deref().is_some_and(|n| n.starts_with("--"))))
+                || (self.position_visibility.anchors_visible && self.position_anchor.as_deref().is_some_and(|n| n.starts_with("--")))
+                // A valid default anchor makes a scroll container's scrollable
+                // overflow area the containing block (CSS Position 4).
+                || self.position_anchor.as_deref().is_some_and(|n| n.starts_with("--")))
     }
 
     pub fn has_transform(&self) -> bool {

@@ -3106,3 +3106,28 @@ fn computed_style_of_an_ill_formed_pseudo_element_is_empty() {
     let js = "const t = document.getElementById('t'); ['::selection', '::selection:', '::selection(foo)', ':::selection'].map(p => { const c = getComputedStyle(t, p); return c.color + '/' + c.getPropertyValue('background-color'); }).join('|')";
     assert_eq!(eval(&e, &mut page, js), "rgb(0, 255, 0)/rgb(0, 128, 0)|/|/|/");
 }
+
+#[test]
+fn default_anchor_uses_the_scrollable_overflow_area_of_a_scroll_container() {
+    // CSS Position 4 (scrollable containing block): a box with a valid default
+    // anchor fills the scrollable overflow area, which reaches left or up for
+    // reversed flows and right-to-left; one without an anchor keeps the padding box.
+    let (e, mut page) = load(r#"<!doctype html><style>
+      body { margin:0 }
+      .scroller { overflow:hidden; position:relative; width:80px; height:80px; border:3px solid; padding:10px }
+      .filler { min-width:180px; min-height:180px }
+      .anchor { anchor-name:--a }
+      .target { position:absolute; inset:0; place-self:stretch }
+      .anchored { position-anchor:--a }
+    </style>
+    <div class=scroller id=s1><div class=filler><div class=anchor></div></div><div class="target anchored"></div></div>
+    <div class=scroller id=s2 style="display:flex;flex-direction:row-reverse"><div class=filler><div class=anchor></div></div><div class="target anchored"></div></div>
+    <div class=scroller id=s3 style="direction:rtl"><div class=filler><div class=anchor></div></div><div class="target anchored"></div></div>
+    <div class=scroller id=s4><div class=filler><div class=anchor></div></div><div class=target></div></div>"#);
+    let js = r#"['s1','s2','s3','s4'].map(id => {
+      const s = document.getElementById(id), t = s.querySelector('.target');
+      const a = s.getBoundingClientRect(), b = t.getBoundingClientRect();
+      return [b.left - a.left - 3, b.top - a.top - 3, b.width, b.height].join(',');
+    }).join('|')"#;
+    assert_eq!(eval(&e, &mut page, js), "0,0,200,200|-100,0,200,200|-100,0,200,200|0,0,100,100");
+}

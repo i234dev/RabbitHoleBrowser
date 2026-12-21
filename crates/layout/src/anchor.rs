@@ -268,6 +268,9 @@ pub(crate) struct AnchoredLayout {
     /// Some target is anchored to another anchored box: a later pass places
     /// it where the first pass moved its anchor.
     pub chained: bool,
+    /// Targets with a valid default anchor: where their containing block is a
+    /// scroll container, it is that box's scrollable overflow area.
+    pub scrollable: std::collections::HashSet<NodeId>,
 }
 
 impl AnchoredLayout {
@@ -283,7 +286,7 @@ impl AnchoredLayout {
         self.available_space.insert(id,(size-start.resolve_or_zero(size)-end.resolve_or_zero(size)).max(0.0));
     }
 
-    pub fn is_empty(&self) -> bool { self.areas.is_empty() && self.lengths.is_empty() && self.centers.is_empty() }
+    pub fn is_empty(&self) -> bool { self.areas.is_empty() && self.lengths.is_empty() && self.centers.is_empty() && self.scrollable.is_empty() }
 
     /// Apply physical values before the writing-mode layout converts them
     /// into the local logical coordinate system.
@@ -608,6 +611,7 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
                 candidates.iter().rev().copied().find(|&a| acceptable(ctx,a,id,cb_node,order,&orders))
             })
         });
+        if default_anchor.is_some() { result.scrollable.insert(id); }
         let bounds = |a| untransformed(a).map(|r| {
             let r = through_transforms(ctx,tree,a,cb_node,r);
             // Fixed boxes are laid out in viewport coordinates, the rest in
@@ -644,6 +648,15 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
         // are laid out (not one that is fragmented or in another writing mode).
         let origin = cb_node.filter(|&n| ctx.styles.get(n).is_some_and(|c| matches!(c.position,Position::Absolute | Position::Fixed)
             && !c.writing_mode.is_vertical()) && cb_pieces.is_none()).map(|_| (cb.x,cb.y));
+        // With a valid default anchor, a scroll container's scrollable overflow
+        // area replaces its padding box (CSS Position 4, scrollable containing block).
+        let cb = match cb_node.filter(|_| default_anchor.is_some()).and_then(|n| tree.box_of(ctx.doc,n)).filter(|b| b.wm_transform.is_none()) {
+            Some(b) => match crate::block::scrollable_containing_block(b) {
+                Some(sc) => { let pr = b.padding_rect(); Rect::new(cb.x+sc.x-pr.x,cb.y+sc.y-pr.y,sc.w,sc.h) }
+                None => cb,
+            },
+            None => cb,
+        };
         let cb = cb.translate(frame.0-own_scroll.0,frame.1-own_scroll.1);
         let flips = match option { Some(rabbithole_style::props::anchor::TryOption::Rule { flips, .. }) => flips.as_slice(), _ => &[] };
         let axes = AxisMap::new(flips,writing);
