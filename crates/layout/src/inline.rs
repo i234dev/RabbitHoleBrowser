@@ -1161,7 +1161,15 @@ impl<'a> Layouter<'a> {
         if b.style.writing_mode == rabbithole_style::WritingMode::VerticalLr && b.style.layout_transposed {
             mirror_reflected_lines(&mut lines, &mut b.children);
         }
-        let height = self.trim_text_box(b, &mut lines, height, clear_break, self.trim_eff);
+        // (A clearing break does not let the trim cut into the floats.)
+        let clear_floor = clear_break.then(|| bfc.max_bottom() - b.content_rect.y);
+        let height = self.trim_text_box(b, &mut lines, height, clear_floor, self.trim_eff);
+        // The height of a clamped container ends at its trimmed last line.
+        if self.trim_eff.1 {
+            if let Some(c) = self.clamp.as_mut().filter(|c| outer_clamp.is_some() && c.remaining == 0 && c.bottom.is_some()) {
+                c.bottom = Some(b.content_rect.y + height);
+            }
+        }
         // Keep the natural line for scrolling, ranges and hit testing.
         // Only a marker's metrics are shared by all overflowing lines.
         let skip_last = clamped && cstyle.block_ellipsis.is_some();
@@ -1225,16 +1233,32 @@ impl<'a> Layouter<'a> {
     /// `text-box-trim` (CSS Inline 3 §6): remove the half-leading above the
     /// first line and below the last one, down to the `text-box-edge`
     /// metrics of the block's font. Returns the new content height.
-    fn trim_text_box(&mut self, b: &mut LayoutBox, lines: &mut [crate::tree::LineBox], height: f32, clear_break: bool, eff: (bool, bool)) -> f32 {
-        if (!eff.0 && !eff.1) || lines.is_empty() || b.style.writing_mode != rabbithole_style::WritingMode::HorizontalTb {
+    fn trim_text_box(&mut self, b: &mut LayoutBox, lines: &mut [crate::tree::LineBox], height: f32, clear_floor: Option<f32>, eff: (bool, bool)) -> f32 {
+        if (!eff.0 && !eff.1) || lines.is_empty() || !trims_text_box(&b.style) {
             return height;
         }
         // The first line takes its metrics from `::first-line`; the last
         // one does too when it is the first.
         let first_style = b.node.and_then(|n| crate::pseudo_style(self.ctx.styles, n, rabbithole_css::PseudoElement::FirstLine)).unwrap_or_else(|| b.style.clone());
         let last_style = if lines.len() == 1 { first_style.clone() } else { b.style.clone() };
-        let over_metric = self.text_edge_metrics(&first_style).0;
-        let under_metric = self.text_edge_metrics(&last_style).1;
+        // The distances above and below the lines' baseline to the edges at
+        // the block start and end. A central baseline sits above the
+        // alphabetic one the metrics are measured from; a `vertical-lr`
+        // line is mirrored, its line-over side at the block end.
+        let central = b.style.central_baseline();
+        let flipped = b.style.writing_mode == rabbithole_style::WritingMode::VerticalLr;
+        let mut edges = |style: &Rc<ComputedStyle>| {
+            let (mut over, mut under) = self.text_edge_metrics(style);
+            if central {
+                let m = self.text_metrics(style);
+                let shift = (m.asc - m.desc) / 2.0;
+                over -= shift;
+                under += shift;
+            }
+            if flipped { (under, over) } else { (over, under) }
+        };
+        let over_metric = edges(&first_style).0;
+        let under_metric = edges(&last_style).1;
         let mut height = height;
         let top = if eff.0 {
             let first = &lines[0];
@@ -1242,8 +1266,7 @@ impl<'a> Layouter<'a> {
         } else {
             0.0
         };
-        // (A trailing clearing break keeps its line: the clearance wins.)
-        let bottom = if !clear_break && eff.1 {
+        let bottom = if eff.1 {
             let last = &lines[lines.len() - 1];
             last.rect.bottom() - last.baseline - under_metric
         } else {
@@ -1265,8 +1288,18 @@ impl<'a> Layouter<'a> {
             }
             height -= top;
         }
-        height - bottom
+        // (Clearance below the trimmed line wins.)
+        match clear_floor {
+            Some(floor) => (height - bottom).max(floor.min(height + top)),
+            None => height - bottom,
+        }
     }
+}
+
+/// Can the lines of `style` be trimmed: horizontal ones, and vertical ones
+/// laid out in the logical space of their subtree.
+pub(crate) fn trims_text_box(style: &rabbithole_style::ComputedStyle) -> bool {
+    style.writing_mode == rabbithole_style::WritingMode::HorizontalTb || style.layout_transposed
 }
 
 /// Does the box's own `text-box-trim` trim the block start and the block end

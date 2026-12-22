@@ -1922,7 +1922,7 @@ impl<'a> Layouter<'a> {
         let ignores = (ignore && edge(b.style.border_width.top, b.style.padding.top), ignore && edge(b.style.border_width.bottom, b.style.padding.bottom));
         let saved = std::mem::replace(&mut self.stretch_ignores_margins, ignores);
         let inherited = std::mem::take(&mut self.trim_active);
-        let eff = if matches!(b.formatting, Formatting::Block | Formatting::Inline) && b.style.writing_mode == rabbithole_style::WritingMode::HorizontalTb {
+        let eff = if matches!(b.formatting, Formatting::Block | Formatting::Inline) && crate::inline::trims_text_box(&b.style) {
             // An inherited trim stops at padding and borders of this box; its
             // own is not obstructed by them.
             let own = crate::inline::own_text_box_trim(&b.style);

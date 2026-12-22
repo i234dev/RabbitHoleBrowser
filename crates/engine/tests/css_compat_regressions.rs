@@ -3340,3 +3340,18 @@ fn initial_letter_takes_the_indent_and_floats_after_it_clear_it() {
         out.join(' ')";
     assert_eq!(eval(&e, &mut page, js), "true true true true true true true");
 }
+
+#[test]
+fn text_box_trim_applies_to_vertical_lines() {
+    let mut out = String::new();
+    for (mode, side) in [("vertical-rl", "width"), ("vertical-lr", "width"), ("horizontal-tb", "height")] {
+        let (e, mut page) = load(&format!(
+            "<!doctype html><style>div {{ font: 20px/3 monospace; writing-mode: {mode}; display: inline-block; }} #t {{ text-box: trim-both text; }}</style><div id=u>a</div><div id=t>a</div>"
+        ));
+        // The block size: a whole line, and the line without its half-leading.
+        let js = format!("const s = id => document.getElementById(id).getBoundingClientRect().{side}; [Math.round(s('u')), s('t') < 30].join(',')");
+        out.push_str(&eval(&e, &mut page, &js));
+        out.push(' ');
+    }
+    assert_eq!(out, "60,true 60,true 60,true ");
+}
