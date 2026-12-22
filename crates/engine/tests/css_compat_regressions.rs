@@ -3199,6 +3199,21 @@ fn initial_letter_drops_the_first_letter_over_the_lines_of_text() {
 }
 
 #[test]
+fn absolute_boxes_with_crossing_insets_or_fitting_content_place_auto_margins() {
+    // CSS Position 3: crossing insets leave a zero-size containing
+    // block at the start inset; a box that fits its content (a table, or one
+    // `align-self` aligns) still centers with auto margins.
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } .cb { position: relative; width: 20px; height: 20px; }\
+         .cb > div { position: absolute; margin: auto; } #a { inset: 12px; width: 18px; height: 18px; }\
+         .c { inset: 0; } .c > p { margin: 0; width: 10px; height: 10px; } #b { align-self: start; } #c { display: table; }</style>\
+         <div class=cb><div id=a></div></div><div class=cb><div id=b class=c><p></p></div></div><div class=cb><div id=c class=c><p></p></div></div>",
+    );
+    let js = "['a','b','c'].map(i => { const t = document.getElementById(i); return t.offsetLeft + ',' + t.offsetTop + ',' + t.offsetHeight; }).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "12,3,18 0,5,10 5,5,10");
+}
+
+#[test]
 fn inset_and_anchor_keyword_values_are_validated_and_serialized() {
     let (e, mut page) = load("<!doctype html><div id=t></div>");
     let js = "const t = document.getElementById('t'), out = []; \
@@ -3208,4 +3223,27 @@ fn inset_and_anchor_keyword_values_are_validated_and_serialized() {
     let js = "const u = document.getElementById('t'); u.style.cssText = ''; ['top','right','bottom'].forEach(p => u.style[p] = '-30px'); \
         u.style.left = '40px'; u.style.insetBlock = '1px 2px'; [u.style.left, u.style.insetBlock].join('|')";
     assert_eq!(eval(&e, &mut page, js), "40px|1px 2px");
+}
+
+#[test]
+fn a_ratio_only_image_fills_the_space_between_insets_and_margins() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } div { position: relative; width: 400px; height: 200px; }\
+         img { position: absolute; margin: 0 3px; bottom: 0; right: 0; }</style>\
+         <div><img id=a src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 10'/>\">\
+         <img id=b style='left:100px;right:100px' src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 10'/>\"></div>",
+    );
+    let js = "[a.offsetWidth, b.offsetWidth, b.offsetLeft].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "394 194 103");
+}
+
+#[test]
+fn overconstrained_sticky_insets_give_way_on_the_end_side() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } #s { width: 100px; height: 100px; overflow: auto; position: relative; display: flex; }\
+         #s > div { flex: none; width: 200px; height: 80px; } #t { position: sticky; left: 20px; right: 0; }</style>\
+         <div id=s><div></div><div id=t></div><div></div></div>",
+    );
+    let js = "const s = document.getElementById('s'), t = document.getElementById('t'); [0, 160, 220].map(x => { s.scrollLeft = x; return t.offsetLeft; }).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "20 180 240");
 }

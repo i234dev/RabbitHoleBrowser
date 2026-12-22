@@ -511,6 +511,9 @@ pub struct LayoutBox {
     pub(crate) used_grid_tracks: [Option<Rc<rabbithole_style::UsedGridTrackList>>; 2],
     /// `position: relative` offset currently applied to the box.
     pub(crate) rel_applied: (f32, f32),
+    /// A sticky box in a right-to-left containing block: its left inset is
+    /// the end one.
+    pub(crate) sticky_end_left: bool,
     /// The width and height of the grid area a grid item is placed in: the
     /// containing block of its relative offsets (CSS Grid §6.1).
     pub(crate) rel_basis: Option<(f32, f32)>,
@@ -647,6 +650,7 @@ impl LayoutBox {
             table_paint: None,
             used_grid_tracks: [None, None],
             rel_applied: (0.0, 0.0),
+            sticky_end_left: false,
             rel_basis: None,
             reused_layout: false,
             no_abs_below: false,
@@ -1100,7 +1104,20 @@ impl LayoutBox {
         if self.style.position != Position::Sticky {
             return (0.0, 0.0);
         }
-        sticky_offset_for(&self.style.inset, self.rect, self.sticky_margin_rect_for(cb.w), scrollport, cb)
+        sticky_offset_for(&self.sticky_inset(scrollport.w), self.rect, self.sticky_margin_rect_for(cb.w), scrollport, cb)
+    }
+
+    /// The insets of a sticky box: in a right-to-left containing block, a
+    /// left inset that with the right one leaves less room than the box
+    /// gives way (CSS Position 3 §3.4).
+    pub(crate) fn sticky_inset(&self, port_width: f32) -> Edges<rabbithole_style::Length> {
+        let mut inset = self.style.inset;
+        if self.sticky_end_left {
+            if let (Some(left), Some(right)) = (inset.left.resolve(port_width), inset.right.resolve(port_width)) {
+                inset.left = rabbithole_style::Length::Px(left.min(port_width - right - self.rect.w));
+            }
+        }
+        inset
     }
 }
 
@@ -1109,6 +1126,9 @@ impl LayoutBox {
 /// content rect: the border box is kept `inset` inside the scrollport,
 /// and the margin box within the containing block (CSS Position 3 §3.4).
 pub(crate) fn sticky_offset_for(inset: &Edges<rabbithole_style::Length>, br: Rect, mr: Rect, scrollport: Rect, cb: Rect) -> (f32, f32) {
+    // Insets that leave less room than the box give way on the end side
+    // (CSS Position 3 §3.4; the start side is taken to be the top left).
+    let end = |end: f32, start: Option<f32>, port: f32, size: f32| start.map_or(end, |s| end.min(port - s - size));
     let mut dy = 0.0;
     if let Some(top) = inset.top.resolve(scrollport.h) {
         let want = scrollport.y + top;
@@ -1121,6 +1141,7 @@ pub(crate) fn sticky_offset_for(inset: &Edges<rabbithole_style::Length>, br: Rec
     }
     if dy == 0.0 {
         if let Some(bottom) = inset.bottom.resolve(scrollport.h) {
+            let bottom = end(bottom, inset.top.resolve(scrollport.h), scrollport.h, br.h);
             let want = scrollport.bottom() - bottom;
             if br.bottom() > want {
                 dy = want - br.bottom();
@@ -1140,6 +1161,7 @@ pub(crate) fn sticky_offset_for(inset: &Edges<rabbithole_style::Length>, br: Rec
     }
     if dx == 0.0 {
         if let Some(right) = inset.right.resolve(scrollport.w) {
+            let right = end(right, inset.left.resolve(scrollport.w), scrollport.w, br.w);
             let want = scrollport.right() - right;
             if br.right() > want {
                 dx = want - br.right();

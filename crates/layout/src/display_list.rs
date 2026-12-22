@@ -1635,7 +1635,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     margin_rect: root.sticky_margin_rect_for(cb.w),
                     border_rect: root.rect,
                     cb,
-                    inset: root.style.inset,
+                    inset: root.sticky_inset(self.sticky_scrollport.w),
                     bounds: root.subtree_bounds(),
                     port: self.nested_port.then_some(self.sticky_scrollport),
                 });

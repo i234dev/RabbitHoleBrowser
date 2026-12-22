@@ -189,6 +189,9 @@ pub(crate) struct Layouter<'a> {
     /// positioned pass is in (`None`: physical, no wrapper above).
     fixed_viewport: Option<Rect>,
     anchor_areas: crate::anchor::AnchoredLayout,
+    /// The margin-box width a replaced box with only an intrinsic ratio
+    /// fills, while an absolutely positioned one is laid out.
+    abs_fill_width: std::cell::Cell<Option<f32>>,
     /// The block children being laid out have a `-webkit-center` parent.
     center_blocks: bool,
     /// The containing block of the block children being laid out is
@@ -678,6 +681,7 @@ impl<'a> Layouter<'a> {
             fixed_cb: false,
             fixed_viewport: None,
             anchor_areas: Default::default(),
+            abs_fill_width: Default::default(),
             center_blocks: false,
             cb_rtl: false,
             abs_cb_rtl: false,
@@ -2783,7 +2787,7 @@ impl<'a> Layouter<'a> {
             || b.image.as_ref().filter(|i| !i.broken).and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none() && v.height.is_none() && v.ratio.is_some()));
         let size_for = |sw: Option<f32>, sh: Option<f32>| {
             let sw = match (sw, sh) {
-                (None, None) if fill_width => Some(cbw.map(|c| (c - pb_h).max(0.0)).unwrap_or(300.0)),
+                (None, None) if fill_width => Some(self.abs_fill_width.get().or(cbw).map(|c| (c - pb_h).max(0.0)).unwrap_or(300.0)),
                 _ => sw,
             };
             match (sw, sh) {
@@ -3272,10 +3276,20 @@ impl<'a> Layouter<'a> {
         let auto = anchored.map(|_| 0.0);
         let auto_x = auto.or(centered.and_then(|k| k.x).map(|_| 0.0));
         let auto_y = auto.or(centered.and_then(|k| k.y).map(|_| 0.0));
-        let l = style.inset.left.resolve(cb.w).or(auto_x);
-        let r = style.inset.right.resolve(cb.w).or(auto_x);
+        let mut l = style.inset.left.resolve(cb.w).or(auto_x);
+        let mut r = style.inset.right.resolve(cb.w).or(auto_x);
         let t = style.inset.top.resolve(cb.h).or(auto_y);
-        let btm = style.inset.bottom.resolve(cb.h).or(auto_y);
+        let mut btm = style.inset.bottom.resolve(cb.h).or(auto_y);
+        // Insets that cross leave an inset-modified containing block of no
+        // size at the start inset (CSS Position 3, inset-modified containing block).
+        if let (Some(start), Some(end)) = (l, r) {
+            if start + end > cb.w {
+                if self.abs_cb_rtl { l = Some(cb.w - end) } else { r = Some(cb.w - start) }
+            }
+        }
+        if let (Some(start), Some(end)) = (t, btm) {
+            if start + end > cb.h { btm = Some(cb.h - start); }
+        }
         let ml = style.margin.left.resolve_or_zero(cb.w);
         let mr = style.margin.right.resolve_or_zero(cb.w);
         let mt = style.margin.top.resolve_or_zero(cb.w);
@@ -3370,8 +3384,6 @@ impl<'a> Layouter<'a> {
         let fit_h = static_rect.is_some()
             && anchored.is_none()
             && style.height.is_auto()
-            && !style.margin.top.is_auto()
-            && !style.margin.bottom.is_auto()
             && !matches!(style.align_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
             && abs_align_fraction_bl(style.align_self, rabbithole_style::AlignMods::of_item(style.align_self, style.align_self_flags), false, false, false).is_some();
         // A replaced box's `stretch` height fills the inset-modified block.
@@ -3395,7 +3407,8 @@ impl<'a> Layouter<'a> {
             self.forced_content_height = Some(height);
         } else if let (Some(t), Some(bt), true) = (t, btm, style.height.is_auto()) {
             if c.kind != BoxKind::Image && ratio.is_none() {
-                if (anchored.is_none() && !fit_h) || style.align_self == ItemAlign::Stretch {
+                // (A table is not stretched by the insets either.)
+                if (anchored.is_none() && !fit_h && !table) || style.align_self == ItemAlign::Stretch {
                     self.forced_content_height = Some((cb.h - t - bt - mt - mb - pb_v).max(0.0));
                 }
             }
@@ -3409,7 +3422,13 @@ impl<'a> Layouter<'a> {
         let mut bfc = Bfc::new();
         // (An absolutely positioned box's `stretch` height keeps its margins.)
         let saved_ignore = std::mem::replace(&mut self.stretch_ignores_margins, (false, false));
+        // (A replaced box with only a ratio fills the space the insets and
+        // margins leave, CSS 2.1 §10.3.8; its percentages still resolve
+        // against the containing block.)
+        let fill = (c.kind == BoxKind::Image).then(|| (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr).max(0.0));
+        let saved_fill = self.abs_fill_width.replace(fill);
         self.layout_block(c, &inner_cb, cb.y, &mut bfc, mode);
+        self.abs_fill_width.set(saved_fill);
         self.stretch_ignores_margins = saved_ignore;
         self.forced_content_height = None;
         // With both insets and a definite size, auto margins share the
@@ -3418,8 +3437,16 @@ impl<'a> Layouter<'a> {
         // (An auto width that max-width / min-width changed counts as
         // specified: CSS 2.1 §10.4 recomputes with it.)
         let clamped_w = !table && style.width.is_auto() && matches!((l, r), (Some(l), Some(r)) if (c.rect.w + ml + mr - (cb.w - l - r)).abs() > 0.01);
-        let sized_w = !style.width.is_auto() || c.kind == BoxKind::Image || ratio.is_some() || clamped_w;
-        let sized_h = !style.height.is_auto() || c.kind == BoxKind::Image || ratio.is_some();
+        // So do the auto margins of a box that fits its content: one a
+        // `justify-self` / `align-self` aligns, or a table.
+        let fit_w = static_rect.is_some() && anchored.is_none() && style.width.is_auto()
+            && !matches!(style.justify_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
+            && abs_align_fraction_bl(style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags), false, false, true).is_some();
+        let table_fits = table && anchored.is_none();
+        let sized_w = !style.width.is_auto() || c.kind == BoxKind::Image || ratio.is_some() || clamped_w || fit_w
+            || table_fits && style.justify_self != ItemAlign::Stretch;
+        let sized_h = !style.height.is_auto() || c.kind == BoxKind::Image || ratio.is_some() || fit_h
+            || table_fits && style.align_self != ItemAlign::Stretch;
         let x = if let (Some(l), Some(r), true) = (l, r, sized_w) {
             let free = cb.w - l - r - c.rect.w;
             // Over-constrained: `left` is ignored in a right-to-left
@@ -3447,7 +3474,10 @@ impl<'a> Layouter<'a> {
         } else {
             if static_right { c.static_pos.0 - mr - c.rect.w } else { c.static_pos.0 + ml }
         };
-        let y = if let (Some(t), Some(bt), true) = (t, btm, sized_h) {
+        // (A stretched box too big for its insets also centers.)
+        let overflows_h = style.margin.top.is_auto() && style.margin.bottom.is_auto()
+            && matches!((t, btm), (Some(t), Some(bt)) if c.rect.h > cb.h - t - bt + 0.01);
+        let y = if let (Some(t), Some(bt), true) = (t, btm, sized_h || overflows_h) {
             let free = cb.h - t - bt - c.rect.h;
             match (style.margin.top.is_auto(), style.margin.bottom.is_auto()) {
                 (true, true) => cb.y + t + free / 2.0,
@@ -3541,7 +3571,7 @@ impl<'a> Layouter<'a> {
                         y = c.static_pos.1 - outer_h * f + mt;
                     }
                 }
-                (Some(t), Some(bt)) if (sized_h || fit_h) && !style.margin.top.is_auto() && !style.margin.bottom.is_auto() => {
+                (Some(t), Some(bt)) if sized_h && !style.margin.top.is_auto() && !style.margin.bottom.is_auto() => {
                     if let Some(f) = abs_align_fraction_bl(al, am, false, own_y, false) {
                         let free = cb.h - t - bt - outer_h;
                         let f = centered.and_then(|k| k.y).map_or(f, |center| if free.abs() < 0.001 { f } else { (center - outer_h / 2.0 - (cb.y + t)) / free });
@@ -3606,6 +3636,9 @@ impl<'a> Layouter<'a> {
             if moved && b.clips {
                 self.refresh_scroll_extent(b);
             }
+        }
+        if b.style.position == Position::Sticky {
+            b.sticky_end_left = cb_rtl;
         }
         let mut want = (0.0, 0.0);
         if b.style.position == Position::Relative {
