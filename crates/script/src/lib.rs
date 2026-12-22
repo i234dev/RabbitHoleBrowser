@@ -123,6 +123,8 @@ mod tests_service_worker;
 #[cfg(test)]
 mod tests_webgl;
 #[cfg(test)]
+mod tests_webgl_defer;
+#[cfg(test)]
 mod tests_webgl_uniform_validation;
 #[cfg(test)]
 mod tests_webgl_matrix_validation;
@@ -668,6 +670,7 @@ impl ScriptHost {
             rafs: Vec::new(),
             next_timer_id: 1,
             last_frame: now,
+            frame_serial: 0,
             render_suppressed: false,
             vt_pending: false,
             vt_hook: None,
@@ -1551,6 +1554,7 @@ impl ScriptHost {
                     let st = state();
                     let mut st = st.borrow_mut();
                     st.last_frame = now_ms;
+                    st.frame_serial += 1;
                     std::mem::take(&mut st.rafs)
                 };
                 let origin = state().borrow().time_origin;

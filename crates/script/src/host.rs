@@ -145,6 +145,9 @@ pub struct HostState {
     pub rafs: Vec<RafCallback>,
     pub next_timer_id: u32,
     pub last_frame: f64,
+    /// Number of animation-frame batches run so far: lets a canvas tell
+    /// consecutive animation frames from several draws in one frame.
+    pub frame_serial: u64,
     /// Rendering is suppressed (a view transition waits for its update
     /// callback): no animation frames run.
     pub render_suppressed: bool,

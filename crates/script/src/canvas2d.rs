@@ -179,6 +179,11 @@ pub(crate) fn store<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
     })
 }
 
+/// Rasterises what WebGL deferred for surface `id`, which is about to be read.
+fn materialize(id: u32, page_read: bool) {
+    store_unsynced(|c| c.webgl.materialize(id, &mut c.surfaces, page_read));
+}
+
 /// Access to the canvas store without copying pending WebGL drawing into the surfaces.
 /// For the WebGL bridge itself, which is the writer.
 pub(crate) fn store_unsynced<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
@@ -823,6 +828,7 @@ fn canvas_new(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value
 
 fn with_surface<R>(realm: &mut Realm, id: &Value, f: impl FnOnce(&mut Realm, &mut Surface) -> JsResult<R>) -> JsResult<R> {
     let id = realm.to_number(id.clone())? as u32;
+    materialize(id, true);
     let surface = store(|st| st.surfaces.remove(&id));
     let Some(mut s) = surface else { return Err(realm.throw_type_error("canvas surface is gone")) };
     let r = f(realm, &mut s);
@@ -1282,11 +1288,24 @@ fn canvas_present(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     }
     let id = num(realm, args, 0)? as u32;
     let webgl = store(|st| st.webgl.contexts.contains_key(&id));
+    let deferred = webgl && crate::webgl::present_info(id, n.node);
     // A canvas in another color space is shown converted to sRGB.
     let space = match arg(args, 2).v() {
         V::Undefined | V::Null => None,
         _ => Some(arg_str(realm, args, 2)?).filter(|s| s != "srgb"),
     };
+    if deferred {
+        // The engine takes the pixels when the canvas can be seen, which is
+        // when they are rasterised.
+        let size = store_unsynced(|st| st.surfaces.get(&id).map(|s| (s.width, s.height)));
+        if let Some((w, h)) = size {
+            if space.is_none() && with_env(|env| env.set_canvas_surface(n.node, id, w, h)) {
+                return Ok(Value::Undefined);
+            }
+        }
+        // (This is presentation, not a read by the page.)
+        materialize(id, false);
+    }
     with_surface(realm, &arg(args, 0), |_, s| {
         let (w, h) = (s.width, s.height);
         // 2D drawing is done when the engine shows it.
@@ -1331,6 +1350,7 @@ fn pixels_to_srgb(px: &mut [u8], space: &str) {
 /// The pixels of surface `id` with its recorded drawing done: (width,
 /// height, straight RGBA), or None (no such surface, or empty).
 pub(crate) fn surface_pixels(id: u32) -> Option<(u32, u32, Vec<u8>)> {
+    materialize(id, false);
     store(|st| {
         let s = st.surfaces.get_mut(&id)?;
         s.flush();
