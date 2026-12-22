@@ -821,3 +821,21 @@ fn keyframe_values_follow_the_styles_and_registrations_they_depend_on() {
         </script>"#);
     assert_eq!(logs(&mut p), ["rgb(150, 150, 150) 200px", "rgb(125, 125, 125) 250px"]);
 }
+
+#[test]
+fn removing_an_element_cancels_its_animation_and_transition() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>@keyframes a { to { margin-left: 100px } } #a { animation: a 100s paused } #t { transition: margin-left 100s }</style>
+        <div id=a></div><div id=t></div>
+        <script>
+            a.onanimationcancel = () => console.log('animationcancel');
+            t.ontransitioncancel = () => console.log('transitioncancel');
+            setTimeout(() => { getComputedStyle(t).marginLeft; t.style.marginLeft = '10px'; getComputedStyle(t).marginLeft; }, 0);
+            setTimeout(() => { a.remove(); t.remove(); }, 20);
+        </script>"#);
+    e.settle_for_snapshot(&mut p, std::time::Duration::from_millis(200));
+    let mut seen = logs(&mut p);
+    seen.sort();
+    assert_eq!(seen, ["animationcancel", "transitioncancel"]);
+}

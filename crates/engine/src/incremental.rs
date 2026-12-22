@@ -961,7 +961,7 @@ impl Engine {
                 })
                 .collect()
         };
-        if anim_full || !anim_changes.is_empty() {
+        if anim_full || !anim_changes.is_empty() || page.anim.has_removed_targets(&page.doc) {
             self.animations_after_style(page, anim_changes, anim_full);
         }
         if !restyled_bases.is_empty() && !anim_full {

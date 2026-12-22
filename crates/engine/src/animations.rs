@@ -3849,6 +3849,13 @@ impl AnimationState {
     /// Most elements promoted to layers at once (each costs a layer).
     pub const MAX_PROMOTED: usize = 6;
 
+    /// Whether a CSS animation or transition runs on an element that is no
+    /// longer in the document: it is to be cancelled.
+    pub(crate) fn has_removed_targets(&self, doc: &rabbithole_dom::Document) -> bool {
+        self.animations.iter().map(|a| a.node).chain(self.transitions.iter().map(|t| t.node))
+            .any(|n| !doc.is_connected(key_node(n)))
+    }
+
     pub(crate) fn has_effects(&self, node: NodeId) -> bool {
         self.transitions.iter().any(|t| t.node == node) || self.animations.iter().any(|a| a.node == node) || self.script_nodes.contains(&node)
     }
@@ -4019,6 +4026,16 @@ impl Engine {
                     page.anim.base.entry(node).or_insert(base);
                 }
                 touched.push(node);
+            }
+        }
+        // Removing an element cancels its animations and transitions
+        // (CSS Animations 2 §4.2, CSS Transitions 2 §5).
+        if page.anim.has_removed_targets(&page.doc) {
+            let removed: Vec<NodeId> = page.anim.animations.iter().map(|a| a.node).chain(page.anim.transitions.iter().map(|t| t.node))
+                .filter(|&n| !page.doc.is_connected(key_node(n)))
+                .collect();
+            for node in removed {
+                self.cancel_effects(page, node, true);
             }
         }
         for (node, old, new) in changes {
