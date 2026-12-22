@@ -120,7 +120,7 @@ fn column_width(c: &[Token], ctx: &ApplyCtx) -> Option<Option<f32>> {
 }
 
 /// `column-count` (`auto` = `None`); a positive integer.
-pub(crate) fn column_count(c: &[Token]) -> Option<Option<u32>> {
+pub fn column_count(c: &[Token]) -> Option<Option<u32>> {
     if values::is_ident(c, "auto") {
         return Some(None);
     }
@@ -239,7 +239,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         },
         "column-span" if single => match values::ident(c0).as_deref() {
             Some("all") => style.column_span_all = true,
-            Some("none") => style.column_span_all = false,
+            // (`auto` is Multicol 2's; it spans nothing here.)
+            Some("none") | Some("auto") => style.column_span_all = false,
             _ => {}
         },
         "column-rule-width" if single => {

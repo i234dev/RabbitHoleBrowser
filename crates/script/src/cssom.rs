@@ -1478,6 +1478,44 @@ fn grid_property(name: &str) -> bool {
     rabbithole_style::props::grid_css::is_longhand(name) || rabbithole_style::props::grid_css::longhands(name).is_some()
 }
 
+/// Multi-column and fragmentation properties whose specified value is
+/// validated against the property's own grammar.
+fn fragmentation_property(name: &str) -> bool {
+    matches!(name, "columns" | "column-width" | "column-fill" | "column-span" | "break-before" | "break-after" | "break-inside" | "box-decoration-break")
+}
+
+/// `[<'column-width'> || <'column-count'>] [ / <'column-height'>]?` in its
+/// canonical order, without the `auto`s that add nothing (CSS Multicol 2).
+/// The value has already been validated.
+fn specified_columns(parts: &[&[Token]]) -> String {
+    let text = |c: &[Token]| if matches!(c, [Token::Number(n, _)] if *n == 0.0) { "0px".to_string() } else { tokens_to_css(c) };
+    let slash = parts.iter().position(|c| matches!(c, [Token::Delim('/')]));
+    let (main, height) = parts.split_at(slash.unwrap_or(parts.len()));
+    let (mut width, mut count) = (None, None);
+    for &c in main {
+        if rabbithole_style::values::is_ident(c, "auto") {
+            continue;
+        }
+        // (A nonzero number, or an integer math function, is the count.)
+        if count.is_none() && rabbithole_style::props::multicol::column_count(c).is_some() {
+            count = Some(tokens_to_css(c));
+        } else {
+            width = Some(text(c));
+        }
+    }
+    let mut out: Vec<String> = [width, count].into_iter().flatten().collect();
+    if out.is_empty() {
+        out.push("auto".into());
+    }
+    if let [_, h] = height {
+        if !rabbithole_style::values::is_ident(h, "auto") {
+            out.push("/".into());
+            out.push(text(h));
+        }
+    }
+    out.join(" ")
+}
+
 /// Length properties of columns and gaps that do not take the unitless
 /// length quirk (CSSOM drops unitless and, for gaps, negative values).
 fn multicol_property(name: &str) -> bool {
@@ -1591,7 +1629,7 @@ fn checked_property(name: &str) -> bool {
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
         || transforms::handles(name) || timeline::handles(name) || trigger::is_property(name) || gaps::handles(name) || scroll_edge_property(name)
-        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
+        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name) || fragmentation_property(name)
 }
 
 /// One `contain-intrinsic-*` value at the start of `parts`
@@ -2381,10 +2419,21 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     // (Invalid values, such as unitless lengths, which only some properties
     // accept in quirks mode, are dropped.)
+    if fragmentation_property(name) && !rabbithole_style::specified_math::pending_substitution(tokens) {
+        rabbithole_style::install_supports_validator();
+        if rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) { return None; }
+        let parts = rabbithole_style::values::components(tokens);
+        let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
+        if name == "columns" && !wide {
+            return Some(specified_columns(&parts));
+        }
+    }
     if multicol_property(name) {
         let parts = rabbithole_style::values::components(tokens);
         if let [[Token::Number(n, _)]] = parts.as_slice() {
             if *n != 0.0 { return None; }
+            // (Unitless zero serializes with its unit.)
+            if matches!(name, "column-width" | "column-rule-width") { return Some("0px".into()); }
         }
         let gap = matches!(name, "column-gap" | "row-gap");
         if let [[Token::Dimension(v, _) | Token::Percentage(v)]] = parts.as_slice() {
