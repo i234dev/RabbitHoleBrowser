@@ -3222,6 +3222,31 @@ impl Engine {
         true
     }
 
+    /// Whether `overscroll-behavior` keeps a user scroll that nothing under
+    /// the point could take from moving the page (CSS Overscroll Behavior 1
+    /// §3): on the scroll container there, or on a frame's root.
+    pub fn overscroll_contained(&self, page: &Page, doc: (f32, f32), view: (f32, f32), dx: f32, dy: f32) -> bool {
+        let contains = |node| {
+            page.styles.get(node).is_some_and(|s| {
+                (dx != 0.0 && s.overscroll_x != rabbithole_style::Overscroll::Auto) || (dy != 0.0 && s.overscroll_y != rabbithole_style::Overscroll::Auto)
+            })
+        };
+        if let Some((node, x, y)) = page.frame_at_viewport(view.0, view.1) {
+            if let Some(child) = page.frames.children.iter().find(|c| c.node == node).and_then(|c| c.page.as_ref()) {
+                let root = child.doc.html_element();
+                let at = (x + child.page_scroll.0, y + child.page_scroll.1);
+                if self.overscroll_contained(child, at, (x, y), dx, dy)
+                    || root.and_then(|n| child.styles.get(n)).is_some_and(|s| {
+                        (dx != 0.0 && s.overscroll_x != rabbithole_style::Overscroll::Auto) || (dy != 0.0 && s.overscroll_y != rabbithole_style::Overscroll::Auto)
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+        page.layout.scroll_container_under_axes(&page.doc, doc, view, (dx != 0.0, dy != 0.0)).is_some_and(|info| contains(info.node))
+    }
+
     /// Move a scroll container's contents to `offset` (already clamped).
     fn apply_scroll_offset(&self, page: &mut Page, node: NodeId, offset: (f32, f32)) {
         self.apply_scroll_motion(page, node, offset, None);

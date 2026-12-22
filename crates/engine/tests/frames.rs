@@ -3273,3 +3273,13 @@ fn setting_the_same_frame_src_again_loads_it_again() {
     settle(&engine, &mut page);
     assert_eq!(eval(&engine, &mut page, "window.loads"), "2");
 }
+
+#[test]
+fn overscroll_behavior_on_a_frame_root_keeps_the_scroll_inside() {
+    let mut engine = engine();
+    let page = load(&mut engine, r#"<!doctype html><style>body { margin: 0 } iframe { display: block; border: 0; width: 200px; height: 100px }</style>
+        <iframe srcdoc="<style>:root { overscroll-behavior-y: contain }</style>"></iframe>"#);
+    assert!(engine.overscroll_contained(&page, (50.0, 50.0), (50.0, 50.0), 0.0, -10.0));
+    assert!(!engine.overscroll_contained(&page, (50.0, 50.0), (50.0, 50.0), -10.0, 0.0));
+    assert!(!engine.overscroll_contained(&page, (50.0, 300.0), (50.0, 300.0), 0.0, -10.0));
+}

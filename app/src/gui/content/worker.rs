@@ -1137,7 +1137,7 @@ impl Worker {
                 self.dispatch_to(node, "scroll", EventInit::simple(false, false));
                 self.after_script_activity();
             }
-        } else {
+        } else if !self.page.as_ref().is_some_and(|page| self.engine.overscroll_contained(page, doc, (x, y), dx, dy)) {
             self.send(FromContent::ScrollBy { dx, dy, precise });
         }
     }

@@ -252,6 +252,9 @@ fn user_scroll(engine: &Engine, page: &mut Page, at: (f32, f32), dx: f32, dy: f3
         }
         return;
     }
+    if engine.overscroll_contained(page, doc, at, dx, dy) {
+        return;
+    }
     let max = ((page.content_width() - page.viewport.width).max(0.0), (page.content_height() - page.viewport.height).max(0.0));
     let (sx, sy) = page.page_scroll;
     let to = ((sx + dx).clamp(0.0, max.0), (sy + dy).clamp(0.0, max.1));
