@@ -1773,7 +1773,13 @@ impl<'a> Layouter<'a> {
         // for: that is at the top of its content box, whatever its value.)
         let textarea = b.style.rare.is_some() && self.control_kind(b) == CONTROL_TEXTAREA;
         if textarea && rabbithole_style::props::keyword_props::declared(style, "baseline-source") == Some("first") {
-            let above = self.control_line_ascent(style);
+            let mut above = self.control_line_ascent(style);
+            if style.central_baseline() {
+                // The central baseline is above the alphabetic one.
+                let font = self.font_for(style);
+                let m = self.ctx.fonts.line_metrics(font, style.font_size);
+                above -= (m.ascent - m.descent) / 2.0;
+            }
             // (A scroll container's baseline stays inside its border box.)
             b.baseline = Some((b.content_rect.y + above - b.rect.y).min(b.rect.h));
             return;
