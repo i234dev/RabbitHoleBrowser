@@ -6,6 +6,53 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.80
+
+CSS: view transitions now build and paint their pseudo-element tree
+(`::view-transition`, groups, image pairs, old and new images) with the
+user-agent and author rules, animate the groups, order them by paint order
+and honour `object-fit`, `object-position` and `object-view-box` on the
+images. New properties: `baseline-shift`, `initial-letter` (drop, raised and
+sunken caps, reported in `@supports`), `text-box`, `text-box-trim` and
+`text-box-edge`, and `baseline-source`. `calc-size()` is resolved in
+intrinsic widths, minimum and maximum sizes, flex minimums and ratio heights.
+Grid track sizing follows the specification more closely (growth limits,
+flexible tracks, spanning items, safe alignment, orthogonal items). Anchor
+positioning gains `container-type: anchored`, `@container anchored()`,
+`@position-try` names across shadow trees, and position areas in orthogonal
+writing modes and inside positioned containers. Selectors serialize and
+validate as the specification requires, and `:link-to()` and `:state()` are
+supported. `@keyframes` are ordered by cascade layer across all author
+sheets, pseudo-elements can be animated and transitioned,
+`overflow-clip-margin` applies on scroll containers and animates, and line
+breaking is tailored for inseparable characters and iteration marks. On the
+official CSS tests, measured against the 0.2.79 code on the same machine,
+the named assertions passing rose from 94.83 % to 95.56 % and the CSS visual
+reftests from 82.27 % to 83.44 %
+([record](docs/benchmarks/wpt-css-2026-12-22-v0.2.80.md)).
+
+Android: the allocator purge works on Android 9 and also runs when a tab is
+hidden, which lowers memory use. A link opened in a new tab shows a toast,
+and the system clipboard can be pasted into the URL bar.
+
+Fixes: undo keeps typed text in one step, because the user validity markers
+no longer split the editing history. A fixed-layout table with `calc-size()`
+widths stays fixed while it is measured. A smooth scroll test no longer
+depends on frame timing.
+
+### Known limits
+
+- `css-grid/stretch-grid-item-button-overflow.html` (reftest) fails: 0.2.79
+  passed it by accident, because the empty button and the reference were
+  both wrongly tall. A correct grid minimum contribution now shows that an
+  empty button keeps one line of height.
+- The JS-originated `currentColor` subtest of
+  `css-properties-values-api/at-property-animation.html` fails only because
+  the preceding, already failing, CSS-animation `currentColor` subtest leaks
+  an inline colour; it passes when run alone.
+- The limits listed for 0.2.79 that concern service workers, CSS 2 counters
+  and the Galaxy S8 repaint still apply.
+
 ## 0.2.79
 
 Frames: cross-origin iframes under translucent page layers (dimmers,
