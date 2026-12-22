@@ -317,6 +317,10 @@ pub(crate) struct PaintStats {
     pub nanos: u64,
     /// Fixed layers rastered from their items (not reused or moved).
     pub layer_rasters: u64,
+    /// Of those, fixed layers brought up to date by painting only the damaged rectangles again.
+    pub layer_patches: u64,
+    /// Device pixels the fixed layer rasters covered (a whole layer, or the rectangles of a patch).
+    pub layer_raster_area: u64,
     /// Paints whose frame equalled the one already sent, so none was sent.
     pub skipped: u64,
     /// Paints made while animation steps were throttled (the paint before it saw no change).
@@ -2650,7 +2654,7 @@ impl Worker {
                     && !plan.layers.iter().any(|l| matches!(l.0, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_)))
                     && self.layer_tiles.would_take(&tiled_layer_input(page, &plan.layers, s, (w, self.view.height), (w, h), origin, None));
                 if !tiled {
-                    staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache)?;
+                    staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache, &mut self.paint_stats)?;
                 }
             }
             Ok(plan)
@@ -3194,7 +3198,27 @@ impl Worker {
                 let reuse = reuse.or_else(|| { let moved = sticky_moved(); if moved.is_some() { how = "sticky-moved"; } moved });
                 let layer = match reuse {
                     Some(layer) => layer,
-                    None if motion == LayerMotion::Fixed => { how = "fixed"; self.paint_stats.layer_rasters += 1; Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts)) }
+                    None if motion == LayerMotion::Fixed => {
+                        self.paint_stats.layer_rasters += 1;
+                        // Only what changed since the cached raster of this run, when that gives the same pixels.
+                        let patched = self.layer_cache.get(cache.len())
+                            .filter(|c| c.kind == kind && c.motion == motion && c.key == key)
+                            .and_then(|c| c.layer.fixed_patched(&c.items, items, w, self.view.height, s, &page.fonts));
+                        match patched {
+                            Some((layer, area)) => {
+                                how = "patched";
+                                self.paint_stats.layer_patches += 1;
+                                self.paint_stats.layer_raster_area += area;
+                                if scrollstats::on() { scrollstats::trace(&format!("layer patched area={area} of={}", u64::from(w) * u64::from(self.view.height))); }
+                                Arc::new(layer)
+                            }
+                            None => {
+                                how = "fixed";
+                                self.paint_stats.layer_raster_area += u64::from(w) * u64::from(self.view.height);
+                                Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts))
+                            }
+                        }
+                    }
                     None => match moved() {
                         Some(layer) => { how = "moved"; layer }
                         None => { how = "raster"; Arc::new(PageLayer::scrolling(items, w, h, s, &page.fonts, origin, fixed_origin, motion)) }
@@ -4675,7 +4699,7 @@ fn mobile_layers_fit(layers: &[Arc<PageLayer>]) -> bool {
 /// Budget the fixed runs of potentially large overlays before painting
 /// the base. Keep the runs in reverse order for popping, including cache hits.
 #[cfg(any(test, target_os = "android"))]
-fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fonts: &rabbithole_engine::gfx::FontContext, cache: &[CachedLayer])
+fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fonts: &rabbithole_engine::gfx::FontContext, cache: &[CachedLayer], stats: &mut PaintStats)
     -> Result<Vec<Arc<PageLayer>>, &'static str>
 {
     let vp = view.viewport;
@@ -4689,14 +4713,25 @@ fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fon
     let key = (view.width.max(1), view.height, view.scale, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0));
     let mut budget = super::MobileLayerBudget::new();
     let mut staged = Vec::new();
+    // The fixed runs of the previous paint, in order.
+    let mut previous = cache.iter().filter(|c| c.kind == LayerKind::Fixed);
     for (kind, range) in &plan.layers {
         if *kind == LayerKind::FixedBackdrop { return Err("large-backdrop"); }
         if *kind != LayerKind::Fixed { continue; }
         let items = &list.items[range.clone()];
         let reuse = cache.iter().find(|c| c.motion == LayerMotion::Fixed && c.key == key && DisplayList::same_fixed_items(&c.items, items));
+        let previous = previous.next().filter(|c| c.motion == LayerMotion::Fixed && c.key == key);
         let layer = match reuse {
             Some(c) => c.layer.clone(),
-            None => Arc::new(PageLayer::fixed_bounded(items, key.0, key.1, key.2, fonts, budget.remaining()).ok_or("large-overlay")?),
+            None => match previous.and_then(|c| c.layer.fixed_patched(&c.items, items, key.0, key.1, key.2, fonts)) {
+                Some((layer, area)) => {
+                    if scrollstats::on() { scrollstats::trace(&format!("staged layer patched area={area}")); }
+                    stats.layer_patches += 1;
+                    stats.layer_raster_area += area;
+                    Arc::new(layer)
+                }
+                None => Arc::new(PageLayer::fixed_bounded(items, key.0, key.1, key.2, fonts, budget.remaining()).ok_or("large-overlay")?),
+            },
         };
         budget.charge(&layer).ok_or("large-overlay")?;
         staged.push(layer);
@@ -4799,7 +4834,7 @@ fn large_fixed_tint_keeps_scrollable_layers_with_bounded_composition_work() {
         ..Default::default()
     };
     let plan = list.layer_plan().unwrap();
-    let layers = stage_mobile_layers(&list, &plan, view, &fonts, &[]).unwrap();
+    let layers = stage_mobile_layers(&list, &plan, view, &fonts, &[], &mut PaintStats::default()).unwrap();
     assert_eq!(layers.len(), 1);
     let tint = &layers[0];
     assert!(!tint.is_empty() && tint.approx_bytes() < 1024);
@@ -4829,7 +4864,7 @@ fn large_fixed_bounds_only_spend_the_mobile_budget_on_visible_rows() {
     };
     let sparse = make(32.0);
     let plan = sparse.layer_plan().unwrap();
-    let mut staged = stage_mobile_layers(&sparse, &plan, view, &fonts, &[]).unwrap();
+    let mut staged = stage_mobile_layers(&sparse, &plan, view, &fonts, &[], &mut PaintStats::default()).unwrap();
     assert_eq!(staged.len(), 2);
     let layer = staged.pop().unwrap();
     assert_eq!(layer.approx_bytes(), 1080 * 64 * 4);
@@ -4840,14 +4875,50 @@ fn large_fixed_bounds_only_spend_the_mobile_budget_on_visible_rows() {
         key: (1080, 1920, 2.0, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0)),
         items: sparse.items[4..].to_vec(), layer: last.clone(),
     }];
-    let reused = stage_mobile_layers(&sparse, &plan, view, &fonts, &cached).unwrap();
+    let reused = stage_mobile_layers(&sparse, &plan, view, &fonts, &cached, &mut PaintStats::default()).unwrap();
     assert!(Arc::ptr_eq(&reused[0], &last));
     // Both layers individually fit. Together they would exceed 8 MiB.
     let larger = make(900.0);
-    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
-    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &cached).unwrap_err(), "large-overlay");
+    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &[], &mut PaintStats::default()).unwrap_err(), "large-overlay");
+    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &cached, &mut PaintStats::default()).unwrap_err(), "large-overlay");
     let opaque = make(960.0);
-    assert_eq!(stage_mobile_layers(&opaque, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
+    assert_eq!(stage_mobile_layers(&opaque, &plan, view, &fonts, &[], &mut PaintStats::default()).unwrap_err(), "large-overlay");
+}
+
+#[test]
+fn a_small_change_in_a_staged_fixed_run_is_patched() {
+    let view = ViewSize::new(1080, 1920, 2.0);
+    let fonts = rabbithole_engine::gfx::FontContext::new();
+    let full = Rect::new(0.0, 0.0, 540.0, 960.0);
+    let make = |color| DisplayList {
+        items: vec![
+            DisplayItem::PushFixed,
+            DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 260.0, 300.0), color: Color::WHITE, radius: 0.0 },
+            DisplayItem::Rect { rect: Rect::new(20.0, 40.0, 50.0, 50.0), color, radius: 0.0 },
+            DisplayItem::PopFixed,
+        ],
+        fixed_bounds: vec![full],
+        ..Default::default()
+    };
+    let (old, new) = (make(Color::BLACK), make(Color::rgb(200, 0, 0)));
+    let plan = old.layer_plan().unwrap();
+    let mut stats = PaintStats::default();
+    let first = stage_mobile_layers(&old, &plan, view, &fonts, &[], &mut stats).unwrap().remove(0);
+    let cached = [CachedLayer {
+        kind: LayerKind::Fixed, motion: LayerMotion::Fixed,
+        key: (1080, 1920, 2.0, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0)),
+        items: old.items.clone(), layer: first,
+    }];
+    let patched = stage_mobile_layers(&new, &plan, view, &fonts, &cached, &mut stats).unwrap().remove(0);
+    assert_eq!(stats.layer_patches, 1);
+    assert!(stats.layer_raster_area < 120 * 120);
+    let want = stage_mobile_layers(&new, &plan, view, &fonts, &[], &mut stats).unwrap().remove(0);
+    let show = |layer: &PageLayer| {
+        let mut canvas = Canvas::new(1080, 1920);
+        layer.paint(&mut canvas, Rect::new(0.0, 0.0, 1080.0, 1920.0), (0.0, 0.0));
+        canvas.data
+    };
+    assert_eq!(show(&patched), show(&want));
 }
 
 #[test]

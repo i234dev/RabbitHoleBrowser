@@ -25,6 +25,9 @@ pub(super) struct Shot {
     pub layer_tiles: u64,
     pub layer_paints: u64,
     pub layer_rasters: u64,
+    /// Fixed layers patched, and device pixels fixed layers rastered, since the step before.
+    pub layer_patches: u64,
+    pub layer_raster_area: u64,
 }
 
 fn run(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step]) -> Vec<Shot> {
@@ -50,7 +53,7 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
         // (The viewport of the frame, not the scroll the steps last set: a step that scrolls the page by script
         // leaves `at` behind, and the part of the canvas it then shows depends on the margins.)
         let _ = at;
-        let s = Shot { px: present(frame, frame.scroll, dev), frame: frame.clone(), layer_tiles: now.layer_tiles_rastered - before.layer_tiles_rastered, layer_paints: now.tiled_layer_paints - before.tiled_layer_paints, layer_rasters: now.layer_rasters - before.layer_rasters };
+        let s = Shot { px: present(frame, frame.scroll, dev), frame: frame.clone(), layer_tiles: now.layer_tiles_rastered - before.layer_tiles_rastered, layer_paints: now.tiled_layer_paints - before.tiled_layer_paints, layer_rasters: now.layer_rasters - before.layer_rasters, layer_patches: now.layer_patches - before.layer_patches, layer_raster_area: now.layer_raster_area - before.layer_raster_area };
         before = now;
         s
     };
