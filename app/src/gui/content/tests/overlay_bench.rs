@@ -1,7 +1,7 @@
 //! Timing of scroll steps over a page under a viewport-sized blurred overlay, on the canvas path:
 //! `RH_BENCH_DIR=<dir with index.html and img/> RH_NO_PAGE_LAYERS=1 RH_PAINT_PROF=2 cargo test
 //! overlay_bench -- --ignored --nocapture`.
-use super::tiled_base::{settle, stats};
+use super::tiled_base::stats;
 use super::*;
 
 fn base64(data: &[u8]) -> String {
@@ -36,16 +36,18 @@ fn overlay_bench() {
     h.send(ToContent::SetActive(true));
     load(&h, &html);
     wait_for(&rx, tab, Duration::from_secs(120), is_frame).expect("first frame");
-    settle(&rx, tab, Duration::from_millis(3000), Duration::from_millis(1500));
+    // (The page animates for ever: it is never quiet.)
+    std::thread::sleep(Duration::from_secs(4));
+    while rx.try_recv().is_ok() {}
     let before = stats(tab);
     let mut y = 0.0f32;
     let t0 = Instant::now();
-    for d in (0..40).map(|_| 44.0f32).chain((0..20).map(|_| -44.0)) {
+    // A fling's paints: the finger has moved this far by the time the next one starts.
+    for d in (0..30).map(|_| 200.0f32).chain((0..15).map(|_| -200.0)) {
         y = (y + d).max(0.0);
         h.send(ToContent::Scroll { x: 0.0, y });
-        std::thread::sleep(Duration::from_millis(16));
+        wait_for(&rx, tab, Duration::from_secs(30), |m| matches!(m, FromContent::Frame(f) if f.scroll.1 == y)).expect("frame at the step");
     }
-    settle(&rx, tab, Duration::from_millis(1000), Duration::from_millis(1000));
     let after = stats(tab);
     let (full, partial) = (after.full - before.full, after.partial - before.partial);
     let ms = (after.nanos - before.nanos) as f64 / 1e6;
