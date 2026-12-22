@@ -10,12 +10,13 @@
 //! A frame that only the plain marker rule can serve (nothing above it) costs
 //! one walk over the display list and nothing else.
 //!
-//! A frame inside a local same-origin child page is painted inside that
-//! child's raster image, not in this page's display list. Its matte (see
-//! `nested_*`) is made by rastering the child twice (the frame's placeholder
-//! black, white) and this page twice with the child's image swapped for each,
-//! so it composes both levels at once. One level of nesting only; a local
-//! child under a transform, or deeper than that, keeps the plain marker rule.
+//! A frame inside local same-origin child pages is painted inside their raster
+//! images, not in this page's display list. Its matte (see `nested_*`) is made
+//! by rastering the innermost child twice (the frame's placeholder black,
+//! white), each page around it with its child's image swapped for that, and
+//! this page twice with the outermost child's image swapped, so it composes all
+//! the levels at once (as many as frames may nest). A local child under a
+//! transform keeps the plain marker rule.
 use super::*;
 use rabbithole_layout::{DisplayItem, HitScope};
 use rabbithole_style::multiply_matrix;
@@ -28,10 +29,10 @@ type Matrix = [f32; 6];
 fn wanted(f: &ChildFrame) -> bool { f.remote.is_some() && f.pending.is_none() && !f.stale && f.image.is_some() }
 
 /// A local child (not a popup or script-only document) with a raster that has
-/// remote frames of its own.
+/// remote frames of its own, or of local children like it.
 fn nested_host(f: &ChildFrame) -> bool {
     f.remote.is_none() && !f.popup && !f.script_only && f.image.is_some()
-        && f.page.as_ref().is_some_and(|p| p.frames.children.iter().any(wanted))
+        && f.page.as_ref().is_some_and(|p| p.frames.children.iter().any(|f| wanted(f) || nested_host(f)))
 }
 
 /// What a `remote_frame_mattes` answer depends on: the display list (its
@@ -84,7 +85,10 @@ struct Cand {
 struct Nested {
     /// Index of the local child in `frames.children`.
     child: usize,
-    /// The frame's placeholder in the child's display list.
+    /// From that child down to the page that holds the frame: the index of
+    /// each further local child. Empty for a frame of the child itself.
+    path: Vec<usize>,
+    /// The frame's placeholder in that page's display list.
     marker: Arc<Image>,
     /// The child's own matte of the frame (child device px), when it has one.
     inner: Option<RemoteMatte>,
@@ -701,41 +705,22 @@ impl Page {
     }
 
     /// The local child's raster (like `Engine::render_frame`) with the
-    /// placeholder of its remote frame painted `rgb`. None when the raster
-    /// would not have the size of the one this page paints. `analytic_cache` off
-    /// (the raster reference) never reuses a stand-in raster.
+    /// placeholder of the remote frame inside it painted `rgb`. None when a
+    /// raster would not have the size of the one its owner paints.
+    /// `analytic_cache` off (the raster reference) never reuses a stand-in raster.
     fn raster_local_child(&mut self, n: &Nested, shown: &Arc<Image>, rgb: [u8; 3], scale: f32, analytic_cache: bool) -> Option<Arc<Image>> {
         let c = self.frames.children.get_mut(n.child)?;
-        let size = c.size;
-        let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
-        let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
-        if (pw, ph) != (shown.width, shown.height) { return None; }
-        // The stand-in raster depends on the child alone, not on this page's scroll
-        // or list: keep it while the child, the scale and the placeholder stay.
-        let key = StandInKey { child: n.child, stamp: child_stamp(c), scale: scale.to_bits(), marker: Arc::as_ptr(&n.marker) as usize, rgb };
-        let reuse = analytic_cache;
-        if reuse {
+        // The stand-in raster depends on the child alone (with what is in it), not
+        // on this page's scroll or list: keep it while the child, the scale and the
+        // placeholder stay. Only the outermost child's raster is kept.
+        let key = StandInKey { child: n.child, stamp: tree_stamp(c), scale: scale.to_bits(), marker: Arc::as_ptr(&n.marker) as usize, rgb };
+        if analytic_cache {
             let stands = &mut self.frames.nested_stand_ins;
             // Most recently used last: a hit moves to the back.
             if let Some(at) = stands.iter().position(|(k, _)| *k == key) { let hit = stands.remove(at); let image = Arc::clone(&hit.1); stands.push(hit); return Some(image); }
         }
-        let child = c.page.as_mut()?;
-        let animated = list_animated(&child.display_list.items);
-        let stand_in = solid(&n.marker, rgb);
-        swap(&mut child.display_list.items, &n.marker, &stand_in);
-        let mut canvas = Canvas::new(pw, ph);
-        // As `Engine::render_scaled` starts: white, then an opaque background.
-        canvas.clear(rabbithole_gfx::Color::WHITE);
-        if child.background.a == 255 { canvas.fill_rect(Rect::new(0.0, 0.0, pw as f32, ph as f32), child.background); }
-        let (sx, sy) = child.page_scroll;
-        canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
-        rabbithole_layout::paint(&child.display_list, &mut canvas, &child.fonts, sx, sy);
-        canvas.pop_transform();
-        swap(&mut child.display_list.items, &stand_in, &n.marker);
-        let mut image = (**shown).clone();
-        image.rgba = Arc::new(canvas.to_rgba8());
-        let image = Arc::new(image);
-        if reuse && !animated {
+        let (image, animated) = stand_in_raster(c, shown, &n.path, &n.marker, rgb, scale)?;
+        if analytic_cache && !animated {
             // Older answers for this placeholder are stale.
             self.frames.nested_stand_ins.retain(|(k, _)| !(k.child == key.child && k.marker == key.marker && k.rgb == key.rgb));
             keep_stand_in(&mut self.frames.nested_stand_ins, key, Arc::clone(&image));
@@ -743,12 +728,28 @@ impl Page {
         Some(image)
     }
 
+    /// The remote frames in this page and in its local children that can get a
+    /// matte: id, placeholder and the local children leading to each.
+    fn remote_markers(&self, path: &mut Vec<usize>, out: &mut Vec<(u64, Arc<Image>, Vec<usize>)>) {
+        for (i, f) in self.frames.children.iter().enumerate() {
+            if !self.doc.is_connected(f.node) { continue; }
+            if wanted(f) {
+                out.push((f.id, f.image.clone().unwrap(), path.clone()));
+            } else if nested_host(f) {
+                let Some(page) = f.page.as_ref() else { continue };
+                path.push(i);
+                page.remote_markers(path, out);
+                path.pop();
+            }
+        }
+    }
+
     /// What the nested mattes depend on beyond this page's own list: each
     /// local child's raster, scroll and display list.
     fn nested_stamp(&self) -> u64 {
         let mut h = 0u64;
         for f in self.frames.children.iter().filter(|f| nested_host(f)) {
-            h = (h.rotate_left(7) ^ child_stamp(f)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h = (h.rotate_left(7) ^ tree_stamp(f)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
         h
     }
@@ -768,8 +769,9 @@ impl Page {
             let (cw, ch) = ((size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32, (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32);
             let own_scroll = child.page_scroll;
             let mattes = child.compute_frame_mattes(scale, own_scroll, (cw, ch), true);
-            let frames: Vec<(u64, Arc<Image>)> = child.frames.children.iter().filter(|f| wanted(f) && child.doc.is_connected(f.node)).map(|f| (f.id, f.image.clone().unwrap())).collect();
-            for (id, marker) in frames {
+            let mut frames = Vec::new();
+            child.remote_markers(&mut Vec::new(), &mut frames);
+            for (id, marker, path) in frames {
                 let Some(layer) = layers.iter().find(|l| l.id == id) else { continue };
                 if layer.clip.is_empty() { continue; }
                 // Where the browser puts the frame (surface.rs placement()).
@@ -779,7 +781,7 @@ impl Page {
                 let visible = Rect::new(x + (layer.clip.x - layer.rect.x) * scale, y + (layer.clip.y - layer.rect.y) * scale, layer.clip.w * scale, layer.clip.h * scale).intersect(&view);
                 if visible.is_empty() { continue; }
                 let own = mattes.iter().find(|m| m.id == id).cloned();
-                cands.push(Cand { id, node, image: shown.clone(), clip: visible, origin: (x as i32, y as i32), live: false, nested: Some(Nested { child: bi, marker, inner: own }) });
+                cands.push(Cand { id, node, image: shown.clone(), clip: visible, origin: (x as i32, y as i32), live: false, nested: Some(Nested { child: bi, path, marker, inner: own }) });
             }
         }
     }
@@ -794,6 +796,47 @@ fn child_stamp(f: &ChildFrame) -> u64 {
         h = (h.rotate_left(7) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
     h
+}
+
+/// [`child_stamp`] with those of the local children inside it that lead to
+/// remote frames.
+fn tree_stamp(f: &ChildFrame) -> u64 {
+    let inner = f.page.as_ref().map_or(0, |p| p.nested_stamp());
+    (child_stamp(f).rotate_left(7) ^ inner).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// The raster of the local child `c` (whose owner paints `shown`) with the
+/// placeholder `marker`, found through the local children at `path`, painted
+/// `rgb`; and whether any raster on the way may change behind its list.
+fn stand_in_raster(c: &mut ChildFrame, shown: &Arc<Image>, path: &[usize], marker: &Arc<Image>, rgb: [u8; 3], scale: f32) -> Option<(Arc<Image>, bool)> {
+    let pw = (c.size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
+    let ph = (c.size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
+    if (pw, ph) != (shown.width, shown.height) { return None; }
+    let child = c.page.as_mut()?;
+    // What this page paints differently, and as what.
+    let (target, stand_in, inner_animated) = match path.split_first() {
+        None => (Arc::clone(marker), solid(marker, rgb), false),
+        Some((&next, rest)) => {
+            let inner = child.frames.children.get_mut(next)?;
+            let target = inner.image.clone()?;
+            let (image, animated) = stand_in_raster(inner, &target, rest, marker, rgb, scale)?;
+            (target, image, animated)
+        }
+    };
+    let animated = inner_animated || list_animated(&child.display_list.items);
+    swap(&mut child.display_list.items, &target, &stand_in);
+    let mut canvas = Canvas::new(pw, ph);
+    // As `Engine::render_scaled` starts: white, then an opaque background.
+    canvas.clear(rabbithole_gfx::Color::WHITE);
+    if child.background.a == 255 { canvas.fill_rect(Rect::new(0.0, 0.0, pw as f32, ph as f32), child.background); }
+    let (sx, sy) = child.page_scroll;
+    canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+    rabbithole_layout::paint(&child.display_list, &mut canvas, &child.fonts, sx, sy);
+    canvas.pop_transform();
+    swap(&mut child.display_list.items, &stand_in, &target);
+    let mut image = (**shown).clone();
+    image.rgba = Arc::new(canvas.to_rgba8());
+    Some((Arc::new(image), animated))
 }
 
 /// Whether the list draws a picture that can change behind an unchanged list.

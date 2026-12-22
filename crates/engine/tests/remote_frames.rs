@@ -1930,3 +1930,119 @@ fn remote_documents_use_only_the_features_the_browser_granted() {
     page.permissions_policy = Some("camera=()".into());
     check(&child, &mut page, &format!("{may}==='autoplay,fullscreen,sync-xhr'"));
 }
+
+// ---- Deeper: a remote frame several local same-origin documents down ----
+
+/// An iframe element showing `doc` with the given CSS.
+fn local_frame(css: &str, doc: &str) -> String {
+    format!(r#"<iframe style="{css}" srcdoc="{}"></iframe>"#, doc.replace('&', "&amp;").replace('"', "&quot;"))
+}
+
+const BARE: &str = "<style>*{margin:0;border:0}iframe{display:block;width:200px;height:100px}</style>";
+const REMOTE: &str = "<iframe src='https://child.test/a'></iframe>";
+
+/// The owner embeds `levels` nested same-origin documents. `around` gives, per
+/// level from the outermost, what precedes and follows the next frame inside
+/// it; the innermost level holds the remote frame.
+fn deep_body(around: &[(&str, &str)], owner_extra: &str) -> String {
+    let mut inner = REMOTE.to_owned();
+    for (level, (before, after)) in around.iter().enumerate().rev() {
+        let size = (300 - 20 * level as i32, 160 - 10 * level as i32);
+        inner = local_frame(&format!("width:{}px;height:{}px", size.0, size.1), &format!("{BARE}{before}{inner}{after}"));
+    }
+    format!("{inner}{owner_extra}")
+}
+
+fn deep_page(dpr: f32, around: &[(&str, &str)], owner_extra: &str) -> (Engine, Page) {
+    let (mut owner, _) = isolated(OWNER);
+    owner.set_device_pixel_ratio(dpr);
+    let mut page = owner.load_html(&format!("<style>{MATTE_CSS}</style>{}", deep_body(around, owner_extra)), url(OWNER), VIEW);
+    wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
+    settle(&owner, &mut page);
+    (owner, page)
+}
+
+fn inner_dim() -> String { "<div style='position:absolute;left:0;top:0;width:300px;height:160px;background:rgba(0,0,0,.2);pointer-events:none'></div>".into() }
+
+#[test]
+fn an_owner_dimmer_composes_a_remote_frame_at_every_depth_of_local_children() {
+    for levels in [2, 3] {
+        let around = vec![("", ""); levels];
+        let (_owner, mut page) = deep_page(1.0, &around, DIM);
+        let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+        assert_eq!(found.len(), 1, "{levels} levels: {:?}", page.remote_frame_layers());
+        let (k, t) = matte_at(&found[0], 100, 50);
+        assert!(k.iter().all(|&v| v <= 1) && t.iter().all(|&v| near(v, 204, 2)), "{levels}: {k:?} {t:?}");
+        assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+    }
+}
+
+#[test]
+fn dimmers_at_every_depth_multiply_and_line_up_at_device_scales() {
+    let dim = inner_dim();
+    let around = [("", dim.as_str()), ("<div style='height:11px'></div>", dim.as_str()), ("<p style='margin:0 0 0 13px;height:7px'></p>", "")];
+    for dpr in [1.0f32, 1.5, 2.0, 2.625] {
+        let (_owner, mut page) = deep_page(dpr, &around, DIM);
+        let (w, h) = ((420. * dpr) as u32, (260. * dpr) as u32);
+        let found = mattes(&mut page, dpr, (0., 0.), w, h);
+        assert_eq!(found.len(), 1, "dpr {dpr}");
+        let (k, t) = matte_at(&found[0], (50. * dpr) as i32, (40. * dpr) as i32);
+        // .8 three times.
+        assert!(k.iter().all(|&v| v <= 3) && t.iter().all(|&v| near(v, 131, 4)), "dpr {dpr}: {k:?} {t:?}");
+        assert_matte_matches_paint(&page, &found[0], dpr, (0., 0.), w, h);
+        assert_eq!(found, page.remote_frame_mattes_raster(dpr, (0., 0.), (w, h)), "dpr {dpr}");
+    }
+}
+
+#[test]
+fn a_dimmer_in_the_middle_level_alone_composes_the_frame_below_it() {
+    let dim = inner_dim();
+    let (_owner, mut page) = deep_page(1.0, &[("", ""), ("", dim.as_str()), ("", "")], "");
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1, "{:?}", page.remote_frame_layers());
+    let (k, t) = matte_at(&found[0], 100, 50);
+    assert!(k.iter().all(|&v| v <= 1) && t.iter().all(|&v| near(v, 204, 2)), "{k:?} {t:?}");
+    assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn clickable_layers_at_every_depth_occlude_the_frame() {
+    let at = |x: i32| format!("<div style='position:absolute;left:{x}px;top:10px;width:20px;height:30px'></div>");
+    let (one, two, three) = (at(10), at(50), at(90));
+    let owner_extra = at(130);
+    let (_owner, mut page) = deep_page(1.0, &[("", one.as_str()), ("", two.as_str()), ("", three.as_str())], &owner_extra);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1, "{:?}", page.remote_frame_layers());
+    let mut occluders = found[0].occluders.clone();
+    occluders.sort_unstable();
+    assert_eq!(occluders, [10, 50, 90, 130].map(|x| (x, 10, 20, 30)));
+}
+
+#[test]
+fn a_scroll_two_documents_down_moves_the_matte_with_the_frame() {
+    let around = [("", ""), ("<div style='height:40px'></div>", "<div style='height:900px'></div>")];
+    let (owner, mut page) = deep_page(1.0, &around, DIM);
+    let before = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(before.len(), 1);
+    assert_eq!(page.remote_frame_layers()[0].rect.y, 40.0);
+    check(&owner, &mut page, "frames[0].frames[0].scrollTo(0,15); true");
+    settle(&owner, &mut page);
+    assert_eq!(page.remote_frame_layers()[0].rect.y, 25.0);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+    assert_eq!(found, page.remote_frame_mattes_raster(1., (0., 0.), (420, 260)));
+}
+
+#[test]
+fn a_deep_frame_nothing_alters_needs_no_matte_and_a_page_without_one_rasters_nothing() {
+    let (_owner, mut page) = deep_page(1.0, &[("", ""), ("", "")], "");
+    assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty());
+    // Local children several deep without any remote frame.
+    let (mut owner, _) = isolated(OWNER);
+    let body = format!("{}{DIM}", local_frame("width:300px;height:160px", &local_frame("width:200px;height:100px", "text")));
+    let mut page = owner.load_html(&body, url(OWNER), VIEW);
+    settle(&owner, &mut page);
+    assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty());
+    assert_eq!((page.matte_rasters(), page.nested_stand_in_stats()), (0, (0, 0)));
+}
