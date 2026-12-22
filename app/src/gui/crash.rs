@@ -1077,6 +1077,37 @@ pub fn format_exit_report(kind: &str, r: &ExitRecord, marker: Option<&Marker>, a
     s
 }
 
+/// Android records a process exit asynchronously (an ANR or a kill can land
+/// seconds after the user has started the app again), so an `unexpected`
+/// report is completed later: the block for the record of the process `pid`
+/// once it shows up, with its ANR trace if it has one.
+pub fn late_exit_text(records: &[ExitRecord], pid: i32) -> Option<String> {
+    let r = records.iter().find(|r| r.pid == pid)?;
+    let mut s = String::from("\n--- exit record of that process (recorded after this report) ---\n");
+    s.push_str(&format_exit_record(r));
+    if let Some(t) = &r.trace {
+        s.push_str("\n--- ANR trace (first 64 KiB) ---\n");
+        s.push_str(t);
+        s.push('\n');
+    }
+    Some(s)
+}
+
+/// The last `max_lines` lines of the previous process's own log (what the
+/// app may read of logcat: its own uid), as a report section.
+pub fn previous_log_text(log: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("--------- beginning of")).collect();
+    let mut s = String::from("\n--- log of that process (last lines) ---\n");
+    if lines.is_empty() {
+        s.push_str("(none)\n");
+    }
+    for l in &lines[lines.len().saturating_sub(max_lines)..] {
+        s.push_str(&redact_urls(l));
+        s.push('\n');
+    }
+    s
+}
+
 /// The report for a session that died while in use with no exit record.
 pub fn format_unexpected_report(m: &Marker, now: u64, all_records: &str, state: &str) -> String {
     let mut s = report_head("unexpected", now);
@@ -1684,6 +1715,30 @@ mod tests {
         assert!(names[0].ends_with("-unexpected.txt"));
         let t = dir.read(&names[0]).unwrap();
         assert!(t.contains("kind: unexpected") && t.contains("none recorded") && t.contains("session start:") && t.contains("(none)"));
+    }
+
+    #[test]
+    fn a_late_exit_record_completes_an_unexpected_report() {
+        let dir = CrashDir::new(temp("late-exit"));
+        let m = Marker { pid: 31426, start: 1_700_000_000 };
+        let names = run_startup(&dir, Some(m), &[], "", false);
+        assert!(names[0].ends_with("-unexpected.txt"));
+        // Nothing yet for that process: the report stays as it is.
+        assert!(late_exit_text(&[rec(99, 13, 400)], 31426).is_none());
+        let mut r = rec(31426, 6, 100);
+        r.trace = Some("\"main\" prio=5 tid=1 Blocked".into());
+        let text = late_exit_text(&[rec(99, 13, 400), r], 31426).expect("record of that pid");
+        assert!(dir.append(&names[0], &text));
+        let t = dir.read(&names[0]).unwrap();
+        assert!(t.contains("recorded after this report") && t.contains("pid: 31426") && t.contains("reason: ANR (6)") && t.contains("tid=1 Blocked"), "{t}");
+    }
+
+    #[test]
+    fn the_previous_process_log_keeps_the_last_lines_without_urls() {
+        let log = "--------- beginning of main\n1 a\n2 b https://example.test/secret?q=1\n\n3 FATAL EXCEPTION: main\n";
+        let t = previous_log_text(log, 2);
+        assert!(t.contains("3 FATAL EXCEPTION: main") && t.contains("2 b") && !t.contains("1 a") && !t.contains("beginning of") && !t.contains("secret"), "{t}");
+        assert!(previous_log_text("", 5).contains("(none)"));
     }
 
     #[test]
