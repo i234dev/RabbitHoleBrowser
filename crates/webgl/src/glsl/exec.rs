@@ -402,12 +402,17 @@ fn texture(t: Tex, b: Builtin, args: &[(Addr, Type)], mem: &[u32], tex: &dyn Tex
         }
         _ => {}
     }
-    let c: Vec<f32> = cells(1).iter().map(|x| f(*x)).collect();
+    // Texture coordinates are at most four cells (projective cube/array lookups).
+    let mut c = [0f32; 4];
+    let n = cells(1).len().min(4);
+    for (d, x) in c.iter_mut().zip(cells(1)) {
+        *d = f(*x);
+    }
     let dims = if dim == SamplerDim::D2 { 2 } else { 3 };
     let mut coord = [0f32; 3];
     let mut compare = None;
     if t.proj {
-        let q = *c.last().unwrap();
+        let q = c[n - 1];
         for i in 0..dims {
             coord[i] = c[i] / q;
         }

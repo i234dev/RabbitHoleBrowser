@@ -433,6 +433,7 @@ impl Context {
                     wide: std::array::from_fn(|i| wide.get_mut(i).and_then(|w| w.as_mut()).map(|(fmt, parts)| (*fmt, take(parts, b)))),
                     extra: std::array::from_fn(|i| extra.get_mut(i).and_then(|w| w.as_mut()).map(|parts| take(parts, b))),
                     samples: 0,
+                    derivs: Derivs::default(),
                 });
             }
             let ctx: &Context = self;
@@ -486,7 +487,9 @@ impl Context {
     /// row above the band is shaded first without output, so derivatives at
     /// the band's first row have their neighbours.
     fn rasterize_band(&self, t: &Triangle, e: &Executable, fmem: &mut [u32], band: &mut Band, warm: bool) {
-        let derivs = std::cell::RefCell::new(Derivs::default());
+        let mut scratch = std::mem::take(&mut band.derivs);
+        scratch.clear();
+        let derivs = std::cell::RefCell::new(scratch);
         let v = &t.vertices;
         // Polygon offset: factor × max depth slope + units × the smallest resolvable step.
         let offset = if self.polygon_offset {
@@ -613,6 +616,7 @@ impl Context {
                 }
             }
         }
+        band.derivs = derivs.into_inner();
     }
     /// Blends normalized fragment output `cells` into four RGBA8 bytes under the color mask.
     fn blend_bytes(&self, cells: [u32; 4], dst: &mut [u8], opaque: bool) {
@@ -650,6 +654,9 @@ struct Band<'a> {
     wide: [Option<(format::Format, &'a mut [[u32; 4]])>; framebuffer::MAX_COLOR_ATTACHMENTS],
     extra: [Option<&'a mut [u8]>; 3],
     samples: u64,
+    /// Derivative history; kept across the triangles of the band so its tables keep their
+    /// capacity (they are cleared for every triangle).
+    derivs: Derivs,
 }
 impl Band<'_> {
     fn stencil_apply(&mut self, ctx: &Context, at: usize, front: bool, depth: Option<bool>) -> bool {
@@ -1024,6 +1031,14 @@ pub(super) struct Derivs {
     est: SiteMap<u32, ([f32; 4], [f32; 4])>,
 }
 
+impl Derivs {
+    fn clear(&mut self) {
+        self.last.clear();
+        self.rows.clear();
+        self.est.clear();
+    }
+}
+
 /// Texture access for shader execution.
 pub(super) struct TexAccess<'a>(pub(super) &'a Context, pub(super) Option<&'a std::cell::RefCell<Derivs>>);
 impl glsl::Textures for TexAccess<'_> {
@@ -1132,5 +1147,62 @@ mod pool_tests {
         }
         serial.extend(d.read_pixels(0, 0, 512, 512).unwrap());
         assert!(parallel == serial, "parallel and serial passes differ");
+    }
+}
+
+#[cfg(test)]
+mod derivative_tables_tests {
+    use super::*;
+    use crate::gl::*;
+
+    /// A grid of `n` x `n` quads over the viewport, shaded with implicit-derivative texture reads.
+    fn grid_context(n: usize) -> Context {
+        let mut c = Context::new_webgl2(64, 64).unwrap();
+        let p = c.create_program();
+        for (kind, src) in [
+            (VERTEX_SHADER, "#version 300 es\nlayout(location=0) in vec2 a;out vec2 uv;void main(){uv=a*0.5+0.5;gl_Position=vec4(a,0.0,1.0);}"),
+            (FRAGMENT_SHADER, "#version 300 es\nprecision mediump float;uniform sampler2D t;in vec2 uv;out vec4 o;void main(){o=texture(t,uv)+vec4(fwidth(uv.x));}"),
+        ] {
+            let s = c.create_shader(kind).unwrap();
+            c.shader_source(s, src).unwrap();
+            c.compile_shader(s).unwrap();
+            c.attach_shader(p, s).unwrap();
+        }
+        c.link_program(p).unwrap();
+        c.use_program(p).unwrap();
+        let t = c.create_texture();
+        c.bind_texture(TEXTURE_2D, t).unwrap();
+        c.tex_image_2d(TEXTURE_2D, 0, RGBA, 4, 4, 0, RGBA, UNSIGNED_BYTE, Some(&[120u8; 64])).unwrap();
+        c.generate_mipmap(TEXTURE_2D).unwrap();
+        let mut v = Vec::new();
+        for j in 0..n {
+            for i in 0..n {
+                let (x0, y0) = (-1.0 + 2.0 * i as f32 / n as f32, -1.0 + 2.0 * j as f32 / n as f32);
+                let (x1, y1) = (x0 + 2.0 / n as f32, y0 + 2.0 / n as f32);
+                v.extend([x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1]);
+            }
+        }
+        let b = c.create_buffer();
+        c.bind_buffer(ARRAY_BUFFER, b).unwrap();
+        c.buffer_data(ARRAY_BUFFER, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        c.vertex_attrib_pointer(0, 2, FLOAT, false, 0, 0).unwrap();
+        c.enable_vertex_attrib_array(0, true).unwrap();
+        c
+    }
+
+    fn allocations_of_a_draw(n: usize) -> usize {
+        let mut c = grid_context(n);
+        c.draw_arrays(TRIANGLES, 0, (n * n * 6) as u32).unwrap();
+        let before = crate::alloc_count::count();
+        c.draw_arrays(TRIANGLES, 0, (n * n * 6) as u32).unwrap();
+        crate::alloc_count::count() - before
+    }
+
+    #[test]
+    fn shading_fragments_does_not_allocate_per_fragment() {
+        // 8 triangles cover 64 x 64 = 4096 fragments; the heap work of a draw is per triangle
+        // and per band, not per fragment (it was about one allocation per texture lookup).
+        let n = allocations_of_a_draw(2);
+        assert!(n < 1000, "a draw of 4096 fragments made {n} heap allocations");
     }
 }
