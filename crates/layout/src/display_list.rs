@@ -2415,6 +2415,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             .then_some(self.collapsed_cell_borders.len());
         if phase == Phase::Content {
             if let Some(m) = b.marker.as_ref().filter(|_| b.style.visibility != Visibility::Hidden) {
+                // An outside marker is hit as its list item (CSS Pseudo 4:
+                // events on a pseudo-element target its element). Its box is
+                // as tall as a line, centred on the middle of the text.
+                if b.style.pointer_events != PointerEvents::None {
+                    let height = if m.height > 0.0 { m.height } else { b.style.line_height.unwrap_or(m.size * 1.15) };
+                    let top = if m.height > 0.0 { m.baseline - m.height } else { m.baseline - m.size * 0.3 - height / 2.0 };
+                    self.record_hit(Rect::new(m.x, top, m.width, height), b.node);
+                }
                 if let Some(image) = b.style.list_style_image.as_deref().filter(|_| b.marker_image.is_some()) {
                     let rect = Rect::new(m.x, m.baseline - m.height, m.width, m.height);
                     background::paint_marker(self.list, rect, &b.style, image, self.ctx.background_images);
