@@ -283,7 +283,23 @@ fn compute_transforms(value: &[Token], ctx: &LengthContext) -> Option<Vec<Token>
         }
         let name = f.to_ascii_lowercase();
         if !(name.starts_with("translate") || name == "perspective") {
-            out.extend_from_slice(part);
+            // Math functions among the other arguments compute to a number
+            // or an angle.
+            out.push(Token::Function(f.clone()));
+            for (i, arg) in split_on(args, &Token::Comma).into_iter().enumerate() {
+                if i != 0 {
+                    out.extend([Token::Comma, Token::Whitespace]);
+                }
+                let arg = trim(arg);
+                let math = matches!(arg.first(), Some(Token::Function(_)));
+                let number = math.then(|| values::number_f64(arg)).flatten().map(Token::computed_number);
+                let angle = || math.then(|| crate::props::angle(arg)).flatten().map(|a| Token::Dimension(a.to_degrees(), "deg".into()));
+                match number.or_else(angle) {
+                    Some(token) => out.push(token),
+                    None => out.extend_from_slice(arg),
+                }
+            }
+            out.push(Token::CloseParen);
             continue;
         }
         out.push(Token::Function(f.clone()));

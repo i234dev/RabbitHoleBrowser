@@ -1364,7 +1364,7 @@ pub(crate) struct VarsMemo {
 /// previous restyle the previous map is returned as is, so neither a copy
 /// of the map nor a deep comparison with the old one is needed.
 fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> Rc<Vars> {
-    custom_properties_registered(local, parent_vars, memo, functions, pseudo).0
+    custom_properties_registered(local, parent_vars, memo, functions, pseudo, None).0
 }
 
 /// The custom properties of an element with the registered ones
@@ -1372,7 +1372,7 @@ fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mu
 /// defaulted to their initial values. Also returns the registered
 /// properties the element declares, whose values still need computing
 /// against its own units ([`compute_registered`]).
-fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> (Rc<Vars>, Vec<String>) {
+fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool, urls: Option<&StyleOptions>) -> (Rc<Vars>, Vec<String>) {
     let vars = custom_properties_unregistered(local, parent_vars, memo, functions, pseudo);
     let registry = crate::registered::active();
     // CSS-wide keywords of unregistered custom properties: `initial` is the
@@ -1409,6 +1409,37 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
     if registry.is_empty() {
         return (vars, Vec::new());
     }
+    // A relative URL in a typed registered property resolves against the
+    // sheet that declares it (CSS Properties and Values 1 §2.4.1), so the
+    // declared values are made absolute before any var() reads them.
+    let absolute = |name: &str, value: &[Token]| -> Option<Vec<Token>> {
+        let opts = urls.filter(|_| registry.get(name).is_some_and(|r| !r.syntax.is_universal()))?;
+        let base = local.iter().rev().find(|m| m.decl.name == name)?.base.unwrap_or(opts.document_base);
+        absolute_urls(value, &|raw| (opts.resolve_url)(base, raw))
+    };
+    let mut resolved: Option<Vars> = None;
+    for m in local.iter().filter(|m| m.decl.name.starts_with("--")) {
+        let name = m.decl.name.as_str();
+        let Some(value) = vars.get(name).and_then(|v| absolute(name, v)) else { continue };
+        resolved.get_or_insert_with(|| Vars::child_of(&vars)).insert_with_origin(name, Rc::from(value), vars.from_attr(name));
+    }
+    let vars = resolved.map_or(vars, Rc::new);
+    // A var() cycle through a registered property makes every member invalid
+    // at computed-value time, fallbacks included (CSS Variables 2 §2.3): the
+    // registered ones take their initial value, which others then read.
+    let cyclic: Vec<&str> = local.iter().map(|m| m.decl.name.as_str())
+        .filter(|name| name.starts_with("--") && registered_cycle(name, &vars, &registry))
+        .collect();
+    let vars = if cyclic.is_empty() { vars } else {
+        let mut broken = Vars::child_of(&vars);
+        for name in cyclic {
+            match registry.get(name).and_then(|r| r.initial.clone()) {
+                Some(initial) => broken.insert(name, initial),
+                None => broken.remove(name),
+            }
+        }
+        Rc::new(broken)
+    };
     let mut layer: Option<Vars> = None;
     let mut pending = Vec::new();
     for (name, reg) in registry.iter() {
@@ -1441,6 +1472,7 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
                         Some(v) if crate::registered::matches(&reg.syntax, &v)
                             && (reg.syntax.is_universal() || !from_attr || !attr_origin::has_url(&v)) => {
                             pending.push(name.clone());
+                            let v = absolute(name, &v).unwrap_or(v);
                             Some(Rc::from(rabbithole_css::function::trim(&v)))
                         }
                         // Invalid at computed-value time: unset.
@@ -1473,6 +1505,59 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
         }
     }
     (layer.map_or(vars, Rc::new), pending)
+}
+
+/// Whether `name` refers back to itself through `var()` references (those in
+/// fallbacks included) and the chain holds a registered property.
+fn registered_cycle(name: &str, vars: &Vars, registry: &crate::registered::Registry) -> bool {
+    fn references<'a>(value: &'a [Token]) -> impl Iterator<Item = &'a str> + 'a {
+        value.iter().enumerate().filter_map(move |(i, t)| match t {
+            Token::Function(f) if f.eq_ignore_ascii_case("var") => value[i + 1..].iter().find_map(|t| match t {
+                Token::Whitespace => None,
+                Token::Ident(name) => Some(Some(&**name)),
+                _ => Some(None),
+            }).flatten(),
+            _ => None,
+        })
+    }
+    // Depth first, each path carrying whether it met a registration.
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<(&str, bool)> = vec![(name, registry.contains_key(name))];
+    while let Some((at, registered)) = stack.pop() {
+        for next in vars.get(at).into_iter().flat_map(references) {
+            if next == name && registered {
+                return true;
+            }
+            let registered = registered || registry.contains_key(next);
+            if next != name && seen.insert((next, registered)) {
+                stack.push((next, registered));
+            }
+        }
+    }
+    false
+}
+
+/// `tokens` with the targets of `url()` resolved, or `None` when nothing
+/// changes.
+fn absolute_urls(tokens: &[Token], resolve: &dyn Fn(&str) -> Option<String>) -> Option<Vec<Token>> {
+    let mut out: Option<Vec<Token>> = None;
+    let mut in_url = false;
+    for (i, token) in tokens.iter().enumerate() {
+        let new = match token {
+            Token::Url(raw) => resolve(raw).filter(|url| url != raw).map(Token::Url),
+            Token::String(raw) if in_url => resolve(raw).filter(|url| url != raw).map(Token::String),
+            _ => None,
+        };
+        match token {
+            Token::Function(f) => in_url = f.eq_ignore_ascii_case("url"),
+            Token::Whitespace => {}
+            _ => in_url = false,
+        }
+        if let Some(new) = new {
+            out.get_or_insert_with(|| tokens.to_vec())[i] = new;
+        }
+    }
+    out
 }
 
 /// Compute the registered properties an element declares (`pending`)
@@ -1748,7 +1833,7 @@ fn cascade_matched(
     }
 
     // Custom properties.
-    let (vars, mut pending) = custom_properties_registered(&local, parent_vars, memo, functions, false);
+    let (vars, mut pending) = custom_properties_registered(&local, parent_vars, memo, functions, false, Some(opts));
     let mut replacements = Vec::new();
     let vars = font_cycles::resolve(doc, node, is_root, &mut local, &mut pending, vars, parent_vars, &mut replacements);
 
