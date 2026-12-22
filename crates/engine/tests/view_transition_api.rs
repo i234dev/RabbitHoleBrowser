@@ -486,3 +486,31 @@ fn an_inline_element_is_captured_from_its_lines() {
     assert_eq!(px(10, 120), 0x008000, "the inline box's snapshot, moved by its group");
     assert_eq!(px(10, 20), 0xffc0cb);
 }
+
+#[test]
+fn the_root_image_holds_the_opaque_canvas_and_old_images_take_their_transform() {
+    let px = painted("<!doctype html><style>
+        body { margin: 0 }
+        #a { width: 50px; height: 50px; background: rgb(0, 128, 0) }
+        html::view-transition { background: rgb(255, 0, 0) }
+        html::view-transition-group(root) { animation-duration: 300s }
+        html::view-transition-new(root) { animation: unset; opacity: 0 }
+        html::view-transition-old(root) { animation: unset; opacity: 1; transform: translateY(100px) }
+    </style><div id=a></div>", "");
+    assert_eq!(px(25, 125), 0x008000, "the old image moved by its transform");
+    assert_eq!(px(200, 150), 0xffffff, "the canvas is part of the image");
+}
+
+#[test]
+fn reserved_transition_types_never_match() {
+    let (e, mut page) = load("<!doctype html><style>
+        html:active-view-transition-type(foo) { --a: yes }
+        html:active-view-transition-type(none, -ua-x) { --b: yes }
+    </style>");
+    let r = run(&e, &mut page, r#"
+        document.startViewTransition({ types: ['foo', 'none', '-ua-x'] });
+        const cs = getComputedStyle(document.documentElement);
+        window.result = cs.getPropertyValue('--a') + '/' + cs.getPropertyValue('--b');
+    "#);
+    assert_eq!(r, "yes/");
+}

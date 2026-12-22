@@ -2678,7 +2678,11 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::ActiveViewTransition => doc.view_transition_types().is_some() && doc.html_element() == Some(node),
             Pseudo::ActiveViewTransitionType(types) => {
                 doc.html_element() == Some(node)
-                    && doc.view_transition_types().is_some_and(|active| types.iter().any(|t| active.contains(t)))
+                    // (`none` and `-ua-` types are reserved: they never
+                    // match, CSS View Transitions 2 §types.)
+                    && doc.view_transition_types().is_some_and(|active| types.iter()
+                        .filter(|t| !t.eq_ignore_ascii_case("none") && !t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("-ua-")))
+                        .any(|t| active.contains(t)))
             }
             Pseudo::Scope => match state.scope {
                 Some(scope) => node == scope,

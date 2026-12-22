@@ -911,6 +911,11 @@ pub fn capture_snapshot(tree: &LayoutTree, ctx: &LayoutContext, highlights: Opti
             items.push(DisplayItem::PopTransform);
         }
     }
+    if root && vt.opaque_canvas {
+        // The root's image includes the canvas under the page (CSS View
+        // Transitions 1 §capture the image): it is opaque.
+        items.insert(0, DisplayItem::Rect { rect, color: Color::WHITE, radius: 0.0 });
+    }
     let backdrop = items.iter().any(|i| matches!(i, DisplayItem::BackdropFilter { .. }));
     Some(crate::view_transition::VtSnapshot { rect, items, backdrop })
 }

@@ -3082,7 +3082,7 @@ impl Engine {
     /// `hidden` elements, `root` being the root element.
     pub(crate) fn vt_snapshots(&self, page: &mut Page, root: NodeId, hidden: &HashSet<NodeId>, hidden_backdrops: &HashSet<NodeId>, nodes: &[(NodeId, bool)]) -> Vec<Option<rabbithole_layout::view_transition::VtSnapshot>> {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, url, frame_origin, referrer_policy, svg_filters, base_url: page_base, .. } = page;
+        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, url, frame_origin, referrer_policy, svg_filters, base_url: page_base, frame_depth, .. } = page;
         let ctx = LayoutContext {
             doc,
             styles,
@@ -3098,7 +3098,7 @@ impl Engine {
             loader: &self.loader, page_url: url, inherited_origin: frame_origin.as_deref(),
             document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters,
         };
-        let vt = rabbithole_layout::view_transition::VtPaint { root_style: layout.root.style.clone(), root_node: root, groups: Vec::new(), hidden: hidden.clone(), hidden_backdrops: hidden_backdrops.clone() };
+        let vt = rabbithole_layout::view_transition::VtPaint { root_style: layout.root.style.clone(), root_node: root, groups: Vec::new(), hidden: hidden.clone(), hidden_backdrops: hidden_backdrops.clone(), opaque_canvas: *frame_depth == 0 };
         nodes.iter().map(|&(n, backdrop)| if backdrop {
             rabbithole_layout::capture_view_transition_backdrop(layout, &ctx, Some(&filters), n)
         } else {

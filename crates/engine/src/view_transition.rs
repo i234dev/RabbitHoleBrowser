@@ -290,7 +290,7 @@ impl Running {
                 new_opacity: fade(&s.new, "-ua-view-transition-fade-in", true),
             });
         }
-        VtPaint { root_style: self.styles.root.clone(), root_node: self.root, groups, hidden: self.hidden.clone(), hidden_backdrops: self.hidden_backdrops.clone() }
+        VtPaint { root_style: self.styles.root.clone(), root_node: self.root, groups, hidden: self.hidden.clone(), hidden_backdrops: self.hidden_backdrops.clone(), opaque_canvas: page.frame_depth == 0 }
     }
 
     /// Whether any animation of the pseudo-element tree is still running.

@@ -61,6 +61,9 @@ pub struct VtPaint {
     /// The elements whose `::backdrop` is captured: painted through its
     /// group only.
     pub hidden_backdrops: HashSet<NodeId>,
+    /// The page has an opaque canvas of its own (a top-level page; a
+    /// frame's canvas lets its parent show through).
+    pub opaque_canvas: bool,
 }
 
 /// What a display list build paints.
@@ -132,6 +135,28 @@ fn padding_box(s: &ComputedStyle, b: Rect) -> Rect {
 /// pseudo-element tree at its border box (as an element's box paints).
 pub(crate) type BoxPainter<'a> = dyn FnMut(&Rc<ComputedStyle>, Rect) -> Vec<DisplayItem> + 'a;
 
+/// The `transform` of `s` on its border box `b`, about its transform origin
+/// (the box's center by default).
+fn own_transform(s: &ComputedStyle, b: Rect) -> Matrix {
+    let ops = s.transform_ops();
+    if ops.is_empty() {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    let m = rabbithole_style::transform_matrix(&ops, b.w, b.h, s.font_size);
+    let (ox, oy) = (b.x + s.transform_origin.0.resolve_or_zero(b.w), b.y + s.transform_origin.1.resolve_or_zero(b.h));
+    rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, ox, oy], rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy]))
+}
+
+/// `inner` under the transform of the box `b` of style `s`.
+fn transformed(s: &ComputedStyle, b: Rect, mut inner: Vec<DisplayItem>) -> Vec<DisplayItem> {
+    if s.transform_ops().is_empty() || inner.is_empty() {
+        return inner;
+    }
+    inner.insert(0, DisplayItem::PushTransform(own_transform(s, b)));
+    inner.push(DisplayItem::PopTransform);
+    inner
+}
+
 /// Wrap `inner` in an offscreen layer for `opacity` and `blend` (as the
 /// painting of an element with these does).
 fn layered(out: &mut Vec<DisplayItem>, opacity: f32, blend: u8, inner: Vec<DisplayItem>) {
@@ -184,13 +209,8 @@ fn group(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, root: Rect, decorate: &mu
     if inner.is_empty() {
         return;
     }
-    let matrix = g.matrix.unwrap_or_else(|| {
-        // The author's transform, about its origin (the box's center by default).
-        let (w, h) = (local.w, local.h);
-        let m = rabbithole_style::transform_matrix(&s.transform_ops(), w, h, s.font_size);
-        let (ox, oy) = (s.transform_origin.0.resolve_or_zero(w), s.transform_origin.1.resolve_or_zero(h));
-        rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, ox, oy], rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy]))
-    });
+    // (The author's transform where no animation moves the group.)
+    let matrix = g.matrix.unwrap_or_else(|| own_transform(s, local));
     out.push(DisplayItem::PushTransform(rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, placed.x, placed.y], matrix)));
     // The group is its own stacking context: its opacity and blend apply to all of it.
     layered(out, s.opacity, s.mix_blend_mode, inner);
@@ -228,7 +248,7 @@ fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, decorate: &mu
     }
     // The image pair is isolated: the images blend with each other only.
     let inner = if backdrop || alone { inner } else { vec![DisplayItem::Isolated { bounds: EVERYWHERE, items: inner }] };
-    layered(out, s.opacity, s.mix_blend_mode, inner);
+    layered(out, s.opacity, s.mix_blend_mode, transformed(s, rect, inner));
 }
 
 /// An old or new image: the snapshot scaled to the content box the style
@@ -258,7 +278,7 @@ fn image(out: &mut Vec<DisplayItem>, s: &Rc<ComputedStyle>, animated: Option<f32
         }
     }
     // (A snapshot that filters its backdrop already holds the result of the page below.)
-    layered(out, animated.unwrap_or(s.opacity), if snap.backdrop || alone { 0 } else { s.mix_blend_mode }, inner);
+    layered(out, animated.unwrap_or(s.opacity), if snap.backdrop || alone { 0 } else { s.mix_blend_mode }, transformed(s, boxed.border, inner));
 }
 
 /// Where the snapshot lands in the image box `rect` under `object-fit`,
