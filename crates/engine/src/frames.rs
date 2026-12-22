@@ -1536,7 +1536,11 @@ impl Engine {
             match page.frames.children.iter_mut().find(|c| c.node == node) {
                 Some(c) if c.same_source(&source, page.doc.attr(node, "src"))
                     && !repeated_srcdoc.contains(&node)
-                    && !((c.lazy_navigation.is_some() || self.frame_isolation.is_some()) && changed_src.contains(&node)) => {}
+                    && !((c.lazy_navigation.is_some() || self.frame_isolation.is_some()) && changed_src.contains(&node))
+                    // Setting `src` loads a document again, even from the same
+                    // address (HTML §4.8.5); about:blank is left as it is.
+                    && !(changed_src.contains(&node) && c.has_document()
+                        && matches!(&source, FrameSource::Url(url) if url.scheme != "about")) => {}
                 Some(c) => {
                     // `src` changed: navigate the frame. The current
                     // document stays until the new one arrives (scripts

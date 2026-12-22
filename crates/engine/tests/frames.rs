@@ -3261,3 +3261,15 @@ fn typed_paint_order_follows_adoption_and_frame_retirement() {
     })()"#);
     assert_eq!(out, "CSSKeywordValue/CSSStyleValue/CSSKeywordValue/true/stroke");
 }
+
+#[test]
+fn setting_the_same_frame_src_again_loads_it_again() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, "<!doctype html><iframe></iframe>");
+    eval(&engine, &mut page, "window.loads = 0; const frame = document.querySelector('iframe'); frame.onload = () => window.loads++; frame.src = 'data:text/html,a'");
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "window.loads"), "1");
+    eval(&engine, &mut page, "frame.src = frame.src");
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "window.loads"), "2");
+}
