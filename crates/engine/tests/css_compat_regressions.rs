@@ -3412,3 +3412,23 @@ fn relative_inline_boxes_move_the_right_way_in_vertical_lr() {
     let js = "const x = id => document.getElementById(id).getBoundingClientRect().left; Math.round(x('b') - x('a'))";
     assert_eq!(eval(&e, &mut page, js), "30");
 }
+
+#[test]
+fn multicol_and_fragmentation_specified_values_follow_their_grammars() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "const d = document.getElementById('d'); const v = (p, x) => { d.style.cssText = ''; d.style.setProperty(p, x); return d.style.getPropertyValue(p); }; \
+        [v('columns', 'auto 10em'), v('columns', '2 10px / auto'), v('columns', '1 0'), v('columns', '/ 100px'), v('column-width', '0'), v('column-width', '30%'), \
+         v('column-fill', 'none'), v('column-span', 'none all'), v('break-after', 'none'), v('box-decoration-break', 'slice clone')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "10em|10px 2|0px 1||0px|||||");
+}
+
+#[test]
+fn animated_rule_widths_snap_and_zero_insets_stay_percentages() {
+    let (e, mut page) = load(
+        "<!doctype html><style>#t { column-rule: solid; row-rule: solid; animation: a 100s -30s linear paused; } \
+         @keyframes a { from { column-rule-width: 3px; row-rule-width: 3px; column-rule-inset-junction-end: 0px } to { column-rule-width: 20px; row-rule-width: 40px; column-rule-inset-junction-end: -40% } } \
+         #u { animation: b 100s linear paused; } @keyframes b { from { column-rule-inset-junction-end: 0px } to { column-rule-inset-junction-end: -40% } }</style><div id=t></div><div id=u></div>",
+    );
+    let js = "const s = getComputedStyle(document.getElementById('t')); [s.columnRuleWidth, s.rowRuleWidth, getComputedStyle(document.getElementById('u')).columnRuleInsetJunctionEnd].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "8px 14px 0%");
+}

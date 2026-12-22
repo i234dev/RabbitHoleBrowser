@@ -1540,14 +1540,16 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.column_width = w.map(|w| w.max(0.0));
             s.multicol = s.column_count.is_some() || s.column_width.is_some() || s.column_height.is_some();
         }
+        // (Rule widths are line widths: snapped like border widths.)
         (ColumnRuleWidth, Val::F(w)) => {
+            let w = snap_line_width(*w);
             if s.column_rule_list & 1 != 0 {
-                rabbithole_style::props::gaps::set_width_list(s, true, vec![rabbithole_style::GapEntry::One(w.max(0.0))]);
+                rabbithole_style::props::gaps::set_width_list(s, true, vec![rabbithole_style::GapEntry::One(w)]);
             }
-            s.column_rule_width = w.max(0.0)
+            s.column_rule_width = w
         }
         (ColumnRuleWidth, Val::GapW(l)) => rabbithole_style::props::gaps::set_width_list(s, true, l.clone()),
-        (RowRuleWidth, Val::F(w)) => rabbithole_style::props::gaps::set_width_list(s, false, vec![rabbithole_style::GapEntry::One(w.max(0.0))]),
+        (RowRuleWidth, Val::F(w)) => rabbithole_style::props::gaps::set_width_list(s, false, vec![rabbithole_style::GapEntry::One(snap_line_width(*w))]),
         (RowRuleWidth, Val::GapW(l)) => rabbithole_style::props::gaps::set_width_list(s, false, l.clone()),
         (ColumnRuleColor | RowRuleColor, Val::GapC(l)) => {
             let list = rabbithole_style::props::gaps::map_list(l, |c| Some(*c));
@@ -3060,7 +3062,12 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             _ => discrete(),
         },
         (Val::Inset(rabbithole_style::GapInset::Len(x)), Val::Inset(rabbithole_style::GapInset::Len(y))) => {
-            lerp_lp(x, y, t).map(|l| Val::Inset(rabbithole_style::GapInset::Len(l))).unwrap_or_else(discrete)
+            // A zero length against a percentage stays a percentage, also
+            // where the progress leaves it at zero.
+            let zero = Length::Px(0.0);
+            let percent = |l: &Length| if *l == zero { Length::Percent(0.0) } else { *l };
+            let (x, y) = if matches!(x, Length::Percent(_)) || matches!(y, Length::Percent(_)) { (percent(x), percent(y)) } else { (*x, *y) };
+            lerp_lp(&x, &y, t).map(|l| Val::Inset(rabbithole_style::GapInset::Len(l))).unwrap_or_else(discrete)
         }
         (Val::Ray(x, bx), Val::Ray(y, by)) => combine_ray(x, y, Some(t)).filter(|_| bx == by).map(|r| Val::Ray(r, *bx)).unwrap_or_else(discrete),
         (Val::Tracks(x), Val::Tracks(y)) => GridOperation::Interpolate(t).tracks(x, y).map(Val::Tracks).unwrap_or_else(discrete),
