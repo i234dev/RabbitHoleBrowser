@@ -41,7 +41,7 @@ pub struct Surface {
 const MAX_QUEUED_BYTES: usize = 32 << 20;
 
 impl Surface {
-    fn new(width: u32, height: u32) -> Surface {
+    pub(crate) fn new(width: u32, height: u32) -> Surface {
         Surface { width, height, rgba: vec![0; (width as usize) * (height as usize) * 4], clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
     }
 
@@ -169,7 +169,19 @@ fn fonts() -> Rc<FontContext> {
     FALLBACK_FONTS.with(|f| f.borrow_mut().get_or_insert_with(|| Rc::new(FontContext::new())).clone())
 }
 
+/// Access to the canvas store. WebGL canvases whose drawing buffer changed since their
+/// surface was last copied are brought up to date first, so every reader sees the
+/// current image; the copy is made once however many draws came before.
 pub(crate) fn store<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
+    store_unsynced(|c| {
+        c.webgl.sync_dirty(&mut c.surfaces);
+        f(c)
+    })
+}
+
+/// Access to the canvas store without copying pending WebGL drawing into the surfaces.
+/// For the WebGL bridge itself, which is the writer.
+pub(crate) fn store_unsynced<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
     let st = state();
     let mut st = st.borrow_mut();
     f(&mut st.canvases)

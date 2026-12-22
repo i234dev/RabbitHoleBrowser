@@ -20,32 +20,77 @@ pub(crate) struct WebGlStore {
     pub(crate) contexts: HashMap<u32, DrawingContext>,
 }
 
+impl WebGlStore {
+    /// Copies the drawing buffer of every context that was drawn to since its last copy.
+    pub(crate) fn sync_dirty(&mut self, surfaces: &mut HashMap<u32, Surface>) {
+        for (id, record) in &mut self.contexts {
+            if record.dirty {
+                // A surface lent out for the duration of a canvas call stays dirty.
+                if let Some(surface) = surfaces.get_mut(id) {
+                    record.dirty = false;
+                    record.sync(surface);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct DrawingContext {
     ctx: Context,
     alpha: bool,
     premultiplied: bool,
+    /// The default framebuffer changed after the surface was last copied from it.
+    dirty: bool,
+}
+
+/// `unpremultiply[a * 256 + c]`: color channel `c` of a pixel with alpha `a`, divided by it
+/// and rounded to nearest, the same value the per-pixel division gives.
+fn unpremultiply_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = vec![0u8; 256 * 256];
+        for a in 1..256u32 {
+            for c in 0..256u32 {
+                t[(a * 256 + c) as usize] = ((c * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+        t
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Number of drawing-buffer copies made on this thread.
+    pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl DrawingContext {
     fn sync(&self, surface: &mut Surface) {
+        #[cfg(test)]
+        SYNCS.with(|n| n.set(n.get() + 1));
         let (w, h) = self.ctx.dimensions();
         surface.width = w;
         surface.height = h;
         surface.rgba.clear();
         surface.rgba.extend_from_slice(self.ctx.framebuffer_rgba());
-        for pixel in surface.rgba.chunks_exact_mut(4) {
-            if !self.alpha {
+        if !self.alpha {
+            for pixel in surface.rgba.chunks_exact_mut(4) {
                 pixel[3] = 255;
-            } else if self.premultiplied {
-                // The GL buffer is interpreted as premultiplied by the page
-                // compositor; Canvas2D's source surfaces use straight RGBA.
-                let a = pixel[3] as u32;
-                for channel in &mut pixel[..3] {
-                    *channel = if a == 0 {
-                        0
-                    } else {
-                        ((*channel as u32 * 255 + a / 2) / a).min(255) as u8
-                    };
+            }
+        } else if self.premultiplied {
+            // The GL buffer is interpreted as premultiplied by the page
+            // compositor; Canvas2D's source surfaces use straight RGBA.
+            let table = unpremultiply_table();
+            for pixel in surface.rgba.chunks_exact_mut(4) {
+                match pixel[3] {
+                    255 => {}
+                    0 => pixel[..3].fill(0),
+                    a => {
+                        let row = &table[a as usize * 256..a as usize * 256 + 256];
+                        for channel in &mut pixel[..3] {
+                            *channel = row[*channel as usize];
+                        }
+                    }
                 }
             }
         }
@@ -181,6 +226,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 ctx,
                 alpha,
                 premultiplied,
+                dirty: false,
             };
             context.sync(store.surfaces.get_mut(&id).expect("checked canvas"));
             store.webgl.contexts.insert(id, context);
@@ -197,6 +243,7 @@ pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
             .ctx
             .resize(w.max(1), h.max(1))
             .map_err(|e| e.code())?;
+        record.dirty = false;
         if let Some(surface) = store.surfaces.get_mut(&id) {
             record.sync(surface);
         }
@@ -1162,7 +1209,8 @@ fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         return Ok(response(realm, Err(INVALID_OPERATION)));
     };
     let draws = command.draws();
-    let result = canvas2d::store(|store| {
+    // The surface is copied when something reads it, not after every draw.
+    let result = canvas2d::store_unsynced(|store| {
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
         let result = command.execute(record);
         if draws
@@ -1173,9 +1221,7 @@ fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 .unwrap_or(0)
                 == 0
         {
-            if let Some(surface) = store.surfaces.get_mut(&id) {
-                record.sync(surface);
-            }
+            record.dirty = true;
         }
         result
     });
@@ -1205,4 +1251,35 @@ fn unpack_args(realm: &mut Realm, args: &[Value], at: usize) -> JsResult<rabbith
         flip_y: realm.to_boolean(&arg(args, at + 6)),
         premultiply: realm.to_boolean(&arg(args, at + 7)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lent_out_surface_stays_dirty() {
+        let mut ctx = Context::new(1, 1).unwrap();
+        ctx.clear_color([1.0, 0.0, 0.0, 1.0]);
+        ctx.clear(rabbithole_webgl::gl::COLOR_BUFFER_BIT).unwrap();
+        let mut store = WebGlStore::default();
+        store.contexts.insert(1, DrawingContext { ctx, alpha: true, premultiplied: false, dirty: true });
+        let mut surfaces = HashMap::new();
+        store.sync_dirty(&mut surfaces);
+        assert!(store.contexts[&1].dirty, "the pending copy was dropped while the surface was lent out");
+        surfaces.insert(1, Surface::new(1, 1));
+        store.sync_dirty(&mut surfaces);
+        assert!(!store.contexts[&1].dirty);
+        assert_eq!(surfaces[&1].rgba, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn unpremultiply_table_matches_the_division() {
+        let t = unpremultiply_table();
+        for a in 1..256u32 {
+            for c in 0..256u32 {
+                assert_eq!(t[(a * 256 + c) as usize] as u32, ((c * 255 + a / 2) / a).min(255), "a={a} c={c}");
+            }
+        }
+    }
 }
