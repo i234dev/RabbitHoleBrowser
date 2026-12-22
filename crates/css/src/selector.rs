@@ -1293,6 +1293,12 @@ impl<'a> SelectorParser<'a> {
                             _ => return None,
                         }
                     }
+                    // `:link-to()` (CSS Navigation 1 §4.3) is valid but matches
+                    // nothing until link targets are modelled.
+                    "link-to" => {
+                        link_to_argument(inner)?;
+                        Pseudo::Never
+                    }
                     _ if self.in_has => return None,
                     // An unknown functional pseudo-class is invalid, like an
                     // unknown identifier one.
@@ -1497,6 +1503,36 @@ pub fn serialize_type_selectors(source: &str, declarations: &[Token]) -> String 
     result.trim().to_owned()
 }
 
+/// Canonical text of the `:link-to()` argument: a dashed ident, a `url()` or
+/// `url-pattern(<string>)`. Anything else is invalid.
+fn link_to_argument(inner: &[Token]) -> Option<String> {
+    let quote = |v: &str| {
+        let mut q = String::from("\"");
+        for c in v.chars() {
+            match c {
+                '"' | '\\' => {
+                    q.push('\\');
+                    q.push(c);
+                }
+                c if (c as u32) < 0x20 || c as u32 == 0x7f => q.push_str(&format!("\\{:x} ", c as u32)),
+                c => q.push(c),
+            }
+        }
+        q.push('"');
+        q
+    };
+    let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+    match toks.as_slice() {
+        [Token::Ident(s)] if s.starts_with("--") && s.len() > 2 => Some(s.clone()),
+        [Token::Url(u)] => Some(format!("url({})", quote(u))),
+        [Token::Function(f), Token::String(u), Token::CloseParen] if f.eq_ignore_ascii_case("url") => Some(format!("url({})", quote(u))),
+        [Token::Function(f), Token::String(u), Token::CloseParen] if f.eq_ignore_ascii_case("url-pattern") => {
+            Some(format!("url-pattern({})", quote(u)))
+        }
+        _ => None,
+    }
+}
+
 /// CSSOM "serialize a selector" spacing (Selectors 4 §19): a single space
 /// for a descendant combinator, a space on both sides of `>`, `+` and `~`,
 /// `, ` between list entries, no space inside the parentheses of the
@@ -1618,6 +1654,35 @@ pub fn canonical_selector_spacing(source: &str) -> String {
         }
         pending_ws = false;
         match t {
+            Token::Function(name) if name.eq_ignore_ascii_case("link-to") && !minimal => {
+                // Find the matching close paren and rebuild the argument.
+                let mut depth = 1;
+                let close = tokens[i + 1..].iter().position(|(t, _)| {
+                    match t {
+                        Token::Function(_) | Token::OpenParen => depth += 1,
+                        Token::CloseParen => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                let rebuilt = close.and_then(|k| {
+                    let inner: Vec<Token> = tokens[i + 1..i + 1 + k].iter().map(|(t, _)| t.clone()).collect();
+                    link_to_argument(&inner)
+                });
+                match (rebuilt, close) {
+                    (Some(text), Some(k)) => {
+                        out.push_str("link-to(");
+                        out.push_str(&text);
+                        out.push(')');
+                        i += k + 2;
+                        continue;
+                    }
+                    _ => {
+                        stack.push(Ctx::Raw);
+                        out.push_str(raw);
+                    }
+                }
+            }
             Token::Function(name) => {
                 let selector_args = ["is", "not", "has", "where", "host", "host-context", "slotted", "matches", "-webkit-any", "-moz-any"]
                     .iter()
