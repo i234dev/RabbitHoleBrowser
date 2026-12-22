@@ -520,6 +520,18 @@ fn chain_owner(style: &str, src: &str) -> String {
 <script>window.seen = []; addEventListener('message', e => {{ if (typeof e.data === 'string' && e.data !== 'clicked') window.seen.push(e.data); }});</script>"#))
 }
 
+// Left half red, right half blue; a click tells the top page where it landed.
+const SPLIT_LEAF: &str = r#"<!doctype html><style>html,body{margin:0;height:100%}
+#l,#r{position:absolute;top:0;bottom:0;width:50%}#l{left:0;background:#cc2222}#r{right:0;background:#2222cc}</style>
+<body onclick="top.postMessage('at:'+Math.round(event.clientX/5)+','+Math.round(event.clientY/5),'*')"><div id="l"></div><div id="r"></div>"#;
+const TURNED_MIDDLE: &str = r#"<!doctype html><style>html,body{margin:0;background:#ffcc00;height:100%}</style>
+<body><iframe src="$B/split-leaf" style="position:absolute;left:50px;top:50px;width:200px;height:100px;border:0"></iframe>"#;
+// Three cross-origin documents in a row, the middle ones with a frame each.
+const CHAIN_TWO: &str = r#"<!doctype html><style>html,body{margin:0;background:#ffcc00;height:100%}</style>
+<body><iframe src="$C/chain-three" style="position:absolute;left:10px;top:10px;width:260px;height:160px;border:0"></iframe>"#;
+const CHAIN_THREE: &str = r#"<!doctype html><style>html,body{margin:0;background:#ffcc00;height:100%}</style>
+<body><iframe src="$B/deep-leaf" style="position:absolute;left:10px;top:10px;width:200px;height:100px;border:0"></iframe>"#;
+
 const MATTE_LEAF: &str = r#"<!doctype html><style>html,body{margin:0;background:#33bb33;height:100%}</style><body>"#;
 
 fn matte_page(path: &str) -> Option<String> {
@@ -548,6 +560,12 @@ fn matte_page(path: &str) -> Option<String> {
         "/chain-straight" => chain_owner(".dim{display:none}", "$B/chain-middle"),
         "/chain-turned" => chain_owner(".dim{display:none}#box{transform:rotate(30deg) scale(.5)}", "$B/chain-middle"),
         "/chain-middle" => CHAIN_MIDDLE.into(),
+        "/chain3-owner" => chain_owner(".dim{background:rgba(0,0,0,.2);pointer-events:none}", "$B/chain-two"),
+        "/chain-two" => CHAIN_TWO.into(),
+        "/chain-three" => CHAIN_THREE.into(),
+        "/turned-local" => chain_owner(".dim{display:none}#box{transform:rotate(90deg)}", "$A/turned-middle"),
+        "/turned-middle" => TURNED_MIDDLE.into(),
+        "/split-leaf" => SPLIT_LEAF.into(),
         "/matte-leaf" => MATTE_LEAF.into(),
         _ => return None,
     })
@@ -2736,6 +2754,40 @@ fn desktop_frame_inside_a_turned_cross_origin_frame_is_never_misplaced() {
         // Middle document point (260, 170), outside its frame.
         let p = shot.get_pixel(220, top + 198).0;
         assert!(near(p, [0xff, 0xcc, 0x00]), "the turned middle frame itself is drawn: {p:?}");
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+}
+
+/// Page -> local frame rotated a quarter -> cross-origin: the leaf is drawn
+/// turned and a click reaches the point of it under the pointer.
+#[test]
+fn desktop_frame_inside_a_rotated_local_frame_is_drawn_turned_and_takes_a_click() {
+    // The leaf's left half ends up on top; its point (50, 50) is at (190, 90).
+    let script = "open $A/turned-local\nwait-load 20\nexpect-frames 1 20\nwait 1\nshot turned\nclick 190 90\nwait-eval window.seen.join() at:10,10";
+    let (report, _, _) = loopback_session(script, 14, |dir| {
+        let shot = image::open(dir.join("turned.png")).unwrap().into_rgb8();
+        let top = matte_top(&shot);
+        let (a, b) = (shot.get_pixel(190, top + 90).0, shot.get_pixel(190, top + 190).0);
+        assert!(reddish(a) && bluish(b), "turned halves are {a:?} {b:?}");
+        let beside = shot.get_pixel(120, top + 140).0;
+        assert!(near(beside, [0xff, 0xcc, 0x00]), "the local document around it is {beside:?}");
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+}
+
+/// Four documents, three of them in other processes than their owner: the
+/// owner's dimmer reaches the leaf, and a click does too.
+#[test]
+fn desktop_three_cross_origin_levels_compose_and_take_a_click() {
+    // The leaf is at (60, 60) in the page.
+    let script = "open $A/chain3-owner\nwait-load 20\nexpect-frames 3 20\nwait 1\nshot chain3\nclick 110 90\nwait-eval window.seen.join() leaf:10,6";
+    let (report, _, _) = loopback_session(script, 14, |dir| {
+        let shot = image::open(dir.join("chain3.png")).unwrap().into_rgb8();
+        let top = matte_top(&shot);
+        for (x, y) in [(61, 61), (160, 110), (258, 158)] {
+            let p = shot.get_pixel(x, top + y).0;
+            assert!(near(p, [41, 150, 41]), "({x}, {y}) is {p:?}");
+        }
     });
     assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
 }
