@@ -548,6 +548,18 @@ impl Loader {
         self.element_referrer_policies.get(&url.to_string()).copied().or(self.referrer_policy).unwrap_or_default()
     }
 
+    /// In a restricted context only `file:` documents use `file:` resources.
+    /// The network refuses the others' fetches; this also keeps them from
+    /// what a `file:` document left in the caches shared with it.
+    fn may_use(&self, url: &Url) -> bool {
+        self.initiator.as_ref().is_none_or(|document| self.may_use_from(document, url))
+    }
+
+    /// [`Loader::may_use`] for a loader not bound to the document.
+    pub(crate) fn may_use_from(&self, document: &Url, url: &Url) -> bool {
+        url.scheme != "file" || self.fetcher.net.access().is_none() || document.scheme == "file"
+    }
+
     /// Bind to `page` for loading its frames' documents: the initiator
     /// and referrer policy only (no element attributes to collect; each
     /// new document binds its own).
@@ -1104,6 +1116,12 @@ impl Loader {
     /// and `<link>` elements it refuses are left out (links are not even
     /// fetched) and listed in `refused`, as are sheets failing integrity.
     fn collect_stylesheets_with(&self, doc: &Document, base: &Url, env: MediaEnv, mut deferred: Option<&mut Vec<CssRequest>>, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
+        // A restricted context loads a document's sheets in its name, so that
+        // a web page's requests never pass for the operator's.
+        if let Some(document) = origin.filter(|o| self.fetcher.net.access().is_some() && self.initiator.as_ref() != Some(*o)) {
+            let bound = Loader { initiator: Some(document.clone()), ..self.clone() };
+            return bound.collect_stylesheets_with(doc, base, env, deferred, origin, csp, refused);
+        }
         #[derive(Clone, PartialEq, Eq, Hash)]
         enum Src {
             Inline(String, Option<String>),
@@ -1178,6 +1196,8 @@ impl Loader {
         for root in doc.connected_shadow_roots() {
             scan(root, Some(root), &mut sources, &mut link_integrity);
         }
+
+        sources.retain(|(src, ..)| !matches!(src, Src::Link(url, _) if !self.may_use(url)));
 
         // Content Security Policy (`style-src-elem`): refused elements are
         // dropped before anything is fetched.
@@ -1424,7 +1444,7 @@ impl Loader {
             .iter()
             .enumerate()
             .filter_map(|(i, r)| match r {
-                Rule::Import { href, query, layer, supported } => css_import_url(sheet_url, href).map(|u| (i, u, query.clone(), layer.clone(), *supported)),
+                Rule::Import { href, query, layer, supported } => css_import_url(sheet_url, href).filter(|u| self.may_use(u)).map(|u| (i, u, query.clone(), layer.clone(), *supported)),
                 _ => None,
             })
             .collect();
@@ -1494,7 +1514,7 @@ impl Loader {
             }
             let Some(choice) = images::select_image(doc, n, viewport, self.device_pixel_ratio, self.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url)) else { continue };
             let Some(url) = base.join(&choice.url) else { continue };
-            if url.scheme == "javascript" {
+            if url.scheme == "javascript" || !self.may_use(&url) {
                 continue;
             }
             wanted.push((n, url, choice.density));
@@ -1554,7 +1574,7 @@ impl Loader {
         let pairs: Vec<(String, Url)> = keys
             .into_iter()
             .filter_map(|k| Url::parse_absolute(&k).map(|u| (k, u)))
-            .filter(|(_, u)| u.scheme != "javascript")
+            .filter(|(_, u)| u.scheme != "javascript" && self.may_use(u))
             .collect();
         let urls: Vec<Url> = pairs.iter().map(|(_, u)| u.clone()).collect();
         let caches = self.fetch_images_with_hints(&urls, None);
@@ -1928,6 +1948,7 @@ impl Loader {
                 break;
             }
         }
+        picked.retain(|(_, url)| self.may_use(url));
         FontPick { picked, credentialed, integrity }
     }
 
@@ -2669,7 +2690,10 @@ impl Engine {
             also.extend(page.resources.waiting_families().cloned());
             also.extend(page.resources.requested.iter().cloned());
             let registered = page.incr.registered_faces();
-            let (mut loaded, fetch) = self.loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
+            // (The cache is shared with other documents: see `may_use`.)
+            let bound = self.loader.fetcher.net.access().is_some().then(|| self.loader.bound_to(page));
+            let loader = bound.as_ref().unwrap_or(&self.loader);
+            let (mut loaded, fetch) = loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
             // `font-display: fallback` / `optional` past their swap period.
             loaded.retain(|f| !page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
             if !fetch.urls.is_empty() {
