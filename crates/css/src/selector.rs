@@ -304,6 +304,8 @@ pub enum VtKind {
     Group,
     /// `::view-transition-image-pair(...)`
     ImagePair,
+    /// `::view-transition-group-children(...)`
+    Children,
     /// `::view-transition-old(...)`
     Old,
     /// `::view-transition-new(...)`
@@ -1099,7 +1101,7 @@ impl<'a> SelectorParser<'a> {
                     if lname == "view-transition" {
                         return None;
                     }
-                    if matches!(lname.as_str(), "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new") {
+                    if matches!(lname.as_str(), "view-transition-group" | "view-transition-group-children" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new") {
                         // `<pt-name-selector> <pt-class-selector>? | <pt-class-selector>`:
                         // `*` or a <custom-ident>, then `.class`es (no spaces).
                         let toks: &[Token] = {
@@ -1132,6 +1134,7 @@ impl<'a> SelectorParser<'a> {
                         self.vt_pseudo = 2;
                         let kind = match lname.as_str() {
                             "view-transition-group" => VtKind::Group,
+                            "view-transition-group-children" => VtKind::Children,
                             "view-transition-image-pair" => VtKind::ImagePair,
                             "view-transition-old" => VtKind::Old,
                             _ => VtKind::New,

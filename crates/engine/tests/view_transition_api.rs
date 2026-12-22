@@ -514,3 +514,16 @@ fn reserved_transition_types_never_match() {
     "#);
     assert_eq!(r, "yes/");
 }
+
+#[test]
+fn nested_groups_move_and_clip_inside_their_parent_group() {
+    let px = painted(&format!("<!doctype html><style>{HELD}
+        #p {{ position: absolute; left: 20px; top: 20px; width: 60px; height: 60px; border: 10px solid rgb(0, 0, 255); view-transition-name: p; view-transition-group: contain }}
+        #c {{ position: relative; left: -10px; width: 100px; height: 20px; background: rgb(255, 0, 0); view-transition-name: c }}
+        html::view-transition-group(p) {{ top: 100px }}
+        html::view-transition-group-children(p) {{ overflow: clip }}
+    </style><div id=p><div id=c></div></div>"), "");
+    assert_eq!(px(50, 135), 0xff0000, "the child moves with its parent's group");
+    assert_eq!(px(25, 135), 0x0000ff, "clipped to the parent's padding box");
+    assert_eq!(px(50, 35), 0xffc0cb, "not at its own place");
+}

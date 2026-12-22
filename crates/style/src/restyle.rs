@@ -2709,7 +2709,7 @@ impl StyleEngine {
         };
         let decl = |n: &str, v: String| rabbithole_css::Declaration { name: n.to_string(), value: vec![rabbithole_css::Token::Ident(v)], important: false };
         let top = part(&origin, VtKind::Root, "", &[], false, &[]);
-        let mut out = Vec::with_capacity(groups.len());
+        let mut out: Vec<crate::VtGroupStyles> = Vec::with_capacity(groups.len());
         for g in groups {
             let mut anim = vec![decl("animation-name", format!("-ua-view-transition-group-anim-{}", g.name))];
             if let Some(((w, h), m)) = g.geometry {
@@ -2720,7 +2720,18 @@ impl StyleEngine {
                 anim.push(Declaration { name: "height".into(), value: tokens(format!("{h}px")), important: false });
                 anim.push(Declaration { name: "transform".into(), value: tokens(format!("matrix({}, {}, {}, {}, {}, {})", about[0], about[1], about[2], about[3], about[4], about[5])), important: false });
             }
-            let group = part(&top, VtKind::Group, &g.name, &g.group_classes, false, &anim);
+            // (A nested group inherits from the box holding it.)
+            let above = g.parent.and_then(|p| out.get(p)).and_then(|p| p.children.clone()).unwrap_or_else(|| top.clone());
+            let group = part(&above, VtKind::Group, &g.name, &g.group_classes, false, &anim);
+            let children = g.children_box.as_ref().map(|(w, radius)| {
+                use rabbithole_css::{Declaration, Tokenizer};
+                let ua = |name: &str, css: String| Declaration { name: name.into(), value: Tokenizer::tokenize(&css), important: false };
+                let mut extra = vec![ua("box-sizing", "border-box".into()), ua("border-style", "solid".into()), ua("border-color", "transparent".into()), ua("border-width", format!("{}px {}px {}px {}px", w[0], w[1], w[2], w[3]))];
+                if !radius.is_empty() {
+                    extra.push(ua("border-radius", radius.clone()));
+                }
+                part(&group, VtKind::Children, &g.name, &g.group_classes, false, &extra)
+            });
             let mut pair = part(&group, VtKind::ImagePair, &g.name, &g.group_classes, false, &[]);
             // (Inheriting its timing from the group copied the group's animation names.)
             if pair.animations.iter().any(|a| a.name != "none") {
@@ -2731,7 +2742,7 @@ impl StyleEngine {
             let only = g.old.is_some() != g.new.is_some();
             let old = g.old.as_ref().map(|c| part(&pair, VtKind::Old, &g.name, c, only, &[decl("animation-name", "-ua-view-transition-fade-out".into())]));
             let new = g.new.as_ref().map(|c| part(&pair, VtKind::New, &g.name, c, only, &[decl("animation-name", "-ua-view-transition-fade-in".into())]));
-            out.push(crate::VtGroupStyles { group, pair, old, new });
+            out.push(crate::VtGroupStyles { group, pair, old, new, children });
         }
         Some(crate::VtStyles { root: top, groups: out })
     }
@@ -2743,12 +2754,13 @@ impl StyleEngine {
     pub fn view_transition_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, root: NodeId, atom: u16) -> Option<Rc<ComputedStyle>> {
         use rabbithole_css::selector::{vt_pseudo, VtKind};
         let d = vt_pseudo(atom);
-        let spec = crate::VtGroupSpec { name: d.name.clone().unwrap_or_else(|| "*".into()), group_classes: d.classes.clone(), old: Some(d.classes.clone()), new: Some(d.classes.clone()), geometry: None };
+        let spec = crate::VtGroupSpec { name: d.name.clone().unwrap_or_else(|| "*".into()), group_classes: d.classes.clone(), old: Some(d.classes.clone()), new: Some(d.classes.clone()), geometry: None, parent: None, children_box: (d.kind == VtKind::Children).then(|| ([0.0; 4], String::new())) };
         let styles = self.view_transition_styles(doc, opts, tree, root, std::slice::from_ref(&spec))?;
         let g = styles.groups.into_iter().next()?;
         Some(match d.kind {
             VtKind::Root => styles.root,
             VtKind::Group => g.group,
+            VtKind::Children => g.children?,
             VtKind::ImagePair => g.pair,
             VtKind::Old => g.old?,
             VtKind::New => g.new?,

@@ -6,7 +6,7 @@
 //! styles and runs the user-agent animations of the groups and images; the
 //! page paints the tree over itself while the transition is active.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -24,6 +24,17 @@ struct Named {
     backdrop: bool,
     name: String,
     classes: Vec<String>,
+    /// The name of the group this one nests in.
+    parent: Option<String>,
+    /// The element's `border-width`s and used `border-radius`es.
+    frame: Frame,
+}
+
+/// What the box holding nested groups takes of their element.
+#[derive(Debug, Clone, Default)]
+struct Frame {
+    widths: [f32; 4],
+    radius: String,
 }
 
 /// An element captured in the old state.
@@ -32,6 +43,8 @@ pub(crate) struct VtOld {
     name: String,
     classes: Vec<String>,
     snapshot: Rc<VtSnapshot>,
+    parent: Option<String>,
+    frame: Frame,
     matrix: [f32; 6],
     size: (f32, f32),
 }
@@ -41,8 +54,14 @@ struct Group {
     name: String,
     old: Option<VtOld>,
     new: Option<Named>,
-    /// The group's box size and transform to the viewport the style system
-    /// was given (the new state's, else the old state's).
+    /// The group this one nests in (an earlier one).
+    parent: Option<usize>,
+    /// The box size and transform of the old state, in the coordinates of
+    /// the group it nests in.
+    old_local: Option<((f32, f32), [f32; 6])>,
+    /// The group's box size and transform (to the viewport, or to the group
+    /// it nests in) the style system was given (the new state's, else the
+    /// old state's).
     geometry: Option<((f32, f32), [f32; 6])>,
 }
 
@@ -126,7 +145,7 @@ fn collect_names(page: &Page) -> Result<Vec<Named>, String> {
         if not_captured(page, node).is_some() {
             continue;
         }
-        out.push(Named { node, backdrop: false, name, classes });
+        out.push(Named::new(page, node, false, name, classes));
     }
     // The groups follow the paint order of their elements, not the tree
     // order (CSS View Transitions 1 §4.3 "capture the old state").
@@ -136,18 +155,113 @@ fn collect_names(page: &Page) -> Result<Vec<Named>, String> {
     for node in top_layer {
         if let Some(style) = page.styles.pseudo(node, rabbithole_css::PseudoElement::Marker).filter(|s| s.display != rabbithole_style::Display::None) {
             if let Some((name, classes)) = names_of(&page.doc, style, node, true) {
-                out.push(Named { node, backdrop: true, name, classes });
+                out.push(Named::new(page, node, true, name, classes));
             }
         }
         if let Some((name, classes)) = page.styles.get(node).and_then(|s| names_of(&page.doc, s, node, false)) {
-            out.push(Named { node, backdrop: false, name, classes });
+            out.push(Named::new(page, node, false, name, classes));
         }
     }
+    nest_groups(page, &mut out);
     let mut seen = HashSet::new();
     if let Some(n) = out.iter().find(|n| !seen.insert(n.name.as_str())) {
         return Err(format!("InvalidStateError: Transition was aborted because of invalid state: duplicate view-transition-name '{}'", n.name));
     }
     Ok(out)
+}
+
+impl Named {
+    fn new(page: &Page, node: NodeId, backdrop: bool, name: String, classes: Vec<String>) -> Named {
+        let mut frame = Frame::default();
+        if let (false, Some(style), Some(rect)) = (backdrop, page.styles.get(node), page.layout_rect_of(node)) {
+            let w = style.border_width;
+            frame.widths = [w.top, w.right, w.bottom, w.left];
+            let r = &style.border_radii;
+            let h: Vec<String> = r.iter().map(|c| format!("{}px", c.0.resolve_or_zero(rect.w))).collect();
+            let v: Vec<String> = r.iter().map(|c| format!("{}px", c.1.resolve_or_zero(rect.h))).collect();
+            frame.radius = format!("{} / {}", h.join(" "), v.join(" "));
+        }
+        Named { node, backdrop, name, classes, parent: None, frame }
+    }
+}
+
+/// The group each element of `names` nests in, per its `view-transition-group`
+/// (CSS View Transitions 2 §nested view transition groups): `nearest` is the
+/// closest captured ancestor, a name the captured ancestor so named, and
+/// `normal` / `contain` the closest captured ancestor that contains (any
+/// value but `normal`).
+fn nest_groups(page: &Page, names: &mut [Named]) {
+    let value = |node: NodeId| {
+        page.styles.get(node).and_then(|s| rabbithole_style::props::keyword_props::computed(s, "view-transition-group")).unwrap_or_default()
+    };
+    let captured: HashMap<NodeId, (String, String)> = names.iter().filter(|n| !n.backdrop).map(|n| (n.node, (n.name.clone(), value(n.node)))).collect();
+    for n in names.iter_mut().filter(|n| !n.backdrop) {
+        let own = captured.get(&n.node).map(|c| c.1.as_str()).unwrap_or_default();
+        if own == "none" {
+            continue;
+        }
+        let ancestors = std::iter::successors(page.doc.flat_parent(n.node), |&a| page.doc.flat_parent(a)).filter_map(|a| captured.get(&a));
+        let contains = |v: &str| !matches!(v, "" | "normal" | "none");
+        let found = match own {
+            "nearest" => ancestors.clone().next(),
+            "" | "normal" | "contain" => None,
+            name => ancestors.clone().find(|c| c.0 == name),
+        };
+        n.parent = found.or_else(|| ancestors.clone().find(|c| contains(&c.1))).map(|c| c.0.clone());
+    }
+}
+
+/// `groups` with each one after the group it nests in (`parent`: its name),
+/// keeping the order otherwise.
+fn nest_order(groups: Vec<Group>) -> Vec<Group> {
+    let parent_of = |g: &Group| g.new.as_ref().map(|n| &n.parent).or_else(|| g.old.as_ref().map(|o| &o.parent)).cloned().flatten();
+    let names: HashSet<String> = groups.iter().map(|g| g.name.clone()).collect();
+    let mut left: Vec<(Option<String>, Group)> = groups.into_iter().map(|g| (parent_of(&g).filter(|p| names.contains(p) && *p != g.name), g)).collect();
+    let mut out: Vec<Group> = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let mut waiting = Vec::new();
+        let before = out.len();
+        for (parent, mut g) in left {
+            match parent {
+                None => out.push(g),
+                Some(p) => match out.iter().position(|o| o.name == p) {
+                    Some(i) => {
+                        g.parent = Some(i);
+                        out.push(g);
+                    }
+                    None => waiting.push((Some(p), g)),
+                },
+            }
+        }
+        // (Old and new nesting can disagree into a cycle.)
+        if out.len() == before {
+            out.extend(waiting.drain(..).map(|w| w.1));
+        }
+        left = waiting;
+    }
+    out
+}
+
+/// The border box `(size, matrix to the viewport)` of a nested group's state
+/// in the coordinates of the padding box of the box it nests in.
+fn local_of(parent: Option<(((f32, f32), [f32; 6]), [f32; 4])>, own: ((f32, f32), [f32; 6])) -> ((f32, f32), [f32; 6]) {
+    let Some(((_, p), widths)) = parent else { return own };
+    let det = p[0] * p[3] - p[1] * p[2];
+    if det == 0.0 {
+        return own;
+    }
+    let inverse = [p[3] / det, -p[1] / det, -p[2] / det, p[0] / det, (p[2] * p[5] - p[3] * p[4]) / det, (p[1] * p[4] - p[0] * p[5]) / det];
+    let inside = rabbithole_style::multiply_matrix(inverse, own.1);
+    (own.0, rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -widths[3], -widths[0]], inside))
+}
+
+/// The viewport box of the group at `i` and its element's border widths, in
+/// the old or the new state (the other one where it lacks that state).
+fn frame_of(page: &Page, groups: &[Group], i: usize, old: bool) -> Option<(((f32, f32), [f32; 6]), [f32; 4])> {
+    let g = &groups[i];
+    let from_old = || g.old.as_ref().map(|o| ((o.size, o.matrix), o.frame.widths));
+    let from_new = || g.new.as_ref().and_then(|n| geometry(page, n).map(|b| (b, n.frame.widths)));
+    if old { from_old().or_else(from_new) } else { from_new().or_else(from_old) }
 }
 
 /// The elements and the backdrops `names` paint through their groups only.
@@ -256,8 +370,8 @@ impl Running {
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut groups = Vec::with_capacity(self.groups.len());
         for (g, s) in self.groups.iter().zip(&self.styles.groups) {
-            let new_geometry = g.new.as_ref().and_then(|n| geometry(page, n));
-            let old_geometry = g.old.as_ref().map(|o| (o.size, o.matrix));
+            let new_geometry = g.new.as_ref().and_then(|n| geometry(page, n)).map(|own| local_of(g.parent.and_then(|p| frame_of(page, &self.groups, p, false)), own));
+            let old_geometry = g.old_local;
             let (progress, _) = animation_at(s.group.animations.first().filter(|a| a.name.starts_with("-ua-view-transition-group-anim-")), elapsed);
             let (size, matrix) = match (old_geometry, new_geometry, progress) {
                 (Some((os, om)), Some((ns, nm)), Some(p)) => ((os.0 + (ns.0 - os.0) * p, os.1 + (ns.1 - os.1) * p), lerp_matrix(om, nm, p)),
@@ -277,6 +391,8 @@ impl Running {
                 animation_at(a, elapsed).0.map(|p| if rising { base * p } else { base * (1.0 - p) })
             };
             groups.push(VtGroupPaint {
+                parent: g.parent,
+                children: s.children.clone(),
                 group: s.group.clone(),
                 pair: s.pair.clone(),
                 old: s.old.clone(),
@@ -327,6 +443,7 @@ impl Engine {
         let s = &r.styles.groups[i];
         match d.kind {
             VtKind::Group => Some(s.group.clone()),
+            VtKind::Children => s.children.clone(),
             VtKind::ImagePair => Some(s.pair.clone()),
             VtKind::Old => s.old.clone(),
             _ => s.new.clone(),
@@ -344,7 +461,7 @@ impl Engine {
         let mut old = Vec::new();
         for (n, snap) in names.iter().zip(snaps) {
             let (Some(snapshot), Some((size, matrix))) = (snap, geometry(page, n)) else { continue };
-            old.push(VtOld { name: n.name.clone(), classes: n.classes.clone(), snapshot: Rc::new(snapshot), matrix, size });
+            old.push(VtOld { name: n.name.clone(), classes: n.classes.clone(), snapshot: Rc::new(snapshot), parent: n.parent.clone(), frame: n.frame.clone(), matrix, size });
         }
         page.anim.vt = Some(Box::new(VtState { old, running: None }));
         Ok(())
@@ -357,20 +474,31 @@ impl Engine {
         let Some(root) = page.doc.html_element() else { return Ok(()) };
         let old = page.anim.vt.as_mut().map(|s| std::mem::take(&mut s.old)).unwrap_or_default();
         // The old elements in order, then the names only the new state has.
-        let mut groups: Vec<Group> = old.into_iter().map(|o| Group { name: o.name.clone(), old: Some(o), new: None, geometry: None }).collect();
+        let mut groups: Vec<Group> = old.into_iter().map(|o| Group { name: o.name.clone(), old: Some(o), new: None, parent: None, old_local: None, geometry: None }).collect();
         for n in &names {
             match groups.iter_mut().find(|g| g.name == n.name) {
                 Some(g) => g.new = Some(n.clone()),
-                None => groups.push(Group { name: n.name.clone(), old: None, new: Some(n.clone()), geometry: None }),
+                None => groups.push(Group { name: n.name.clone(), old: None, new: Some(n.clone()), parent: None, old_local: None, geometry: None }),
             }
         }
-        for g in &mut groups {
-            g.geometry = g.new.as_ref().and_then(|n| geometry(page, n)).or_else(|| g.old.as_ref().map(|o| (o.size, o.matrix)));
+        let mut groups = nest_order(groups);
+        for i in 0..groups.len() {
+            let parent = groups[i].parent;
+            let old_local = groups[i].old.as_ref().map(|o| local_of(parent.and_then(|p| frame_of(page, &groups, p, true)), (o.size, o.matrix)));
+            let new_local = groups[i].new.as_ref().and_then(|n| geometry(page, n)).map(|g| local_of(parent.and_then(|p| frame_of(page, &groups, p, false)), g));
+            groups[i].old_local = old_local;
+            groups[i].geometry = new_local.or(old_local);
         }
         let (hidden, hidden_backdrops) = hidden_sets(&names);
         let specs: Vec<VtGroupSpec> = groups
             .iter()
-            .map(|g| VtGroupSpec {
+            .enumerate()
+            .map(|(i, g)| VtGroupSpec {
+                parent: g.parent,
+                children_box: groups.iter().any(|c| c.parent == Some(i)).then(|| {
+                    let frame = g.new.as_ref().map(|n| &n.frame).or_else(|| g.old.as_ref().map(|o| &o.frame)).cloned().unwrap_or_default();
+                    (frame.widths, frame.radius)
+                }),
                 name: g.name.clone(),
                 group_classes: g.new.as_ref().map(|n| n.classes.clone()).or_else(|| g.old.as_ref().map(|o| o.classes.clone())).unwrap_or_default(),
                 old: g.old.as_ref().map(|o| o.classes.clone()),

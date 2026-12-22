@@ -30,6 +30,10 @@ pub struct VtSnapshot {
 pub struct VtGroupPaint {
     pub group: Rc<ComputedStyle>,
     pub pair: Rc<ComputedStyle>,
+    /// The group this one nests in (an earlier one), and, for a group others
+    /// nest in, the box holding them.
+    pub parent: Option<usize>,
+    pub children: Option<Rc<ComputedStyle>>,
     pub old: Option<Rc<ComputedStyle>>,
     pub new: Option<Rc<ComputedStyle>>,
     /// The group's box size and its transform to the viewport (the UA
@@ -131,6 +135,23 @@ fn padding_box(s: &ComputedStyle, b: Rect) -> Rect {
     Rect::new(b.x + w.left, b.y + w.top, (b.w - w.left - w.right).max(0.0), (b.h - w.top - w.bottom).max(0.0))
 }
 
+/// The clip to the padding box `inner` of the box `outer` of style `s`,
+/// with the inner radii of its corners.
+fn clip_of(s: &ComputedStyle, outer: Rect, inner: Rect) -> DisplayItem {
+    let w = s.border_width;
+    let insets = [(w.left, w.top), (w.right, w.top), (w.right, w.bottom), (w.left, w.bottom)];
+    let radii: rabbithole_gfx::Radii = std::array::from_fn(|i| {
+        let (x, y) = s.border_radii[i];
+        let (x, y) = (x.resolve_or_zero(outer.w), y.resolve_or_zero(outer.h));
+        ((x - insets[i].0).max(0.0), (y - insets[i].1).max(0.0))
+    });
+    if radii.iter().all(|r| r.0 <= 0.0 || r.1 <= 0.0) {
+        DisplayItem::PushClip(inner)
+    } else {
+        DisplayItem::PushClipRounded(inner, radii)
+    }
+}
+
 /// Paints the backgrounds, borders, shadows and outline of a box of the
 /// pseudo-element tree at its border box (as an element's box paints).
 pub(crate) type BoxPainter<'a> = dyn FnMut(&Rc<ComputedStyle>, Rect) -> Vec<DisplayItem> + 'a;
@@ -188,15 +209,18 @@ pub(crate) fn overlay(vt: &VtPaint, viewport: (f32, f32), decorate: &mut BoxPain
     out.push(DisplayItem::PushFixed);
     let root = abs_box(s, vp, None, None);
     let mut tree = decorate(s, root.border);
-    for g in &vt.groups {
-        group(&mut tree, g, padding_box(s, root.border), decorate, capture);
+    for i in 0..vt.groups.len() {
+        if vt.groups[i].parent.is_none() {
+            group(&mut tree, &vt.groups, i, padding_box(s, root.border), decorate, capture);
+        }
     }
     layered(&mut out, s.opacity, s.mix_blend_mode, tree);
     out.push(DisplayItem::PopFixed);
     out
 }
 
-fn group(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, root: Rect, decorate: &mut BoxPainter, capture: &mut dyn FnMut(NodeId, bool) -> Option<VtSnapshot>) {
+fn group(out: &mut Vec<DisplayItem>, groups: &[VtGroupPaint], i: usize, root: Rect, decorate: &mut BoxPainter, capture: &mut dyn FnMut(NodeId, bool) -> Option<VtSnapshot>) {
+    let g = &groups[i];
     let s = &g.group;
     if s.display == Display::None {
         return;
@@ -206,6 +230,24 @@ fn group(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, root: Rect, decorate: &mu
     let local = Rect::new(0.0, 0.0, placed.w, placed.h);
     let mut inner = decorate(s, local);
     pair(&mut inner, g, padding_box(s, local), decorate, capture);
+    if let Some(c) = g.children.as_ref().filter(|c| c.display != Display::None) {
+        let rect = abs_box(c, padding_box(s, local), None, None).border;
+        let cb = padding_box(c, rect);
+        let mut nested = Vec::new();
+        for j in i + 1..groups.len() {
+            if groups[j].parent == Some(i) {
+                group(&mut nested, groups, j, cb, decorate, capture);
+            }
+        }
+        // (`overflow: clip` clips the nested groups to the padding box.)
+        if (c.overflow_x.clips() || c.overflow_y.clips()) && !nested.is_empty() {
+            nested.insert(0, clip_of(c, rect, cb));
+            nested.push(DisplayItem::PopClip);
+        }
+        let mut boxed = decorate(c, rect);
+        boxed.extend(nested);
+        layered(&mut inner, c.opacity, c.mix_blend_mode, transformed(c, rect, boxed));
+    }
     if inner.is_empty() {
         return;
     }

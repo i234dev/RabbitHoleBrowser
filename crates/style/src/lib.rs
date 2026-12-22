@@ -94,6 +94,13 @@ pub struct VtGroupSpec {
     /// the box's top left corner): they become the group's `width`,
     /// `height` and `transform`, which author rules may override.
     pub geometry: Option<((f32, f32), [f32; 6])>,
+    /// The index, earlier in the list, of the group this one nests in (CSS
+    /// View Transitions 2 §nested view transition groups).
+    pub parent: Option<usize>,
+    /// For a group others nest in: the `border-width` (top, right, bottom,
+    /// left) and the `border-radius` of its element, which the box holding
+    /// the nested groups takes.
+    pub children_box: Option<([f32; 4], String)>,
 }
 
 /// The `transform` that gives a group box of size `w` x `h` the transform
@@ -111,6 +118,8 @@ pub struct VtGroupStyles {
     pub pair: Rc<ComputedStyle>,
     pub old: Option<Rc<ComputedStyle>>,
     pub new: Option<Rc<ComputedStyle>>,
+    /// `::view-transition-group-children()`, for a group others nest in.
+    pub children: Option<Rc<ComputedStyle>>,
 }
 
 /// The computed styles of a view transition's pseudo-element tree.

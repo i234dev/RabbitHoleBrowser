@@ -223,6 +223,7 @@ noscript { display: inline; }
   position: absolute; top: 0; left: 0; display: block;
   animation-duration: 0.25s; animation-fill-mode: both;
 }
+:root::view-transition-group-children(*) { position: absolute; inset: 0; display: block; }
 :root::view-transition-image-pair(*) {
   position: absolute; inset: 0; display: block; isolation: isolate;
   animation-duration: inherit; animation-fill-mode: inherit; animation-delay: inherit;
