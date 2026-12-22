@@ -223,7 +223,24 @@ fn the_domain_allowlist_covers_redirects() {
     refused(fetcher.request(&Request::get(public.url("/302"))), "not in the domain allowlist");
     fetcher.net.access().unwrap().narrow(vec!["example.test".into()]);
     refused(fetcher.request(&Request::get(public.url("/page"))), "not in the domain allowlist");
+    let socket = WebSocket::connect(&fetcher, &url(&format!("ws://{}/", public.addr)), &[], None, None).unwrap();
+    match socket.next_event(WAIT) {
+        Some(WsEvent::Error(m)) => assert!(m.contains("not in the domain allowlist"), "{m}"),
+        other => panic!("{other:?}"),
+    }
     other.untouched();
+}
+
+#[test]
+fn a_refused_origin_is_not_remembered_as_having_no_robots_rules() {
+    let public = serve(|line| ok(if line.contains("/robots.txt") { "User-agent: *\nDisallow: /" } else { "public" }));
+    let mut fetcher = public_only(&[public.addr]);
+    fetcher.set_header_profile(HeaderProfile::Bot);
+    let page = Request::get(public.url("/page")).with_dest(Destination::Document);
+    fetcher.net.access().unwrap().narrow(vec!["example.test".into()]);
+    refused(fetcher.request(&page), "not in the domain allowlist");
+    fetcher.net.access().unwrap().narrow(Vec::new());
+    assert!(matches!(fetcher.request(&page), Err(FetchError::Robots(_))));
 }
 
 #[test]
@@ -241,4 +258,35 @@ fn pools_belong_to_their_context_and_no_policy_reaches_local_servers() {
     assert_eq!(restricted(AccessPolicy::new(true, false, Vec::new())).request(&request).unwrap().body, b"local");
     assert_eq!(server.connections.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert_eq!(server.hits(), 4);
+}
+
+/// Only on a machine with a public address of its own: a service listening on
+/// every interface must not be reachable through it.
+#[test]
+fn a_public_address_of_this_machine_is_refused() {
+    let mut ran = false;
+    // Connecting a UDP socket to a documentation address sends nothing; it
+    // only reveals the source address the default route would use.
+    for (any, probe) in [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")] {
+        let Ok(socket) = std::net::UdpSocket::bind(any) else { continue };
+        if socket.connect(probe).is_err() {
+            continue;
+        }
+        let own = socket.local_addr().unwrap().ip();
+        if !rabbithole_net::is_public_ip(own) {
+            continue;
+        }
+        let service = std::net::TcpListener::bind((own, 0)).unwrap();
+        service.set_nonblocking(true).unwrap();
+        let addr = service.local_addr().unwrap();
+        let target = url(&format!("http://{addr}/"));
+        refused(public_only(&[]).request(&Request::get(target)), "--allow-local");
+        let direct = connect_with("http", &own.to_string(), addr.port(), Alpn::Http1, Duration::from_secs(5), Some(&AccessPolicy::new(false, false, Vec::new())));
+        assert_eq!(direct.err().unwrap().kind(), std::io::ErrorKind::PermissionDenied);
+        Forbidden(service).untouched();
+        ran = true;
+    }
+    if !ran {
+        eprintln!("not run: this machine has no public address of its own");
+    }
 }
