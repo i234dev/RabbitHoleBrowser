@@ -794,3 +794,30 @@ fn marker_takes_its_user_agent_defaults_and_is_hit_as_its_list_item() {
         </script>"#);
     assert_eq!(logs(&mut p), ["none 0px inline-block", "t"]);
 }
+
+#[test]
+fn keyframe_values_follow_the_styles_and_registrations_they_depend_on() {
+    // CSS Animations 1 §3 and Properties and Values 1 §2.4: `currentcolor`
+    // and `inherit` in a keyframe are computed from the current styles, and
+    // `inherit`/`initial` of a registered property from its registration.
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>
+            @property --c { syntax: "<color>"; inherits: false; initial-value: black }
+            @property --l { syntax: "<length>"; inherits: false; initial-value: 0px }
+            @keyframes color { from { --c: currentcolor } to { --c: rgb(200, 200, 200) } }
+            @keyframes length { from { --l: inherit } to { --l: 300px } }
+            #outer { color: rgb(100, 100, 100); --l: 100px }
+            #c { animation: color 100s -50s linear paused }
+            #l { animation: length 100s -50s linear paused }
+        </style>
+        <div id=outer><div id=c></div><div id=l></div></div>
+        <script>
+            const read = () => console.log(getComputedStyle(c).getPropertyValue('--c'), getComputedStyle(l).getPropertyValue('--l'));
+            read();
+            outer.style.color = 'rgb(50, 50, 50)';
+            outer.style.setProperty('--l', '200px');
+            read();
+        </script>"#);
+    assert_eq!(logs(&mut p), ["rgb(150, 150, 150) 200px", "rgb(125, 125, 125) 250px"]);
+}

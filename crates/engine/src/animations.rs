@@ -3494,6 +3494,40 @@ struct Animation {
     /// The `@keyframes` blocks its frames were resolved from: a changed rule
     /// resolves them again.
     raw: Option<Rc<[(Vec<f32>, Vec<rabbithole_css::Declaration>)]>>,
+    /// What else the frames were computed from, for keyframes whose values
+    /// depend on the element's or its parent's style or on a registration.
+    context: Option<Box<FrameContext>>,
+}
+
+/// The inputs of context-dependent keyframe values.
+#[derive(Debug, Clone)]
+struct FrameContext {
+    base: ComputedStyle,
+    parent: Rc<ComputedStyle>,
+    registrations: Option<rabbithole_style::registered::Registry>,
+}
+
+impl FrameContext {
+    fn matches(&self, page: &Page, base: &ComputedStyle, parent: Option<&Rc<ComputedStyle>>) -> bool {
+        let registrations = page.incr.style_engine().map(|s| s.registrations());
+        parent.map_or(true, |p| Rc::ptr_eq(p, &self.parent) || **p == *self.parent)
+            && self.base == *base
+            && match (&self.registrations, registrations) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    }
+}
+
+/// Whether a keyframe declaration computes differently with the style around
+/// it: custom properties, `currentcolor`, CSS-wide keywords and `var()`.
+fn context_dependent(d: &rabbithole_css::Declaration) -> bool {
+    use rabbithole_css::Token;
+    d.name.starts_with("--") || d.value.iter().any(|t| match t {
+        Token::Ident(i) => ["currentcolor", "inherit", "unset", "revert", "revert-layer"].iter().any(|k| i.eq_ignore_ascii_case(k)),
+        Token::Function(f) => f.eq_ignore_ascii_case("var"),
+        _ => false,
+    })
 }
 
 /// Where an animation's current time lies relative to its active interval.
@@ -3703,10 +3737,12 @@ struct ScriptFrames {
     base: usize,
     /// The parent's style they inherit from (pointer identity).
     parent: usize,
+    /// The property registrations (pointer identity).
+    registry: usize,
     frames: Vec<ScriptKeyframe>,
     /// The styles themselves: while held, a change of either is a new
     /// allocation, so the pointer identities above cannot be reused.
-    _held: (Rc<ComputedStyle>, Option<Rc<ComputedStyle>>),
+    _held: (Rc<ComputedStyle>, Option<Rc<ComputedStyle>>, Option<rabbithole_style::registered::Registry>),
 }
 
 #[derive(Debug)]
@@ -4032,6 +4068,21 @@ impl Engine {
                 page.anim.sampled.remove(&node);
             }
         }
+        // Keyframes that inherit, or name a registered property, follow a
+        // parent or a registration that changed without the element's style.
+        let mut dependent: Vec<NodeId> = page.anim.animations.iter().filter(|a| a.context.is_some()).map(|a| a.node).collect();
+        dependent.sort_unstable();
+        dependent.dedup();
+        for node in dependent {
+            let Some(base) = page.anim.base.get(&node).cloned() else { continue };
+            let parent = parent_key(page, node).and_then(|p| style_of(page, p));
+            let outdated = page.anim.animations.iter()
+                .any(|a| a.node == node && a.context.as_deref().is_some_and(|c| !c.matches(page, &base, parent)));
+            if outdated {
+                self.sync_animations(page, node, None, &base, now);
+                touched.push(node);
+            }
+        }
         page.anim.registrations = page.incr.style_engine().map(|style| style.registrations().clone());
         for n in touched {
             self.apply_overlay(page, n, now);
@@ -4248,6 +4299,13 @@ impl Engine {
                 (None, None) => true,
                 _ => false,
             };
+            // Frames computed from a style that has since changed are
+            // computed again; the animation keeps its time.
+            let outdated = existing.and_then(|i| page.anim.animations[i].context.as_deref()).is_some_and(|c| {
+                let parent = parent_key(page, node).and_then(|p| style_of(page, p));
+                !c.matches(page, after, parent)
+            });
+            let mut refresh = false;
             if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope && (a.cq.is_none() || a.cq == cq_now) && same_rule(a)) {
                 a.set_paused(spec.paused, now);
                 a.index = index;
@@ -4288,7 +4346,10 @@ impl Engine {
                 } else if let Some(t) = a.tl.as_mut() {
                     t.paused = spec.paused;
                 }
-                continue;
+                if !outdated {
+                    continue;
+                }
+                refresh = true;
             }
             if existing.is_none() && old_names.contains(&(spec.name.as_str(), name_scope)) && page.anim.base.contains_key(&node) {
                 continue;
@@ -4299,6 +4360,7 @@ impl Engine {
             let root_fs = page.styles.root_font_size;
             let mut frames: Vec<Keyframe> = Vec::new();
             let mut animates_transform = false;
+            let dependent = raw.iter().any(|(_, decls)| decls.iter().any(context_dependent));
             let uses_cq = raw.iter().any(|(_, decls)| {
                 decls.iter().any(|d| d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))))
             });
@@ -4325,7 +4387,7 @@ impl Engine {
                 }
                 animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
                 let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, after.interpolate_size_keywords))).collect();
-                custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut values);
+                custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut values);
                 for &o in offsets {
                     let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
                         .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
@@ -4334,6 +4396,16 @@ impl Engine {
                 }
             }
             frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+            let context = dependent.then(|| Box::new(FrameContext {
+                base: after.clone(),
+                parent: parent.clone(),
+                registrations: page.incr.style_engine().map(|s| s.registrations().clone()),
+            }));
+            if let Some(i) = existing.filter(|_| refresh) {
+                let a = &mut page.anim.animations[i];
+                (a.frames, a.animates_transform, a.cq, a.context) = (frames, animates_transform, cq, context);
+                continue;
+            }
             // A move into a shadow tree can change the matching keyframes
             // while the same animation name keeps its identity and time.
             let (id, clock, phase, iteration, finished) = if let Some(i) = existing {
@@ -4372,6 +4444,7 @@ impl Engine {
                 exposed: std::cell::Cell::new(existing.is_some_and(|i| page.anim.animations[i].exposed.get())),
                 cq,
                 raw: current_raw,
+                context,
             };
             let mut animation = animation;
             if animation.tl.is_some() {
@@ -4599,6 +4672,7 @@ impl Engine {
         let base_key = Rc::as_ptr(base) as usize;
         let parent_rc = parent_key(page, node).and_then(|p| style_of(page, p).cloned());
         let parent_key = parent_rc.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+        let registry_key = page.incr.style_engine().map_or(0, |s| Rc::as_ptr(s.registrations()).cast::<u8>() as usize);
         // The per-element index (linear scan when the registry changed
         // since it was built).
         let indexed: Vec<usize> = if page.anim.script_index_gen == reg.generation {
@@ -4614,10 +4688,10 @@ impl Engine {
                 break;
             }
             let Some(progress) = e.progress else { continue };
-            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key);
+            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key && f.registry == registry_key);
             if !fresh {
                 let frames = self.resolve_script_frames(page, node, base, &e.frames);
-                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, frames, _held: (base.clone(), parent_rc.clone()) });
+                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, registry: registry_key, frames, _held: (base.clone(), parent_rc.clone(), page.incr.style_engine().map(|s| s.registrations().clone())) });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
             // (`composite`, then ` accumulate` for an accumulating
@@ -4684,7 +4758,7 @@ impl Engine {
                     props_declared(&d.name, &mut declared);
                 }
                 let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, base.interpolate_size_keywords))).collect();
-                custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut values);
+                custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut values);
                 // Keyframes composite before any clamping: an opacity
                 // outside 0..1 keeps its value (the style clamps it).
                 for (name, text) in &f.decls {
@@ -4852,7 +4926,7 @@ impl Engine {
             }
             let mut values: Vec<(String, String)> = block.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&styled, p.name()))).collect();
             let mut custom_values = Vec::new();
-            custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut custom_values);
+            custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut custom_values);
             for (prop, v) in custom_values {
                 if let Val::Custom(value) = v {
                     values.push((prop.name().to_owned(), custom::serialize(&value)));
