@@ -1227,7 +1227,15 @@ impl<'a> Builder<'a> {
             "submit" => doc.attr(node, "value").unwrap_or("Submit").to_string(),
             "reset" => doc.attr(node, "value").unwrap_or("Reset").to_string(),
             "button" => doc.attr(node, "value").unwrap_or("").to_string(),
-            "checkbox" | "radio" | "range" | "color" | "image" | "hidden" => return Vec::new(),
+            "checkbox" | "radio" | "range" | "color" | "hidden" => return Vec::new(),
+            // An image button without an image represents its `alt` text
+            // (HTML §4.10.5.1.19).
+            "image" => {
+                let missing = doc.attr(node, "src").is_none_or(|src| src.trim().is_empty())
+                    || self.ctx.images.get(&node).is_some_and(|image| image.broken);
+                let alt = doc.attr(node, "alt").map(str::trim).filter(|alt| missing && !alt.is_empty());
+                return alt.map(|alt| Self::text_box(style.clone(), alt)).into_iter().collect();
+            }
             "file" => {
                 // "Choose File" button and the selection label.
                 let mut s = ComputedStyle::inherit_from(style);

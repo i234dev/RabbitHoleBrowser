@@ -5384,3 +5384,11 @@ fn empty_button_has_no_line_of_height_and_aligns_by_its_content_bottom() {
         assert_eq!(b.y + b.h - 3.0, i.y, "button {button}");
     }
 }
+
+#[test]
+fn an_image_button_without_an_image_shows_its_alt_text() {
+    let fx = Fixture::new("<input type=image alt='Send it'>", "body{margin:0}");
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "input")[0].node.unwrap()).unwrap().1;
+    assert!(r.w > 20.0 && r.h > 8.0, "{r:?}");
+}
