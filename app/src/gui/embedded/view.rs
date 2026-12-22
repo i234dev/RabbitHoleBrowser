@@ -252,6 +252,8 @@ impl Tree {
             // The matte, if any, says how the owner combined the frame with its own layers.
             let matte = owner_frame.mattes.iter().find(|m| m.id == node.spec.id);
             let warp = matte.and_then(|m| m.xform);
+            // Turned, and the owner sent no map for it: moving it into place would misplace it.
+            if node.spec.warped && warp.is_none() { continue; }
             // A warped frame is sampled anywhere in its box.
             let visible = if warp.is_some() { Rect::new(0.0, 0.0, w as f32, h as f32) } else {
                 Rect::new(((clip.x - x) * sx).floor() - 1.0, ((clip.y - y) * sy).floor() - 1.0,

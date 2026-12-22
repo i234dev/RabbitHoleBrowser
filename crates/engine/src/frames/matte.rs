@@ -15,8 +15,8 @@
 //! by rastering the innermost child twice (the frame's placeholder black,
 //! white), each page around it with its child's image swapped for that, and
 //! this page twice with the outermost child's image swapped, so it composes all
-//! the levels at once (as many as frames may nest). A local child under a
-//! transform keeps the plain marker rule.
+//! the levels at once (as many as frames may nest). Under a rotation, scale or
+//! skew anywhere on the way the matte's `xform` composes the maps.
 use super::*;
 use rabbithole_layout::{DisplayItem, HitScope};
 use rabbithole_style::multiply_matrix;
@@ -90,6 +90,8 @@ struct Nested {
     path: Vec<usize>,
     /// The frame's placeholder in that page's display list.
     marker: Arc<Image>,
+    /// Where the child places the frame in its own viewport (device px).
+    origin: (i32, i32),
     /// The child's own matte of the frame (child device px), when it has one.
     inner: Option<RemoteMatte>,
 }
@@ -271,6 +273,11 @@ impl Walk {
                         } else { r }
                     });
                     self.warp[c] = (self.unknown == 0 && self.skewed > 0).then(|| self.child_map(*rect)).flatten();
+                    if let (Some(m), Some(_)) = (self.warp[c], cands[c].nested.as_ref()) {
+                        // A child's raster has whole pixels: it is stretched onto its box.
+                        let (kx, ky) = (rect.w * self.scale / image.width.max(1) as f32, rect.h * self.scale / image.height.max(1) as f32);
+                        self.warp[c] = Some([m[0] * kx, m[1] * kx, m[2] * ky, m[3] * ky, m[4], m[5]]);
+                    }
                     if *opacity < 1.0 { self.altered[c] = true; }
                     self.seen.push(c);
                   }
@@ -477,12 +484,17 @@ impl Page {
             }
         }
 
+        // A local child drawn turned or with a warped frame inside: the map from its
+        // raster to this viewport (device px).
+        let into_view = |walk: &Walk, k: usize| walk.warp[k].or_else(|| walk.placed[k].map(|p| [1.0, 0.0, 0.0, 1.0, p.x, p.y]));
+
         // What the local child puts above its own remote frame occludes it too.
         for (k, cand) in cands.iter().enumerate() {
-            let Some(inner) = cand.nested.as_ref().and_then(|n| n.inner.as_ref()) else { continue };
+            let Some(n) = cand.nested.as_ref() else { continue };
+            let (Some(inner), Some(map)) = (n.inner.as_ref(), into_view(&walk, k)) else { continue };
             for &(ox, oy, w, h) in &inner.occluders {
-                let (x, y) = (cand.origin.0 + inner.offset.0 + ox, cand.origin.1 + inner.offset.1 + oy);
-                let r = Rect::new(x as f32, y as f32, w as f32, h as f32).intersect(&cand.clip);
+                let (x, y) = (n.origin.0 + inner.offset.0 + ox, n.origin.1 + inner.offset.1 + oy);
+                let r = rabbithole_gfx::path::transform_rect_bounds(&map, Rect::new(x as f32, y as f32, w as f32, h as f32)).intersect(&cand.clip);
                 if !r.is_empty() { occluders[k].push(r); }
             }
         }
@@ -497,8 +509,7 @@ impl Page {
         // its matte is one run and the browser leaves the owner's pixels alone.
         let blind = |k: usize| !walk.found[k] && cands[k].live && cands[k].nested.is_none() && !shaped[k];
         let mut needed: Vec<usize> = (0..cands.len()).filter(|&k| blind(k) || walk.found[k] && (walk.warp[k].is_some() || walk.altered[k] || walk.covered[k] || !occluders[k].is_empty() || cands[k].nested.as_ref().is_some_and(|n| n.inner.is_some()))).collect();
-        // A local child drawn under a rotation or scale has no map for the frame inside it: that frame stays hidden.
-        needed.retain(|&k| !cands[k].clip.is_empty() && !(cands[k].nested.is_some() && walk.warp[k].is_some()));
+        needed.retain(|&k| !cands[k].clip.is_empty());
         if needed.is_empty() { return none; }
 
         let background = self.background;
@@ -561,11 +572,21 @@ impl Page {
             };
             // The frame shows exactly as painted: the plain marker rule serves it.
             // A warped frame always needs its map, whatever the pixels say.
-            let xform = walk.warp[k].and_then(|f| invert(f)).map(|inv| {
-                // Pixels relative to the placement origin instead of the viewport.
-                let (ox, oy) = (cand.origin.0 as f32, cand.origin.1 as f32);
-                [inv[0], inv[1], inv[2], inv[3], inv[0] * ox + inv[2] * oy + inv[4], inv[1] * ox + inv[3] * oy + inv[5]]
-            }).filter(|a| a.iter().all(|v| v.is_finite() && v.abs() < 1e7));
+            // Pixels relative to the placement origin in, the frame's box out.
+            let at_origin = [1.0, 0.0, 0.0, 1.0, cand.origin.0 as f32, cand.origin.1 as f32];
+            let map = match &cand.nested {
+                None => walk.warp[k].and_then(invert).map(|inv| multiply_matrix(inv, at_origin)),
+                Some(n) => {
+                    let inner = n.inner.as_ref().and_then(|m| m.xform);
+                    (inner.is_some() || walk.warp[k].is_some()).then(|| into_view(&walk, k).and_then(invert)).flatten().map(|inv| {
+                        // Viewport to the child's viewport, then to the frame's box.
+                        let to_box = [1.0, 0.0, 0.0, 1.0, -n.origin.0 as f32, -n.origin.1 as f32];
+                        let to_box = inner.map_or(to_box, |a| multiply_matrix(a, to_box));
+                        multiply_matrix(to_box, multiply_matrix(inv, at_origin))
+                    })
+                }
+            };
+            let xform = map.filter(|a| a.iter().all(|v| v.is_finite() && v.abs() < 1e7));
             let through = if xform.is_none() && cand.nested.is_none() && !shaped[k] && cand.live && pixels.runs().iter().any(|r| r.1 >> 24 == 0) { MatteThrough::Clear } else { MatteThrough::No };
             let trivial = xform.is_none() && pixels.runs().iter().all(|r| r.1 == 0xff00_0000);
             let mut occ = occluder_rects(&occluders[k], (x0, y0, x1, y1));
@@ -695,7 +716,8 @@ impl Page {
         let wide = Rect::new(region.x - MARGIN as f32, region.y - MARGIN as f32, region.w + 2.0 * MARGIN as f32, region.h + 2.0 * MARGIN as f32);
         // Painted at whole device pixels the raster is copied, not resampled: no half to round
         // either way, and the nudge would only force the slow resampling path.
-        let nudge = if placed.is_some_and(|r| r.x == r.x.trunc() && r.y == r.y.trunc()) { 0.0 } else { 0.002 };
+        // Under a transform (no `placed`) the raster is resampled either way.
+        let nudge = if placed.is_none_or(|r| r.x == r.x.trunc() && r.y == r.y.trunc()) { 0.0 } else { 0.002 };
         let all = self.raster_regions_with(canvas, &cand.image, child_image, &[wide], scale, scroll, background, None, nudge).remove(0);
         let (w, h) = (region.w as usize, region.h as usize);
         let stride = w + 2 * MARGIN as usize;
@@ -769,6 +791,7 @@ impl Page {
             let (cw, ch) = ((size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32, (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32);
             let own_scroll = child.page_scroll;
             let mattes = child.compute_frame_mattes(scale, own_scroll, (cw, ch), true);
+            let own_layers = child.remote_frame_layers();
             let mut frames = Vec::new();
             child.remote_markers(&mut Vec::new(), &mut frames);
             for (id, marker, path) in frames {
@@ -781,7 +804,10 @@ impl Page {
                 let visible = Rect::new(x + (layer.clip.x - layer.rect.x) * scale, y + (layer.clip.y - layer.rect.y) * scale, layer.clip.w * scale, layer.clip.h * scale).intersect(&view);
                 if visible.is_empty() { continue; }
                 let own = mattes.iter().find(|m| m.id == id).cloned();
-                cands.push(Cand { id, node, image: shown.clone(), clip: visible, origin: (x as i32, y as i32), live: false, nested: Some(Nested { child: bi, path, marker, inner: own }) });
+                let Some(there) = own_layers.iter().find(|l| l.id == id) else { continue };
+                let delta = there.anchor.offset(own_scroll);
+                let inner_origin = (((there.rect.x - (own_scroll.0 - delta.0)) * scale).round() as i32, ((there.rect.y - (own_scroll.1 - delta.1)) * scale).round() as i32);
+                cands.push(Cand { id, node, image: shown.clone(), clip: visible, origin: (x as i32, y as i32), live: false, nested: Some(Nested { child: bi, path, marker, origin: inner_origin, inner: own }) });
             }
         }
     }

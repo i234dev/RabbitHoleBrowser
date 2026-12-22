@@ -1739,7 +1739,7 @@ fn nested_mattes_line_up_with_the_paint_at_device_scales() {
 }
 
 #[test]
-fn a_frame_inside_a_transformed_ancestor_is_warped_and_a_local_child_keeps_hiding_its_frames() {
+fn a_frame_inside_a_transformed_ancestor_is_warped() {
     let (owner, mut page, frame) = matte_page(VIEW, r#"<div style="position:absolute;left:60px;top:40px;width:300px;height:200px;transform:rotate(-10deg) scale(.8)">
         <iframe style="position:absolute;left:20px;top:30px" src="https://child.test/a"></iframe></div>"#);
     owner.flush_display_list(&mut page);
@@ -1758,13 +1758,6 @@ fn a_frame_inside_a_transformed_ancestor_is_warped_and_a_local_child_keeps_hidin
     let (u, v) = (vx - ox as f32, vy - oy as f32);
     let (mx, my) = (a[0] * u + a[2] * v + a[4], a[1] * u + a[3] * v + a[5]);
     assert!((mx - 100.).abs() < 0.05 && (my - 50.).abs() < 0.05, "centre maps to ({mx},{my})");
-
-    // A transformed local child cannot place its own remote frames: still hidden.
-    let (owner, mut page, _) = matte_page(VIEW, r#"<iframe style="width:300px;height:200px;transform:rotate(10deg)"
-        srcdoc="<style>*{margin:0}</style><iframe src='https://child.test/a' style='width:100px;height:50px'></iframe>"></iframe>"#);
-    wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
-    assert!(page.remote_frame_layers().iter().all(|l| l.clip.is_empty()));
-    assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty());
 }
 
 #[test]
@@ -2045,4 +2038,144 @@ fn a_deep_frame_nothing_alters_needs_no_matte_and_a_page_without_one_rasters_not
     settle(&owner, &mut page);
     assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty());
     assert_eq!((page.matte_rasters(), page.nested_stand_in_stats()), (0, (0, 0)));
+}
+
+// ---- Transforms above a remote frame inside local same-origin documents ----
+
+type Map = [f32; 6];
+
+fn about(centre: (f32, f32), linear: [f32; 4]) -> Map {
+    let [a, b, c, d] = linear;
+    let (x, y) = centre;
+    [a, b, c, d, x - a * x - c * y, y - b * x - d * y]
+}
+
+fn turn(degrees: f32, by: f32) -> [f32; 4] {
+    let (s, c) = degrees.to_radians().sin_cos();
+    [c * by, s * by, -s * by, c * by]
+}
+
+fn then(outer: Map, inner: Map) -> Map { rabbithole_engine::style::multiply_matrix(outer, inner) }
+
+fn shift(x: f32, y: f32) -> Map { [1.0, 0.0, 0.0, 1.0, x, y] }
+
+fn at(m: Map, x: f32, y: f32) -> (f32, f32) { (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]) }
+
+/// The one matte of `page` places the frame's box by `forward` (frame CSS px
+/// to viewport CSS px) and matches what the page paints.
+#[track_caller]
+fn assert_placed(page: &mut Page, forward: Map, dpr: f32, what: &str) {
+    let (w, h) = ((420. * dpr) as u32, (260. * dpr) as u32);
+    let layer = page.remote_frame_layers().remove(0);
+    assert!(!layer.clip.is_empty() && layer.warped, "{what}: {layer:?}");
+    let corner = at(forward, 0., 0.);
+    assert!((layer.rect.x - corner.0).abs() < 0.05 && (layer.rect.y - corner.1).abs() < 0.05, "{what}: corner at {:?}, not {corner:?}", layer.rect);
+    let found = mattes(page, dpr, (0., 0.), w, h);
+    assert_eq!(found.len(), 1, "{what}");
+    let m = &found[0];
+    let a = m.xform.unwrap_or_else(|| panic!("{what}: no map"));
+    let (ox, oy) = placement(page, m.id, dpr, (0., 0.));
+    for (cx, cy) in [(10., 10.), (100., 50.), (190., 90.), (20., 80.), (180., 15.)] {
+        let (vx, vy) = at(forward, cx, cy);
+        let got = at(a, vx * dpr - ox as f32, vy * dpr - oy as f32);
+        assert!((got.0 - cx * dpr).abs() < 0.6 && (got.1 - cy * dpr).abs() < 0.6, "{what} dpr {dpr}: ({cx},{cy}) -> {got:?}");
+    }
+    // Interior and empty pixels are exact; only the resampled edges may differ.
+    let cv = composed(page, dpr, (0., 0.), w, h);
+    let marker = remote_frame_color(m.id);
+    let (mut solid, mut interior_bad, mut edge, mut edge_bad) = (0, 0, 0, 0);
+    for j in 0..m.height as i32 {
+        for i in 0..m.width as i32 {
+            let (x, y) = (ox + m.offset.0 + i, oy + m.offset.1 + j);
+            let d = cv.data[y as usize * w as usize + x as usize];
+            let (k, t) = matte_at(m, x - ox, y - oy);
+            let partial = t[0] > 0 && !(k == [0; 3] && t[0] >= 250) && { 
+                // Within a pixel of the frame's box edge.
+                let p = at(a, (x - ox) as f32 + 0.5, (y - oy) as f32 + 0.5);
+                p.0 < 2.0 * dpr || p.1 < 2.0 * dpr || p.0 > 198.0 * dpr || p.1 > 98.0 * dpr
+            };
+            let off = (0..3).any(|c| { let s = [16u32, 8, 0][c]; !near((d >> s) & 255, (k[c] + (t[c] * ((marker >> s) & 255) + 127) / 255).min(255), if partial { 12 } else { 3 }) });
+            if t[0] == 0 { continue; }
+            if partial { edge += 1; edge_bad += off as u32; } else { solid += 1; interior_bad += off as u32; }
+        }
+    }
+    assert!(solid > 1000, "{what}: {solid} solid pixels");
+    assert_eq!(interior_bad, 0, "{what} dpr {dpr}: of {solid}");
+    assert!(edge_bad * 20 <= edge.max(20), "{what} dpr {dpr}: {edge_bad} of {edge} edge pixels differ");
+}
+
+/// A local child 260x160 at (60, 40) with `css`, its document `inner` holding
+/// the remote frame (200x100) at (30, 20).
+fn turned_page(dpr: f32, css: &str, inner: &str, owner_extra: &str) -> (Engine, Page) {
+    let (mut owner, _) = isolated(OWNER);
+    owner.set_device_pixel_ratio(dpr);
+    let doc = format!("{BARE}<div style='position:absolute;left:30px;top:20px'>{inner}</div>");
+    let body = format!("<style>{MATTE_CSS}</style><div style='position:absolute;left:60px;top:40px'>{}</div>{owner_extra}", local_frame(&format!("width:260px;height:160px;{css}"), &doc));
+    let mut page = owner.load_html(&body, url(OWNER), VIEW);
+    wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
+    settle(&owner, &mut page);
+    (owner, page)
+}
+
+/// Where `linear` about the local child's centre draws its viewport.
+fn child_at(linear: [f32; 4]) -> Map { then(about((190., 120.), linear), shift(60., 40.)) }
+
+#[test]
+fn a_transformed_local_child_composes_its_remote_frame() {
+    let cases: [(&str, [f32; 4]); 4] = [
+        ("transform:rotate(10deg)", turn(10., 1.)),
+        ("transform:rotate(90deg)", turn(90., 1.)),
+        ("transform:scale(.6)", turn(0., 0.6)),
+        ("transform:skewX(20deg)", [1., 0., 20f32.to_radians().tan(), 1.]),
+    ];
+    for (css, linear) in cases {
+        for dpr in [1.0, 1.5, 2.0] {
+            for owner_extra in ["", DIM] {
+                let (_owner, mut page) = turned_page(dpr, css, REMOTE, owner_extra);
+                assert_placed(&mut page, then(child_at(linear), shift(30., 20.)), dpr, css);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_transformed_frame_inside_a_local_child_composes_with_or_without_one_around_it() {
+    let inner = "<iframe src='https://child.test/a' style='transform:rotate(-15deg) scale(.7)'></iframe>";
+    let own = then(shift(30., 20.), about((100., 50.), turn(-15., 0.7)));
+    for dpr in [1.0, 2.0] {
+        let (_owner, mut page) = turned_page(dpr, "", inner, "");
+        assert_placed(&mut page, then(shift(60., 40.), own), dpr, "inner only");
+        let (_owner, mut page) = turned_page(dpr, "transform:rotate(25deg) scale(.9)", inner, DIM);
+        assert_placed(&mut page, then(child_at(turn(25., 0.9)), own), dpr, "both");
+    }
+}
+
+#[test]
+fn transforms_two_local_documents_up_compose_and_keep_occluders() {
+    let (mut owner, _) = isolated(OWNER);
+    let click = "<div style='position:absolute;left:100px;top:40px;width:20px;height:20px'></div>";
+    let middle = format!("{BARE}{}{click}", local_frame("display:block;margin:20px 0 0 30px;width:200px;height:100px;transform:scale(.8)", &format!("{BARE}{REMOTE}")));
+    let body = format!("<style>{MATTE_CSS}</style><div style='position:absolute;left:60px;top:40px'>{}</div>", local_frame("width:260px;height:160px;transform:rotate(12deg)", &middle));
+    let mut page = owner.load_html(&body, url(OWNER), VIEW);
+    wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
+    settle(&owner, &mut page);
+    let forward = then(child_at(turn(12., 1.)), then(shift(30., 20.), about((100., 50.), turn(0., 0.8))));
+    assert_placed(&mut page, forward, 1., "two up");
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found[0].occluders.len(), 1, "{:?}", found[0].occluders);
+    // The clickable box, turned with the outer child: around (170, 90) of its viewport.
+    let (ox, oy) = placement(&page, found[0].id, 1., (0., 0.));
+    let (x, y) = at(child_at(turn(12., 1.)), 110., 50.);
+    let (x, y) = (x as i32 - ox - found[0].offset.0, y as i32 - oy - found[0].offset.1);
+    let (a, b, w, h) = found[0].occluders[0];
+    assert!(x >= a && y >= b && x < a + w as i32 && y < b + h as i32, "({x}, {y}) in {:?}", found[0].occluders);
+}
+
+#[test]
+fn a_three_dimensional_or_flat_local_child_keeps_its_frames_hidden() {
+    for css in ["transform:scale(0)", "transform:perspective(400px) rotateY(40deg)"] {
+        let (_owner, mut page) = turned_page(1.0, css, REMOTE, "");
+        assert!(page.remote_frame_layers().iter().all(|l| l.clip.is_empty()), "{css}");
+        assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty(), "{css}");
+    }
 }
