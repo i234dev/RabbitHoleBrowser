@@ -3834,6 +3834,8 @@ impl ApplicationHandler<UserEvent> for App {
         window.set_ime_allowed(true);
         self.os_dark = window.theme() == Some(winit::window::Theme::Dark);
         self.window = Some(window);
+        #[cfg(target_os = "android")]
+        self.presenter.cover(android::reveal_content);
         self.apply_theme();
         self.open_initial_tabs();
         #[cfg(target_os = "android")]
@@ -3852,6 +3854,7 @@ impl ApplicationHandler<UserEvent> for App {
         // thread finish a frame it may still be copying (a queued job keeps
         // its own window reference, so the wait is bounded).
         self.presenter.drain(&mut self.canvas, true, std::time::Duration::from_millis(250));
+        self.presenter.cover(android::reveal_content);
         self.surface = None;
         self.surface_geometry = None;
         self.enter_background("app suspended, surface lost");

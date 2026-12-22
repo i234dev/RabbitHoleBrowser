@@ -975,6 +975,12 @@ pub(super) fn save_isolation_change() -> bool {
     }).unwrap_or(false)
 }
 
+/// A frame is in the window: let it draw (`MainActivity` keeps
+/// the launch screen until then).
+pub fn reveal_content() {
+    with_activity(|env, a| env.call_method(a, jni_str!("revealContent"), jni_sig!("()V"), &[]).map(|_| ()));
+}
+
 /// Hide (or show again) the system bars: a fullscreen page uses the
 /// whole screen.
 pub fn set_immersive(on: bool) {

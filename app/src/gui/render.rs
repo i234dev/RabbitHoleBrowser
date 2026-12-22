@@ -126,6 +126,7 @@ impl App {
                 let posted = super::android_present::present(&window, &self.canvas.data, w as usize, h as usize, (full.width as usize, full.height as usize), origin, bg);
                 drop(t);
                 if posted {
+                    self.presenter.posted_by_ui();
                     if let Some((timing, path)) = picture { timing.composited(path); }
                     self.log_video_summary();
                     return;
@@ -199,6 +200,8 @@ impl App {
                 self.present_damage.reset();
             }
             if presented {
+                #[cfg(target_os = "android")]
+                self.presenter.posted_by_ui();
                 if let Some((timing, path)) = picture { timing.composited(path); }
             }
         }
