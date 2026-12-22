@@ -5364,3 +5364,23 @@ fn spanning_item_with_zero_minimum_size_still_grows_auto_tracks_to_its_min_conte
     let h = tree.box_in_document(&fx.doc, fx.find(&tree, "div")[0].node.unwrap()).unwrap().1.h;
     assert_eq!(h, 94.0);
 }
+
+#[test]
+fn empty_button_has_no_line_of_height_and_aligns_by_its_content_bottom() {
+    // HTML §15.5.4 buttons are laid out from their contents: without any,
+    // the box is its padding and border, while a button holding only a
+    // block keeps that block's height. Without a line box the baseline is
+    // the bottom of the content box.
+    let fx = Fixture::new(
+        "<div><button></button><i></i></div><section><button><p></p></button><i></i></section>",
+        "body{margin:0;font-size:16px;line-height:20px} button{border:2px solid;padding:1px 6px;margin:0} i{display:inline-block;width:1px;height:0} p{margin:0;width:10px;height:10px}",
+    );
+    let tree = fx.layout();
+    let r = |tag: &str, n: usize| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[n].node.unwrap()).unwrap().1;
+    for (button, probe, height) in [(0, 0, 6.0), (1, 1, 16.0)] {
+        let (b, i) = (r("button", button), r("i", probe));
+        assert_eq!(b.h, height, "button {button}");
+        // The probe's bottom is the line's baseline.
+        assert_eq!(b.y + b.h - 3.0, i.y, "button {button}");
+    }
+}

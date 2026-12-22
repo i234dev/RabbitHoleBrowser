@@ -697,12 +697,12 @@ impl<'a> Layouter<'a> {
     }
 
     /// Form controls that show one line of text (and keep its height when
-    /// empty).
+    /// empty). A `<button>` is not one: without content its box is just its
+    /// padding and border (HTML §15.5.4, as Blink and Gecko lay it out).
     fn is_line_control(&self, b: &LayoutBox) -> bool {
         let doc = self.ctx.doc;
         let Some(n) = b.node else { return false };
         match self.control_kind(b) {
-            CONTROL_BUTTON => true,
             CONTROL_SELECT => doc.attr(n, "multiple").is_none() && doc.attr(n, "size").and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0) <= 1,
             CONTROL_INPUT => !matches!(crate::build::input_type(doc, n).as_str(), "checkbox" | "radio" | "range" | "color" | "image" | "hidden"),
             _ => false,
@@ -1810,6 +1810,10 @@ impl<'a> Layouter<'a> {
             let above = self.control_line_ascent(style);
             let top = b.content_rect.y + (b.content_rect.h - lh) / 2.0;
             b.baseline = Some(top + above - b.rect.y);
+        } else if control_baseline && self.control_kind(b) == CONTROL_BUTTON && !style.contain_size && b.last_baseline().is_none() {
+            // A button without a line box aligns by the bottom of its
+            // content box.
+            b.baseline = Some(b.content_rect.y + b.content_rect.h - b.rect.y);
         }
     }
 
