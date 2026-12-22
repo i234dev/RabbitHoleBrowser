@@ -200,6 +200,9 @@ pub(super) struct TiledBase {
     last_change: Instant,
     /// Margin tiles are missing and no batch was started yet (the list changed lately).
     deferred: bool,
+    /// Where the last large change lay (device rectangles, cut to the window): margin tiles outside
+    /// them are rastered all the same. `None`: it is not known, the whole margin waits.
+    hot: Option<Vec<(i64, i64, i64, i64)>>,
     /// Set when a batch is done and the owner was told; cleared by the paint that takes it in.
     woken: Arc<AtomicBool>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -225,7 +228,7 @@ pub(super) struct TiledBase {
 
 impl TiledBase {
     pub fn new() -> TiledBase {
-        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), deferred: false, woken: Arc::new(AtomicBool::new(false)), waker: None, last_wake: Arc::new(AtomicU64::new(0)), ahead: rabbithole_engine::tiles::feature("AHEAD"), budget: BUDGET_BYTES, protect: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: 0, totals: TileTotals::default() }
+        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), deferred: false, hot: None, woken: Arc::new(AtomicBool::new(false)), waker: None, last_wake: Arc::new(AtomicU64::new(0)), ahead: rabbithole_engine::tiles::feature("AHEAD"), budget: BUDGET_BYTES, protect: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: 0, totals: TileTotals::default() }
     }
 
     /// Ask `wake` to be called (from a pool thread) when a background batch is done.
@@ -420,15 +423,19 @@ impl TiledBase {
                     .collect()
             });
             // Damage over a good part of the canvas (or none to go by) says the page is busy: the margin
-            // waits for quiet. Small damage costs only the tiles it touches, which are not taken in.
-            let area: i64 = rects.as_ref().map_or(i64::MAX, |r| r.iter().map(|&(a, b, c, e)| (c - a).max(0).saturating_mul((e - b).max(0))).fold(0i64, |x, y| x.saturating_add(y)));
+            // tiles it touches wait for quiet (all of them when there is nothing to go by). Small damage
+            // costs only the tiles it touches, which are not taken in. Damage outside the window (an
+            // animation the page has scrolled away from) costs nothing here and does not count.
+            let window = (x0 as i64, y0 as i64, x0 as i64 + w as i64, y0 as i64 + h as i64);
+            let inside: Option<Vec<(i64, i64, i64, i64)>> = rects.as_ref().map(|r| r.iter().map(|&(a, b, c, e)| (a.max(window.0), b.max(window.1), c.min(window.2), e.min(window.3))).filter(|r| r.0 < r.2 && r.1 < r.3).collect());
+            let area: i64 = inside.as_ref().map_or(i64::MAX, |r| r.iter().map(|&(a, b, c, e)| (c - a).saturating_mul(e - b)).fold(0i64, |x, y| x.saturating_add(y)));
             let busy = area.saturating_mul(4) > (w as i64) * (h as i64);
             if list_changed {
                 // What the background rastered was rastered from the list as it was. When damage says
                 // where the list changed, the tiles it does not touch are the same in both lists (the
                 // rule that keeps the tiles already in the store): those may still be taken in.
                 match rects {
-                    Some(r) if self.ahead && !self.batches.is_empty() && !busy => {
+                    Some(r) if self.ahead && !self.batches.is_empty() => {
                         for p in &mut self.batches {
                             p.stale.extend(r.iter().copied());
                             p.rebased = true;
@@ -440,6 +447,7 @@ impl TiledBase {
                 self.snapshot = None;
                 if busy || !self.ahead {
                     self.last_change = Instant::now();
+                    self.hot = inside.filter(|_| self.ahead);
                 }
             } else if let Some(r) = rects {
                 // Only pictures stepped: batches go on, but not with tiles that meet them.
@@ -575,7 +583,22 @@ impl TiledBase {
                 if self.last_change.elapsed() >= self.quiet {
                     self.spawn_batch(input, &view, later, later_tags);
                 } else {
+                    // The page is changing: what the change does not touch is rastered now (it is
+                    // the same in the next list too), the rest once it has been quiet.
                     self.deferred = true;
+                    if let Some(hot) = &self.hot {
+                        let (calm, calm_tags): (Vec<TileJob>, Vec<((i32, i32), bool)>) = later
+                            .into_iter()
+                            .zip(later_tags)
+                            .filter(|(j, _)| {
+                                let (x, y) = (j.rect.x as i64, j.rect.y as i64);
+                                !hot.iter().any(|&(a, b, c, e)| a < x + j.rect.w as i64 && c > x && b < y + j.rect.h as i64 && e > y)
+                            })
+                            .unzip();
+                        if !calm.is_empty() {
+                            self.spawn_batch(input, &view, calm, calm_tags);
+                        }
+                    }
                 }
             }
         }
@@ -1183,6 +1206,55 @@ mod tests {
         // Whatever came from batches of older lists, the canvas is the last list's whole paint.
         let whole = raster_whole(list, 1080, (2100.0 * scale) as u32, &TileView::new(scale), fonts);
         assert_eq!(canvas.data, window(&whole, (0, 0), size));
+    }
+
+    /// Ten changes of a list, each with `damage` (CSS px at scale 1), seen by a 300 x 900 window at
+    /// row `top` whose viewport is its rows 300 - 600. Returns the paints after which the margin
+    /// tiles (rows 0 - 256 and 768 - 900 of the window) were in the background or had arrived, and
+    /// how many of the two rows of them the last canvas shows as the whole paint does.
+    fn changing_under(top: i32, damage: Rect) -> (usize, [bool; 2]) {
+        let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
+        let size = (300u32, 900u32);
+        let list: &'static [DisplayItem] = Box::leak(items(90).into_boxed_slice());
+        let mut store = TiledBase::new();
+        store.set_prepaint(true);
+        store.use_pool = true;
+        store.ahead = true;
+        let input = |damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, top), size, background: Color::WHITE, damage, focus_row: top + 450, view_rows: (top + 300, top + 600), scroll_dir: 1, list_changed: true };
+        let mut canvas = store.update(Canvas::new(size.0, size.1), None, &input(None)).canvas;
+        let mut busy_paints = 0;
+        std::thread::sleep(QUIET);
+        for _ in 0..10 {
+            let out = store.update(canvas, Some(0), &input(Some(vec![damage])));
+            canvas = out.canvas;
+            busy_paints += usize::from(!store.batches.is_empty() || out.work.arrived > 0 || store.totals.arrived > 0);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let whole = raster_whole(list, 300, 2100, &TileView::new(1.0), fonts);
+        let w = window(&whole, (0, top), size);
+        let same = |a: usize, b: usize| canvas.data[a * 300..b * 300] == w[a * 300..b * 300];
+        (busy_paints, [same(0, 256), same(768, 900)])
+    }
+
+    #[test]
+    fn an_animation_scrolled_out_of_the_window_does_not_hold_the_margin_back() {
+        if RasterPool::global().threads() == 0 {
+            return;
+        }
+        // A large picture far above the window steps at every paint (more often than `QUIET`).
+        let (paints, margin) = changing_under(1000, Rect::new(0.0, 0.0, 300.0, 600.0));
+        assert!(paints >= 9 && margin == [true, true], "margin painted after {paints} of 10 changes: {margin:?}");
+    }
+
+    #[test]
+    fn a_large_part_that_keeps_changing_leaves_the_rest_of_the_margin_to_be_rastered() {
+        if RasterPool::global().threads() == 0 {
+            return;
+        }
+        // The top 500 rows of the window change at every paint: a good part of the canvas.
+        let (paints, margin) = changing_under(0, Rect::new(0.0, 0.0, 300.0, 500.0));
+        assert!(paints >= 9, "no background work after {paints} of 10 changes");
+        assert_eq!(margin, [false, true], "the untouched margin rows are painted, the changing ones wait for quiet");
     }
 
     #[test]

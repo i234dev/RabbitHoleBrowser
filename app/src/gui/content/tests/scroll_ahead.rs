@@ -114,3 +114,37 @@ fn the_kill_switch_restores_the_fixed_margins() {
     // 0.75 viewports ahead of the scroll (and a tile of alignment), as before.
     assert!(ahead <= 600.0 * 0.75 + 260.0, "{ahead}");
 }
+
+#[test]
+fn a_fling_past_an_animation_has_its_margin_rastered_on_the_way() {
+    if !rabbithole_engine::tiles::feature("AHEAD") || rabbithole_engine::layout::paint::pool::RasterPool::global().threads() == 0 || !rabbithole_engine::tiles::feature("PREPAINT") || !rabbithole_engine::tiles::feature("POOL") {
+        return;
+    }
+    let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    rabbithole_engine::tiles::set_test_override(Some(true));
+    let tab = 31_004;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    // A canvas that draws at every frame, at the top of a tall page: once scrolled past, its
+    // changes lie outside the painted window and must not count against the margin.
+    let html = "<html><body style='margin:0'><canvas id=c width=800 height=500></canvas>
+<div style='height:30000px;background:repeating-linear-gradient(#eef,#eef 40px,#fed 40px,#fed 80px)'>tall</div>
+<script>const c=document.getElementById('c').getContext('2d');let t=0;(function f(){t++;c.fillStyle='hsl('+t%360+',80%,50%)';c.fillRect(0,0,800,500);requestAnimationFrame(f)})();</script></body></html>";
+    load(&h, html);
+    wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+    std::thread::sleep(Duration::from_millis(600));
+    let mut y = 4000.0;
+    h.send(ToContent::Scroll { x: 0.0, y });
+    std::thread::sleep(Duration::from_millis(400));
+    while rx.try_recv().is_ok() {}
+    let before = stats(tab);
+    for _ in 0..60 {
+        y += 16.0;
+        h.send(ToContent::Scroll { x: 0.0, y });
+        std::thread::sleep(Duration::from_millis(16));
+        while rx.try_recv().is_ok() {}
+    }
+    let after = stats(tab);
+    let (arrived, paints) = (after.tiles_arrived - before.tiles_arrived, after.tiled_paints - before.tiled_paints);
+    assert!(paints > 0 && arrived > 0, "{arrived} margin tiles came from the background in {paints} paints");
+}
