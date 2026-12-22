@@ -597,3 +597,13 @@ fn the_old_capture_shows_the_frames_as_they_are_now() {
     assert_eq!(r, "ready");
     assert_eq!(pixel(&e, &mut page, 50, 50), [0, 0, 255]);
 }
+
+#[test]
+fn filters_of_the_pseudo_elements_apply_to_what_they_paint() {
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } #a { width: 100px; height: 100px; background: rgb(255, 0, 0); view-transition-name: a } ::view-transition-group(*) { animation-duration: 300s } ::view-transition-image-pair(a) { filter: invert(1) } ::view-transition-old(a) { animation: none; opacity: 1 } ::view-transition-new(a) { animation: none; opacity: 0 }</style><div id=a></div>");
+    let r = run(&e, &mut page, r#"
+        document.startViewTransition().ready.then(() => { window.result = 'ready'; });
+    "#);
+    assert_eq!(r, "ready");
+    assert_eq!(pixel(&e, &mut page, 50, 50), [0, 255, 255]);
+}

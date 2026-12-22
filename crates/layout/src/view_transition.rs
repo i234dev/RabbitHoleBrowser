@@ -178,11 +178,14 @@ fn transformed(s: &ComputedStyle, b: Rect, mut inner: Vec<DisplayItem>) -> Vec<D
     inner
 }
 
-/// Wrap `inner` in an offscreen layer for `opacity` and `blend` (as the
-/// painting of an element with these does).
-fn layered(out: &mut Vec<DisplayItem>, opacity: f32, blend: u8, inner: Vec<DisplayItem>) {
+/// Wrap `inner` in an offscreen layer for the `filter` of `s`, `opacity`
+/// and `blend` (as the painting of an element with these does).
+fn layered(out: &mut Vec<DisplayItem>, s: &ComputedStyle, opacity: f32, blend: u8, mut inner: Vec<DisplayItem>) {
     if inner.is_empty() {
         return;
+    }
+    if !s.filters.is_empty() {
+        inner = vec![DisplayItem::Filtered { bounds: EVERYWHERE, filters: s.filters.clone(), items: inner, svg: None }];
     }
     if opacity >= 1.0 && blend == 0 {
         out.extend(inner);
@@ -214,7 +217,7 @@ pub(crate) fn overlay(vt: &VtPaint, viewport: (f32, f32), decorate: &mut BoxPain
             group(&mut tree, &vt.groups, i, padding_box(s, root.border), decorate, capture);
         }
     }
-    layered(&mut out, s.opacity, s.mix_blend_mode, tree);
+    layered(&mut out, s, s.opacity, s.mix_blend_mode, tree);
     out.push(DisplayItem::PopFixed);
     out
 }
@@ -246,7 +249,7 @@ fn group(out: &mut Vec<DisplayItem>, groups: &[VtGroupPaint], i: usize, root: Re
         }
         let mut boxed = decorate(c, rect);
         boxed.extend(nested);
-        layered(&mut inner, c.opacity, c.mix_blend_mode, transformed(c, rect, boxed));
+        layered(&mut inner, c, c.opacity, c.mix_blend_mode, transformed(c, rect, boxed));
     }
     if inner.is_empty() {
         return;
@@ -255,7 +258,7 @@ fn group(out: &mut Vec<DisplayItem>, groups: &[VtGroupPaint], i: usize, root: Re
     let matrix = g.matrix.unwrap_or_else(|| own_transform(s, local));
     out.push(DisplayItem::PushTransform(rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, placed.x, placed.y], matrix)));
     // The group is its own stacking context: its opacity and blend apply to all of it.
-    layered(out, s.opacity, s.mix_blend_mode, inner);
+    layered(out, s, s.opacity, s.mix_blend_mode, inner);
     out.push(DisplayItem::PopTransform);
 }
 
@@ -290,7 +293,7 @@ fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, decorate: &mu
     }
     // The image pair is isolated: the images blend with each other only.
     let inner = if backdrop || alone { inner } else { vec![DisplayItem::Isolated { bounds: EVERYWHERE, items: inner }] };
-    layered(out, s.opacity, s.mix_blend_mode, transformed(s, rect, inner));
+    layered(out, s, s.opacity, s.mix_blend_mode, transformed(s, rect, inner));
 }
 
 /// An old or new image: the snapshot scaled to the content box the style
@@ -320,7 +323,7 @@ fn image(out: &mut Vec<DisplayItem>, s: &Rc<ComputedStyle>, animated: Option<f32
         }
     }
     // (A snapshot that filters its backdrop already holds the result of the page below.)
-    layered(out, animated.unwrap_or(s.opacity), if snap.backdrop || alone { 0 } else { s.mix_blend_mode }, transformed(s, boxed.border, inner));
+    layered(out, s, animated.unwrap_or(s.opacity), if snap.backdrop || alone { 0 } else { s.mix_blend_mode }, transformed(s, boxed.border, inner));
 }
 
 /// Where the snapshot lands in the image box `rect` under `object-fit`,
