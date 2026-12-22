@@ -653,22 +653,10 @@ impl<'a> Layouter<'a> {
         if b.pieces.is_some() {
             return;
         }
-        // Combined-upright compositions break like their text (a letter
-        // among letters), not like atomic inlines: (child, first, last).
-        // (Only vertical lines have them.)
-        let tcy: Vec<(usize, char, char)> = if !b.style.layout_transposed {
-            Vec::new()
-        } else {
-            b.children
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.wm_tcy)
-                .filter_map(|(i, c)| match c.children.first().and_then(|r| r.items.first()) {
-                    Some(InlineItem::Text { text, .. }) => Some((i, text.chars().next()?, text.chars().next_back()?)),
-                    _ => None,
-                })
-                .collect()
-        };
+        // Combined-upright compositions and ruby pairs break like their text
+        // (a letter among letters, the base's letters), not like atomic
+        // inlines (CSS Ruby 1 §3.4): (child, first, last).
+        let tcy: Vec<(usize, char, char)> = b.children.iter().enumerate().filter(|(_, c)| c.wm_tcy || c.ruby == 1).filter_map(|(i, c)| atomic_text_ends(c).map(|(first, last)| (i, first, last))).collect();
         let pieces = self.build_pieces(&b.items, &b.style, &tcy);
         b.aligned_inline = b.items.iter().any(|it| matches!(it, InlineItem::Open { style, .. } if style.layout_vertical_align() != VerticalAlign::Baseline));
         b.fallback_text = b.items.iter().any(|it| match it {
@@ -1373,6 +1361,19 @@ struct OpenInline {
     /// moves the box's start once placed (dropped at a line end, it does
     /// not).
     pending: f32,
+}
+
+/// The first and last characters of the text of a combined composition or a
+/// ruby pair's base.
+fn atomic_text_ends(b: &LayoutBox) -> Option<(char, char)> {
+    let holder = if b.ruby == 1 { b.children.iter().find(|c| c.ruby == 2)? } else { b.children.first()? };
+    let mut texts = holder.items.iter().filter_map(|it| match it {
+        InlineItem::Text { text, .. } => Some(text.trim_matches([' ', '\t', '\n', '\r', '\u{200B}'])),
+        _ => None,
+    }).filter(|t| !t.is_empty());
+    let head = texts.next()?;
+    let tail = texts.next_back().unwrap_or(head);
+    Some((head.chars().next()?, tail.chars().next_back()?))
 }
 
 /// Original text interval, with the margin and decoration at each side.

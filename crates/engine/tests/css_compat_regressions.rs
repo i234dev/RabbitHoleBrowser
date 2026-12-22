@@ -3370,6 +3370,18 @@ fn baseline_source_first_skips_a_legend_and_reaches_a_textarea_line() {
 }
 
 #[test]
+fn a_ruby_pair_keeps_the_line_breaking_classes_of_its_base() {
+    // No break between an opening parenthesis and the ruby, nor between the
+    // ruby and a closing one.
+    let (e, mut page) = load(
+        "<!doctype html><style>div { font: 20px/40px monospace; width: 1px; }</style>\
+         <div id=a>\u{3042}\u{ff08}<ruby>\u{3079}<rt>\u{308b}</ruby>\u{304b}</div><div id=b>\u{3042}<ruby>\u{3079}<rt>\u{308b}</ruby>\u{ff09}\u{304b}</div>",
+    );
+    let js = "['a', 'b'].map(id => Math.round(document.getElementById(id).offsetHeight / 40)).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "3 3");
+}
+
+#[test]
 fn relative_inline_boxes_move_the_right_way_in_vertical_lr() {
     let (e, mut page) = load(
         "<!doctype html><style>body { margin: 0; } div { writing-mode: vertical-lr; font: 20px/40px monospace; width: 100px; } span { position: relative; left: 30px; }</style><div><i id=a>a</i></div><div><span><i id=b>a</i></span></div>",
