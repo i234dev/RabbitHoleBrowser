@@ -607,6 +607,7 @@ impl From<ClientError> for FetchError {
         match e {
             ClientError::Timeout => FetchError::Timeout,
             ClientError::Io(m) => FetchError::Io(m),
+            ClientError::Blocked(m) => FetchError::Other(m),
         }
     }
 }
@@ -1252,6 +1253,11 @@ impl Fetcher {
         if !self.respect_robots || !top_level || !req.url.is_http() || req.url.path == "/robots.txt" {
             return Ok(());
         }
+        // The request itself reports the refusal; do not remember the origin
+        // as having no rules.
+        if self.net.access().is_some_and(|a| a.check_url(&req.url).is_err()) {
+            return Ok(());
+        }
         let origin = req.url.origin();
         let robots = match self.net.robots.get(&origin) {
             Some(r) => r,
@@ -1616,10 +1622,15 @@ impl Fetcher {
     pub fn fetch(&self, url: &Url) -> Result<Response, FetchError> {
         match url.scheme.as_str() {
             "http" | "https" => self.request(&Request::get(url.clone())),
-            "file" => match &self.network_broker {
-                Some(broker) => broker.read_file(url),
-                None => self.fetch_file(url),
-            },
+            "file" => {
+                if let Some(access) = self.net.access() {
+                    access.check_file_from(None).map_err(FetchError::Other)?;
+                }
+                match &self.network_broker {
+                    Some(broker) => broker.read_file(url),
+                    None => self.fetch_file(url),
+                }
+            }
             "data" => fetch_data(url),
             "about" => {
                 if url.path == "blank" || url.path.is_empty() {
@@ -1640,12 +1651,22 @@ impl Fetcher {
         }
     }
 
+    /// A non-http request: `file:` URLs are for the operator and for `file:`
+    /// documents, never for web pages.
+    fn fetch_local(&self, req: &Request) -> Result<Response, FetchError> {
+        if let Some(access) = self.net.access().filter(|_| req.url.scheme == "file") {
+            let opaque = req.opaque_client.then(Url::default);
+            access.check_file_from(opaque.as_ref().or(req.initiator.as_ref()).or(req.referer.as_ref())).map_err(FetchError::Other)?;
+        }
+        self.fetch(&req.url)
+    }
+
     /// Perform an arbitrary request (GET/POST/...): redirects (303 and
     /// 301/302 on POST become GET, as in browsers), cookies (SameSite
     /// aware), referrer policy, HTTP cache, HTTP/2 when available.
     pub fn request(&self, req: &Request) -> Result<Response, FetchError> {
         if !req.url.is_http() {
-            return self.fetch(&req.url);
+            return self.fetch_local(req);
         }
         self.check_robots(req)?;
         let Some(log) = self.log.clone() else { return self.request_inner(req) };
@@ -1696,7 +1717,7 @@ impl Fetcher {
         }
         if !req.url.is_http() {
             if req.url.scheme == "data" || req.url.scheme == "about" || req.url.scheme == "file" {
-                let r = self.fetch(&req.url)?;
+                let r = self.fetch_local(&req)?;
                 return Ok(ApiResponse { url_list: vec![r.url.clone()], response: r, kind: ResponseType::Basic, redirected: false });
             }
             return Err(FetchError::UnsupportedScheme(req.url.scheme.clone()));
@@ -1730,7 +1751,7 @@ impl Fetcher {
     /// and the cache are handled like `request`.
     pub fn request_stream(&self, req: &Request) -> Result<StreamedResponse, FetchError> {
         if !req.url.is_http() {
-            let r = self.fetch(&req.url)?;
+            let r = self.fetch_local(req)?;
             let len = r.body.len() as u64;
             return Ok(StreamedResponse {
                 url: r.url,
@@ -1769,7 +1790,7 @@ impl Fetcher {
             return Err(FetchError::Other("downloads are performed by the browser process".into()));
         }
         if !req.url.is_http() {
-            let resp = self.fetch(&req.url)?;
+            let resp = self.fetch_local(req)?;
             std::fs::write(dest, &resp.body).map_err(|e| FetchError::Io(e.to_string()))?;
             progress(resp.body.len() as u64, Some(resp.body.len() as u64));
             return Ok(Response { body: Vec::new(), ..resp });
@@ -2166,6 +2187,10 @@ impl Fetcher {
                 if let Some(last) = url_list.last_mut() {
                     *last = url.clone();
                 }
+            }
+            // Every hop, before the cache, cookies or the network.
+            if let Some(access) = self.net.access() {
+                access.check_url(&url).map_err(FetchError::Other)?;
             }
             let referer = referrer_source.as_ref().and_then(|r| cors::referrer_for(r, &url, policy));
             referrer_source = referer.as_deref().and_then(Url::parse_absolute);

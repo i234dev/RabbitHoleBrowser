@@ -184,11 +184,15 @@ fn await_response_start(io: &mut io::BufReader<Stream>, token: &CancelToken, lim
 pub enum ClientError {
     Timeout,
     Io(String),
+    /// Refused by the access policy; the text is the whole message.
+    Blocked(String),
 }
 
 impl From<io::Error> for ClientError {
     fn from(e: io::Error) -> Self {
-        if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock {
+        if let Some(message) = transport::refusal(&e) {
+            ClientError::Blocked(message)
+        } else if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock {
             ClientError::Timeout
         } else {
             ClientError::Io(e.to_string())
@@ -559,7 +563,7 @@ impl Client {
                 let no_h2 = self.origins.lock().unwrap().get(key).map(|o| o.no_h2).unwrap_or(false);
                 let port = req.url.port.or(req.url.default_port()).unwrap_or(80);
                 let alpn = if no_h2 { Alpn::Http1 } else { Alpn::H2OrHttp1 };
-                let connected = transport::connect(&req.url.scheme, &req.url.host, port, alpn, timeout);
+                let connected = transport::connect_with(&req.url.scheme, &req.url.host, port, alpn, timeout, self.access.as_deref());
                 let connected = match connected {
                     Ok(c) => c,
                     Err(e) => {

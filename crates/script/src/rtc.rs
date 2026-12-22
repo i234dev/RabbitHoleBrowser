@@ -1,5 +1,6 @@
 //! Native peer handles are owned by the realm and closed on explicit close
 //! or when the wrapper is collected. No JS callback runs while a handle is borrowed.
+use crate::env::with_env;
 use crate::fetch::{buffer_source_bytes, make_array_buffer};
 use crate::host::{arg, arg_str};
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
@@ -45,14 +46,19 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     // Until the browser has mDNS masking or an interface disclosure permission,
     // only advertise loopback host candidates. Relay-only disables host ICE.
     let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
-    let addresses = if realm.to_boolean(&arg(args, 0)) {
+    // A realm without a fetcher has no policy to obey: give it no interface.
+    let fetcher = with_env(|env| env.media_fetcher());
+    let addresses = if realm.to_boolean(&arg(args, 0)) && fetcher.is_some() {
         &ips[..]
     } else {
         &[]
     };
     let identity = arg(args, 1).as_object().and_then(|id| realm.host_data::<Certificate>(id));
     let result = Peer::bind_with_certificate(addresses, identity);
-    let peer = operation(realm, result)?;
+    let mut peer = operation(realm, result)?;
+    if let Some(access) = fetcher.and_then(|f| f.net.access().cloned()) {
+        peer.set_destination_filter(move |to| access.check_datagram(to));
+    }
     let id = realm.new_object();
     realm.set_host_data(id, Box::new(Some(peer)));
     Ok(Value::Object(id))

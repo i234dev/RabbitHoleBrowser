@@ -259,6 +259,10 @@ impl WebSocket {
             fail(&shared, &ev_tx, "Restricted network port".into());
             return Ok(WebSocket { shared, events, cmd, url });
         }
+        if let Some(Err(refusal)) = fetcher.net.access().map(|a| a.check_url(&url)) {
+            fail(&shared, &ev_tx, refusal);
+            return Ok(WebSocket { shared, events, cmd, url });
+        }
         let fetcher = fetcher.clone();
         let protocols = protocols.to_vec();
         let initiator = initiator.cloned();
@@ -442,6 +446,9 @@ fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Opti
         fetcher.blocked_requests.fetch_add(1, Ordering::Relaxed);
         return Err(format!("blocked ad/tracker host: {}", url.host));
     }
+    if let Some(access) = fetcher.net.access() {
+        access.check_url(url)?;
+    }
     let key = handshake_key(rabbithole_sandbox::random_bytes)?;
     match handshake_h1(fetcher, url, protocols, initiator, &key) {
         Err(HandshakeError::Connection(e)) if url.scheme == "wss" => handshake_h2(fetcher, url, protocols, initiator).map_err(|h2| if h2.is_empty() { e } else { h2 }),
@@ -520,7 +527,8 @@ fn handshake_response(fetcher: &Fetcher, http_url: &Url, ctx: &CookieContext, pr
 /// not available (the HTTP/1.1 error is reported instead).
 fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, String> {
     let port = url.port.or(url.default_port()).unwrap_or(443);
-    let Ok(c) = transport::connect(&url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout) else { return Err(String::new()) };
+    let access = fetcher.net.access().map(|a| &**a);
+    let Ok(c) = transport::connect_with(&url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout, access) else { return Err(String::new()) };
     if !c.h2 {
         return Err(String::new());
     }
@@ -559,7 +567,8 @@ fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: O
 fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>, key: &str) -> Result<Handshake, HandshakeError> {
     use HandshakeError::{Connection, Response};
     let port = url.port.or(url.default_port()).unwrap_or(80);
-    let c = transport::connect(&url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout).map_err(|e| Connection(e.to_string()))?;
+    let access = fetcher.net.access().map(|a| &**a);
+    let c = transport::connect_with(&url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout, access).map_err(|e| Connection(e.to_string()))?;
     let mut conn = H1Conn::new(c.stream, false);
     let http_url = {
         let mut u = url.clone();
