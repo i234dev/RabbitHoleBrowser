@@ -1553,8 +1553,11 @@ fn typed_bit(name: &str) -> u8 {
 /// A non-negative number with a known length unit or `%` (`12px`, `.5em`, `50%`) written for a
 /// plain sizing property: valid as written, so it needs no tokenizing.
 fn plain_size_value(name: &str, value: &str) -> bool {
-    if !matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height") { return false; }
+    let inset = matches!(name, "top" | "right" | "bottom" | "left");
+    if !inset && !matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height") { return false; }
     let v = value.trim();
+    // (Insets take negative lengths.)
+    let v = if inset { v.strip_prefix('-').unwrap_or(v) } else { v };
     let split = v.bytes().position(|b| !(b.is_ascii_digit() || b == b'.')).unwrap_or(v.len());
     let (num, unit) = v.split_at(split);
     num.bytes().any(|b| b.is_ascii_digit()) && num.bytes().filter(|&b| b == b'.').count() <= 1
@@ -1582,13 +1585,13 @@ fn checked_property(name: &str) -> bool {
         || rabbithole_style::SvgGeometry::property(name)
         || rabbithole_style::props::effects::radius_property(name)
         || rabbithole_style::cascade::integer_validator(name).is_some()
-        || matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "contain-intrinsic-size")
+        || matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "contain-intrinsic-size" | "top" | "right" | "bottom" | "left" | "overlay")
         || wrap_property(name)
         || font_props::handles(name)
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
         || transforms::handles(name) || timeline::handles(name) || trigger::is_property(name) || gaps::handles(name) || scroll_edge_property(name)
-        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
+        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
 /// One `contain-intrinsic-*` value at the start of `parts`
@@ -1754,6 +1757,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random-item"))) {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
     }
+    if name == "overlay" && rabbithole_style::cascade::supports_declaration(name, tokens) == Some(false) { return None; }
     if border_image::handles(name) { return border_image::specified(name, tokens); }
     if let Some(v) = background::specified(name, tokens) { return v; }
     if let Some(v) = border_specified(name, tokens) { return v; }
@@ -2313,7 +2317,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         }
         return rabbithole_style::color_model::alpha_specified(c);
     }
-    if matches!(name, "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::flex::alignment_property(name) {
+    if matches!(name, "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::flex::alignment_property(name) {
         let parts = rabbithole_style::values::components(tokens);
         if let [value] = parts.as_slice() {
             if let Some(k) = rabbithole_style::values::ident(value).filter(|k| css_wide(k)) {
@@ -2325,7 +2329,8 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             if name == "anchor-name" { return rabbithole_style::props::anchor::names(&parts).map(|names| if names.is_empty() { "none".into() } else { names.join(", ") }); }
             if name == "position-anchor" {
                 let [c] = parts.as_slice() else { return None };
-                return if rabbithole_style::values::is_ident(c,"auto") { Some("auto".into()) } else { rabbithole_style::props::anchor::dashed_ident(c).map(str::to_owned) };
+                let keyword = ["normal","none","auto","match-parent"].into_iter().find(|k| rabbithole_style::values::is_ident(c,k));
+                return keyword.map(str::to_owned).or_else(|| rabbithole_style::props::anchor::dashed_ident(c).map(str::to_owned));
             }
             if name == "position-visibility" { return rabbithole_style::props::anchor::PositionVisibility::parse(&parts).map(|v| v.css().into()); }
             if name == "position-try" { return rabbithole_style::props::anchor::TryOrder::shorthand(&parts).map(|(order,list)| order.shorthand_css(&list,false)); }
@@ -2344,7 +2349,9 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
         let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
         if !substituted && !wide {
-            if parts.is_empty() || parts.len() > count {
+            // (A CSS-wide keyword is only valid on its own.)
+            if parts.is_empty() || parts.len() > count
+                || (parts.len() > 1 && parts.iter().any(|c| rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)))) {
                 return None;
             }
             rabbithole_style::install_supports_validator();
@@ -2357,8 +2364,10 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         return result;
     }
     {
-        let physical = logical_validation(name).map_or(name, |(p, _)| p);
-        if matches!(physical, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height")
+        // (Shorthands of several values were checked value by value above.)
+        let single = rabbithole_style::values::components(tokens).len() == 1;
+        let physical = match logical_validation(name) { Some((p, count)) if count == 1 || single => p, Some(_) => "", None => name };
+        if matches!(physical, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "top" | "right" | "bottom" | "left")
             && !rabbithole_style::specified_math::pending_substitution(tokens)
         {
             let parts = rabbithole_style::values::components(tokens);

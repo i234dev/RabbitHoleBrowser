@@ -3197,3 +3197,15 @@ fn initial_letter_drops_the_first_letter_over_the_lines_of_text() {
         out.join(' ')";
     assert_eq!(eval(&e, &mut page, js), "true true false true true true true true true true true true");
 }
+
+#[test]
+fn inset_and_anchor_keyword_values_are_validated_and_serialized() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'), out = []; \
+        for (const [p, v] of [['top','60'], ['top','10px 20%'], ['left','min-content'], ['inset-block','inherit auto'], ['overlay','browser'], ['inset-inline','0'], ['top','-4px'], ['position-anchor','none'], ['position-visibility','no-overflow anchors-valid']]) { \
+          t.style.cssText = ''; t.style.setProperty(p, v); out.push(t.style.getPropertyValue(p)); } out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "|||||0px|-4px|none|anchor-valid no-overflow");
+    let js = "const u = document.getElementById('t'); u.style.cssText = ''; ['top','right','bottom'].forEach(p => u.style[p] = '-30px'); \
+        u.style.left = '40px'; u.style.insetBlock = '1px 2px'; [u.style.left, u.style.insetBlock].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "40px|1px 2px");
+}

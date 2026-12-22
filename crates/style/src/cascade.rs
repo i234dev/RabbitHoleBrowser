@@ -6758,6 +6758,14 @@ pub fn sizing_value_valid(name: &str, value: &[Token]) -> Option<bool> {
     let max = match name {
         "width" | "height" | "min-width" | "min-height" => false,
         "max-width" | "max-height" => true,
+        // Insets (CSS Position 3): `auto | <length-percentage>`; the
+        // math and anchor functions are left to their own parsers.
+        "top" | "right" | "bottom" | "left" => {
+            if value.iter().any(|t| matches!(t, Token::Function(_))) { return None; }
+            let comps = values::components(value);
+            let [c] = comps.as_slice() else { return Some(false) };
+            return Some(values::is_ident(c, "auto") || values::parse_length(c).is_some());
+        }
         _ => return None,
     };
     if value.iter().any(|t| matches!(t, Token::Function(_))) {
@@ -6961,7 +6969,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if name == "anchor-scope" { return Some(props::anchor::AnchorScope::parse(&values::components(value)).is_some()); }
     if name == "anchor-name" { return Some(props::anchor::names(&values::components(value)).is_some()); }
-    if name == "position-anchor" { return Some(matches!(values::components(value).as_slice(), [c] if values::is_ident(c,"auto") || props::anchor::dashed_ident(c).is_some())); }
+    if name == "position-anchor" { return Some(matches!(values::components(value).as_slice(), [c] if ["normal","none","auto","match-parent"].iter().any(|k| values::is_ident(c,k)) || props::anchor::dashed_ident(c).is_some())); }
     if name == "position-visibility" { return Some(props::anchor::PositionVisibility::parse(&values::components(value)).is_some()); }
     if name == "position-try" { return Some(props::anchor::TryOrder::shorthand(&values::components(value)).is_some()); }
     if name == "position-try-order" { return Some(matches!(values::components(value).as_slice(), [v] if props::anchor::TryOrder::parse(v).is_some())); }
