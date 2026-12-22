@@ -725,9 +725,22 @@ fn compile_job(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Val
     settle(realm, r)
 }
 
+/// Web IDL `optional object importObject`: omitted, or an object.
+fn require_import_object(realm: &mut Realm, imports: &Value) -> JsResult<()> {
+    if !imports.is_undefined() && !imports.is_object() {
+        return Err(realm.throw_type_error("WebAssembly: the imports argument must be an object"));
+    }
+    Ok(())
+}
+
 fn wa_instantiate(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let src = arg(args, 0);
     let imports = arg(args, 1);
+    if let Err(e) = require_import_object(realm, &imports) {
+        let (p, _, rej) = realm.new_promise();
+        realm.call(Value::Object(rej), Value::Undefined, &[e])?;
+        return Ok(Value::Object(p));
+    }
     if let Some(id) = host::<WModule>(realm, &src) {
         return Ok(defer(realm, Rc::new(()), vec![Value::Object(id), imports], instantiate_module_job));
     }
@@ -927,6 +940,7 @@ fn module_custom_sections(realm: &mut Realm, _this: Value, args: &[Value]) -> Js
 fn instance_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     require_new(realm, "Instance")?;
     let cm = this_module(realm, &arg(args, 0))?;
+    require_import_object(realm, &arg(args, 1))?;
     let inst = instantiate(realm, &cm, arg(args, 1))?;
     let d = st(realm).protos.instance;
     let p = realm.proto_from_new_target(d);

@@ -205,3 +205,19 @@ fn worker_and_shared_worker_interface_objects_have_length_one() {
     let out = run(&mut env, &mut host, "console.log(Worker.length, SharedWorker.length);");
     assert_eq!(out, vec!["1 1".to_string()]);
 }
+
+#[test]
+fn a_webassembly_import_object_is_an_object_or_omitted() {
+    let (mut env, mut host) = setup("");
+    run(&mut env, &mut host, r#"
+      const bytes = new Uint8Array([0,97,115,109,1,0,0,0]);
+      const m = new WebAssembly.Module(bytes);
+      const kind = (run) => new Promise((resolve) => resolve(run())).then(() => 'ok', (e) => e.name);
+      Promise.all([null, true, 1, '', undefined, {}].flatMap((v) => [
+        kind(() => new WebAssembly.Instance(m, v)), kind(() => WebAssembly.instantiate(m, v)), kind(() => WebAssembly.instantiate(bytes, v)),
+      ])).then((r) => console.log('r', r.join()));
+    "#);
+    let observed = until_log(&mut env, &mut host, "r ");
+    let expected = format!("r {},{}", ["TypeError"; 12].join(","), ["ok"; 6].join(","));
+    assert!(observed.iter().any(|l| *l == expected), "{observed:?}");
+}
