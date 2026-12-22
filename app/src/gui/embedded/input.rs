@@ -22,11 +22,71 @@ enum Target {
     Blocked,
 }
 
-#[derive(Clone, Copy)]
+/// The linear part of the map from an owner's box to the box of a frame it
+/// draws rotated, scaled or skewed (`Placement.warp` without its offset, so it
+/// maps distances): `x' = a x + c y`, `y' = b x + d y`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Turn([f32; 4]);
+
+impl Turn {
+    #[cfg(any(test, target_os = "android"))]
+    const NONE: Turn = Turn([1.0, 0.0, 0.0, 1.0]);
+
+    /// A map that cannot be followed back (singular, not finite) moves nothing: none.
+    #[cfg(any(test, target_os = "android"))]
+    fn of(warp: Option<[f32; 6]>) -> Turn {
+        let turn = warp.map_or(Turn::NONE, |w| Turn([w[0], w[1], w[2], w[3]]));
+        if turn.inverse().is_some() { turn } else { Turn::NONE }
+    }
+
+    fn inverse(self) -> Option<Turn> {
+        let [a, b, c, d] = self.0;
+        let det = a * d - b * c;
+        let inv = [d / det, -b / det, -c / det, a / det];
+        (det.is_finite() && self.0.iter().chain(&inv).all(|v| v.is_finite())).then_some(Turn(inv))
+    }
+
+    fn apply(self, (x, y): Point) -> Point {
+        let [a, b, c, d] = self.0;
+        let (u, v) = (a * x + c * y, b * x + d * y);
+        // A quarter turn leaves rounding dust on the other axis; dust would chain.
+        let dust = (x.abs() + y.abs()) * 1e-5;
+        (if u.abs() <= dust { 0.0 } else { u }, if v.abs() <= dust { 0.0 } else { v })
+    }
+}
+
+/// A distance in gesture space in the space of the frame under `turns` (its own first).
+fn into_frame(turns: &[Turn], d: Point) -> Point {
+    turns.iter().rev().fold(d, |d, turn| turn.apply(d))
+}
+
+/// The way back. `turns` hold invertible maps only (see [`Turn::of`]).
+fn out_of_frame(turns: &[Turn], d: Point) -> Point {
+    turns.iter().fold(d, |d, turn| turn.inverse().map_or(d, |inv| inv.apply(d)))
+}
+
+/// Per axis, no further than `limit` and never against it.
+fn within((x, y): Point, limit: Point) -> Point {
+    (x.clamp(limit.0.min(0.0), limit.0.max(0.0)), y.clamp(limit.1.min(0.0), limit.1.max(0.0)))
+}
+
+/// What the user's last gesture still allows a child to hand back.
+///
+/// `remaining` is in *gesture space*: CSS px of the page's viewport, as the
+/// finger or wheel moved. A child answers in its own space, so its answer is
+/// mapped back through `turns` before it is measured against the allowance,
+/// and no frame at any depth can move by more, per axis of the screen, than
+/// the gesture gave.
+///
+/// `turns` (the child first, then its owners; empty: no map) is only filled by
+/// a touch drag: the content follows the finger. A wheel step is not turned.
+/// It moves every frame along its own axes, as other browsers do.
+#[derive(Clone)]
 struct Wheel {
     route: Route,
     remaining: Point,
     at: Instant,
+    turns: Vec<Turn>,
 }
 
 #[derive(Default)]
@@ -43,7 +103,7 @@ pub(super) struct Input {
     /// A press on a placeholder and where it started (CSS px).
     hole: Cell<Option<(Key, Point)>>,
     retry: Cell<Option<Key>>,
-    wheel: Cell<Option<Wheel>>,
+    wheel: RefCell<Option<Wheel>>,
     root_scroll: Cell<Option<Point>>,
     /// Where the finger of the current touch sequence goes, latched by its
     /// `Touch Start` for the whole sequence.
@@ -53,9 +113,9 @@ pub(super) struct Input {
     /// The finger of the sequence (for the cancel a revoked child gets).
     touch_id: Cell<u32>,
     /// The child that took the current Android touch drag, if any.
-    #[cfg(target_os = "android")]
+    #[cfg(any(test, target_os = "android"))]
     drag: Cell<Option<Route>>,
-    #[cfg(target_os = "android")]
+    #[cfg(any(test, target_os = "android"))]
     vertical: Cell<bool>,
 }
 
@@ -98,9 +158,9 @@ impl Input {
         if let Some((owner, button)) = self.press.get() {
             if owner == target { self.press.set(Some((Target::Blocked, button))); }
         }
-        if self.wheel.get().is_some_and(|w| w.route == route) { self.wheel.set(None); }
+        if self.wheel.borrow().as_ref().is_some_and(|w| w.route == route) { self.wheel.replace(None); }
         if self.touch.get() == Some(target) { self.touch.set(Some(Target::Blocked)); }
-        #[cfg(target_os = "android")]
+        #[cfg(any(test, target_os = "android"))]
         if self.drag.get() == Some(route) { self.drag.set(None); }
     }
 
@@ -123,29 +183,35 @@ impl Input {
 
     // Only a recent physical wheel or touch gesture can authorize a child
     // to request viewport scrolling. Never let a renderer invent momentum.
-    fn allowance(&self, route: Route, dx: f32, dy: f32) {
+    // (dx, dy) is in gesture space (see `Wheel`).
+    fn allowance(&self, route: Route, (dx, dy): Point, turns: Vec<Turn>) {
         let (x, y) = self.balance(route);
-        self.wheel.set(Some(Wheel {
+        self.wheel.replace(Some(Wheel {
             route,
             remaining: ((x + dx).clamp(-4096.0, 4096.0), (y + dy).clamp(-4096.0, 4096.0)),
             at: Instant::now(),
+            turns,
         }));
     }
 
     fn balance(&self, route: Route) -> Point {
-        self.wheel.get().filter(|w| w.route == route && w.at.elapsed() < Duration::from_secs(1))
+        self.wheel.borrow().as_ref().filter(|w| w.route == route && w.at.elapsed() < Duration::from_secs(1))
             .map_or((0.0, 0.0), |w| w.remaining)
     }
 
-    fn consume(&self, route: Route, dx: f32, dy: f32) -> Point {
-        if !dx.is_finite() || !dy.is_finite() { return (0.0, 0.0); }
+    /// Take from the allowance what `route` asks for, in its own space.
+    /// Returns the distance granted in gesture space, and the maps to use.
+    fn consume(&self, route: Route, dx: f32, dy: f32) -> (Point, Vec<Turn>) {
+        let none = ((0.0, 0.0), Vec::new());
+        if !dx.is_finite() || !dy.is_finite() { return none; }
         let (x, y) = self.balance(route);
-        let dx = dx.clamp(x.min(0.0), x.max(0.0));
-        let dy = dy.clamp(y.min(0.0), y.max(0.0));
-        if dx != 0.0 || dy != 0.0 {
-            self.wheel.set(self.wheel.get().map(|w| Wheel { remaining: (x - dx, y - dy), ..w }));
-        }
-        (dx, dy)
+        let mut wheel = self.wheel.borrow_mut();
+        let Some(wheel) = wheel.as_mut().filter(|w| w.route == route) else { return none };
+        let asked = out_of_frame(&wheel.turns, (dx, dy));
+        if !asked.0.is_finite() || !asked.1.is_finite() { return none; }
+        let used = within(asked, (x, y));
+        if used != (0.0, 0.0) { wheel.remaining = (x - used.0, y - used.1); }
+        (used, wheel.turns.clone())
     }
 }
 
@@ -249,16 +315,19 @@ impl Tree {
     /// Pick the child that takes an Android touch drag. An unscrollable
     /// nested frame yields to its closest scrollable ancestor, even when
     /// both live in different processes.
-    #[cfg(target_os = "android")]
+    #[cfg(any(test, target_os = "android"))]
     pub(in crate::gui) fn begin_scroll(&self, css: Point, scroll: Point, vertical: bool) -> bool {
         self.input.drag.set(None);
-        self.input.wheel.set(None);
+        self.input.wheel.replace(None);
         self.input.vertical.set(vertical);
         let mut layer = self.display.hit(css.0, css.1, scroll);
         while let Some(hit) = layer.filter(|h| h.interactive) {
             let Some(pos) = self.position(hit.route) else { return false };
             let Some(doc) = &self.nodes[pos].document else { return false };
             let (mx, my) = doc.bounds();
+            // The frame's axis the finger moves along, when it is turned.
+            let (ax, ay) = into_frame(&self.turns(hit.route), if vertical { (0.0, 1.0) } else { (1.0, 0.0) });
+            let vertical = ay.abs() >= ax.abs();
             let viewport = if vertical { !doc.state.scroll_lock_y && my > 0.0 } else { !doc.state.scroll_lock_x && mx > 0.0 };
             let local = self.display.point(hit, css.0, css.1);
             let inner = doc.frame.as_ref().is_some_and(|f| f.scroll_container_at_axis(local, doc.scroll, vertical));
@@ -269,6 +338,19 @@ impl Tree {
             layer = self.display.layer(self.nodes[pos].owner);
         }
         false
+    }
+
+    /// The maps from the screen into `route`, its own first.
+    #[cfg(any(test, target_os = "android"))]
+    fn turns(&self, mut route: Route) -> Vec<Turn> {
+        let mut turns = Vec::new();
+        for _ in 0..self.nodes.len() {
+            turns.push(Turn::of(self.display.layer(route).and_then(|p| p.warp)));
+            let Some(owner) = self.position(route).map(|p| self.nodes[p].owner) else { break };
+            if owner.tab & super::CHILD == 0 { break; }
+            route = owner;
+        }
+        turns
     }
 
     /// What the page under the current touch sequence needs from the UI:
@@ -340,7 +422,7 @@ impl Tree {
 
     pub(in crate::gui) fn captures_wheel(&self, css: Point, scroll: Point) -> bool {
         let target = self.target(css, scroll);
-        if !matches!(target, Target::Child(_)) { self.input.wheel.set(None); }
+        if !matches!(target, Target::Child(_)) { self.input.wheel.replace(None); }
         target != Target::Root
     }
 
@@ -367,7 +449,7 @@ impl Tree {
                 doc.handle.send(ToContent::Touch { seq: 0, phase: TouchPhase::Cancel, id: self.input.touch_id.get(), x: 0.0, y: 0.0, mods: Modifiers::default(), cancelable: false });
             }
         }
-        self.input.wheel.set(None);
+        self.input.wheel.replace(None);
         self.input.keys.borrow_mut().clear();
         self.input.select_intent.set(None);
         self.input.paused.set(true);
@@ -438,14 +520,14 @@ impl Tree {
                 self.input.hole.set(None);
                 if let Some(hole) = self.hole_at((x, y), scroll) {
                     // Browser chrome: the parent renderer never sees this press.
-                    self.input.wheel.set(None);
+                    self.input.wheel.replace(None);
                     self.hover(None, root, mods);
                     self.input.press.set(Some((Target::Blocked, button)));
                     if button == 0 && hole.retry { self.input.hole.set(Some((hole.key, (x, y)))); }
                     return true;
                 }
                 let target = self.target((x, y), scroll);
-                self.input.wheel.set(None);
+                self.input.wheel.replace(None);
                 self.hover(Some(target), root, mods);
                 let click_count = if self.input.focus.get() == target { click_count } else { 1 };
                 self.input.focus(target);
@@ -518,13 +600,18 @@ impl Tree {
                     _ => true,
                 };
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(test, target_os = "android"))]
             &ToContent::TouchScroll { x, y, dx, dy } => {
                 let Some(route) = self.input.drag.get() else { return false };
                 if let (Some(p), Some(doc)) = (self.display.layer(route), self.document(route)) {
                     let (x, y) = self.display.point(p, x, y);
-                    let (dx, dy) = crate::gui::touch::frame_step(self.input.vertical.get(), dx, dy);
-                    self.input.allowance(route, dx, dy);
+                    // The axis is latched on the screen; the child then
+                    // moves so that its content follows the finger.
+                    let step = crate::gui::touch::frame_step(self.input.vertical.get(), dx, dy);
+                    let turns = self.turns(route);
+                    let (dx, dy) = into_frame(&turns, step);
+                    let (dx, dy) = if dx.is_finite() && dy.is_finite() { (dx, dy) } else { step };
+                    self.input.allowance(route, step, turns);
                     doc.touched.set(true);
                     doc.handle.send(ToContent::TouchScroll {
                         x: x.clamp(0.0, doc.view.viewport.width),
@@ -539,12 +626,12 @@ impl Tree {
                 if !dx.is_finite() || !dy.is_finite() { return true; }
                 if let Target::Child(route) = target {
                     if let Some((doc, x, y)) = self.at(route, x, y) {
-                        if !scrolled { self.input.allowance(route, dx, dy); }
+                        if !scrolled { self.input.allowance(route, (dx, dy), Vec::new()); }
                         doc.touched.set(true);
                         doc.handle.send(ToContent::Wheel { x, y, dx, dy, mods, scrolled, precise });
                     }
                 } else {
-                    self.input.wheel.set(None);
+                    self.input.wheel.replace(None);
                 }
                 return target != Target::Root;
             }
@@ -664,23 +751,32 @@ impl Tree {
         // allowance below still bounds what a child can hand back.
         #[cfg(not(target_os = "android"))]
         if !self.display.current(tab.scroll) || self.display.interactive(route) != Some(true) { return; }
-        let (mut dx, mut dy) = self.input.consume(route, dx, dy);
+        let locks = (tab.state.scroll_lock_x, tab.state.scroll_lock_y);
+        self.chain(pos, route, (dx, dy), locks);
+    }
+
+    /// Scroll the child at `pos` by what it could not use itself, then its
+    /// owners, then the page. `rest` stays in gesture space (see `Wheel`).
+    fn chain(&mut self, pos: usize, route: Route, asked: Point, locks: (bool, bool)) {
+        let (mut rest, turns) = self.input.consume(route, asked.0, asked.1);
         // Chain only the unconsumed portion up the browser's owner tree.
         let mut current = pos;
-        for _ in 0..self.nodes.len() {
-            if dx == 0.0 && dy == 0.0 { return; }
+        for level in 0..self.nodes.len() {
+            if rest == (0.0, 0.0) { return; }
             let node = &mut self.nodes[current];
             let Some(doc) = node.document.as_mut() else { return };
+            let turns = &turns[level.min(turns.len())..];
+            let (dx, dy) = into_frame(turns, rest);
             let (x, y) = doc.scroll;
             let (mx, my) = doc.bounds();
             let (nx, rx) = step(x, mx, dx, doc.state.scroll_lock_x);
             let (ny, ry) = step(y, my, dy, doc.state.scroll_lock_y);
             if (nx, ny) != (x, y) { doc.scroll_to(nx, ny); }
-            (dx, dy) = (rx, ry);
+            rest = within(out_of_frame(turns, (rx, ry)), rest);
             let owner = node.owner;
             if owner.tab & super::CHILD == 0 {
-                let dx = if tab.state.scroll_lock_x { 0.0 } else { dx };
-                let dy = if tab.state.scroll_lock_y { 0.0 } else { dy };
+                let dx = if locks.0 { 0.0 } else { rest.0 };
+                let dy = if locks.1 { 0.0 } else { rest.1 };
                 if dx != 0.0 || dy != 0.0 { self.input.root_scroll.set(Some((dx, dy))); }
                 return;
             }
@@ -718,7 +814,14 @@ fn step(at: f32, max: f32, delta: f32, locked: bool) -> (f32, f32) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::view::Display;
+    use super::super::{FrameLoad, Node};
     use super::*;
+    use crate::gui::content::{Frame, Pixels, ViewSize};
+    use rabbithole_engine::gfx::Color;
+    use rabbithole_engine::net::{Request, Url};
+    use rabbithole_engine::{RemoteAnchor, RemoteFrame};
+    use std::sync::Arc;
 
     const CHILD: Route = Route { tab: 1 << 63, epoch: 7 };
     const NEXT: Route = Route { tab: 1 << 63, epoch: 8 };
@@ -821,19 +924,19 @@ mod tests {
     fn wheel_replies_require_a_recent_matching_gesture_and_cannot_replay_it() {
         let input = Input::default();
         let zero = (0.0, 0.0);
-        assert_eq!(input.consume(CHILD, 1.0, 2.0), zero);
-        input.allowance(CHILD, -12.0, 40.0);
-        assert_eq!(input.consume(NEXT, -12.0, 40.0), zero);
-        assert_eq!(input.consume(CHILD, f32::NAN, 1.0), zero);
-        assert_eq!(input.consume(CHILD, 4.0, -30.0), zero);
-        assert_eq!(input.consume(CHILD, -80.0, 5.0), (-12.0, 5.0));
-        assert_eq!(input.consume(CHILD, -1.0, 90.0), (0.0, 35.0));
-        assert_eq!(input.consume(CHILD, -12.0, 40.0), zero);
-        input.allowance(CHILD, 0.0, 20.0);
+        assert_eq!(input.consume(CHILD, 1.0, 2.0).0, zero);
+        input.allowance(CHILD, (-12.0, 40.0), Vec::new());
+        assert_eq!(input.consume(NEXT, -12.0, 40.0).0, zero);
+        assert_eq!(input.consume(CHILD, f32::NAN, 1.0).0, zero);
+        assert_eq!(input.consume(CHILD, 4.0, -30.0).0, zero);
+        assert_eq!(input.consume(CHILD, -80.0, 5.0).0, (-12.0, 5.0));
+        assert_eq!(input.consume(CHILD, -1.0, 90.0).0, (0.0, 35.0));
+        assert_eq!(input.consume(CHILD, -12.0, 40.0).0, zero);
+        input.allowance(CHILD, (0.0, 20.0), Vec::new());
         input.revoke(CHILD);
-        assert_eq!(input.consume(CHILD, 0.0, 20.0), zero);
-        input.wheel.set(Some(Wheel { route: CHILD, remaining: (1.0, 1.0), at: Instant::now() - Duration::from_secs(2) }));
-        assert_eq!(input.consume(CHILD, 1.0, 1.0), zero);
+        assert_eq!(input.consume(CHILD, 0.0, 20.0).0, zero);
+        input.wheel.replace(Some(Wheel { route: CHILD, remaining: (1.0, 1.0), at: Instant::now() - Duration::from_secs(2), turns: Vec::new() }));
+        assert_eq!(input.consume(CHILD, 1.0, 1.0).0, zero);
     }
 
     fn finger(phase: TouchPhase, x: f32, y: f32) -> ToContent {
@@ -903,6 +1006,187 @@ mod tests {
         assert_eq!(tree.touch_flags(root), (true, true));
         tree.input.touch.set(Some(Target::Child(CHILD)));
         assert_eq!(tree.touch_flags(root), (false, false), "a child that is gone asks nothing");
+    }
+
+    /// The map of a frame its owner rotates by `degrees` and scales by `by`:
+    /// from the owner's px to the frame's (`Placement.warp`).
+    fn warp(degrees: f32, by: f32) -> Option<[f32; 6]> {
+        let (s, c) = degrees.to_radians().sin_cos();
+        Some([c / by, -s / by, s / by, c / by, 0.0, 0.0])
+    }
+
+    fn frame(content: (f32, f32), containers: Vec<(Rect, bool, bool, bool)>) -> Frame {
+        Frame {
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            remote_revision: 0,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            mattes: Default::default(),
+            #[cfg(target_os = "android")]
+            hold_scroll: false,
+            #[cfg(target_os = "android")]
+            remote_revision: 0,
+            seq: 1, canvas: Arc::new(Pixels::from_slice(1, 1, &[0])), tiles: None, origin: (0.0, 0.0), scale: 1.0,
+            scroll: (0.0, 0.0), content, background: Color::WHITE, layers: Vec::new(), video: Vec::new(),
+            raster_timing: None, scroll_containers: Arc::new(containers), blocked_buttons: Arc::default(),
+        }
+    }
+
+    /// Takes what a frame's document was sent since the last look.
+    type Inbox = Box<dyn Fn() -> Vec<ToContent>>;
+
+    /// A chain of nested frames (the first owned by the page), 300 px square,
+    /// each drawn with its warp over documents of the given sizes.
+    fn nest(levels: &[(Option<[f32; 6]>, (f32, f32))]) -> (Tree, Vec<Route>, Vec<Inbox>) {
+        let mut tree = Tree::default();
+        let (mut routes, mut inboxes) = (Vec::new(), Vec::new());
+        let mut owner = Route { tab: 1, epoch: 1 };
+        for (at, &(_, content)) in levels.iter().enumerate() {
+            let (handle, inbox) = ContentHandle::detached(super::super::CHILD | (at as u64 + 1), at as u64 + 2, None);
+            let route = Route::of(&handle);
+            let url = Url::parse_absolute("https://child.test/").unwrap();
+            let area = Rect::new(0.0, 0.0, 300.0, 300.0);
+            let spec = RemoteFrame {
+                name: String::new(), id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: true,
+                anchor: RemoteAnchor::Document, rect: area, clip: area, interactive: true, warped: false, ancestors: Vec::new(),
+                frame_policy: Vec::new(), scripts_disabled: false, forms_disabled: false, origin_sandboxed: false,
+                popups_disabled: false, containers: Vec::new(), fullscreen: false,
+            };
+            let document = Document {
+                handle, url: Some(url), view: ViewSize::new(300, 300, 1.0), scroll: (0.0, 0.0), frame: Some(frame(content, Vec::new())),
+                state: PageState::default(), revision: 0, handoffs: 0, retry: None, touched: Default::default(),
+                first_url: None, started: Instant::now(),
+            };
+            tree.nodes.push(Node {
+                owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: Some(document), load: FrameLoad::new(Instant::now()), stopped: None,
+                far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false,
+            });
+            owner = route;
+            routes.push(route);
+            inboxes.push(Box::new(inbox) as Inbox);
+        }
+        let staged: Vec<_> = routes.iter().zip(levels).map(|(&route, &(warp, _))| (route, warp)).collect();
+        tree.display = Display::staged(&staged, 300);
+        (tree, routes, inboxes)
+    }
+
+    /// The last scroll step the frame was sent.
+    fn sent(inbox: &Inbox) -> Point {
+        inbox().into_iter().filter_map(|m| match m {
+            ToContent::TouchScroll { dx, dy, .. } | ToContent::Wheel { dx, dy, .. } => Some((dx, dy)),
+            _ => None,
+        }).last().expect("the frame got no scroll step")
+    }
+
+    #[track_caller]
+    fn near(got: Point, want: Point) {
+        assert!((got.0 - want.0).abs() < 0.01 && (got.1 - want.1).abs() < 0.01, "got {got:?}, want {want:?}");
+    }
+
+    const FITS: (f32, f32) = (300.0, 300.0);
+
+    /// One finger step over the innermost frame: what it is sent, and, with
+    /// every document at its end, what reaches the page.
+    fn drag(levels: &[(Option<[f32; 6]>, (f32, f32))], step: Point) -> (Point, Point) {
+        let (mut tree, routes, inboxes) = nest(levels);
+        let leaf = routes.len() - 1;
+        tree.input.drag.set(Some(routes[leaf]));
+        tree.input.vertical.set(step.1 != 0.0);
+        let msg = ToContent::TouchScroll { x: 100.0, y: 100.0, dx: step.0, dy: step.1 };
+        assert!(tree.route(&msg, (0.0, 0.0), None));
+        let got = sent(&inboxes[leaf]);
+        tree.chain(leaf, routes[leaf], got, (false, false));
+        (got, tree.input.root_scroll.take().unwrap_or_default())
+    }
+
+    // The maps are the ones Chrome 159 applies to a finger in frames of the
+    // page's own process: content follows the finger.
+    #[test]
+    fn a_finger_scrolls_a_turned_or_scaled_frame_along_what_it_shows() {
+        let cases = [
+            (warp(0.0, 1.0), (0.0, 60.0), (0.0, 60.0)),
+            (warp(90.0, 1.0), (0.0, 60.0), (60.0, 0.0)),
+            (warp(90.0, 1.0), (60.0, 0.0), (0.0, -60.0)),
+            (warp(180.0, 1.0), (0.0, 60.0), (0.0, -60.0)),
+            (warp(30.0, 1.0), (0.0, 60.0), (30.0, 51.96)),
+            (warp(0.0, 0.5), (0.0, 60.0), (0.0, 120.0)),
+            (warp(0.0, 2.0), (60.0, 0.0), (30.0, 0.0)),
+        ];
+        for (map, step, child) in cases {
+            let (got, page) = drag(&[(map, FITS)], step);
+            near(got, child);
+            // What the frame cannot use goes on as the finger moved.
+            near(page, step);
+        }
+    }
+
+    #[test]
+    fn a_finger_step_goes_through_every_level_and_back() {
+        // Turned a quarter in the page, then at half size inside that.
+        let levels = [(warp(90.0, 1.0), FITS), (warp(0.0, 0.5), FITS)];
+        let (got, page) = drag(&levels, (0.0, 60.0));
+        near(got, (120.0, 0.0));
+        near(page, (0.0, 60.0));
+        // The middle frame can scroll 50 px along its x: it takes them, the
+        // page the other 10 finger px.
+        let (mut tree, routes, inboxes) = nest(&[(warp(90.0, 1.0), (350.0, 300.0)), (warp(0.0, 0.5), FITS)]);
+        tree.input.drag.set(Some(routes[1]));
+        tree.input.vertical.set(true);
+        assert!(tree.route(&ToContent::TouchScroll { x: 100.0, y: 100.0, dx: 0.0, dy: 60.0 }, (0.0, 0.0), None));
+        let got = sent(&inboxes[1]);
+        tree.chain(1, routes[1], got, (false, false));
+        near(tree.nodes[0].document.as_ref().unwrap().scroll, (50.0, 0.0));
+        near(tree.input.root_scroll.take().unwrap(), (0.0, 10.0));
+    }
+
+    #[test]
+    fn a_turned_frame_cannot_hand_back_more_than_the_finger_gave() {
+        let (mut tree, routes, _inboxes) = nest(&[(warp(45.0, 0.25), FITS)]);
+        tree.input.allowance(routes[0], (0.0, 14.0), tree.turns(routes[0]));
+        for asked in [(1000.0, 0.0), (0.0, 1000.0), (-1000.0, -1000.0), (1000.0, 1000.0), (f32::MAX, f32::MAX), (f32::NAN, 1.0)] {
+            tree.chain(0, routes[0], asked, (false, false));
+        }
+        let mut total = tree.input.root_scroll.take().unwrap_or_default();
+        for _ in 0..8 {
+            tree.chain(0, routes[0], (40.0, 40.0), (false, false));
+            let more = tree.input.root_scroll.take().unwrap_or_default();
+            total = (total.0 + more.0, total.1 + more.1);
+        }
+        assert!(total.0 == 0.0 && total.1 <= 14.001, "{total:?}");
+    }
+
+    #[test]
+    fn a_map_that_cannot_be_followed_back_leaves_the_step_alone() {
+        for map in [[0.0; 6], [1.0, 1.0, 1.0, 1.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0]] {
+            assert_eq!(Turn::of(Some(map)), Turn::NONE, "{map:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_is_taken_along_the_axis_the_finger_moves_in_a_turned_frame() {
+        // A document wider than its box only, turned a quarter: it takes a
+        // vertical drag and not a horizontal one.
+        let (tree, routes, _inboxes) = nest(&[(warp(90.0, 1.0), (900.0, 300.0))]);
+        let takes = |vertical| {
+            // The point the map sends inside the frame is immaterial here.
+            tree.begin_scroll((100.0, 100.0), (0.0, 0.0), vertical)
+        };
+        assert!(takes(true));
+        assert_eq!(tree.input.drag.get(), Some(routes[0]));
+        assert!(!takes(false));
+    }
+
+    // Chrome 159 does not turn a wheel step for a turned frame, in its own
+    // process or in another: the frame scrolls along its own axes.
+    #[test]
+    fn a_wheel_step_is_not_turned() {
+        for map in [warp(90.0, 1.0), warp(30.0, 1.0), warp(0.0, 0.5), warp(0.0, 2.0)] {
+            let (mut tree, routes, inboxes) = nest(&[(warp(180.0, 1.0), FITS), (map, FITS)]);
+            let msg = ToContent::Wheel { x: 100.0, y: 100.0, dx: 0.0, dy: 60.0, mods: Modifiers::default(), scrolled: false, precise: false };
+            assert!(tree.route(&msg, (0.0, 0.0), None));
+            assert_eq!(sent(&inboxes[1]), (0.0, 60.0));
+            tree.chain(1, routes[1], (0.0, 60.0), (false, false));
+            assert_eq!(tree.input.root_scroll.take(), Some((0.0, 60.0)));
+        }
     }
 
     #[test]

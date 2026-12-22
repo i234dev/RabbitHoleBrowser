@@ -17,7 +17,7 @@ pub(super) struct Placement {
     token: u8,
     /// The frame is drawn rotated, scaled or skewed: the map from device px
     /// relative to `origin` to the child's box (see `RemoteMatte::xform`).
-    warp: Option<[f32; 6]>,
+    pub(super) warp: Option<[f32; 6]>,
 }
 
 #[derive(Default)]
@@ -99,6 +99,26 @@ impl Display {
 
     pub(super) fn layer(&self, route: Route) -> Option<Placement> {
         self.layers.iter().find(|p| p.route == route).copied()
+    }
+
+    /// A composition of one frame per entry, `side` px square at the top left
+    /// of a page at scale 1, each owned by the entry before it (the first by
+    /// the page) and drawn over it, with the warp its owner draws it with.
+    #[cfg(test)]
+    pub(super) fn staged(frames: &[(Route, Option<[f32; 6]>)], side: u32) -> Display {
+        let mut page = Canvas::new(side, side);
+        let area = Rect::new(0.0, 0.0, side as f32, side as f32);
+        let mut display = Display { valid: true, scale: 1.0, area, ..Display::default() };
+        page.data.fill(1);
+        assert!(display.surface.reset(&page));
+        for (at, &(route, warp)) in frames.iter().enumerate() {
+            let token = at as u8 + 1;
+            let mut child = Canvas::new(side, side);
+            child.data.fill(u32::from(token) + 1);
+            assert!(display.surface.put(&mut page, &child, (0.0, 0.0), area, u32::from(token), token - 1, token));
+            display.layers.push(Placement { route, origin: (0.0, 0.0), clip: area, scroll: (0.0, 0.0), interactive: true, revision: 0, token, warp });
+        }
+        display
     }
 
     pub(super) fn point(&self, p: Placement, x: f32, y: f32) -> (f32, f32) {
