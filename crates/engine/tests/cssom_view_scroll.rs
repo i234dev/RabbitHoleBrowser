@@ -212,13 +212,30 @@ fn instant_scroll_into_view_after_smooth_scrolls_lands_on_whole_offsets() {
 
 #[test]
 fn scroll_top_set_by_a_scroll_listener_replaces_the_running_smooth_scroll() {
+    // The smooth scroll lasts 150 ms of wall-clock time: a stalled test
+    // runner can reach its end in one frame, before any listener sees an
+    // intermediate position. Such an attempt does not exercise the
+    // replacement, so it is repeated from the top.
     let html = "<!doctype html><style>#s{overflow-y:hidden;width:100px;height:100px;scroll-behavior:smooth}.b{width:100px;height:100px}</style><div id=s><div class=b></div><div class=b></div><div class=b></div></div>";
     let (e, mut page) = load(html);
-    eval(&e, &mut page, r#"window.ended = []; window.trace = []; s.onscrollend = () => { ended.push(s.scrollTop); trace.push('end' + s.scrollTop); };
-        s.onscroll = () => { trace.push(s.scrollTop); if (s.scrollTop > 1 && s.scrollTop < 200) s.scrollTop = 1; };
-        s.scrollTop = 200; 0"#);
-    assert_eq!(run_until(&e, &mut page, "ended.length", "1"), "1");
-    assert_eq!(eval(&e, &mut page, "ended[0]"), "1");
+    eval(&e, &mut page, r#"window.ended = []; window.trace = []; window.replaced = false; window.armed = false;
+        window.reset = 0; s.onscrollend = () => { if (armed) { ended.push(s.scrollTop); trace.push('end' + s.scrollTop); } else reset++; };
+        s.onscroll = () => { if (!armed) return; trace.push(s.scrollTop); if (s.scrollTop > 1 && s.scrollTop < 200) { replaced = true; s.scrollTop = 1; } }; 0"#);
+    for attempt in 0..10 {
+        if attempt > 0 {
+            // Back to the top, letting its scrollend pass unarmed.
+            eval(&e, &mut page, "armed = false; reset = 0; s.scroll({top: 0, behavior: 'instant'}); 0");
+            assert_eq!(run_until(&e, &mut page, "s.scrollTop + ',' + reset", "0,1"), "0,1");
+        }
+        eval(&e, &mut page, "ended = []; trace = []; replaced = false; armed = true; s.scrollTop = 200; 0");
+        assert_eq!(run_until(&e, &mut page, "ended.length", "1"), "1");
+        if eval(&e, &mut page, "replaced") == "true" {
+            let trace = eval(&e, &mut page, "trace.join()");
+            assert_eq!(eval(&e, &mut page, "ended[0]"), "1", "{trace}");
+            return;
+        }
+    }
+    panic!("no frame showed the smooth scroll in progress in 10 attempts");
 }
 
 #[test]
