@@ -3978,6 +3978,7 @@ impl ComputedStyle {
             && self.clip_rect.is_none()
             && self.mask_layers.iter().all(|l| matches!(l.image, BackgroundImage::None))
             && !self.contain_paint
+            && !crate::props::keyword_props::has_view_transition_name(self)
     }
 
     /// `backface-visibility: hidden`.

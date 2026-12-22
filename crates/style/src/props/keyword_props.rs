@@ -609,6 +609,11 @@ pub fn view_transition_value(name: &str, comps: &[&[Token]]) -> Option<Option<St
     matches!(name, "view-transition-name" | "view-transition-class" | "view-transition-group").then(|| parse(name, comps, &|_| None))
 }
 
+/// Whether `view-transition-name` is not `none`, without building the text.
+pub fn has_view_transition_name(style: &ComputedStyle) -> bool {
+    index("view-transition-name").is_some_and(|i| list(style, PROPS[i as usize].inherited).is_some_and(|l| l.iter().any(|(j, _)| *j == i)))
+}
+
 /// The computed value of `name`, or `None` for other properties.
 pub fn computed(style: &ComputedStyle, name: &str) -> Option<String> {
     if name == "text-box" {

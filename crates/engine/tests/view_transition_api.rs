@@ -401,6 +401,13 @@ fn a_fixed_element_past_the_end_of_a_vertical_page_is_captured() {
 }
 
 #[test]
+fn a_named_element_is_a_stacking_context() {
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } #a { view-transition-name: a; width: 50px; height: 50px; background: rgb(255, 0, 0) } #b { position: relative; z-index: -1; width: 50px; height: 50px; margin-top: -50px; background: rgb(0, 128, 0) } #a #b { margin-top: 0 }</style><div id=a><div id=b></div></div>");
+    let canvas = paint(&e, &mut page);
+    assert_eq!(canvas.data[25 * 300 + 25] & 0xffffff, 0x008000, "the negative z-index child stays above its parent's background");
+}
+
+#[test]
 fn fixed_boxes_of_a_vertical_root_use_the_physical_viewport() {
     let (e, mut page) = load("<!doctype html><style>:root { writing-mode: vertical-lr } body { margin: 0 } #a { position: fixed; inset-block-end: 0; inset-inline-start: 0; block-size: 1000px; inline-size: 50px }</style><div id=a></div>");
     assert_eq!(run(&e, &mut page, "window.result = document.getElementById('a').getBoundingClientRect().right"), "800");

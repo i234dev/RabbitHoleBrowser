@@ -215,7 +215,7 @@ pub(crate) struct RuleIndex {
     slotted: Vec<usize>,
     /// `::part(...)` rules (applied to parts of shadow trees of hosts in
     /// this scope).
-    part: Vec<usize>,
+    pub(crate) part: Vec<usize>,
     functions: HashMap<String, (u32, std::sync::Arc<FunctionRule>)>,
 }
 
@@ -778,7 +778,7 @@ impl ScopeIndex {
     }
 
     /// The index for the tree rooted at `root` (`None`: the document).
-    fn for_scope(&self, root: Option<NodeId>) -> &RuleIndex {
+    pub(crate) fn for_scope(&self, root: Option<NodeId>) -> &RuleIndex {
         match root {
             None => &self.doc,
             Some(r) => match self.by_root.get(&r) {
@@ -2447,6 +2447,11 @@ fn apply_declarations(
         // (The root's filter and the like belong to the viewport.)
         style.will_change_cb = cb && !is_root;
         style.will_change_abs_cb = abs_cb && !is_root;
+    }
+    // An element with a `view-transition-name` is a stacking context (CSS
+    // View Transitions 1 §2.1), transition or not.
+    if !pseudo && props::keyword_props::has_view_transition_name(&style) {
+        style.creates_stacking_context = true;
     }
     // A box with a hidden back face in a 3D rendering context is a plane of
     // its own (as in browsers: it paints as a stacking context).
