@@ -483,6 +483,13 @@ impl Stylesheet {
     /// The `@keyframes` rules as (name, frames), in cascade order: those
     /// inside conditional groups count where the condition holds.
     pub fn keyframes<'a>(&'a self, env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Keyframe])>) {
+        let found = self.keyframes_layered(env);
+        out.extend(self.cascade_sorted(found));
+    }
+
+    /// The `@keyframes` rules in source order with their layer, for ordering
+    /// the layers across several sheets.
+    pub fn keyframes_layered<'a>(&'a self, env: &MediaEnv) -> Vec<(Option<&'a std::sync::Arc<str>>, (&'a str, &'a [Keyframe]))> {
         fn walk<'a>(rules: &'a [Rule], env: &MediaEnv, out: &mut Vec<(Option<&'a std::sync::Arc<str>>, (&'a str, &'a [Keyframe]))>) {
             for r in rules {
                 match r {
@@ -495,7 +502,7 @@ impl Stylesheet {
         }
         let mut found = Vec::new();
         walk(&self.rules, env, &mut found);
-        out.extend(self.cascade_sorted(found));
+        found
     }
 
     pub fn imports(&self) -> Vec<(String, MediaQuery)> {

@@ -1526,7 +1526,15 @@ impl StyleEngine {
         crate::color_profile::set_names(self.color_profiles.clone());
         tree.keyframes.clear();
         tree.position_tries.clear();
+        // Layers order across the sheets by first appearance: a rule in a
+        // later layer (or outside any layer) replaces an earlier one.
+        let mut appearance = Vec::new();
         for sheet in author {
+            sheet.layer_appearance(&mut appearance);
+        }
+        let ranks = rabbithole_css::rank_layers(appearance);
+        let mut all_kf = Vec::new();
+        for (n, sheet) in author.iter().enumerate() {
             let scopes = if sheet.shadow_scopes.is_empty() { &[Document::ROOT][..] } else { &sheet.shadow_scopes };
             let mut tries = Vec::new();
             sheet.position_tries(&self.env, &mut tries);
@@ -1535,16 +1543,20 @@ impl StyleEngine {
                     tree.position_tries.entry(*scope).or_default().insert(name.into(), declarations.to_vec());
                 }
             }
-            let mut kf = Vec::new();
-            sheet.keyframes(&self.env, &mut kf);
-            let base_url: Option<Rc<str>> = if kf.is_empty() { None } else { sheet.base_url.as_deref().map(Rc::from) };
-            for (name, frames) in kf {
-                let frames: Rc<[_]> = frames.iter().map(|f| (f.offsets.clone(), f.declarations.clone())).collect();
-                for scope in scopes {
-                    tree.keyframes.entry(*scope).or_default().insert(name.into(), crate::Keyframes {
-                        frames: frames.clone(), base_url: base_url.clone(),
-                    });
-                }
+            for (layer, rule) in sheet.keyframes_layered(&self.env) {
+                all_kf.push((layer.map_or(u32::MAX, |l| ranks.get(l).copied().unwrap_or(0)), n, rule));
+            }
+        }
+        all_kf.sort_by_key(|(rank, n, _)| (*rank, *n));
+        for (_, n, (name, frames)) in all_kf {
+            let sheet = &author[n];
+            let scopes = if sheet.shadow_scopes.is_empty() { &[Document::ROOT][..] } else { &sheet.shadow_scopes };
+            let base_url: Option<Rc<str>> = sheet.base_url.as_deref().map(Rc::from);
+            let frames: Rc<[_]> = frames.iter().map(|f| (f.offsets.clone(), f.declarations.clone())).collect();
+            for scope in scopes {
+                tree.keyframes.entry(*scope).or_default().insert(name.into(), crate::Keyframes {
+                    frames: frames.clone(), base_url: base_url.clone(),
+                });
             }
         }
         self.aux_dirty = false;
