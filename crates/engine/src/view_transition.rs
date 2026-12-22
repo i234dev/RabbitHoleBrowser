@@ -20,6 +20,8 @@ use crate::{Engine, Page};
 #[derive(Debug, Clone)]
 struct Named {
     node: NodeId,
+    /// The `::backdrop` of `node` (a top-layer element), not the element.
+    backdrop: bool,
     name: String,
     classes: Vec<String>,
 }
@@ -52,6 +54,7 @@ struct Running {
     styles: VtStyles,
     specs: Vec<VtGroupSpec>,
     hidden: HashSet<NodeId>,
+    hidden_backdrops: HashSet<NodeId>,
     root: NodeId,
 }
 
@@ -62,40 +65,95 @@ pub(crate) struct VtState {
     running: Option<Running>,
 }
 
-/// The names of the rendered elements, in paint order, with the root element
-/// named by its `view-transition-name` (`root` by default). `Err` on a
-/// duplicate name.
+/// Why element `node` cannot be captured: not rendered, or its box
+/// fragmented. (An inline element has no box of its own: its pieces on the
+/// lines are captured together.)
+fn not_captured(page: &Page, node: NodeId) -> Option<&'static str> {
+    if page.layout.box_in_document(&page.doc, node).is_some() {
+        return (page.fragment_boxes(node).len() > 1).then_some("a captured element is fragmented");
+    }
+    let inline = page.styles.get(node).is_some_and(|s| s.display == rabbithole_style::Display::Inline);
+    (!inline || page.fragment_boxes(node).is_empty()).then_some("a captured element is no longer rendered")
+}
+
+/// The `view-transition-name` and `view-transition-class` values of `style`
+/// (`None`: no name). Computed values are CSS text: `::view-transition-*()`
+/// selectors match the identifiers they spell.
+fn names_of(doc: &Document, style: &rabbithole_style::ComputedStyle, node: NodeId, backdrop: bool) -> Option<(String, Vec<String>)> {
+    use rabbithole_style::props::keyword_props::computed;
+    let ident = |text: &str| {
+        rabbithole_css::Tokenizer::tokenize(text).into_iter().find_map(|t| match t {
+            rabbithole_css::Token::Ident(i) => Some(i.to_string()),
+            _ => None,
+        })
+    };
+    let name = computed(style, "view-transition-name")?;
+    let name = match name.as_str() {
+        "none" => return None,
+        // `auto` follows the element's ID, so that a replacement element of
+        // the same ID continues it; else, like `match-element`, its
+        // identity (CSS View Transitions 2 §view-transition-name).
+        "auto" | "match-element" => match doc.attr(node, "id").filter(|id| name == "auto" && !id.is_empty() && !backdrop && doc.containing_shadow_root(node).is_none()) {
+            Some(id) => format!("-ua-id-{id}"),
+            None => format!("-ua-auto-{node}{}", if backdrop { "-backdrop" } else { "" }),
+        },
+        _ => ident(&name)?,
+    };
+    let classes = match computed(style, "view-transition-class") {
+        Some(c) if c != "none" => c.split_whitespace().filter_map(ident).collect(),
+        _ => Vec::new(),
+    };
+    Some((name, classes))
+}
+
+/// The names of the rendered elements (and the `::backdrop`s of the top
+/// layer), in paint order, with the root element named by its
+/// `view-transition-name` (`root` by default). `Err` on a duplicate name.
 fn collect_names(page: &Page) -> Result<Vec<Named>, String> {
-    let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for node in page.doc.descendants(Document::ROOT) {
-        if page.doc.tag(node).is_none() {
+    // The top layer paints last, each element over its backdrop.
+    let top_layer: Vec<NodeId> = page.doc.top_layer.iter().copied().filter(|&n| page.layout.top_layer_box(&page.doc, n).is_some()).collect();
+    let engine = page.incr.style_engine();
+    for node in page.doc.shadow_including_descendants(Document::ROOT) {
+        if page.doc.tag(node).is_none() || top_layer.contains(&node) {
             continue;
         }
         let Some(style) = page.styles.get(node) else { continue };
-        let Some(name) = rabbithole_style::props::keyword_props::computed(style, "view-transition-name") else { continue };
-        // (A fragmented element is not captured.)
-        if name == "none" || page.layout.box_in_document(&page.doc, node).is_none() || page.fragment_boxes(node).len() > 1 {
+        let Some((name, classes)) = names_of(&page.doc, style, node, false) else { continue };
+        if !engine.is_none_or(|e| e.document_view_transition_name(&page.doc, &page.state, node)) {
             continue;
         }
-        let name = match name.as_str() {
-            "auto" | "match-element" => format!("-ua-auto-{}", node),
-            _ => name,
-        };
-        if !seen.insert(name.clone()) {
-            return Err(format!("InvalidStateError: Transition was aborted because of invalid state: duplicate view-transition-name '{name}'"));
+        if not_captured(page, node).is_some() {
+            continue;
         }
-        let classes = match rabbithole_style::props::keyword_props::computed(style, "view-transition-class") {
-            Some(c) if c != "none" => c.split_whitespace().map(str::to_string).collect(),
-            _ => Vec::new(),
-        };
-        out.push(Named { node, name, classes });
+        out.push(Named { node, backdrop: false, name, classes });
     }
     // The groups follow the paint order of their elements, not the tree
     // order (CSS View Transitions 1 §4.3 "capture the old state").
     let mut keyed: Vec<_> = out.into_iter().map(|n| (page.layout.paint_order_key(&page.doc, n.node), n)).collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(keyed.into_iter().map(|(_, n)| n).collect())
+    let mut out: Vec<Named> = keyed.into_iter().map(|(_, n)| n).collect();
+    for node in top_layer {
+        if let Some(style) = page.styles.pseudo(node, rabbithole_css::PseudoElement::Marker).filter(|s| s.display != rabbithole_style::Display::None) {
+            if let Some((name, classes)) = names_of(&page.doc, style, node, true) {
+                out.push(Named { node, backdrop: true, name, classes });
+            }
+        }
+        if let Some((name, classes)) = page.styles.get(node).and_then(|s| names_of(&page.doc, s, node, false)) {
+            out.push(Named { node, backdrop: false, name, classes });
+        }
+    }
+    let mut seen = HashSet::new();
+    if let Some(n) = out.iter().find(|n| !seen.insert(n.name.as_str())) {
+        return Err(format!("InvalidStateError: Transition was aborted because of invalid state: duplicate view-transition-name '{}'", n.name));
+    }
+    Ok(out)
+}
+
+/// The elements and the backdrops `names` paint through their groups only.
+fn hidden_sets(names: &[Named]) -> (HashSet<NodeId>, HashSet<NodeId>) {
+    let pick = |backdrop: bool| names.iter().filter(|n| n.backdrop == backdrop).map(|n| n.node).collect();
+    (pick(false), pick(true))
 }
 
 /// The styles of the pseudo-element tree for `specs` (see
@@ -106,8 +164,16 @@ fn vt_styles(page: &Page, root: NodeId, specs: &[VtGroupSpec]) -> Option<VtStyle
     se.view_transition_styles(&page.doc, &opts, &page.styles, root, specs)
 }
 
-/// The size and the viewport transform of the border box of `node`.
-fn geometry(page: &Page, node: NodeId) -> Option<((f32, f32), [f32; 6])> {
+/// The size and the viewport transform of the border box of a named
+/// element or backdrop.
+fn geometry(page: &Page, named: &Named) -> Option<((f32, f32), [f32; 6])> {
+    let node = named.node;
+    if named.backdrop {
+        let style = page.styles.pseudo(node, rabbithole_css::PseudoElement::Marker)?;
+        let viewport = rabbithole_gfx::Rect::new(0.0, 0.0, page.viewport.width, page.viewport.height);
+        let rect = rabbithole_layout::view_transition::abs_box(style, viewport, None, None).border;
+        return Some(((rect.w, rect.h), [1.0, 0.0, 0.0, 1.0, rect.x, rect.y]));
+    }
     if Some(node) == page.doc.html_element() {
         return Some(((page.viewport.width, page.viewport.height), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
     }
@@ -190,7 +256,7 @@ impl Running {
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut groups = Vec::with_capacity(self.groups.len());
         for (g, s) in self.groups.iter().zip(&self.styles.groups) {
-            let new_geometry = g.new.as_ref().and_then(|n| geometry(page, n.node));
+            let new_geometry = g.new.as_ref().and_then(|n| geometry(page, n));
             let old_geometry = g.old.as_ref().map(|o| (o.size, o.matrix));
             let (progress, _) = animation_at(s.group.animations.first().filter(|a| a.name.starts_with("-ua-view-transition-group-anim-")), elapsed);
             let (size, matrix) = match (old_geometry, new_geometry, progress) {
@@ -219,11 +285,12 @@ impl Running {
                 matrix: (!overridden).then_some(matrix),
                 old_snapshot: g.old.as_ref().map(|o| o.snapshot.clone()),
                 new_node: g.new.as_ref().map(|n| n.node),
+                new_backdrop: g.new.as_ref().is_some_and(|n| n.backdrop),
                 old_opacity: fade(&s.old, "-ua-view-transition-fade-out", false),
                 new_opacity: fade(&s.new, "-ua-view-transition-fade-in", true),
             });
         }
-        VtPaint { root_style: self.styles.root.clone(), root_node: self.root, groups, hidden: self.hidden.clone() }
+        VtPaint { root_style: self.styles.root.clone(), root_node: self.root, groups, hidden: self.hidden.clone(), hidden_backdrops: self.hidden_backdrops.clone() }
     }
 
     /// Whether any animation of the pseudo-element tree is still running.
@@ -271,12 +338,12 @@ impl Engine {
         self.flush_layout(page);
         let names = collect_names(page)?;
         let Some(root) = page.doc.html_element() else { return Ok(()) };
-        let hidden: HashSet<NodeId> = names.iter().map(|n| n.node).collect();
-        let nodes: Vec<NodeId> = names.iter().map(|n| n.node).collect();
-        let snaps = self.vt_snapshots(page, root, &hidden, &nodes);
+        let (hidden, hidden_backdrops) = hidden_sets(&names);
+        let nodes: Vec<(NodeId, bool)> = names.iter().map(|n| (n.node, n.backdrop)).collect();
+        let snaps = self.vt_snapshots(page, root, &hidden, &hidden_backdrops, &nodes);
         let mut old = Vec::new();
         for (n, snap) in names.iter().zip(snaps) {
-            let (Some(snapshot), Some((size, matrix))) = (snap, geometry(page, n.node)) else { continue };
+            let (Some(snapshot), Some((size, matrix))) = (snap, geometry(page, n)) else { continue };
             old.push(VtOld { name: n.name.clone(), classes: n.classes.clone(), snapshot: Rc::new(snapshot), matrix, size });
         }
         page.anim.vt = Some(Box::new(VtState { old, running: None }));
@@ -298,9 +365,9 @@ impl Engine {
             }
         }
         for g in &mut groups {
-            g.geometry = g.new.as_ref().and_then(|n| geometry(page, n.node)).or_else(|| g.old.as_ref().map(|o| (o.size, o.matrix)));
+            g.geometry = g.new.as_ref().and_then(|n| geometry(page, n)).or_else(|| g.old.as_ref().map(|o| (o.size, o.matrix)));
         }
-        let hidden: HashSet<NodeId> = names.iter().map(|n| n.node).collect();
+        let (hidden, hidden_backdrops) = hidden_sets(&names);
         let specs: Vec<VtGroupSpec> = groups
             .iter()
             .map(|g| VtGroupSpec {
@@ -312,7 +379,7 @@ impl Engine {
             })
             .collect();
         let styles = vt_styles(page, root, &specs).ok_or("InvalidStateError: no root element style")?;
-        page.anim.vt = Some(Box::new(VtState { old: Vec::new(), running: Some(Running { start: Instant::now(), groups, styles, specs, hidden, root }) }));
+        page.anim.vt = Some(Box::new(VtState { old: Vec::new(), running: Some(Running { start: Instant::now(), groups, styles, specs, hidden, hidden_backdrops, root }) }));
         page.incr.dl_dirty = true;
         Ok(())
     }
@@ -325,12 +392,10 @@ impl Engine {
             let mut news = r.groups.iter().filter_map(|g| g.new.as_ref());
             // No box any more (not rendered, its content skipped) or fragmented.
             news.find_map(|n| {
-                if page.layout.box_in_document(&page.doc, n.node).is_none() {
-                    Some("a captured element is no longer rendered")
-                } else if page.fragment_boxes(n.node).len() > 1 {
-                    Some("a captured element is fragmented")
+                if n.backdrop {
+                    (!page.doc.top_layer.contains(&n.node)).then_some("a captured element is no longer rendered")
                 } else {
-                    None
+                    not_captured(page, n.node)
                 }
             })
         });

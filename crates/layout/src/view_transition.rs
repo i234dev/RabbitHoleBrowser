@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::{Matrix, Rect};
-use rabbithole_style::{ComputedStyle, Display, Visibility};
+use rabbithole_style::{BoxSizing, ComputedStyle, Display, Length, Visibility};
 
 use crate::display_list::DisplayItem;
 
@@ -40,6 +40,8 @@ pub struct VtGroupPaint {
     pub old_snapshot: Option<Rc<VtSnapshot>>,
     /// The element whose live painting is the new image.
     pub new_node: Option<NodeId>,
+    /// The new image is the `::backdrop` of `new_node`, not the element.
+    pub new_backdrop: bool,
     /// The animated `opacity` of the old and new images, where an animation
     /// controls it (else the computed `opacity` applies).
     pub old_opacity: Option<f32>,
@@ -56,6 +58,9 @@ pub struct VtPaint {
     /// The elements of the new state with a name: painted through their
     /// group only.
     pub hidden: HashSet<NodeId>,
+    /// The elements whose `::backdrop` is captured: painted through its
+    /// group only.
+    pub hidden_backdrops: HashSet<NodeId>,
 }
 
 /// What a display list build paints.
@@ -71,29 +76,61 @@ pub enum VtMode {
 
 const EVERYWHERE: Rect = Rect { x: -1.0e6, y: -1.0e6, w: 2.0e6, h: 2.0e6 };
 
-/// A positioned box of `s` in the containing block `cb`: the used size
-/// (`auto` fills the containing block, or follows `aspect`, the height
-/// over the width, for the height) at `inset-*` offsets (zero when `auto`).
-fn abs_rect(s: &ComputedStyle, cb: Rect, aspect: Option<f32>) -> Rect {
-    let (l, r) = (s.inset.left.resolve(cb.w), s.inset.right.resolve(cb.w));
-    let (t, b) = (s.inset.top.resolve(cb.h), s.inset.bottom.resolve(cb.h));
-    let w = s.width.resolve(cb.w).unwrap_or_else(|| cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0));
-    let h = s.height.resolve(cb.h).unwrap_or_else(|| match aspect {
-        Some(a) => w * a,
-        None => cb.h - t.unwrap_or(0.0) - b.unwrap_or(0.0),
-    });
-    let x = l.or_else(|| r.map(|r| cb.w - r - w)).unwrap_or(0.0);
-    let y = t.or_else(|| b.map(|b| cb.h - b - h)).unwrap_or(0.0);
-    Rect::new(cb.x + x, cb.y + y, w.max(0.0), h.max(0.0))
+/// An absolutely positioned box: its border box and content box.
+#[derive(Debug, Clone, Copy)]
+pub struct VtBox {
+    pub border: Rect,
+    pub content: Rect,
 }
 
-/// The background (and border radius) of a pseudo-element box.
-fn paint_box(out: &mut Vec<DisplayItem>, s: &ComputedStyle, rect: Rect) {
-    if s.visibility != Visibility::Visible || s.background_color.is_transparent() || rect.w <= 0.0 || rect.h <= 0.0 {
-        return;
-    }
-    out.push(DisplayItem::Rect { rect, color: s.background_color, radius: s.border_radius });
+/// The border and padding of `s` on each side (percentages of `base`).
+fn extras(s: &ComputedStyle, base: f32) -> (f32, f32, f32, f32) {
+    let (b, p) = (s.border_width, s.padding);
+    (b.left + p.left.resolve_or_zero(base), b.top + p.top.resolve_or_zero(base), b.right + p.right.resolve_or_zero(base), b.bottom + p.bottom.resolve_or_zero(base))
 }
+
+/// The absolutely positioned box of `s` in the containing block `cb` (CSS
+/// 2.1 §10.3.7, §10.6.4 without auto margins): the used size (`auto` fills
+/// the containing block, or follows `aspect`, the height over the width of
+/// the content box, for the height) at the `inset-*` offsets (the start
+/// edges when both are `auto`). `size` replaces the style's `width` and
+/// `height` (an animation controls them).
+pub fn abs_box(s: &ComputedStyle, cb: Rect, aspect: Option<f32>, size: Option<(f32, f32)>) -> VtBox {
+    let (l, r) = (s.inset.left.resolve(cb.w), s.inset.right.resolve(cb.w));
+    let (t, b) = (s.inset.top.resolve(cb.h), s.inset.bottom.resolve(cb.h));
+    let m = |v: Length| v.resolve(cb.w).unwrap_or(0.0);
+    let (ml, mt, mr, mb) = (m(s.margin.left), m(s.margin.top), m(s.margin.right), m(s.margin.bottom));
+    let (el, et, er, eb) = extras(s, cb.w);
+    let border_box = s.box_sizing == BoxSizing::BorderBox;
+    let outer = |specified: f32, e: f32| if border_box { specified.max(e) } else { specified + e };
+    let w = match size.map(|s| s.0).or_else(|| s.width.resolve(cb.w)) {
+        Some(v) => outer(v, el + er),
+        None => (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr).max(el + er),
+    };
+    let h = match size.map(|s| s.1).or_else(|| s.height.resolve(cb.h)) {
+        Some(v) => outer(v, et + eb),
+        None => match aspect {
+            Some(a) => (w - el - er) * a + et + eb,
+            None => (cb.h - t.unwrap_or(0.0) - b.unwrap_or(0.0) - mt - mb).max(et + eb),
+        },
+    };
+    let x = l.map(|l| l + ml).or_else(|| r.map(|r| cb.w - r - w - mr)).unwrap_or(ml);
+    let y = t.map(|t| t + mt).or_else(|| b.map(|b| cb.h - b - h - mb)).unwrap_or(mt);
+    let border = Rect::new(cb.x + x, cb.y + y, w.max(0.0), h.max(0.0));
+    let content = Rect::new(border.x + el, border.y + et, (border.w - el - er).max(0.0), (border.h - et - eb).max(0.0));
+    VtBox { border, content }
+}
+
+/// The padding box of the box `b` of style `s`: the containing block of its
+/// absolutely positioned children.
+fn padding_box(s: &ComputedStyle, b: Rect) -> Rect {
+    let w = s.border_width;
+    Rect::new(b.x + w.left, b.y + w.top, (b.w - w.left - w.right).max(0.0), (b.h - w.top - w.bottom).max(0.0))
+}
+
+/// Paints the backgrounds, borders, shadows and outline of a box of the
+/// pseudo-element tree at its border box (as an element's box paints).
+pub(crate) type BoxPainter<'a> = dyn FnMut(&Rc<ComputedStyle>, Rect) -> Vec<DisplayItem> + 'a;
 
 /// Wrap `inner` in an offscreen layer for `opacity` and `blend` (as the
 /// painting of an element with these does).
@@ -114,61 +151,60 @@ fn layered(out: &mut Vec<DisplayItem>, opacity: f32, blend: u8, inner: Vec<Displ
 }
 
 /// The items of the pseudo-element tree, in viewport coordinates (inside
-/// `PushFixed`). `capture` paints the live element a new image shows.
-pub(crate) fn overlay(vt: &VtPaint, viewport: (f32, f32), capture: &mut dyn FnMut(NodeId) -> Option<VtSnapshot>) -> Vec<DisplayItem> {
+/// `PushFixed`). `capture` paints the live element (or its `::backdrop`) a
+/// new image shows.
+pub(crate) fn overlay(vt: &VtPaint, viewport: (f32, f32), decorate: &mut BoxPainter, capture: &mut dyn FnMut(NodeId, bool) -> Option<VtSnapshot>) -> Vec<DisplayItem> {
     let mut out = Vec::new();
-    let s = &*vt.root_style;
+    let s = &vt.root_style;
     if s.display == Display::None {
         return out;
     }
     let vp = Rect::new(0.0, 0.0, viewport.0, viewport.1);
     out.push(DisplayItem::PushFixed);
-    let root = abs_rect(s, vp, None);
-    let mut tree = Vec::new();
-    paint_box(&mut tree, s, root);
+    let root = abs_box(s, vp, None, None);
+    let mut tree = decorate(s, root.border);
     for g in &vt.groups {
-        group(&mut tree, g, root, capture);
+        group(&mut tree, g, padding_box(s, root.border), decorate, capture);
     }
     layered(&mut out, s.opacity, s.mix_blend_mode, tree);
     out.push(DisplayItem::PopFixed);
     out
 }
 
-fn group(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, root: Rect, capture: &mut dyn FnMut(NodeId) -> Option<VtSnapshot>) {
-    let s = &*g.group;
+fn group(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, root: Rect, decorate: &mut BoxPainter, capture: &mut dyn FnMut(NodeId, bool) -> Option<VtSnapshot>) {
+    let s = &g.group;
     if s.display == Display::None {
         return;
     }
-    let placed = abs_rect(s, root, None);
-    let (w, h) = g.size.unwrap_or((placed.w, placed.h));
-    let local = Rect::new(0.0, 0.0, w, h);
-    let mut inner = Vec::new();
-    paint_box(&mut inner, s, local);
-    pair(&mut inner, g, local, capture);
+    // Where `left` / `top` / ... put the box; its transform applies there.
+    let placed = abs_box(s, root, None, g.size).border;
+    let local = Rect::new(0.0, 0.0, placed.w, placed.h);
+    let mut inner = decorate(s, local);
+    pair(&mut inner, g, padding_box(s, local), decorate, capture);
     if inner.is_empty() {
         return;
     }
     let matrix = g.matrix.unwrap_or_else(|| {
         // The author's transform, about its origin (the box's center by default).
+        let (w, h) = (local.w, local.h);
         let m = rabbithole_style::transform_matrix(&s.transform_ops(), w, h, s.font_size);
         let (ox, oy) = (s.transform_origin.0.resolve_or_zero(w), s.transform_origin.1.resolve_or_zero(h));
-        let about = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, ox, oy], rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy]));
-        rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, placed.x, placed.y], about)
+        rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, ox, oy], rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy]))
     });
-    out.push(DisplayItem::PushTransform(matrix));
+    out.push(DisplayItem::PushTransform(rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, placed.x, placed.y], matrix)));
     // The group is its own stacking context: its opacity and blend apply to all of it.
     layered(out, s.opacity, s.mix_blend_mode, inner);
     out.push(DisplayItem::PopTransform);
 }
 
-fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, capture: &mut dyn FnMut(NodeId) -> Option<VtSnapshot>) {
-    let s = &*g.pair;
+fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, decorate: &mut BoxPainter, capture: &mut dyn FnMut(NodeId, bool) -> Option<VtSnapshot>) {
+    let s = &g.pair;
     if s.display == Display::None {
         return;
     }
-    let rect = abs_rect(s, group, None);
-    let mut inner = Vec::new();
-    paint_box(&mut inner, s, rect);
+    let rect = abs_box(s, group, None, None).border;
+    let mut inner = decorate(s, rect);
+    let cb = padding_box(s, rect);
     // An image that is not shown takes no part: the other one then paints
     // plainly (blending a single image with nothing changes no pixel).
     let shown = |style: &Option<Rc<ComputedStyle>>, animated: Option<f32>| {
@@ -179,12 +215,12 @@ fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, capture: &mut
     let mut backdrop = false;
     if let (true, Some(style), Some(snap)) = (old_shown, g.old.as_ref(), g.old_snapshot.as_ref()) {
         backdrop |= snap.backdrop;
-        image(&mut inner, style, g.old_opacity, snap, rect, alone);
+        image(&mut inner, style, g.old_opacity, snap, cb, decorate, alone);
     }
     if let (true, Some(style), Some(node)) = (new_shown, g.new.as_ref(), g.new_node) {
-        if let Some(snap) = capture(node) {
+        if let Some(snap) = capture(node, g.new_backdrop) {
             backdrop |= snap.backdrop;
-            image(&mut inner, style, g.new_opacity, &snap, rect, alone);
+            image(&mut inner, style, g.new_opacity, &snap, cb, decorate, alone);
         }
     }
     if inner.is_empty() {
@@ -195,32 +231,31 @@ fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, capture: &mut
     layered(out, s.opacity, s.mix_blend_mode, inner);
 }
 
-/// An old or new image: the snapshot scaled to the box the style gives
-/// (by default the width of the pair and the height of the snapshot's
-/// aspect ratio).
-fn image(out: &mut Vec<DisplayItem>, s: &ComputedStyle, animated: Option<f32>, snap: &VtSnapshot, pair: Rect, alone: bool) {
+/// An old or new image: the snapshot scaled to the content box the style
+/// gives (by default the width of the pair and the height of the
+/// snapshot's aspect ratio).
+fn image(out: &mut Vec<DisplayItem>, s: &Rc<ComputedStyle>, animated: Option<f32>, snap: &VtSnapshot, pair: Rect, decorate: &mut BoxPainter, alone: bool) {
     if s.display == Display::None {
         return;
     }
     let aspect = if snap.rect.w > 0.0 { snap.rect.h / snap.rect.w } else { 0.0 };
-    let rect = abs_rect(s, pair, Some(aspect));
-    paint_box(out, s, rect);
-    if s.visibility != Visibility::Visible || snap.rect.w <= 0.0 || snap.rect.h <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
-        return;
-    }
-    let placed = place(s, snap, rect);
-    // (A replaced box overflowing its box shows all of it, unless the author clips.)
-    let clipped = s.overflow_x.clips() || s.overflow_y.clips();
-    let (sx, sy) = (placed.w / snap.rect.w, placed.h / snap.rect.h);
-    let mut inner = Vec::new();
-    if clipped {
-        inner.push(DisplayItem::PushClip(rect));
-    }
-    inner.push(DisplayItem::PushTransform([sx, 0.0, 0.0, sy, placed.x - sx * snap.rect.x, placed.y - sy * snap.rect.y]));
-    inner.extend(snap.items.iter().cloned());
-    inner.push(DisplayItem::PopTransform);
-    if clipped {
-        inner.push(DisplayItem::PopClip);
+    let boxed = abs_box(s, pair, Some(aspect), None);
+    let rect = boxed.content;
+    let mut inner = decorate(s, boxed.border);
+    if s.visibility == Visibility::Visible && snap.rect.w > 0.0 && snap.rect.h > 0.0 && rect.w > 0.0 && rect.h > 0.0 {
+        let placed = place(s, snap, rect);
+        // (A replaced box overflowing its box shows all of it, unless the author clips.)
+        let clipped = s.overflow_x.clips() || s.overflow_y.clips();
+        let (sx, sy) = (placed.w / snap.rect.w, placed.h / snap.rect.h);
+        if clipped {
+            inner.push(DisplayItem::PushClip(rect));
+        }
+        inner.push(DisplayItem::PushTransform([sx, 0.0, 0.0, sy, placed.x - sx * snap.rect.x, placed.y - sy * snap.rect.y]));
+        inner.extend(snap.items.iter().cloned());
+        inner.push(DisplayItem::PopTransform);
+        if clipped {
+            inner.push(DisplayItem::PopClip);
+        }
     }
     // (A snapshot that filters its backdrop already holds the result of the page below.)
     layered(out, animated.unwrap_or(s.opacity), if snap.backdrop || alone { 0 } else { s.mix_blend_mode }, inner);
@@ -230,7 +265,7 @@ fn image(out: &mut Vec<DisplayItem>, s: &ComputedStyle, animated: Option<f32>, s
 /// `object-position` and `object-view-box` (the snapshot is a replaced
 /// element of its natural size, CSS Images 3 §5.5).
 fn place(s: &ComputedStyle, snap: &VtSnapshot, rect: Rect) -> Rect {
-    use rabbithole_style::{Length, ObjectFit};
+    use rabbithole_style::ObjectFit;
     if s.object_fit == ObjectFit::Fill && s.object_view_box.is_none() {
         return rect;
     }

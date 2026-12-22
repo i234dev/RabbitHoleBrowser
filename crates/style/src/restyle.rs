@@ -2652,6 +2652,25 @@ impl StyleEngine {
         Some(Rc::new(out))
     }
 
+    /// Whether the `view-transition-name` of element `node` belongs to the
+    /// document tree, so that a document view transition sees it: names are
+    /// tree-scoped (CSS View Transitions 2 §tree-scoped names). An element
+    /// of a shadow tree has one only through a `::part()` rule of the
+    /// document.
+    pub fn document_view_transition_name(&self, doc: &Document, state: &MatchState, node: NodeId) -> bool {
+        let Some(root) = doc.containing_shadow_root(node) else { return true };
+        let Some(host) = doc.shadow_host(root).filter(|&h| doc.containing_shadow_root(h).is_none()) else { return false };
+        if doc.element(node).is_none_or(|e| e.attr("part").is_none()) {
+            return false;
+        }
+        let matcher = SelectorMatcher::new(doc, state);
+        let index = self.index.for_scope(None);
+        index.part.iter().any(|&i| {
+            let r = &index.rules[i];
+            r.decls.iter().any(|d| d.name.eq_ignore_ascii_case("view-transition-name")) && rabbithole_css::selector::matches_part(&matcher, &r.selector, doc, node, host, false)
+        })
+    }
+
     /// The styles of the view transition pseudo-element tree of `root` (the
     /// root element) for `groups`, from the user-agent and author rules
     /// (CSS View Transitions 1 §3 and §6). Each part inherits from the one

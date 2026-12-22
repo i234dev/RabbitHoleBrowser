@@ -877,7 +877,14 @@ pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Optio
 pub fn capture_snapshot(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, vt: &crate::view_transition::VtPaint, n: NodeId) -> Option<crate::view_transition::VtSnapshot> {
     use crate::view_transition::VtMode;
     let root = n == vt.root_node;
-    let rect = if root { Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height) } else { tree.box_in_document(ctx.doc, n)?.1 };
+    let rect = if root {
+        Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height)
+    } else {
+        match tree.box_in_document(ctx.doc, n) {
+            Some((_, rect)) => rect,
+            None => tree.inline_client_rects(ctx.doc, n).into_iter().reduce(|a, b| a.union(&b))?,
+        }
+    };
     let mode = if root { VtMode::CaptureRoot } else { VtMode::Capture(n) };
     let mut items = build_with_vt(tree, ctx, highlights, filter_resources, None, Some((vt, mode))).items;
     let (sx, sy) = ctx.page_scroll;
@@ -906,6 +913,18 @@ pub fn capture_snapshot(tree: &LayoutTree, ctx: &LayoutContext, highlights: Opti
     }
     let backdrop = items.iter().any(|i| matches!(i, DisplayItem::BackdropFilter { .. }));
     Some(crate::view_transition::VtSnapshot { rect, items, backdrop })
+}
+
+/// The snapshot of the `::backdrop` of the top-layer element `n`: its own
+/// painting at its box in the viewport.
+pub fn capture_backdrop_snapshot(tree: &LayoutTree, ctx: &LayoutContext, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, n: NodeId) -> Option<crate::view_transition::VtSnapshot> {
+    if !ctx.doc.top_layer.contains(&n) || tree.top_layer_box(ctx.doc, n).is_none() {
+        return None;
+    }
+    let style = crate::pseudo_style(ctx.styles, n, rabbithole_css::PseudoElement::Marker).filter(|s| s.display != rabbithole_style::Display::None)?;
+    let rect = crate::view_transition::abs_box(&style, Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height), None, None).border;
+    let items = paint_detached_box(ctx, filter_resources, &style, rect);
+    Some(crate::view_transition::VtSnapshot { rect, items, backdrop: false })
 }
 
 /// [`build_promoting`] during a view transition (see
@@ -1008,54 +1027,41 @@ pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<
         (o || paint_effects(s).0 < 1.0, l || (s.outline_width > 0.0 && s.outline_style.is_visible()))
     });
     let mut p = Painter {
-        ellipsis_widths: crate::text::Measurer::new(ctx.fonts),
-        list: &mut list,
-        ctx,
-        filter_resources,
-        bounds,
-        root,
         skip_root_bg: root_bg_painted,
         canvas_source,
         propagated_body,
         canvas_bg: !bg.is_transparent(),
-        blends: 0,
-        snap_origin: (0.0, 0.0),
-        sticky_scrollport: Rect::new(ctx.page_scroll.0, ctx.page_scroll.1, ctx.viewport_width, ctx.viewport_height),
-        nested_port: false,
-        collecting_scroller: None,
-        page_sticky: None,
-        flow_cb: Rect::default(),
-        hits: HitList::default(),
-        scope: None,
         hoisted: top_layer.iter().map(|(_, b)| *b as *const LayoutBox as usize).collect(),
-        listed: std::collections::HashSet::new(),
-        flipped: false,
-        wm_bg: None,
-        piece_geom: None,
-        column_background_table: None,
-        collapsed_cell_borders: Vec::new(),
-        wm_m: None,
-        in_clamped: false,
-        parents3d: Vec::new(),
-        child3d: 0,
-        next3d: 0,
-        split_clips: None,
-        inline_group: None,
         any_inline_opacity,
         any_inline_outline,
         sel,
         promoted,
         vt_hidden: vt.map(|(v, _)| &v.hidden),
+        vt_hidden_backdrops: vt.map(|(v, _)| &v.hidden_backdrops),
         vt_keep: vt.and_then(|(v, m)| match m {
             VtMode::Page => None,
             VtMode::CaptureRoot => Some(v.root_node),
             VtMode::Capture(n) => Some(n),
         }),
+        ..Painter::new(ctx, &mut list, root, bounds, filter_resources)
     };
     if let Some((_, VtMode::Capture(n))) = vt {
         // One element: what it paints without its own transform (the
         // group of the transition carries it).
-        let Some(b) = tree.box_of(ctx.doc, n) else { return DisplayList::default() };
+        let Some(b) = tree.box_of(ctx.doc, n) else {
+            // An inline element: its pieces in the lines of its block.
+            let mut parent = ctx.doc.flat_parent(n);
+            while let Some(a) = parent {
+                if let Some(b) = tree.box_of(ctx.doc, a) {
+                    p.list.items.clear();
+                    p.paint_inline_capture(b, n);
+                    break;
+                }
+                parent = ctx.doc.flat_parent(a);
+            }
+            drop(p);
+            return list;
+        };
         p.list.items.clear();
         let start = p.list.items.len();
         p.paint_stacking_context(b, bounds);
@@ -1079,8 +1085,13 @@ pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<
             list.items.clear();
         }
         let viewport = (ctx.viewport_width, ctx.viewport_height);
-        let mut capture = |n: NodeId| capture_snapshot(tree, ctx, highlights, filter_resources, v, n);
-        let overlay = crate::view_transition::overlay(v, viewport, &mut capture);
+        let mut capture = |n: NodeId, backdrop: bool| if backdrop {
+            capture_backdrop_snapshot(tree, ctx, filter_resources, n)
+        } else {
+            capture_snapshot(tree, ctx, highlights, filter_resources, v, n)
+        };
+        let mut decorate = |style: &std::rc::Rc<rabbithole_style::ComputedStyle>, rect: Rect| paint_detached_box(ctx, filter_resources, style, rect);
+        let overlay = crate::view_transition::overlay(v, viewport, &mut decorate, &mut capture);
         list.items.extend(overlay);
     }
     list.validate_animated();
@@ -1135,6 +1146,73 @@ fn outline_rect(rect: Rect, w: f32, off: f32) -> Rect {
     Rect::new(ix - w, iy - w, iw + 2.0 * w, ih + 2.0 * w)
 }
 
+impl<'l, 't, 'a> Painter<'l, 't, 'a> {
+    /// A painter of `list` with nothing special about the page: no canvas,
+    /// top layer, highlights or view transition.
+    fn new(ctx: &'l LayoutContext<'a>, list: &'l mut DisplayList, root: &'t LayoutBox, bounds: Rect, filter_resources: Option<&'l dyn rabbithole_svg::FilterResources>) -> Self {
+        Painter {
+            ellipsis_widths: crate::text::Measurer::new(ctx.fonts),
+            list,
+            ctx,
+            filter_resources,
+            bounds,
+            root,
+            skip_root_bg: false,
+            canvas_source: None,
+            propagated_body: 0,
+            canvas_bg: false,
+            blends: 0,
+            snap_origin: (0.0, 0.0),
+            sticky_scrollport: Rect::new(ctx.page_scroll.0, ctx.page_scroll.1, ctx.viewport_width, ctx.viewport_height),
+            nested_port: false,
+            collecting_scroller: None,
+            page_sticky: None,
+            flow_cb: Rect::default(),
+            hits: HitList::default(),
+            scope: None,
+            hoisted: Default::default(),
+            listed: std::collections::HashSet::new(),
+            flipped: false,
+            wm_bg: None,
+            piece_geom: None,
+            column_background_table: None,
+            collapsed_cell_borders: Vec::new(),
+            wm_m: None,
+            in_clamped: false,
+            parents3d: Vec::new(),
+            child3d: 0,
+            next3d: 0,
+            split_clips: None,
+            inline_group: None,
+            any_inline_opacity: false,
+            any_inline_outline: false,
+            sel: None,
+            promoted: None,
+            vt_hidden: None,
+            vt_hidden_backdrops: None,
+            vt_keep: None,
+        }
+    }
+}
+
+/// The backgrounds, borders, shadows and outline of a box of `style` whose
+/// border box is `rect`: the painting of the view transition
+/// pseudo-elements, which have no boxes in the layout tree.
+pub(crate) fn paint_detached_box(ctx: &LayoutContext, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, style: &std::rc::Rc<rabbithole_style::ComputedStyle>, rect: Rect) -> Vec<DisplayItem> {
+    let mut list = DisplayList::default();
+    if rect.w > 0.0 || rect.h > 0.0 {
+        let mut b = LayoutBox::new(crate::tree::BoxKind::Block, None, style.clone());
+        let (bw, p) = (style.border_width, style.padding);
+        let pad = |l: rabbithole_style::Length| l.resolve_or_zero(rect.w);
+        b.rect = rect;
+        b.content_rect = Rect::new(rect.x + bw.left + pad(p.left), rect.y + bw.top + pad(p.top), (rect.w - bw.left - bw.right - pad(p.left) - pad(p.right)).max(0.0), (rect.h - bw.top - bw.bottom - pad(p.top) - pad(p.bottom)).max(0.0));
+        let mut painter = Painter::new(ctx, &mut list, &b, Rect::new(-1.0e6, -1.0e6, 2.0e6, 2.0e6), filter_resources);
+        painter.paint_background_and_border(&b, false);
+        painter.paint_outline(&b);
+    }
+    list.items
+}
+
 struct Painter<'l, 't, 'a> {
     /// Share short widths across overflowing lines within this display
     /// list. The first actual cut allocates the lookup table.
@@ -1145,6 +1223,8 @@ struct Painter<'l, 't, 'a> {
     /// Elements a view transition paints through its pseudo-elements
     /// instead (left out here), except `vt_keep`.
     vt_hidden: Option<&'l std::collections::HashSet<NodeId>>,
+    /// Elements whose `::backdrop` a view transition paints instead.
+    vt_hidden_backdrops: Option<&'l std::collections::HashSet<NodeId>>,
     vt_keep: Option<NodeId>,
     /// While painting an inline element with opacity as a group: only its
     /// fragments (and floats) are painted.
@@ -2154,8 +2234,17 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if let Some(bs) = crate::pseudo_style(self.ctx.styles, node, rabbithole_css::PseudoElement::Marker) {
             let visible = bs.display != rabbithole_style::Display::None && bs.visibility == Visibility::Visible;
             backdrop_hit = visible && bs.pointer_events != PointerEvents::None;
-            if visible && !bs.background_color.is_transparent() {
-                self.list.push(DisplayItem::Rect { rect: vp, color: bs.background_color.scale_alpha(paint_effects(&bs).0), radius: 0.0 });
+            if visible && !self.vt_hidden_backdrops.is_some_and(|h| h.contains(&node)) {
+                // The backdrop is a positioned box (UA: `inset: 0`) the
+                // author may size.
+                let rect = crate::view_transition::abs_box(&bs, vp, None, None).border;
+                let mut items = paint_detached_box(self.ctx, self.filter_resources, &bs, rect);
+                let opacity = paint_effects(&bs).0;
+                if opacity < 1.0 && !items.is_empty() {
+                    items.insert(0, DisplayItem::PushLayer(vp));
+                    items.push(DisplayItem::PopLayer(opacity));
+                }
+                self.list.items.extend(items);
             }
         }
         if backdrop_hit { self.record_hit(vp, Some(node)); }
@@ -3710,6 +3799,47 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
     }
 
+    /// What the inline element `root` paints in the block `b`: its pieces
+    /// on the lines and the blocks that split it.
+    fn paint_inline_capture(&mut self, b: &'t LayoutBox, root: NodeId) {
+        let saved = self.inline_group.replace(root);
+        for (index, line) in b.lines.iter().enumerate() {
+            let mut ellipsis = self.line_ellipsis(b, line, index);
+            for f in &line.fragments {
+                if self.in_inline(f.node, root, b) {
+                    self.paint_fragment(b, line, f, ellipsis.as_mut());
+                }
+            }
+        }
+        self.inline_group = saved;
+        for c in &b.children {
+            match c.node {
+                Some(n) if self.ctx.doc.is_shadow_including_inclusive_ancestor(root, n) => {
+                    if !b.lines.iter().flat_map(|l| l.fragments.iter()).any(|f| f.node == Some(n)) {
+                        self.paint_stacking_context(c, c.rect);
+                    }
+                }
+                None => self.paint_inline_capture(c, root),
+                Some(_) if c.kind == BoxKind::AnonymousBlock => self.paint_inline_capture(c, root),
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Whether the fragment `f` of the block `b` belongs to an inline element
+    /// a view transition paints through its pseudo-elements.
+    fn vt_hides_fragment(&self, f: &Fragment, b: &LayoutBox) -> bool {
+        let Some(hidden) = self.vt_hidden.filter(|h| !h.is_empty()) else { return false };
+        let mut cur = f.node;
+        while let Some(n) = cur.filter(|&n| Some(n) != b.node) {
+            if hidden.contains(&n) {
+                return self.vt_keep != Some(n);
+            }
+            cur = self.ctx.doc.parent(n);
+        }
+        false
+    }
+
     /// One inline element with opacity, its fragments on every line and its
     /// floats, composited as a single layer.
     fn paint_inline_group(&mut self, b: &'t LayoutBox, root: NodeId) {
@@ -3778,6 +3908,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     fn paint_fragment(&mut self, b: &'t LayoutBox, line: &'t crate::tree::LineBox, f: &Fragment, ellipsis: Option<&mut crate::ellipsis::Ellipsis<'_>>) {
+        if self.vt_hides_fragment(f, b) {
+            return;
+        }
         {
             {
                 match &f.kind {

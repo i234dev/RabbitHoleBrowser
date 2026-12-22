@@ -173,6 +173,11 @@ pub fn build_display_list_view_transition(tree: &LayoutTree, ctx: &LayoutContext
     display_list::build_with_vt(tree, ctx, highlights, resources, None, Some((vt, view_transition::VtMode::Page)))
 }
 
+/// The snapshot of the `::backdrop` of the top-layer element `node`.
+pub fn capture_view_transition_backdrop(tree: &LayoutTree, ctx: &LayoutContext, resources: Option<&dyn rabbithole_svg::FilterResources>, node: rabbithole_dom::NodeId) -> Option<view_transition::VtSnapshot> {
+    display_list::capture_backdrop_snapshot(tree, ctx, resources, node)
+}
+
 /// The snapshot of a view transition's element (see
 /// [`display_list::capture_snapshot`]).
 pub fn capture_view_transition_snapshot(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, resources: Option<&dyn rabbithole_svg::FilterResources>, vt: &view_transition::VtPaint, node: rabbithole_dom::NodeId) -> Option<view_transition::VtSnapshot> {
