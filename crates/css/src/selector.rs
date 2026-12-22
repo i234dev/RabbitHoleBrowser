@@ -472,11 +472,12 @@ impl Selector {
         if let Some(e) = self.pseudo_element {
             s.2 += 1;
             if let PseudoElement::ViewTransition(a) = e {
-                // The name counts as a type selector (`*` as none), each
-                // class as a class selector.
+                // A name, or a list of classes however long, counts as
+                // one type selector and `*` alone as none (CSS View
+                // Transitions 2 §selecting view transition pseudo-elements).
                 let v = vt_pseudo(a);
-                if v.name.is_some() { s.2 += 1; }
-                s.1 += v.classes.len() as u32 + v.only_child as u32;
+                if v.name.is_some() || !v.classes.is_empty() { s.2 += 1; }
+                s.1 += v.only_child as u32;
             }
         }
         s
@@ -3134,7 +3135,10 @@ mod tests {
         assert_eq!(spec, Specificity(0, 1, 1));
         let (v, spec) = one("html::view-transition-group(foo.a.b)");
         assert_eq!((v.kind, v.name.as_deref(), v.classes, v.only_child), (VtKind::Group, Some("foo"), vec!["a".to_string(), "b".to_string()], false));
-        assert_eq!(spec, Specificity(0, 2, 3));
+        assert_eq!(spec, Specificity(0, 0, 3));
+        // Any number of classes weighs as much as a name.
+        let (_, classes) = one("::view-transition-old(*.a.b)");
+        assert_eq!(classes, one("::view-transition-old(foo)").1);
         let (v, spec) = one("::view-transition-old(*):only-child");
         assert_eq!((v.kind, v.name, v.only_child), (VtKind::Old, None, true));
         assert_eq!(spec, Specificity(0, 1, 1));
