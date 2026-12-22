@@ -158,7 +158,7 @@ fn animated_pictures_do_not_tear_between_the_tiles_of_one_paint() {
         html += &format!("<img src='file://{}' width=60 height=40 style='position:absolute;left:{}px;top:{}px'>", p.display(), 230 + 7 * i, 230 + 60 * i);
         files.push(p);
     }
-    let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 600.0, height: 600.0 });
+    let mut page = engine.load_html(&html, Url::parse("file:///page.html").unwrap(), Viewport { width: 600.0, height: 600.0 });
     let _ = engine.tick(&mut page);
     rabbithole_engine::tiles::set_test_override(Some(true));
     let imgs: Vec<_> = page.images.values().filter(|i| i.is_animated()).cloned().collect();

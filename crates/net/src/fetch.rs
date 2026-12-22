@@ -1061,6 +1061,9 @@ pub struct Fetcher {
     pub observer: Option<NetObserver>,
     /// Receives a [`TimingEvent`] per HTTP request (Resource Timing).
     pub timing: Option<TimingObserver>,
+    /// Whether `file:` URLs may be read at all. Cleared for the fetches of
+    /// documents that are not local (see [`crate::may_load_file`]).
+    pub local_files: bool,
 }
 
 /// One finished HTTP request, for a network log.
@@ -1212,6 +1215,7 @@ impl Default for Fetcher {
             log: None,
             observer: None,
             timing: None,
+            local_files: true,
         }
     }
 }
@@ -1623,6 +1627,9 @@ impl Fetcher {
         match url.scheme.as_str() {
             "http" | "https" => self.request(&Request::get(url.clone())),
             "file" => {
+                if !self.local_files {
+                    return Err(FetchError::Other(crate::access::local_refusal(url)));
+                }
                 if let Some(access) = self.net.access() {
                     access.check_file_from(None).map_err(FetchError::Other)?;
                 }
@@ -1654,9 +1661,16 @@ impl Fetcher {
     /// A non-http request: `file:` URLs are for the operator and for `file:`
     /// documents, never for web pages.
     fn fetch_local(&self, req: &Request) -> Result<Response, FetchError> {
-        if let Some(access) = self.net.access().filter(|_| req.url.scheme == "file") {
+        if req.url.scheme == "file" {
             let opaque = req.opaque_client.then(Url::default);
-            access.check_file_from(opaque.as_ref().or(req.initiator.as_ref()).or(req.referer.as_ref())).map_err(FetchError::Other)?;
+            let initiator = opaque.as_ref().or(req.initiator.as_ref()).or(req.referer.as_ref());
+            // A policy goes first: its refusal names the flag it lacks.
+            if let Some(access) = self.net.access() {
+                access.check_file_from(initiator).map_err(FetchError::Other)?;
+            }
+            if !crate::access::may_load_file(initiator) {
+                return Err(FetchError::Other(crate::access::local_refusal(&req.url)));
+            }
         }
         self.fetch(&req.url)
     }

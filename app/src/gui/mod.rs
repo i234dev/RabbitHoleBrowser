@@ -2204,7 +2204,12 @@ impl App {
     /// Only browser input can select a local object. A renderer-provided
     /// link can reuse the current selection in this tab, never create one.
     fn accepts_page_link(&self, idx: usize, url: &Url, new_tab: bool) -> bool {
-        if !sites::active() { return true; }
+        if !sites::active() {
+            // Only local documents and the browser's own pages link to files.
+            return url.scheme != "file" || self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref()).is_some_and(|source| {
+                matches!(source.scheme.as_str(), "file" | "rabbithole") || source.scheme == "about" && !matches!(source.path.as_str(), "blank" | "srcdoc")
+            });
+        }
         if Url::parse_absolute(&url.to_string()).as_ref() != Some(url) { return false; }
         let source = self.tabs.get(idx).and_then(|tab| tab.content.as_ref());
         match url.scheme.as_str() {

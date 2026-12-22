@@ -103,6 +103,20 @@ fn listed(list: &[String], host: &str) -> bool {
     })
 }
 
+/// Whether a request made by `initiator` (none: the operator or the tool
+/// itself) may load a `file:` URL, with or without an [`AccessPolicy`]. Web,
+/// `data:`, `blob:` and opaque documents never may. `about:` and `rabbithole:`
+/// initiators pass: an `about:` document that inherits from a web page is
+/// stopped by [`crate::Fetcher::local_files`], which the engine clears.
+pub fn may_load_file(initiator: Option<&Url>) -> bool {
+    initiator.is_none_or(|u| matches!(u.scheme.as_str(), "file" | "about" | "rabbithole"))
+}
+
+/// The message for a refused `file:` load, as browsers word it.
+pub fn local_refusal(url: &Url) -> String {
+    format!("Not allowed to load local resource: {url}")
+}
+
 /// The restrictions of one [`crate::NetContext`].
 #[derive(Debug, Default)]
 pub struct AccessPolicy {
@@ -189,7 +203,7 @@ impl AccessPolicy {
     /// Whether `initiator` (none: the operator or the tool itself) may load
     /// a `file:` URL. A web page never can.
     pub fn check_file_from(&self, initiator: Option<&Url>) -> Result<(), String> {
-        if self.allow_file && initiator.is_none_or(|u| u.scheme == "file") {
+        if self.allow_file && may_load_file(initiator) {
             Ok(())
         } else {
             Err(NO_FILES.into())
@@ -296,13 +310,45 @@ mod tests {
     }
 
     #[test]
+    fn web_documents_never_load_files_without_a_policy_either() {
+        let target = url("file:///etc/hosts");
+        for ok in [None, Some(url("file:///a.html")), Some(url("about:srcdoc"))] {
+            assert!(may_load_file(ok.as_ref()), "{ok:?}");
+        }
+        let fetcher = crate::Fetcher::isolated();
+        for web in ["http://example.test/", "https://example.test/", "data:text/html,a", "blob:http://example.test/1"] {
+            assert!(!may_load_file(Some(&url(web))), "{web}");
+            for request in [crate::Request::get(target.clone()).with_referer(url(web)), {
+                let mut r = crate::Request::get(target.clone());
+                r.initiator = Some(url(web));
+                r
+            }] {
+                let refused = |e: crate::fetch::FetchError| assert!(e.to_string().contains("Not allowed to load local resource"), "{web}: {e}");
+                refused(fetcher.request(&request).unwrap_err());
+                refused(fetcher.fetch_api(&request).map(|_| ()).unwrap_err());
+                refused(fetcher.request_stream(&request).map(|_| ()).unwrap_err());
+            }
+        }
+        // A sandboxed document, and a fetcher the engine bound to a web page.
+        let mut sandboxed = crate::Request::get(target.clone()).with_referer(url("file:///a.html"));
+        sandboxed.opaque_client = true;
+        assert!(fetcher.request(&sandboxed).unwrap_err().to_string().contains("Not allowed"));
+        let mut web = fetcher.clone();
+        web.local_files = false;
+        assert!(web.fetch(&target).unwrap_err().to_string().contains("Not allowed"));
+        assert!(web.request(&crate::Request::get(target)).unwrap_err().to_string().contains("Not allowed"));
+    }
+
+    #[test]
     fn file_urls_need_the_flag_and_a_file_or_operator_initiator() {
         let off = AccessPolicy::new(true, false, Vec::new());
         assert!(off.check_file_from(None).is_err());
         let on = AccessPolicy::new(false, true, Vec::new());
         on.check_file_from(None).unwrap();
         on.check_file_from(Some(&url("file:///a.html"))).unwrap();
-        for web in ["http://example.test/", "https://example.test/", "data:text/html,a", "about:blank"] {
+        // An about: document of a file: page; the engine stops those of web pages.
+        on.check_file_from(Some(&url("about:blank"))).unwrap();
+        for web in ["http://example.test/", "https://example.test/", "data:text/html,a", "blob:http://example.test/1"] {
             assert!(on.check_file_from(Some(&url(web))).is_err(), "{web}");
         }
         on.check_url(&url("file:///etc/hosts")).unwrap();

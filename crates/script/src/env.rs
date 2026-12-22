@@ -308,6 +308,9 @@ pub trait HostEnv {
     fn set_user_activation(&mut self, _remaining_ms: f64) {}
     /// A permitted same-origin HTTP download initiated by a hyperlink.
     fn download_link(&mut self, _url: Url, _policy: rabbithole_net::ReferrerPolicy) {}
+    /// Whether this document may not navigate to `url` because it is a local
+    /// resource (the embedder reports it in the console).
+    fn refuses_local(&mut self, _url: &Url) -> bool { false }
     fn navigate(&mut self, url: Url, replace: bool);
     fn reload_document(&mut self, url: Url) { self.navigate(url, true); }
     fn history_url_changed(&mut self, _url: &str) {}

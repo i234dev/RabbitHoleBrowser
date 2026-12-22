@@ -135,9 +135,10 @@ fn file_urls_are_for_the_operator_and_file_documents_only() {
     refused(on.request(&opaque), "--allow-file");
     assert!(!dest.exists());
 
-    // Without a policy nothing changes.
+    // Without a policy the operator still reads files and web documents never.
     let plain = Fetcher::isolated();
-    assert_eq!(plain.request(&web).unwrap().body, b"secret");
+    refused(plain.request(&web), "Not allowed to load local resource");
+    assert_eq!(plain.fetch(&file).unwrap().body, b"secret");
     std::fs::remove_file(secret).unwrap();
 }
 

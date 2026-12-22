@@ -1691,6 +1691,9 @@ impl Engine {
                 let Some((sandbox, policy, allowed)) = preflight else { continue };
                 c.sandbox = sandbox;
                 c.requested_policy = policy;
+                let local = match &c.source { FrameSource::Url(url) if url.scheme == "file" => Some(url.clone()), _ => None };
+                let allowed = allowed && !local.is_some_and(|url| page.refuses_local(&url));
+                let c = &mut page.frames.children[i];
                 if !allowed {
                     c.block_navigation(self);
                     continue;
@@ -1934,7 +1937,7 @@ impl Engine {
         let vp = Viewport { width: size.0.max(1.0), height: size.1.max(1.0) };
         let fallback_base = frame_document_base(page);
         let blank = Url::parse("about:blank").expect("about:blank");
-        let loaded = self.loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
+        let loaded = self.loader.for_files_of(page).load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let escapes = popup_escapes_sandbox(page, popup);
@@ -2489,7 +2492,7 @@ impl Engine {
             // origin, which the embedder cannot reach (`contentDocument` is null).
             Err(_) => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("data:text/html,").expect("data URL"), vp),
             // Downloads show an empty frame.
-            _ => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
+            _ => self.loader.for_files_of(page).load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
         };
         let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
         let name = if popup { self.frames.borrow().name(id) } else { page.doc.attr(node, "name").map(|s| s.to_string()) };
@@ -2625,6 +2628,7 @@ impl Engine {
     fn reload_frame_srcdoc(&self, page: &mut Page, node: NodeId, url: Url) {
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let sandbox = self.frame_sandbox(page, node);
+        let mut loader = self.loader.for_files_of(page);
         let Some(frame) = page.frame_mut(node) else { return };
         let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
         frame.sandbox = sandbox;
@@ -2634,7 +2638,6 @@ impl Engine {
             frame.block_navigation(self);
             return;
         }
-        let mut loader = self.loader.clone();
         loader.defer_scripts = false;
         loader.xml_documents = true;
         loader.load_scripts &= !scripts_disabled;
@@ -2923,6 +2926,15 @@ impl Engine {
         let Some(frame) = page.frame_mut(node) else { return };
         frame.sandbox = sandbox;
         frame.requested_policy = policy;
+        if page.refuses_local(&req.url) {
+            if let Some(frame) = page.frame_mut(node) {
+                frame.stale = false;
+                frame.block_navigation(self);
+            }
+            return;
+        }
+        let mut loader = self.loader.for_files_of(page);
+        let Some(frame) = page.frame_mut(node) else { return };
         if !allowed || sandbox.forms_disabled && req.method != "GET"
             || self.requires_remote_frame(&req.url) && !remote::allowed_remote_payload(&req) {
             frame.stale = false;
@@ -2930,7 +2942,6 @@ impl Engine {
             return;
         }
         let viewport = Viewport { width: frame.size.0.max(1.0), height: frame.size.1.max(1.0) };
-        let mut loader = self.loader.clone();
         loader.defer_scripts = false;
         loader.xml_documents = true;
         if scripts_disabled { loader.load_scripts = false; }

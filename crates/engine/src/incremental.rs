@@ -641,12 +641,12 @@ impl Engine {
                 let env = page_media_env(page, self.scripting, self.device_pixel_ratio);
                 if page.resources.background {
                     let mut deferred = Vec::new();
-                    page.sheets = self.loader.collect_stylesheets_deferred(&page.doc, &page.base_url, env, &mut deferred, Some(origin), &csp, &mut refused);
+                    page.sheets = self.loader.for_files_of(page).collect_stylesheets_deferred(&page.doc, &page.base_url, env, &mut deferred, Some(origin), &csp, &mut refused);
                     if !deferred.is_empty() {
                         self.start_css_loads(page, deferred);
                     }
                 } else {
-                    page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, env, Some(origin), &csp, &mut refused);
+                    page.sheets = self.loader.for_files_of(page).collect_stylesheets(&page.doc, &page.base_url, env, Some(origin), &csp, &mut refused);
                 }
                 page.apply_style_refusals(refused);
                 // The cosmetic sheet is recomputed only after `load` (above);

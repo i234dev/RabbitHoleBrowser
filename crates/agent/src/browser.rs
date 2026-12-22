@@ -170,6 +170,8 @@ pub struct Tab {
     pub netlog: Arc<NetLog>,
     pub console: VecDeque<(String, String)>,
     console_reported_errors: usize,
+    /// The last local file the engine would not let a page open.
+    refused_file: Option<String>,
     /// Events not yet reported to the agent.
     pub events: Vec<String>,
     pub invalid: Vec<(usize, NodeId)>,
@@ -199,6 +201,7 @@ impl Tab {
             netlog: NetLog::new(),
             console: VecDeque::new(),
             console_reported_errors: 0,
+            refused_file: None,
             events: Vec::new(),
             invalid: Vec::new(),
             dialog_policy: DialogPolicy { confirm: false, prompt: None },
@@ -591,25 +594,34 @@ impl Agent {
     }
 
     fn drain_console(&mut self, ti: usize, page: &mut Page) {
-        let tab = &mut self.tabs[ti];
-        for (l, m) in page.take_console() {
-            if tab.console.len() >= 500 {
-                tab.console.pop_front();
-            }
-            tab.console.push_back((l, m));
+        for line in page.take_console() {
+            self.keep_console(ti, line);
         }
+    }
+
+    fn keep_console(&mut self, ti: usize, line: (String, String)) {
+        let hint = if self.cfg.allow_file { "" } else { " (local files need --allow-file, and web pages never open them)" };
+        let tab = &mut self.tabs[ti];
+        // The engine refuses these itself, so no request reaches the policy:
+        // the tool result has to say why nothing happened.
+        if line.0 == "error" && line.1.starts_with("Not allowed to load local resource: ") {
+            let refusal = format!("{}{hint}", line.1);
+            tab.events.push(format!("Navigation blocked: {refusal}"));
+            tab.refused_file = Some(refusal);
+        }
+        if tab.console.len() >= 500 {
+            tab.console.pop_front();
+        }
+        tab.console.push_back(line);
     }
 
     pub(crate) fn drain_all_consoles(&mut self, ti: usize) {
         let mut lines = Vec::new();
         self.tabs[ti].frames.visit_mut(|page| lines.extend(page.take_console()));
-        let tab = &mut self.tabs[ti];
-        for l in lines {
-            if tab.console.len() >= 500 {
-                tab.console.pop_front();
-            }
-            tab.console.push_back(l);
+        for line in lines {
+            self.keep_console(ti, line);
         }
+        let tab = &mut self.tabs[ti];
         let errors = tab.console.iter().filter(|(l, _)| l == "error").count();
         if errors > tab.console_reported_errors {
             let n = errors - tab.console_reported_errors;
@@ -899,6 +911,7 @@ impl Agent {
     /// settle, then report the diff (or the new page).
     pub fn finish_action(&mut self, ti: usize, frame: usize, before: Vec<((usize, NodeId, u16, bool), String)>, mut outcome: ScriptOutcome, request: Option<Request>, what: &str, target: Option<(usize, NodeId)>) -> Result<String, String> {
         let mut what = what.to_string();
+        self.tabs[ti].refused_file = None;
         let mut same_document_navigation = false;
         let target_document=target.and_then(|(frame,_)|self.tabs[ti].frames.document(frame));
         let mut lines = Vec::new();
@@ -918,6 +931,10 @@ impl Agent {
             self.collect_events(ti, &s);
             request = s.navigation.as_ref().map(|n| n.request.clone());
             settled = Some(s);
+        }
+        self.drain_all_consoles(ti);
+        if let Some(refusal) = self.tabs[ti].refused_file.take().filter(|_| request.is_none()) {
+            return Err(format!("{what}: navigation blocked: {refusal}"));
         }
         if let Some(req) = request {
             if frame == 0 {

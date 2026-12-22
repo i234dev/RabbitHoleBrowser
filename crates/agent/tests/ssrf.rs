@@ -432,16 +432,19 @@ fn a_web_page_cannot_read_local_files_even_with_allow_file() {
             let out = run(&mut make(), "open", json!({ "url": site.url(path) })).unwrap_or_else(|e| e);
             assert!(!out.contains("SECRET-HTML"), "allow_file={allow_file} {path}: {out}");
         }
+        // The flag is named only while it is missing: it opens nothing for a
+        // web page.
+        let explained = |text: &str| text.contains("Not allowed to load local resource: file:") && text.contains("--allow-file") != allow_file;
         let mut a = make();
-        ok(&mut a, "open", json!({ "url": site.url("/popup") }));
-        let out = run(&mut a, "tabs", json!({ "action": "switch", "id": 2 })).unwrap_or_else(|e| e);
-        assert!(out.starts_with("Navigation blocked: ") && out.contains("--allow-file"), "{out}");
+        let out = ok(&mut a, "open", json!({ "url": site.url("/popup") }));
+        assert!(out.contains("Navigation blocked: ") && explained(&out), "{out}");
+        assert_eq!(a.tabs.len(), 1, "{out}");
         for path in ["/link", "/noreferrer", "/frames"] {
             let mut a = make();
             ok(&mut a, "open", json!({ "url": site.url(path) }));
             let e = err(&mut a, "click", json!({ "selector": "a" }));
             assert!(e.contains("navigation blocked: ") || e.starts_with("Navigation blocked: "), "{path}: {e}");
-            assert!(e.contains("--allow-file"), "{path}: {e}");
+            assert!(explained(&e), "{path}: {e}");
         }
     }
 }

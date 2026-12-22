@@ -1179,8 +1179,9 @@ impl Engine {
     /// images that are far from the viewport. Returns true when
     /// `page.images` changed (a relayout is needed).
     pub(crate) fn sync_images(&self, page: &mut Page) -> bool {
-        // Whose requests these are, for `Loader::may_use_from`.
-        let document = page.srcdoc.as_ref().map_or_else(|| page.location_url(), |s| s.fallback_base.clone());
+        // A `file:` image cached for a local document is not for others.
+        let local = page.local_files;
+        let may_use = |url: &Url| local || url.scheme != "file";
         page.image_state.preloads_dirty = false;
         page.image_state.clock.get_or_insert(self.start);
         page.image_state.last_sync_scroll = page.page_scroll;
@@ -1333,7 +1334,7 @@ impl Engine {
                     continue;
                 }
             }
-            if !self.loader.may_use_from(&document, &url) {
+            if !may_use(&url) {
                 changed |= install(page, n, Some(None), request, false);
                 continue;
             }
@@ -1372,7 +1373,7 @@ impl Engine {
                 if page.image_state.bg_pending.contains(&key) {
                     continue;
                 }
-                let Some(u) = Url::parse_absolute(&key).filter(|u| u.scheme != "javascript" && self.loader.may_use_from(&document, u)) else { continue };
+                let Some(u) = Url::parse_absolute(&key).filter(|u| u.scheme != "javascript" && may_use(u)) else { continue };
                 match self.loader.cached_image(&key) {
                     Some(Some(img)) => {
                         page.background_images.insert(key, img);
@@ -1391,7 +1392,7 @@ impl Engine {
             }
         }
         if page.image_state.favicon_url.is_none() && self.loader.load_images {
-            if let Some(u) = favicon_url(&page.doc, &page.base_url, &page.url).filter(|u| self.loader.may_use_from(&document, u)) {
+            if let Some(u) = favicon_url(&page.doc, &page.base_url, &page.url).filter(|u| may_use(u)) {
                 let key = u.to_string();
                 page.image_state.favicon_url = Some(key.clone());
                 match self.loader.cached_image(&key) {

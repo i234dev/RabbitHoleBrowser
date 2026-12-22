@@ -50,7 +50,7 @@ fn pace_does_not_slow_animated_images() {
     let html = format!("<!doctype html><img src='file://{}' width=40 height=40>", path.display());
     let count = |pace: f64| {
         let mut engine = Engine::new_bundled_fonts_only();
-        let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 400.0, height: 300.0 });
+        let mut page = engine.load_html(&html, Url::parse("file:///page.html").unwrap(), Viewport { width: 400.0, height: 300.0 });
         page.anim.pace_ms = pace;
         let mut canvas = rabbithole_engine::gfx::Canvas::new(400, 300);
         let _ = engine.render_damage(&mut page, &mut canvas);
