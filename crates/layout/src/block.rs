@@ -1769,11 +1769,19 @@ impl<'a> Layouter<'a> {
         // `baseline-source` (CSS Inline 3 §5.3): an explicit `first` or
         // `last` takes the box's baseline from its first or last line, even
         // for a scroll container.
-        // (A text area keeps its own rule: its editor's lines are not where an
-        // author-visible first or last line would be.)
-        let source = if b.style.rare.is_some() && self.control_kind(b) != CONTROL_TEXTAREA { rabbithole_style::props::keyword_props::declared(style, "baseline-source") } else { None };
+        // (A text area keeps its own rule, unless its first line is asked
+        // for: that is at the top of its content box, whatever its value.)
+        let textarea = b.style.rare.is_some() && self.control_kind(b) == CONTROL_TEXTAREA;
+        if textarea && rabbithole_style::props::keyword_props::declared(style, "baseline-source") == Some("first") {
+            let above = self.control_line_ascent(style);
+            // (A scroll container's baseline stays inside its border box.)
+            b.baseline = Some((b.content_rect.y + above - b.rect.y).min(b.rect.h));
+            return;
+        }
+        let source = if b.style.rare.is_some() && !textarea { rabbithole_style::props::keyword_props::declared(style, "baseline-source") } else { None };
         b.baseline = if let Some(first) = source.map(|s| s == "first").filter(|_| matches!(source, Some("first" | "last"))) {
-            if first { b.first_baseline() } else { b.last_baseline() }.map(|bl| bl - b.rect.y)
+            let fieldset = first && b.node.is_some_and(|n| self.ctx.doc.tag(n) == Some("fieldset"));
+            if fieldset { self.fieldset_first_baseline(b) } else if first { b.first_baseline() } else { b.last_baseline() }.map(|bl| bl - b.rect.y)
         } else if b.clips && !control_baseline && !content_baseline {
             None
         } else if b.ruby == 1 {
@@ -1793,9 +1801,26 @@ impl<'a> Layouter<'a> {
             let font = self.font_for(style);
             let m = self.ctx.fonts.line_metrics(font, style.font_size);
             let lh = style.line_height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m));
-            let (above, _) = crate::inline::line_extents(m, style.line_height, style.central_baseline());
+            let above = self.control_line_ascent(style);
             let top = b.content_rect.y + (b.content_rect.h - lh) / 2.0;
             b.baseline = Some(top + above - b.rect.y);
+        }
+    }
+
+    /// The distance from the top of a control's line of text to its baseline.
+    fn control_line_ascent(&mut self, style: &ComputedStyle) -> f32 {
+        let font = self.font_for(style);
+        let m = self.ctx.fonts.line_metrics(font, style.font_size);
+        crate::inline::line_extents(m, style.line_height, style.central_baseline()).0
+    }
+
+    /// A fieldset's rendered legend sits on its border: the baseline is its
+    /// content's.
+    fn fieldset_first_baseline(&self, b: &LayoutBox) -> Option<f32> {
+        let legend = b.children.iter().position(|c| c.is_in_flow() && c.node.is_some_and(|n| self.ctx.doc.tag(n) == Some("legend")));
+        match legend {
+            Some(at) => b.children.iter().enumerate().filter(|(i, c)| *i != at && c.is_in_flow()).find_map(|(_, c)| c.first_baseline()),
+            None => b.first_baseline(),
         }
     }
 

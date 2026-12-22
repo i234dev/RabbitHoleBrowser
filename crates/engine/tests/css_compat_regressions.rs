@@ -3357,6 +3357,19 @@ fn text_box_trim_applies_to_vertical_lines() {
 }
 
 #[test]
+fn baseline_source_first_skips_a_legend_and_reaches_a_textarea_line() {
+    let (e, mut page) = load(
+        "<!doctype html><style>div { font: 20px/20px monospace; } i { display: inline-block; width: 10px; height: 10px; } fieldset, textarea { display: inline-block; margin: 0; }\
+         textarea { vertical-align: baseline; height: 100px; line-height: 20px; } fieldset, textarea { baseline-source: first; }</style>\
+         <div><i id=a></i><fieldset id=f><legend>l</legend><i id=b></i><br><i></i></fieldset></div>\
+         <div><i id=c></i><textarea id=t>x</textarea></div>",
+    );
+    let js = "const r = id => document.getElementById(id).getBoundingClientRect(); \
+        [Math.abs(r('a').bottom - r('b').bottom) < 0.5, r('c').bottom - r('t').top < 30].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "true true");
+}
+
+#[test]
 fn relative_inline_boxes_move_the_right_way_in_vertical_lr() {
     let (e, mut page) = load(
         "<!doctype html><style>body { margin: 0; } div { writing-mode: vertical-lr; font: 20px/40px monospace; width: 100px; } span { position: relative; left: 30px; }</style><div><i id=a>a</i></div><div><span><i id=b>a</i></span></div>",
