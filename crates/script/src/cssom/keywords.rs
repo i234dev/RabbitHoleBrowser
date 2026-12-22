@@ -122,6 +122,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         }
         "box-decoration-break" | "-webkit-box-decoration-break" => if s.box_decoration_clone { "clone" } else { "slice" }.into(),
         "isolation" => if s.isolate { "isolate" } else { "auto" }.into(),
+        "interpolate-size" => if s.interpolate_size_keywords { "allow-keywords" } else { "numeric-only" }.into(),
         "mix-blend-mode" => BLEND_MODES.get(usize::from(s.mix_blend_mode)).copied().unwrap_or("normal").into(),
         "image-rendering" => if s.image_rendering_pixelated { "pixelated" } else { "auto" }.into(),
         "text-decoration-color" => color_css(s.text_decoration_color.unwrap_or(s.color)),

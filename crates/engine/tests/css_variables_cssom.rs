@@ -92,3 +92,10 @@ fn env_insets_position_fixed_boxes() {
     let r = eval(&e, &mut page, "['a', 'b'].map(id => { const r = document.getElementById(id).getBoundingClientRect(); return r.left + ',' + r.top; }).join(' ')");
     assert_eq!(r, "960,570 40,0");
 }
+
+#[test]
+fn computed_style_serializes_interpolate_size() {
+    let (e, mut page) = load("<!doctype html><div style='interpolate-size: allow-keywords'><p id=p>x</p></div><i id=i></i>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(p).interpolateSize + ' ' + getComputedStyle(i).interpolateSize"), "allow-keywords numeric-only");
+    assert_eq!(eval(&e, &mut page, "i.style.interpolateSize = 'none'; i.style.interpolateSize"), "");
+}
