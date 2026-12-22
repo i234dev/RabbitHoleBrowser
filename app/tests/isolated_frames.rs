@@ -501,6 +501,24 @@ addEventListener('load', () => note('load'));</script>
 <script async src="/late-script?async"></script>
 <body onclick="note('click')"><iframe src="/late-parent"></iframe><iframe src="/late-top"></iframe><iframe src="/late-element"></iframe>
 <script>note('last');</script>"#;
+// A green leaf two or more documents down: it reports clicks and wheel steps
+// to the top page. It can scroll, so a wheel step stays with it.
+const DEEP_LEAF: &str = r#"<!doctype html><style>html,body{margin:0;background:#33bb33}body{height:900px}</style>
+<body onclick="top.postMessage('leaf:'+Math.round(event.clientX/5)+','+Math.round(event.clientY/5),'*')">
+<script>addEventListener('scroll', () => top.postMessage('at-y:' + Math.round(scrollY), '*'));</script>"#;
+// Same-origin documents between the page and the cross-origin leaf.
+const DEEP_ONE: &str = r#"<!doctype html><style>html,body{margin:0;background:#ffcc00;height:100%}</style>
+<body><iframe src="$A/deep-two" style="position:absolute;left:10px;top:10px;width:260px;height:160px;border:0"></iframe>"#;
+const DEEP_TWO: &str = r#"<!doctype html><style>html,body{margin:0;background:#ffcc00;height:100%}</style>
+<body><iframe src="$B/deep-leaf" style="position:absolute;left:10px;top:10px;width:200px;height:100px;border:0"></iframe>"#;
+// A cross-origin middle document with a child of a third origin.
+const CHAIN_MIDDLE: &str = r#"<!doctype html><style>html,body{margin:0;background:#ffcc00;height:100%}</style>
+<body><iframe src="$C/deep-leaf" style="position:absolute;left:20px;top:20px;width:200px;height:100px;border:0"></iframe>"#;
+
+fn chain_owner(style: &str, src: &str) -> String {
+    matte_owner(style, &format!(r#"<div id="box"><iframe src="{src}"></iframe></div><div class="dim"></div>
+<script>window.seen = []; addEventListener('message', e => {{ if (typeof e.data === 'string' && e.data !== 'clicked') window.seen.push(e.data); }});</script>"#))
+}
 
 const MATTE_LEAF: &str = r#"<!doctype html><style>html,body{margin:0;background:#33bb33;height:100%}</style><body>"#;
 
@@ -523,6 +541,13 @@ fn matte_page(path: &str) -> Option<String> {
         "/matte-local-middle" => MATTE_LOCAL_MIDDLE.into(),
         "/matte-child" => MATTE_CHILD.into(),
         "/matte-middle" => MATTE_MIDDLE.into(),
+        "/deep-owner" => chain_owner(".dim{background:rgba(0,0,0,.2);pointer-events:none}", "$A/deep-one"),
+        "/deep-one" => DEEP_ONE.into(),
+        "/deep-two" => DEEP_TWO.into(),
+        "/deep-leaf" => DEEP_LEAF.into(),
+        "/chain-straight" => chain_owner(".dim{display:none}", "$B/chain-middle"),
+        "/chain-turned" => chain_owner(".dim{display:none}#box{transform:rotate(30deg) scale(.5)}", "$B/chain-middle"),
+        "/chain-middle" => CHAIN_MIDDLE.into(),
         "/matte-leaf" => MATTE_LEAF.into(),
         _ => return None,
     })
@@ -2659,4 +2684,58 @@ wait-eval window.seen['leaf.full'] false"#;
         // Not eprintln!: the harness hides that when the test passes.
         writeln!(std::io::stderr(), "fullscreen test: a page stood still for {stalls:?} ms, repeating the session").unwrap();
     }
+}
+
+/// Page -> local -> local -> cross-origin: the leaf shows through the owner's
+/// dimmer, and clicks and wheel steps reach it.
+#[test]
+fn desktop_frame_two_local_documents_down_is_composed_and_takes_input() {
+    // The leaf is at (60, 60) in the page, 200 by 100.
+    let script = "open $A/deep-owner\nwait-load 20\nexpect-frames 1 20\nwait 1\nshot deep\nclick 110 90\nwait-eval window.seen.join() leaf:10,6\nwheel 110 90 0 40\nwait-eval window.seen.includes('at-y:40') true";
+    let (report, _, _) = loopback_session(script, 14, |dir| {
+        let shot = image::open(dir.join("deep.png")).unwrap().into_rgb8();
+        let top = matte_top(&shot);
+        for (x, y) in [(61, 61), (160, 110), (258, 158)] {
+            let p = shot.get_pixel(x, top + y).0;
+            assert!(near(p, [41, 150, 41]), "({x}, {y}) is {p:?}");
+        }
+        let beside = shot.get_pixel(55, top + 110).0;
+        assert!(near(beside, [204, 163, 0]), "the local document around it is {beside:?}");
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+}
+
+/// Page -> cross-origin -> cross-origin, the middle frame not turned: the leaf
+/// is composed in place.
+#[test]
+fn desktop_frame_inside_a_cross_origin_frame_is_composed_and_takes_a_click() {
+    let script = "open $A/chain-straight\nwait-load 20\nexpect-frames 2 20\nwait 1\nshot chain\nclick 110 90\nwait-eval window.seen.join() leaf:10,6";
+    let (report, _, _) = loopback_session(script, 14, |dir| {
+        let shot = image::open(dir.join("chain.png")).unwrap().into_rgb8();
+        let top = matte_top(&shot);
+        for (x, y) in [(61, 61), (160, 110), (258, 158)] {
+            let p = shot.get_pixel(x, top + y).0;
+            assert!(near(p, [0x33, 0xbb, 0x33]), "({x}, {y}) is {p:?}");
+        }
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+}
+
+/// The same with the middle frame turned: a frame inside it cannot be placed
+/// (only its owner's own box is), so it must show nothing and take nothing.
+/// It was drawn, and took clicks, as if its owner were not turned.
+#[test]
+fn desktop_frame_inside_a_turned_cross_origin_frame_is_never_misplaced() {
+    // The leaf's centre lands at about (184, 119).
+    let script = "open $A/chain-turned\nwait-load 20\nexpect-frames 2 20\nwait 1\nshot turned\nclick 184 119\nclick 190 130\nclick 175 105\nwait 1\nexpect-eval window.seen.length 0";
+    let (report, _, _) = loopback_session(script, 14, |dir| {
+        let shot = image::open(dir.join("turned.png")).unwrap().into_rgb8();
+        let top = matte_top(&shot);
+        let green = shot.enumerate_pixels().filter(|(_, y, p)| *y >= top && near(p.0, [0x33, 0xbb, 0x33])).count();
+        assert_eq!(green, 0, "the leaf was drawn");
+        // Middle document point (260, 170), outside its frame.
+        let p = shot.get_pixel(220, top + 198).0;
+        assert!(near(p, [0xff, 0xcc, 0x00]), "the turned middle frame itself is drawn: {p:?}");
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
 }

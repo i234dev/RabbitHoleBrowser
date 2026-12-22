@@ -216,7 +216,10 @@ impl Tree {
             let raster = doc.view.scale;
             if (frame.scale - raster).abs() >= 0.001 || (doc.view.device_scale - scale).abs() >= 0.001 { continue; }
             let parent = if node.owner.tab & CHILD != 0 {
-                let Some(layer) = display.layer(node.owner) else { continue };
+                // A frame is placed by moving it from its owner's corner. Inside a
+                // rotated, scaled or skewed owner that would draw it, and give it
+                // the pointer, where it is not: it shows and takes nothing.
+                let Some(layer) = display.layer(node.owner).filter(|p| p.warp.is_none()) else { continue };
                 layer
             } else {
                 Placement {
@@ -307,7 +310,7 @@ impl Tree {
             let Some(stopped) = node.stopped.as_ref().filter(|_| node.document.is_none()) else { continue };
             if node.spec.clip.is_empty() { continue; }
             let (origin, pclip, pscroll, baked_at) = if node.owner.tab & CHILD != 0 {
-                let Some(layer) = display.layer(node.owner) else { continue };
+                let Some(layer) = display.layer(node.owner).filter(|p| p.warp.is_none()) else { continue };
                 let Some(owner) = self.nodes.iter().find(|n| n.route() == Some(node.owner)).and_then(|n| n.document.as_ref()) else { continue };
                 let Some(frame) = owner.frame.as_ref() else { continue };
                 if layer.revision != owner.revision { continue; }
