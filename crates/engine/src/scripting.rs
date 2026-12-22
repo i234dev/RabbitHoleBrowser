@@ -1200,8 +1200,8 @@ impl HostEnv for EngineEnv<'_> {
             _ => styles.pseudo(node, pseudo).cloned(),
         }
     }
-    fn anchor_style(&mut self, frame: Option<u64>, node: NodeId) -> Option<Rc<ComputedStyle>> {
-        self.with_frame_layout(frame,|page| page.layout.resolved_anchor_styles.get(&node).cloned())
+    fn anchor_style(&mut self, frame: Option<u64>, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>) -> Option<Rc<ComputedStyle>> {
+        self.with_frame_layout(frame,|page| page.layout.resolved_anchor_styles.get(&(node,pseudo)).cloned())
     }
     fn used_grid_tracks(&mut self, node: NodeId, rows: bool) -> Option<Rc<rabbithole_style::UsedGridTrackList>> {
         self.ensure_layout();
@@ -2651,6 +2651,7 @@ impl Engine {
     /// callbacks change is restyled, so the painted frame never shows the
     /// state before them. Embedders call this right before painting.
     pub fn update_rendering(&self, page: &mut Page) -> ScriptOutcome {
+        page.styles.position_memory.get_mut().record();
         let mut out = ScriptOutcome::default();
         if page.autofocus_due() {
             out.merge(self.flush_document_autofocus(page));
@@ -2742,6 +2743,7 @@ impl Engine {
             host.poll_script_fetches();
         }
         TICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        page.styles.position_memory.get_mut().record();
         page.push_geometry_stamp();
         self.deliver_resource_timings(page);
         // Images first: install finished background loads, fire their

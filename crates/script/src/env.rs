@@ -206,7 +206,7 @@ pub trait HostEnv {
     fn ex_height(&mut self, _node: NodeId) -> Option<f32> { None }
     /// Final Grid axis metadata after bringing this document's layout up to
     /// date. None for no box, a stacking axis or an unsupported completion.
-    fn anchor_style(&mut self, _frame: Option<u64>, _node: NodeId) -> Option<Rc<ComputedStyle>> { None }
+    fn anchor_style(&mut self, _frame: Option<u64>, _node: NodeId, _pseudo: Option<rabbithole_css::PseudoElement>) -> Option<Rc<ComputedStyle>> { None }
     fn used_grid_tracks(&mut self, _node: NodeId, _rows: bool) -> Option<Rc<rabbithole_style::UsedGridTrackList>> { None }
     /// Used margins and paddings (top, right, bottom, left) of a node's
     /// box after layout, for resolved values of percentages.

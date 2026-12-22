@@ -1,11 +1,41 @@
 //! Resolve named position-area containing blocks from the laid-out anchor
 //! border boxes. The ordinary absolute-position algorithm sizes their targets.
 use crate::{LayoutContext, tree::LayoutTree};
+use rabbithole_css::PseudoElement;
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Rect, Matrix};
 use rabbithole_style::{ComputedStyle, Position, props::anchor::Region};
 use std::collections::HashMap;
 use rabbithole_style::{Length, WritingMode, Direction, math_node, props::anchor_length::Dimension};
+
+/// A box of the anchor pass: an element's, or (with a pseudo-element) one of
+/// its generated boxes, which can be anchors and anchor-positioned targets
+/// of their own.
+pub type AnchorKey = (NodeId, Option<PseudoElement>);
+
+fn style_of<'a>(ctx: &'a LayoutContext, (node,pseudo): AnchorKey) -> Option<&'a std::rc::Rc<ComputedStyle>> {
+    match pseudo { None => ctx.styles.get(node), Some(p) => ctx.styles.pseudo(node,p) }
+}
+
+/// The element boxes and the `::before` / `::after` boxes in tree order: a
+/// `::before` precedes the children of its element and `::after` follows them.
+fn boxes_in_tree_order<'a>(ctx: &'a LayoutContext) -> Vec<(AnchorKey,&'a std::rc::Rc<ComputedStyle>)> {
+    let mut out = Vec::new();
+    let mut after: Vec<(NodeId,&std::rc::Rc<ComputedStyle>)> = Vec::new();
+    for id in ctx.doc.shadow_including_descendants(Document::ROOT) {
+        while let Some(&(owner,s)) = after.last() {
+            if ctx.doc.is_shadow_including_inclusive_ancestor(owner,id) { break; }
+            out.push(((owner,Some(PseudoElement::After)),s));
+            after.pop();
+        }
+        let Some(s) = ctx.styles.get(id) else { continue };
+        out.push(((id,None),s));
+        if let Some(s) = ctx.styles.pseudo(id,PseudoElement::Before) { out.push(((id,Some(PseudoElement::Before)),s)); }
+        if let Some(s) = ctx.styles.pseudo(id,PseudoElement::After) { after.push((id,s)); }
+    }
+    out.extend(after.into_iter().rev().map(|(owner,s)| ((owner,Some(PseudoElement::After)),s)));
+    out
+}
 
 #[derive(Clone,Copy)]
 pub(crate) enum Alignment { Start, End, Center, Anchor }
@@ -39,6 +69,9 @@ pub(crate) struct Placement {
 }
 
 fn interval(region: Region, start: f32, end: f32, a: f32, b: f32) -> (f32,f32,Alignment) {
+    // The outer lines of the position-area grid are the containing block's
+    // edges, or the anchor's where it reaches past them.
+    let (start,end) = (start.min(a),end.max(b));
     match region {
         Region::Before => (start,a.max(start),Alignment::End),
         Region::After => (b,end.max(b),Alignment::Start),
@@ -68,9 +101,10 @@ impl Placement {
 
 /// Follow the containing-block chain, including in-flow block containers
 /// along which anchor positions propagate to an outside query.
-fn containing_node(ctx: &LayoutContext, node: NodeId, style: &ComputedStyle) -> Option<NodeId> {
-    if ctx.doc.top_layer.contains(&node) { return None; }
-    let mut parent = ctx.doc.flat_parent(node);
+fn containing_node(ctx: &LayoutContext, (node,pseudo): AnchorKey, style: &ComputedStyle) -> Option<NodeId> {
+    if pseudo.is_none() && ctx.doc.top_layer.contains(&node) { return None; }
+    // A generated box is a child of its originating element.
+    let mut parent = if pseudo.is_some() { Some(node) } else { ctx.doc.flat_parent(node) };
     while let Some(id) = parent {
         if let Some(s) = ctx.styles.get(id) {
             use rabbithole_style::Display;
@@ -124,42 +158,42 @@ fn top_layer_slot(ctx: &LayoutContext, node: NodeId) -> Option<usize> {
     None
 }
 
-fn acceptable(ctx: &LayoutContext, mut anchor: NodeId, target: NodeId, cb: Option<NodeId>, order: usize,
-              orders: &HashMap<NodeId,usize>) -> bool {
+fn acceptable(ctx: &LayoutContext, mut anchor: AnchorKey, target: AnchorKey, cb: Option<NodeId>, order: usize,
+              orders: &HashMap<AnchorKey,usize>) -> bool {
     // A box outside the top layer cannot anchor to the top layer, and one in
     // it only to what is below or before it there.
-    if let Some(slot) = top_layer_slot(ctx,anchor) {
-        if !top_layer_slot(ctx,target).is_some_and(|own| slot <= own) { return false; }
+    if let Some(slot) = top_layer_slot(ctx,anchor.0) {
+        if !top_layer_slot(ctx,target.0).is_some_and(|own| slot <= own) { return false; }
     }
     loop {
-        let Some(style) = ctx.styles.get(anchor) else { return false; };
+        let Some(style) = style_of(ctx,anchor) else { return false; };
         let parent = containing_node(ctx,anchor,style);
         if parent == cb {
             return !matches!(style.position,Position::Absolute | Position::Fixed) ||
                 orders.get(&anchor).is_some_and(|i| *i < order);
         }
         let Some(next) = parent else { return false; };
-        anchor = next;
+        anchor = (next,None);
     }
 }
 
 /// `rect` (in document coordinates, untransformed) mapped through the CSS
 /// transforms of `node` and of its containing blocks up to, excluding, `cb`.
-fn through_transforms(ctx: &LayoutContext, tree: &LayoutTree, node: NodeId, cb: Option<NodeId>, mut rect: Rect) -> Rect {
+fn through_transforms(ctx: &LayoutContext, tree: &LayoutTree, node: AnchorKey, cb: Option<NodeId>, mut rect: Rect) -> Rect {
     let mut current = Some(node);
     let mut guard = 0;
-    while let Some(n) = current.filter(|n| Some(*n) != cb) {
+    while let Some(n) = current.filter(|n| n.1.is_some() || Some(n.0) != cb) {
         guard += 1;
         if guard > 4096 { break; }
-        let Some(style) = ctx.styles.get(n) else { break; };
+        let Some(style) = style_of(ctx,n) else { break; };
         let flat = style.transform_ops().iter().all(rabbithole_style::TransformOp::is_2d)
             && !style.transform3d.as_ref().is_some_and(|t| t.origin_z != 0.0);
         if style.has_transform() && flat {
-            if let Some(b) = tree.box_of(ctx.doc,n).filter(|b| b.wm_transform.is_none()) {
+            if let Some(b) = tree.anchor_box(ctx.doc,n).filter(|b| b.wm_transform.is_none()) {
                 if let Some(m) = b.transform_matrix() { rect = rabbithole_gfx::path::transform_rect_bounds(&m,rect); }
             }
         }
-        current = containing_node(ctx,n,style);
+        current = containing_node(ctx,n,style).map(|p| (p,None));
     }
     rect
 }
@@ -183,7 +217,7 @@ fn scroll_frame(ctx: &LayoutContext, tree: &LayoutTree, cb: Option<NodeId>) -> (
             }
         }
         let Some(style) = ctx.styles.get(n) else { break; };
-        current = containing_node(ctx,n,style);
+        current = containing_node(ctx,(n,None),style);
     }
     (total,own)
 }
@@ -191,10 +225,10 @@ fn scroll_frame(ctx: &LayoutContext, tree: &LayoutTree, cb: Option<NodeId>) -> (
 /// The scroll containers between `anchor` and the containing block `cb`
 /// (following containing blocks), with the axes each scrolls and its
 /// physical scroll offset.
-fn scrollers_around(ctx: &LayoutContext, tree: &LayoutTree, anchor: NodeId, cb: Option<NodeId>) -> Vec<(NodeId,bool,bool,(f32,f32))> {
+fn scrollers_around(ctx: &LayoutContext, tree: &LayoutTree, anchor: AnchorKey, cb: Option<NodeId>) -> Vec<(NodeId,bool,bool,(f32,f32))> {
     use rabbithole_style::Overflow::{Clip,Visible};
     let mut out = Vec::new();
-    let Some(style) = ctx.styles.get(anchor) else { return out; };
+    let Some(style) = style_of(ctx,anchor) else { return out; };
     let mut current = containing_node(ctx,anchor,style);
     let mut guard = 0;
     while let Some(n) = current.filter(|n| Some(*n) != cb) {
@@ -208,7 +242,7 @@ fn scrollers_around(ctx: &LayoutContext, tree: &LayoutTree, anchor: NodeId, cb: 
             }
         }
         let Some(s) = ctx.styles.get(n) else { break; };
-        current = containing_node(ctx,n,s);
+        current = containing_node(ctx,(n,None),s);
     }
     out
 }
@@ -217,7 +251,7 @@ fn scrollers_around(ctx: &LayoutContext, tree: &LayoutTree, anchor: NodeId, cb: 
 /// when its nearest scroll container in that axis is not the default
 /// anchor's: scroll compensation applies in an axis only to anchors sharing
 /// it (CSS Anchor Positioning, "compensate for scroll").
-fn uncompensated_scroll(ctx: &LayoutContext, tree: &LayoutTree, default: Option<NodeId>, anchor: NodeId, cb: Option<NodeId>) -> (f32,f32) {
+fn uncompensated_scroll(ctx: &LayoutContext, tree: &LayoutTree, default: Option<AnchorKey>, anchor: AnchorKey, cb: Option<NodeId>) -> (f32,f32) {
     let Some(default) = default.filter(|d| *d != anchor) else { return (0.,0.); };
     let (own,theirs) = (scrollers_around(ctx,tree,anchor,cb),scrollers_around(ctx,tree,default,cb));
     let nearest_x = |v: &[(NodeId,bool,bool,(f32,f32))]| v.iter().find(|c| c.1).map(|c| c.0);
@@ -229,7 +263,8 @@ fn uncompensated_scroll(ctx: &LayoutContext, tree: &LayoutTree, default: Option<
 }
 
 /// Is `node` laid out in viewport coordinates, inside a fixed box?
-fn in_viewport_frame(ctx: &LayoutContext, tree: &LayoutTree, node: NodeId) -> bool {
+fn in_viewport_frame(ctx: &LayoutContext, tree: &LayoutTree, (node,pseudo): AnchorKey) -> bool {
+    if pseudo.is_some() && tree.anchor_box(ctx.doc,(node,pseudo)).is_some_and(|b| b.fixed) { return true; }
     let mut current = Some(node);
     let mut guard = 0;
     while let Some(n) = current {
@@ -252,29 +287,96 @@ fn name_scope(ctx: &LayoutContext, mut node: NodeId, name: &str) -> Option<NodeI
     }
 }
 
+type Names<'a> = HashMap<(NodeId,Option<NodeId>,&'a str),Vec<AnchorKey>>;
+
+/// The last box named `name`, in the scope of `target`, that can anchor it.
+fn named_anchor(ctx: &LayoutContext, target: AnchorKey, name: &str, cb: Option<NodeId>, named: &Names,
+                orders: &HashMap<AnchorKey,usize>) -> Option<AnchorKey> {
+    let order = orders.get(&target).copied()?;
+    named.get(&(ctx.doc.tree_root(target.0),name_scope(ctx,target.0,name),name))?.iter().rev().copied().find(|&a|
+        // An element's own subtree, generated boxes included, cannot anchor it
+        // (tested last: it walks the ancestors of every candidate).
+        acceptable(ctx,a,target,cb,order,orders)
+            && (target.1.is_some() || !ctx.doc.is_shadow_including_inclusive_ancestor(target.0,a.0)))
+}
+
+/// The default anchor of the absolutely positioned box `target`: the one
+/// `position-anchor` names, or the implicit one (a popover's invoker, the
+/// originating element of a pseudo-element, which takes part when the
+/// property is `auto`, or `normal` with a `position-area`), or with
+/// `match-parent` the default anchor of the parent box.
+fn default_anchor(ctx: &LayoutContext, target: AnchorKey, style: &ComputedStyle, cb: Option<NodeId>, named: &Names,
+                  orders: &HashMap<AnchorKey,usize>, depth: usize) -> Option<AnchorKey> {
+    let (node,pseudo) = target;
+    let acceptable_here = |a| orders.get(&target).is_some_and(|&order| acceptable(ctx,a,target,cb,order,orders));
+    match style.position_anchor.as_deref() {
+        Some("none") => None,
+        Some("match-parent") => {
+            if depth > 256 { return None; }
+            let parent = (if pseudo.is_some() { node } else { ctx.doc.flat_parent(node)? }, None);
+            // The property applies to absolutely positioned boxes only.
+            let style = style_of(ctx,parent).filter(|s| matches!(s.position,Position::Absolute | Position::Fixed))?;
+            let parent_cb = containing_node(ctx,parent,style);
+            default_anchor(ctx,parent,style,parent_cb,named,orders,depth+1).filter(|&a| acceptable_here(a))
+        }
+        Some(name) if name.starts_with("--") => named_anchor(ctx,target,name,cb,named,orders),
+        keyword => match pseudo {
+            None => ctx.doc.popover_invoker(node).map(|n| (n,None)),
+            Some(_) => (keyword == Some("auto") || !style.position_area.is_none()).then_some((node,None))
+                .filter(|&a| acceptable_here(a)),
+        },
+    }
+}
+
 /// Where `anchor-center` aligns a box: the center of its default anchor in
 /// each physical axis the keyword applies to.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AnchorCenter { pub x: Option<f32>, pub y: Option<f32>, pub origin: Option<(f32,f32)> }
 
+impl AnchorCenter {
+    /// The center in the coordinates the target is laid out in (logical
+    /// ones inside a vertical writing-mode subtree).
+    fn in_box_space(self, matrix: Option<Matrix>) -> Self {
+        let Some(inverse) = matrix.and_then(crate::tree::invert_matrix) else { return self };
+        let (x,y) = crate::tree::map_point(inverse,self.x.unwrap_or(0.),self.y.unwrap_or(0.));
+        let turned = inverse[0].abs() < 0.5;
+        let (from_x,from_y) = if turned { (self.y,self.x) } else { (self.x,self.y) };
+        Self { x: from_x.map(|_| x), y: from_y.map(|_| y), origin: self.origin }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct AnchoredLayout {
-    pub areas: HashMap<NodeId, Placement>,
-    pub centers: HashMap<NodeId, AnchorCenter>,
-    pub fallback_targets: Vec<NodeId>,
-    pub available_space: HashMap<NodeId,f32>,
-    pub lengths: HashMap<NodeId, std::rc::Rc<ComputedStyle>>,
+    pub areas: HashMap<AnchorKey, Placement>,
+    pub centers: HashMap<AnchorKey, AnchorCenter>,
+    pub fallback_targets: Vec<AnchorKey>,
+    pub available_space: HashMap<AnchorKey,f32>,
+    pub lengths: HashMap<AnchorKey, std::rc::Rc<ComputedStyle>>,
     pub viewport_anchored: bool,
     /// Some target is anchored to another anchored box: a later pass places
     /// it where the first pass moved its anchor.
     pub chained: bool,
     /// Targets with a valid default anchor: where their containing block is a
     /// scroll container, it is that box's scrollable overflow area.
-    pub scrollable: std::collections::HashSet<NodeId>,
+    pub scrollable: std::collections::HashSet<AnchorKey>,
 }
 
 impl AnchoredLayout {
-    fn record_space(&mut self, id: NodeId, style: &ComputedStyle, cb: Rect, writing: Writing) {
+    /// With a valid default anchor the `auto` insets `position-area` and
+    /// `anchor-center` make use of are zero, which CSSOM reports.
+    fn zero_auto_insets(&mut self, id: AnchorKey, style: &ComputedStyle, horizontal: bool, vertical: bool) {
+        let inset = self.lengths.get(&id).map_or(&style.inset,|s| &s.inset);
+        let sides = [inset.left.is_auto() && horizontal, inset.right.is_auto() && horizontal,
+                     inset.top.is_auto() && vertical, inset.bottom.is_auto() && vertical];
+        if !sides.contains(&true) { return; }
+        let entry = self.lengths.entry(id).or_insert_with(|| std::rc::Rc::new(style.clone()));
+        let inset = &mut std::rc::Rc::make_mut(entry).inset;
+        for (zero,side) in sides.into_iter().zip([&mut inset.left,&mut inset.right,&mut inset.top,&mut inset.bottom]) {
+            if zero { *side = Length::Px(0.); }
+        }
+    }
+
+    fn record_space(&mut self, id: AnchorKey, style: &ComputedStyle, cb: Rect, writing: Writing) {
         use rabbithole_style::props::anchor::TryOrder;
         let horizontal = match style.position_try_order {
             TryOrder::Normal => return,
@@ -292,7 +394,7 @@ impl AnchoredLayout {
     /// into the local logical coordinate system.
     pub fn apply_lengths(&self, node: &mut crate::tree::LayoutBox) {
         if self.lengths.is_empty() { return; }
-        if let Some(style) = node.node.and_then(|id| self.lengths.get(&id)) {
+        if let Some(style) = node.node.and_then(|id| self.lengths.get(&(id,node.pseudo))) {
             if node.style.has_anchor_lengths() || node.style.position_try_fallbacks.is_some() { node.style = style.clone(); }
         }
         for child in &mut node.children { self.apply_lengths(child); }
@@ -486,21 +588,51 @@ fn try_rule<'a>(ctx: &'a LayoutContext, id: NodeId, name: &str) -> Option<&'a Ve
 }
 
 /// The canonical text of the fallback option each box in `choices` uses.
-pub(crate) fn applied_fallbacks(ctx: &LayoutContext, choices: &HashMap<NodeId,usize>) -> HashMap<NodeId,String> {
+pub(crate) fn applied_fallbacks(ctx: &LayoutContext, choices: &HashMap<AnchorKey,usize>) -> HashMap<AnchorKey,String> {
     choices.iter().filter_map(|(&id,&i)| {
-        let option = ctx.styles.get(id)?.position_try_fallbacks.as_deref()?.get(i)?;
+        let option = style_of(ctx,id)?.position_try_fallbacks.as_deref()?.get(i)?;
         Some((id,rabbithole_style::props::anchor::TryOption::list_css(std::slice::from_ref(option),true)))
     }).collect()
 }
 
-pub(crate) fn advance_fallbacks(ctx: &LayoutContext, tree: &LayoutTree, pending: &mut Vec<NodeId>,
-                                choices: &mut HashMap<NodeId, usize>, available: &HashMap<NodeId,f32>,
-                                best: &mut HashMap<NodeId,(Option<usize>,f32)>, areas: &HashMap<NodeId,Rect>) -> bool {
+/// The `@position-try` rules the options of `style` name.
+fn named_rules(ctx: &LayoutContext, node: NodeId, style: &ComputedStyle) -> Vec<Option<Vec<rabbithole_css::Declaration>>> {
+    use rabbithole_style::props::anchor::TryOption;
+    style.position_try_fallbacks.iter().flat_map(|list| list.iter()).filter_map(|option| match option {
+        TryOption::Rule { name: Some(name), .. } => Some(try_rule(ctx,node,name).cloned()),
+        _ => None,
+    }).collect()
+}
+
+/// The options the previous layout chose, for the boxes whose positioning
+/// has not changed since.
+pub(crate) fn remembered_choices(ctx: &LayoutContext) -> HashMap<AnchorKey,Option<usize>> {
+    ctx.styles.position_memory.borrow().recorded.iter().filter(|(&id,last)|
+        style_of(ctx,id).is_some_and(|s| last.applies_to(s,&named_rules(ctx,id.0,s))))
+        .map(|(&id,last)| (id,last.choice)).collect()
+}
+
+pub(crate) fn remember_choices(ctx: &LayoutContext, tree: &LayoutTree, targets: &[AnchorKey], choices: &HashMap<AnchorKey,usize>) {
+    let mut memory = rabbithole_style::Positions::new();
+    for &id in targets {
+        let Some(style) = style_of(ctx,id) else { continue };
+        // A box that is no longer rendered forgets its option.
+        if tree.anchor_box(ctx.doc,id).is_some() {
+            memory.insert(id,rabbithole_style::LastPosition { choice: choices.get(&id).copied(), style: style.clone(), rules: named_rules(ctx,id.0,style) });
+        }
+    }
+    ctx.styles.position_memory.borrow_mut().latest = Some(memory);
+}
+
+pub(crate) fn advance_fallbacks(ctx: &LayoutContext, tree: &LayoutTree, pending: &mut Vec<AnchorKey>,
+                                remembered: &HashMap<AnchorKey,Option<usize>>, restarted: &mut std::collections::HashSet<AnchorKey>,
+                                choices: &mut HashMap<AnchorKey, usize>, available: &HashMap<AnchorKey,f32>,
+                                best: &mut HashMap<AnchorKey,(Option<usize>,f32)>, areas: &HashMap<AnchorKey,Rect>) -> bool {
     let mut changed = false;
     pending.retain(|&id| {
-        let Some(style) = ctx.styles.get(id) else { return false; };
+        let Some(style) = style_of(ctx,id) else { return false; };
         let Some(list) = style.position_try_fallbacks.as_deref() else { return false; };
-        let Some((b, matrix)) = tree.box_and_coordinates(ctx.doc,id) else { return false; };
+        let Some((b, matrix)) = tree.anchor_box_and_coordinates(ctx.doc,id) else { return false; };
         let rect = b.margin_rect();
         let rect = matrix.map_or(rect, |m| rabbithole_gfx::path::transform_rect_bounds(&m,rect));
         let (cb,_) = container(ctx,tree,containing_node(ctx,id,style));
@@ -512,16 +644,28 @@ pub(crate) fn advance_fallbacks(ctx: &LayoutContext, tree: &LayoutTree, pending:
                 best.insert(id,(choices.get(&id).copied(),space));
             }
         }
+        // A remembered option that no longer fits: try the base style and
+        // then every option again.
+        if choices.get(&id).is_some() && remembered.get(&id) == Some(&choices.get(&id).copied()) && restarted.insert(id) {
+            choices.remove(&id);
+            changed = true;
+            return true;
+        }
+        restarted.insert(id);
         let start = choices.get(&id).map_or(0, |index| index+1);
         for (i, option) in list.iter().enumerate().skip(start) {
             if let rabbithole_style::props::anchor::TryOption::Rule { name: Some(name), .. } = option {
-                if try_rule(ctx,id,name).is_none() { continue; }
+                if try_rule(ctx,id.0,name).is_none() { continue; }
             }
             choices.insert(id,i);
             changed = true;
             return true;
         }
-        let selected = best.remove(&id).and_then(|(choice,_)| choice);
+        // Nothing fits: keep the last successful option.
+        let selected = match best.remove(&id) {
+            Some((choice,_)) => choice,
+            None => remembered.get(&id).copied().flatten(),
+        };
         let previous = choices.remove(&id);
         if let Some(index) = selected { choices.insert(id,index); }
         changed |= previous != selected;
@@ -530,25 +674,25 @@ pub(crate) fn advance_fallbacks(ctx: &LayoutContext, tree: &LayoutTree, pending:
     changed
 }
 
-pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashMap<NodeId,usize>) -> AnchoredLayout {
-    let mut named: HashMap<(NodeId,Option<NodeId>,&str),Vec<NodeId>> = HashMap::new();
+pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashMap<AnchorKey,usize>) -> AnchoredLayout {
+    let mut named: Names = HashMap::new();
     let mut targets = Vec::new();
     let mut orders = HashMap::new();
-    for (order,id) in ctx.doc.shadow_including_descendants(Document::ROOT).into_iter().enumerate() {
-        let Some(s) = ctx.styles.get(id) else { continue };
+    for (order,(id,s)) in boxes_in_tree_order(ctx).into_iter().enumerate() {
         if matches!(s.position, Position::Absolute | Position::Fixed) { orders.insert(id,order); }
         if let Some(names) = &s.anchor_names {
-            let scope = ctx.doc.tree_root(id);
-            for name in names.iter() { named.entry((scope,name_scope(ctx,id,name),name.as_str())).or_default().push(id); }
+            let scope = ctx.doc.tree_root(id.0);
+            for name in names.iter() { named.entry((scope,name_scope(ctx,id.0,name),name.as_str())).or_default().push(id); }
         }
         if s.needs_anchor_layout() {
-            targets.push((order,id,s));
+            targets.push((id,s));
         }
     }
     let mut result = AnchoredLayout::default();
     let viewport_shift = std::cell::Cell::new(false);
     let chained = std::cell::Cell::new(false);
-    for (order,id,base) in targets {
+    for (id,base) in targets {
+        let (node,pseudo) = id;
         let option = base.position_try_fallbacks.as_ref().and_then(|v| v.get(*choices.get(&id)?));
         if base.position_try_fallbacks.is_some() { result.fallback_targets.push(id); }
         let trial = option.and_then(|option| {
@@ -561,8 +705,9 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
                 }
                 TryOption::Rule { name: None, .. } => Some((**base).clone()),
                 TryOption::Rule { name: Some(name), .. } => {
-                    let rule = try_rule(ctx,id,name)?;
-                    let parent = ctx.doc.flat_parent(id).and_then(|n| ctx.styles.get(n)).unwrap_or(base);
+                    let rule = try_rule(ctx,node,name)?;
+                    let parent = if pseudo.is_some() { Some(node) } else { ctx.doc.flat_parent(node) };
+                    let parent = parent.and_then(|n| ctx.styles.get(n)).unwrap_or(base);
                     Some(rabbithole_style::cascade::apply_over(base,parent,rule,
                         ctx.styles.root_font_size,(ctx.viewport_width,ctx.viewport_height)))
                 }
@@ -574,10 +719,11 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
         // anchors are then placed in its unfragmented flow, translated to
         // its first fragment (as `container` places it).
         let cb_pieces = cb_node.and_then(|n| tree.box_of(ctx.doc,n)).and_then(|b| b.col_pieces.as_deref());
-        let untransformed = |a| {
-            if ctx.doc.is_shadow_including_inclusive_ancestor(id,a) { return None; }
+        let untransformed = |a: AnchorKey| {
+            // An element's own subtree, generated boxes included, cannot anchor it.
+            if pseudo.is_none() && ctx.doc.is_shadow_including_inclusive_ancestor(node,a.0) { return None; }
             if let Some(cb_pieces) = cb_pieces {
-                if let Some((b,coordinates)) = tree.box_and_coordinates(ctx.doc,a) {
+                if let Some((b,coordinates)) = tree.anchor_box_and_coordinates(ctx.doc,a) {
                     let first = cb_pieces.pieces.first()?;
                     let flow = match &b.col_pieces {
                         Some(p) => p.border,
@@ -592,26 +738,24 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
             // An anchor broken across columns, seen from a containing block
             // in the same multi-column flow: the box as if unbroken, at its
             // first fragment (from outside the flow: its fragments' bounds).
-            if let (Some((b,coordinates)),Some(cb)) = (tree.box_and_coordinates(ctx.doc,a),cb_node) {
-                if b.col_pieces.is_some() && shares_column_flow(ctx,a,cb) {
+            if let (Some((b,coordinates)),Some(cb)) = (tree.anchor_box_and_coordinates(ctx.doc,a),cb_node) {
+                if b.col_pieces.is_some() && shares_column_flow(ctx,a.0,cb) {
                     if let Some(r) = b.unfragmented_rect() { return Some(crate::tree::physical_rect(coordinates,r)); }
                 }
             }
-            tree.box_in_document(ctx.doc,a).map(|(_,r)| r).or_else(|| tree.inline_rect(ctx.doc,a))
+            tree.anchor_rect(ctx.doc,a)
         };
         // The anchor's border box as the target's containing block sees it:
         // through the CSS transforms of the anchor and of its ancestors
         // below that containing block.
-        let target_in_viewport = cb_node.is_none() && (s.position == Position::Fixed || ctx.doc.top_layer.contains(&id));
+        let target_in_viewport = cb_node.is_none() && (s.position == Position::Fixed || (pseudo.is_none() && ctx.doc.top_layer.contains(&node)));
         // Boxes are laid out before the scroll containers around their
         // containing block shift them: place them in that unshifted frame.
         let (frame,own_scroll) = scroll_frame(ctx,tree,cb_node);
-        let default_anchor = s.position_anchor.as_deref().and_then(|name| {
-            named.get(&(ctx.doc.tree_root(id),name_scope(ctx,id,name),name)).and_then(|candidates| {
-                candidates.iter().rev().copied().find(|&a| acceptable(ctx,a,id,cb_node,order,&orders))
-            })
-        });
-        if default_anchor.is_some() { result.scrollable.insert(id); }
+        let default = default_anchor(ctx,id,s,cb_node,&named,&orders,0);
+        // (A popover's implicit anchor alone does not change its containing block.)
+        let scrolls = default.filter(|_| pseudo.is_some() || s.position_anchor.as_deref().is_some_and(|n| n.starts_with("--") || n == "match-parent"));
+        if scrolls.is_some() { result.scrollable.insert(id); }
         let bounds = |a| untransformed(a).map(|r| {
             let r = through_transforms(ctx,tree,a,cb_node,r);
             // Fixed boxes are laid out in viewport coordinates, the rest in
@@ -623,25 +767,16 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
                 if anchor_in_viewport { r.translate(x,y) } else { r.translate(-x,-y) }
             };
             let r = r.translate(frame.0,frame.1);
-            let (ux,uy) = uncompensated_scroll(ctx,tree,default_anchor,a,cb_node);
+            let (ux,uy) = uncompensated_scroll(ctx,tree,scrolls,a,cb_node);
             r.translate(ux,uy)
         });
-        // `position-anchor` keywords are stored undashed: `none` has no
-        // default anchor, not even the implicit one; the others use it.
-        let dashed_default = s.position_anchor.as_deref().filter(|n| n.starts_with("--"));
-        let no_default = s.position_anchor.as_deref() == Some("none");
-        let lookup = |name: Option<&str>| if let Some(name) = name.or(dashed_default) {
-            named.get(&(ctx.doc.tree_root(id), name_scope(ctx,id,name), name)).and_then(|candidates| {
-                candidates.iter().rev().find_map(|&a| {
-                    acceptable(ctx,a,id,cb_node,order,&orders).then(|| {
-                        // An anchor that is itself anchored moves once placed.
-                        if ctx.styles.get(a).is_some_and(|s| s.needs_anchor_layout()) { chained.set(true); }
-                        bounds(a)
-                    }).flatten()
-                })
+        let lookup = |name: Option<&str>| {
+            let anchor = match name { Some(name) => named_anchor(ctx,id,name,cb_node,&named,&orders), None => default };
+            anchor.and_then(|a| {
+                // An anchor that is itself anchored moves once placed.
+                if style_of(ctx,a).is_some_and(|s| s.needs_anchor_layout()) { chained.set(true); }
+                bounds(a)
             })
-        } else if no_default { None } else {
-            ctx.doc.popover_invoker(id).and_then(bounds)
         };
         let (cb,writing) = container(ctx,tree,cb_node);
         // Only an absolutely positioned container is moved after its contents
@@ -650,7 +785,7 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
             && !c.writing_mode.is_vertical()) && cb_pieces.is_none()).map(|_| (cb.x,cb.y));
         // With a valid default anchor, a scroll container's scrollable overflow
         // area replaces its padding box (CSS Position 4, scrollable containing block).
-        let cb = match cb_node.filter(|_| default_anchor.is_some()).and_then(|n| tree.box_of(ctx.doc,n)).filter(|b| b.wm_transform.is_none()) {
+        let cb = match cb_node.filter(|_| scrolls.is_some()).and_then(|n| tree.box_of(ctx.doc,n)).filter(|b| b.wm_transform.is_none()) {
             Some(b) => match crate::block::scrollable_containing_block(b) {
                 Some(sc) => { let pr = b.padding_rect(); Rect::new(cb.x+sc.x-pr.x,cb.y+sc.y-pr.y,sc.w,sc.h) }
                 None => cb,
@@ -679,19 +814,22 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
                         if !flagged { continue; }
                         if horizontal { center.x = Some(cx) } else { center.y = Some(cy) }
                     }
-                    result.centers.insert(id,center);
+                    result.zero_auto_insets(id,s,center.x.is_some(),center.y.is_some());
+                    let coordinates = tree.anchor_box_and_placed_coordinates(ctx.doc,id).and_then(|c| c.1);
+                    result.centers.insert(id,center.in_box_space(coordinates));
                 }
             }
             continue;
         }
         let Some(anchor) = lookup(None) else { continue };
-        let Some((_,coordinates)) = tree.box_and_placed_coordinates(ctx.doc,id) else { continue };
+        let Some((_,coordinates)) = tree.anchor_box_and_placed_coordinates(ctx.doc,id) else { continue };
         let Some(regions) = s.position_area.physical(writing,(s.writing_mode,s.direction)) else { continue };
         let [x,y] = axes.regions(regions);
         let (left,right,ax) = interval(x,cb.x,cb.right(),anchor.x,anchor.right());
         let (top,bottom,ay) = interval(y,cb.y,cb.bottom(),anchor.y,anchor.bottom());
         let area = Rect::new(left,top,right-left,bottom-top);
         result.record_space(id,inset_style,area,writing);
+        result.zero_auto_insets(id,s,true,true);
         result.areas.insert(id,Placement { area, physical: area,
             center:(anchor.x+anchor.w/2.,anchor.y+anchor.h/2.),align:[ax,ay],origin }.in_box_space(coordinates));
     }
@@ -702,10 +840,10 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
 
 /// Does the anchor still show through the clipping ancestors between it and
 /// the target's containing block?
-fn anchor_shows(ctx: &LayoutContext, tree: &LayoutTree, anchor: NodeId, cb: Option<NodeId>) -> bool {
-    let Some(style) = ctx.styles.get(anchor) else { return false; };
+fn anchor_shows(ctx: &LayoutContext, tree: &LayoutTree, anchor: AnchorKey, cb: Option<NodeId>) -> bool {
+    let Some(style) = style_of(ctx,anchor) else { return false; };
     if style.visibility != rabbithole_style::Visibility::Visible { return false; }
-    let rect = tree.box_in_document(ctx.doc,anchor).map(|(_,r)| r).or_else(|| tree.inline_rect(ctx.doc,anchor));
+    let rect = tree.anchor_rect(ctx.doc,anchor);
     let Some(rect) = rect else { return false; };
     let mut current = containing_node(ctx,anchor,style);
     let mut guard = 0;
@@ -724,48 +862,40 @@ fn anchor_shows(ctx: &LayoutContext, tree: &LayoutTree, anchor: NodeId, cb: Opti
             }
         }
         let Some(s) = ctx.styles.get(node) else { break; };
-        current = containing_node(ctx,node,s);
+        current = containing_node(ctx,(node,None),s);
     }
     true
 }
 
 /// The boxes `position-visibility` strongly hides in the laid-out `tree`.
 /// `areas` holds each target's position-area containing block.
-fn hidden_targets(ctx: &LayoutContext, tree: &LayoutTree, areas: &HashMap<NodeId,Rect>) -> Vec<NodeId> {
-    let mut named: HashMap<(NodeId,Option<NodeId>,&str),Vec<NodeId>> = HashMap::new();
+fn hidden_targets(ctx: &LayoutContext, tree: &LayoutTree, areas: &HashMap<AnchorKey,Rect>) -> Vec<AnchorKey> {
+    let mut named: Names = HashMap::new();
     let mut orders = HashMap::new();
     let mut targets = Vec::new();
-    for (order,id) in ctx.doc.shadow_including_descendants(Document::ROOT).into_iter().enumerate() {
-        let Some(s) = ctx.styles.get(id) else { continue };
+    for (order,(id,s)) in boxes_in_tree_order(ctx).into_iter().enumerate() {
         if matches!(s.position, Position::Absolute | Position::Fixed) { orders.insert(id,order); }
         if let Some(names) = &s.anchor_names {
-            let scope = ctx.doc.tree_root(id);
-            for name in names.iter() { named.entry((scope,name_scope(ctx,id,name),name.as_str())).or_default().push(id); }
+            let scope = ctx.doc.tree_root(id.0);
+            for name in names.iter() { named.entry((scope,name_scope(ctx,id.0,name),name.as_str())).or_default().push(id); }
         }
         if s.needs_anchor_layout() && s.position_visibility != rabbithole_style::props::anchor::PositionVisibility::ALWAYS {
-            targets.push((order,id,s));
+            targets.push((id,s));
         }
     }
     // Each target's default anchor, and whether it overflows (neither
     // depends on what else is hidden).
-    struct Candidate<'a> { id: NodeId, style: &'a ComputedStyle, cb: Option<NodeId>, anchor: Option<NodeId>, overflows: bool }
+    struct Candidate<'a> { id: AnchorKey, style: &'a ComputedStyle, cb: Option<NodeId>, anchor: Option<AnchorKey>, overflows: bool }
     let mut candidates = Vec::new();
-    for (order,id,s) in targets {
+    for (id,s) in targets {
         let cb_node = containing_node(ctx,id,s);
         let visibility = s.position_visibility;
         let anchor = if visibility.anchors_visible || visibility.anchors_valid {
-            if let Some(name) = s.position_anchor.as_deref() {
-                named.get(&(ctx.doc.tree_root(id),name_scope(ctx,id,name),name)).and_then(|candidates| {
-                    candidates.iter().rev().copied().find(|&a|
-                        !ctx.doc.is_shadow_including_inclusive_ancestor(id,a) && acceptable(ctx,a,id,cb_node,order,&orders))
-                })
-            } else {
-                ctx.doc.popover_invoker(id)
-            }
+            default_anchor(ctx,id,s,cb_node,&named,&orders,0)
         } else { None };
         let mut overflows = false;
         if visibility.no_overflow {
-            if let Some((b,coordinates)) = tree.box_and_coordinates(ctx.doc,id) {
+            if let Some((b,coordinates)) = tree.anchor_box_and_coordinates(ctx.doc,id) {
                 let rect = crate::tree::physical_rect(coordinates,b.margin_rect());
                 let (frame,_) = scroll_frame(ctx,tree,cb_node);
                 let limit = areas.get(&id).map(|a| a.translate(-frame.0,-frame.1)).unwrap_or_else(|| {
@@ -784,7 +914,7 @@ fn hidden_targets(ctx: &LayoutContext, tree: &LayoutTree, areas: &HashMap<NodeId
     }
     // An anchor inside a hidden box is hidden with it, so hiding chains
     // from one anchored box to the next.
-    let mut hidden: Vec<NodeId> = Vec::new();
+    let mut hidden: Vec<AnchorKey> = Vec::new();
     for _ in 0..candidates.len().min(16) {
         let mut changed = false;
         for c in &candidates {
@@ -793,7 +923,7 @@ fn hidden_targets(ctx: &LayoutContext, tree: &LayoutTree, areas: &HashMap<NodeId
             let hide = c.overflows
                 || (visibility.anchors_valid && c.anchor.is_none() && c.style.references_default_anchor())
                 || (visibility.anchors_visible && c.anchor.is_some_and(|a|
-                    !anchor_shows(ctx,tree,a,c.cb) || hidden.iter().any(|h| ctx.doc.is_shadow_including_inclusive_ancestor(*h,a))));
+                    !anchor_shows(ctx,tree,a,c.cb) || hidden.iter().any(|h| *h == a || (h.1.is_none() && ctx.doc.is_shadow_including_inclusive_ancestor(h.0,a.0)))));
             if hide { hidden.push(c.id); changed = true; }
         }
         if !changed { break; }
@@ -803,7 +933,7 @@ fn hidden_targets(ctx: &LayoutContext, tree: &LayoutTree, areas: &HashMap<NodeId
 
 /// Apply `position-visibility`: a hidden target and everything inside it is
 /// painted as `visibility: hidden`, whatever its descendants declare.
-pub(crate) fn hide_targets(ctx: &LayoutContext, tree: &mut LayoutTree, areas: &HashMap<NodeId,Rect>) {
+pub(crate) fn hide_targets(ctx: &LayoutContext, tree: &mut LayoutTree, areas: &HashMap<AnchorKey,Rect>) {
     fn hide(b: &mut crate::tree::LayoutBox) {
         if b.style.visibility != rabbithole_style::Visibility::Hidden {
             let mut style = (*b.style).clone();
@@ -821,6 +951,6 @@ pub(crate) fn hide_targets(ctx: &LayoutContext, tree: &mut LayoutTree, areas: &H
         for child in &mut b.children { hide(child); }
     }
     for id in hidden_targets(ctx,tree,areas) {
-        if let Some(b) = tree.box_of_mut(ctx.doc,id) { hide(b); }
+        if let Some(b) = tree.anchor_box_mut(ctx.doc,id) { hide(b); }
     }
 }

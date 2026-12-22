@@ -130,6 +130,52 @@ pub struct VtStyles {
     pub groups: Vec<VtGroupStyles>,
 }
 
+/// By element and pseudo-element: the position option in use.
+pub type Positions = HashMap<(NodeId, Option<PseudoElement>), LastPosition>;
+
+/// The last successful options. A layout only proposes them: they are
+/// recorded at the next rendering opportunity, so that layouts forced by
+/// scripts between two frames do not count.
+#[derive(Default)]
+pub struct PositionMemory {
+    pub recorded: Positions,
+    pub latest: Option<Positions>,
+}
+
+impl PositionMemory {
+    pub fn record(&mut self) {
+        if let Some(latest) = self.latest.take() {
+            self.recorded = latest;
+        }
+    }
+}
+
+/// A box's last successful position option (CSS Anchor Positioning 1 §5) and
+/// what it was chosen for: a change to any of it forgets the option.
+pub struct LastPosition {
+    /// The index in `position-try-fallbacks`; `None`: the base style.
+    pub choice: Option<usize>,
+    pub style: Rc<ComputedStyle>,
+    /// The `@position-try` rules the list names.
+    pub rules: Vec<Option<Vec<Declaration>>>,
+}
+
+impl LastPosition {
+    /// Are the properties a position option can set, and those that select
+    /// options and anchors, still the same?
+    pub fn applies_to(&self, style: &ComputedStyle, rules: &[Option<Vec<Declaration>>]) -> bool {
+        let (a, b) = (&*self.style, style);
+        a.position_try_fallbacks == b.position_try_fallbacks && a.position_try_order == b.position_try_order
+            && a.position_area == b.position_area && a.position_anchor == b.position_anchor
+            && a.inset == b.inset && a.margin == b.margin
+            && a.width == b.width && a.height == b.height
+            && a.min_width == b.min_width && a.min_height == b.min_height
+            && a.max_width == b.max_width && a.max_height == b.max_height
+            && a.justify_self == b.justify_self && a.align_self == b.align_self
+            && self.rules == rules
+    }
+}
+
 /// Styles indexed by `NodeId`. Non-element nodes and `display: none`
 /// subtrees have `None`.
 pub struct StyledTree {
@@ -150,6 +196,10 @@ pub struct StyledTree {
     pub any_first_letter: bool,
     pub any_first_line: bool,
     pub any_position_area: bool,
+    /// The last successful `position-try` option of each anchor-positioned
+    /// box (CSS Anchor Positioning 1 §5): written by each layout, read by the
+    /// next one.
+    pub position_memory: std::cell::RefCell<PositionMemory>,
     pub any_motion_path: bool,
     /// Some element has `contain-intrinsic-size: auto`.
     pub any_cis_auto: bool,
@@ -254,6 +304,7 @@ impl StyledTree {
             any_first_letter: false,
             any_first_line: false,
             any_position_area: false,
+            position_memory: Default::default(),
             any_motion_path: false,
             any_cis_auto: false,
             any_reading_flow: false,

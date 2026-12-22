@@ -3199,6 +3199,39 @@ fn initial_letter_drops_the_first_letter_over_the_lines_of_text() {
 }
 
 #[test]
+fn pseudo_elements_are_anchors_and_anchor_positioned_boxes() {
+    // CSS Anchor Positioning 1 §2: a pseudo-element can be an anchor, can be
+    // positioned against one, and has its originating element as its implicit
+    // anchor.
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } .cb { position: relative; width: 300px; height: 200px; }\
+         #named::before { content: ''; display: block; width: 100px; height: 40px; anchor-name: --a; }\
+         #by-name { position: absolute; position-anchor: --a; left: anchor(right); top: anchor(bottom); width: 10px; height: 10px; }\
+         #origin { margin-left: 50px; width: 100px; height: 60px; }\
+         #origin::before { content: ''; position: absolute; position-anchor: auto; left: anchor(right); top: anchor(top); width: 10px; height: 10px; }\
+         #origin::after { content: ''; position: absolute; position-area: bottom center; width: 20px; height: 10px; }</style>\
+         <div class=cb><div id=named></div><div id=by-name></div></div><div id=origin></div>",
+    );
+    let js = "const t = document.getElementById('by-name'), o = document.getElementById('origin'); \
+        const b = getComputedStyle(o, '::before'); \
+        [t.offsetLeft, t.offsetTop, b.left, b.top].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "100 40 150px 200px");
+}
+
+#[test]
+fn match_parent_uses_the_default_anchor_of_the_parent_box() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } .cb { position: relative; width: 300px; height: 200px; }\
+         #a { position: absolute; anchor-name: --a; left: 20px; top: 20px; width: 50px; height: 20px; }\
+         #parent { position: fixed; inset: 0; position-anchor: --a; }\
+         #probe { position: fixed; position-anchor: match-parent; left: anchor(right, 1px); top: anchor(bottom, 2px); width: 10px; height: 10px; }</style>\
+         <div class=cb><div id=a></div><div id=parent><div id=probe></div></div></div>",
+    );
+    let js = "const p = document.getElementById('probe'); [p.offsetLeft, p.offsetTop].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "70 40");
+}
+
+#[test]
 fn absolute_boxes_with_crossing_insets_or_fitting_content_place_auto_margins() {
     // CSS Position 3: crossing insets leave a zero-size containing
     // block at the start inset; a box that fits its content (a table, or one
@@ -3223,6 +3256,30 @@ fn inset_and_anchor_keyword_values_are_validated_and_serialized() {
     let js = "const u = document.getElementById('t'); u.style.cssText = ''; ['top','right','bottom'].forEach(p => u.style[p] = '-30px'); \
         u.style.left = '40px'; u.style.insetBlock = '1px 2px'; [u.style.left, u.style.insetBlock].join('|')";
     assert_eq!(eval(&e, &mut page, js), "40px|1px 2px");
+}
+
+#[test]
+fn a_position_try_option_that_still_fits_is_kept() {
+    // CSS Anchor Positioning 1 §5: the last successful option stays while it
+    // fits, and when nothing fits.
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } #cb { position: relative; width: 300px; height: 300px; }\
+         #a { position: absolute; anchor-name: --a; top: 40px; left: 0; width: 20px; height: 20px; }\
+         #t { position: absolute; position-anchor: --a; top: anchor(bottom); left: 0; width: 20px; height: 50px; position-try-fallbacks: --up; }\
+         @position-try --up { top: auto; bottom: anchor(top); }</style><div id=cb><div id=a></div><div id=t></div></div>",
+    );
+    let top = "String(document.getElementById('t').offsetTop)";
+    let mut out = vec![eval(&e, &mut page, top)];
+    for y in [260, 100, 10, 260, 30] {
+        e.tick(&mut page);
+        out.push(eval(&e, &mut page, &format!("document.getElementById('a').style.top = '{y}px'; {top}")));
+    }
+    // (y = 30: the option above no longer fits, the base style does.)
+    assert_eq!(out.join(" "), "60 210 50 30 210 50");
+    // Without a frame in between, a layout does not count.
+    let js = "const a = document.getElementById('a'), t = document.getElementById('t'); a.style.top = '260px'; t.offsetTop; a.style.top = '100px'; String(t.offsetTop)";
+    e.tick(&mut page);
+    assert_eq!(eval(&e, &mut page, js), "120");
 }
 
 #[test]

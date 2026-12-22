@@ -1187,6 +1187,14 @@ pub struct StaticAlign {
 impl LayoutBox {
     /// The element of an out-of-flow box: its own, or that of the box an
     /// orthogonal writing-mode wrapper contains.
+    /// The anchor-pass key of an absolutely positioned box.
+    pub(crate) fn anchor_key(&self) -> Option<crate::AnchorKey> {
+        match self.node {
+            Some(n) => Some((n, self.pseudo)),
+            None => self.abs_node().map(|n| (n, self.children.first().and_then(|c| c.pseudo))),
+        }
+    }
+
     pub(crate) fn abs_node(&self) -> Option<rabbithole_dom::NodeId> {
         self.node.or_else(|| if self.wm_wrapper { self.children.first().and_then(|c| c.node) } else { None })
     }
@@ -1467,10 +1475,10 @@ impl LayoutBox {
 #[derive(Debug)]
 pub struct LayoutTree {
     /// Anchor query results in physical CSS axes, before writing-mode normalization.
-    pub resolved_anchor_styles: std::collections::HashMap<NodeId,Rc<ComputedStyle>>,
+    pub resolved_anchor_styles: std::collections::HashMap<crate::AnchorKey,Rc<ComputedStyle>>,
     /// The `position-try-fallbacks` option each anchor-positioned box uses, as canonical text
     /// (boxes at their base position are absent): what `anchored(fallback)` queries see.
-    pub applied_fallbacks: std::collections::HashMap<NodeId,String>,
+    pub applied_fallbacks: std::collections::HashMap<crate::AnchorKey,String>,
     /// Some anchor-positioned box and its anchor sit in different scrolling
     /// frames of reference (viewport versus document), so the page scroll
     /// position changes where the box goes.
@@ -2016,8 +2024,8 @@ impl LayoutTree {
     /// orthogonal writing mode comes with the coordinates of the wrapper itself:
     /// the wrapper, not the box inside it, is what an absolutely positioned
     /// target lays out in its containing block.
-    pub(crate) fn box_and_placed_coordinates(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<(&LayoutBox, Option<Matrix>)> {
-        let path = guided_path(&self.root, doc, node)?;
+    pub(crate) fn anchor_box_and_placed_coordinates(&self, doc: &rabbithole_dom::Document, key: crate::AnchorKey) -> Option<(&LayoutBox, Option<Matrix>)> {
+        let path = self.anchor_path(doc, key)?;
         let mut b = &self.root;
         let mut coordinates = None;
         let mut before = None;
@@ -2127,6 +2135,71 @@ impl LayoutTree {
     }
 
     /// Mutable [`LayoutTree::box_of`].
+    /// The child indices down to the box of an element or of one of its
+    /// generated boxes.
+    fn anchor_path(&self, doc: &rabbithole_dom::Document, (node, pseudo): crate::AnchorKey) -> Option<Vec<usize>> {
+        let Some(pseudo) = pseudo else { return guided_path(&self.root, doc, node) };
+        // A generated box is inside its element's box or, for an element
+        // without one (an inline), inside an ancestor's.
+        let mut base = node;
+        let mut path = loop {
+            if let Some(path) = guided_path(&self.root, doc, base) { break path; }
+            base = doc.flat_parent(base)?;
+        };
+        let mut ancestors = std::collections::HashSet::new();
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            ancestors.insert(n);
+            cur = doc.flat_parent(n);
+        }
+        fn walk(b: &LayoutBox, node: NodeId, pseudo: PseudoElement, anc: &std::collections::HashSet<NodeId>, path: &mut Vec<usize>) -> bool {
+            for (i, c) in b.children.iter().enumerate() {
+                let own = c.node == Some(node) && c.pseudo == Some(pseudo);
+                if !own && (c.pseudo.is_some() || c.node.is_some_and(|n| !anc.contains(&n))) {
+                    continue;
+                }
+                path.push(i);
+                if own || walk(c, node, pseudo, anc, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            false
+        }
+        let start = path.iter().fold(&self.root, |b, &i| &b.children[i]);
+        walk(start, node, pseudo, &ancestors, &mut path).then_some(path)
+    }
+
+    pub(crate) fn anchor_box(&self, doc: &rabbithole_dom::Document, key: crate::AnchorKey) -> Option<&LayoutBox> {
+        Some(self.anchor_path(doc, key)?.into_iter().fold(&self.root, |b, i| &b.children[i]))
+    }
+
+    pub(crate) fn anchor_box_mut(&mut self, doc: &rabbithole_dom::Document, key: crate::AnchorKey) -> Option<&mut LayoutBox> {
+        let path = self.anchor_path(doc, key)?;
+        Some(path.into_iter().fold(&mut self.root, |b, i| &mut b.children[i]))
+    }
+
+    pub(crate) fn anchor_box_and_coordinates(&self, doc: &rabbithole_dom::Document, key: crate::AnchorKey) -> Option<(&LayoutBox, Option<Matrix>)> {
+        let path = self.anchor_path(doc, key)?;
+        let mut b = &self.root;
+        let mut coordinates = None;
+        for index in path {
+            coordinates = b.child_coordinates(coordinates);
+            b = &b.children[index];
+            if b.is_top_layer_root() {
+                coordinates = None;
+            }
+        }
+        Some((b, coordinates))
+    }
+
+    /// The border box of an anchor, in document coordinates.
+    pub(crate) fn anchor_rect(&self, doc: &rabbithole_dom::Document, key: crate::AnchorKey) -> Option<Rect> {
+        self.anchor_box_and_coordinates(doc, key)
+            .map(|(b, coordinates)| physical_rect(coordinates, b.rect))
+            .or_else(|| key.1.is_none().then(|| self.inline_rect(doc, key.0)).flatten())
+    }
+
     pub fn box_of_mut(&mut self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&mut LayoutBox> {
         let path = guided_path(&self.root, doc, node)?;
         let mut b = &mut self.root;

@@ -1600,7 +1600,7 @@ fn collect_containers(
     root_style: Option<&rabbithole_style::ComputedStyle>,
     previous: &HashMap<NodeId, rabbithole_css::container::ContainerInfo>,
     motion: Option<(NodeId, (f32, f32))>,
-    applied_fallbacks: &HashMap<NodeId, String>,
+    applied_fallbacks: &HashMap<rabbithole_layout::AnchorKey, String>,
 ) -> HashMap<NodeId, rabbithole_css::container::ContainerInfo> {
     use rabbithole_css::container::{AnchoredInfo, ContainerInfo, ScrollInfo};
     let mut out = HashMap::new();
@@ -1706,7 +1706,7 @@ fn collect_containers(
                     root_cap: root_units.3,
                     root_lh: root_units.4,
                     scroll_state,
-                    anchored: s.container_anchored.then(|| AnchoredInfo { fallback: applied_fallbacks.get(&n).cloned() }),
+                    anchored: s.container_anchored.then(|| AnchoredInfo { fallback: applied_fallbacks.get(&(n, None)).cloned() }),
                 });
             }
         }

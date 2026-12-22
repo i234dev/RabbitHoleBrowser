@@ -3295,10 +3295,13 @@ fn computed_display(s: &ComputedStyle) -> String {
     }
 }
 
-fn anchor_style(node: NodeRef, prop: &str, frame: Option<u64>, style: std::rc::Rc<ComputedStyle>) -> std::rc::Rc<ComputedStyle> {
+fn anchor_style(node: NodeRef, pseudo: Option<PseudoElement>, prop: &str, frame: Option<u64>, style: std::rc::Rc<ComputedStyle>) -> std::rc::Rc<ComputedStyle> {
     if (rabbithole_style::props::anchor_length::property(prop).is_some() && style.has_anchor_lengths())
-        || (style.position_try_fallbacks.is_some() && rabbithole_css::position_try::DESCRIPTORS.contains(&prop)) {
-        return with_env(|env| env.anchor_style(frame,node.node)).unwrap_or(style);
+        || (style.position_try_fallbacks.is_some() && rabbithole_css::position_try::DESCRIPTORS.contains(&prop))
+        || (matches!(prop,"top" | "right" | "bottom" | "left") && (!style.position_area.is_none()
+            || style.justify_self_flags.has(rabbithole_style::AlignFlags::ANCHOR_CENTER)
+            || style.align_self_flags.has(rabbithole_style::AlignFlags::ANCHOR_CENTER))) {
+        return with_env(|env| env.anchor_style(frame,node.node,pseudo)).unwrap_or(style);
     }
     style
 }
@@ -3642,7 +3645,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         // final-layout query; the other existing frame values use style.
         let s = with_env(|env| env.frame_computed_style(frame, n.node))?;
         if prop == "content" { return Some(generated::computed(&s, Some(n))); }
-        let s = anchor_style(n, prop, Some(frame), s);
+        let s = anchor_style(n, None, prop, Some(frame), s);
         if stage == ValueStage::Computed {
             if let Some(value) = computed_box_value(&s, prop) { return Some(value); }
         }
@@ -3664,7 +3667,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
     if prop == "content" { return Some(generated::computed(&style, Some(n))); }
     // Anchor queries and the winning @position-try rule affect computed
     // values too. Ordinary percentages stay unresolved in Typed OM.
-    let s = anchor_style(n, prop, None, style);
+    let s = anchor_style(n, None, prop, None, style);
     // CSS Flexbox 1 section 4.5: `min-width` / `min-height: auto` is a keyword
     // only for flex and grid items and boxes with an `aspect-ratio`; anywhere
     // else (and without a box) it resolves to 0px. (After the anchor functions
@@ -3706,7 +3709,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
             env.ensure_layout();
             (env.computed_style(n.node), ())
         });
-        st.map_or(s, |style| anchor_style(n,prop,None,style))
+        st.map_or(s, |style| anchor_style(n,None,prop,None,style))
     } else {
         s
     };
@@ -4703,6 +4706,7 @@ fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &
             })
         }
         Some(pseudo) => with_env(|env| env.computed_pseudo_style(node.node, pseudo))
+            .map(|style| anchor_style(node, Some(pseudo), property, None, style))
             .map(|style| computed_from_style(&style, property, Default::default(), Default::default()))
             .or_else(|| computed_value(node, property)),
         None => style_value(node, property, stage),

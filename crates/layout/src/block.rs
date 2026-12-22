@@ -802,15 +802,24 @@ impl<'a> Layouter<'a> {
     pub(crate) fn layout_document_with(&mut self, reuse: Option<&crate::incremental::Reuse>) -> LayoutTree {
         let initial = self.layout_pass(reuse);
         if !self.ctx.styles.any_position_area { return initial; }
-        let mut choices = HashMap::new();
+        let remembered = crate::anchor::remembered_choices(self.ctx);
+        // (Orders other than `normal` choose anew each time.)
+        let mut choices: HashMap<_,_> = remembered.iter().filter_map(|(&id,&choice)| Some((id,choice?)))
+            .filter(|((node,pseudo),_)| match pseudo {
+                None => self.ctx.styles.get(*node),
+                Some(p) => self.ctx.styles.pseudo(*node,*p),
+            }.is_some_and(|s| s.position_try_order == rabbithole_style::props::anchor::TryOrder::Normal))
+            .collect();
+        let mut restarted = std::collections::HashSet::new();
         let mut areas = crate::anchor::placements(self.ctx,&initial,&choices);
+        let targets = areas.fallback_targets.clone();
         let mut pending = std::mem::take(&mut areas.fallback_targets);
         let mut best = HashMap::new();
         let mut tree = initial;
         loop {
             let mut available = std::mem::take(&mut areas.available_space);
             let mut viewport_anchored = areas.viewport_anchored;
-            let mut physical: HashMap<rabbithole_dom::NodeId,Rect> = areas.areas.iter().map(|(id,p)| (*id,p.physical)).collect();
+            let mut physical: HashMap<crate::AnchorKey,Rect> = areas.areas.iter().map(|(id,p)| (*id,p.physical)).collect();
             if !areas.is_empty() {
                 let mut passes = if areas.chained { 3 } else { 0 };
                 loop {
@@ -830,9 +839,10 @@ impl<'a> Layouter<'a> {
             } else if !choices.is_empty() || !tree.resolved_anchor_styles.is_empty() {
                 tree = Self::new(self.ctx).layout_pass(None);
             }
-            if !crate::anchor::advance_fallbacks(self.ctx,&tree,&mut pending,&mut choices,&available,&mut best,&physical) {
+            if !crate::anchor::advance_fallbacks(self.ctx,&tree,&mut pending,&remembered,&mut restarted,&mut choices,&available,&mut best,&physical) {
                 crate::anchor::hide_targets(self.ctx,&mut tree,&physical);
                 tree.applied_fallbacks = crate::anchor::applied_fallbacks(self.ctx,&choices);
+                crate::anchor::remember_choices(self.ctx,&tree,&targets,&choices);
                 return tree;
             }
             areas = crate::anchor::placements(self.ctx,&tree,&choices);
@@ -3243,7 +3253,7 @@ impl<'a> Layouter<'a> {
         };
         let style = c.style.clone();
         let anchored = if self.anchor_areas.is_empty() { None } else {
-            c.abs_node().and_then(|n| self.anchor_areas.areas.get(&n)).copied()
+            c.anchor_key().and_then(|n| self.anchor_areas.areas.get(&n)).copied()
         };
         let containing = cb;
         // The area is in final document coordinates, while this box is laid
@@ -3258,7 +3268,7 @@ impl<'a> Layouter<'a> {
             a
         });
         let scrolled = match self.abs_cb_scrollable {
-            Some((padding, scrollable)) if self.anchor_areas.scrollable.contains(&c.abs_node().unwrap_or_default())
+            Some((padding, scrollable)) if c.anchor_key().is_some_and(|k| self.anchor_areas.scrollable.contains(&k))
                 && (padding.x - cb.x).abs() < 0.01 && (padding.y - cb.y).abs() < 0.01 && (padding.w - cb.w).abs() < 0.01 && (padding.h - cb.h).abs() < 0.01 => scrollable,
             _ => cb,
         };
@@ -3266,7 +3276,7 @@ impl<'a> Layouter<'a> {
         // `anchor-center` aligns in the inset-modified containing block, whose
         // auto insets are zero.
         let centered = if self.anchor_areas.is_empty() || anchored.is_some() { None } else {
-            c.abs_node().and_then(|n| self.anchor_areas.centers.get(&n)).copied().map(|mut k| {
+            c.anchor_key().and_then(|n| self.anchor_areas.centers.get(&n)).copied().map(|mut k| {
                 let (dx,dy) = k.origin.map_or((0.,0.),|o| (containing.x - o.0,containing.y - o.1));
                 k.x = k.x.map(|x| x + dx);
                 k.y = k.y.map(|y| y + dy);
@@ -3512,9 +3522,11 @@ impl<'a> Layouter<'a> {
             let (vw,vh) = (self.ctx.viewport_width,self.ctx.viewport_height);
             let scrollable = [!viewport || self.doc_extent.0 > vw + 0.5, !viewport || self.doc_extent.1 > vh + 0.5];
             let within_icb = |pos: f32, outer: f32, (start,end): (f32,f32), (cb_start,cb_end): (f32,f32), start_is_end: bool, axis: usize, flags: rabbithole_style::AlignFlags| {
-                if !icb || outer <= end - start || flags.has(rabbithole_style::AlignFlags::UNSAFE) { return pos; }
+                // (CSS Align 3 §4.4: an overflowing box stays within the
+                // containing block where it can.)
+                if outer <= end - start || flags.has(rabbithole_style::AlignFlags::UNSAFE) { return pos; }
                 let (mut low, mut high) = (cb_start.min(start), cb_end.max(end));
-                if !flags.has(rabbithole_style::AlignFlags::SAFE) && scrollable[axis] {
+                if icb && !flags.has(rabbithole_style::AlignFlags::SAFE) && scrollable[axis] {
                     if start_is_end { low = f32::NEG_INFINITY } else { high = f32::INFINITY }
                 }
                 if outer > high - low { if start_is_end { high - outer } else { low } } else { pos.clamp(low,high - outer) }

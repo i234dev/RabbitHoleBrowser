@@ -2323,7 +2323,9 @@ impl StyleEngine {
                 // (Layout looks these up only once any element has one.)
                 tree.any_first_letter |= tree.first_letter[node].is_some();
                 tree.any_first_line |= tree.first_line[node].is_some();
-                tree.any_position_area |= style.needs_anchor_layout();
+                tree.any_position_area |= style.needs_anchor_layout()
+                    || tree.before[node].as_ref().is_some_and(|s| s.needs_anchor_layout())
+                    || tree.after[node].as_ref().is_some_and(|s| s.needs_anchor_layout());
                 tree.any_reading_flow |= style.reading_flow.applies(style.display);
                 tree.any_cis_auto |= style.contain_intrinsic_width_auto || style.contain_intrinsic_height_auto;
                 tree.any_motion_path |= style.has_motion_path() || tree.before[node].as_ref().is_some_and(|s| s.has_motion_path())
