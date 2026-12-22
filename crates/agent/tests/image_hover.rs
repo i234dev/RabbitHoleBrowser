@@ -8,7 +8,7 @@ use rabbithole_engine::net::Url;
 use serde_json::json;
 
 fn fixture(html: &str) -> Agent {
-    let mut agent = Agent::new(Config { images: false, settle_cap: Duration::from_millis(100), ..Config::default() });
+    let mut agent = Agent::new(Config { images: false, settle_cap: Duration::from_millis(100), allow_local: true, ..Config::default() });
     let tab = agent.new_tab(0);
     agent.active = Some(tab);
     let page = agent.engine.load_html(html, Url::parse_absolute("https://pointer.example.test/").unwrap(), agent.cfg.viewport);

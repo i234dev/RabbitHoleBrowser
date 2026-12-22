@@ -59,7 +59,7 @@ impl Server {
     }
     fn url(&self) -> String { format!("http://{}/", self.address) }
     fn agent(&self) -> Agent {
-        let mut agent = Agent::new(Config { settle_cap: Duration::from_secs(3), ..Config::default() });
+        let mut agent = Agent::new(Config { settle_cap: Duration::from_secs(3), allow_local: true, ..Config::default() });
         run(&mut agent, "open", json!({"url":self.url()}));
         agent
     }

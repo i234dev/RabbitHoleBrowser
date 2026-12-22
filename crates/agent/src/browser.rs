@@ -3,12 +3,13 @@
 //! console and network logs, and the operations behind the tools.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rabbithole_engine::dom::{Document, DocumentWeak, NodeId};
-use rabbithole_engine::net::{CookieJar, HeaderProfile, NetLog, Request, Url};
+use rabbithole_engine::net::{AccessPolicy, CookieJar, HeaderProfile, NetContext, NetLog, Request, Url};
 use rabbithole_engine::script::{CacheStorage, IndexedDbRegistry, ServiceWorkerRegistry};
 use rabbithole_engine::scripting::ScriptOutcome;
 use rabbithole_engine::style::{Display, Visibility};
@@ -36,8 +37,17 @@ pub struct Config {
     pub images: bool,
     /// Cap of the auto-wait after loads and actions.
     pub settle_cap: Duration,
-    /// Only these domains (and subdomains) may be loaded.
+    /// Only these domains (and subdomains) may be loaded. Fixed when the
+    /// agent is created; `open allowlist=` can only narrow it.
     pub allowlist: Vec<String>,
+    /// Reach loopback and private network addresses (default false: public
+    /// addresses only).
+    pub allow_local: bool,
+    /// Open `file:` URLs (default false). Web pages can never read them.
+    pub allow_file: bool,
+    /// Loopback endpoints that stand for public servers in tests.
+    #[doc(hidden)]
+    pub test_public_addrs: Vec<SocketAddr>,
     /// Scan system fonts (faithful screenshots; slower startup).
     pub system_fonts: bool,
     /// `open` and navigating actions return the full snapshot instead of
@@ -55,6 +65,9 @@ impl Default for Config {
             images: false,
             settle_cap: Duration::from_secs(5),
             allowlist: Vec::new(),
+            allow_local: false,
+            allow_file: false,
+            test_public_addrs: Vec::new(),
             system_fonts: false,
             full_snapshot_on_open: false,
         }
@@ -164,6 +177,8 @@ pub struct Tab {
     pub opener: Option<u32>,
     /// Popup not loaded yet.
     pub pending: Option<Url>,
+    /// The document that asked for `pending`; `None` for a restored session.
+    pending_from: Option<Url>,
     /// Network id of the last request when the current document loaded.
     pub load_net_id: u64,
     pub status: u16,
@@ -189,6 +204,7 @@ impl Tab {
             dialog_policy: DialogPolicy { confirm: false, prompt: None },
             opener: None,
             pending: None,
+            pending_from: None,
             load_net_id: 0,
             status: 0,
             before_frame: None,
@@ -198,6 +214,19 @@ impl Tab {
     pub fn page(&self) -> Option<&Page> {
         self.frames.root()
     }
+}
+
+/// The URL that stands for `page` when it asks for a navigation or a popup.
+/// The request does not say which frame made it, so any web document in the
+/// tree makes the whole tree count as a web page.
+fn requester(page: &Page) -> Url {
+    fn web(page: &Page) -> Option<&Url> {
+        if matches!(page.url.scheme.as_str(), "http" | "https" | "data" | "blob") {
+            return Some(&page.url);
+        }
+        page.frames.children.iter().filter_map(|child| child.page.as_deref()).find_map(web)
+    }
+    web(page).unwrap_or(&page.url).clone()
 }
 
 /// Fence marking page-derived content (prompt-injection safety).
@@ -215,6 +244,8 @@ pub fn fence(body: &str) -> String {
 pub struct Agent {
     pub engine: Engine,
     pub cfg: Config,
+    /// What the pages and tools may reach (shared with the network stack).
+    pub(crate) policy: Arc<AccessPolicy>,
     pub contexts: Vec<Context>,
     pub tabs: Vec<Tab>,
     pub active: Option<usize>,
@@ -245,11 +276,14 @@ impl Agent {
         engine.loader.prefetch_images = !engine.loader.defer_offscreen_images;
         engine.loader.load_fonts = cfg.images;
         engine.loader.fetcher.set_header_profile(if cfg.bot { HeaderProfile::Bot } else { HeaderProfile::Browser });
+        let policy = Arc::new(AccessPolicy::new(cfg.allow_local, cfg.allow_file, cfg.allowlist.clone()).with_test_public(cfg.test_public_addrs.clone()));
+        engine.loader.fetcher.net = NetContext::restricted(policy.clone());
         let default = Context::new("default", cfg.profile_dir.clone());
         let fonts_loaded = cfg.system_fonts;
         let mut a = Agent {
             engine,
             cfg,
+            policy,
             contexts: vec![default],
             tabs: Vec::new(),
             active: None,
@@ -335,15 +369,14 @@ impl Agent {
         self.tabs.len() - 1
     }
 
-    fn allowed(&self, url: &Url) -> bool {
-        if self.cfg.allowlist.is_empty() || !url.is_http() {
-            return true;
+    /// `from` is the document that asked for the navigation; `None` for the
+    /// operator's own (`open`, back/forward, reload).
+    fn check_navigation(&self, url: &Url, from: Option<&Url>) -> Result<(), String> {
+        self.policy.check_url(url)?;
+        match from {
+            Some(from) if url.scheme == "file" => self.policy.check_file_from(Some(from)),
+            _ => Ok(()),
         }
-        let h = url.host.to_ascii_lowercase();
-        self.cfg.allowlist.iter().any(|d| {
-            let d = d.trim().trim_start_matches("*.").to_ascii_lowercase();
-            h == d || h.ends_with(&format!(".{d}"))
-        })
     }
 
     // ------------------------------------------------------------ loading
@@ -351,14 +384,13 @@ impl Agent {
     /// Load a request into a tab's top frame (or a child frame). Returns a
     /// short report of what happened (navigation, download, error).
     pub fn navigate(&mut self, ti: usize, req: Request, push_history: bool) -> Result<String, String> {
-        self.navigate_request(ti, req, push_history, true, false, 6)
+        self.navigate_request(ti, req, push_history, true, false, 6, None)
     }
 
-    fn navigate_request(&mut self, ti: usize, req: Request, push_history: bool, allow_fragment: bool, traversal: bool, remaining: u8) -> Result<String, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn navigate_request(&mut self, ti: usize, req: Request, push_history: bool, allow_fragment: bool, traversal: bool, remaining: u8, mut from: Option<Url>) -> Result<String, String> {
         self.prepare(ti);
-        if !self.allowed(&req.url) {
-            return Err(format!("Navigation blocked: {} is not in the domain allowlist.", req.url.host));
-        }
+        self.check_navigation(&req.url, from.as_ref()).map_err(|e| format!("Navigation blocked: {e}"))?;
         if allow_fragment && self.fragment_request(ti, 0, &req, traversal) {
             let old_url = self.tabs[ti].frames[0].url.clone();
             let push = push_history && old_url != req.url;
@@ -385,7 +417,8 @@ impl Agent {
                 }
                 if let Some(nav) = settled.navigation {
                     if remaining > 0 {
-                        let next = self.navigate_request(ti, nav.request, !nav.replace, true, false, remaining - 1)?;
+                        let from = self.tabs[ti].page().map(requester);
+                        let next = self.navigate_request(ti, nav.request, !nav.replace, true, false, remaining - 1, from)?;
                         if !next.is_empty() { report.push_str(&format!("\n{next}")); }
                     } else {
                         self.tabs[ti].frames[0].script.pending_navigation = Some(nav);
@@ -403,6 +436,8 @@ impl Agent {
         let mut hops = 0;
         let page = loop {
             hops += 1;
+            // Script and meta-refresh redirects are checked before loading too.
+            self.check_navigation(&req.url, from.as_ref()).map_err(|e| format!("Navigation blocked: {e}"))?;
             let loaded = match req.url.scheme.as_str() {
                 "about" if req.url.path == "blank" => Ok(Loaded::Page(self.engine.loader.load_html("", req.url.clone(), vp))),
                 _ => self.engine.loader.load_request(&req, vp),
@@ -458,12 +493,14 @@ impl Agent {
                     } else {
                         wait::settle(&self.engine, &mut page, Some(&self.tabs[ti].netlog), self.cfg.settle_cap)
                     };
-                    self.collect_events(ti, &s);
+                    let asked_by = requester(&page);
+                    self.collect_side_effects(ti, &asked_by, &s.dialogs, &s.new_windows);
                     if let Some(nav) = s.navigation {
                         if hops < 6 {
                             report.push_str(&format!("(redirected by the page to {})\n", short_url(&nav.request.url.to_string())));
                             self.drain_console(ti, &mut page);
                             req = nav.request;
+                            from = Some(asked_by);
                             continue;
                         }
                     }
@@ -506,7 +543,7 @@ impl Agent {
     /// The engine alone loads/owns nested contexts; the agent exposes a
     /// bounded index over those same documents, never a second download.
     pub(crate) fn load_frames(&mut self, ti:usize) {
-        let remap=self.tabs[ti].frames.refresh(&self.cfg.allowlist);
+        let remap=self.tabs[ti].frames.refresh(&self.policy);
         let tab=&mut self.tabs[ti];
         tab.refs.remap_frames(&remap);
         tab.invalid=tab.invalid.iter().filter_map(|(frame,node)| {
@@ -515,10 +552,13 @@ impl Agent {
     }
 
     pub(crate) fn collect_events(&mut self, ti: usize, s: &Settled) {
-        self.collect_side_effects(ti, &s.dialogs, &s.new_windows);
+        let from = self.tabs[ti].page().map(requester);
+        if let Some(from) = from {
+            self.collect_side_effects(ti, &from, &s.dialogs, &s.new_windows);
+        }
     }
 
-    fn collect_side_effects(&mut self, ti: usize, dialogs: &[rabbithole_engine::Dialog], windows: &[Url]) {
+    fn collect_side_effects(&mut self, ti: usize, from: &Url, dialogs: &[rabbithole_engine::Dialog], windows: &[Url]) {
         let policy = self.tabs[ti].dialog_policy.clone();
         for d in dialogs {
             let answer = match d.kind {
@@ -543,6 +583,7 @@ impl Agent {
             let ctx = self.tabs[ti].ctx;
             let ni = self.new_tab(ctx);
             self.tabs[ni].pending = Some(u.clone());
+            self.tabs[ni].pending_from = Some(from.clone());
             self.tabs[ni].opener = Some(opener);
             let id = self.tabs[ni].id;
             self.tabs[ti].events.push(format!("New tab t{id} opened: {} (switch with tabs action=switch id={id})", short_url(&u.to_string())));
@@ -581,7 +622,8 @@ impl Agent {
     /// Ensure the active tab's pending popup is loaded.
     pub fn ensure_loaded(&mut self, ti: usize) -> Result<(), String> {
         if let Some(u) = self.tabs[ti].pending.take() {
-            self.navigate(ti, Request::get(u), true)?;
+            let from = self.tabs[ti].pending_from.take();
+            self.navigate_request(ti, Request::get(u), true, true, false, 6, from)?;
         }
         self.load_frames(ti);
         Ok(())
@@ -862,7 +904,9 @@ impl Agent {
         let mut lines = Vec::new();
         let dialogs = std::mem::take(&mut outcome.dialogs);
         let windows = std::mem::take(&mut outcome.new_windows);
-        self.collect_side_effects(ti, &dialogs, &windows);
+        if let Some(from) = self.tabs[ti].page().map(requester) {
+            self.collect_side_effects(ti, &from, &dialogs, &windows);
+        }
         let mut request = request.or(outcome.navigation.take().map(|n| n.request));
         let mut settled = None;
         if request.is_none() && !self.defer_settle {
@@ -879,7 +923,8 @@ impl Agent {
             if frame == 0 {
                 let from = self.tabs[ti].frames[0].url.clone();
                 let document = self.tabs[ti].frames[0].doc.weak_identity();
-                let report = self.navigate(ti, req, true)?;
+                let asked_by = self.tabs[ti].page().map(requester);
+                let report = self.navigate_request(ti, req, true, true, false, 6, asked_by)?;
                 if report.starts_with("Download #") {
                     lines.push(format!("{what}: {report}"));
                     return Ok(lines.join("\n"));
@@ -904,8 +949,10 @@ impl Agent {
             } else {
                 // Keep the engine's canonical child ID and parent/origin metadata.
                 self.prepare(ti);
-                if !self.allowed(&req.url) { return Err("Frame navigation blocked by the domain allowlist".into()); }
-                let viewport=self.tabs[ti].frames.get(frame).ok_or("the target frame is gone")?.page.viewport;
+                let target=self.tabs[ti].frames.get(frame).ok_or("the target frame is gone")?;
+                let viewport=target.page.viewport;
+                let asked_by=requester(target.page);
+                self.check_navigation(&req.url, Some(&asked_by)).map_err(|e| format!("Frame navigation blocked: {e}"))?;
                 if self.fragment_request(ti, frame, &req, false) {
                     let push = self.tabs[ti].frames.get(frame).unwrap().page.url != req.url;
                     self.tabs[ti].frames.with_page(&self.engine, frame, |page| {
@@ -924,7 +971,7 @@ impl Agent {
                     match self.engine.loader.load_request(&req,viewport) {
                         Ok(loaded@Loaded::Page(_)) => {
                             let outcome=self.tabs[ti].frames.install(&self.engine,frame,loaded)?;
-                            self.collect_side_effects(ti,&outcome.dialogs,&outcome.new_windows);
+                            self.collect_side_effects(ti,&asked_by,&outcome.dialogs,&outcome.new_windows);
                             self.tabs[ti].refs.drop_frame(frame);
                             if !self.defer_settle {
                                 let tab=&mut self.tabs[ti];let log=tab.netlog.clone();
@@ -1277,13 +1324,13 @@ impl Agent {
         let entry = tab.history[pos as usize].clone();
         let same_document = tab.page().is_some_and(|page| entry.document.is_for(&page.doc));
         self.tabs[ti].hist_pos = pos as usize;
-        self.navigate_request(ti, entry.request, false, same_document, same_document, 6)
+        self.navigate_request(ti, entry.request, false, same_document, same_document, 6, None)
     }
 
     pub fn reload(&mut self, ti: usize) -> Result<String, String> {
         let tab = &self.tabs[ti];
         let req = tab.history.get(tab.hist_pos).map(|entry| entry.request.clone()).or_else(|| tab.page().map(|p| Request::get(p.url.clone()))).ok_or("nothing to reload")?;
-        self.navigate_request(ti, req, false, false, false, 6)
+        self.navigate_request(ti, req, false, false, false, 6, None)
     }
 
     /// Download offered earlier, saved explicitly.

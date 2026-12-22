@@ -76,6 +76,13 @@ subcommands and the agent API send the same standard browser headers as the
 GUI by default; `--bot` (or `open bot=true`) switches to the honest
 `RabbitHoleBot` identity, which also respects `robots.txt`.
 
+**Only the public web by default.** `rabbithole mcp` and `rabbithole agent`
+refuse `localhost`, private network addresses and `file:` URLs. With a local
+development server, start them with `--allow-local`; for local files, with
+`--allow-file` (`--allow localhost` alone is not enough). `--allow d1,d2` limits
+them to those domains. See
+[Network and file access](AI_INTERFACE.md#network-and-file-access).
+
 Claude Code:
 
 ```sh

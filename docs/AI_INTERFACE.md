@@ -14,8 +14,9 @@ Design goals, in order:
    while the element exists, across snapshots.
 3. **Actions that wait and explain.** Every action auto-waits until the page
    settles and returns *what changed*; failures say why and what to do.
-4. **Safe by default.** Page content is fenced and escaped so it can never
-   look like tool output; hidden text is dropped; downloads are not saved;
+4. **Safe by default.** Only public web addresses are reachable (see
+   [Network and file access](#network-and-file-access)); page content is fenced
+   and escaped so it can never look like tool output; hidden text is dropped; downloads are not saved;
    permissions are denied; cookie banners are rejected, never accepted.
 5. **One identity.** Programmatic use presents the same standard browser
    identity as the GUI; the honest `RabbitHoleBot` identity with `robots.txt`
@@ -25,7 +26,7 @@ Design goals, in order:
 
 | Tool         | What it does |
 |--------------|--------------|
-| `open`       | Load a URL (or `back` / `forward` / `reload`); default: short [page summary](#the-page-summary). `find` (string or string array) returns the header, covering-layer warnings and matching passages; `window` and `limit` adjust that search, and `summary=true` adds the overview. Without `find`, `snapshot=true` (alias `full=true`, or any `max_tokens`) returns the full snapshot. Other options: `new_tab`, `context` (isolated-session name), `bot`, `robots`, `allowlist`, `javascript`, `dialog`. |
+| `open`       | Load a URL (or `back` / `forward` / `reload`); default: short [page summary](#the-page-summary). `find` (string or string array) returns the header, covering-layer warnings and matching passages; `window` and `limit` adjust that search, and `summary=true` adds the overview. Without `find`, `snapshot=true` (alias `full=true`, or any `max_tokens`) returns the full snapshot. Other options: `new_tab`, `context` (isolated-session name), `bot`, `robots`, `allowlist` (narrows the domains from now on, never widens `--allow`; `[]` drops the narrowing), `javascript`, `dialog`. |
 | `snapshot`   | The semantic tree of the page. `ref` expands one element (a truncated list, a collapsed landmark); `max_tokens` (default 2500); `hidden=true` also lists hidden content, marked; `urls=true` shows link targets. |
 | `read`       | Main content as Markdown, without nav/footer/related; without `ref`, starts at the article beginning. Optional `ref` reads that subtree. `max_tokens` defaults to 4000; `offset` counts characters. `links=true` keeps link refs; `links=false` uses plain text. `cites=false` omits same-page superscript citation links; `cites=true` includes them. Use `find` for a particular fact. |
 | `find`       | Search `text` (string or string array, any term), `role` + `name`, or CSS `selector`. Returns element refs; text searches rank whole-word matches first, then actionable controls, retaining document order within each rank. `window` (default 240 characters; `context` is an alias) selects passages around the first occurrence of each term, capped at three windows per element. Zero keeps the legacy first 120. `limit` counts elements (default 20). |
@@ -72,8 +73,15 @@ possible) or `<tool> {json arguments}`. Positional arguments: `open URL`,
 
 Options shared with `rabbithole mcp`: `--bot`, `--no-robots`,
 `--ephemeral` (in-memory profile; the default profile is `<profile>/agent`),
-`--profile DIR`, `--allow d1,d2` (domain allowlist), `--live`, `--timeout MS`,
+`--profile DIR`, `--allow d1,d2` (domain allowlist; a value without any domain
+is an error), `--allow-local`, `--allow-file`, `--live`, `--timeout MS`,
 `--width`/`--height`, `--no-js`, `--images`, `--system-fonts`.
+
+> **Behaviour change.** Agent mode no longer reaches `localhost`, private
+> network addresses or local files by default. If you use the agent with a
+> local development server, start it with `--allow-local`; for local files,
+> with `--allow-file`. `--allow localhost` alone is not enough. See
+> [Network and file access](#network-and-file-access).
 
 ## Lighter read output
 
@@ -467,7 +475,10 @@ Errors are sentences an agent can act on:
 | Bot wall  | note `HTTP status 403: the page looks like a captcha/bot-check wall; an automated agent cannot pass it.` |
 | Login     | note `Page requires login (form detected at @f1; fill ref=@f1 to see its fields).` |
 | robots    | `Navigation to URL failed: blocked by robots.txt: URL is disallowed for RabbitHoleBot …` |
-| Allowlist | `Navigation blocked: host is not in the domain allowlist.` |
+| Allowlist | `Navigation blocked: host is not in the domain allowlist (set by --allow or the call's allowlist).` |
+| Local address | `Navigation blocked: localhost is a local or private network address. Agent mode only reaches public addresses; whoever starts the server can allow it with --allow-local.` |
+| Local file | `Navigation blocked: Local files are blocked in agent mode; whoever starts the server can allow them with --allow-file.` |
+| Frame     | the same texts after `Frame navigation blocked: ` |
 | Timeout   | `… (not settled after 5.0 s: waiting for GET /api/feed (8.0 s))` |
 | Validation| `Not submitted: 2 invalid field(s):` + one line per field: `@e5 "Email": required (empty)`, `@e6 "Usuario": does not match the required pattern (solo minúsculas)` |
 
@@ -568,13 +579,45 @@ written to disk unless `tabs action=download` asks for it.
 * **Permissions** are denied: `navigator.permissions.query` answers
   `denied`, `Notification.permission` is `denied`, `getUserMedia` rejects,
   geolocation never delivers a position.
-* **Domain allowlist:** `--allow` or `open allowlist=[…]` restricts
-  navigations and iframes.
+* **Network and file access** is limited to the public web; see below.
 * **Cookie banners:** `click ref="cookies"` looks for a reject / decline /
   "only necessary" button (in several languages) in the detected banner and
   clicks it; if there is none it fails and asks the agent to choose. It never
   accepts.
 * **Downloads** are reported, not saved.
+
+### Network and file access
+
+The model that drives the browser, and every page it opens, is treated as
+untrusted with respect to the machine and the network the server runs on.
+`rabbithole mcp` and `rabbithole agent` (and `Agent::new` in the library) apply
+one policy to everything they load: navigations, redirects, frames and
+subresources, `fetch`, `XMLHttpRequest`, beacons, `EventSource`, WebSockets,
+workers and modules, media, downloads and WebRTC. The GUI and the other
+headless subcommands (`screenshot`, `text`, `js`…) are not affected.
+
+* **Public addresses only.** Loopback, private, link-local (including cloud
+  metadata services), multicast and other reserved IPv4 and IPv6 ranges are
+  refused. The check is made on the address actually connected to, so a name
+  that resolves to such an address is refused too. `--allow-local` lifts this.
+* **No local files.** `file:` URLs are refused unless the server is started with
+  `--allow-file`. Even then a web page can never read, frame or navigate to a
+  local file; only the `open` tool (and history) and `file:` documents can.
+* **Domain allowlist.** `--allow d1,d2` limits every request to those domains
+  and their subdomains. It is fixed for the life of the process.
+  `open allowlist=[…]` can only narrow it further, until another call changes
+  it (`[]` removes the narrowing). Listing a local host does not allow it
+  without `--allow-local`.
+* No tool argument and no environment variable can turn on `--allow-local` or
+  `--allow-file`. Refusals name the flag, so the model can tell the user.
+* **Proxies.** With `HTTP_PROXY`/`HTTPS_PROXY` set, the proxy address is the
+  operator's choice and is not checked. Local IP literals and `localhost` are
+  still refused, and names are resolved locally on a best-effort basis; if a
+  name does not resolve locally, the proxy decides what it reaches.
+* **Limits.** A device on the local network that has a public address counts as
+  public. The policy restricts what the browser connects to; it does not
+  restrict the tools that write files the caller names (`tabs` downloads and
+  session save/load, `screenshot path=` in the CLI).
 
 ## Identity and robots.txt
 
