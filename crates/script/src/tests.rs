@@ -30,6 +30,8 @@ pub(crate) struct MockEnv {
     random_failure: bool,
     /// Real network client for WebSocket / EventSource tests.
     pub(crate) net: Option<rabbithole_net::Fetcher>,
+    /// A realm without a fetcher, like a removed frame's.
+    pub(crate) no_media_fetcher: bool,
     pub(crate) service_worker_registry: Option<ServiceWorkerRegistry>,
     /// Video pictures the page took from players.
     pub(crate) video_images: u32,
@@ -63,6 +65,7 @@ impl MockEnv {
             random_requests: Vec::new(),
             random_failure: false,
             net: None,
+            no_media_fetcher: false,
             service_worker_registry: None,
             video_images: 0,
             button_hits: Vec::new(),
@@ -90,6 +93,9 @@ impl HostEnv for MockEnv {
     }
     fn doc(&mut self) -> &mut Document {
         &mut self.doc
+    }
+    fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
+        (!self.no_media_fetcher).then(|| self.net.clone().unwrap_or_else(rabbithole_net::Fetcher::isolated))
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
         let f = self.net.as_ref()?;

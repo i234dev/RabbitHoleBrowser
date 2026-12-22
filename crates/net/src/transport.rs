@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::access::AccessPolicy;
 use crate::tls::{make_configs, Config, Core};
 
 /// Application protocols we offer.
@@ -191,11 +192,45 @@ fn forget_dns(host: &str, port: u16) {
     dns_cache().lock().unwrap().remove(&(host.to_ascii_lowercase(), port));
 }
 
+/// A connection an [`AccessPolicy`] refused.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn refused(host: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, Refused(AccessPolicy::refused_address(host)))
+}
+
+/// The policy's message, when `e` is a refused connection.
+pub(crate) fn refusal(e: &io::Error) -> Option<String> {
+    e.get_ref().and_then(|inner| inner.downcast_ref::<Refused>()).map(|r| r.0.clone())
+}
+
 /// Open a TCP connection, trying each address in turn (IPv4 and IPv6
 /// interleaved, so a broken family does not cost the whole timeout).
 pub fn tcp_connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    tcp_connect_with(host, port, timeout, None)
+}
+
+/// [`tcp_connect`], only to addresses `access` allows. The check is made on
+/// the very address passed to `connect`, so neither DNS rebinding nor an
+/// unusual spelling of the host can get past it.
+fn tcp_connect_with(host: &str, port: u16, timeout: Duration, access: Option<&AccessPolicy>) -> io::Result<TcpStream> {
     check_direct_network()?;
-    let addrs = resolve(host, port)?;
+    let mut addrs = resolve(host, port)?;
+    if let Some(access) = access {
+        addrs.retain(|a| access.check_addr(*a));
+        if addrs.is_empty() {
+            return Err(refused(host));
+        }
+    }
     let (v6, v4): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs.iter().partition(|a| a.is_ipv6());
     let mut ordered = Vec::with_capacity(addrs.len());
     let first_v6 = addrs.first().map(|a| a.is_ipv6()).unwrap_or(false);
@@ -461,16 +496,37 @@ pub struct Connected {
     pub via_proxy: bool,
 }
 
+/// Refuse a proxied request whose target is local. The proxy resolves names
+/// itself, so this is best effort for them: a name is refused when any of its
+/// addresses known here is local, and left to the proxy when it does not
+/// resolve here.
+fn check_proxy_target(access: &AccessPolicy, host: &str, port: u16) -> io::Result<()> {
+    match resolve(host, port) {
+        Ok(addrs) if !addrs.iter().all(|a| access.check_addr(*a)) => Err(refused(host)),
+        _ => Ok(()),
+    }
+}
+
 /// Connect to `scheme://host:port`: TCP (possibly via a proxy), then TLS
 /// for https/wss with the given ALPN offer.
 pub fn connect(scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duration) -> io::Result<Connected> {
+    connect_with(scheme, host, port, alpn, timeout, None)
+}
+
+/// [`connect`] under an [`AccessPolicy`]. A proxy from the environment was
+/// chosen by the operator, so its own address is not checked; the target is
+/// (see `check_proxy_target`).
+pub fn connect_with(scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duration, access: Option<&AccessPolicy>) -> io::Result<Connected> {
     check_direct_network()?;
     let secure = scheme == "https" || scheme == "wss";
     let proxy = proxy_for(scheme, host);
+    if let (Some(_), Some(access)) = (&proxy, access) {
+        check_proxy_target(access, host, port)?;
+    }
     let (tcp, via_proxy) = match (&proxy, secure) {
         (Some(p), true) => (connect_tunnel(p, host, port, timeout)?, false),
         (Some(p), false) => (tcp_connect(&p.host, p.port, timeout)?, true),
-        (None, _) => (tcp_connect(host, port, timeout)?, false),
+        (None, _) => (tcp_connect_with(host, port, timeout, access)?, false),
     };
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
