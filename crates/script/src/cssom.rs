@@ -5294,7 +5294,7 @@ fn ill_formed_pseudo(text: &str) -> bool {
     if arg.trim().is_empty() || arg.contains(['(', ')']) { return true; }
     // The pseudo-elements this engine knows without an argument take none.
     matches!(name, "before" | "after" | "first-line" | "first-letter" | "marker" | "placeholder" | "backdrop"
-        | "selection" | "target-text" | "spelling-error" | "grammar-error")
+        | "selection" | "target-text" | "search-text" | "spelling-error" | "grammar-error")
 }
 
 fn invalid_computed_pseudo(realm: &Realm, this: &Value) -> bool {
@@ -5342,6 +5342,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
             "::placeholder" => Some(PseudoElement::Placeholder),
             "::selection" => Some(PseudoElement::Selection),
             "::target-text" => Some(PseudoElement::TargetText),
+            "::search-text" => Some(PseudoElement::SearchText),
             "::spelling-error" => Some(PseudoElement::SpellingError),
             "::grammar-error" => Some(PseudoElement::GrammarError),
             name if name.trim_start().starts_with("::view-transition") => rabbithole_css::selector::parse_view_transition_pseudo(&text),

@@ -2644,6 +2644,11 @@ impl StyleEngine {
                 out.color_components = o.color_components.clone();
             }
         }
+        // `background-color: currentcolor` is the highlight's own color,
+        // whatever that turned out to be on this element.
+        if raw.1.iter().any(|d| d == "background-color:currentcolor") {
+            out.background_color = out.color;
+        }
         Some(Rc::new(out))
     }
 

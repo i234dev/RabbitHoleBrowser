@@ -755,3 +755,24 @@ fn get_animations_sees_a_rule_inserted_through_the_cssom() {
         </script>"#);
     assert_eq!(logs(&mut p), ["::after"]);
 }
+
+#[test]
+fn search_text_is_a_highlight_and_highlight_styles_do_not_see_history() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>
+            #wrap { color: lime }
+            #wrap::selection, #wrap::search-text { color: cyan; background-color: blue }
+            #t::selection, #t::search-text { color: currentcolor; background-color: currentcolor }
+            a::selection { color: lime } a:visited::selection { color: yellow }
+        </style>
+        <div id=wrap><span id=t>x</span></div><a id=a href="">y</a>
+        <script>
+            const s = (id, p) => getComputedStyle(document.getElementById(id), p);
+            console.log(['::search-text', '::search-text:current', '.a::search-text:not(:current)', '::search-text:hover', '::search-text:past', '::search-text.a']
+                .map((x) => CSS.supports('selector(' + x + ')')).join(' '));
+            for (const p of ['::selection', '::search-text']) console.log(s('t', p).color, s('t', p).backgroundColor);
+            console.log(s('a', '::selection').color);
+        </script>"#);
+    assert_eq!(logs(&mut p), ["true true true false false false", "rgb(0, 255, 0) rgb(0, 255, 0)", "rgb(0, 255, 0) rgb(0, 255, 0)", "rgb(0, 255, 0)"]);
+}

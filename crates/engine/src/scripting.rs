@@ -1154,11 +1154,13 @@ impl HostEnv for EngineEnv<'_> {
         match pseudo {
             Placeholder | SliderThumb | ProgressValue | FileSelectorButton => styles.marker.get(node)?.clone(),
             Backdrop if self.page.doc.top_layer.contains(&node) => styles.marker.get(node)?.clone(),
-            Selection | TargetText | SpellingError | GrammarError | Highlight(_) => {
+            Selection | TargetText | SearchText | SpellingError | GrammarError | Highlight(_) => {
                 let page = &*self.page;
                 let se = page.incr.style_engine()?;
+                // History is private: script sees every link as unvisited.
+                let state = rabbithole_css::MatchState { visited: Default::default(), ..page.state.clone() };
                 let opts = rabbithole_style::StyleOptions {
-                    state: &page.state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string(),
+                    state: &state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string(),
                 };
                 se.highlight_computed(&page.doc, &opts, &page.styles, node, pseudo)
             }
