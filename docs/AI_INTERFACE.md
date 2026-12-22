@@ -633,7 +633,12 @@ still accepted and mean the default.
   test (`{"steps":[{"tool","args","expect_url"}]}`) that `rabbithole agent
   --replay FILE` runs and checks.
 * `debug live=true` (or `--live`) starts a local HTTP page that shows the
-  agent's tab, re-rendered after every action, so a human can watch.
+  agent's tab, re-rendered after every action, so a human can watch. Open the
+  printed URL as it is: it listens on 127.0.0.1 only and ends in a random token,
+  new for every server, without which nothing is served. The request must name
+  that address as its host (not `localhost`), and requests from other origins or
+  sites are refused, so another page in the same browser cannot read the view.
+  Anyone who has the URL, on the same machine, can.
 
 ## Performance
 
