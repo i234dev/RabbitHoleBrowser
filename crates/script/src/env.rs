@@ -120,6 +120,9 @@ pub trait HostEnv {
     }
     /// Border box of a node in document coordinates (after `ensure_layout`).
     fn node_rect(&mut self, node: NodeId) -> Option<Rect>;
+    /// The `offsetWidth` / `offsetHeight` of a box broken across columns:
+    /// the size of the box around its fragments. `None` when unbroken.
+    fn node_fragments_size(&mut self, _node: NodeId) -> Option<(f32, f32)> { None }
     /// The used dimensions of an image inside an SVG viewport.
     fn svg_image_size(&mut self, _node: NodeId) -> Option<(f32, f32)> { None }
     /// Query addressable SVG characters in the text layout used for paint.

@@ -1443,14 +1443,22 @@ fn element_zoom(n: NodeRef) -> f32 {
     with_env(|env| env.computed_style(n.node)).map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 })
 }
 
+fn offset_size(n: NodeRef) -> (f32, f32) {
+    let fragments = if n.doc == 0 { with_env(|env| env.node_fragments_size(n.node)) } else { None };
+    fragments.unwrap_or_else(|| {
+        let r = node_rect(n);
+        (r.w, r.h)
+    })
+}
+
 fn e_offset_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetWidth")?;
-    Ok(Value::Number((node_rect(n).w / element_zoom(n)).round() as f64))
+    Ok(Value::Number((offset_size(n).0 / element_zoom(n)).round() as f64))
 }
 
 fn e_offset_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetHeight")?;
-    Ok(Value::Number((node_rect(n).h / element_zoom(n)).round() as f64))
+    Ok(Value::Number((offset_size(n).1 / element_zoom(n)).round() as f64))
 }
 
 /// Report the offset parent in a tree scope reachable from the original

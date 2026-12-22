@@ -3432,3 +3432,12 @@ fn animated_rule_widths_snap_and_zero_insets_stay_percentages() {
     let js = "const s = getComputedStyle(document.getElementById('t')); [s.columnRuleWidth, s.rowRuleWidth, getComputedStyle(document.getElementById('u')).columnRuleInsetJunctionEnd].join(' ')";
     assert_eq!(eval(&e, &mut page, js), "8px 14px 0%");
 }
+
+#[test]
+fn offset_sizes_of_a_fragmented_box_span_its_fragments() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0 }</style><div style=\"columns:2; column-gap:0; width:200px; height:70px; column-fill:auto\"><div id=t style=\"width:50px; height:100px\"></div></div>",
+    );
+    let js = "const t = document.getElementById('t'); [t.offsetLeft, t.offsetTop, t.offsetWidth, t.offsetHeight].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "0 0 150 70");
+}

@@ -951,6 +951,12 @@ impl HostEnv for EngineEnv<'_> {
         // A box broken across columns has its unfragmented size here.
         r.map(|r| self.page.layout.unfragmented_rect(&self.page.doc, node).unwrap_or(r))
     }
+    fn node_fragments_size(&mut self, node: NodeId) -> Option<(f32, f32)> {
+        self.ensure_layout();
+        let rects = self.page.layout.fragment_rects(&self.page.doc, node)?;
+        let union = rects.into_iter().reduce(|a, b| a.union(&b))?;
+        Some((union.w, union.h))
+    }
     fn svg_image_size(&mut self, node: NodeId) -> Option<(f32, f32)> {
         self.ensure_layout();
         let page = &self.page;
