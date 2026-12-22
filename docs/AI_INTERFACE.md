@@ -614,8 +614,9 @@ headless subcommands (`screenshot`, `text`, `js`…) are not affected.
   operator's choice and is not checked. Local IP literals and `localhost` are
   still refused, and names are resolved locally on a best-effort basis; if a
   name does not resolve locally, the proxy decides what it reaches.
-* **Limits.** A device on the local network that has a public address counts as
-  public. The policy restricts what the browser connects to; it does not
+* **Limits.** This machine's own public addresses and its neighbours on the
+  same IPv6 /64 are refused as well; other devices on the local network with a
+  public IPv4 address count as public. The policy restricts what the browser connects to; it does not
   restrict the tools that write files the caller names (`tabs` downloads and
   session save/load, `screenshot path=` in the CLI).
 

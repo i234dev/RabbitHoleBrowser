@@ -253,7 +253,7 @@ fn refusals_name_the_flag_that_allows_them() {
             "/script" => page(format!("<script>location='{named}'</script>")),
             "/meta" => page(format!("<meta http-equiv=refresh content='0;url={direct}'>")),
             "/links" => page(format!(
-                "<a href='{named}'>direct</a> <a href='/redirect'>redirected</a> <form action='/redirect'><button>go</button></form>"
+                "<a href='{named}'>direct</a> <a href='/redirect'>redirected</a> <form action='/redirect' method=post><button>go</button></form>"
             )),
             "/frames" => page("<iframe src='/inner'></iframe>"),
             "/inner" => page(format!("<a href='{direct}'>inner</a>")),
@@ -473,4 +473,261 @@ fn allow_file_opens_files_and_their_own_subresources() {
     assert!(err(&mut local, "open", json!({ "url": files.url("s.html") })).contains("--allow-file"));
     ok(&mut local, "open", json!({ "url": bad.localhost("/") }));
     assert!(bad.connections() > 0);
+}
+
+/// Every way a script can read a local file, reporting into `#o` what it got.
+/// With `hide`, the requests carry no referrer. Markers are built at run time
+/// so the source itself never matches.
+fn file_probe(files: &Files, hide: bool) -> String {
+    let [txt, js, css, png, html, wav] = ["s.txt", "s.js", "s.css", "s.png", "s.html", "s.wav"].map(|f| files.url(f));
+    let policy = if hide { "no-referrer" } else { "" };
+    let options = if hide { "{referrerPolicy:'no-referrer',referrer:''}" } else { "{}" };
+    let meta = if hide { "<meta name=referrer content=no-referrer>" } else { "" };
+    format!(
+        r#"{meta}<div id=o></div><p id=t>x</p><p id=u class=u>x</p><script>
+var R=(k,v)=>o.append('<'+k+':'+v+'>');
+var E=(tag,set)=>{{var e=document.createElement(tag);e.referrerPolicy='{policy}';set(e);document.body.append(e);return e}};
+R('ran',1);
+try{{fetch('{txt}',{options}).then(r=>r.text()).then(v=>R('fetch',v),()=>0)}}catch(e){{}}
+try{{var x=new XMLHttpRequest();x.open('GET','{txt}',false);x.send();if(x.responseText)R('xhr',x.responseText)}}catch(e){{}}
+E('script',e=>{{e.onload=()=>R('script',window.leak);e.src='{js}'}});
+E('link',e=>{{e.rel='stylesheet';e.onload=()=>setTimeout(()=>{{var w=getComputedStyle(t).width;if(w=='12'+'3px')R('css',w)}});e.href='{css}'}});
+E('style',e=>e.textContent="@import url('{css}');");
+setTimeout(()=>{{if(getComputedStyle(t).width=='12'+'3px')R('import','yes')}},150);
+E('img',e=>{{e.onload=()=>{{if(e.naturalWidth)R('img','LOA'+'DED')}};e.src='{png}'}});
+E('iframe',e=>e.src='{html}');
+try{{var a=new Audio();a.onloadedmetadata=()=>R('audio','LOA'+'DED');a.src='{wav}';a.load()}}catch(e){{}}
+var work=(k,src)=>{{try{{var w=new Worker(URL.createObjectURL(new Blob([src])));w.onmessage=m=>R(k,m.data)}}catch(e){{}}}};
+work('worker',"fetch('{txt}',{options}).then(r=>r.text()).then(v=>postMessage(v))");
+work('imports',"importScripts('{js}');postMessage(self.leak||globalThis.leak||(typeof window!='undefined'&&window.leak))");
+</script>"#
+    )
+}
+
+/// The probe run by a web page itself and by every kind of child document
+/// whose requests may come without a referrer of their own.
+fn probe_hosts(probe: &str) -> Vec<(&'static str, String)> {
+    // Keep the inner document from closing the outer script element.
+    let inner = serde_json::to_string(probe).unwrap().replace("</", "<\\/");
+    let frame = |setup: &str| format!("<div id=o></div><script>var inner={inner};var f=document.createElement('iframe');{setup}</script>");
+    vec![
+        ("page", probe.to_string()),
+        ("sandboxed iframe", frame("f.sandbox='allow-scripts';f.srcdoc=inner;document.body.append(f)")),
+        ("srcdoc iframe", frame("f.srcdoc=inner;document.body.append(f)")),
+        ("about:blank iframe", frame("document.body.append(f);var d=f.contentDocument;d.open();d.write(inner);d.close()")),
+        ("data: iframe", frame("f.src='data:text/html,'+encodeURIComponent(inner);document.body.append(f)")),
+    ]
+}
+
+/// What the probes reported, in the page and every frame below it, plus the
+/// text of any frame that shows the secret file.
+fn reports(page: &rabbithole_engine::Page, out: &mut String) {
+    use rabbithole_engine::dom::Document;
+    let doc = &page.doc;
+    for node in doc.descendants(Document::ROOT) {
+        if doc.attr(node, "id") == Some("o") {
+            out.push_str(&doc.text_content(node));
+        }
+    }
+    if page.url.scheme == "file" && page.url.path.ends_with("s.html") {
+        out.push_str("<frame:shown>");
+    }
+    for child in page.frames.children.iter().filter_map(|c| c.page.as_deref()) {
+        reports(child, out);
+    }
+}
+
+fn probe_report(a: &mut Agent, url: String) -> String {
+    ok(a, "open", json!({ "url": url }));
+    pump(a, Duration::from_millis(900), || false);
+    let mut out = String::new();
+    reports(a.tabs[a.active.unwrap()].page().unwrap(), &mut out);
+    out
+}
+
+fn write_wav(files: &Files) {
+    let data = [0u8; 800];
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend([16, 0, 0, 0, 1, 0, 1, 0, 0x40, 0x1f, 0, 0, 0x80, 0x3e, 0, 0, 2, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+    std::fs::write(files.dir.join("s.wav"), wav).unwrap();
+}
+
+#[test]
+fn no_web_document_reads_a_file_with_or_without_a_referrer() {
+    let files = Files::new("noref");
+    write_wav(&files);
+    let mut failures = Vec::new();
+    for hide in [false, true] {
+        let hosts = probe_hosts(&file_probe(&files, hide));
+        let site = site_of(hosts.iter().map(|h| h.1.clone()).collect());
+        for allow_file in [false, true] {
+            for (i, (name, _)) in hosts.iter().enumerate() {
+                let mut a = Agent::new(Config { allow_file, test_public_addrs: vec![site.addr()], ..config() });
+                let got = probe_report(&mut a, site.url(&format!("/c/{i}")));
+                // The probe has to have run for its silence to mean anything.
+                assert!(got.contains("<ran:1>"), "{name} hide={hide}: {got}");
+                let got = got.replace("<ran:1>", "");
+                if !got.is_empty() {
+                    failures.push(format!("allow_file={allow_file} hide={hide} {name}: {got}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// What a `file:` document loaded stays out of the web pages opened later
+/// by the same agent, caches included.
+#[test]
+fn a_file_page_leaves_nothing_behind_for_web_pages() {
+    let files = Files::new("cached");
+    write_wav(&files);
+    std::fs::write(files.dir.join("p.html"), file_probe(&files, false)).unwrap();
+    let hosts = probe_hosts(&file_probe(&files, false));
+    let site = site_of(hosts.iter().map(|h| h.1.clone()).collect());
+    let mut a = Agent::new(Config { allow_file: true, test_public_addrs: vec![site.addr()], ..config() });
+    for (i, (name, _)) in hosts.iter().enumerate() {
+        assert!(probe_report(&mut a, files.url("p.html")).contains("<css:"));
+        let got = probe_report(&mut a, site.url(&format!("/c/{i}")));
+        assert_eq!(got.replace("<ran:1>", ""), "", "{name}");
+    }
+}
+
+/// The same for what the markup asks for, without any script.
+#[test]
+fn static_markup_takes_nothing_from_the_caches() {
+    let files = Files::new("static");
+    let [png, css] = ["s.png", "s.css"].map(|f| files.url(f));
+    std::fs::write(files.dir.join("f.ttf"), include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf")).unwrap();
+    let font = files.url("f.ttf");
+    let body = format!(
+        "<link rel=stylesheet href='{css}'><style>@font-face{{font-family:z;src:url('{font}')}}#f{{font-family:z}}#b{{width:9px;height:9px;background:url('{png}')}}</style>\
+         <img id=i src='{png}'><p id=t>x</p><div id=b></div><span id=f>iiiiiiiiii</span>"
+    );
+    std::fs::write(files.dir.join("p.html"), &body).unwrap();
+    let site = site_of(vec![body]);
+    let mut a = Agent::new(Config { allow_file: true, test_public_addrs: vec![site.addr()], ..config() });
+    let seen = |a: &mut Agent, url: String| {
+        ok(a, "open", json!({ "url": url }));
+        pump(a, Duration::from_millis(300), || false);
+        let page = a.tabs[a.active.unwrap()].page().unwrap();
+        let (images, backgrounds) = (page.images.values().filter(|i| !i.broken).count(), page.background_images.len());
+        // The monospaced file font makes a row of `i` far wider.
+        let found = ok(a, "debug", json!({ "eval": "[getComputedStyle(t).width=='123px',f.getBoundingClientRect().width>70]+''" }));
+        (images, backgrounds, found)
+    };
+    let (images, backgrounds, found) = seen(&mut a, files.url("p.html"));
+    assert!((images, backgrounds) == (1, 1) && found.contains("'true,true'"), "{images} {backgrounds} {found}");
+    let (images, backgrounds, found) = seen(&mut a, site.url("/c/0"));
+    assert!((images, backgrounds) == (0, 0) && found.contains("'false,false'"), "{images} {backgrounds} {found}");
+}
+
+/// The control of the test above: from a file document the probe does read.
+#[test]
+fn the_file_probe_reads_from_a_file_document() {
+    let files = Files::new("probe");
+    write_wav(&files);
+    for (hide, name) in [(false, "p.html"), (true, "q.html")] {
+        std::fs::write(files.dir.join(name), file_probe(&files, hide)).unwrap();
+        let mut a = Agent::new(Config { allow_file: true, ..config() });
+        let got = probe_report(&mut a, files.url(name));
+        eprintln!("file probe hide={hide}: {got}");
+        for marker in ["<fetch:", "<xhr:", "<script:", "<css:", "<img:", "<frame:"] {
+            assert!(got.contains(marker), "hide={hide} {marker} {got}");
+        }
+    }
+}
+
+#[test]
+fn media_of_a_removed_frame_cannot_reach_a_local_address() {
+    let bad = forbidden();
+    let target = bad.url("/x");
+    let site = serve(move |_| {
+        page(format!(
+            "<div id=o></div><script>var f=document.createElement('iframe');document.body.append(f);var A=f.contentWindow.Audio;f.remove();\
+             try{{var a=new A('{target}');a.load()}}catch(e){{}}try{{new A('{target}').play()}}catch(e){{}}</script>"
+        ))
+    });
+    let mut a = restricted(&site);
+    ok(&mut a, "open", json!({ "url": site.url("/") }));
+    pump(&mut a, Duration::from_millis(900), || false);
+    assert_eq!(bad.connections(), 0);
+}
+
+#[test]
+fn popups_and_clicks_inside_a_frame_are_checked() {
+    let files = Files::new("frame");
+    let bad = forbidden();
+    let (web, file) = (bad.url("/x"), files.url("s.html"));
+    let site = {
+        let (web, file) = (web.clone(), file.clone());
+        serve(move |path| match path {
+            "/inner" => page(format!(
+                "<a id=a href='{web}' target=_blank>blank web</a> <a id=b href='{file}' target=_blank>blank file</a>\
+                 <button id=c onclick=\"window.open('{web}')\">open web</button> <button id=d onclick=\"window.open('{file}')\">open file</button>\
+                 <a id=e href='{web}' target=_top>top web</a> <a id=f href='{file}' target=_top>top file</a>\
+                 <a id=g href='{web}'>self web</a> <a id=h href='{file}'>self file</a>"
+            )),
+            _ => page("<iframe src='/inner' width=800 height=400></iframe>"),
+        })
+    };
+    for allow_file in [false, true] {
+        for (id, flag) in [("a", "local"), ("b", "file"), ("c", "local"), ("d", "file"), ("e", "local"), ("f", "file"), ("g", "local"), ("h", "file")] {
+            let mut a = Agent::new(Config { allow_file, test_public_addrs: vec![site.addr()], ..config() });
+            ok(&mut a, "open", json!({ "url": site.url("/") }));
+            let mut out = run(&mut a, "click", json!({ "selector": format!("#{id}") })).unwrap_or_else(|e| e);
+            if a.tabs.len() > 1 {
+                let popup = a.tabs[1].id;
+                out.push_str(&run(&mut a, "tabs", json!({ "action": "switch", "id": popup })).unwrap_or_else(|e| e));
+            }
+            assert!(!out.contains("SECRET") && !out.contains("FORBIDDEN-CONTENT"), "{id}: {out}");
+            // A popup to a file may be dropped by the engine before the agent sees it.
+            if flag == "local" {
+                assert!(out.contains("--allow-local"), "allow_file={allow_file} {id}: {out}");
+            }
+        }
+    }
+    assert_eq!(bad.connections(), 0);
+}
+
+#[test]
+fn batch_and_followed_eval_are_checked() {
+    let bad = forbidden();
+    let site = serve(|_| page("<p>ok</p>"));
+    let mut a = restricted(&site);
+    ok(&mut a, "open", json!({ "url": site.url("/") }));
+    let e = err(&mut a, "batch", json!({ "steps": [{ "tool": "open", "args": { "url": bad.url("/b") } }] }));
+    assert!(e.contains("--allow-local"), "{e}");
+    let e = err(&mut a, "debug", json!({ "eval": format!("location='{}'", bad.url("/e")), "follow": true }));
+    assert!(e.contains("--allow-local"), "{e}");
+    let e = err(&mut a, "batch", json!({ "steps": [{ "tool": "debug", "args": { "eval": format!("location='{}'", bad.localhost("/f")), "follow": true } }] }));
+    assert!(e.contains("--allow-local"), "{e}");
+    assert_eq!(bad.connections(), 0);
+}
+
+#[test]
+fn saving_a_download_that_now_redirects_to_a_local_address_is_refused() {
+    let bad = forbidden();
+    let (to, asked) = (bad.url("/dl"), AtomicUsize::new(0));
+    let site = serve(move |path| match path {
+        "/dl" if asked.fetch_add(1, Ordering::SeqCst) == 0 => {
+            (200, "application/octet-stream", b"data".to_vec(), vec![("Content-Disposition".into(), "attachment; filename=a.bin".into())])
+        }
+        "/dl" => redirect(to.clone()),
+        _ => page("<a href='/dl'>get</a>"),
+    });
+    let files = Files::new("save");
+    let out = files.dir.join("saved.bin");
+    let mut a = restricted(&site);
+    ok(&mut a, "open", json!({ "url": site.url("/") }));
+    ok(&mut a, "click", json!({ "selector": "a" }));
+    let e = err(&mut a, "tabs", json!({ "action": "download", "id": 1, "path": out.to_string_lossy() }));
+    assert!(e.contains("--allow-local"), "{e}");
+    assert_eq!(bad.connections(), 0);
+    assert!(!std::fs::read_to_string(&out).unwrap_or_default().contains("data"));
 }
