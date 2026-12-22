@@ -399,3 +399,9 @@ fn a_fixed_element_past_the_end_of_a_vertical_page_is_captured() {
     let canvas = paint(&e, &mut page);
     assert_eq!(canvas.data[25 * 300 + 50] & 0xffffff, 0xff0000);
 }
+
+#[test]
+fn fixed_boxes_of_a_vertical_root_use_the_physical_viewport() {
+    let (e, mut page) = load("<!doctype html><style>:root { writing-mode: vertical-lr } body { margin: 0 } #a { position: fixed; inset-block-end: 0; inset-inline-start: 0; block-size: 1000px; inline-size: 50px }</style><div id=a></div>");
+    assert_eq!(run(&e, &mut page, "window.result = document.getElementById('a').getBoundingClientRect().right"), "800");
+}

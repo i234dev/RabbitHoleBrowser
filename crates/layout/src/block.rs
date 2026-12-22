@@ -185,6 +185,9 @@ pub(crate) struct Layouter<'a> {
     /// The absolutely positioned boxes being laid out belong to a
     /// transformed containing block, which also contains fixed boxes.
     fixed_cb: bool,
+    /// The viewport in the coordinates of the vertical subtree the
+    /// positioned pass is in (`None`: physical, no wrapper above).
+    fixed_viewport: Option<Rect>,
     anchor_areas: crate::anchor::AnchoredLayout,
     /// The block children being laid out have a `-webkit-center` parent.
     center_blocks: bool,
@@ -673,6 +676,7 @@ impl<'a> Layouter<'a> {
             feature_cache: HashMap::new(),
             abs_cb: HashMap::new(),
             fixed_cb: false,
+            fixed_viewport: None,
             anchor_areas: Default::default(),
             center_blocks: false,
             cb_rtl: false,
@@ -3096,8 +3100,17 @@ impl<'a> Layouter<'a> {
         ancestor
     }
 
+    /// The viewport rectangle where fixed boxes are being positioned.
+    fn viewport_cb(&self) -> Rect {
+        self.fixed_viewport.unwrap_or_else(|| Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height))
+    }
+
     fn layout_abs_descendants_with(&mut self, b: &mut LayoutBox, cb: Rect, inline_cbs: &HashMap<rabbithole_dom::NodeId, Rect>, ancestors: &mut HashMap<rabbithole_dom::NodeId, Option<rabbithole_dom::NodeId>>, mode: PositionedDescendants) -> bool {
         // Into a vertical subtree's logical space.
+        let saved_viewport = self.fixed_viewport;
+        if let Some(m) = b.wm_transform {
+            self.fixed_viewport = Some(crate::wm::to_logical(m, self.viewport_cb()));
+        }
         let logical_cbs;
         let (cb, inline_cbs) = match b.wm_transform {
             Some(m) => {
@@ -3178,6 +3191,7 @@ impl<'a> Layouter<'a> {
                 found |= self.layout_abs_descendants_with(child, cb, inline_cbs, ancestors, PositionedDescendants::FixedOnly);
             }
         }
+        self.fixed_viewport = saved_viewport;
         found
     }
 
@@ -3219,7 +3233,7 @@ impl<'a> Layouter<'a> {
 
     fn layout_absolute_in(&mut self, c: &mut LayoutBox, cb: Rect, static_right: bool, static_rect: Option<StaticRect>, fixed_cb: bool, columns: Option<&crate::multicol::ColPieces>) {
         let cb = if c.style.position == Position::Fixed && !fixed_cb {
-            Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height)
+            if c.is_top_layer_root() { Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height) } else { self.viewport_cb() }
         } else {
             cb
         };
