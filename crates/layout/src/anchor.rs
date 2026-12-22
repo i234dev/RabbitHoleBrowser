@@ -165,6 +165,14 @@ fn acceptable(ctx: &LayoutContext, mut anchor: AnchorKey, target: AnchorKey, cb:
     if let Some(slot) = top_layer_slot(ctx,anchor.0) {
         if !top_layer_slot(ctx,target.0).is_some_and(|own| slot <= own) { return false; }
     }
+    // Containing blocks are flat-tree ancestors (a generated box's include its
+    // originating element): without `cb` among them the walk below cannot
+    // reach it. This cheaply rejects most candidates of a repeated name.
+    if let Some(cb) = cb {
+        let mut up = if anchor.1.is_some() { Some(anchor.0) } else { ctx.doc.flat_parent(anchor.0) };
+        while up.is_some_and(|n| n != cb) { up = up.and_then(|n| ctx.doc.flat_parent(n)); }
+        if up.is_none() { return false; }
+    }
     loop {
         let Some(style) = style_of(ctx,anchor) else { return false; };
         let parent = containing_node(ctx,anchor,style);
