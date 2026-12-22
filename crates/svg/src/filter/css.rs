@@ -416,7 +416,7 @@ pub fn reduced_backdrop_over(data: &[u32], w: usize, h: usize, inset: usize, sig
         (x0, (x0 + 1).min(sw - 1), sx - x0 as f32)
     }).collect();
     let mut out = vec![255u8; ow * oh * 4];
-    for (y, dst) in out.chunks_exact_mut(ow * 4).enumerate() {
+    in_row_bands(&mut out, ow * 4, ow * oh, |y, dst| {
         let sy = (((y + inset) as f32 + 0.5) * inv - 0.5).max(0.0);
         let y0 = (sy as usize).min(sh - 1);
         let (y1, ty) = ((y0 + 1).min(sh - 1), sy - y0 as f32);
@@ -435,8 +435,32 @@ pub fn reduced_backdrop_over(data: &[u32], w: usize, h: usize, inset: usize, sig
                 px[k] = ((c[k] + ch[k] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             }
         }
-    }
+    });
     Some(out)
+}
+
+/// Run `row(y, pixels)` for each row of `len` values of `out`, in horizontal bands on threads of
+/// their own when the surface (`pixels`) is big. Rows are independent: the same result either way.
+fn in_row_bands<T: Send>(out: &mut [T], len: usize, pixels: usize, row: impl Fn(usize, &mut [T]) + Sync) {
+    let rows = out.len() / len.max(1);
+    let threads = if pixels >= PARALLEL_BLUR_PIXELS { std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) } else { 1 };
+    let band = rows.div_ceil(threads).max(1);
+    if threads <= 1 || band >= rows {
+        for (y, dst) in out.chunks_exact_mut(len.max(1)).enumerate() {
+            row(y, dst);
+        }
+        return;
+    }
+    let row = &row;
+    std::thread::scope(|scope| {
+        for (k, chunk) in out.chunks_mut(band * len).enumerate() {
+            scope.spawn(move || {
+                for (y, dst) in chunk.chunks_exact_mut(len).enumerate() {
+                    row(k * band + y, dst);
+                }
+            });
+        }
+    });
 }
 
 /// The reduced and blurred copy of the padded backdrop, and its reduction.
@@ -447,19 +471,21 @@ fn reduced_backdrop_small(data: &[u32], w: usize, h: usize, inset: usize, sigma:
     }
     let mut small = Pixels::new(w.div_ceil(f), h.div_ceil(f));
     let norm = 1.0 / (f * f) as f32;
-    for (y, row) in data.chunks_exact(w).enumerate() {
-        let start = (y / f) * small.w;
-        let dst = &mut small.px[start..start + small.w];
-        for (d, segment) in dst.iter_mut().zip(row.chunks(f)) {
-            for &v in segment {
-                let ch = |s: u32| ((v >> s) & 0xff) as f32 / 255.0;
-                d[0] += ch(16) * norm;
-                d[1] += ch(8) * norm;
-                d[2] += ch(0) * norm;
-                d[3] += norm;
+    let sw = small.w;
+    // (A row of the small copy sums its `f` rows of the surface in order.)
+    in_row_bands(&mut small.px, sw, w * h, |block, dst| {
+        for row in data.chunks_exact(w).skip(block * f).take(f) {
+            for (d, segment) in dst.iter_mut().zip(row.chunks(f)) {
+                for &v in segment {
+                    let ch = |s: u32| ((v >> s) & 0xff) as f32 / 255.0;
+                    d[0] += ch(16) * norm;
+                    d[1] += ch(8) * norm;
+                    d[2] += ch(0) * norm;
+                    d[3] += norm;
+                }
             }
         }
-    }
+    });
     blur(&mut small, sigma / f as f32);
     Some((small, f))
 }
@@ -541,6 +567,41 @@ mod tests {
             }
         }
         assert!(reduced_backdrop_over(&[0], 1, 1, 0, 7.99).is_none());
+    }
+
+    /// Big surfaces are reduced and enlarged in bands on several threads: the values of one thread.
+    #[test]
+    fn a_big_backdrop_in_bands_equals_the_full_blur() {
+        for (w, h, inset, sigma) in [(1096, 731, 12, 12.0), (403, 517, 33, 36.75)] {
+            let data: Vec<_> = (0..w * h).map(|i| (i as u32).wrapping_mul(0x9e3779b9) & 0x00ffffff).collect();
+            let mut full = from_opaque(&data, w, h);
+            blur(&mut full, sigma);
+            let out = reduced_backdrop_over(&data, w, h, inset, sigma).unwrap();
+            for y in 0..h - 2 * inset {
+                for x in 0..w - 2 * inset {
+                    let c = full.px[(y + inset) * w + x + inset];
+                    let at = (y * (w - 2 * inset) + x) * 4;
+                    for k in 0..3 {
+                        let o = ((data[(y + inset) * w + x + inset] >> [16, 8, 0][k]) & 0xff) as f32 / 255.0;
+                        assert_eq!(out[at + k], ((c[k] + o * (1.0 - c[3])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8, "{w}x{h} at {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `cargo test -p rabbithole-svg --release backdrop_cost -- --ignored --nocapture`: a phone's
+    /// viewport under a `blur(4px)` overlay at scale 3.
+    #[test]
+    #[ignore]
+    fn backdrop_cost() {
+        let (w, h, inset) = (1104usize, 2244usize, 12usize);
+        let data: Vec<_> = (0..w * h).map(|i| (i as u32).wrapping_mul(0x9e3779b9) & 0x00ffffff).collect();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(reduced_backdrop_over(&data, w, h, inset, 12.0));
+        }
+        eprintln!("BACKDROP ms_per_blur={:.2}", t.elapsed().as_secs_f64() * 1000.0 / 20.0);
     }
 
     #[test]
