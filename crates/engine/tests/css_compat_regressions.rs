@@ -3355,3 +3355,12 @@ fn text_box_trim_applies_to_vertical_lines() {
     }
     assert_eq!(out, "60,true 60,true 60,true ");
 }
+
+#[test]
+fn relative_inline_boxes_move_the_right_way_in_vertical_lr() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } div { writing-mode: vertical-lr; font: 20px/40px monospace; width: 100px; } span { position: relative; left: 30px; }</style><div><i id=a>a</i></div><div><span><i id=b>a</i></span></div>",
+    );
+    let js = "const x = id => document.getElementById(id).getBoundingClientRect().left; Math.round(x('b') - x('a'))";
+    assert_eq!(eval(&e, &mut page, js), "30");
+}

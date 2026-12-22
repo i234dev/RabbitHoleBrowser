@@ -1031,7 +1031,12 @@ impl<'a> Layouter<'a> {
             b.lines = Vec::new();
             return 0.0;
         }
-        let (rel, rel_kids) = relative_offsets(&items, b.children.len(), cb.width, cb.height);
+        let (mut rel, mut rel_kids) = relative_offsets(&items, b.children.len(), cb.width, cb.height);
+        // (Lines that are mirrored once laid out take their offsets
+        // across the line mirrored in advance.)
+        if cstyle.writing_mode == rabbithole_style::WritingMode::VerticalLr && cstyle.layout_transposed {
+            rel.iter_mut().chain(rel_kids.iter_mut()).for_each(|r| r.1 = -r.1);
+        }
         let parent_open = open_parents(&items, &cstyle);
         let in_inline = if b.aligned_inline { InlineNesting::new(&items, b.children.len()) } else { InlineNesting::default() };
         let bidi_items = items.iter().any(|it| matches!(it, InlineItem::Open { style, .. } if style.unicode_bidi != UnicodeBidi::Normal));
