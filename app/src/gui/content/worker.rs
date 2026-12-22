@@ -5635,7 +5635,12 @@ mod settle_tests {
 /// 0 off, 1 phase timings, 2 also per-item-kind costs of the base raster (adds overhead).
 fn paint_prof_level() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RH_PAINT_PROF").ok().map_or(0, |v| v.parse().unwrap_or(1)))
+    *ON.get_or_init(|| {
+        let v = std::env::var("RH_PAINT_PROF").ok();
+        #[cfg(target_os = "android")]
+        let v = v.or_else(|| Some(crate::gui::memlog::system_property("debug.rabbithole.paintprof")).filter(|p| !p.is_empty()));
+        v.map_or(0, |v| v.parse().unwrap_or(1))
+    })
 }
 
 /// One paint's cost split (diagnostics, `RH_PAINT_PROF`): numbers and kinds only.
@@ -5661,6 +5666,9 @@ impl PaintProf {
                 line += &format!(" | {name} n={n} ms={:.2}", *us as f64 / 1e3);
             }
         }
+        #[cfg(target_os = "android")]
+        log::info!("{line}");
+        #[cfg(not(target_os = "android"))]
         eprintln!("{line}");
     }
 }
