@@ -2177,7 +2177,9 @@ impl<'a> Layouter<'a> {
         let original = calc_limits.then(|| {
             let original = (b.style.clone(), b.intrinsic_cache.take());
             let mut style = (*b.style).clone();
-            if rabbithole_style::is_calc_size(style.width) { style.width = Length::Auto; }
+            // (A calc-size() width is not `auto`: a fixed-layout table keeps
+            // measuring in fixed mode, CSS Tables 3 §in-fixed-mode.)
+            if rabbithole_style::is_calc_size(style.width) { style.width = if style.table_layout_fixed && b.formatting == Formatting::Table { Length::Px(0.0) } else { Length::Auto }; }
             if rabbithole_style::is_calc_size(style.min_width) { style.min_width = Length::Px(0.0); }
             if rabbithole_style::is_calc_size(style.max_width) { style.max_width = Length::Auto; }
             b.style = std::rc::Rc::new(style);
