@@ -680,6 +680,21 @@ impl TiledFrame {
         }
         rows.iter().map(|(a, b)| b - a).sum()
     }
+
+    /// Device pixels of the rows `top..bottom` of `layer` that lie in tiles it has no pixels for.
+    pub fn missing_area(&self, layer: usize, top: i32, bottom: i32) -> i64 {
+        let info = &self.tree.layers[layer];
+        let (x0, y0) = info.origin_dev;
+        let (top, bottom, width) = (top.max(0), bottom.min(info.size_dev.1 as i32), info.size_dev.0 as i32);
+        self.layer_tiles(layer)
+            .filter(|(_, u)| !u.is_some_and(|u| !matches!(u.data, TileData::Unchanged)))
+            .map(|((c, r), _)| {
+                let rows = (r * TS + TS - y0).min(bottom) - (r * TS - y0).max(top);
+                let cols = (c * TS + TS - x0).min(width) - (c * TS - x0).max(0);
+                rows.max(0) as i64 * cols.max(0) as i64
+            })
+            .sum()
+    }
 }
 
 /// Premultiplied source-over of one pixel (what `PageLayer` composites

@@ -614,6 +614,26 @@ impl Frame {
         missing
     }
 
+    /// The share (0 to 1) of that viewport's area with no painted pixels: the rows the canvas does
+    /// not reach and the tiles the frame lacks (scroll stats: [`Frame::missing_px`] counts a row of
+    /// tiles with one gap as a whole gap).
+    pub fn missing_share(&self, vh: f32, scroll: f32, scale: f32) -> f32 {
+        #[cfg(target_os = "android")]
+        let scroll = if self.hold_scroll { self.scroll.1 } else { scroll };
+        let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
+        let view = vh * s;
+        if view < 1.0 {
+            return 0.0;
+        }
+        let Some(t) = &self.tiles else { return (self.missing_px(vh, scroll, scale) / view).min(1.0) };
+        let top = if self.origin.1 <= 0.0 { 0.0 } else { (self.origin.1 - scroll).max(0.0) };
+        let covered_bottom = self.origin.1 + self.canvas_size().1 as f32 / s;
+        let bottom = if covered_bottom >= self.content.1 - 0.5 { 0.0 } else { (scroll + vh - covered_bottom).max(0.0) };
+        let rows = ((scroll - self.origin.1) * s).round() as i32;
+        let tiles = t.missing_area(0, rows, rows + view.round() as i32) as f32 / self.canvas_size().0.max(1) as f32;
+        (((top + bottom) * s + tiles) / view).min(1.0)
+    }
+
     /// Will `blit` of the base layer at window position (`x`, `y`) overwrite
     /// every pixel `fill_rect(clip)` would touch in a `dw` x `dh` canvas?
     fn covers_at(&self, dw: u32, dh: u32, x: i32, y: i32, clip: Rect) -> bool {
