@@ -2,7 +2,7 @@
 //! and WebGL1's additional constant-color/constant-alpha restriction.
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct BlendState {
     enabled: bool,
     factors: [u32; 4], // source RGB, destination RGB, source alpha, destination alpha

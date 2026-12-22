@@ -61,7 +61,7 @@ impl Default for Unpack {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Texture {
     /// TEXTURE_2D, TEXTURE_CUBE_MAP, TEXTURE_3D or TEXTURE_2D_ARRAY; 0 until first bound.
     pub(super) target: u32,
@@ -293,7 +293,7 @@ impl Context {
         }
         let id = self.id();
         if id != 0 {
-            self.textures.insert(id, Texture::default());
+            self.textures.insert(id, Arc::default());
         }
         id
     }
@@ -317,13 +317,18 @@ impl Context {
             if t.target != 0 && t.target != target {
                 return Err(Error::InvalidOperation);
             }
-            if t.target == 0 {
-                t.target = target;
-                if target == gl::TEXTURE_CUBE_MAP {
-                    t.faces = vec![Vec::new(); 6];
+            // (Binding what is bound already changes nothing: no copy of a
+            // texture a recorded draw holds.)
+            if t.target == 0 || !t.bound {
+                let t = Arc::make_mut(t);
+                if t.target == 0 {
+                    t.target = target;
+                    if target == gl::TEXTURE_CUBE_MAP {
+                        t.faces = vec![Vec::new(); 6];
+                    }
                 }
+                t.bound = true;
             }
-            t.bound = true;
         }
         let unit = self.active_texture_unit;
         if slot == 0 {
@@ -343,10 +348,10 @@ impl Context {
     /// Evaluates the completeness of the sampled texture of every active sampler once,
     /// before a draw; shading then reads the result instead of re-checking every level
     /// for every sample.
-    pub(super) fn prime_completeness(&mut self, e: &Executable) {
+    pub(super) fn prime_completeness(&mut self, e: &Executable, memory: &Memory) {
         let mut cache = std::mem::take(&mut self.complete_cache);
         cache.clear();
-        for (unit, ty) in e.samplers() {
+        for (unit, ty) in e.samplers(memory) {
             let slot = sampler_slot(&ty);
             if cache.iter().any(|&(u, s, _)| u == unit && s == slot) {
                 continue;
@@ -466,7 +471,7 @@ impl Context {
     }
 
     fn store_level(&mut self, id: u32, face: usize, level: u32, l: Level) -> Result<()> {
-        let t = self.textures.get_mut(&id).unwrap();
+        let t = Arc::make_mut(self.textures.get_mut(&id).unwrap());
         let old = t.bytes();
         if t.faces.len() <= face {
             t.faces.resize(face + 1, Vec::new());
@@ -603,7 +608,7 @@ impl Context {
     }
 
     fn write_region(&mut self, id: u32, face: usize, level: u32, at: [i32; 3], size: [u32; 3], texels: &[[u32; 4]]) {
-        let t = self.textures.get_mut(&id).unwrap();
+        let t = Arc::make_mut(self.textures.get_mut(&id).unwrap());
         let Some(Some(l)) = t.faces.get_mut(face).and_then(|f| f.get_mut(level as usize)) else { return };
         for z in 0..size[2] as usize {
             for y in 0..size[1] as usize {
@@ -653,7 +658,7 @@ impl Context {
                 d = (d / 2).max(1);
             }
         }
-        self.textures.get_mut(&id).unwrap().immutable_levels = levels as u32;
+        Arc::make_mut(self.textures.get_mut(&id).unwrap()).immutable_levels = levels as u32;
         Ok(())
     }
 
@@ -669,6 +674,9 @@ impl Context {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn copy_tex_image_2d(&mut self, target: u32, level: i32, internal: u32, x: i32, y: i32, w: i32, h: i32, border: i32) -> Result<()> {
+        if self.read_framebuffer == 0 {
+            self.flush_deferred();
+        }
         self.read_buffer()?;
         if level < 0 || w < 0 || h < 0 || border != 0 {
             return Err(Error::InvalidValue);
@@ -727,6 +735,9 @@ impl Context {
 
     #[allow(clippy::too_many_arguments)]
     pub fn copy_tex_sub_image(&mut self, target: u32, level: i32, xoff: i32, yoff: i32, zoff: i32, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        if self.read_framebuffer == 0 {
+            self.flush_deferred();
+        }
         self.read_buffer()?;
         let (id, face, l) = self.sub_target(target, level, xoff, yoff, zoff, w, h, 1)?;
         if self.read_buffer_kind() != framebuffer::BufferKind::Normalized {
@@ -883,7 +894,7 @@ impl Context {
         let webgl2 = self.webgl2();
         let anisotropic = self.has_ext("EXT_texture_filter_anisotropic");
         let (id, _) = self.bound_texture(target)?;
-        let t = self.textures.get_mut(&id).unwrap();
+        let t = Arc::make_mut(self.textures.get_mut(&id).unwrap());
         let value = ivalue as u32;
         let wrap = |v: u32| matches!(v, gl::CLAMP_TO_EDGE | gl::REPEAT | gl::MIRRORED_REPEAT);
         match pname {
@@ -992,7 +1003,7 @@ impl Context {
         if t.deleted {
             return Ok(());
         }
-        t.deleted = true;
+        Arc::make_mut(t).deleted = true;
         for bound in self.bound_textures.iter_mut().chain(self.bound_other.iter_mut().flatten()) {
             if *bound == id {
                 *bound = 0;
@@ -1006,9 +1017,9 @@ impl Context {
         let v: Vec<f64> = values.iter().map(|x| *x as f64).collect();
         self.uniform_values(location, 1, gl::INT, &v)
     }
-    pub(super) fn validate_samplers(&self, e: &Executable) -> Result<()> {
+    pub(super) fn validate_samplers(&self, e: &Executable, memory: &Memory) -> Result<()> {
         // A texture that is both sampled and the draw target is a feedback loop.
-        for (unit, ty) in e.samplers() {
+        for (unit, ty) in e.samplers(memory) {
             let slot = sampler_slot(&ty);
             let id = self.unit_texture(unit as usize, slot);
             if id != 0 && self.draw_textures().contains(&id) {
@@ -1119,7 +1130,7 @@ impl Context {
     /// Rebuilds the texels of a texture that was rendered into.
     pub(super) fn pull_texture_surface(&mut self, id: u32) {
         if let Some(t) = self.textures.get_mut(&id) {
-            t.pull_surface();
+            Arc::make_mut(t).pull_surface();
         }
     }
 }

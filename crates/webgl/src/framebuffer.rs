@@ -264,7 +264,7 @@ impl Context {
                 }
             }
             Attach::Texture { id, face, level, layer } => {
-                if let Some(t) = self.textures.get_mut(&id) {
+                if let Some(t) = self.textures.get_mut(&id).map(Arc::make_mut) {
                     if let Some(Some(l)) = t.faces.get_mut(face).and_then(|f| f.get_mut(level as usize)) {
                         let plane = (l.w * l.h) as usize;
                         if let Some(dst) = l.texels.get_mut(layer as usize * plane..(layer as usize + 1) * plane) {
@@ -343,7 +343,7 @@ impl Context {
                 }
             }
             Attach::Texture { id, face, level, layer } => {
-                if let Some(t) = self.textures.get_mut(&id) {
+                if let Some(t) = self.textures.get_mut(&id).map(Arc::make_mut) {
                     if let Some(Some(l)) = t.faces.get_mut(face).and_then(|f| f.get_mut(level as usize)) {
                         let plane = (l.w * l.h) as usize;
                         let start = layer as usize * plane;
@@ -381,7 +381,7 @@ impl Context {
                 }
             }
             Attach::Texture { id, face, level, layer } => {
-                if let Some(Some(l)) = self.textures.get_mut(&id).and_then(|t| t.faces.get_mut(face)).and_then(|f| f.get_mut(level as usize)) {
+                if let Some(Some(l)) = self.textures.get_mut(&id).map(Arc::make_mut).and_then(|t| t.faces.get_mut(face)).and_then(|f| f.get_mut(level as usize)) {
                     let plane = (l.w * l.h) as usize;
                     for (t, d) in l.texels[layer as usize * plane..(layer as usize + 1) * plane].iter_mut().zip(depth) {
                         t[0] = d.to_bits();
@@ -414,7 +414,7 @@ impl Context {
                 }
             }
             Attach::Texture { id, face, level, layer } => {
-                if let Some(Some(l)) = self.textures.get_mut(&id).and_then(|t| t.faces.get_mut(face)).and_then(|f| f.get_mut(level as usize)) {
+                if let Some(Some(l)) = self.textures.get_mut(&id).map(Arc::make_mut).and_then(|t| t.faces.get_mut(face)).and_then(|f| f.get_mut(level as usize)) {
                     let plane = (l.w * l.h) as usize;
                     for (t, s) in l.texels[layer as usize * plane..(layer as usize + 1) * plane].iter_mut().zip(stencil) {
                         t[1] = s as u32;
@@ -453,6 +453,10 @@ impl Context {
         }
         let read = self.read_framebuffer;
         let draw = self.draw_framebuffer;
+        if read == 0 {
+            self.flush_deferred();
+        }
+        self.before_default_write();
         let src_color = self.read_attachment(read);
         // Destination color images: every enabled draw buffer.
         let dst_colors: Vec<Option<Attach>> = if draw == 0 {

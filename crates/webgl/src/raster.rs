@@ -145,8 +145,9 @@ impl Context {
             .ok_or(Error::InvalidOperation)?
             .clone();
         self.validate_arrays_for_instances(indices.iter().copied().max(), instances)?;
-        self.validate_samplers(&executable)?;
-        self.prime_completeness(&executable);
+        let memory = self.programs[&self.current_program].memory.clone();
+        self.validate_samplers(&executable, &memory)?;
+        self.prime_completeness(&executable, &memory);
         let lines = matches!(mode, gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP);
         let minimum = if mode == gl::POINTS { 1 } else if lines { 2 } else { 3 };
         if indices.len() < minimum || instances == 0 {
@@ -171,8 +172,8 @@ impl Context {
         }
         let mut captured: Vec<Vec<u32>> = Vec::new();
         let mut segments: Vec<[Vertex; 2]> = Vec::new();
-        let mut vmem = executable.vs_mem.clone();
-        let mut fmem = executable.fs_mem.clone();
+        let mut vmem = memory.vs.clone();
+        let mut fmem = memory.fs.clone();
         // Uniform blocks read their bound buffer ranges; a missing or short one is an error.
         for b in &executable.blocks {
             for i in 0..b.instances {
@@ -193,6 +194,12 @@ impl Context {
         if instances > MAX_INSTANCES || vertex_work > MAX_INSTANCE_VERTICES || work > MAX_WORK {
             return Err(Error::OutOfMemory);
         }
+        // Validation is complete: a draw that can wait stops before any vertex
+        // runs (transform feedback needs the vertex outputs now).
+        if !capture && self.stop_to_defer() {
+            return Ok(());
+        }
+        self.before_default_write();
         let rect = self.clip_rect(true);
         if rect[0] >= rect[2] || rect[1] >= rect[3] {
             return Ok(());
@@ -804,7 +811,7 @@ impl Context {
         for &(binding, start, cells) in &streams {
             let (id, offset, _) = f.buffers[binding];
             let mut at = offset + f.written[binding];
-            let bytes = &mut self.buffers.get_mut(&id).unwrap().bytes;
+            let bytes = &mut Arc::make_mut(self.buffers.get_mut(&id).unwrap()).bytes;
             for v in &sequence {
                 for c in &v[start..start + cells] {
                     bytes[at..at + 4].copy_from_slice(&c.to_le_bytes());

@@ -95,6 +95,24 @@ pub(crate) struct UniformBlock {
     pub instances: u32,
 }
 
+/// The shader memory images holding the current uniform values. Kept apart from
+/// the compiled [`Executable`] so that setting a uniform while a recorded draw
+/// still needs the old values copies this, not the program.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Memory {
+    pub vs: Vec<u32>,
+    pub fs: Vec<u32>,
+}
+
+impl Memory {
+    pub fn new(e: &Executable) -> Self {
+        Self { vs: e.vertex.memory(), fs: e.fragment.memory() }
+    }
+    pub fn bytes(&self) -> usize {
+        (self.vs.len() + self.fs.len()) * 4
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Executable {
     pub vertex: Compiled,
@@ -108,9 +126,6 @@ pub(crate) struct Executable {
     pub feedback_mode: u32,
     /// Location → (slot, element).
     pub locations: BTreeMap<i32, (usize, u32)>,
-    /// Memory images with current uniform values.
-    pub vs_mem: Vec<u32>,
-    pub fs_mem: Vec<u32>,
     pub position: u32,
     pub point_size: Option<u32>,
     /// Fragment colour output address and whether it holds floats, ints or uints.
@@ -488,8 +503,6 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
     let b = |c: &Compiled, n: &str| c.builtins.iter().find(|x| x.0 == n).map(|x| x.1);
     let bu = |c: &Compiled, n: &str| c.builtins.iter().find(|x| x.0 == n && x.3).map(|x| x.1);
     Ok(Executable {
-        vs_mem: vertex.memory(),
-        fs_mem: fragment.memory(),
         position: b(&vertex, "gl_Position").unwrap_or(0),
         point_size: bu(&vertex, "gl_PointSize"),
         color,
@@ -550,38 +563,38 @@ impl Executable {
         Some((&self.uniforms[i], e))
     }
     /// Writes `cells` for consecutive elements starting at `location`.
-    pub fn write_uniform(&mut self, location: i32, cells: &[u32]) {
+    pub fn write_uniform(&self, memory: &mut Memory, location: i32, cells: &[u32]) {
         let Some(&(i, e)) = self.locations.get(&location) else { return };
         let s = &self.uniforms[i];
         let stride = s.ty.cells() as u32;
         let max = ((s.size - e) * stride) as usize;
         let cells = &cells[..cells.len().min(max)];
         let off = e * stride;
-        for (mem, addr) in [(&mut self.vs_mem, s.vs), (&mut self.fs_mem, s.fs)] {
+        for (mem, addr) in [(&mut memory.vs, s.vs), (&mut memory.fs, s.fs)] {
             if let Some(a) = addr {
                 let a = (a + off) as usize;
                 mem[a..a + cells.len()].copy_from_slice(cells);
             }
         }
     }
-    pub fn read_uniform(&self, location: i32) -> Option<(Vec<u32>, Type)> {
+    pub fn read_uniform(&self, memory: &Memory, location: i32) -> Option<(Vec<u32>, Type)> {
         let (s, e) = self.slot(location)?;
         let stride = s.ty.cells() as u32;
         let (mem, a) = match (s.vs, s.fs) {
-            (Some(a), _) => (&self.vs_mem, a),
-            (None, Some(a)) => (&self.fs_mem, a),
+            (Some(a), _) => (&memory.vs, a),
+            (None, Some(a)) => (&memory.fs, a),
             _ => return None,
         };
         let a = (a + e * stride) as usize;
         Some((mem[a..a + stride as usize].to_vec(), s.ty.clone()))
     }
     /// Texture units referenced by active samplers, with their sampler types.
-    pub fn samplers(&self) -> Vec<(u32, Type)> {
+    pub fn samplers(&self, memory: &Memory) -> Vec<(u32, Type)> {
         let mut out = Vec::new();
         for s in &self.uniforms {
             if s.ty.is_sampler() {
                 for e in 0..s.size {
-                    if let Some((cells, _)) = self.read_uniform(s.first + e as i32) {
+                    if let Some((cells, _)) = self.read_uniform(memory, s.first + e as i32) {
                         out.push((cells[0], s.ty.clone()));
                     }
                 }
