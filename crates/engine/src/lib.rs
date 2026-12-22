@@ -3634,6 +3634,12 @@ impl Engine {
     /// Rebuild only the display list (after scrolling: sticky/fixed boxes
     /// and inner scroll offsets).
     pub fn rebuild_display_list(&self, page: &mut Page) {
+        if page.vt_suppressed() {
+            // The last frame stays; the transition dirties the list again
+            // when it captures the new state or is skipped.
+            page.incr.mark_display_list_clean();
+            return;
+        }
         let vt_paint = self.vt_paint(page);
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, url, frame_origin, referrer_policy, svg_filters, anim, resource_timings, .. } = page;
@@ -4960,6 +4966,9 @@ impl Page {
     /// positioned and fixed boxes), transforms, overflow clips,
     /// `visibility` and `pointer-events` match what is painted.
     pub fn node_at_viewport(&self, vx: f32, vy: f32) -> Option<NodeId> {
+        if self.vt_suppressed() {
+            return self.doc.html_element();
+        }
         let node = self.display_list.hits.hit_test(vx, vy, self.page_scroll)?;
         // (Inside an inline `<svg>`, its graphics elements are hit.)
         if self.doc.is_inert(node) || self.incr.svg_trees.contains_key(&node) {
@@ -4970,6 +4979,9 @@ impl Page {
 
     /// All elements under a viewport point, topmost first.
     pub fn nodes_at_viewport(&self, vx: f32, vy: f32) -> Vec<NodeId> {
+        if self.vt_suppressed() {
+            return self.doc.html_element().into_iter().collect();
+        }
         let trees = &self.incr.svg_trees;
         let fonts = &self.fonts;
         let mut svg = |root: NodeId, content: Rect, x: f32, y: f32| match trees.get(&root) {

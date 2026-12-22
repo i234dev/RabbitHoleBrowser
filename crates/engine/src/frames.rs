@@ -2147,6 +2147,23 @@ impl Engine {
         any
     }
 
+    /// Bring the rasters of the child frames up to date, for a view
+    /// transition capture: they are otherwise repainted only when presented.
+    pub(crate) fn vt_sync_frames(&self, page: &mut Page) {
+        if page.frames.children.is_empty() {
+            return;
+        }
+        self.flush_layout(page);
+        for c in page.frames.children.iter_mut() {
+            let Some(child) = c.page.as_mut().filter(|_| !c.script_only && !c.popup) else { continue };
+            self.vt_sync_frames(child);
+            self.flush_display_list(child);
+            c.dirty = false;
+            c.unpainted = true;
+        }
+        self.raster_frames(page, false);
+    }
+
     /// Repaint the unpainted child frames (only those without a raster
     /// yet when `only_new`) into their images and install them in the
     /// parent's layout and display list (no relayout needed: the raster's

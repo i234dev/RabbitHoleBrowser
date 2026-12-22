@@ -527,3 +527,73 @@ fn nested_groups_move_and_clip_inside_their_parent_group() {
     assert_eq!(px(25, 135), 0x0000ff, "clipped to the parent's padding box");
     assert_eq!(px(50, 35), 0xffc0cb, "not at its own place");
 }
+
+/// The color painted at (`x`, `y`) of the page as it would be presented.
+fn pixel(e: &Engine, page: &mut Page, x: u32, y: u32) -> [u8; 3] {
+    let mut canvas = rabbithole_engine::gfx::Canvas::new(800, 600);
+    canvas.fill_rect(rabbithole_engine::gfx::Rect::new(0.0, 0.0, 800.0, 600.0), rabbithole_engine::gfx::Color::WHITE);
+    e.render(page, &mut canvas, 0.0, 0.0);
+    let p = canvas.to_rgba8();
+    let i = ((y * 800 + x) * 4) as usize;
+    [p[i], p[i + 1], p[i + 2]]
+}
+
+#[test]
+fn rendering_and_input_are_held_while_the_update_callback_runs() {
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } #a { width: 100px; height: 100px; background: rgb(0, 0, 255) }</style><div id=a></div>");
+    let r = run(&e, &mut page, r#"
+        const a = document.getElementById('a');
+        document.startViewTransition(() => {
+            a.style.background = 'rgb(0, 128, 0)';
+            const hit = document.elementFromPoint(10, 10);
+            window.result = hit === document.documentElement ? 'root' : hit.id;
+            return new Promise(() => {});
+        });
+    "#);
+    assert_eq!(r, "root");
+    let _ = e.tick(&mut page);
+    e.relayout_only(&mut page);
+    assert_eq!(pixel(&e, &mut page, 10, 10), [0, 0, 255]);
+}
+
+#[test]
+fn a_frames_transition_holds_only_that_frames_rendering() {
+    let (e, mut page) = load(r#"<!doctype html><style>body { margin: 0 } iframe { display: block; border: 0; width: 100px; height: 100px } #b { width: 100px; height: 100px; background: rgb(255, 0, 0) }</style><iframe id=f srcdoc="<body style='margin: 0; background: rgb(0, 0, 255)'>"></iframe><div id=b></div>"#);
+    let r = run(&e, &mut page, r#"
+        const go = () => {
+            const doc = document.getElementById('f').contentDocument;
+            if (!doc.body || !doc.body.style.background) return setTimeout(go, 10);
+            doc.startViewTransition(() => {
+                doc.body.style.background = 'rgb(0, 128, 0)';
+                document.getElementById('b').style.background = 'rgb(0, 0, 0)';
+                window.result = 'held';
+                return new Promise(() => {});
+            });
+        };
+        go();
+    "#);
+    assert_eq!(r, "held");
+    for _ in 0..3 {
+        let _ = e.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    e.relayout_only(&mut page);
+    assert_eq!(pixel(&e, &mut page, 50, 50), [0, 0, 255]);
+    assert_eq!(pixel(&e, &mut page, 50, 150), [0, 0, 0]);
+}
+
+#[test]
+fn the_old_capture_shows_the_frames_as_they_are_now() {
+    let (e, mut page) = load(r#"<!doctype html><style>body { margin: 0 } iframe { display: block; border: 0; width: 100px; height: 100px } ::view-transition-group(root) { animation-duration: 300s } ::view-transition-old(root) { animation: none; opacity: 1 } ::view-transition-new(root) { animation: none; opacity: 0 }</style><iframe id=f srcdoc="<body style='margin: 0; background: rgb(255, 0, 0)'>"></iframe>"#);
+    let r = run(&e, &mut page, r#"
+        const go = () => {
+            const doc = document.getElementById('f').contentDocument;
+            if (!doc.body || !doc.body.style.background) return setTimeout(go, 10);
+            doc.body.style.background = 'rgb(0, 0, 255)';
+            document.startViewTransition().ready.then(() => { window.result = 'ready'; });
+        };
+        go();
+    "#);
+    assert_eq!(r, "ready");
+    assert_eq!(pixel(&e, &mut page, 50, 50), [0, 0, 255]);
+}

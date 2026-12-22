@@ -84,6 +84,16 @@ pub(crate) struct VtState {
     running: Option<Running>,
 }
 
+impl Page {
+    /// Rendering is suppressed: a transition captured the old state and
+    /// waits for its update callback (CSS View Transitions 1 §setup view
+    /// transition). The document keeps showing its last frame and input
+    /// hits its root element. Per document: other frames keep rendering.
+    pub(crate) fn vt_suppressed(&self) -> bool {
+        self.anim.vt.as_ref().is_some_and(|s| s.running.is_none())
+    }
+}
+
 /// Why element `node` cannot be captured: not rendered, or its box
 /// fragmented. (An inline element has no box of its own: its pieces on the
 /// lines are captured together.)
@@ -452,7 +462,10 @@ impl Engine {
 
     /// Capture the old state: flush style and layout, collect the named elements.
     pub(crate) fn vt_capture_old(&self, page: &mut Page) -> Result<(), String> {
-        self.flush_layout(page);
+        // The snapshots and the frame held on screen show the child frames
+        // as they are now, and this document's current rendering.
+        self.vt_sync_frames(page);
+        self.flush_display_list(page);
         let names = collect_names(page)?;
         let Some(root) = page.doc.html_element() else { return Ok(()) };
         let (hidden, hidden_backdrops) = hidden_sets(&names);
@@ -469,6 +482,7 @@ impl Engine {
 
     /// Capture the new state and start the pseudo-element animations.
     pub(crate) fn vt_capture_new(&self, page: &mut Page) -> Result<(), String> {
+        self.vt_sync_frames(page);
         self.flush_layout(page);
         let names = collect_names(page)?;
         let Some(root) = page.doc.html_element() else { return Ok(()) };
