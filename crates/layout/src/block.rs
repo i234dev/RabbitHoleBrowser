@@ -2985,14 +2985,18 @@ impl<'a> Layouter<'a> {
 
     /// Lay out a float child and place it in the BFC.
     pub(crate) fn layout_float(&mut self, child: &mut LayoutBox, cb: &Cb, y: f32, bfc: &mut Bfc) {
-        let y = if child.style.clear != Clear::None { y.max(bfc.clear_y(child.style.clear)) } else { y };
+        let y = if child.style.clear != Clear::None { y.max(bfc.float_clear_y(child.style.clear)) } else { y };
         let mut inner = Bfc::new();
         self.layout_block(child, cb, y, &mut inner, WidthMode::ShrinkToFit);
         let m = child.margin;
         let w = child.rect.w + m.horizontal();
         let h = child.rect.h + m.vertical();
         let left = child.flow == Flow::FloatLeft;
-        let (fx, fy) = bfc.place(left, w, h, y, cb.x, cb.width);
+        let (fx, fy) = if crate::first_letter::is_initial_letter(child) {
+            bfc.place_initial(left, w, h, y, cb.x, cb.width)
+        } else {
+            bfc.place(left, w, h, y, cb.x, cb.width)
+        };
         let dx = fx + m.left - child.rect.x;
         let dy = fy + m.top - child.rect.y;
         child.translate(dx, dy);

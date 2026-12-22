@@ -3304,3 +3304,39 @@ fn overconstrained_sticky_insets_give_way_on_the_end_side() {
     let js = "const s = document.getElementById('s'), t = document.getElementById('t'); [0, 160, 220].map(x => { s.scrollLeft = x; return t.offsetLeft; }).join(' ')";
     assert_eq!(eval(&e, &mut page, js), "20 180 240");
 }
+
+#[test]
+fn initial_letter_is_sized_and_placed_in_vertical_writing_modes() {
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        let (e, mut page) = load(&format!(
+            "<!doctype html><style>p {{ font: 20px/24px monospace; height: 230px; width: 200px; margin: 0; display: flow-root; writing-mode: {mode}; }} p::first-letter {{ initial-letter: 3; }}</style><p id=p>A<span id=a>bc</span><br><span id=b>def</span></p>"
+        ));
+        // Both lines start past the letter at the inline start (the bottom in
+        // `sideways-lr`).
+        let edge = if mode == "sideways-lr" { "p.bottom - r.bottom" } else { "r.top - p.top" };
+        let js = format!(
+            "const p = document.getElementById('p').getBoundingClientRect(); \
+             ['a', 'b'].map(id => {{ const r = document.getElementById(id).getClientRects()[0]; return {edge} > 30; }}).join(' ')"
+        );
+        assert_eq!(eval(&e, &mut page, &js), "true true", "{mode}");
+    }
+}
+
+#[test]
+fn initial_letter_takes_the_indent_and_floats_after_it_clear_it() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } div { font: 20px/24px monospace; width: 400px; display: flow-root; } \
+         .l::first-letter { initial-letter: 3; } .f { float: left; width: 50px; height: 50px; } #i { text-indent: 10px; }</style>\
+         <div id=i class=l>A<span id=a>bc</span><br><span id=b>def</span></div>\
+         <div id=p class=l><span class=f></span><span class=f></span>A<span id=c>bc</span><br>def</div>\
+         <div id=q class=l>Abc<br><span class=f id=g></span>def<br>ghi<br>jkl</div>\
+         <div id=s class=l>Abc</div><div id=t class=l>W<span id=w>xy</span></div>",
+    );
+    let js = "const r = id => document.getElementById(id).getBoundingClientRect(); const out = []; \
+        out.push(Math.abs(r('a').left - r('b').left) < 0.5); \
+        out.push(r('c').top - r('p').top < 10, r('c').left > 100); \
+        out.push(r('g').top - r('q').top > 70, r('g').left === 0); \
+        out.push(r('w').top - r('s').top > 70, r('w').left < 100); \
+        out.join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "true true true true true true true");
+}

@@ -9,6 +9,10 @@ pub(crate) struct FloatInfo {
     /// Margin box.
     rect: Rect,
     left: bool,
+    /// An `initial-letter` box (CSS Inline 3 §7.9): not a float for the
+    /// floats around it, but an exclusion that they and later initial
+    /// letters clear.
+    initial: bool,
     /// A box outline includes the shared tip of two opposing cutouts.
     box_outline: bool,
     /// Flattened contours in local margin-box coordinates, shared with layout caches.
@@ -97,7 +101,7 @@ pub(crate) fn same_floats(a: &[RelFloat], b: &[RelFloat]) -> bool {
     const EPS: f32 = 0.01;
     a.len() == b.len()
         && a.iter().zip(b).all(|(p, q)| {
-            p.left == q.left && p.shape_margin == q.shape_margin && p.outline == q.outline
+            p.left == q.left && p.initial == q.initial && p.shape_margin == q.shape_margin && p.outline == q.outline
                 && (p.rect.x-q.rect.x).abs() < EPS && (p.rect.y-q.rect.y).abs() < EPS
                 && (p.rect.w-q.rect.w).abs() < EPS && (p.rect.h-q.rect.h).abs() < EPS
         })
@@ -225,6 +229,8 @@ impl Bfc {
             .map(|f| f.rect.y)
             .fold(y0, f32::max);
         let hh = h.max(1.0);
+        // Floats after an initial letter on its side clear it.
+        y = y.max(self.initial_bottom(left));
         let mut guard = 0;
         let x = loop {
             let (l, r) = self.available(y, hh, cx, cw);
@@ -246,14 +252,47 @@ impl Bfc {
             box_outline: false,
             shape_margin: 0.0,
             left,
+            initial: false,
         });
         (x, y)
     }
 
+    /// Place an initial letter at `y`: beside the floats that intrude on its
+    /// lines, however far down they reach, or below them when it does not
+    /// fit there.
+    pub fn place_initial(&mut self, left: bool, w: f32, h: f32, y: f32, cx: f32, cw: f32) -> (f32, f32) {
+        let (l, r) = self.available(y, h.max(1.0), cx, cw);
+        let (x, y) = if w <= r - l + 0.01 || !self.intersects(y, h.max(1.0)) {
+            let x = if left { l } else { r - w };
+            self.floats.push(FloatInfo { rect: Rect::new(x, y, w, h), outline: None, box_outline: false, shape_margin: 0.0, left, initial: true });
+            (x, y)
+        } else {
+            let at = self.place(left, w, h, y, cx, cw);
+            self.floats.last_mut().expect("just placed").initial = true;
+            at
+        };
+        (x, y)
+    }
+
+    /// Bottom of the lowest initial letter on one side.
+    pub fn initial_bottom(&self, left: bool) -> f32 {
+        self.floats.iter().filter(|f| f.initial && f.left == left).map(|f| f.rect.bottom()).fold(f32::MIN, f32::max)
+    }
+
     /// Y below which no floats of the cleared side(s) remain.
     pub fn clear_y(&self, clear: Clear) -> f32 {
+        self.clear_y_of(clear, true)
+    }
+
+    /// `clear` on a float does not see initial letters: they constrain the
+    /// floats on their own side whatever `clear` says.
+    pub fn float_clear_y(&self, clear: Clear) -> f32 {
+        self.clear_y_of(clear, false)
+    }
+
+    fn clear_y_of(&self, clear: Clear, initials: bool) -> f32 {
         let mut y = f32::MIN;
-        for f in &self.floats {
+        for f in self.floats.iter().filter(|f| initials || !f.initial) {
             let relevant = match clear {
                 Clear::None => false,
                 Clear::Left => f.left,

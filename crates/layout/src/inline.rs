@@ -2308,7 +2308,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     }
 
     fn place_float(&mut self, c: usize) {
-        let y = self.cur.y;
+        if !self.cur.has_content && crate::first_letter::is_initial_letter(&self.children[c]) {
+            self.prepare_initial_letter(c);
+        }
+        let mut y = self.cur.y;
         // A float behind one that waits for the next line waits too: floats
         // keep their source order (CSS 2.1 §9.5.1 rule 5).
         if !self.pending_floats.is_empty() {
@@ -2330,10 +2333,29 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
         } else {
             self.layout_float_at(c, y);
+            if crate::first_letter::is_initial_letter(&self.children[c]) && !self.lay.trim_eff.0 {
+                // The text starts below the lines the letter rises over.
+                self.cur.y += crate::first_letter::initial_letter_rise(&self.children[c].style) * self.cstyle.line_height_px();
+                y = self.cur.y;
+            }
         }
         // The current (empty) line shrinks around the new float.
         let (l, r) = self.bfc.inline_available(y, self.strut_h().max(1.0), self.content_x, self.content_w);
         self.narrow_line(l, r);
+    }
+
+    /// The line an initial letter starts: it starts below the initial
+    /// letters before it on that side, and the letter takes the line's
+    /// indent (its margin includes it).
+    #[cold]
+    fn prepare_initial_letter(&mut self, c: usize) {
+        let child = &self.children[c];
+        let margin_top = child.style.margin.top.resolve_or_zero(self.content_w);
+        let below = self.bfc.initial_bottom(child.flow == crate::tree::Flow::FloatLeft) - margin_top;
+        self.cur.y = self.cur.y.max(below);
+        if self.indented() {
+            self.cur.x -= self.indent;
+        }
     }
 
     /// Move the current line's edges to `[l, r)` (floats beside it).
