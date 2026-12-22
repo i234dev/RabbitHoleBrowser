@@ -839,3 +839,13 @@ fn removing_an_element_cancels_its_animation_and_transition() {
     seen.sort();
     assert_eq!(seen, ["animationcancel", "transitioncancel"]);
 }
+
+#[test]
+fn revert_layer_in_a_keyframe_keeps_the_underlying_value() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>@keyframes r { from, to { width: revert-layer } } img { animation: r 2s -1s paused }</style>
+        <img width=44 height=33>
+        <script>console.log(getComputedStyle(document.querySelector('img')).width)</script>"#);
+    assert_eq!(logs(&mut p), ["44px"]);
+}

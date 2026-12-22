@@ -2649,7 +2649,11 @@ pub fn apply_over_resolving(
     let mut style = base.clone();
     let uses_lh = decls.iter().any(|d| d.value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
     let line_height = |s: &ComputedStyle| if uses_lh { s.line_height_px() } else { 0.0 };
-    let active = |d: &&Declaration| !d.name.starts_with("--") && !d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
+    // (`revert-layer` in a keyframe rolls back the animation origin, leaving
+    // the underlying value, presentational hints included: CSS Cascade 5
+    // §7.3.4.)
+    let active = |d: &&Declaration| !d.name.starts_with("--") && !d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))
+        && !matches!(rabbithole_css::function::trim(&d.value), [Token::Ident(k)] if k.eq_ignore_ascii_case("revert-layer"));
     let mut font = decls.iter().filter(|d| matches!(d.name.as_str(), "font" | "font-size") && active(d)).peekable();
     if font.peek().is_some() {
         // A size in a keyframe is relative to the parent. Other em lengths
