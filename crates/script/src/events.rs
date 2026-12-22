@@ -2617,7 +2617,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                 dispatch_composed(realm, TargetKey::Node(n), "input", input);
                 dispatch(realm, TargetKey::Node(n), "change", EventInit::simple(true, false), true);
                 // The user changed the control: it has user validity now.
-                with_doc(n.doc, |doc| doc.set_attr(n.node, rabbithole_css::selector::USER_VALIDITY_ATTR, Some("")));
+                with_doc(n.doc, |doc| doc.set_state_attr(n.node, rabbithole_css::selector::USER_VALIDITY_ATTR, Some("")));
             }
         }
         Activation::Submit | Activation::Reset => {

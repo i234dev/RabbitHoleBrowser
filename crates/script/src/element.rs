@@ -2368,8 +2368,8 @@ impl crate::focus::FocusContext for Realm {
             // Leaving a control the user edited gives it user validity.
             with_doc(0, |doc| {
                 if doc.attr(node, rabbithole_css::selector::USER_EDITED_ATTR).is_some() {
-                    doc.set_attr(node, rabbithole_css::selector::USER_EDITED_ATTR, None);
-                    doc.set_attr(node, rabbithole_css::selector::USER_VALIDITY_ATTR, Some(""));
+                    doc.set_state_attr(node, rabbithole_css::selector::USER_EDITED_ATTR, None);
+                    doc.set_state_attr(node, rabbithole_css::selector::USER_VALIDITY_ATTR, Some(""));
                 }
             });
         }
@@ -3633,7 +3633,7 @@ pub(crate) fn form_reset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResul
     with_doc(n.doc, |doc| {
         for &c in &controls {
             if doc.attr(c, rabbithole_css::selector::USER_VALIDITY_ATTR).is_some() {
-                doc.set_attr(c, rabbithole_css::selector::USER_VALIDITY_ATTR, None);
+                doc.set_state_attr(c, rabbithole_css::selector::USER_VALIDITY_ATTR, None);
             }
         }
     });

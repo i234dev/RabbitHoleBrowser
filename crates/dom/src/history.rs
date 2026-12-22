@@ -46,6 +46,17 @@ impl History {
         }
     }
 
+    // A mutation the history ignores moved the epoch from `before` to
+    // `after`: the adjacent steps keep their typing group and replay check.
+    pub(super) fn carry_epoch(&mut self, before: u64, after: u64) {
+        let Some(stacks) = &mut self.stacks else { return };
+        for entry in [stacks.undo.back_mut(), stacks.redo.back_mut()].into_iter().flatten() {
+            if entry.epoch == before {
+                entry.epoch = after;
+            }
+        }
+    }
+
     pub(super) fn forget_control(&mut self, host: NodeId) {
         if let Some(stacks) = &mut self.stacks {
             stacks.undo.retain(|entry| entry.host != host);
@@ -903,6 +914,24 @@ mod tests {
         assert_eq!(doc.control_selection(host).start, 3);
         doc.replace_identity();
         assert!(!doc.can_replay_edit(host, false));
+    }
+
+    #[test]
+    fn state_attributes_keep_typing_in_one_undo_step() {
+        let mut doc = Document::new();
+        let host = doc.create_element("textarea", vec![]);
+        doc.append_child(Document::ROOT, host);
+        for (i, text) in ["a", "ab"].iter().enumerate() {
+            doc.begin_edit(host, true);
+            doc.set_control_value(host, Some(text));
+            doc.set_control_selection(host, i + 1, i + 1, ControlDirection::None);
+            doc.end_edit();
+            doc.set_state_attr(host, "data-rh-user-edited", Some(""));
+        }
+        assert!(doc.replay_edit(host, false));
+        assert_eq!(doc.text_content(host), "");
+        assert!(!doc.can_replay_edit(host, false));
+        assert_eq!(doc.attr(host, "data-rh-user-edited"), Some(""));
     }
 
     #[test]

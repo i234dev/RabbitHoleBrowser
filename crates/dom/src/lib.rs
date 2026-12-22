@@ -1985,6 +1985,19 @@ impl Document {
         self.set_attr_inner(id, name, value, false, None);
     }
 
+    /// Set an engine state attribute (`data-rh-*`, such as user validity)
+    /// that is not part of an edit: the editing history neither records it
+    /// nor sees it as an outside change, so typing keeps its undo group.
+    pub fn set_state_attr(&mut self, id: NodeId, name: &str, value: Option<&str>) {
+        let before = self.epoch;
+        let pending = self.history.pending.take();
+        self.set_attr_inner(id, name, value, false, None);
+        self.history.pending = pending;
+        if self.history.pending.is_none() {
+            self.history.carry_epoch(before, self.epoch);
+        }
+    }
+
     pub fn has_pending_details_toggles(&self) -> bool {
         !self.pending_details_toggles.is_empty()
     }

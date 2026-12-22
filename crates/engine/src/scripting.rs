@@ -3106,11 +3106,11 @@ impl Engine {
             let validity = rabbithole_css::selector::USER_VALIDITY_ATTR;
             let control = matches!(page.doc.tag(target), Some("input" | "textarea" | "select"));
             match event_type {
-                "input" if control => page.doc.set_attr(target, rabbithole_css::selector::USER_EDITED_ATTR, Some("")),
-                "change" if control => page.doc.set_attr(target, validity, Some("")),
+                "input" if control => page.doc.set_state_attr(target, rabbithole_css::selector::USER_EDITED_ATTR, Some("")),
+                "change" if control => page.doc.set_state_attr(target, validity, Some("")),
                 "blur" if page.doc.attr(target, rabbithole_css::selector::USER_EDITED_ATTR).is_some() => {
-                    page.doc.set_attr(target, rabbithole_css::selector::USER_EDITED_ATTR, None);
-                    page.doc.set_attr(target, validity, Some(""));
+                    page.doc.set_state_attr(target, rabbithole_css::selector::USER_EDITED_ATTR, None);
+                    page.doc.set_state_attr(target, validity, Some(""));
                 }
                 _ => {}
             }
