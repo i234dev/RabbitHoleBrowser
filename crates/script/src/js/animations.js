@@ -1260,6 +1260,7 @@
   }
   function play(a, autoRewind) {
     const st = a[S];
+    if (!st.seq && !st.external) st.seq = ++animSeq;
     const abortedPause = st.pendingTask === 'pause';
     let hasPendingReady = false;
     let seek = null;
@@ -1782,7 +1783,7 @@
       initState(a, docTimeline, true);
       a[S].cssId = info.id;
       const effect = Object.create(KeyframeEffect.prototype);
-      hidden(effect, S, { id: 0, target: info.target, pseudo: null, frames: [], timing: Object.assign({}, TIMING_DEFAULTS), composite: 'replace', iterationComposite: 'replace', animation: a, version: 1, pushed: false });
+      hidden(effect, S, { id: 0, target: info.target, pseudo: info.pseudo, frames: [], timing: Object.assign({}, TIMING_DEFAULTS), composite: 'replace', iterationComposite: 'replace', animation: a, version: 1, pushed: false });
       a[S].effect = effect;
       cssAnims.set(info.id, a);
     }
@@ -1826,6 +1827,7 @@
     if (!st.effect) return;
     const es = st.effect[S];
     es.target = info.target;
+    es.pseudo = info.pseudo;
     es.timing = { delay: info.delay, direction: info.direction, duration: info.duration, easing: safeEasing(info.easing), endDelay: 0, fill: info.fill, iterationStart: 0, iterations: info.iterations };
     es.frames = cssFrames(info);
   }
@@ -1888,7 +1890,12 @@
         // Ran to its end: finished, held at the end.
         st.holdTime = st.rate < 0 ? 0 : effectEnd(a);
       } else {
-        // The style dropped it: cancelled.
+        // The style dropped it: cancelled, and from here on it is no
+        // longer the element's: an animation like a script's own, ordered
+        // by when it is next played (css-animations-2 §3).
+        st.external = false;
+        st.seq = 0;
+        if (st.effect) { st.effect[S].id = ++effectSeq; st.effect[S].pushed = false; }
         if (was !== 'idle') {
           resetPendingTasks(a);
           if (st.finishedState === 'pending') { handled(st.finished); st.finishedReject(abortError()); }
@@ -1973,8 +1980,10 @@
     a.play();
     return a;
   });
-  // Composite order: transitions, CSS animations (by element tree order),
-  // then script animations (creation order).
+  // Composite order: transitions, CSS animations (by owning element in tree
+  // order; an element before its ::marker, ::before, other pseudo-elements,
+  // ::after and children), then script animations (creation order).
+  const pseudoRank = (p) => (p === null ? 0 : p === '::marker' ? 1 : p === '::before' ? 2 : p === '::after' ? 4 : 3);
   function treeCmp(x, y) {
     if (x === y) return 0;
     return x.compareDocumentPosition(y) & 4 ? -1 : 1;
@@ -1982,13 +1991,15 @@
   function collect(pred) {
     const css = cssList().filter((a) => {
       const t = a[S].info.target;
-      return t && pred(t, null) && playStateOf(a) !== 'idle' && relevant(a);
+      return t && pred(t, a[S].info.pseudo) && playStateOf(a) !== 'idle' && relevant(a);
     });
     css.sort((x, y) => {
       const kx = x instanceof CSSTransition ? 0 : 1, ky = y instanceof CSSTransition ? 0 : 1;
       if (kx !== ky) return kx - ky;
       const c = treeCmp(x[S].info.target, y[S].info.target);
       if (c) return c;
+      const px = x[S].info.pseudo, py = y[S].info.pseudo;
+      if (px !== py) return pseudoRank(px) - pseudoRank(py) || (px < py ? -1 : 1);
       const o = x[S].info.order - y[S].info.order;
       if (o || kx === 1) return o;
       // Transitions of one style change: by property name.
@@ -2012,7 +2023,6 @@
       pseudo = v;
     }
     if (pseudo !== null) return collect((t, p) => p === pseudo && t === this);
-    void 0;
     return collect((t, p) => (t === this && p === null) || (subtree && (t === this || this.contains(t))));
   });
   hidden(g.Document.prototype, 'getAnimations', function getAnimations() {

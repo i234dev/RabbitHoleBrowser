@@ -65,6 +65,21 @@ pub fn key_pseudo(key: NodeId) -> Option<rabbithole_css::PseudoElement> {
     }
 }
 
+/// The selector of an animatable pseudo-element (`effect.pseudoElement`,
+/// the `pseudoElement` of animation and transition events).
+pub fn pseudo_name(pseudo: rabbithole_css::PseudoElement) -> &'static str {
+    use rabbithole_css::PseudoElement::*;
+    match pseudo {
+        Before => "::before",
+        After => "::after",
+        Marker => "::marker",
+        FirstLetter => "::first-letter",
+        FirstLine => "::first-line",
+        Backdrop => "::backdrop",
+        _ => "",
+    }
+}
+
 /// One keyframe of a script effect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WebAnimKeyframe {
@@ -496,7 +511,9 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
         return object_from(realm, vec![("id", Value::Number(info.id as f64)), ("ended", Value::Bool(true))]);
     }
     let origin = state().borrow().time_origin;
-    let target = wrap_main(realm, info.node);
+    // (A pseudo-element's animation targets its originating element.)
+    let target = wrap_main(realm, key_node(info.node));
+    let pseudo = key_pseudo(info.node).map_or(Value::Null, |p| Value::str(pseudo_name(p)));
     let opt = |v: Option<f64>| v.map(Value::Number).unwrap_or(Value::Null);
     let mut frames = Vec::new();
     for (offset, easing, composite, props) in &info.keyframes {
@@ -546,6 +563,7 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
             ("timeline", timeline),
             ("id", Value::Number(info.id as f64)),
             ("target", target),
+            ("pseudo", pseudo),
             ("transition", Value::Bool(info.transition)),
             ("name", Value::str(&info.name)),
             ("startTime", opt(info.start_time.map(|s| s - origin))),

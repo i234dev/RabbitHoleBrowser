@@ -696,3 +696,46 @@ fn script_animations_apply_to_pseudo_elements() {
     );
     assert_eq!(logs(&mut p), vec!["rgb(100, 50, 150)|1|0.5|rgb(0, 0, 0)"]);
 }
+
+#[test]
+fn get_animations_exposes_pseudo_element_animations_in_composite_order() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>
+            @keyframes a { from { margin-left: 1px } to { margin-left: 2px } }
+            #p, #p::before, #p::after, #p::marker, #c { animation: a 100s }
+            #p { display: list-item }
+            #p::before, #p::after { content: "x" }
+        </style>
+        <div id=p><div id=c></div></div>
+        <script>
+            const p = document.getElementById('p'), seen = [];
+            p.onanimationstart = (e) => seen.push(e.target.id + e.pseudoElement);
+            const name = (a) => a.effect.target.id + (a.effect.pseudoElement || '');
+            console.log(document.getAnimations().map(name).join(' '));
+            console.log(p.getAnimations().map(name).join(' '));
+            console.log(p.getAnimations({ subtree: true }).length);
+            requestAnimationFrame(() => requestAnimationFrame(() => console.log(seen.join(' '))));
+        </script>"#);
+    e.settle_for_snapshot(&mut p, std::time::Duration::from_millis(100));
+    let all = "p p::marker p::before p::after c";
+    assert_eq!(logs(&mut p), [all, "p", "5", all]);
+}
+
+#[test]
+fn a_css_animation_dropped_by_style_is_ordered_by_when_it_is_played_again() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>@keyframes a { to { margin-left: 2px } } @keyframes b { to { margin-top: 2px } }</style>
+        <div id=t style="animation: a 100s, b 100s; width: 10px"></div>
+        <script>
+            const t = document.getElementById('t');
+            const [a, b] = document.getAnimations();
+            t.style.animation = '';
+            console.log(document.getAnimations().length);
+            b.play();
+            a.play();
+            console.log(document.getAnimations().map((x) => x.animationName).join(' '));
+        </script>"#);
+    assert_eq!(logs(&mut p), ["0", "b a"]);
+}

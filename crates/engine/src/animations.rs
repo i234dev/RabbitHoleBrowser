@@ -4948,9 +4948,9 @@ impl Engine {
             .anim
             .transitions
             .iter()
-            .filter(|t| !t.hidden && !is_pseudo(t.node) && !(t.finished && t.phase == Phase::After) && rendered(page, t.node))
+            .filter(|t| !t.hidden && !(t.finished && t.phase == Phase::After) && rendered(page, t.node))
             .map(|t| t.id)
-            .chain(page.anim.animations.iter().filter(|a| !is_pseudo(a.node) && !(a.finished && a.phase == Phase::After && !matches!(a.fill.as_str(), "forwards" | "both")) && rendered(page, a.node)).map(|a| a.id))
+            .chain(page.anim.animations.iter().filter(|a| !(a.finished && a.phase == Phase::After && !matches!(a.fill.as_str(), "forwards" | "both")) && rendered(page, a.node)).map(|a| a.id))
             .collect();
         ids.into_iter().filter_map(|id| self.css_info_of(page, id)).collect()
     }
@@ -5327,7 +5327,14 @@ impl Engine {
 
     /// Deliver queued transition/animation events.
     pub(crate) fn dispatch_animation_events(&self, page: &mut Page) -> ScriptOutcome {
-        let events = std::mem::take(&mut page.anim.events);
+        let mut events = std::mem::take(&mut page.anim.events);
+        // Events of one frame go out in composite order, which places an
+        // element's pseudo-elements between it and its children
+        // (css-animations-2 §4.1, css-transitions-2 §5.1). Stable: the
+        // events of one target keep their order.
+        if events.iter().any(|e| is_pseudo(e.node)) {
+            events.sort_by_cached_key(|e| (!e.transition, event_order(&page.doc, e.node)));
+        }
         // CSS events run before the script host pumps its animation frame.
         // Listeners must see the time of this sample, even after a long task.
         if !events.is_empty() {
@@ -5341,7 +5348,7 @@ impl Engine {
             if !page.doc.is_connected(key_node(e.node)) && !e.ty.ends_with("cancel") {
                 continue;
             }
-            let pseudo = key_pseudo(e.node).map(pseudo_event_name).unwrap_or_default();
+            let pseudo = key_pseudo(e.node).map_or("", rabbithole_script::pseudo_name).to_string();
             let init = EventInit {
                 bubbles: true,
                 cancelable: matches!(e.ty, "transitionrun" | "transitionstart" | "transitionend" | "transitioncancel") && false,
@@ -5354,19 +5361,32 @@ impl Engine {
     }
 }
 
-/// The `pseudoElement` an animation or transition event reports.
-fn pseudo_event_name(p: rabbithole_css::PseudoElement) -> String {
+/// Where a target key sorts among the events of a frame: its element's
+/// place in the tree, then the element itself, `::marker`, `::before`,
+/// other pseudo-elements and `::after`, all before the element's children.
+fn event_order(doc: &rabbithole_dom::Document, key: NodeId) -> Vec<(u8, usize)> {
     use rabbithole_css::PseudoElement::*;
-    match p {
-        Before => "::before",
-        After => "::after",
-        Marker => "::marker",
-        FirstLetter => "::first-letter",
-        FirstLine => "::first-line",
-        Backdrop => "::backdrop",
-        _ => "",
+    let mut node = key_node(key);
+    let mut path = Vec::new();
+    while let Some(parent) = doc.parent(node) {
+        let mut index = 0;
+        let mut at = node;
+        while let Some(previous) = doc.prev_sibling(at) {
+            index += 1;
+            at = previous;
+        }
+        path.push((1, index));
+        node = parent;
     }
-    .to_string()
+    path.reverse();
+    path.push((0, match key_pseudo(key) {
+        None => 0,
+        Some(Marker) => 1,
+        Some(Before) => 2,
+        Some(After) => 4,
+        Some(_) => 3,
+    }));
+    path
 }
 
 fn length_css(l: Length) -> String {
