@@ -1,0 +1,301 @@
+//! What a restricted network context may reach: used by agent mode so the
+//! model driving the browser cannot be turned against the local machine or
+//! network (SSRF). A context without a policy (GUI, tools, tests) reaches
+//! everything, as before.
+
+use crate::url::Url;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::RwLock;
+
+/// Shown when local files are refused.
+const NO_FILES: &str = "Local files are blocked in agent mode; whoever starts the server can allow them with --allow-file.";
+
+fn local_address(host: &str) -> String {
+    format!("{host} is a local or private network address. Agent mode only reaches public addresses; whoever starts the server can allow it with --allow-local.")
+}
+
+fn not_listed(host: &str) -> String {
+    format!("{host} is not in the domain allowlist (set by --allow or the call's allowlist).")
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || a >= 224
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..32).contains(&b))
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        // A cloud provider's host agent on a public-looking address.
+        || ip == Ipv4Addr::new(168, 63, 129, 16))
+}
+
+fn public_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    let v4 = |hi: u16, lo: u16| public_v4(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
+    // IPv4-mapped and NAT64 carry the address at the end, 6to4 after the prefix.
+    if s[..6] == [0, 0, 0, 0, 0, 0xffff] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return v4(s[6], s[7]);
+    }
+    if s[0] == 0x2002 {
+        return v4(s[1], s[2]);
+    }
+    s[0] & 0xe000 == 0x2000
+        && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
+        && !(s[0] == 0x3fff && s[1] & 0xf000 == 0)
+}
+
+/// Whether `ip` is a globally reachable unicast address: not loopback,
+/// private, link-local, multicast or otherwise reserved.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => public_v6(v6),
+    }
+}
+
+/// Lower case, one trailing dot ignored.
+fn normal_host(host: &str) -> String {
+    let h = host.strip_suffix('.').unwrap_or(host);
+    h.to_ascii_lowercase()
+}
+
+/// Whether `host` (normalized) is one of `list` or a subdomain of one.
+/// Blank entries match nothing, and IP literals only match exactly.
+fn listed(list: &[String], host: &str) -> bool {
+    let literal = host.starts_with('[') || host.parse::<IpAddr>().is_ok();
+    list.iter().any(|entry| {
+        let entry = entry.trim();
+        let d = normal_host(entry.strip_prefix("*.").unwrap_or(entry));
+        !d.is_empty() && (host == d || !literal && host.strip_suffix(d.as_str()).is_some_and(|rest| rest.ends_with('.')))
+    })
+}
+
+/// The restrictions of one [`crate::NetContext`].
+#[derive(Debug, Default)]
+pub struct AccessPolicy {
+    allow_local: bool,
+    allow_file: bool,
+    /// Fixed at creation (command line). Empty = any domain.
+    domains: Vec<String>,
+    /// Set per tool call; applies on top of `domains`.
+    narrowed: RwLock<Vec<String>>,
+    /// Loopback endpoints that stand for public servers in tests.
+    test_public: Vec<SocketAddr>,
+}
+
+impl AccessPolicy {
+    pub fn new(allow_local: bool, allow_file: bool, domains: Vec<String>) -> AccessPolicy {
+        AccessPolicy { allow_local, allow_file, domains, ..AccessPolicy::default() }
+    }
+
+    #[doc(hidden)]
+    pub fn with_test_public(mut self, addrs: Vec<SocketAddr>) -> AccessPolicy {
+        self.test_public = addrs;
+        self
+    }
+
+    pub fn allows_local(&self) -> bool {
+        self.allow_local
+    }
+
+    /// Restrict further to `domains` until the next call; empty returns to
+    /// the fixed list. It can never widen the fixed list.
+    pub fn narrow(&self, domains: Vec<String>) {
+        *self.narrowed.write().unwrap() = domains;
+    }
+
+    fn allows_host(&self, host: &str) -> bool {
+        let narrowed = self.narrowed.read().unwrap();
+        (self.domains.is_empty() || listed(&self.domains, host)) && (narrowed.is_empty() || listed(&narrowed, host))
+    }
+
+    /// Whether a connection to this resolved address may be opened.
+    pub fn check_addr(&self, addr: SocketAddr) -> bool {
+        self.allow_local || is_public_ip(addr.ip()) || self.test_public.iter().any(|a| a.ip() == addr.ip() && a.port() == addr.port())
+    }
+
+    /// Whether a datagram may go to `addr`: there is no host name, so with a
+    /// domain list the address itself has to be listed.
+    pub fn check_datagram(&self, addr: SocketAddr) -> bool {
+        let host = match addr.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        self.check_addr(addr) && self.allows_host(&host)
+    }
+
+    /// Check a URL before any use of the cache or the network. Addresses a
+    /// name resolves to are checked again when connecting.
+    pub fn check_url(&self, url: &Url) -> Result<(), String> {
+        match url.scheme.as_str() {
+            "http" | "https" | "ws" | "wss" => {}
+            "file" => return if self.allow_file { Ok(()) } else { Err(NO_FILES.into()) },
+            _ => return Ok(()),
+        }
+        let host = normal_host(&url.host);
+        if !self.allows_host(&host) {
+            return Err(not_listed(&url.host));
+        }
+        let port = url.port.or(url.default_port()).unwrap_or(0);
+        let ip = if host == "localhost" || host.ends_with(".localhost") {
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        } else {
+            host.trim_start_matches('[').trim_end_matches(']').parse().ok()
+        };
+        match ip {
+            Some(ip) if !self.check_addr(SocketAddr::new(ip, port)) => Err(local_address(&url.host)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `initiator` (none: the operator or the tool itself) may load
+    /// a `file:` URL. A web page never can.
+    pub fn check_file_from(&self, initiator: Option<&Url>) -> Result<(), String> {
+        if self.allow_file && initiator.is_none_or(|u| u.scheme == "file") {
+            Ok(())
+        } else {
+            Err(NO_FILES.into())
+        }
+    }
+
+    /// The refusal for a name whose addresses are all local.
+    pub(crate) fn refused_address(host: &str) -> String {
+        local_address(host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse_absolute(s).unwrap()
+    }
+
+    #[test]
+    fn public_addresses_exclude_every_reserved_range() {
+        for ip in [
+            "0.0.0.0", "0.255.255.255", "10.0.0.0", "10.255.255.255", "100.64.0.0", "100.127.255.255", "127.0.0.0", "127.255.255.255",
+            "169.254.0.0", "169.254.169.254", "169.254.255.255", "172.16.0.0", "172.31.255.255", "192.0.0.0", "192.0.0.255", "192.0.2.0",
+            "192.0.2.255", "192.88.99.0", "192.88.99.255", "192.168.0.0", "192.168.255.255", "198.18.0.0", "198.19.255.255", "198.51.100.0",
+            "198.51.100.255", "203.0.113.0", "203.0.113.255", "224.0.0.0", "239.255.255.255", "240.0.0.0", "255.255.255.255", "168.63.129.16",
+            "::", "::1", "::7f00:1", "::808:808", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "64:ff9b::7f00:1",
+            "64:ff9b::c0a8:1", "64:ff9b:1::808:808", "2002:7f00:1::", "2002:a00:1::1", "2002:c0a8:101::", "100::1", "1fff:ffff::1",
+            "2001::1", "2001:1ff:ffff::1", "2001:db8::", "2001:db8:ffff::1", "3fff::1", "3fff:fff:ffff::1", "4000::1", "fc00::1",
+            "fdff::1", "fe80::1", "febf::1", "fec0::1", "ff00::1", "ff02::1",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip} must not be public");
+        }
+        for ip in [
+            "1.0.0.0", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "126.255.255.255", "128.0.0.0", "169.253.255.255",
+            "169.255.0.0", "172.15.255.255", "172.32.0.0", "191.255.255.255", "192.0.1.0", "192.0.3.0", "192.88.98.255", "192.88.100.0",
+            "192.167.255.255", "192.169.0.0", "198.17.255.255", "198.20.0.0", "198.51.99.255", "198.51.101.0", "203.0.112.255",
+            "203.0.114.0", "223.255.255.255", "168.63.129.15", "168.63.129.17", "8.8.8.8", "::ffff:8.8.8.8", "64:ff9b::808:808",
+            "2002:808:808::1", "2000::1", "2001:200::1", "2001:db7::1", "2001:db9::1", "2606:4700::1111", "3ffe::1", "3fff:1000::1",
+        ] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip} must be public");
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_a_local_address_is_refused_by_url() {
+        let policy = AccessPolicy::new(false, false, Vec::new());
+        for host in [
+            "127.0.0.1", "127.1", "0x7f000001", "2130706433", "017700000001", "0.0.0.0", "0", "10.1", "192.168.1.1", "[::1]", "[::]",
+            "[::ffff:127.0.0.1]", "[fd00::1]", "localhost", "LOCALHOST", "localhost.", "a.localhost", "a.b.LocalHost.",
+        ] {
+            for scheme in ["http", "https", "ws", "wss"] {
+                let e = policy.check_url(&url(&format!("{scheme}://{host}/"))).expect_err(host);
+                assert!(e.contains("--allow-local"), "{e}");
+            }
+        }
+        for ok in ["http://example.test/", "https://8.8.8.8/", "data:text/plain,a", "about:blank", "blob:http://127.0.0.1/1"] {
+            policy.check_url(&url(ok)).unwrap();
+        }
+        assert!(policy.check_url(&url("file:///etc/hosts")).unwrap_err().contains("--allow-file"));
+        let open = AccessPolicy::new(true, false, Vec::new());
+        open.check_url(&url("http://127.0.0.1/")).unwrap();
+        assert!(open.check_url(&url("file:///etc/hosts")).is_err());
+    }
+
+    #[test]
+    fn test_public_opens_exactly_one_endpoint() {
+        let policy = AccessPolicy::new(false, false, Vec::new()).with_test_public(vec!["127.0.0.1:8001".parse().unwrap()]);
+        policy.check_url(&url("http://127.0.0.1:8001/")).unwrap();
+        policy.check_url(&url("http://localhost:8001/")).unwrap();
+        assert!(policy.check_url(&url("http://127.0.0.1:8002/")).is_err());
+        assert!(policy.check_url(&url("http://localhost:8002/")).is_err());
+        assert!(!policy.check_addr("127.0.0.2:8001".parse().unwrap()));
+    }
+
+    #[test]
+    fn file_urls_need_the_flag_and_a_file_or_operator_initiator() {
+        let off = AccessPolicy::new(true, false, Vec::new());
+        assert!(off.check_file_from(None).is_err());
+        let on = AccessPolicy::new(false, true, Vec::new());
+        on.check_file_from(None).unwrap();
+        on.check_file_from(Some(&url("file:///a.html"))).unwrap();
+        for web in ["http://example.test/", "https://example.test/", "data:text/html,a", "about:blank"] {
+            assert!(on.check_file_from(Some(&url(web))).is_err(), "{web}");
+        }
+        on.check_url(&url("file:///etc/hosts")).unwrap();
+    }
+
+    fn allows(policy: &AccessPolicy, host: &str) -> bool {
+        policy.check_url(&url(&format!("http://{host}/"))).map_err(|e| assert!(e.contains("not in the domain allowlist"), "{e}")).is_ok()
+    }
+
+    #[test]
+    fn allowlist_matches_domains_and_subdomains_only() {
+        let policy = AccessPolicy::new(false, false, vec!["Example.Test.".into(), " *.other.test ".into(), "".into(), "  ".into(), "*.".into()]);
+        for ok in ["example.test", "EXAMPLE.test", "example.test.", "www.example.test", "a.b.example.test", "other.test", "x.other.test"] {
+            assert!(allows(&policy, ok), "{ok}");
+        }
+        for no in ["notexample.test", "example.test.evil.test", "test", "example.tes", "8.8.8.8"] {
+            assert!(!allows(&policy, no), "{no}");
+        }
+        // A list with no usable entry matches nothing, never everything.
+        assert!(!allows(&AccessPolicy::new(false, false, vec!["".into(), " ".into()]), "example.test"));
+        // IP literals are not suffix-matched.
+        let numbers = AccessPolicy::new(false, false, vec!["8.8".into()]);
+        assert!(!allows(&numbers, "8.8.8.8"));
+    }
+
+    #[test]
+    fn narrowing_cannot_widen_and_clears_back_to_the_fixed_list() {
+        let policy = AccessPolicy::new(false, false, vec!["example.test".into()]);
+        policy.narrow(vec!["other.test".into()]);
+        assert!(!allows(&policy, "other.test"));
+        assert!(!allows(&policy, "example.test"));
+        policy.narrow(vec!["a.example.test".into(), "other.test".into()]);
+        assert!(allows(&policy, "a.example.test"));
+        assert!(!allows(&policy, "example.test"));
+        assert!(!allows(&policy, "other.test"));
+        policy.narrow(Vec::new());
+        assert!(allows(&policy, "example.test"));
+        assert!(!allows(&policy, "other.test"));
+        let open = AccessPolicy::new(false, false, Vec::new());
+        open.narrow(vec!["example.test".into()]);
+        assert!(!allows(&open, "other.test"));
+        open.narrow(Vec::new());
+        assert!(allows(&open, "other.test"));
+    }
+
+    #[test]
+    fn datagrams_to_listed_domains_need_a_listed_address() {
+        let addr: SocketAddr = "8.8.8.8:3478".parse().unwrap();
+        assert!(AccessPolicy::new(false, false, Vec::new()).check_datagram(addr));
+        assert!(!AccessPolicy::new(false, false, vec!["example.test".into()]).check_datagram(addr));
+        assert!(AccessPolicy::new(false, false, vec!["8.8.8.8".into()]).check_datagram(addr));
+        assert!(!AccessPolicy::new(false, false, Vec::new()).check_datagram("192.168.1.1:3478".parse().unwrap()));
+        assert!(AccessPolicy::new(true, false, Vec::new()).check_datagram("[::1]:3478".parse().unwrap()));
+    }
+}

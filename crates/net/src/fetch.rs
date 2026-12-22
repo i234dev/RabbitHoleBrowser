@@ -2,6 +2,7 @@
 //! referrer policy, Sec-Fetch-*, CORS for scripts) on top of the HTTP
 //! cache (`cache`) and the connection layer (`client`: HTTP/2 + HTTP/1.1).
 
+use crate::access::AccessPolicy;
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
 use crate::broker::{BrokeredResponse, NetworkBroker};
@@ -947,6 +948,7 @@ pub struct NetContext {
     /// Parsed robots.txt per origin (bot profile).
     pub robots: crate::robots::RobotsCache,
     revalidating: Mutex<HashSet<String>>,
+    access: Option<Arc<AccessPolicy>>,
 }
 
 impl std::fmt::Debug for NetContext {
@@ -958,7 +960,7 @@ impl std::fmt::Debug for NetContext {
 impl NetContext {
     /// A fresh context with the given cache.
     pub fn new(cache: Option<Arc<HttpCache>>) -> NetContext {
-        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), orb_media: Default::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()) }
+        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), orb_media: Default::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()), access: None }
     }
 
     /// The process-wide default context: memory cache (64 MB) backed by
@@ -966,29 +968,51 @@ impl NetContext {
     /// (memory only) or `RH_HTTP_CACHE=0` (no cache).
     pub fn shared() -> Arc<NetContext> {
         static CTX: OnceLock<Arc<NetContext>> = OnceLock::new();
-        CTX.get_or_init(|| {
-            let off = |n: &str| std::env::var(n).map(|v| v == "0" || v.eq_ignore_ascii_case("off")).unwrap_or(false);
-            let cache = if off("RH_HTTP_CACHE") {
-                None
-            } else if off("RH_DISK_CACHE") {
-                Some(Arc::new(HttpCache::memory(64 << 20)))
-            } else {
-                match platform_cache_dir() {
-                    Some(dir) => {
-                        // Cached responses may vary on the User-Agent without
-                        // saying so: key the disk cache to its family (the
-                        // version token is dropped so releases keep it).
-                        let ua = default_user_agent();
-                        let identity = ua.rsplit_once(" RabbitHole/").map_or(ua, |(base, _)| base);
-                        Some(Arc::new(HttpCache::with_disk_identity(64 << 20, &dir, 256 << 20, identity)))
-                    }
-                    None => Some(Arc::new(HttpCache::memory(64 << 20))),
-                }
-            };
-            Arc::new(NetContext::new(cache))
-        })
-        .clone()
+        CTX.get_or_init(|| Arc::new(NetContext::new(default_cache(false)))).clone()
     }
+
+    /// A context limited by `policy`: its own connections, preflight and
+    /// robots caches. Unless the policy allows local addresses, the HTTP
+    /// cache is separate too (in a sibling directory), because the shared
+    /// one may hold responses obtained from private hosts.
+    pub fn restricted(policy: impl Into<Arc<AccessPolicy>>) -> Arc<NetContext> {
+        static PUBLIC: OnceLock<Option<Arc<HttpCache>>> = OnceLock::new();
+        let policy = policy.into();
+        let cache = if policy.allows_local() {
+            NetContext::shared().cache.clone()
+        } else {
+            PUBLIC.get_or_init(|| default_cache(true)).clone()
+        };
+        let mut ctx = NetContext::new(cache);
+        ctx.client = Arc::new(Client::restricted(6, policy.clone()));
+        ctx.access = Some(policy);
+        Arc::new(ctx)
+    }
+
+    /// The restrictions of this context, if any.
+    pub fn access(&self) -> Option<&Arc<AccessPolicy>> {
+        self.access.as_ref()
+    }
+}
+
+fn default_cache(public_only: bool) -> Option<Arc<HttpCache>> {
+    let off = |n: &str| std::env::var(n).map(|v| v == "0" || v.eq_ignore_ascii_case("off")).unwrap_or(false);
+    if off("RH_HTTP_CACHE") {
+        return None;
+    }
+    let dir = if off("RH_DISK_CACHE") { None } else { platform_cache_dir() };
+    let Some(mut dir) = dir else { return Some(Arc::new(HttpCache::memory(64 << 20))) };
+    if public_only {
+        let mut name = dir.file_name().unwrap_or_default().to_os_string();
+        name.push("-public");
+        dir.set_file_name(name);
+    }
+    // Cached responses may vary on the User-Agent without saying so: key the
+    // disk cache to its family (the version token is dropped so releases keep
+    // it).
+    let ua = default_user_agent();
+    let identity = ua.rsplit_once(" RabbitHole/").map_or(ua, |(base, _)| base);
+    Some(Arc::new(HttpCache::with_disk_identity(64 << 20, &dir, 256 << 20, identity)))
 }
 
 #[derive(Debug, Clone)]
