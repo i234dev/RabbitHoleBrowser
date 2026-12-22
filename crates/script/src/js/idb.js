@@ -47,7 +47,7 @@
     if (typeof k === 'string') return 3;
     if (typeof k !== 'object' || k === null || N.isProxy(k)) return null;
     if (k instanceof Date) return Number.isNaN(k.getTime()) ? null : 2;
-    if (k instanceof ArrayBuffer || ArrayBuffer.isView(k)) return 4;
+    if (N.isArrayBuffer(k) || ArrayBuffer.isView(k)) return 4;
     if (Array.isArray(k)) return 5;
     return null;
   }
@@ -57,7 +57,8 @@
     if (t === 2) return new Date(v.getTime());
     if (t === 4) {
       if (N.bufferSourceDetached(v)) throw err('DataError', 'The parameter is not a valid key.');
-      return new Uint8Array(ArrayBuffer.isView(v) ? v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength) : v.slice(0)).buffer;
+      // The key is a copy in a buffer of this realm.
+      return (ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : new Uint8Array(v)).slice().buffer;
     }
     if (t === 5) {
       if (seen.includes(v)) throw err('DataError', 'The parameter is not a valid key.');
@@ -811,7 +812,7 @@
   // getAll()/getAllKeys() take (query, count) or an IDBGetAllOptions
   // dictionary { query, count, direction }.
   function getAllArgs(query, count) {
-    if (query !== null && typeof query === 'object' && !isKind(query, 'IDBKeyRange') && !Array.isArray(query) && !(query instanceof Date) && !(query instanceof ArrayBuffer) && !ArrayBuffer.isView(query)) {
+    if (query !== null && typeof query === 'object' && !isKind(query, 'IDBKeyRange') && !Array.isArray(query) && !(query instanceof Date) && !N.isArrayBuffer(query) && !ArrayBuffer.isView(query)) {
       const direction = query.direction === undefined ? 'next' : String(query.direction);
       if (!['next', 'nextunique', 'prev', 'prevunique'].includes(direction)) throw new TypeError(`Failed to read the 'direction' property from 'IDBGetAllOptions': The provided value '${direction}' is not a valid enum value of type IDBCursorDirection.`);
       return { query: query.query, count: query.count === undefined ? undefined : enforceRange(query.count, 'count'), direction };
