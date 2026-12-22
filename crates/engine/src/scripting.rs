@@ -1187,6 +1187,16 @@ impl HostEnv for EngineEnv<'_> {
                 };
                 se.pseudo_computed_without_box(&page.doc, &opts, &page.styles, node, pseudo)
             }),
+            // An outside marker is a block container, though no rule says
+            // so (CSS Lists 3 §3.1); it is painted beside its list item.
+            Marker => {
+                let mut style = styles.pseudo(node, pseudo)?.clone();
+                let outside = styles.get(node).is_some_and(|s| s.list_style_position == rabbithole_style::ListStylePosition::Outside);
+                if outside && style.display == rabbithole_style::Display::Inline {
+                    Rc::make_mut(&mut style).display = rabbithole_style::Display::InlineBlock;
+                }
+                Some(style)
+            }
             _ => styles.pseudo(node, pseudo).cloned(),
         }
     }

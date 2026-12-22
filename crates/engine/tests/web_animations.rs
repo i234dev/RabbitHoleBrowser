@@ -776,3 +776,21 @@ fn search_text_is_a_highlight_and_highlight_styles_do_not_see_history() {
         </script>"#);
     assert_eq!(logs(&mut p), ["true true true false false false", "rgb(0, 255, 0) rgb(0, 255, 0)", "rgb(0, 255, 0) rgb(0, 255, 0)", "rgb(0, 255, 0)"]);
 }
+
+#[test]
+fn marker_takes_its_user_agent_defaults_and_is_hit_as_its_list_item() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>
+            body { margin: 0 } ol { margin: 0; padding-left: 100px }
+            li { text-transform: lowercase; text-indent: 1px; line-height: 40px; font-size: 20px; list-style-type: "XX" }
+        </style>
+        <ol><li id=t>item</li></ol>
+        <script>
+            const t = document.getElementById('t'), m = getComputedStyle(t, '::marker');
+            console.log(m.textTransform, m.textIndent, m.display);
+            const r = t.getBoundingClientRect();
+            console.log(document.elementFromPoint(r.left - 10, r.top + 20).id);
+        </script>"#);
+    assert_eq!(logs(&mut p), ["none 0px inline-block", "t"]);
+}

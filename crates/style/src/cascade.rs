@@ -1794,7 +1794,9 @@ fn cascade_matched(
             // (Only some properties apply to ::first-line, CSS Pseudo 4 §2.2.)
             .filter(|m| which != PseudoElement::FirstLine || first_line_property(&m.decl.name))
             // (Only some properties apply to ::marker, CSS Pseudo 4 §2.3.)
-            .filter(|m| which != PseudoElement::Marker || slot.is_some() || marker_property(&m.decl.name))
+            .filter(|m| which != PseudoElement::Marker || slot.is_some() || marker_property(&m.decl.name)
+                // (The user-agent sheet may set more: `text-indent`.)
+                || matches!(m.rank, Rank::UaNormal | Rank::UaImportant))
             .copied()
             .collect();
         if decls.is_empty() {
