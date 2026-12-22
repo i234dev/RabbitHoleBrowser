@@ -2209,7 +2209,7 @@ impl Engine {
             if !c.unpainted && !frames_unpainted(child) {
                 continue;
             }
-            let list = self.display_list_to_paint(child);
+            let list = self.display_list_to_paint(child, None);
             let natural = attr_size(&page.doc, c.node);
             let img = self.render_frame(child, &list, c.size).with_natural_size(natural.0.round() as u32, natural.1.round() as u32);
             swaps.push((old.clone(), Arc::new(img)));

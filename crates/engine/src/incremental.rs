@@ -112,6 +112,9 @@ pub struct IncrementalState {
     /// Canvases (element, 2D surface) whose drawing is taken when the
     /// page is presented.
     pub(crate) pending_canvases: Vec<(NodeId, u32)>,
+    /// Canvas elements in `pending_canvases` left there because they were
+    /// out of sight: the page is repainted when one comes into sight.
+    pub(crate) parked_canvases: HashSet<NodeId>,
     /// A canvas drew since the last script task ended.
     pub(crate) canvas_drawn: bool,
     /// Inputs of the last layout, to detect changes made behind our back.

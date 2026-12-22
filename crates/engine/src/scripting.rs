@@ -1381,6 +1381,9 @@ impl HostEnv for EngineEnv<'_> {
     fn video_near_viewport(&mut self, node: NodeId) -> bool {
         self.page.video_near_viewport(node)
     }
+    fn canvas_near_viewport(&mut self, node: NodeId) -> bool {
+        self.page.canvas_near_viewport(node)
+    }
     fn video_button_hit(&mut self, node: NodeId, x: f32, y: f32) -> bool {
         self.page.video_button_visible_at(node, x, y)
     }
@@ -3468,8 +3471,9 @@ impl Engine {
         if !page.frames.children.is_empty() && self.sync_dirty_frames(page) {
             out.relayout = true;
         }
-        // A canvas drew something to show.
-        if std::mem::take(&mut page.incr.canvas_drawn) {
+        // A canvas drew something to show, or one drawn out of sight can now
+        // be seen.
+        if page.parked_canvas_shown() | std::mem::take(&mut page.incr.canvas_drawn) {
             out.relayout = true;
         }
         if self.sync_selection(page) {

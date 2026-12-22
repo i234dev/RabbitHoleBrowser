@@ -1810,6 +1810,29 @@ impl LayoutTree {
             && bounds.bottom() >= viewport.y - margin && bounds.y <= viewport.bottom() + margin
     }
 
+    /// How far the layout rectangles tell where the box of `node` is painted:
+    /// `None` when it has no box; `Some(true)` when the box or an ancestor may
+    /// be painted elsewhere (sticky offsets are applied at paint time,
+    /// animations can move it without a new layout, 3D and writing-mode
+    /// transforms and filters are not followed by [`Self::near_scrollports`]).
+    pub fn moved_at_paint(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<bool> {
+        let path = guided_path(&self.root, doc, node)?;
+        let moves = |b: &LayoutBox| {
+            b.style.position == rabbithole_style::Position::Sticky
+                || !b.style.animations.is_empty()
+                || !b.style.filters.is_empty()
+                || b.wm_transform.is_some()
+                || b.style.has_transform() && b.transform_matrix().is_none()
+        };
+        let mut b = &self.root;
+        let mut moved = moves(b);
+        for i in path {
+            b = &b.children[i];
+            moved |= moves(b);
+        }
+        Some(moved)
+    }
+
     /// A generated box and its physical border rectangle in document coordinates.
     pub fn box_in_document(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<(&LayoutBox, Rect)> {
         let (b,coordinates) = self.box_and_coordinates(doc,node)?;

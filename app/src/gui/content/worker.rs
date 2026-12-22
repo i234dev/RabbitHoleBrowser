@@ -1647,7 +1647,7 @@ impl Worker {
         let Some(page) = self.page.as_mut() else { return };
         // Everything is printed: no painted-area shortcut.
         page.incr.present_area = None;
-        self.engine.present(page);
+        self.engine.present_everything(page);
         let t = Instant::now();
         let pages = crate::gui::pdf::paginate(&page.display_list, &page.fonts, page.viewport.width, page.content_height(), page.background, 2.0);
         let title = if page.title.trim().is_empty() { page.url.to_string() } else { page.title.trim().to_string() };
