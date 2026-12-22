@@ -4653,13 +4653,20 @@ fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property
     read_style_value(realm, reference, property, ValueStage::Resolved)
 }
 
-fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &str, stage: ValueStage) -> JsResult<Value> {
+/// Hand the engine the stylesheet edits a script made in this task, before
+/// reading anything that depends on them.
+pub(crate) fn flush_pending_sheets(realm: &mut Realm) -> JsResult<()> {
     let flush = {
         let host = state();
         let host = host.borrow();
         if host.render.sheets_pending { host.factories.get("flushSheets").cloned() } else { None }
     };
     if let Some(flush) = flush { realm.call(flush, Value::Undefined, &[])?; }
+    Ok(())
+}
+
+fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &str, stage: ValueStage) -> JsResult<Value> {
+    flush_pending_sheets(realm)?;
     let ComputedReference { node, pseudo } = reference;
     if property == "overlay" && pseudo.is_some() {
         return Ok(Value::str("none"));

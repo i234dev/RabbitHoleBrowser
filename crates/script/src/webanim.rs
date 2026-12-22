@@ -586,6 +586,7 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
 
 /// `cssAnimations()`: the main document's CSS animations and transitions.
 fn css_animations(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    crate::cssom::flush_pending_sheets(realm)?;
     let infos = with_env(|env| env.css_animations());
     let list: Vec<Value> = infos.into_iter().map(|i| info_object(realm, i)).collect();
     Ok(array(realm, list))

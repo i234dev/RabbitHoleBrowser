@@ -739,3 +739,19 @@ fn a_css_animation_dropped_by_style_is_ordered_by_when_it_is_played_again() {
         </script>"#);
     assert_eq!(logs(&mut p), ["0", "b a"]);
 }
+
+#[test]
+fn get_animations_sees_a_rule_inserted_through_the_cssom() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>@keyframes a {} div::after { content: '' }</style>
+        <script>
+            const s = document.createElement('style');
+            document.head.appendChild(s);
+            s.sheet.insertRule('#t::after { animation: a 100s }', 0);
+            const t = document.body.appendChild(document.createElement('div'));
+            t.id = 't';
+            console.log(document.getAnimations().map((x) => x.effect.pseudoElement).join());
+        </script>"#);
+    assert_eq!(logs(&mut p), ["::after"]);
+}
