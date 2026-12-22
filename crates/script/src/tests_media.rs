@@ -718,7 +718,7 @@ fn page_media_and_webrtc_obey_the_network_policy() {
     env.net = Some(rabbithole_net::Fetcher::default().with_context(rabbithole_net::NetContext::restricted(policy)));
     run(&mut env, &mut host, &format!(
         r#"window.a = new Audio(); a.src = 'http://{}/a.wav'; a.load();
-        window.open = false;
+        window.open = false; window.added = false;
         const pc = new RTCPeerConnection(), other = new RTCPeerConnection();
         pc.onicecandidate = e => e.candidate && other.addIceCandidate(e.candidate);
         other.onicecandidate = e => e.candidate && pc.addIceCandidate(e.candidate);
@@ -729,15 +729,16 @@ fn page_media_and_webrtc_obey_the_network_policy() {
           const answer = await other.createAnswer();
           await other.setLocalDescription(answer);
           await pc.setRemoteDescription(answer);
-          await pc.addIceCandidate({{candidate: 'candidate:1 1 udp 2122260223 127.0.0.1 {} typ host', sdpMid: '0'}});
+          await pc.addIceCandidate({{candidate: 'candidate:1 1 udp 2122260223 127.0.0.1 {} typ host', sdpMLineIndex: 0}});
+          added = true;
         }});
         "#,
         server.local_addr().unwrap(),
         service.local_addr().unwrap().port(),
     ));
     // Peers of the page still connect to each other.
-    let out = pump(&mut env, &mut host, 20.0, "open && a.error", "[open, !!a.error].join()");
-    assert_eq!(out.trim_matches('\''), "true,true");
+    let out = pump(&mut env, &mut host, 20.0, "open && added && a.error", "[open, added, !!a.error].join()");
+    assert_eq!(out.trim_matches('\''), "true,true,true");
     pump(&mut env, &mut host, 1.0, "false", "0");
     assert_eq!(server.accept().map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     assert!(service.recv_from(&mut [0; 2048]).is_err(), "a datagram reached a local service");

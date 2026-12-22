@@ -69,17 +69,21 @@ fn near(source: IpAddr, destination: IpAddr) -> bool {
         || matches!((source, destination), (IpAddr::V6(a), IpAddr::V6(b)) if public_v6(a) && public_v6(b) && a.segments()[..4] == b.segments()[..4])
 }
 
-/// [`near`] for the source address the system would use to reach `addr`.
-/// Connecting a UDP socket only selects the route: nothing is sent. Without
-/// a route there is nothing to refuse, a connection fails by itself.
-fn on_own_link(addr: SocketAddr) -> bool {
+/// The source address the system would use to reach `addr`. Connecting a UDP
+/// socket only selects the route: nothing is sent.
+fn route_source(addr: SocketAddr) -> Option<IpAddr> {
     let ip = addr.ip().to_canonical();
     let any: IpAddr = if ip.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
-    let source = UdpSocket::bind((any, 0)).and_then(|socket| {
-        socket.connect((ip, addr.port().max(1)))?;
-        socket.local_addr()
-    });
-    source.is_ok_and(|source| near(source.ip(), ip))
+    let socket = UdpSocket::bind((any, 0)).ok()?;
+    socket.connect((ip, addr.port().max(1))).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// A public address that is not on this machine or its link, as told by
+/// `source` (see [`route_source`]). Without a route there is nothing more to
+/// refuse: a connection fails by itself.
+fn public_elsewhere(addr: SocketAddr, source: impl FnOnce(SocketAddr) -> Option<IpAddr>) -> bool {
+    is_public_ip(addr.ip()) && !source(addr).is_some_and(|from| near(from, addr.ip()))
 }
 
 /// Lower case, one trailing dot ignored.
@@ -145,7 +149,7 @@ impl AccessPolicy {
     pub fn check_addr(&self, addr: SocketAddr) -> bool {
         self.allow_local
             || self.test_public.iter().any(|a| a.ip() == addr.ip() && a.port() == addr.port())
-            || is_public_ip(addr.ip()) && !on_own_link(addr)
+            || public_elsewhere(addr, route_source)
     }
 
     /// Whether a datagram may go to `addr`: there is no host name, so with a
@@ -247,6 +251,17 @@ mod tests {
         ] {
             assert_eq!(near(source.parse().unwrap(), destination.parse().unwrap()), expected, "{source} -> {destination}");
         }
+    }
+
+    #[test]
+    fn public_addresses_routed_from_nearby_are_refused() {
+        let allows = |to: &str, from: Option<&str>| public_elsewhere(to.parse().unwrap(), |_| from.map(|a| a.parse().unwrap()));
+        assert!(!allows("8.8.8.8:80", Some("8.8.8.8")));
+        assert!(!allows("[2606:4700:1:2::9]:80", Some("2606:4700:1:2::3")));
+        assert!(allows("8.8.8.8:80", Some("192.168.1.2")));
+        assert!(allows("[2606:4700:1:3::9]:80", Some("2606:4700:1:2::3")));
+        assert!(allows("8.8.8.8:80", None));
+        assert!(!allows("10.0.0.1:80", None));
     }
 
     #[test]
