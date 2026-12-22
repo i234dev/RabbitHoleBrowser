@@ -765,6 +765,21 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             </script>"#.into(),
         "/audit-first" => "ok".into(),
         p if p.starts_with("/anc?") => ANC_PAGE.into(),
+        // A loader that waits for stylesheet load events: a capture listener
+        // on the document (installed first) and listeners added by a
+        // deferred script.
+        "/sheet-wait" => r#"<!doctype html><head><script>
+            window.sheetLoads = [];
+            document.addEventListener('load', function(e) { if (e.target.id) window.sheetLoads.push('capture:' + e.target.id); }, true);
+            </script><link id="sheet" rel="stylesheet" href="/sheet-wait.css"><script defer src="/sheet-wait.js"></script></head><body>x</body>"#.into(),
+        "/sheet-wait.css" => {
+            content_type = "Content-Type: text/css\r\n";
+            "body { color: black }".into()
+        }
+        "/sheet-wait.js" => {
+            content_type = "Content-Type: text/javascript\r\n";
+            "window.sheetLoads.push('deferred'); window.sheetState = document.getElementById('sheet').sheet ? 'sheet' : 'none';".into()
+        }
         "/load-owner" => r#"<!doctype html><body>
             <iframe id="peer" src="$B/load-middle"></iframe>
             <script>
@@ -1018,6 +1033,19 @@ fn loopback(run: impl FnOnce(u16) -> String) -> (String, u16, Vec<Request>) {
         run(port)
     });
     (report, port, requests.into_inner().unwrap())
+}
+
+/// A page built before its scripts arrive must not fire the `load` of its
+/// stylesheet links before the page's scripts can listen: a loader that waits
+/// for those events (a capture listener on the document) never started.
+#[test]
+fn stylesheet_link_load_waits_for_the_page_scripts() {
+    let script = r#"open $A/sheet-wait
+wait-load 20
+wait-eval window.sheetState sheet
+wait-eval window.sheetLoads.indexOf('capture:sheet') >= 0 true
+expect-eval window.sheetLoads.indexOf('deferred') >= 0 true"#;
+    loopback_session(script, 12, |_| {});
 }
 
 #[test]

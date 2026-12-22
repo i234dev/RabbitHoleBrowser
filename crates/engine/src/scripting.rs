@@ -3055,6 +3055,15 @@ impl Engine {
 
     /// Fire the queued `<link>` `load` / `error` events.
     fn fire_link_events(&self, page: &mut Page) -> ScriptOutcome {
+        // The page was built before its scripts arrived (progressive
+        // loading): the load-time scripts, which install the listeners a
+        // parser-inserted `<link>` fires its `load` at, have not started
+        // yet. Keep the events queued until they have, or a loader waiting
+        // for stylesheet load events (a capture listener on the document,
+        // or listeners added by a deferred script) never starts.
+        if self.scripting && !page.scripts.is_empty() && !page.script.scripts_ran {
+            return ScriptOutcome::default();
+        }
         // Content Security Policy violations of styles first: the report
         // task was queued before the error.
         if !page.csp_style_violations.is_empty() && page.script.host.is_some() {
