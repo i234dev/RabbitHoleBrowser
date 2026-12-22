@@ -72,6 +72,10 @@ props! {
     38 "page", false, "auto";
     39 "baseline-source", false, "auto";
     40 "baseline-shift", false, "0px";
+    // The percentage (or calc) a `vertical-align` shift was given as.
+    41 "-rh-vertical-align-shift", false, "";
+    42 "ruby-merge", true, "separate";
+    43 "ruby-overhang", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -242,6 +246,69 @@ pub fn initial_letter(style: &ComputedStyle) -> Option<(f32, u32)> {
     Some((size, sink))
 }
 
+/// The parts of a `vertical-align` value (CSS Inline 3 §4.3): `[ first |
+/// last ] || <'alignment-baseline'> || <'baseline-shift'>`. Initial parts
+/// (`baseline`, a zero shift) are `None`.
+pub struct VerticalAlignParts<'a> {
+    pub source: Option<&'static str>,
+    pub alignment: Option<String>,
+    pub shift: Option<&'a [Token]>,
+}
+
+pub fn vertical_align_parts<'a>(comps: &[&'a [Token]]) -> Option<VerticalAlignParts<'a>> {
+    let mut v = VerticalAlignParts { source: None, alignment: None, shift: None };
+    let (mut has_alignment, mut has_shift) = (false, false);
+    if comps.is_empty() || comps.len() > 3 {
+        return None;
+    }
+    for &c in comps {
+        let ident = values::ident(c);
+        match ident.as_deref() {
+            Some(k @ ("first" | "last")) if v.source.is_none() => v.source = Some(if k == "first" { "first" } else { "last" }),
+            Some("baseline" | "text-bottom" | "alphabetic" | "ideographic" | "middle" | "central" | "mathematical" | "hanging" | "text-top") if !has_alignment => {
+                has_alignment = true;
+                v.alignment = ident.filter(|k| k != "baseline");
+            }
+            Some("sub" | "super" | "top" | "center" | "bottom") if !has_shift => {
+                has_shift = true;
+                v.shift = Some(c);
+            }
+            None if !has_shift && (matches!(c, [Token::Function(_), ..]) || values::parse_length(c).is_some_and(|l| !l.is_auto())) => {
+                // A length or percentage (a math function included).
+                let zero = match c {
+                    [Token::Number(n, _)] if *n == 0.0 => true,
+                    [Token::Dimension(v, _)] => *v == 0.0 && values::parse_length(c).is_some(),
+                    _ => false,
+                };
+                has_shift = true;
+                v.shift = (!zero).then_some(c);
+            }
+            _ => return None,
+        }
+    }
+    Some(v)
+}
+
+/// The declared values `vertical-align` sets besides the alignment layout
+/// reads: the `baseline-source`, `alignment-baseline` and `baseline-shift`
+/// longhands (those not given are reset), and the text of a relative shift.
+pub fn set_vertical_align_longhands(style: &mut ComputedStyle, source: Option<&str>, alignment: Option<&str>, shift: Option<String>, relative: Option<String>) {
+    if style.rare.is_none() && source.is_none() && alignment.is_none() && shift.is_none() && relative.is_none() {
+        return;
+    }
+    store(style, 39, source.map(Rc::from));
+    store(style, 0, alignment.map(Rc::from));
+    store(style, 40, shift.map(Rc::from));
+    store(style, 41, relative.map(Rc::from));
+}
+
+/// `inherit` and `initial` of `vertical-align`.
+pub fn copy_vertical_align_longhands(from: &ComputedStyle, to: &mut ComputedStyle) {
+    for name in ["baseline-source", "alignment-baseline", "baseline-shift", "-rh-vertical-align-shift"] {
+        copy(name, from, to);
+    }
+}
+
 /// Set the `baseline-shift` of a style (animations).
 pub fn set_baseline_shift(style: &mut ComputedStyle, v: BaselineShift) {
     store(style, 40, Some(Rc::from(v.text())));
@@ -360,6 +427,9 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "mask-type" => single(comps, &["luminance", "alpha"])?,
         "print-color-adjust" => single(comps, &["economy", "exact"])?,
         "ruby-align" => single(comps, &["start", "center", "space-between", "space-around"])?,
+        "ruby-merge" => single(comps, &["separate", "merge", "auto"])?,
+        // (`none` is the older name of `spaces`.)
+        "ruby-overhang" => single(comps, &["auto", "spaces", "none"]).map(|k| if k == "none" { "spaces".into() } else { k })?,
         "scroll-snap-align" => match comps {
             [a] => one_of(a, &["none", "start", "end", "center"])?,
             [a, b] => {

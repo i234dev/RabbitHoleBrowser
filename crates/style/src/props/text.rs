@@ -817,11 +817,15 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                 _ => return true,
             }
         }
-        "ruby-position" => match values::ident(c0).as_deref() {
-            Some("over") | Some("alternate") | Some("inter-character") => style.ruby_under = false,
-            Some("under") => style.ruby_under = true,
-            _ => return true,
-        },
+        "ruby-position" => {
+            // (`alternate` may come with either side, in either order.)
+            let has = |k: &str| comps.iter().any(|c| values::is_ident(c, k));
+            if has("under") {
+                style.ruby_under = true;
+            } else if has("over") || has("alternate") || has("inter-character") {
+                style.ruby_under = false;
+            }
+        }
         "white-space-collapse" => {
             if let Some(kw) = values::ident(c0) {
                 let collapse = match kw.as_str() {

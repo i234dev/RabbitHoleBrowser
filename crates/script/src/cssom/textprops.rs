@@ -12,6 +12,7 @@ pub(super) fn handles(name: &str) -> bool {
             | "hyphenate-character" | "text-indent" | "tab-size" | "letter-spacing" | "word-spacing" | "text-align"
             | "text-autospace" | "text-spacing-trim" | "hanging-punctuation" | "text-group-align"
             | "text-box" | "text-box-edge" | "text-box-trim" | "baseline-source" | "initial-letter" | "baseline-shift" | "alignment-baseline" | "dominant-baseline"
+            | "vertical-align" | "ruby-align" | "ruby-merge" | "ruby-overhang" | "ruby-position"
     )
 }
 
@@ -113,6 +114,26 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
         "initial-letter" => rabbithole_style::props::keyword_props::specified_checked(name, &parts)?.map(|_| match parts.as_slice() {
             [a, b] if values::ident(a).is_some() => format!("{} {}", tokens_to_css(b), tokens_to_css(a)),
             _ => tokens_to_css(tokens),
+        }),
+        // `[ alternate || [ over | under ] ] | inter-character`.
+        "ruby-position" => {
+            let words: Option<Vec<String>> = parts.iter().map(|c| values::ident(c)).collect();
+            match words.unwrap_or_default().iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                [k @ ("over" | "under" | "alternate" | "inter-character")] => Some((*k).to_string()),
+                ["alternate", side @ ("over" | "under")] | [side @ ("over" | "under"), "alternate"] => Some(format!("alternate {side}")),
+                _ => None,
+            }
+        }
+        "vertical-align" => rabbithole_style::props::keyword_props::vertical_align_parts(&parts).map(|v| {
+            let shift = v.shift.map(|c| match c {
+                [Token::Function(_), ..] => match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) {
+                    Some(Some(v)) => v,
+                    _ => tokens_to_css(c),
+                },
+                _ => keyword(&[c], &["sub", "super", "top", "center", "bottom"]).or_else(|| length(c, true, true)).unwrap_or_else(|| tokens_to_css(c)),
+            });
+            let words: Vec<String> = v.source.map(String::from).into_iter().chain(v.alignment).chain(shift).collect();
+            if words.is_empty() { "baseline".into() } else { words.join(" ") }
         }),
         // `<length-percentage> | sub | super | top | center | bottom`.
         "baseline-shift" => match parts.as_slice() {

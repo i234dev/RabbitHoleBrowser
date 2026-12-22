@@ -4296,18 +4296,30 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             if s.text_transform_extra & 2 != 0 { parts.push("full-size-kana"); }
             if parts.is_empty() { "none".to_string() } else { parts.join(" ") }
         }
-        "vertical-align" => match s.vertical_align {
-            rabbithole_style::VerticalAlign::Baseline => "baseline".into(),
-            rabbithole_style::VerticalAlign::Middle => "middle".into(),
-            rabbithole_style::VerticalAlign::Top => "top".into(),
-            rabbithole_style::VerticalAlign::Bottom => "bottom".into(),
-            rabbithole_style::VerticalAlign::TextTop => "text-top".into(),
-            rabbithole_style::VerticalAlign::TextBottom => "text-bottom".into(),
-            rabbithole_style::VerticalAlign::Sub => "sub".into(),
-            rabbithole_style::VerticalAlign::Super => "super".into(),
-            rabbithole_style::VerticalAlign::Center => "baseline".into(),
-            rabbithole_style::VerticalAlign::Length(v) => px(v),
-        },
+        "ruby-position" => if s.ruby_under { "under".into() } else { "over".into() },
+        "vertical-align" => {
+            use rabbithole_style::{props::keyword_props::declared, VerticalAlign as V};
+            let align = declared(s, "alignment-baseline").map(String::from).or_else(|| match s.vertical_align {
+                V::Middle => Some("middle".into()),
+                V::TextTop => Some("text-top".into()),
+                V::TextBottom => Some("text-bottom".into()),
+                _ => None,
+            });
+            let shift = declared(s, "baseline-shift").map(String::from).or_else(|| match s.vertical_align {
+                V::Top => Some("top".into()),
+                V::Bottom => Some("bottom".into()),
+                V::Sub => Some("sub".into()),
+                V::Super => Some("super".into()),
+                V::Length(v) => match declared(s, "-rh-vertical-align-shift") {
+                    Some(text) => Some(text.into()),
+                    None if v != 0.0 => Some(px(v)),
+                    None => None,
+                },
+                _ => None,
+            });
+            let words: Vec<String> = declared(s, "baseline-source").map(String::from).into_iter().chain(align).chain(shift).collect();
+            if words.is_empty() { "baseline".into() } else { words.join(" ") }
+        }
         "filter" => effects::filters(&s.filters),
         "backdrop-filter" => effects::filters(&s.backdrop_filters),
         "box-shadow" => effects::shadows(&s.box_shadow, true),
@@ -5155,6 +5167,8 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "rotate",
     "row-gap",
     "ruby-align",
+    "ruby-merge",
+    "ruby-overhang",
     "ruby-position",
     "rx",
     "ry",

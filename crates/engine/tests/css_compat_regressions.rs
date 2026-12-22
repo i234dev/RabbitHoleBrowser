@@ -3342,6 +3342,20 @@ fn initial_letter_takes_the_indent_and_floats_after_it_clear_it() {
 }
 
 #[test]
+fn vertical_align_is_a_shorthand_of_the_baseline_longhands() {
+    let (e, mut page) = load("<!doctype html><style>#t { font-size: 20px; line-height: 40px; baseline-source: first; }</style><div id=t></div>");
+    let js = "const t = document.getElementById('t'), out = []; \
+        for (const v of ['0', 'baseline super', 'super middle first', 'text-top first 10%', 'first last', 'super 10px', 'none', '5s']) { t.style.verticalAlign = ''; t.style.verticalAlign = v; out.push(t.style.verticalAlign); } \
+        for (const v of ['baseline', '20%', 'calc(20% + 10px)', 'calc(5px - 0.5em)', 'text-top last 2px']) { t.style.verticalAlign = v; const c = getComputedStyle(t); out.push(c.verticalAlign + '/' + c.baselineSource); } \
+        out.join('|')";
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "baseline|super|first middle super|first text-top 10%||||\
+         |baseline/auto|20%/auto|calc(20% + 10px)/auto|-5px/auto|last text-top 2px/last"
+    );
+}
+
+#[test]
 fn text_box_trim_applies_to_vertical_lines() {
     let mut out = String::new();
     for (mode, side) in [("vertical-rl", "width"), ("vertical-lr", "width"), ("horizontal-tb", "height")] {
@@ -3379,6 +3393,15 @@ fn a_ruby_pair_keeps_the_line_breaking_classes_of_its_base() {
     );
     let js = "['a', 'b'].map(id => Math.round(document.getElementById(id).offsetHeight / 40)).join(' ')";
     assert_eq!(eval(&e, &mut page, js), "3 3");
+}
+
+#[test]
+fn ruby_properties_parse_and_compute() {
+    let (e, mut page) = load("<!doctype html><div style='ruby-position: under'><span id=t></span></div>");
+    let js = "const t = document.getElementById('t'), out = [getComputedStyle(t).rubyPosition, getComputedStyle(t).rubyOverhang, getComputedStyle(t).rubyMerge]; \
+        for (const [p, v] of [['rubyOverhang', 'none'], ['rubyOverhang', 'auto spaces'], ['rubyMerge', 'collapse'], ['rubyAlign', 'left'], ['rubyPosition', 'over under'], ['rubyPosition', 'inter-character']]) { t.style[p] = ''; t.style[p] = v; out.push(t.style[p]); } \
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "under|auto|separate|spaces|||||inter-character");
 }
 
 #[test]

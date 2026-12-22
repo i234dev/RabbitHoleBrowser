@@ -4178,7 +4178,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "white-space-collapse" => to.set_white_space_parts(Some(from.ws_collapse), None),
         "text-wrap-mode" => to.set_white_space_parts(None, Some(from.ws_nowrap)),
-        "vertical-align" => to.vertical_align = from.vertical_align,
+        "vertical-align" => {
+            to.vertical_align = from.vertical_align;
+            props::keyword_props::copy_vertical_align_longhands(from, to);
+        }
         "list-style" => {
             to.set_list_style_type(from.list_style_type, from.list_style_name().cloned());
             to.list_style_position = from.list_style_position;
@@ -4848,6 +4851,60 @@ pub(crate) fn nonnegative_box_length(c: &[Token], ctx: &LengthContext, allow_anc
 }
 
 /// Resolve a length that may not be `auto` or negative-sensitive.
+/// `vertical-align` is a shorthand (CSS Inline 3 §4.3). Layout reads the
+/// alignment as one value: a box alignment (`middle`, `text-top`,
+/// `text-bottom`), else the shift. A shift that comes with an alignment is
+/// kept as `baseline-shift`.
+fn apply_vertical_align(comps: &[&[Token]], style: &mut ComputedStyle, ctx: &LengthContext) {
+    use props::keyword_props::{set_vertical_align_longhands, vertical_align_parts};
+    let Some(parts) = vertical_align_parts(comps) else { return };
+    let boxed = match parts.alignment.as_deref() {
+        Some("middle") => Some(VerticalAlign::Middle),
+        Some("text-top") => Some(VerticalAlign::TextTop),
+        Some("text-bottom") => Some(VerticalAlign::TextBottom),
+        _ => None,
+    };
+    let mut align = VerticalAlign::Baseline;
+    // The shift as `baseline-shift` stores it, and its text when it is
+    // relative to the line height.
+    let (mut stored, mut relative) = (None, None);
+    if let Some(c) = parts.shift {
+        if let Some(kw) = values::ident(c) {
+            align = match kw.as_str() {
+                "sub" => VerticalAlign::Sub,
+                "super" => VerticalAlign::Super,
+                "top" => VerticalAlign::Top,
+                "bottom" => VerticalAlign::Bottom,
+                _ => VerticalAlign::Baseline,
+            };
+            if parts.alignment.is_some() || kw == "center" {
+                stored = Some(kw);
+            }
+        } else {
+            let Some(l) = resolve_len_no_auto(c, ctx) else { return };
+            let (px, percent) = match l {
+                Length::Px(v) => (v, 0.0),
+                Length::Percent(p) => (0.0, p),
+                Length::Calc(v, p) => (v, p),
+                _ => return,
+            };
+            align = VerticalAlign::Length(px + style.line_height_px() * percent / 100.0);
+            if percent != 0.0 {
+                relative = Some(match l {
+                    Length::Percent(p) => format!("{p}%"),
+                    _ if px < 0.0 => format!("calc({percent}% - {}px)", -px),
+                    _ => format!("calc({percent}% + {px}px)"),
+                });
+            }
+            if parts.alignment.is_some() {
+                stored = Some(if percent != 0.0 { format!("{percent}%") } else { format!("{px}px") });
+            }
+        }
+    }
+    style.vertical_align = boxed.unwrap_or(align);
+    set_vertical_align_longhands(style, parts.source, parts.alignment.as_deref(), stored, relative);
+}
+
 fn resolve_len_no_auto(c: &[Token], ctx: &LengthContext) -> Option<Length> {
     let l = values::parse_length(c)?;
     if l.is_auto() {
@@ -5468,7 +5525,7 @@ const SINGLE_VALUE: &[&str] = &[
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "border-top-color",
     "border-right-color", "border-bottom-color", "border-left-color", "box-sizing", "top", "right", "bottom", "left",
     "color", "background-color", "opacity", "font-weight", "line-height", "letter-spacing", "word-spacing",
-    "text-align", "vertical-align", "list-style-type",
+    "text-align", "list-style-type",
     "list-style-position", "overflow-x", "overflow-y", "visibility", "z-index", "font-size",
     "border-collapse", "table-layout", "caption-side", "empty-cells",
 ];
@@ -6520,28 +6577,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 style.set_white_space_parts(None, Some(nowrap));
             }
         }
-        "vertical-align" => {
-            if let Some(kw) = values::ident(c0) {
-                style.vertical_align = match kw.as_str() {
-                    "baseline" => VerticalAlign::Baseline,
-                    "middle" => VerticalAlign::Middle,
-                    "top" => VerticalAlign::Top,
-                    "bottom" => VerticalAlign::Bottom,
-                    "text-top" => VerticalAlign::TextTop,
-                    "text-bottom" => VerticalAlign::TextBottom,
-                    "sub" => VerticalAlign::Sub,
-                    "super" => VerticalAlign::Super,
-                    _ => return,
-                };
-            } else if let Some(l) = resolve_len_no_auto(c0, ctx) {
-                style.vertical_align = match l {
-                    Length::Px(v) => VerticalAlign::Length(v),
-                    Length::Percent(p) => VerticalAlign::Length(style.line_height_px() * p / 100.0),
-                    Length::Calc(v, p) => VerticalAlign::Length(v + style.line_height_px() * p / 100.0),
-                    _ => return,
-                };
-            }
-        }
+        "vertical-align" => apply_vertical_align(&comps, style, ctx),
         "list-style" => {
             if let Some(list) = props::content::parse_list_style(&comps, style.color, ctx) {
                 style.set_list_style_type(list.marker.0, list.marker.1);
@@ -6889,6 +6925,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
         // typed arithmetic included, are left to the generic path).
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return Some(matches!(values::components(value).as_slice(), [c] if line_height_of(c, 16.0, &ctx).is_some()));
+    }
+    if name == "vertical-align" {
+        return Some(props::keyword_props::vertical_align_parts(&values::components(value)).is_some());
     }
     if props::keyword_props::handles(name) {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
