@@ -4,7 +4,7 @@
 //! everything, as before.
 
 use crate::url::Url;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::RwLock;
 
 /// Shown when local files are refused.
@@ -59,6 +59,27 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => public_v4(v4),
         IpAddr::V6(v6) => public_v6(v6),
     }
+}
+
+/// Whether a packet from `source` to `destination` stays on this machine or
+/// its IPv6 link: the same address, or two global ones in one /64.
+fn near(source: IpAddr, destination: IpAddr) -> bool {
+    let (source, destination) = (source.to_canonical(), destination.to_canonical());
+    source == destination
+        || matches!((source, destination), (IpAddr::V6(a), IpAddr::V6(b)) if public_v6(a) && public_v6(b) && a.segments()[..4] == b.segments()[..4])
+}
+
+/// [`near`] for the source address the system would use to reach `addr`.
+/// Connecting a UDP socket only selects the route: nothing is sent. Without
+/// a route there is nothing to refuse, a connection fails by itself.
+fn on_own_link(addr: SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    let any: IpAddr = if ip.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    let source = UdpSocket::bind((any, 0)).and_then(|socket| {
+        socket.connect((ip, addr.port().max(1)))?;
+        socket.local_addr()
+    });
+    source.is_ok_and(|source| near(source.ip(), ip))
 }
 
 /// Lower case, one trailing dot ignored.
@@ -117,9 +138,14 @@ impl AccessPolicy {
         (self.domains.is_empty() || listed(&self.domains, host)) && (narrowed.is_empty() || listed(&narrowed, host))
     }
 
-    /// Whether a connection to this resolved address may be opened.
+    /// Whether a connection to this resolved address may be opened. A public
+    /// address of this machine, or a neighbour's on its IPv6 /64, counts as
+    /// local: a server learns it from our connection and could redirect there,
+    /// past any external firewall.
     pub fn check_addr(&self, addr: SocketAddr) -> bool {
-        self.allow_local || is_public_ip(addr.ip()) || self.test_public.iter().any(|a| a.ip() == addr.ip() && a.port() == addr.port())
+        self.allow_local
+            || self.test_public.iter().any(|a| a.ip() == addr.ip() && a.port() == addr.port())
+            || is_public_ip(addr.ip()) && !on_own_link(addr)
     }
 
     /// Whether a datagram may go to `addr`: there is no host name, so with a
@@ -202,6 +228,24 @@ mod tests {
             "2002:808:808::1", "2000::1", "2001:200::1", "2001:db7::1", "2001:db9::1", "2606:4700::1111", "3ffe::1", "3fff:1000::1",
         ] {
             assert!(is_public_ip(ip.parse().unwrap()), "{ip} must be public");
+        }
+    }
+
+    #[test]
+    fn this_machine_and_its_ipv6_link_are_near() {
+        for (source, destination, expected) in [
+            ("8.8.8.8", "8.8.8.8", true),
+            ("8.8.8.8", "8.8.8.9", false),
+            ("::ffff:8.8.8.8", "8.8.8.8", true),
+            ("8.8.8.8", "::ffff:8.8.8.8", true),
+            ("2606:4700:1:2::3", "2606:4700:1:2::3", true),
+            ("2606:4700:1:2::3", "2606:4700:1:2:ffff:ffff:ffff:ffff", true),
+            ("2606:4700:1:2::3", "2606:4700:1:3::3", false),
+            ("fe80::1", "fe80::2", false),
+            ("fd00::1", "fd00::2", false),
+            ("10.0.0.2", "8.8.8.8", false),
+        ] {
+            assert_eq!(near(source.parse().unwrap(), destination.parse().unwrap()), expected, "{source} -> {destination}");
         }
     }
 
