@@ -278,10 +278,11 @@ fn discard(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = number(realm, args, 0)? as u32;
     let result = canvas2d::store(|store| {
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
-        let (w, h) = record.ctx.dimensions();
         // Discard the GL drawing buffer after presentation. The Surface is
-        // deliberately retained: it is the image already handed to the page.
-        record.ctx.resize(w, h).map_err(|e| e.code())?;
+        // deliberately retained: it is the image already handed to the page
+        // (the store was brought up to date on entry). The buffers are cleared in
+        // place rather than reallocated.
+        record.ctx.reset_drawing_buffer();
         Ok(Reply::Void)
     });
     Ok(response(realm, result))

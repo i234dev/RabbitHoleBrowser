@@ -364,6 +364,19 @@ impl Context {
         self.height = height;
         Ok(())
     }
+    /// Gives the default framebuffer the contents `resize` to the same size would: cleared
+    /// color (opaque alpha without an alpha channel), depth 1 and stencil 0. The buffers are
+    /// reused, so presenting a frame does not reallocate them.
+    pub fn reset_drawing_buffer(&mut self) {
+        self.rgba.fill(0);
+        if !self.alpha_channel {
+            for pixel in self.rgba.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
+        self.depth.fill(1.);
+        self.stencil.fill(0);
+    }
     pub fn viewport(&mut self, x: i32, y: i32, w: u32, h: u32) -> Result<()> {
         if w > i32::MAX as u32 || h > i32::MAX as u32 {
             return Err(Error::InvalidValue);

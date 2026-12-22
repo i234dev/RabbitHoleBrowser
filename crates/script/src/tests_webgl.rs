@@ -1382,3 +1382,23 @@ fn webgl_surface_is_copied_once_per_read_not_once_per_draw() {
     let reads = crate::webgl::SYNCS.with(|n| n.get());
     assert_eq!(reads, 1, "reads after the present copied the surface again ({reads} copies)");
 }
+
+#[test]
+fn webgl_discard_clears_the_buffer_but_keeps_the_presented_surface() {
+    let (mut env, mut host) = setup("<canvas id=a width=2 height=2></canvas><canvas id=b width=2 height=2></canvas>");
+    let out = run(&mut env, &mut host, r#"
+      const gl = document.getElementById('a').getContext('webgl');
+      gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+      globalThis.gl = gl;
+    "#);
+    assert!(out.is_empty());
+    // The microtask at the end of the script presents the frame and discards the buffer.
+    let out = run(&mut env, &mut host, r#"
+      const px = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      console.log(Array.from(px).join(','));
+      const copy = document.getElementById('b').getContext('2d');
+      copy.drawImage(document.getElementById('a'), 0, 0);
+      console.log(Array.from(copy.getImageData(0, 0, 1, 1).data).join(','));
+    "#);
+    assert_eq!(out, ["0,0,0,0", "255,0,0,255"]);
+}
