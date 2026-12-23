@@ -783,3 +783,20 @@ fn scrolled_tracks_relative_viewport_scrolls_from_window_and_document() {
     })()"#);
     assert_eq!(at,"none,none|right,none|right,bottom|right,bottom|right,top");
 }
+
+#[test]
+fn a_container_left_at_a_fraction_snaps_back_to_a_whole_pixel() {
+    let (engine, mut page) = load(r#"
+        <div id=p style="width:200px;height:200px;overflow:auto;scroll-snap-type:y mandatory">
+          <div style="height:300px"></div><div style="height:100px"></div><div id=pad style="height:200px"></div>
+          <div style="height:100px;scroll-snap-align:start"></div><div style="height:900px"></div>
+        </div>"#);
+    engine.flush_display_list(&mut page);
+    for i in 0..60 {
+        let step = 0.37 * (i + 1) as f32;
+        assert!(engine.scroll_at(&mut page, 20., 20., 0., step), "{i}");
+        let height = 201 + i;
+        let at = eval(&engine, &mut page, &format!("document.getElementById('pad').style.height = '{height}px'; document.getElementById('p').scrollTop"));
+        assert_eq!(at, (400 + height).to_string(), "{i}");
+    }
+}

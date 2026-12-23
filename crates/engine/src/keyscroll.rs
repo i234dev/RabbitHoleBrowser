@@ -83,7 +83,7 @@ impl Ease {
 /// the square root of the distance, between 120 and 300 ms.
 /// The position a script scroll aims at: an offset a hair away from a whole
 /// pixel (layout float noise) is that pixel, so it is reached exactly.
-fn snap_to_layout_units(p: (f32, f32)) -> (f32, f32) {
+pub(crate) fn snap_to_layout_units(p: (f32, f32)) -> (f32, f32) {
     let q = |v: f32| if (v - v.round()).abs() < 0.001 { v.round() } else { v };
     (q(p.0), q(p.1))
 }

@@ -539,7 +539,9 @@ impl crate::Engine {
             // own writing mode, independently on each axis.
             let ax = orient(ax, if r.w + m[3] + m[1] > port_w { st } else { style }, true);
             let ay = orient(ay, if r.h + m[0] + m[2] > port_h { st } else { style }, false);
-            let (x, y) = (r.x + shift.0, r.y + shift.1);
+            // (Taking the scroll offset out again leaves float noise, which
+            // would move the snap position with every offset.)
+            let (x, y) = crate::keyscroll::snap_to_layout_units((r.x + shift.0, r.y + shift.1));
             let mut x = AreaAxis { lo: x - m[3], hi: x + r.w + m[1], align: ax, stop, in_corridor: false };
             let y = AreaAxis { lo: y - m[0], hi: y + r.h + m[2], align: ay, stop, in_corridor: x.touches(dx + pl, port_w) };
             x.in_corridor = y.touches(dy + pt, port_h);
