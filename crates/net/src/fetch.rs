@@ -2,10 +2,12 @@
 //! referrer policy, Sec-Fetch-*, CORS for scripts) on top of the HTTP
 //! cache (`cache`) and the connection layer (`client`: HTTP/2 + HTTP/1.1).
 
+use crate::access::AccessPolicy;
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
 use crate::broker::{BrokeredResponse, NetworkBroker};
 use crate::cookies::{CookieBroker, CookieContext, CookieJar};
+use crate::Initiator;
 use crate::cors::{self, CredentialsMode, PreflightCache, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
 use crate::RequestHeaderValue;
 use crate::h1::Framing;
@@ -21,6 +23,10 @@ use std::time::Duration;
 pub struct Response {
     /// Final URL after redirects.
     pub url: Url,
+    /// The answer to a no-CORS request that went through an origin other
+    /// than its client's, at any hop: the standard's opaque tainting. The
+    /// redirect loop decides it (in the browser, for a renderer).
+    pub opaque: bool,
     pub status: u16,
     /// Lower-cased MIME type without parameters, e.g. `text/html`.
     pub content_type: String,
@@ -80,7 +86,7 @@ impl StreamedResponse {
     /// Read the whole body (up to `limit` bytes) into a `Response`.
     pub fn into_response(mut self, limit: usize) -> Result<Response, FetchError> {
         let body = read_limited(&mut self.reader, limit)?;
-        Ok(Response { url: self.url, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
+        Ok(Response { url: self.url, opaque: false, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
     }
 
     /// Stream the body to `dest`, reporting progress; returns false from
@@ -394,14 +400,11 @@ pub struct Request {
     /// callers also derive the initiator from this when `initiator` is absent.
     /// Before service-worker dispatch this contains only the allowed referrer.
     pub referer: Option<Url>,
-    /// Optional origin-only initiator after referrer privacy has been applied.
-    /// No userinfo, path beyond '/', query or fragment may be stored here.
-    /// Legacy callers derive the initiator from `referer` when this is absent.
-    pub initiator: Option<Url>,
-    /// The requesting document has an opaque origin (a sandbox without
-    /// allow-same-origin): `Origin: null`, never same-origin, cross-site
-    /// for cookies and Fetch Metadata.
-    pub opaque_client: bool,
+    /// Who the request is made for; `None` while nothing has said (see
+    /// [`Request::client`]).
+    client: Option<Initiator>,
+    /// Whether the client was named, not derived from a referrer.
+    client_named: bool,
     /// Prior manual navigation hops; None preserves legacy fetch behavior.
     pub navigation_redirect: Option<NavigationRedirectContext>,
     /// Follow redirects (default true). `false` returns 3xx responses as
@@ -452,8 +455,8 @@ impl Request {
             body: None,
             headers: Vec::new(),
             referer: None,
-            initiator: None,
-            opaque_client: false,
+            client: None,
+            client_named: false,
             navigation_redirect: None,
             follow_redirects: true,
             dest: Destination::Document,
@@ -488,15 +491,36 @@ impl Request {
     /// Continue a manually followed GET navigation with the same privacy,
     /// Fetch Metadata and SameSite state as a normal network redirect chain.
     pub fn follow_navigation_redirect(&mut self, target: &Url, response: &Response) {
-        let initiator = self.initiator.as_ref().or(self.referer.as_ref());
-        let site = self.navigation_redirect.as_ref().map(|c| c.site).unwrap_or_else(|| fetch_site(initiator, &self.url));
-        let context = CookieContext::new(initiator, &self.url, true, "GET");
+        let client = self.client();
+        let site = self.navigation_redirect.as_ref().map(|c| c.site).unwrap_or_else(|| fetch_site(client, &self.url));
+        let context = CookieContext::new(client, &self.url, true, "GET");
         let same_site_chain = self.navigation_redirect.as_ref().is_none_or(|c| c.same_site_chain) && context.same_site_chain && context.is_same_site(target);
-        self.navigation_redirect = Some(NavigationRedirectContext { site: worse_site(site, fetch_site(initiator, target)), same_site_chain });
+        self.navigation_redirect = Some(NavigationRedirectContext { site: worse_site(site, fetch_site(client, target)), same_site_chain });
         if let Some(policy) = ReferrerPolicy::from_headers(&response.headers) { self.referrer_policy = policy; }
         self.url = target.clone();
     }
 
+    /// Who the request is made for: opaque while nothing has said.
+    pub fn client(&self) -> &Initiator {
+        static UNSET: Initiator = Initiator::Opaque(None);
+        self.client.as_ref().unwrap_or(&UNSET)
+    }
+    pub fn from_client(mut self, client: Initiator) -> Request {
+        self.set_client(client);
+        self
+    }
+
+    /// Say who the request is for. A referrer set later does not change it.
+    pub fn set_client(&mut self, client: Initiator) {
+        self.client = Some(client);
+        self.client_named = true;
+    }
+
+    /// Whether [`Request::set_client`] named the client: a referrer only
+    /// suggests one.
+    pub fn has_named_client(&self) -> bool {
+        self.client_named
+    }
     pub fn get(url: Url) -> Request {
         Request::new("GET", url)
     }
@@ -520,9 +544,13 @@ impl Request {
         self.script_encoding = if self.dest == Destination::Script { label.and_then(crate::script_encoding) } else { None };
         self
     }
+    /// Set the referrer source. It also names the initiator while nothing else
+    /// has: a document's own origin, set explicitly, always wins.
     pub fn with_referer(mut self, r: Url) -> Request {
+        if self.client.is_none() {
+            self.client = Some(Initiator::of(&r));
+        }
         self.referer = Some(r);
-        self.initiator = None;
         self.navigation_redirect = None;
         self
     }
@@ -534,6 +562,20 @@ impl Request {
         self.headers.push((name.into(), RequestHeaderValue::from_bytes(value)));
         self
     }
+
+    /// Make this element's request (an image, a video) a CORS request of its
+    /// client (see [`Request::set_client`]): every response, redirects
+    /// included, has to allow that client's origin. `credentials`: the
+    /// element's `crossorigin` is `use-credentials`. No effect on a non-HTTP
+    /// URL.
+    pub fn cors_from(&mut self, credentials: bool) {
+        if !self.url.is_http() {
+            return;
+        }
+        self.mode = Some(RequestMode::Cors);
+        self.credentials = if credentials { CredentialsMode::Include } else { CredentialsMode::SameOrigin };
+    }
+
     /// Script (Fetch API) semantics with this mode and credentials.
     pub fn with_mode(mut self, mode: RequestMode, credentials: CredentialsMode) -> Request {
         self.mode = Some(mode);
@@ -542,6 +584,14 @@ impl Request {
     }
     pub fn with_redirect(mut self, r: RedirectMode) -> Request {
         self.redirect = r;
+        self
+    }
+    /// Fail at the first redirect. Unlike [`RedirectMode::Error`], which a
+    /// script's no-CORS request to another origin may not combine, this also
+    /// serves the browser's own reports.
+    pub fn refusing_redirects(mut self) -> Request {
+        self.redirect = RedirectMode::Follow;
+        self.redirect_check = Some(RedirectCheck(std::sync::Arc::new(|_| true)));
         self
     }
     pub fn with_redirect_check(mut self, check: Option<RedirectCheck>) -> Request {
@@ -606,6 +656,7 @@ impl From<ClientError> for FetchError {
         match e {
             ClientError::Timeout => FetchError::Timeout,
             ClientError::Io(m) => FetchError::Io(m),
+            ClientError::Blocked(m) => FetchError::Other(m),
         }
     }
 }
@@ -947,6 +998,7 @@ pub struct NetContext {
     /// Parsed robots.txt per origin (bot profile).
     pub robots: crate::robots::RobotsCache,
     revalidating: Mutex<HashSet<String>>,
+    access: Option<Arc<AccessPolicy>>,
 }
 
 impl std::fmt::Debug for NetContext {
@@ -958,7 +1010,7 @@ impl std::fmt::Debug for NetContext {
 impl NetContext {
     /// A fresh context with the given cache.
     pub fn new(cache: Option<Arc<HttpCache>>) -> NetContext {
-        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), orb_media: Default::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()) }
+        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), orb_media: Default::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()), access: None }
     }
 
     /// The process-wide default context: memory cache (64 MB) backed by
@@ -966,29 +1018,51 @@ impl NetContext {
     /// (memory only) or `RH_HTTP_CACHE=0` (no cache).
     pub fn shared() -> Arc<NetContext> {
         static CTX: OnceLock<Arc<NetContext>> = OnceLock::new();
-        CTX.get_or_init(|| {
-            let off = |n: &str| std::env::var(n).map(|v| v == "0" || v.eq_ignore_ascii_case("off")).unwrap_or(false);
-            let cache = if off("RH_HTTP_CACHE") {
-                None
-            } else if off("RH_DISK_CACHE") {
-                Some(Arc::new(HttpCache::memory(64 << 20)))
-            } else {
-                match platform_cache_dir() {
-                    Some(dir) => {
-                        // Cached responses may vary on the User-Agent without
-                        // saying so: key the disk cache to its family (the
-                        // version token is dropped so releases keep it).
-                        let ua = default_user_agent();
-                        let identity = ua.rsplit_once(" RabbitHole/").map_or(ua, |(base, _)| base);
-                        Some(Arc::new(HttpCache::with_disk_identity(64 << 20, &dir, 256 << 20, identity)))
-                    }
-                    None => Some(Arc::new(HttpCache::memory(64 << 20))),
-                }
-            };
-            Arc::new(NetContext::new(cache))
-        })
-        .clone()
+        CTX.get_or_init(|| Arc::new(NetContext::new(default_cache(false)))).clone()
     }
+
+    /// A context limited by `policy`: its own connections, preflight and
+    /// robots caches. Unless the policy allows local addresses, the HTTP
+    /// cache is separate too (in a sibling directory), because the shared
+    /// one may hold responses obtained from private hosts.
+    pub fn restricted(policy: impl Into<Arc<AccessPolicy>>) -> Arc<NetContext> {
+        static PUBLIC: OnceLock<Option<Arc<HttpCache>>> = OnceLock::new();
+        let policy = policy.into();
+        let cache = if policy.allows_local() {
+            NetContext::shared().cache.clone()
+        } else {
+            PUBLIC.get_or_init(|| default_cache(true)).clone()
+        };
+        let mut ctx = NetContext::new(cache);
+        ctx.client = Arc::new(Client::restricted(6, policy.clone()));
+        ctx.access = Some(policy);
+        Arc::new(ctx)
+    }
+
+    /// The restrictions of this context, if any.
+    pub fn access(&self) -> Option<&Arc<AccessPolicy>> {
+        self.access.as_ref()
+    }
+}
+
+fn default_cache(public_only: bool) -> Option<Arc<HttpCache>> {
+    let off = |n: &str| std::env::var(n).map(|v| v == "0" || v.eq_ignore_ascii_case("off")).unwrap_or(false);
+    if off("RH_HTTP_CACHE") {
+        return None;
+    }
+    let dir = if off("RH_DISK_CACHE") { None } else { platform_cache_dir() };
+    let Some(mut dir) = dir else { return Some(Arc::new(HttpCache::memory(64 << 20))) };
+    if public_only {
+        let mut name = dir.file_name().unwrap_or_default().to_os_string();
+        name.push("-public");
+        dir.set_file_name(name);
+    }
+    // Cached responses may vary on the User-Agent without saying so: key the
+    // disk cache to its family (the version token is dropped so releases keep
+    // it).
+    let ua = default_user_agent();
+    let identity = ua.rsplit_once(" RabbitHole/").map_or(ua, |(base, _)| base);
+    Some(Arc::new(HttpCache::with_disk_identity(64 << 20, &dir, 256 << 20, identity)))
 }
 
 #[derive(Debug, Clone)]
@@ -1036,6 +1110,9 @@ pub struct Fetcher {
     pub observer: Option<NetObserver>,
     /// Receives a [`TimingEvent`] per HTTP request (Resource Timing).
     pub timing: Option<TimingObserver>,
+    /// Which `file:` URLs may be read. The engine marks the fetchers of its
+    /// documents (see [`crate::may_load_file`]).
+    pub local_files: crate::LocalFiles,
 }
 
 /// One finished HTTP request, for a network log.
@@ -1078,9 +1155,6 @@ pub struct TimingEvent {
     pub beacon: bool,
     /// Whether this request blocked rendering when it started (Resource Timing).
     pub render_blocking: bool,
-    /// The requesting client's origin or document URL (`initiator`, else
-    /// `referer`).
-    pub client: Option<Url>,
     pub started: std::time::Instant,
     pub response_at: std::time::Instant,
     /// 0 for a network error.
@@ -1088,15 +1162,70 @@ pub struct TimingEvent {
     /// `basic`, `cors`, `opaque`, `opaqueredirect`, or `error`.
     pub response_type: &'static str,
     pub redirected: bool,
-    /// A redirect left the request URL's origin.
-    pub cross_origin_redirect: bool,
+    /// The URL of every response in the redirect chain, the final one last.
+    pub url_list: Vec<Url>,
+    /// Each response's `Timing-Allow-Origin` (parallel to `url_list`; `None`
+    /// also where it is not known). A network broker (process mode) reports
+    /// only the final response's headers, so after a redirect it made the
+    /// check fails for every hop that is not same-origin.
+    pub hop_timing_allow: Vec<Option<String>>,
+    /// The request was made with CORS (a `crossorigin` element, a font, a
+    /// module script).
+    pub cors_request: bool,
+    /// A CORS request that sent credentials.
+    pub cors_credentials: bool,
+    /// The final response's `Access-Control-*` header lines.
+    pub cors_headers: Vec<(String, String)>,
     /// MIME type essence of the response.
     pub content_type: String,
     /// For distinguishing frame downloads from document responses.
     pub content_disposition: Option<String>,
     pub content_encoding: String,
     pub content_length: Option<u64>,
-    pub timing_allow_origin: Option<String>,
+}
+
+impl TimingEvent {
+    /// Fetch's TAO check over every response of the chain, for a document
+    /// with the serialized origin `origin` ("null" when opaque): whether it
+    /// may see detailed timing and sizes. A navigation back from another
+    /// origin needs the header like any other request.
+    pub fn timing_allowed(&self, origin: &str) -> bool {
+        let (mut basic, mut tainted) = (true, false);
+        for (i, url) in self.url_list.iter().enumerate() {
+            if i > 0 {
+                let previous = self.url_list[i - 1].origin();
+                tainted |= url.origin() != previous && previous != origin;
+            }
+            let same = origin != "null" && url.origin() == origin;
+            basic &= same;
+            let request_origin = if tainted { "null" } else { origin };
+            let listed = self.hop_timing_allow.get(i).and_then(Option::as_deref).is_some_and(|value| {
+                value.split(',').map(|v| v.trim_matches([' ', '\t'])).any(|v| v == "*" || v == request_origin)
+            });
+            if !(listed || basic) {
+                return false;
+            }
+        }
+        !self.url_list.is_empty()
+    }
+
+    /// Whether the response is CORS-same-origin for such a document, so
+    /// that it may see its status and content type.
+    pub fn cors_same_origin(&self, origin: &str) -> bool {
+        if matches!(self.response_type, "opaqueredirect" | "error") {
+            return false;
+        }
+        if origin != "null" && !self.url_list.is_empty() && self.url_list.iter().all(|url| url.origin() == origin) {
+            return true;
+        }
+        if self.dest.is_navigation() || self.response_type == "opaque" {
+            return false;
+        }
+        if self.response_type == "cors" {
+            return true;
+        }
+        self.cors_request && cors::cors_check(&self.cors_headers, origin, self.cors_credentials).is_ok()
+    }
 }
 
 /// Callback receiving [`TimingEvent`]s (shared by fetcher clones). It runs
@@ -1187,6 +1316,7 @@ impl Default for Fetcher {
             log: None,
             observer: None,
             timing: None,
+            local_files: crate::LocalFiles::default(),
         }
     }
 }
@@ -1228,6 +1358,11 @@ impl Fetcher {
         if !self.respect_robots || !top_level || !req.url.is_http() || req.url.path == "/robots.txt" {
             return Ok(());
         }
+        // The request itself reports the refusal; do not remember the origin
+        // as having no rules.
+        if self.net.access().is_some_and(|a| a.check_url(&req.url).is_err()) {
+            return Ok(());
+        }
         let origin = req.url.origin();
         let robots = match self.net.robots.get(&origin) {
             Some(r) => r,
@@ -1237,7 +1372,7 @@ impl Fetcher {
                 f.log = None;
                 f.timeout = self.timeout.min(Duration::from_secs(8));
                 let parsed = Url::parse_absolute(&format!("{origin}/robots.txt"))
-                    .and_then(|u| f.request(&Request::get(u).with_dest(Destination::Empty)).ok())
+                    .and_then(|u| f.request(&Request::get(u).with_dest(Destination::Empty).from_client(Initiator::Browser)).ok())
                     .filter(|r| r.status == 200)
                     .map(|r| crate::robots::Robots::parse(&crate::charset::decode_text(&r.body, r.charset.as_deref()), crate::robots::BOT_TOKEN))
                     .unwrap_or_default();
@@ -1446,6 +1581,11 @@ struct Outcome {
     h1_framing: Option<Framing>,
     kind: ResponseType,
     url_list: Vec<Url>,
+    /// See [`Response::opaque`].
+    opaque: bool,
+    /// `Timing-Allow-Origin` of each response of `url_list` (empty when a
+    /// broker made the hops).
+    hop_timing_allow: Vec<Option<String>>,
     body_abort: Option<BodyAbort>,
     /// The real status and headers of an opaque response (which carries none),
     /// for Opaque Response Blocking; never handed to a page.
@@ -1483,6 +1623,12 @@ fn worse_site(a: &'static str, b: &'static str) -> &'static str {
     } else {
         a
     }
+}
+
+/// Whether CORS requests are checked at all: not under `RH_NO_CORS`, and then
+/// an answer grants nothing to what reads pixels.
+pub fn cors_enforced() -> bool {
+    !cors_disabled()
 }
 
 fn cors_disabled() -> bool {
@@ -1545,43 +1691,59 @@ impl Fetcher {
             dest: req.dest,
             beacon: req.beacon,
             render_blocking: req.render_blocking,
-            client: req.initiator.clone().or_else(|| req.referer.clone()),
             started,
             response_at: std::time::Instant::now(),
             status: 0,
             response_type: "error",
             redirected: false,
-            cross_origin_redirect: false,
+            url_list: vec![req.url.clone()],
+            hop_timing_allow: vec![None],
+            cors_request: false,
+            cors_credentials: false,
+            cors_headers: Vec::new(),
             content_type: String::new(),
             content_disposition: None,
             content_encoding: String::new(),
             content_length: None,
-            timing_allow_origin: None,
         };
+        let cors_mode = req.mode == Some(RequestMode::Cors) || req.metadata_mode == Some("cors") || req.dest == Destination::Font
+            || req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("origin"));
+        event.cors_request = cors_mode;
+        // Fonts are fetched with `same-origin` credentials.
+        event.cors_credentials = cors_mode && req.dest != Destination::Font && req.credentials == CredentialsMode::Include;
         if let Ok(o) = out {
             let mime = crate::mime::from_content_type_headers(o.headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
             event.url = o.url.clone();
             event.status = o.status;
             event.response_type = match o.kind {
-                // Legacy (mode-less) subresource fetches: a response that
-                // allows CORS stands for a CORS-mode one.
-                ResponseType::Default if header(o, "access-control-allow-origin").is_some() => "cors",
                 ResponseType::Basic | ResponseType::Default => "basic",
                 ResponseType::Cors => "cors",
                 ResponseType::Opaque => "opaque",
                 ResponseType::OpaqueRedirect => "opaqueredirect",
             };
             event.redirected = o.url_list.len() > 1 || o.url != req.url;
-            let origin = req.url.origin();
-            event.cross_origin_redirect = o.url_list.iter().chain(std::iter::once(&o.url)).any(|u| u.origin() != origin);
+            event.url_list = if o.url_list.is_empty() { vec![o.url.clone()] } else { o.url_list.clone() };
+            // An opaque response's own headers are kept aside.
+            let head = o.raw_head.as_ref().map_or(o.headers.as_slice(), |(_, headers)| headers.as_slice());
+            let joined = |name: &str| {
+                let values: Vec<&str> = head.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect();
+                (!values.is_empty()).then(|| values.join(", "))
+            };
+            let hops = event.url_list.len();
+            event.hop_timing_allow = if o.hop_timing_allow.len() == hops {
+                o.hop_timing_allow.clone()
+            } else {
+                let mut unknown = vec![None; hops];
+                unknown[hops - 1] = joined("timing-allow-origin");
+                unknown
+            };
+            event.cors_headers = head.iter().filter(|(k, _)| k.starts_with("access-control-")).cloned().collect();
             event.content_type = mime.split(';').next().unwrap_or("").to_string();
             if matches!(req.dest, Destination::IFrame | Destination::Frame) {
                 event.content_disposition = header(o, "content-disposition");
             }
             event.content_encoding = header(o, "content-encoding").unwrap_or_default();
             event.content_length = header(o, "content-length").and_then(|v| v.trim().parse().ok());
-            let tao: Vec<&str> = o.headers.iter().filter(|(k, _)| k == "timing-allow-origin").map(|(_, v)| v.as_str()).collect();
-            event.timing_allow_origin = (!tao.is_empty()).then(|| tao.join(", "));
         }
         event
     }
@@ -1591,16 +1753,27 @@ impl Fetcher {
     /// percent-encoded), about.
     pub fn fetch(&self, url: &Url) -> Result<Response, FetchError> {
         match url.scheme.as_str() {
-            "http" | "https" => self.request(&Request::get(url.clone())),
-            "file" => match &self.network_broker {
-                Some(broker) => broker.read_file(url),
-                None => self.fetch_file(url),
-            },
+            "http" | "https" => self.request(&Request::get(url.clone()).from_client(Initiator::Browser)),
+            "file" => {
+                if self.local_files == crate::LocalFiles::Refused {
+                    return Err(FetchError::Other(crate::access::local_refusal(url)));
+                }
+                if let Some(access) = self.net.access() {
+                    access.check_file_from(&Initiator::Browser).map_err(FetchError::Other)?;
+                    // Before anything touches the filesystem.
+                    access.check_url(url).map_err(FetchError::Other)?;
+                }
+                match &self.network_broker {
+                    Some(broker) => broker.read_file(url),
+                    None => self.fetch_file(url),
+                }
+            }
             "data" => fetch_data(url),
             "about" => {
-                if url.path == "blank" || url.path.is_empty() {
+                if url.is_blank_document() {
                     Ok(Response {
                         url: url.clone(),
+                        opaque: false,
                         status: 200,
                         content_type: "text/html".into(),
                         charset: Some("utf-8".into()),
@@ -1616,26 +1789,58 @@ impl Fetcher {
         }
     }
 
+    /// A non-http request: `file:` URLs are for the operator and for `file:`
+    /// documents, never for web pages.
+    fn fetch_local(&self, req: &Request) -> Result<Response, FetchError> {
+        if req.url.scheme == "file" {
+            // A policy goes first: its refusal names the flag it lacks.
+            if let Some(access) = self.net.access() {
+                access.check_file_from(req.client()).map_err(FetchError::Other)?;
+            }
+            let unmarked = req.client().creator().is_some_and(|u| u.scheme == "about") && self.local_files != crate::LocalFiles::Document;
+            if unmarked || !crate::access::may_load_file(req.client()) {
+                return Err(FetchError::Other(crate::access::local_refusal(&req.url)));
+            }
+        }
+        self.fetch(&req.url)
+    }
+
     /// Perform an arbitrary request (GET/POST/...): redirects (303 and
     /// 301/302 on POST become GET, as in browsers), cookies (SameSite
     /// aware), referrer policy, HTTP cache, HTTP/2 when available.
     pub fn request(&self, req: &Request) -> Result<Response, FetchError> {
         if !req.url.is_http() {
-            return self.fetch(&req.url);
+            return self.fetch_local(req);
         }
         self.check_robots(req)?;
+        self.request_logged(req).map(|(response, _)| response)
+    }
+
+    /// [`Fetcher::request`] with the URLs the response came through: the
+    /// request's, each redirect target, and last the response's own. A
+    /// caller that decides what script may read of a response needs them.
+    pub fn request_with_url_list(&self, req: &Request) -> Result<(Response, Vec<Url>), FetchError> {
+        if !req.url.is_http() {
+            return self.fetch_local(req).map(|response| (response, vec![req.url.clone()]));
+        }
+        self.check_robots(req)?;
+        self.request_logged(req)
+    }
+
+    fn request_logged(&self, req: &Request) -> Result<(Response, Vec<Url>), FetchError> {
         let Some(log) = self.log.clone() else { return self.request_inner(req) };
         let id = log.begin(req);
         let r = self.request_inner(req);
         match &r {
-            Ok(resp) => log.finish(id, resp.status, &resp.content_type, Some(resp.body.len() as u64), Some(&resp.body)),
+            Ok((resp, _)) => log.finish(id, resp.status, &resp.content_type, Some(resp.body.len() as u64), Some(&resp.body)),
             Err(e) => log.fail(id, &e.to_string()),
         }
         r
     }
 
-    fn request_inner(&self, req: &Request) -> Result<Response, FetchError> {
-        let out = self.run_observed(req)?;
+    fn request_inner(&self, req: &Request) -> Result<(Response, Vec<Url>), FetchError> {
+        let mut out = self.run_observed(req)?;
+        let url_list = std::mem::take(&mut out.url_list);
         if req.mode.is_none() && req.dest == Destination::Image && orb_blocks_image(req, &out.url, &out.headers) {
             return Err(FetchError::Other("Blocked by Opaque Response Blocking".into()));
         }
@@ -1656,7 +1861,7 @@ impl Fetcher {
         } else {
             native_response_headers(out.headers)
         };
-        Ok(Response { url: out.url, status: out.status, content_type, charset, body, headers, status_text: out.reason })
+        Ok((Response { url: out.url, opaque: out.opaque, status: out.status, content_type, charset, body, headers, status_text: out.reason }, url_list))
     }
 
     /// Fetch-API request (`fetch()` / `XMLHttpRequest`): `req.mode`
@@ -1672,7 +1877,7 @@ impl Fetcher {
         }
         if !req.url.is_http() {
             if req.url.scheme == "data" || req.url.scheme == "about" || req.url.scheme == "file" {
-                let r = self.fetch(&req.url)?;
+                let r = self.fetch_local(&req)?;
                 return Ok(ApiResponse { url_list: vec![r.url.clone()], response: r, kind: ResponseType::Basic, redirected: false });
             }
             return Err(FetchError::UnsupportedScheme(req.url.scheme.clone()));
@@ -1694,7 +1899,7 @@ impl Fetcher {
         let body = if opaque { Vec::new() } else { read_limited(out.body, self.max_body)? };
         let redirected = out.url_list.len() > 1;
         Ok(ApiResponse {
-            response: Response { url: out.url, status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason },
+            response: Response { url: out.url, opaque: out.opaque, status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason },
             kind: out.kind,
             redirected,
             url_list: out.url_list,
@@ -1705,10 +1910,16 @@ impl Fetcher {
     /// body reader (for downloads of arbitrary size). Redirects, cookies
     /// and the cache are handled like `request`.
     pub fn request_stream(&self, req: &Request) -> Result<StreamedResponse, FetchError> {
+        self.request_stream_with_url_list(req).map(|(response, _)| response)
+    }
+
+    /// [`Fetcher::request_stream`] with the response's URL list
+    /// (see [`Fetcher::request_with_url_list`]).
+    pub fn request_stream_with_url_list(&self, req: &Request) -> Result<(StreamedResponse, Vec<Url>), FetchError> {
         if !req.url.is_http() {
-            let r = self.fetch(&req.url)?;
+            let r = self.fetch_local(req)?;
             let len = r.body.len() as u64;
-            return Ok(StreamedResponse {
+            return Ok((StreamedResponse {
                 url: r.url,
                 status: r.status,
                 content_type: r.content_type,
@@ -1717,11 +1928,11 @@ impl Fetcher {
                 content_length: Some(len),
                 reader: Box::new(std::io::Cursor::new(r.body)),
                 status_text: r.status_text,
-            });
+            }, vec![req.url.clone()]));
         }
         self.check_robots(req)?;
         let id = self.log.as_ref().map(|l| l.begin(req));
-        let out = match self.run_observed(req) {
+        let mut out = match self.run_observed(req) {
             Ok(o) => o,
             Err(e) => {
                 if let (Some(l), Some(id)) = (&self.log, id) {
@@ -1734,7 +1945,8 @@ impl Fetcher {
         if let (Some(l), Some(id)) = (&self.log, id) {
             l.finish(id, out.status, &content_type, out.content_length, None);
         }
-        Ok(StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason })
+        let url_list = std::mem::take(&mut out.url_list);
+        Ok((StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason }, url_list))
     }
 
     /// Stream a URL to a file, reporting progress as (bytes so far, total
@@ -1745,7 +1957,7 @@ impl Fetcher {
             return Err(FetchError::Other("downloads are performed by the browser process".into()));
         }
         if !req.url.is_http() {
-            let resp = self.fetch(&req.url)?;
+            let resp = self.fetch_local(req)?;
             std::fs::write(dest, &resp.body).map_err(|e| FetchError::Io(e.to_string()))?;
             progress(resp.body.len() as u64, Some(resp.body.len() as u64));
             return Ok(Response { body: Vec::new(), ..resp });
@@ -1758,6 +1970,7 @@ impl Fetcher {
         }
         let meta = Response {
             url: stream.url.clone(),
+            opaque: false,
             status: stream.status,
             content_type: stream.content_type.clone(),
             charset: stream.charset.clone(),
@@ -2012,7 +2225,7 @@ impl Fetcher {
         h.push(("User-Agent".into(), self.user_agent.clone().into()));
         if sends_fetch_metadata(url) {
             h.push(("Sec-Fetch-Mode".into(), "cors".into()));
-            h.push(("Sec-Fetch-Site".into(), worse_site(req.navigation_redirect.as_ref().map(|context| context.site).unwrap_or("none"), fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), url)).into()));
+            h.push(("Sec-Fetch-Site".into(), worse_site(req.navigation_redirect.as_ref().map(|context| context.site).unwrap_or("none"), fetch_site(req.client(), url)).into()));
             h.push(("Sec-Fetch-Dest".into(), "empty".into()));
         }
         // Preflight shares the current hop's already-filtered referrer. Never
@@ -2064,12 +2277,11 @@ impl Fetcher {
             out.content_length = None;
         }
         if self.orb && self.network_broker.is_none() {
-            let initiator = req.initiator.as_ref().or(req.referer.as_ref());
             let (status, headers) = match &out.raw_head {
                 Some((s, h)) => (*s, h.as_slice()),
                 None => (out.status, out.headers.as_slice()),
             };
-            let meta = crate::orb::Meta { mode: req.mode, dest: req.dest, initiator, url_list: &out.url_list, status, headers };
+            let meta = crate::orb::Meta { mode: req.mode, dest: req.dest, client: req.client(), url_list: &out.url_list, status, headers };
             match self.net.orb_media.gate((), req, &meta, out.body) {
                 Ok(passed) => out.body = passed.body,
                 Err(crate::orb::GateError::Blocked(why)) => return Err(FetchError::Other(format!("blocked by ORB: {why}"))),
@@ -2093,6 +2305,8 @@ impl Fetcher {
                 h1_framing: None,
                 kind: r.kind,
                 url_list: r.url_list,
+                opaque: r.opaque,
+                hop_timing_allow: Vec::new(),
                 body_abort: if cancellable { r.abort.map(BodyAbort::new) } else { None },
                 raw_head: r.raw_head,
             });
@@ -2103,11 +2317,9 @@ impl Fetcher {
         }
         let api = req.mode.is_some_and(|m| m != RequestMode::Navigate) && !cors_disabled();
         let mode = req.mode.unwrap_or(RequestMode::Navigate);
-        let client_origin: Option<Url> = req.initiator.as_ref().or(req.referer.as_ref()).cloned().filter(|r| r.is_http());
-        // An opaque client is its own origin: serialized "null", unequal to every URL's.
-        let opaque_client = req.opaque_client.then(|| Url::parse_absolute("https://opaque-origin.invalid/").expect("sentinel URL"));
-        let client_origin = if opaque_client.is_some() { client_origin.or_else(|| opaque_client.clone()) } else { client_origin };
-        let origin_str = if opaque_client.is_some() { Some("null".to_string()) } else { client_origin.as_ref().map(|o| o.origin()) };
+        let client = req.client();
+        let client_origin: Option<Url> = client.client_url();
+        let origin_str = client.origin();
         let priority = req.effective_priority();
         let incremental = req.dest == Destination::Image || req.dest.is_navigation();
         let mut method = if api { req.method.clone() } else { req.method.to_ascii_uppercase() };
@@ -2118,20 +2330,20 @@ impl Fetcher {
         // from the original initiator used for Origin, Fetch Metadata and cookies.
         let mut referrer_source = req.referer.clone();
         let mut url_list = vec![url.clone()];
+        let mut hop_timing_allow = Vec::new();
         let mut tainting = ResponseType::Basic;
-        let mut tainted_origin = req.opaque_client;
-        let site_client = opaque_client.as_ref().or(req.initiator.as_ref()).or(req.referer.as_ref());
-        let mut site = fetch_site(site_client, &url);
+        let mut tainted_origin = matches!(client, Initiator::Opaque(_));
+        let mut site = fetch_site(client, &url);
         if let Some(context) = &req.navigation_redirect { site = worse_site(context.site, site); }
         let top_level = req.dest == Destination::Document && req.mode.is_none_or(|m| m == RequestMode::Navigate);
-        let mut cookie_ctx = CookieContext::new(site_client, &url, top_level, &method);
+        let mut cookie_ctx = CookieContext::new(client, &url, top_level, &method);
         if let Some(context) = &req.navigation_redirect { cookie_ctx.same_site_chain &= context.same_site_chain; }
         let mut author_headers: Vec<_> = req.headers.iter().filter(|(name, value)| {
             crate::headers::valid_wire_header(name, value.as_bytes())
                 && !(req.mode.is_some() && cors::is_forbidden_request_header(name))
         }).cloned().collect();
         let mut redirect_headers = RedirectHeaders::default();
-        let secure_client = req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(|c| matches!(c.scheme.as_str(), "https" | "wss"));
+        let secure_client = client.is_secure();
         // At most 20 redirects are followed: the 21st response is returned or fails.
         for _hop in 0..=20 {
             if url.port.is_some_and(crate::url::is_bad_port) {
@@ -2142,6 +2354,10 @@ impl Fetcher {
                 if let Some(last) = url_list.last_mut() {
                     *last = url.clone();
                 }
+            }
+            // Every hop, before the cache, cookies or the network.
+            if let Some(access) = self.net.access() {
+                access.check_url(&url).map_err(FetchError::Other)?;
             }
             let referer = referrer_source.as_ref().and_then(|r| cors::referrer_for(r, &url, policy));
             referrer_source = referer.as_deref().and_then(Url::parse_absolute);
@@ -2218,11 +2434,15 @@ impl Fetcher {
             if tainting == ResponseType::Cors {
                 cors::cors_check(&hop.headers, &origin_value, req.credentials == CredentialsMode::Include).map_err(FetchError::Cors)?;
             }
+            if self.timing.is_some() {
+                let values: Vec<&str> = hop.headers.iter().filter(|(k, _)| k == "timing-allow-origin").map(|(_, v)| v.as_str()).collect();
+                hop_timing_allow.push((!values.is_empty()).then(|| values.join(", ")));
+            }
             let is_redirect = matches!(hop.status, 301 | 302 | 303 | 307 | 308);
             let location = hop.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| native_response_value(v).trim().to_string());
             // A redirect status without a Location is still an opaque redirect in manual mode.
             if is_redirect && location.is_none() && api && (!req.follow_redirects || req.redirect == RedirectMode::Manual) {
-                return Ok(Outcome { url, status: 0, reason: Some(String::new()), headers: Vec::new(), body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind: ResponseType::OpaqueRedirect, url_list, body_abort: hop.body_abort, raw_head: None });
+                return Ok(Outcome { url, status: 0, reason: Some(String::new()), headers: Vec::new(), body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind: ResponseType::OpaqueRedirect, url_list, opaque: false, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
             }
             if let (true, Some(loc)) = (is_redirect, location) {
                 let redirect_mode = if !req.follow_redirects { RedirectMode::Manual } else { req.redirect };
@@ -2233,7 +2453,7 @@ impl Fetcher {
                         let kind = if api && req.mode != Some(RequestMode::Navigate) { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
                         let reason = if kind == ResponseType::OpaqueRedirect { Some(String::new()) } else { hop.reason };
-                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort, raw_head: None });
+                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, opaque: false, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -2270,7 +2490,7 @@ impl Fetcher {
                         if cross_origin && !same_origin {
                             tainted_origin = true;
                         }
-                        site = worse_site(site, fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), &next));
+                        site = worse_site(site, fetch_site(client, &next));
                         cookie_ctx.same_site_chain = cookie_ctx.same_site_chain && cookie_ctx.is_same_site(&next);
                         cookie_ctx.safe_method = matches!(method.as_str(), "GET" | "HEAD");
                         if let Some(handoff) = &req.redirect_handoff {
@@ -2313,7 +2533,9 @@ impl Fetcher {
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
             let reason = if kind == ResponseType::Opaque { Some(String::new()) } else { hop.reason };
-            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort, raw_head });
+            let opaque = req.mode.is_none_or(|mode| mode == RequestMode::NoCors)
+                && client.origin().is_some_and(|own| url_list.iter().any(|url| url.is_http() && url.origin() != own));
+            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, opaque, hop_timing_allow, body_abort: hop.body_abort, raw_head });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -2323,12 +2545,14 @@ impl Fetcher {
     /// The same URL listed several times (a font shared by several
     /// `@font-face` rules, an image used twice…) is fetched once.
     pub fn fetch_many_for(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>) -> Vec<Result<Response, FetchError>> {
-        self.fetch_many_with_policy(urls, parallelism, dest, initiator, &|_| ReferrerPolicy::default())
+        // Without a referrer nobody is named: never the user's own request.
+        let client = initiator.map_or_else(Initiator::default, Initiator::of);
+        self.fetch_many_with_policy(urls, parallelism, dest, initiator, &client, &|_| ReferrerPolicy::default())
     }
 
     /// [`Fetcher::fetch_many_for`] with the referrer policy of each URL's
     /// request (the document's, or its element's `referrerpolicy`).
-    pub fn fetch_many_with_policy(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>, policy: &dyn Fn(&Url) -> ReferrerPolicy) -> Vec<Result<Response, FetchError>> {
+    pub fn fetch_many_with_policy(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>, client: &Initiator, policy: &dyn Fn(&Url) -> ReferrerPolicy) -> Vec<Result<Response, FetchError>> {
         let mut unique: Vec<&Url> = Vec::with_capacity(urls.len());
         let mut index: Vec<usize> = Vec::with_capacity(urls.len());
         let mut seen: HashMap<String, usize> = HashMap::new();
@@ -2343,6 +2567,7 @@ impl Fetcher {
             .iter()
             .map(|u| {
                 let mut r = Request::get((*u).clone()).with_dest(dest).with_referrer_policy(policy(u));
+                r.set_client(client.clone());
                 r.referer = initiator.cloned();
                 r
             })
@@ -2360,13 +2585,23 @@ impl Fetcher {
     /// multiplexing are handled by the connection pool, so `parallelism`
     /// is only a lower bound on the number of workers.
     pub fn request_many(&self, reqs: &[Request], parallelism: usize) -> Vec<Result<Response, FetchError>> {
+        self.many(reqs, parallelism, Self::request)
+    }
+
+    /// [`Fetcher::request_many`] with each response's URL list
+    /// (see [`Fetcher::request_with_url_list`]).
+    pub fn request_many_with_url_lists(&self, reqs: &[Request], parallelism: usize) -> Vec<Result<(Response, Vec<Url>), FetchError>> {
+        self.many(reqs, parallelism, Self::request_with_url_list)
+    }
+
+    fn many<T: Send>(&self, reqs: &[Request], parallelism: usize, one: fn(&Self, &Request) -> Result<T, FetchError>) -> Vec<Result<T, FetchError>> {
         if reqs.is_empty() {
             return Vec::new();
         }
         let mut order: Vec<usize> = (0..reqs.len()).collect();
         order.sort_by_key(|&i| (std::cmp::Reverse(reqs[i].effective_priority()), reqs[i].dest.rank()));
         let workers = parallelism.max(1).max(reqs.len().min(24)).min(reqs.len());
-        let results: Mutex<Vec<Option<Result<Response, FetchError>>>> = Mutex::new((0..reqs.len()).map(|_| None).collect());
+        let results: Mutex<Vec<Option<Result<T, FetchError>>>> = Mutex::new((0..reqs.len()).map(|_| None).collect());
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -2376,7 +2611,7 @@ impl Fetcher {
                         break;
                     }
                     let i = order[k];
-                    let r = self.request(&reqs[i]);
+                    let r = one(self, &reqs[i]);
                     results.lock().unwrap()[i] = Some(r);
                 });
             }
@@ -2429,14 +2664,14 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, raw_head: _ } = outcome;
+            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, opaque: _, raw_head: _, hop_timing_allow: _ } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
             }
             let has_body = req.method != "HEAD" && !matches!(status, 0 | 101 | 103 | 204 | 205 | 304);
             let head = ApiResponse {
-                response: Response { url, status, content_type, charset, body: Vec::new(), headers, status_text: reason },
+                response: Response { url, opaque: false, status, content_type, charset, body: Vec::new(), headers, status_text: reason },
                 kind,
                 redirected: url_list.len() > 1,
                 url_list,
@@ -2543,8 +2778,7 @@ impl Fetcher {
 /// that are never sniffed, and HTML, JSON or (non-SVG) XML with
 /// `X-Content-Type-Options: nosniff`, are never image data.
 fn orb_blocks_image(req: &Request, url: &Url, headers: &[(String, String)]) -> bool {
-    let Some(client) = req.initiator.as_ref().or(req.referer.as_ref()) else { return false };
-    if client.origin() == url.origin() {
+    if req.client().origin().is_none_or(|origin| origin == url.origin()) {
         return false;
     }
     crate::orb::blocks_image_headers(headers)
@@ -2637,6 +2871,7 @@ impl Fetcher {
             content_length: o.content_length,
             kind: o.kind,
             url_list: o.url_list,
+            opaque: o.opaque,
             raw_head: o.raw_head,
             body: o.body,
             abort: o.body_abort.map(|a| Box::new(move || a.cancel()) as crate::broker::AbortHandle),
@@ -2682,6 +2917,7 @@ impl Fetcher {
             html.push_str("</ul></body></html>");
             return Ok(Response {
                 url: url.clone(),
+                opaque: false,
                 status: 200,
                 content_type: "text/html".into(),
                 charset: Some("utf-8".into()),
@@ -2697,6 +2933,7 @@ impl Fetcher {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         Ok(Response {
             url: url.clone(),
+            opaque: false,
             status: 200,
             content_type: mime_for_extension(ext).into(),
             charset: None,
@@ -2798,18 +3035,18 @@ fn sends_fetch_metadata(url: &Url) -> bool {
 }
 
 /// `Sec-Fetch-Site` for a request to `url` initiated from `initiator`.
-pub(crate) fn fetch_site(initiator: Option<&Url>, url: &Url) -> &'static str {
-    match initiator {
-        None => "none",
-        Some(i) if !i.is_http() => "none",
-        Some(i) if i.origin() == url.origin() => "same-origin",
-        Some(i) if i.scheme == url.scheme && site_of(&i.host) == site_of(&url.host) => "same-site",
-        Some(_) => "cross-site",
+pub(crate) fn fetch_site(client: &Initiator, url: &Url) -> &'static str {
+    match client {
+        Initiator::Browser => "none",
+        Initiator::Opaque(_) => "cross-site",
+        Initiator::Page(i) if i.origin() == url.origin() => "same-origin",
+        Initiator::Page(i) if i.scheme == url.scheme && site_of(&i.host) == site_of(&url.host) => "same-site",
+        Initiator::Page(_) => "cross-site",
     }
 }
 
 /// The headers Chrome sends for a request of `dest` to `url`.
-pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Option<&Url>, accept_language: &str) -> Vec<(String, String)> {
+pub fn browser_headers(dest: Destination, method: &str, url: &Url, client: &Initiator, accept_language: &str) -> Vec<(String, String)> {
     let mut h: Vec<(String, String)> = Vec::with_capacity(12);
     let mut push = |k: &str, v: &str| h.push((k.to_string(), v.to_string()));
     let brand = crate::ua_hints::default_sec_ch_ua();
@@ -2822,7 +3059,7 @@ pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Op
         push("Upgrade-Insecure-Requests", "1");
     }
     push("Accept", accept);
-    let site = fetch_site(initiator, url);
+    let site = fetch_site(client, url);
     if sends_fetch_metadata(url) {
         push("Sec-Fetch-Site", site);
         push("Sec-Fetch-Mode", mode);
@@ -2832,8 +3069,8 @@ pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Op
         push("Sec-Fetch-Dest", dest_name(dest));
     }
     if mode == "cors" && (site != "same-origin" || method != "GET") {
-        if let Some(i) = initiator.filter(|i| i.is_http()) {
-            push("Origin", &i.origin());
+        if let Some(origin) = client.origin() {
+            push("Origin", &origin);
         }
     }
     push("Accept-Encoding", "gzip, deflate, br, zstd");
@@ -2862,7 +3099,7 @@ fn fetch_data(url: &Url) -> Result<Response, FetchError> {
     let header = crate::mime::parse_and_serialize(&mime).unwrap_or_else(|| "text/plain;charset=US-ASCII".into());
     let essence = header.split(';').next().unwrap_or("").to_string();
     let charset = crate::mime::charset(&header);
-    Ok(Response { url: url.clone(), status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None })
+    Ok(Response { url: url.clone(), opaque: false, status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None })
 }
 
 /// `mime` without a final `;` + spaces + `base64` (ASCII case-insensitive),
@@ -2941,6 +3178,40 @@ pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, Fetc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_navigation_back_from_another_origin_still_needs_timing_allow_origin() {
+        let urls: Vec<Url> = ["http://a.test/1", "http://b.test/2", "http://a.test/3"].iter().map(|u| Url::parse_absolute(u).unwrap()).collect();
+        let mut event = TimingEvent {
+            request_url: urls[0].clone(), url: urls[2].clone(), url_list: urls, dest: Destination::IFrame,
+            beacon: false, render_blocking: false, started: std::time::Instant::now(), response_at: std::time::Instant::now(),
+            status: 200, response_type: "basic", redirected: true, content_type: String::new(), content_disposition: None,
+            content_encoding: String::new(), content_length: None, hop_timing_allow: vec![Some("*".into()), Some("*".into()), None],
+            cors_request: false, cors_credentials: false, cors_headers: Vec::new(),
+        };
+        assert!(!event.timing_allowed("http://a.test"));
+        event.hop_timing_allow[2] = Some("*".into());
+        assert!(event.timing_allowed("http://a.test"));
+    }
+
+    #[test]
+    fn timing_allow_and_cors_checks_of_an_opaque_origin() {
+        let url = Url::parse_absolute("http://a.test/x.png").unwrap();
+        let mut event = TimingEvent {
+            request_url: url.clone(), url: url.clone(), url_list: vec![url], dest: Destination::Image,
+            beacon: false, render_blocking: false, started: std::time::Instant::now(), response_at: std::time::Instant::now(),
+            status: 200, response_type: "basic", redirected: false, content_type: String::new(), content_disposition: None,
+            content_encoding: String::new(), content_length: None, hop_timing_allow: vec![None],
+            cors_request: false, cors_credentials: false, cors_headers: Vec::new(),
+        };
+        assert!(event.timing_allowed("http://a.test") && event.cors_same_origin("http://a.test"));
+        // An opaque origin is same-origin with nothing and only "*" or "null" name it.
+        assert!(!event.timing_allowed("null") && !event.cors_same_origin("null"));
+        for (value, allowed) in [("http://a.test", false), ("x, null", true), ("*", true)] {
+            event.hop_timing_allow = vec![Some(value.to_string())];
+            assert_eq!(event.timing_allowed("null"), allowed, "{value}");
+        }
+    }
 
     #[test]
     fn response_tee_is_driven_by_either_branch_and_queues_for_the_slower_one() {
@@ -3068,7 +3339,7 @@ mod tests {
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: max-age=600\r\nConnection: close\r\nX-Raw: x\x80x\r\nX-Utf8: x\xc3\xa9x\r\n\r\n").unwrap();
         });
         let fetcher = Fetcher::isolated();
-        let request = Request::get(url);
+        let request = Request::get(url).from_client(crate::Initiator::Browser);
         let native = fetcher.request(&request).unwrap();
         server.join().unwrap();
         assert_eq!(native.header("x-raw"), Some("x\u{fffd}x"));
@@ -3272,9 +3543,9 @@ mod tests {
         });
         let client = Fetcher::default();
         let url = |path| Url::parse_absolute(&format!("{origin}{path}")).unwrap();
-        let get = Request::get(url("/bodyless")).with_header("content-type", "text/plain");
+        let get = Request::get(url("/bodyless")).from_client(crate::Initiator::Browser).with_header("content-type", "text/plain");
         client.fetch_api(&get).unwrap();
-        let post = Request::post(url("/redirect"), Body { content_type: "text/plain".into(), data: b"one".to_vec() })
+        let post = Request::post(url("/redirect"), Body { content_type: "text/plain".into(), data: b"one".to_vec() }).from_client(crate::Initiator::Browser)
             .with_header("content-language", "en");
         let reply = client.fetch_api(&post).unwrap();
         assert!(reply.redirected);
@@ -3313,14 +3584,14 @@ mod tests {
             socket.write_all(b"HTTP/1.1 204 No Content\r\nCache-Control: max-age=600\r\nConnection: close\r\n\r\n").unwrap();
         });
         let fetcher = Fetcher::isolated();
-        let first = fetcher.fetch_api_stream_async(Request::get(url.clone())).recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let first = fetcher.fetch_api_stream_async(Request::get(url.clone()).from_client(crate::Initiator::Browser)).recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         assert_eq!(first.head.response.status, 204);
         server.join().unwrap();
         // The fetch thread stores the response once it has read it to its
         // end; the server is gone, so only the HTTP cache can answer.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let second = loop {
-            match fetcher.fetch_api_stream_async(Request::get(url.clone())).recv_timeout(Duration::from_secs(2)) {
+            match fetcher.fetch_api_stream_async(Request::get(url.clone()).from_client(crate::Initiator::Browser)).recv_timeout(Duration::from_secs(2)) {
                 Ok(Ok(r)) => break r,
                 _ if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
                 other => panic!("not served from the HTTP cache: {:?}", other.map(|r| r.map(|r| r.head.response.status))),
@@ -3361,7 +3632,7 @@ mod tests {
             assert_eq!(socket.read(&mut [0]).unwrap(), 0);
         });
         let url = Url::parse_absolute(&format!("http://{addr}/body")).unwrap();
-        let started = Fetcher::default().fetch_api_stream_async(Request::get(url));
+        let started = Fetcher::default().fetch_api_stream_async(Request::get(url).from_client(crate::Initiator::Browser));
         let stream = started.recv_timeout(deadline).unwrap().unwrap();
         assert_eq!(stream.head.response.status, 200);
         let body = stream.body.unwrap();
@@ -3574,7 +3845,7 @@ mod tests {
         // A cross-site subresource of an http(s) page: blocked (by the
         // filter lists, or the fallback list while they are being built).
         let mut req = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);
-        req.initiator = Some(Url::parse_absolute("https://news.example/").unwrap());
+        req.set_client(Initiator::of(&Url::parse_absolute("https://news.example/").unwrap()));
         assert!(matches!(f.request(&req), Err(FetchError::Blocked(_))));
         // Without an http(s) initiator (internal pages): not checked.
         let internal = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);

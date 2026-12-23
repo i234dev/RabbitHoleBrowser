@@ -60,6 +60,9 @@ pub struct ModuleState {
     pub import_map_nodes: HashSet<NodeId>,
     /// Whether the document has been scanned for import maps at least once.
     pub scanned: bool,
+    /// Modules fetched with `crossorigin=use-credentials`: what they import
+    /// is requested with credentials too.
+    pub include_credentials: HashSet<String>,
     /// A module of the graph being loaded could not be fetched (an error
     /// event at the script element, not a reported exception).
     pub fetch_failed: bool,
@@ -401,7 +404,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     let directive = kind.directive();
     // Imports carry the nonce of the script that imports them.
     let nonce = crate::csp::nonce_for(realm, referrer);
-    let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, redirected: bool| match crate::csp::worker_graph_blocks(realm, u, redirected) {
+    let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, from: Option<&rabbithole_net::Url>| match crate::csp::worker_graph_blocks(realm, u, from) {
         Some(blocked) => {
             // A static import the creator's policy refuses is a failure to
             // load the worker's module graph, not an exception it threw.
@@ -410,9 +413,9 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
             }
             blocked
         }
-        None => crate::csp::blocks_module(realm, directive, u, nonce.as_deref(), redirected),
+        None => crate::csp::blocks_module(realm, directive, u, nonce.as_deref(), from),
     };
-    if graph_check(realm, &url, false) {
+    if graph_check(realm, &url, None) {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
         if !realm.is_dynamic_module_load() {
             host::log("error", &msg);
@@ -446,14 +449,16 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
         r
     } else {
         let (request, guard) = import_request(realm, referrer, &url, kind, nonce.as_deref());
-        ImportResponse::new(with_env(|env| env.fetch(request)), guard)
+        // What `import()` asks for is the realm's own request.
+        let dynamic = realm.is_dynamic_module_load();
+        ImportResponse::new(with_env(|env| if dynamic { env.fetch(request) } else { env.fetch_as_creator(request) }), guard)
     };
     // Content Security Policy after a redirect: the redirect targets in
     // violation are reported, else the final URL is checked (with the
     // directive of the module's type).
     let mut redirect_blocked = false;
     for target in &targets {
-        redirect_blocked |= graph_check(realm, target, true);
+        redirect_blocked |= graph_check(realm, target, Some(&url));
     }
     if redirect_blocked {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
@@ -464,7 +469,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     }
     if let (Ok(r), true) = (&resp, targets.is_empty()) {
         let redirected = r.url.without_fragment() != url.without_fragment();
-        if redirected && graph_check(realm, &r.url, true) {
+        if redirected && graph_check(realm, &r.url, Some(&url)) {
             let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
             if !realm.is_dynamic_module_load() {
                 host::log("error", &msg);
@@ -551,7 +556,7 @@ pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value
             return Ok(Value::Null);
         }
         let local = url.scheme == "blob";
-        if crate::csp::blocks(realm, "script-src-elem", &url, false, None) {
+        if crate::csp::blocks(realm, "script-src-elem", &url, None, None) {
             return Ok(Value::Null);
         }
         let key = url.to_string();
@@ -559,7 +564,7 @@ pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value
         let resp = if local {
             crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}"))
         } else {
-            let mut request = module_request(&url, referer.clone(), ModuleKind::JavaScript).with_dest(destination).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+            let mut request = module_request(&url, referer.clone(), ModuleKind::JavaScript).with_dest(destination);
             if let Some((check, g)) = crate::csp::redirect_check(crate::csp::RedirectKind::Url("script-src-elem")) {
                 request.redirect_check = Some(check);
                 guard = Some(g);
@@ -570,10 +575,10 @@ pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value
         let targets = guard.map(|g| g.take()).unwrap_or_default();
         let mut blocked = false;
         for target in &targets {
-            blocked |= crate::csp::blocks(realm, "script-src-elem", target, true, None);
+            blocked |= crate::csp::blocks(realm, "script-src-elem", target, Some(&url), None);
         }
         let Ok(resp) = resp else { return Ok(Value::Null) };
-        if blocked || (targets.is_empty() && !local && resp.url.without_fragment() != url.without_fragment() && crate::csp::blocks(realm, "script-src-elem", &resp.url, true, None)) {
+        if blocked || (targets.is_empty() && !local && resp.url.without_fragment() != url.without_fragment() && crate::csp::blocks(realm, "script-src-elem", &resp.url, Some(&url), None)) {
             return Ok(Value::Null);
         }
         if resp.status >= 400 || !ModuleKind::JavaScript.accepts(&url, &resp.content_type) {
@@ -604,7 +609,8 @@ pub(crate) fn worklet_function_native(realm: &mut Realm, _this: Value, args: &[V
     realm.eval(&format!("(function({params}) {{\n{source}\n}})"), &url)
 }
 
-/// A module script request with the document's referrer policy.
+/// A module script request with the document's referrer policy: a CORS
+/// request, as module scripts always are.
 fn module_request(url: &Url, referer: Url, kind: ModuleKind) -> rabbithole_net::Request {
     let policy = crate::window::request_referrer_policy();
     // The request's destination follows the module type: JSON and text
@@ -616,11 +622,10 @@ fn module_request(url: &Url, referer: Url, kind: ModuleKind) -> rabbithole_net::
         ModuleKind::Json => (rabbithole_net::Destination::Empty, Some("json")),
         ModuleKind::Text => (rabbithole_net::Destination::Empty, Some("text")),
     };
-    // Module scripts are fetched in `cors` mode with `same-origin` credentials.
     let mut request = rabbithole_net::Request::get(url.clone()).with_dest(dest).with_referer(referer).with_referrer_policy(policy);
     request.metadata_dest = name;
-    request.metadata_mode = Some("cors");
-    request.credentials = rabbithole_net::CredentialsMode::SameOrigin;
+    // (The environment that sends it says whose request it is.)
+    request.cors_from(false);
     request
 }
 
@@ -631,6 +636,16 @@ fn import_request(realm: &Realm, referrer: &str, url: &Url, kind: ModuleKind, no
     let mut request = module_request(url, referer, kind);
     if let Some(p) = state().borrow().script_referrer_policies.get(referrer).copied() {
         request.referrer_policy = p;
+    }
+    {
+        let state = state();
+        let mut st = state.borrow_mut();
+        if st.modules.include_credentials.contains(referrer) {
+            st.modules.include_credentials.insert(url.to_string());
+            if url.is_http() {
+                request.credentials = rabbithole_net::CredentialsMode::Include;
+            }
+        }
     }
     let guard = crate::csp::module_redirect_check(realm, kind.directive(), nonce).map(|(check, guard)| {
         request.redirect_check = Some(check);
@@ -683,7 +698,8 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
             }
         }
         let (request, guard) = import_request(realm, &referrer, &url, ModuleKind::JavaScript, nonce.as_deref());
-        if let Some(rx) = with_env(|env| env.fetch_background(request)) {
+        let dynamic = realm.is_dynamic_module_load();
+        if let Some(rx) = with_env(|env| if dynamic { env.fetch_background(request) } else { env.fetch_background_as_creator(request) }) {
             state().borrow_mut().modules.prefetch.in_flight.insert(key, PendingImport { rx, guard });
         }
     }
@@ -880,6 +896,7 @@ mod tests {
     fn response(url: &Url, source: &str) -> Response {
         Response {
             url: url.clone(),
+            opaque: false,
             status: 200,
             content_type: "text/javascript".into(),
             charset: None,
@@ -985,6 +1002,7 @@ mod tests {
         assert!(result.unwrap_err().contains("Content Security Policy"));
         let violations = host.set_worker_graph_csp(None);
         assert_eq!(violations.len(), 1);
-        assert_eq!(violations[0].1, target);
+        // The report names what was asked for, not where the redirect led.
+        assert_eq!(violations[0].1, request.url);
     }
 }

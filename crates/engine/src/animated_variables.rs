@@ -275,7 +275,7 @@ pub(super) fn add(a: &Value, b: &Value, accumulate: bool) -> Option<Val> {
 }
 
 pub(super) fn append_frames(
-    page: &Page, style: &ComputedStyle, decls: &[Declaration],
+    page: &Page, style: &ComputedStyle, parent: &ComputedStyle, decls: &[Declaration],
     root_fs: f32, viewport: (f32, f32), out: &mut Vec<(Prop, Val)>,
 ) {
     let Some(engine) = page.incr.style_engine() else { return };
@@ -286,11 +286,29 @@ pub(super) fn append_frames(
         // A value invalid at computed-value time (an unresolved var(), a
         // mismatch) is a discrete value of its own: it never interpolates
         // and does not become an additive base for later effects.
-        match registered::compute(&reg.syntax, &d.value, &ctx) {
+        let wide = css_wide_value(reg, &d.name, &d.value, parent);
+        match wide.or_else(|| registered::compute(&reg.syntax, &d.value, &ctx)) {
             Some(tokens) => out.push((key(&d.name, reg), typed(reg, &tokens, &ctx, style.color))),
             None => out.push((key(&d.name, reg), Val::Custom(Rc::new(Value::Discrete(Rc::from(d.value.as_slice())))))),
         }
     }
+}
+
+/// The computed value of a CSS-wide keyword in a keyframe (CSS Animations 1
+/// §3, CSS Properties and Values 1 §2.4): `inherit` takes the parent's value,
+/// `unset` does so only for an inheriting property, and otherwise the value
+/// is the registered initial one.
+fn css_wide_value(reg: &Registration, name: &str, value: &[Token], parent: &ComputedStyle) -> Option<Vec<Token>> {
+    let parts = values::components(value);
+    let [keyword] = parts.as_slice() else { return None };
+    let inherit = match values::ident(keyword)?.as_str() {
+        "inherit" => true,
+        "initial" => false,
+        "unset" => reg.inherits,
+        _ => return None,
+    };
+    let inherited = inherit.then(|| parent.registered_value(name)).flatten();
+    inherited.or(reg.initial.as_deref()).map(<[Token]>::to_vec)
 }
 
 fn references_var(tokens: &[Token]) -> bool {

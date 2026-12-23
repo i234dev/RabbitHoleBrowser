@@ -50,7 +50,7 @@ pub fn definitions() -> Vec<Value> {
                 "max_tokens": { "type": "integer", "description": "Full-snapshot budget (default 2500; implies snapshot=true)" },
                 "bot": { "type": "boolean", "description": "RabbitHoleBot headers + robots.txt; default false (browser headers)" },
                 "robots": { "type": "boolean", "description": "Respect robots.txt; defaults to bot mode" },
-                "allowlist": { "type": "array", "items": { "type": "string" }, "description": "Only allow these domains from now on" },
+                "allowlist": { "type": "array", "items": { "type": "string" }, "description": "Narrow --allow domains; [] resets" },
                 "javascript": { "type": "boolean" },
                 "dialog": dialog
             }, "required": ["url"] } }),
@@ -525,6 +525,21 @@ fn action_ref(agent: &mut Agent, ti: usize, a: &Value) -> Result<Option<String>,
     Ok(Some(if is_form { format!("@f{}", refs.assign_form(frame, node)) } else { format!("@e{}", refs.assign(frame, node, &role, &name)) }))
 }
 
+/// `open allowlist=`: a list that names nothing usable is refused rather
+/// than read as "no restriction"; an empty array drops the narrowing.
+fn open_allowlist(a: &Value) -> Result<Option<Vec<String>>, String> {
+    let list = match a.get("allowlist") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err("allowlist needs an array of domains".into()),
+    };
+    let domains: Vec<String> = list.iter().filter_map(Value::as_str).map(str::trim).filter(|d| !d.is_empty()).map(str::to_string).collect();
+    if domains.is_empty() && !list.is_empty() {
+        return Err("allowlist needs at least one domain (an empty array removes it)".into());
+    }
+    Ok(Some(domains))
+}
+
 fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     let url = s(a, "url").ok_or("open needs url")?.to_string();
     // Validate search arguments before changing the current page.
@@ -532,6 +547,7 @@ fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     let terms = search_terms(a, "find")?;
     let window = search_window(a.get("window"), "window")?;
     let limit = n(a, "limit").map(|x| x as usize).unwrap_or(20).max(1);
+    let allowlist = open_allowlist(a)?;
     if let Some(bot) = b(a, "bot") {
         agent.set_bot(bot);
     } else if let Some(bh) = b(a, "browser_headers") {
@@ -541,8 +557,8 @@ fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     if let Some(r) = b(a, "robots") {
         agent.set_robots(r);
     }
-    if let Some(list) = a.get("allowlist").and_then(Value::as_array) {
-        agent.cfg.allowlist = list.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+    if let Some(domains) = allowlist {
+        agent.policy.narrow(domains);
     }
     if let Some(js) = b(a, "javascript") {
         agent.engine.scripting = js;
@@ -576,7 +592,7 @@ fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             if let Some(p) = dialog_policy(a) {
                 agent.tabs[ti].dialog_policy = p;
             }
-            agent.navigate(ti, Request::get(parsed), true)?
+            agent.navigate(ti, Request::get(parsed).from_client(rabbithole_engine::net::Initiator::Browser), true)?
         }
     };
     let ti = agent.tab_index()?;
@@ -1759,7 +1775,7 @@ fn tabs(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             match s(a, "url") {
                 Some(u) => {
                     let url = Url::parse(u).ok_or_else(|| format!("invalid URL: {u}"))?;
-                    let report = agent.navigate(ti, Request::get(url), true)?;
+                    let report = agent.navigate(ti, Request::get(url).from_client(rabbithole_engine::net::Initiator::Browser), true)?;
                     let id = agent.tabs[ti].id;
                     Ok(Out::text(format!("New tab t{id}\n{}{}", report, agent.snapshot_text(ti, SNAPSHOT_TOKENS, None, false, false)?)))
                 }

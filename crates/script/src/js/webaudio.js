@@ -361,7 +361,8 @@
     decodeAudioData(data, ok, fail) {
       const ctx = this;
       return new Promise((resolve, reject) => {
-        if (!(data instanceof ArrayBuffer)) { const e = new TypeError("Failed to execute 'decodeAudioData' on 'BaseAudioContext': parameter 1 is not of type 'ArrayBuffer'."); if (fail) fail(e); reject(e); return; }
+        if (N.isArrayBuffer(data) && N.bufferSourceDetached(data)) { const e = domError("Failed to execute 'decodeAudioData' on 'BaseAudioContext': the ArrayBuffer is detached.", 'DataCloneError'); if (typeof fail === 'function') fail(e); reject(e); return; }
+        if (!N.isArrayBuffer(data)) { const e = new TypeError("Failed to execute 'decodeAudioData' on 'BaseAudioContext': parameter 1 is not of type 'ArrayBuffer'."); if (fail) fail(e); reject(e); return; }
         setTimeout(() => {
           const r = N.waDecode(data, ctx[S].rate);
           if (typeof r === 'string') { const e = domError(r, 'EncodingError'); if (typeof fail === 'function') fail(e); reject(e); return; }
@@ -397,8 +398,7 @@
       const rate = options && options.sampleRate ? +options.sampleRate : RATE;
       initContext(c, rate, 'suspended');
       // Autoplay policy: running after a user gesture (or RH_AUTOPLAY).
-      const ua = g.navigator && g.navigator.userActivation;
-      if ((ua && ua.hasBeenActive) || N.mediaAutoplayEnv()) setState(c, 'running');
+      if (N.hasStickyActivation() || N.mediaAutoplayEnv()) setState(c, 'running');
       return c;
     }
     get baseLatency() { return 0.01; }

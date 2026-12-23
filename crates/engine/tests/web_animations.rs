@@ -696,3 +696,156 @@ fn script_animations_apply_to_pseudo_elements() {
     );
     assert_eq!(logs(&mut p), vec!["rgb(100, 50, 150)|1|0.5|rgb(0, 0, 0)"]);
 }
+
+#[test]
+fn get_animations_exposes_pseudo_element_animations_in_composite_order() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>
+            @keyframes a { from { margin-left: 1px } to { margin-left: 2px } }
+            #p, #p::before, #p::after, #p::marker, #c { animation: a 100s }
+            #p { display: list-item }
+            #p::before, #p::after { content: "x" }
+        </style>
+        <div id=p><div id=c></div></div>
+        <script>
+            const p = document.getElementById('p'), seen = [];
+            p.onanimationstart = (e) => seen.push(e.target.id + e.pseudoElement);
+            const name = (a) => a.effect.target.id + (a.effect.pseudoElement || '');
+            console.log(document.getAnimations().map(name).join(' '));
+            console.log(p.getAnimations().map(name).join(' '));
+            console.log(p.getAnimations({ subtree: true }).length);
+            requestAnimationFrame(() => requestAnimationFrame(() => console.log(seen.join(' '))));
+        </script>"#);
+    e.settle_for_snapshot(&mut p, std::time::Duration::from_millis(100));
+    let all = "p p::marker p::before p::after c";
+    assert_eq!(logs(&mut p), [all, "p", "5", all]);
+}
+
+#[test]
+fn a_css_animation_dropped_by_style_is_ordered_by_when_it_is_played_again() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>@keyframes a { to { margin-left: 2px } } @keyframes b { to { margin-top: 2px } }</style>
+        <div id=t style="animation: a 100s, b 100s; width: 10px"></div>
+        <script>
+            const t = document.getElementById('t');
+            const [a, b] = document.getAnimations();
+            t.style.animation = '';
+            console.log(document.getAnimations().length);
+            b.play();
+            a.play();
+            console.log(document.getAnimations().map((x) => x.animationName).join(' '));
+        </script>"#);
+    assert_eq!(logs(&mut p), ["0", "b a"]);
+}
+
+#[test]
+fn get_animations_sees_a_rule_inserted_through_the_cssom() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>@keyframes a {} div::after { content: '' }</style>
+        <script>
+            const s = document.createElement('style');
+            document.head.appendChild(s);
+            s.sheet.insertRule('#t::after { animation: a 100s }', 0);
+            const t = document.body.appendChild(document.createElement('div'));
+            t.id = 't';
+            console.log(document.getAnimations().map((x) => x.effect.pseudoElement).join());
+        </script>"#);
+    assert_eq!(logs(&mut p), ["::after"]);
+}
+
+#[test]
+fn search_text_is_a_highlight_and_highlight_styles_do_not_see_history() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>
+            #wrap { color: lime }
+            #wrap::selection, #wrap::search-text { color: cyan; background-color: blue }
+            #t::selection, #t::search-text { color: currentcolor; background-color: currentcolor }
+            a::selection { color: lime } a:visited::selection { color: yellow }
+        </style>
+        <div id=wrap><span id=t>x</span></div><a id=a href="">y</a>
+        <script>
+            const s = (id, p) => getComputedStyle(document.getElementById(id), p);
+            console.log(['::search-text', '::search-text:current', '.a::search-text:not(:current)', '::search-text:hover', '::search-text:past', '::search-text.a']
+                .map((x) => CSS.supports('selector(' + x + ')')).join(' '));
+            for (const p of ['::selection', '::search-text']) console.log(s('t', p).color, s('t', p).backgroundColor);
+            console.log(s('a', '::selection').color);
+        </script>"#);
+    assert_eq!(logs(&mut p), ["true true true false false false", "rgb(0, 255, 0) rgb(0, 255, 0)", "rgb(0, 255, 0) rgb(0, 255, 0)", "rgb(0, 255, 0)"]);
+}
+
+#[test]
+fn marker_takes_its_user_agent_defaults_and_is_hit_as_its_list_item() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>
+            body { margin: 0 } ol { margin: 0; padding-left: 100px }
+            li { text-transform: lowercase; text-indent: 1px; line-height: 40px; font-size: 20px; list-style-type: "XX" }
+        </style>
+        <ol><li id=t>item</li></ol>
+        <script>
+            const t = document.getElementById('t'), m = getComputedStyle(t, '::marker');
+            console.log(m.textTransform, m.textIndent, m.display);
+            const r = t.getBoundingClientRect();
+            console.log(document.elementFromPoint(r.left - 10, r.top + 20).id);
+        </script>"#);
+    assert_eq!(logs(&mut p), ["none 0px inline-block", "t"]);
+}
+
+#[test]
+fn keyframe_values_follow_the_styles_and_registrations_they_depend_on() {
+    // CSS Animations 1 §3 and Properties and Values 1 §2.4: `currentcolor`
+    // and `inherit` in a keyframe are computed from the current styles, and
+    // `inherit`/`initial` of a registered property from its registration.
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>
+            @property --c { syntax: "<color>"; inherits: false; initial-value: black }
+            @property --l { syntax: "<length>"; inherits: false; initial-value: 0px }
+            @keyframes color { from { --c: currentcolor } to { --c: rgb(200, 200, 200) } }
+            @keyframes length { from { --l: inherit } to { --l: 300px } }
+            #outer { color: rgb(100, 100, 100); --l: 100px }
+            #c { animation: color 100s -50s linear paused }
+            #l { animation: length 100s -50s linear paused }
+        </style>
+        <div id=outer><div id=c></div><div id=l></div></div>
+        <script>
+            const read = () => console.log(getComputedStyle(c).getPropertyValue('--c'), getComputedStyle(l).getPropertyValue('--l'));
+            read();
+            outer.style.color = 'rgb(50, 50, 50)';
+            outer.style.setProperty('--l', '200px');
+            read();
+        </script>"#);
+    assert_eq!(logs(&mut p), ["rgb(150, 150, 150) 200px", "rgb(125, 125, 125) 250px"]);
+}
+
+#[test]
+fn removing_an_element_cancels_its_animation_and_transition() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>@keyframes a { to { margin-left: 100px } } #a { animation: a 100s paused } #t { transition: margin-left 100s }</style>
+        <div id=a></div><div id=t></div>
+        <script>
+            a.onanimationcancel = () => console.log('animationcancel');
+            t.ontransitioncancel = () => console.log('transitioncancel');
+            setTimeout(() => { getComputedStyle(t).marginLeft; t.style.marginLeft = '10px'; getComputedStyle(t).marginLeft; }, 0);
+            setTimeout(() => { a.remove(); t.remove(); }, 20);
+        </script>"#);
+    e.settle_for_snapshot(&mut p, std::time::Duration::from_millis(200));
+    let mut seen = logs(&mut p);
+    seen.sort();
+    assert_eq!(seen, ["animationcancel", "transitioncancel"]);
+}
+
+#[test]
+fn revert_layer_in_a_keyframe_keeps_the_underlying_value() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>@keyframes r { from, to { width: revert-layer } } img { animation: r 2s -1s paused }</style>
+        <img width=44 height=33>
+        <script>console.log(getComputedStyle(document.querySelector('img')).width)</script>"#);
+    assert_eq!(logs(&mut p), ["44px"]);
+}

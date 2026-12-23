@@ -23,6 +23,21 @@ fn sites(template: &str, port: u16) -> String {
         .replace("$C", &format!("http://next.localhost:{port}"))
 }
 
+const CANVAS_PICTURE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='20' height='10'/></svg>";
+
+const CANVAS_OWNER: &str = r#"<!doctype html><script>
+const read = src => new Promise(done => {
+    const img = new Image(); img.crossOrigin = 'anonymous';
+    img.onerror = () => done('error');
+    img.onload = () => {
+        const c = document.createElement('canvas'); c.getContext('2d').drawImage(img, 0, 0);
+        try { c.toDataURL(); done('read'); } catch (e) { done(e.name); }
+    };
+    img.src = src;
+});
+Promise.all([read('$B/canvas-granted.svg'), read('$B/canvas-refused.svg')]).then(a => window.answers = a.join('/'));
+</script>"#;
+
 // Only fixed status codes leave either realm. Never include generated
 // bytes or UUIDs in the session driver, postMessage payloads or diagnostics.
 const RANDOM_PROBE: &str = r#"<!doctype html><script>
@@ -476,6 +491,17 @@ const MATTE_LOCAL_MIDDLE: &str = r#"<!doctype html><style>html,body{margin:0;bac
 <script>addEventListener('message', e => { if (e.origin === '$B' && e.data === 'clicked') parent.childClicks++; });</script>
 <body><iframe src="$B/matte-child" style="position:absolute;left:20px;top:20px;width:200px;height:100px;border:0"></iframe>"#;
 
+const LATE_OWNER: &str = r#"<!doctype html><title>late</title>
+<script src="/late-first"></script>
+<script>note('inline'); document.write('<script>note("written")<\/script>'); note('after');
+addEventListener('load', () => note('load'));</script>
+<script type="module">note('module');</script>
+<script defer src="/late-script?deferred"></script>
+<script type="module" src="/late-script?modulefile"></script>
+<script async src="/late-script?async"></script>
+<body onclick="note('click')"><iframe src="/late-parent"></iframe><iframe src="/late-top"></iframe><iframe src="/late-element"></iframe>
+<script>note('last');</script>"#;
+
 const MATTE_LEAF: &str = r#"<!doctype html><style>html,body{margin:0;background:#33bb33;height:100%}</style><body>"#;
 
 fn matte_page(path: &str) -> Option<String> {
@@ -628,6 +654,26 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let mut content_type = "Content-Type: text/html\r\n";
     let body = match path {
         "/random-owner" => format!("{RANDOM_PROBE}{RANDOM_OWNER}"),
+        "/timing-owner" => format!(r#"<!doctype html>{TIMING_REPORT}<script>
+            addEventListener('message', e => {{ window.child = e.data; }});
+            </script><img src="/timing-own.svg"><img src="/timing-hop"><iframe src="$B/timing-peer"></iframe>"#),
+        "/timing-peer" => format!(r#"<!doctype html>{TIMING_REPORT}<img src="/timing-peer.svg"><script>
+            addEventListener('load', () => parent.postMessage(report(), '$A'));</script>"#),
+        "/timing-own.svg" | "/timing-peer.svg" | "/timing-end.svg" => {
+            content_type = "Content-Type: image/svg+xml\r\n";
+            headers = "Timing-Allow-Origin: *\r\n";
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#.into()
+        }
+        "/timing-hop" => {
+            status = "302 Found";
+            headers = "Location: $B/timing-back\r\nTiming-Allow-Origin: *\r\n";
+            String::new()
+        }
+        "/timing-back" => {
+            status = "302 Found";
+            headers = "Location: $A/timing-end.svg\r\nTiming-Allow-Origin: *\r\n";
+            String::new()
+        }
         "/random-peer" => format!("{RANDOM_PROBE}<body>peer<script>parent.postMessage(window.randomStatus, '$A');</script>"),
         "/dense-owner" => r#"<!doctype html><style>
             body{margin:0}iframe{position:fixed;inset:0;border:0;width:100vw;height:100vh}
@@ -730,8 +776,45 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/consent-owner" => CONSENT_OWNER.into(),
         "/consent-ui" => CONSENT_UI.into(),
         "/channel-owner" => CHANNEL_OWNER.into(),
+        "/types-owner" => TYPES_OWNER.into(),
+        "/types-child" => TYPES_CHILD.into(),
+        "/module-owner" => MODULE_OWNER.into(),
+        "/module-middle" => MODULE_MIDDLE.into(),
+        "/module-leaf" => MODULE_LEAF.into(),
+        "/clone-types.js" => {
+            content_type = "Content-Type: text/javascript\r\n";
+            CLONE_TYPES.into()
+        }
+        "/tamper-owner" => TAMPER_OWNER.into(),
+        "/tamper-child" => TAMPER_CHILD.into(),
+        "/realm-tamper.js" => {
+            content_type = "Content-Type: text/javascript\r\n";
+            TAMPER_SCRIPT.into()
+        }
+        "/frame-calls" => FRAME_CALLS.into(),
         "/channel-child" => CHANNEL_CHILD.into(),
         "/peer-owner" => PEER_OWNER.into(),
+        // Scripts of every kind, all slow, around frames that reach this page
+        // before the first of them arrives.
+        "/late-owner" => LATE_OWNER.into(),
+        "/late-first" => {
+            content_type = "Content-Type: text/javascript\r\n";
+            thread::sleep(Duration::from_millis(1500));
+            "window.ran = window.ran || []; function note(what) { ran.push(what); } note('first');".into()
+        }
+        "/late-parent" => "<!doctype html><script>parent.early = (parent.early || '') + 'p' + typeof parent.ran;</script>".into(),
+        "/late-top" => "<!doctype html><script>top.early = (top.early || '') + 't' + top.document.title;</script>".into(),
+        "/late-element" => "<!doctype html><script>var w = frameElement.ownerDocument.defaultView; w.early = (w.early || '') + 'e' + w.document.readyState;</script>".into(),
+        "/late-start" => "<!doctype html><script>reached = 0; addEventListener('message', () => reached++);</script>start".into(),
+        "/late-popup" => "<!doctype html><script>setInterval(() => opener.postMessage('hello', '*'), 20);</script>popup".into(),
+        _ if path.starts_with("/late-script?") => {
+            content_type = "Content-Type: text/javascript\r\n";
+            thread::sleep(Duration::from_millis(1500));
+            match path.rsplit('?').next().unwrap() {
+                "async" => "window.asyncRan = (window.asyncRan || 0) + 1;".into(),
+                kind => format!("note('{kind}');"),
+            }
+        }
         "/peer-input" => PEER_INPUT.into(),
         "/peer-output" => PEER_OUTPUT.into(),
         "/input-owner" => INPUT_OWNER.into(),
@@ -823,6 +906,12 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             parent.postMessage('landed','$A');
             </script>"#.into(),
         "/again" => AGAIN.into(),
+        path if path.starts_with("/fs-") => fullscreen_route(path).unwrap(),
+        path if path.starts_with("/policy-") => {
+            let (extra, body) = policy_route(path).unwrap();
+            headers = extra;
+            body
+        }
         "/xfo" => {
             headers = "X-Frame-Options: DENY\r\n";
             DENIED.into()
@@ -840,6 +929,19 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         }
         "/landing" => LANDING.into(),
         "/verify" => "<!doctype html><title>verify</title>".into(),
+        "/canvas-owner" => CANVAS_OWNER.into(),
+        // Another origin's picture, with and without CORS approval.
+        "/canvas-granted.svg" => {
+            content_type = "Content-Type: image/svg+xml\r\n";
+            headers = "Access-Control-Allow-Origin: $A\r\n";
+            CANVAS_PICTURE.into()
+        }
+        // Refused the first time it is asked for, approved after that.
+        "/canvas-refused.svg" => {
+            if seen.lock().unwrap().iter().filter(|r| r.path == path).count() > 1 { headers = "Access-Control-Allow-Origin: $A\r\n"; }
+            content_type = "Content-Type: image/svg+xml\r\n";
+            CANVAS_PICTURE.into()
+        }
         _ => {
             status = "404 Not Found";
             String::new()
@@ -847,6 +949,68 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     };
     let (body, headers) = (sites(&body, port), sites(headers, port));
     write!(stream, "HTTP/1.1 {status}\r\n{content_type}Cache-Control: no-store\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+/// Tells the top which features it may use, under the path's name.
+const POLICY_PROBE: &str = r#"<!doctype html><body><script>
+var may = ['camera', 'autoplay', 'fullscreen', 'microphone'].filter(f => document.permissionsPolicy.allowsFeature(f));
+top.postMessage(location.pathname.slice('/policy-'.length) + ':' + may.join('+'), '*');
+</script>"#;
+
+const POLICY_OWNER: &str = r#"<!doctype html><script>
+window.reports = [];
+addEventListener('message', e => {
+    reports.push(e.data);
+    // Only once its report is in may the frame leave.
+    if (e.data.startsWith('move:')) e.source.postMessage('go', '*');
+});
+</script><body>"#;
+
+fn policy_route(path: &str) -> Option<(&'static str, String)> {
+    let probe = |extra: &str| Some(("", format!("{POLICY_PROBE}{extra}")));
+    match path.strip_prefix("/policy-")? {
+        "owner" => Some(("", format!(r#"{POLICY_OWNER}
+            <iframe allow="camera; autoplay" allowfullscreen src="$B/policy-yes"></iframe>
+            <iframe src="$B/policy-no"></iframe>
+            <iframe id="move" allow="camera; microphone" src="$B/policy-move"></iframe>
+            <iframe allow="camera *; fullscreen *" src="$B/policy-mid"></iframe>"#))),
+        // The owner's own header turns a delegated feature off.
+        "disabled" => Some(("Permissions-Policy: camera=()\r\n", format!(r#"{POLICY_OWNER}
+            <iframe allow="camera; autoplay" src="$B/policy-header"></iframe>"#))),
+        "move" => probe("<script>addEventListener('message', () => { location.href = '$C/policy-moved'; });</script>"),
+        "mid" => probe(r#"<iframe allow="camera; autoplay; microphone" src="$C/policy-leaf"></iframe><iframe src="$C/policy-bare"></iframe>"#),
+        _ => probe(""),
+    }
+}
+
+/// A framed player: a click asks for fullscreen. Tells the top whether it is
+/// fullscreen, how wide it is, and when it is refused.
+const PLAYER: &str = r#"<!doctype html><body style="margin:0"><button style="display:block;width:300px;height:150px">play</button><script>
+var name = location.pathname.slice('/fs-'.length);
+var tell = (what, value) => top.postMessage([name, what, String(value)], '*');
+document.querySelector('button').addEventListener('click', () => document.documentElement.requestFullscreen().catch(() => {}));
+document.addEventListener('fullscreenchange', () => tell('full', document.fullscreenElement !== null));
+document.addEventListener('fullscreenerror', () => tell('refused', true));
+addEventListener('resize', () => tell('width', innerWidth));
+addEventListener('message', e => { if (e.data === 'move') location.href = '$C/fs-next'; });
+tell('ready', true);
+</script>"#;
+
+const PLAYER_OWNER: &str = r#"<!doctype html><style>body{margin:0}iframe{display:block;width:300px;height:150px;border:0}</style>
+<script>
+window.seen = {};
+addEventListener('message', e => { seen[e.data[0] + '.' + e.data[1]] = e.data[2]; });
+window.full = () => document.fullscreenElement ? document.fullscreenElement.id : 'none';
+</script><body>"#;
+
+fn fullscreen_route(path: &str) -> Option<String> {
+    Some(match path.strip_prefix("/fs-")? {
+        "owner" => format!(r#"{PLAYER_OWNER}<iframe id="granted" allow="autoplay; fullscreen" allowfullscreen src="$B/fs-granted"></iframe>
+            <iframe id="denied" src="$B/fs-denied"></iframe>"#),
+        "nested" => format!(r#"{PLAYER_OWNER}<iframe id="mid" allowfullscreen src="$B/fs-mid"></iframe>"#),
+        "mid" => r#"<!doctype html><body style="margin:0"><iframe allowfullscreen style="border:0;width:300px;height:150px" src="$C/fs-leaf"></iframe>"#.into(),
+        _ => PLAYER.into(),
+    })
 }
 
 fn video_document(clip: &str, mime: &str) -> String {
@@ -1048,6 +1212,66 @@ expect-eval window.sheetLoads.indexOf('deferred') >= 0 true"#;
     loopback_session(script, 12, |_| {});
 }
 
+/// Whoever asks for a page's realm first, a same-origin frame or a popup, the
+/// page's own scripts still run, once and in order.
+fn check_late_scripts(multiprocess: &str, steps: &str) {
+    // `async` runs whenever it arrives.
+    let order = "wait-eval String(window.ran) first,inline,written,after,last,module,deferred,modulefile,load\nwait-eval window.asyncRan 1";
+    let script = steps.replace("$ORDER", order);
+    loopback(|port| {
+        let report = inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let file = dir.join("script");
+            fs::write(&file, sites(&script, port)).unwrap();
+            cmd.arg("ui-session").arg(file).arg("--shots").arg(dir);
+        }, |_| {});
+        assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+        report
+    });
+}
+
+const LATE_FRAMES: &str = "open $A/late-owner
+wait-load 20
+$ORDER
+expect-eval early.includes('pundefined')&&early.includes('tlate')&&early.includes('eloading') true
+expect-eval early.length 23
+eval document.body.click();true
+wait-eval ran.at(-1) click
+eval var f=document.createElement('iframe');f.src='/late-element';document.body.append(f);true
+wait-eval early.length 32
+expect-eval early.endsWith('ecomplete') true
+expect-eval ran.length 10";
+
+#[test]
+fn frames_reaching_their_parent_early_leave_its_scripts_to_run() {
+    check_late_scripts("1", LATE_FRAMES);
+}
+
+#[test]
+fn local_frames_reaching_their_parent_early_leave_its_scripts_to_run() {
+    check_late_scripts("0", LATE_FRAMES);
+}
+
+const LATE_OPENER: &str = "open $A/late-start
+wait-load 20
+eval typeof window.open('/late-popup')
+wait 2
+expect-tabs 2
+tab 0
+wait-eval reached>0 true
+eval location.href='/late-owner';true
+wait 1
+$ORDER";
+
+#[test]
+fn a_popup_reaching_its_opener_early_leaves_its_scripts_to_run() {
+    check_late_scripts("1", LATE_OPENER);
+}
+
+#[test]
+fn a_local_popup_reaching_its_opener_early_leaves_its_scripts_to_run() {
+    check_late_scripts("0", LATE_OPENER);
+}
+
 #[test]
 fn desktop_iframe_load_waits_for_grandchild_and_repeats_once_per_self_navigation() {
     let script = r#"open $A/load-owner
@@ -1137,6 +1361,35 @@ fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
     assert_eq!(one("/verify").cookies, ["network_slot=top", "script_slot=top"]);
 }
 
+/// `path:status:sized` of a document's image entries.
+const TIMING_REPORT: &str = r#"<script>function report() { return performance.getEntriesByType('resource')
+    .filter(e => e.initiatorType === 'img' && !e.name.endsWith('.ico')).map(e => [new URL(e.name).pathname, e.responseStatus, e.transferSize > 0].join(':')).sort().join('|'); }</script>"#;
+
+/// In one process or in site processes, a document's entries hold its own
+/// requests only. The network broker reports no headers of the redirects it
+/// follows, so in site processes a redirect through another origin keeps
+/// its sizes hidden.
+fn check_resource_timing(multiprocess: &str, redirected_sized: bool) {
+    loopback(|port| {
+        let report = inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let script = dir.join("script");
+            let steps = format!("open $A/timing-owner\nwait-load 20\nwait-eval !!window.child true\n\
+                expect-eval report() /timing-hop:0:{redirected_sized}|/timing-own.svg:200:true\n\
+                expect-eval window.child /timing-peer.svg:200:true\n");
+            fs::write(&script, sites(&steps, port)).unwrap();
+            cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {});
+        assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+        report
+    });
+}
+
+#[test]
+fn desktop_resource_timing_stays_with_its_document() {
+    check_resource_timing("1", false);
+    check_resource_timing("0", true);
+}
+
 fn check_frame_channels(multiprocess: &str) {
     loopback(|port| {
         let report = inspect_browser_with(multiprocess, 12, |cmd, dir| {
@@ -1149,6 +1402,187 @@ fn check_frame_channels(multiprocess: &str) {
         assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
         report
     });
+}
+
+/// The renderer asks the browser process for its images: a CORS request
+/// granted or refused there keeps its answer on the way back.
+#[test]
+fn desktop_cors_images_keep_their_answer_across_processes() {
+    let script = r#"open $A/canvas-owner
+wait-load 20
+wait-eval window.answers read/error
+wait 1
+reload
+wait-load 20
+wait-eval window.answers read/read"#;
+    let (report, _, requests) = loopback_session(script, 12, |_| {});
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    // The refused one is a load error, asked for once by each document: the
+    // reload asks again.
+    assert_eq!(requests.iter().filter(|r| r.path == "/canvas-refused.svg").count(), 2);
+}
+
+#[test]
+fn desktop_scripted_calls_into_a_frame_accept_platform_objects() {
+    // Each mode, with the frame in a realm with its own heap.
+    for multiprocess in ["0", "1"] {
+        loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let script = dir.join("script");
+            let expected = ["object/object"; 5].join(",");
+            let steps = format!("open $A/frame-calls\nwait-load 20\nwait-eval window.got {expected}\n");
+            fs::write(&script, sites(&steps, port)).unwrap();
+            cmd.env("RABBITHOLE_SHARED_REALMS", "0").arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {}));
+    }
+}
+
+const FRAME_CALLS: &str = concat!(
+    "<!doctype html><iframe srcdoc=\"<script>function take(v) { return typeof v; } function make(k) { return make.all[k](); }",
+    " make.all = [() => new URL('https://example.test/'), () => new Response(), () => new FormData(), () => Promise.resolve(1), () => new WeakMap()];</script>\"></iframe>",
+    "<script>onload = () => { const values = [new URL('https://example.test/'), new Response(), new FormData(), Promise.resolve(1), new WeakMap()];",
+    " window.got = values.map((v, k) => { try { return frames[0].take(v) + '/' + typeof frames[0].make(k); } catch (e) { return e.name; } }).join(); };</script>");
+
+// Both documents replace what the page can replace (the script crate's realm
+// guard tests use the same file), then exchange a message and a port. The data
+// keeps to the types a cross-process message carries.
+const TAMPER_OWNER: &str = r#"<!doctype html><script src="/realm-tamper.js"></script><script>
+  const channel = new MessageChannel(), replies = {};
+  const report = (name, data) => {
+    replies[name] = data[0] + '|' + data[1] + '|' + seen.join();
+    if (replies.window && replies.port) window.got = replies.window + ';' + replies.port;
+  };
+  addEventListener('message', (e) => {
+    if (e.data !== 'ready') { report('window', e.data); return; }
+    const data = { secret: 'MARKER', list: [1, -0, NaN, , 'MARKER'], map: new Map([['MARKER', 1]]), set: new Set(['MARKER']),
+      date: new Date(0), big: 5n };
+    data.self = data;
+    tamper();
+    channel.port1.onmessage = (m) => report('port', m.data);
+    document.querySelector('iframe').contentWindow.postMessage(data, '*', [channel.port2]);
+    channel.port1.postMessage(data);
+  });
+</script><iframe src="$B/tamper-child"></iframe>"#;
+const TAMPER_CHILD: &str = r#"<!doctype html><script src="/realm-tamper.js"></script><script>
+  const told = (x) => {
+    let map = '', set = '';
+    x.map.forEach((v, k) => { map += k + '=' + v; });
+    x.set.forEach((v) => { set += v; });
+    return [x.secret, x.list.length, 1 / x.list[1], x.list[2], 3 in x.list, map, set, x.date.getTime(), typeof x.big, x.self === x].join();
+  };
+  addEventListener('message', (e) => {
+    const port = e.ports[0];
+    port.onmessage = (m) => port.postMessage([told(m.data), seen.join()]);
+    e.source.postMessage([told(e.data), seen.join()], '*');
+  });
+  tamper();
+  parent.postMessage('ready', '*');
+</script>"#;
+const TAMPER_SCRIPT: &str = include_str!("../../crates/script/src/testdata/realm_tamper.js");
+
+#[test]
+fn desktop_tampered_realms_exchange_messages_without_seeing_records() {
+    const COPY: &str = "MARKER,5,-Infinity,NaN,false,MARKER=1,MARKER,0,bigint,true";
+    for multiprocess in ["0", "1"] {
+        loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let script = dir.join("script");
+            let frame = if multiprocess == "1" { "expect-frames 1 20\n" } else { "" };
+            let steps = format!("open $A/tamper-owner\nwait-load 20\n{frame}wait-eval window.got {COPY}||;{COPY}||\n");
+            fs::write(&script, sites(&steps, port)).unwrap();
+            cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {}));
+    }
+}
+
+// Data-only values sent between documents of different sites, in both
+// directions, directly and over a transferred port.
+const CLONE_TYPES: &str = r#"
+const sample = () => {
+  const buffer = new Uint8Array([1, 2, 3, 4]).buffer;
+  const data = { buffer, view: new Uint8Array(buffer, 1, 2), floats: new Float64Array([1.5]), data: new DataView(buffer, 3, 1),
+    error: new RangeError('range', { cause: 'why' }), dom: new DOMException('dom', 'AbortError'), date: new Date(5), pattern: /a+/gi,
+    map: new Map([[1n, new Set([2])]]), wrapped: [new Number(7), new String('s'), new Boolean(false)], holes: [1, , -0] };
+  data.self = data;
+  return data;
+};
+const told = (x) => [new Uint8Array(x.buffer).join('.'), x.view.constructor.name, x.view.join('.'), x.view.buffer === x.buffer,
+  x.floats[0], x.data.getUint8(0), x.error.name, x.error.message, x.error.cause, x.dom.name, x.date.getTime(), String(x.pattern),
+  x.map.get(1n).has(2), x.wrapped.map((w) => typeof w + w).join('.'), 1 in x.holes, 1 / x.holes[2], x.self === x].join();
+"#;
+const TYPES_OWNER: &str = r#"<!doctype html><script src="/clone-types.js"></script><script>
+  const channel = new MessageChannel(), got = {};
+  const note = (name, value) => {
+    got[name] = value;
+    const names = ['sent', 'received', 'port', 'unreadable', 'unreadablePort'];
+    if (names.every((n) => n in got)) window.got = names.map((n) => got[n]).join(';');
+  };
+  addEventListener('messageerror', () => note('unreadable', 'messageerror'));
+  addEventListener('message', (e) => {
+    if (e.data === 'ready') {
+      const frame = document.querySelector('iframe').contentWindow;
+      channel.port1.onmessage = (m) => note('port', told(m.data));
+      channel.port1.onmessageerror = () => note('unreadablePort', 'messageerror');
+      frame.postMessage(sample(), '*', [channel.port2]);
+    } else if (e.data.told) note('sent', e.data.told);
+    else note('received', told(e.data));
+  });
+</script><iframe src="$B/types-child"></iframe>"#;
+const TYPES_CHILD: &str = r#"<!doctype html><script src="/clone-types.js"></script><script>
+  addEventListener('message', (e) => {
+    const port = e.ports[0];
+    e.source.postMessage({ told: told(e.data) }, '*');
+    e.source.postMessage(sample(), '*');
+    port.postMessage(sample());
+    // A platform object the other site may not receive.
+    e.source.postMessage(new Blob(['x']), '*');
+    port.postMessage(new Blob(['x']));
+  });
+  parent.postMessage('ready', '*');
+</script>"#;
+
+#[test]
+fn desktop_cross_site_messages_carry_data_types_and_report_the_rest() {
+    const TOLD: &str = "1.2.3.4,Uint8Array,2.3,true,1.5,4,RangeError,range,why,AbortError,5,/a+/gi,true,object7.objects.objectfalse,false,-Infinity,true";
+    loopback(|port| inspect_browser_with("1", 12, |cmd, dir| {
+        let script = dir.join("script");
+        let steps = format!("open $A/types-owner\nwait-load 20\nexpect-frames 1 20\nwait-eval window.got {TOLD};{TOLD};{TOLD};messageerror;messageerror\n");
+        fs::write(&script, sites(&steps, port)).unwrap();
+        cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+    }, |_| {}));
+}
+
+// A Module stays in its agent cluster. The top is told of one from another
+// site's frame, and of one from a frame of its own site under that frame, which
+// has a process of its own.
+const MODULE_OWNER: &str = r#"<!doctype html><script>
+  const got = [];
+  addEventListener('messageerror', (e) => got.push(`${e.origin} error ${e.data}`));
+  addEventListener('message', (e) => {
+    got.push(`${e.origin} message ${e.data}`);
+    if (got.length === 4) window.got = got.sort().join();
+  });
+</script><iframe src="$B/module-middle"></iframe>"#;
+const MODULE_MIDDLE: &str = r#"<!doctype html><script>
+  parent.postMessage(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])), '*');
+  parent.postMessage('after', '*');
+</script><iframe src="$A/module-leaf"></iframe>"#;
+const MODULE_LEAF: &str = r#"<!doctype html><script>
+  top.postMessage(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])), '$A');
+  top.postMessage('after', '$A');
+</script>"#;
+
+#[test]
+fn desktop_modules_from_other_processes_are_messageerrors() {
+    let script = r#"open $A/module-owner
+wait-load 20
+expect-frames 2 20
+wait-eval window.got==='$A error null,$A message after,$B error null,$B message after' true
+tabs"#;
+    let (report, _, _) = loopback_session(script, 12, |_| {});
+    let owner = report.lines().find(|line| line.starts_with("  tab ")).expect("owner process");
+    let frames = report.lines().filter(|line| line.starts_with("  isolated-frame ")).collect::<Vec<_>>();
+    assert_eq!(frames.len(), 2, "{report}");
+    let leaf = frames.iter().find(|line| line.contains(" site=http://127.0.0.1 ")).expect("same-site frame");
+    assert_ne!(sandboxed_pid(owner, &report), sandboxed_pid(leaf, &report), "{report}");
 }
 
 #[test]
@@ -1988,4 +2422,67 @@ fn desktop_pointer_reaches_hidden_frames_unless_they_ignore_it() {
 fn desktop_pointer_outside_a_clipped_frame_goes_to_the_owner() {
     check_input_routing(&["clip-path-circle", "clip-path-inset", "rounded-overflow-wrapper", "iframe-border-radius",
         "overflow-clip-partial", "transform-translate", "clip-path-circle0", "clip-path-inset50", "opacity0-clip-circle"]);
+}
+
+/// The browser decides what a frame in another process may use: delegated or
+/// not, turned off by the owner's header, after a navigation to another site,
+/// and level by level.
+#[test]
+fn desktop_isolated_frames_get_only_the_delegated_permissions() {
+    let script = r#"open $A/policy-owner
+wait-load 20
+wait-eval window.reports.length 7
+expect-frames 6
+expect-eval window.reports.sort().join() bare:,leaf:camera,mid:camera+fullscreen,move:camera+microphone,moved:,no:,yes:camera+autoplay+fullscreen
+open $A/policy-disabled
+wait-load 20
+wait-eval window.reports.length 1
+expect-frames 1
+expect-eval window.reports.join() header:autoplay"#;
+    loopback_session(script, 12, |_| {});
+}
+
+/// A player in another process goes fullscreen through the browser: only a
+/// granted one, at every level, and the frame element does not outlive it.
+#[test]
+fn desktop_isolated_frames_fullscreen_only_when_delegated() {
+    let script = r#"open $A/fs-owner
+wait-load 20
+wait-eval window.seen['granted.ready']+window.seen['denied.ready'] truetrue
+expect-frames 2
+shot before
+click 60 225
+wait-eval window.seen['denied.refused'] true
+expect-eval window.full() none
+click 60 75
+wait-eval window.full() granted
+wait-eval window.seen['granted.full'] true
+wait-eval Number(window.seen['granted.width'])===innerWidth true
+key Escape
+wait-eval window.seen['granted.full'] false
+wait-eval window.full() none
+shot again
+click 60 75
+wait-eval window.full()+window.seen['granted.full'] grantedtrue
+eval document.exitFullscreen();true
+wait-eval window.full() none
+wait-eval window.seen['granted.full'] false
+shot third
+click 60 75
+wait-eval window.full()+window.seen['granted.full'] grantedtrue
+eval document.getElementById('granted').contentWindow.postMessage('move','$B');true
+wait-eval window.seen['next.ready'] true
+wait-eval window.full() none
+open $A/fs-nested
+wait-load 20
+wait-eval window.seen['leaf.ready'] true
+expect-frames 2
+shot nested
+click 60 75
+wait-eval window.full() mid
+wait-eval window.seen['leaf.full'] true
+wait-eval Number(window.seen['leaf.width'])===innerWidth true
+eval document.exitFullscreen();true
+wait-eval window.seen['leaf.full'] false"#;
+    loopback_session(script, 12, |_| {});
 }

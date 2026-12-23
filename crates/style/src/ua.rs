@@ -203,7 +203,7 @@ dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1); }
 :fullscreen:not(:root) { object-fit: contain; position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; }
 iframe:fullscreen { border: none !important; padding: 0 !important; }
 :fullscreen:not(:root)::backdrop { background: black; }
-::marker { unicode-bidi: isolate; font-variant-numeric: tabular-nums; white-space: pre; }
+::marker { unicode-bidi: isolate; font-variant-numeric: tabular-nums; white-space: pre; text-transform: none; text-indent: 0 !important; }
 hr[color], hr[noshade] { border-style: solid; }
 textarea[cols] { width: auto; }
 textarea[rows] { height: auto; }
@@ -223,6 +223,7 @@ noscript { display: inline; }
   position: absolute; top: 0; left: 0; display: block;
   animation-duration: 0.25s; animation-fill-mode: both;
 }
+:root::view-transition-group-children(*) { position: absolute; inset: 0; display: block; }
 :root::view-transition-image-pair(*) {
   position: absolute; inset: 0; display: block; isolation: isolate;
   animation-duration: inherit; animation-fill-mode: inherit; animation-delay: inherit;

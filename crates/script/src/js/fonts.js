@@ -139,8 +139,8 @@
           else st.local = true;
           if (bad) failFace(st, `Failed to construct 'FontFace': Failed to set '${bad}' descriptor.`);
         }
-      } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
-        const bytes = source instanceof ArrayBuffer ? new Uint8Array(source) : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+      } else if (N.isArrayBuffer(source) || ArrayBuffer.isView(source)) {
+        const bytes = N.isArrayBuffer(source) ? new Uint8Array(source) : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
         st.binary = bytes.slice();
         if (bad) failFace(st, `Failed to construct 'FontFace': Failed to set '${bad}' descriptor.`);
         else {
@@ -169,6 +169,21 @@
       if (fontSet && fontSet[S].faces.has(this)) {
         setLoading();
         N.loadFontFamilies([bare(st.family)]);
+      }
+      if (st.css) {
+        // A style sheet's face is loaded by the engine, which alone knows its URL.
+        (st.hasUrl ? engineIdle() : Promise.resolve()).then(() => {
+          refreshCss();
+          if (!st.engineLoaded) {
+            st.status = 'error';
+            st.reject(domError('A network error occurred.', 'NetworkError'));
+          } else {
+            st.status = 'loaded';
+            st.resolve(this);
+          }
+          loadedOne(this, st.status === 'loaded');
+        });
+        return st.loaded;
       }
       if (!st.cssUrl) {
         // local() sources only: no installed font is matched.
@@ -320,7 +335,7 @@
   }
   // The document's @font-face rules as CSS-connected faces, listed first.
   // The set follows the style sheets: faces of removed rules leave it.
-  const faceKey = (d) => [d.family, d.style, d.weight, d.stretch, d.unicodeRange, d.display, d.url].join('\u0001');
+  const faceKey = (d) => [d.family, d.style, d.weight, d.stretch, d.unicodeRange, d.display].join('\u0001');
   function refreshCss(flush = true) {
     if (!fontSet || !N.cssFontFaces || !g.document) return;
     if (flush && N.flushStyles) N.flushStyles();
@@ -329,20 +344,18 @@
     const pool = all.filter((f) => f[S].css);
     const own = all.filter((f) => !f[S].css);
     const next = [];
-    // Faces added by script reach the style engine as @font-face rules too.
-    const scripted = new Set(own.map((f) => bare(f[S].family).toLowerCase() + '\u0001' + f[S].cssUrl));
     for (const d of N.cssFontFaces()) {
-      if (scripted.has(d.family.toLowerCase() + '\u0001' + d.url)) continue;
       const key = faceKey(d);
       const at = pool.findIndex((f) => f[S].key === key);
       let f;
       if (at >= 0) {
         f = pool.splice(at, 1)[0];
         const fs = f[S];
+        fs.engineLoaded = d.status === 'loaded';
         if (d.status === 'loaded' && fs.status !== 'loaded') { fs.status = 'loaded'; fs.resolve(f); }
       } else {
         f = Object.create(FontFace.prototype);
-        const fs = Object.assign({}, DESCRIPTORS, { face: true, key, family: d.family, style: d.style, weight: d.weight, stretch: d.stretch, width: d.stretch, unicodeRange: d.unicodeRange, display: d.display, status: d.status, source: null, binary: null, cssUrl: d.url || null, css: true });
+        const fs = Object.assign({}, DESCRIPTORS, { face: true, key, family: d.family, style: d.style, weight: d.weight, stretch: d.stretch, width: d.stretch, unicodeRange: d.unicodeRange, display: d.display, status: d.status, source: null, binary: null, cssUrl: null, hasUrl: d.hasUrl, engineLoaded: d.status === 'loaded', css: true });
         hidden(f, S, fs);
         fs.loaded = new Promise((res, rej) => { fs.resolve = res; fs.reject = rej; });
         fs.loaded.catch(() => {});

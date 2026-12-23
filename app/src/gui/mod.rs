@@ -65,6 +65,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::gfx::{Canvas, Family, FontId, Rect};
+use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{CookieJar, Request, Url};
 use rabbithole_engine::{Engine, Viewport};
 use winit::application::ApplicationHandler;
@@ -76,7 +77,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::bookmarks::Bookmarks;
 use crate::history::History;
-use crate::profile::{clamp_zoom, AdblockSites, Profile, Session, SessionTab, ZoomLevels};
+use crate::profile::{clamp_zoom, AdblockSites, EntrySource, Profile, Session, SessionTab, ZoomLevels};
 use crate::settings::{Settings, ThemeChoice};
 use chrome::{Menu, ToolButton};
 use crate::autocookies::{AutoCookies, ConsentEvent, ConsentPolicy, SiteRule};
@@ -130,6 +131,9 @@ pub struct MouseDown {
     pub on_page: bool,
 }
 
+/// Shown when anything but a page of the browser asks for an internal action.
+const BLOCKED_ACTION: &str = "Blocked an internal action from a web page";
+
 /// "Save download as" prompt.
 pub struct SavePrompt {
     pub url: String,
@@ -162,12 +166,38 @@ pub enum UserEvent {
 }
 
 /// How this window was started.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GuiOptions {
     /// Private window: throwaway profile, nothing persisted.
     pub private: bool,
     /// An additional window (does not restore or save the session).
     pub new_window: bool,
+    /// Set when the start URLs are links a page offered, not something
+    /// typed: who that page is.
+    pub from_page: Option<Initiator>,
+}
+
+const FROM_PAGE: &str = "--from-page";
+
+/// `--from-page[=ORIGIN]` of a further window's command line. Only an exact
+/// http(s) origin names the page; anything else leaves it opaque, as does a
+/// private window.
+pub fn from_page_arg(arg: &str, private: bool) -> Option<Initiator> {
+    let rest = arg.strip_prefix(FROM_PAGE)?;
+    let origin = match rest.strip_prefix('=') {
+        None if rest.is_empty() => None,
+        None => return None,
+        Some(value) => Url::parse_absolute(value).filter(|url| !private && url.is_http() && url.origin() == value),
+    };
+    Some(origin.map_or_else(Initiator::default, |url| Initiator::of(&url)))
+}
+
+/// The argument that says `from` offered a further window's URL.
+fn from_page_flag(from: &Initiator, private: bool) -> String {
+    match from {
+        Initiator::Page(url) if url.is_http() && !private => format!("{FROM_PAGE}={}", url.origin()),
+        _ => FROM_PAGE.to_string(),
+    }
 }
 
 /// A busy content thread shows the "not responding" bar after this long.
@@ -384,6 +414,8 @@ pub struct App {
     /// Transient banners for script dialogs (`alert`, ...).
     pub(crate) toasts: Vec<(String, Instant)>,
     pub(crate) save_prompt: Option<SavePrompt>,
+    /// The wording of the report in the bar, longest first.
+    crash_words: Vec<String>,
     /// Name of the report selected for the "closed unexpectedly" bar at startup.
     crash_banner: Option<String>,
     pub(crate) scroll_anim: Option<ScrollAnim>,
@@ -421,6 +453,25 @@ pub struct App {
     /// A full site-process pool discards the least recently used background
     /// tab instead of refusing the visible navigation (Android's fixed pool).
     pub(crate) evict_on_full: bool,
+}
+
+/// May a document whose requests are `client`'s send the browser to `url`?
+/// The tab it is in does not count: a web frame of a local file or of one of
+/// the browser's pages is still the web.
+pub(crate) fn client_may_open(client: &Initiator, url: &Url) -> bool {
+    let local = *client == Initiator::Browser
+        || client.creator().is_some_and(|from| from.scheme == "file" || Initiator::is_browser_page(from));
+    local || match url.scheme.as_str() {
+        "file" | "rabbithole" => false,
+        _ => true,
+    }
+}
+
+/// Is `page` the reader view of the local file `url`? Only the user gets one.
+fn reader_of(page: &Url, url: &Url) -> bool {
+    page.scheme == "about" && page.path == "reader"
+        && reader_page::source_of(page, &Initiator::Browser)
+            .is_some_and(|source| source.scheme == "file" && source.without_fragment() == url.without_fragment())
 }
 
 impl App {
@@ -561,6 +612,9 @@ impl App {
             toasts: Vec::new(),
             save_prompt: None,
             crash_banner: crash::global_dir().and_then(|d| d.banner_report(crash::unix_now())),
+            crash_words: crash::global_dir()
+                .and_then(|d| d.banner_report(crash::unix_now()).map(|n| crash::report_words(crash::name_kind(&n), &d.read(&n).unwrap_or_default())))
+                .unwrap_or_else(|| crash::report_words("unexpected", "")),
             scroll_anim: None,
             session_dirty: false,
             session_saved: Instant::now(),
@@ -1030,6 +1084,7 @@ impl App {
         let html = pages::error_page(&url.to_string(), reason);
         tab.generated_docs = 1;
         tab.redirect_swapped = false;
+        tab.keep_source = tab.history.get(tab.index) == Some(&url);
         tab.send(ToContent::LoadHtml { html, url, push_history: false });
         if active {
             self.set_status(reason);
@@ -1103,6 +1158,16 @@ impl App {
             }
         }
         insert_at
+    }
+
+    /// Open what a page asked for in a background tab, keeping who asked.
+    fn open_link_tab(&mut self, request: Request) {
+        let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
+        let insert_at = self.insert_tab_for(at.max(self.first_unpinned()), Some(&request.url));
+        if self.tabs.len() == 1 {
+            self.activate_tab(insert_at);
+        }
+        self.navigate_request(insert_at, request, true);
     }
 
     pub(crate) fn activate_tab(&mut self, idx: usize) {
@@ -1403,7 +1468,7 @@ impl App {
         self.scrollbar_drag = None;
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
-        self.closed.push(ClosedTab { history: tab.history_strings(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
+        self.closed.push(ClosedTab { history: tab.history_strings(), sources: tab.sources.clone(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
         self.session_dirty = true;
         if self.tabs.is_empty() {
             return true;
@@ -1424,7 +1489,7 @@ impl App {
         let pos = if c.pinned { c.position.min(self.first_unpinned()) } else { c.position.max(self.first_unpinned()) };
         let hint = c.history.get(c.index.min(c.history.len().saturating_sub(1))).and_then(|u| Url::parse(u));
         let idx = self.insert_tab_for(pos, hint.as_ref());
-        self.restore_tab_state(idx, &SessionTab { history: c.history, index: c.index, pinned: c.pinned, title: c.title });
+        self.restore_tab_state(idx, &SessionTab { history: c.history, sources: c.sources, index: c.index, pinned: c.pinned, title: c.title });
         self.activate_tab(idx);
     }
 
@@ -1436,7 +1501,9 @@ impl App {
     /// `load` false: keep the tab discarded (no content thread, nothing
     /// loads) until it is activated.
     fn restore_tab_state_opt(&mut self, idx: usize, st: &SessionTab, load: bool) {
-        let history: Vec<Url> = st.history.iter().filter_map(|u| Url::parse(u)).collect();
+        let (history, sources): (Vec<Url>, Vec<EntrySource>) = st.history.iter().enumerate()
+            .filter_map(|(i, u)| Some((Url::parse(u)?, st.sources.get(i).cloned().unwrap_or_default())))
+            .unzip();
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         tab.pinned = st.pinned;
         if !st.title.is_empty() {
@@ -1445,6 +1512,7 @@ impl App {
         let index = st.index.min(history.len().saturating_sub(1));
         let url = history.get(index).map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
         tab.history = history;
+        tab.sources = sources;
         tab.index = index;
         if !load {
             tab.discarded = true;
@@ -1452,7 +1520,7 @@ impl App {
             self.session_dirty = true;
             return;
         }
-        self.navigate_tab(idx, &url, false);
+        self.navigate_entry(idx, &url, false);
     }
 
     /// A discarded tab for restoring a session: no content thread.
@@ -1496,7 +1564,7 @@ impl App {
         if load {
             let url = hint.map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
             let restore = tab.restore_scroll.take();
-            self.navigate_tab(idx, &url, false);
+            self.navigate_entry(idx, &url, false);
             self.tabs[idx].restore_scroll = restore;
         }
     }
@@ -1538,7 +1606,7 @@ impl App {
 
     pub(crate) fn duplicate_tab(&mut self, idx: usize) {
         let Some(t) = self.tabs.get(idx) else { return };
-        let st = SessionTab { history: t.history_strings(), index: t.index, pinned: false, title: t.title.clone() };
+        let st = SessionTab { history: t.history_strings(), sources: t.sources.clone(), index: t.index, pinned: false, title: t.title.clone() };
         let at = (idx + 1).max(self.first_unpinned());
         let hint = t.history.get(t.index).cloned();
         let new = self.insert_tab_for(at, hint.as_ref());
@@ -1572,19 +1640,33 @@ impl App {
 
     /// Open a new browser window (a separate process sharing the profile)
     /// or a private window (a throwaway profile).
-    pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool) {
+    pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool, from_page: Option<Initiator>) {
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => return self.set_status(format!("Could not open a window: {e}")),
         };
         let mut cmd = std::process::Command::new(exe);
         cmd.arg(if private { "--private" } else { "--new-window" });
+        if let Some(from) = &from_page {
+            cmd.arg(from_page_flag(from, private));
+        }
         if let Some(u) = url {
             cmd.arg(u);
         }
         if let Err(e) = cmd.spawn() {
             self.set_status(format!("Could not open a window: {e}"));
         }
+    }
+
+    /// Who the page on screen is, for a link of it opened in another window:
+    /// its http(s) origin, opaque for anything else.
+    pub(crate) fn page_on_screen(&self) -> Initiator {
+        let page = self.tabs.get(self.active)
+            .filter(|tab| !tab.opaque && !matches!(tab.source_at(tab.index).client, Initiator::Opaque(_)))
+            .and_then(|tab| tab.current_url.as_ref())
+            .filter(|url| url.is_http())
+            .and_then(|url| Url::parse_absolute(&url.origin()));
+        page.map_or_else(Initiator::default, |url| Initiator::of(&url))
     }
 
     pub(crate) fn update_title(&self) {
@@ -1650,7 +1732,7 @@ impl App {
             self.show_internal(idx, &html, url, push_history);
             return;
         };
-        self.navigate_request(idx, Request::get(parsed), push_history);
+        self.navigate_request(idx, Request::get(parsed).from_client(Initiator::Browser), push_history);
     }
 
     /// Navigate a tab with an arbitrary request (form submissions use
@@ -1663,11 +1745,18 @@ impl App {
         self.wake_tab(idx, false);
         let url = req.url.clone();
         if url.scheme == "rabbithole" {
-            self.handle_internal_action(idx, &url);
+            // Only a page of the browser gives these (`FromContent::Navigate`),
+            // never an address: history, sessions and links may hold what a
+            // web page chose.
+            self.set_status(BLOCKED_ACTION);
             return;
         }
         if url.scheme == "about" && url.path == "newtab" {
             return self.navigate_tab(idx, "about:home", push_history);
+        }
+        if url.scheme == "about" && url.path == "reader" {
+            self.show_reader_view(idx, &url, push_history, req.client().clone());
+            return;
         }
         if url.scheme == "about" && url.path != "home" {
             self.show_about_page(idx, &url, push_history);
@@ -1695,6 +1784,7 @@ impl App {
         let tab = &mut self.tabs[idx];
         tab.generated_docs = 0;
         tab.redirect_swapped = false;
+        tab.keep_source = false;
         tab.nav_not_replayable = !matches!(method, "GET" | "HEAD");
         tab.restore_scroll = None;
         tab.loading = Some(url.clone());
@@ -1759,21 +1849,33 @@ impl App {
         }
     }
 
+    /// The reader view `about` names, asked for by `client`. It is extracted
+    /// from the page on its content thread.
+    fn show_reader_view(&mut self, idx: usize, about: &Url, push_history: bool, client: Initiator) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let Some(source) = reader_page::source_of(about, &client) else {
+            self.set_status("This link requires an explicit selection.");
+            return;
+        };
+        // The reader fetches the source: in the source site's renderer.
+        if sites::active() && !self.ensure_process(idx, Some(sites::key_for_url(&source))) {
+            self.set_status(site_navigation::Notice::Full.hint());
+            return;
+        }
+        self.tabs[idx].send(ToContent::ShowReader { source, push_history, client });
+    }
+
     pub(crate) fn show_about_page(&mut self, idx: usize, url: &Url, push_history: bool) {
         self.show_about_page_with(idx, url, push_history, None)
     }
 
     fn show_about_page_with(&mut self, idx: usize, url: &Url, push_history: bool, notice: Option<&str>) {
         if url.path == "reader" {
-            // Extracted from the page on its content thread.
-            if let (true, Some(source)) = (idx < self.tabs.len(), reader_page::source_of(url)) {
-                // The reader fetches the source: in the source site's renderer.
-                if sites::active() && !self.ensure_process(idx, Some(sites::key_for_url(&source))) {
-                    self.set_status(site_navigation::Notice::Full.hint());
-                    return;
-                }
-                self.tabs[idx].send(ToContent::ShowReader { source, push_history });
-            }
+            // Shown again: for whoever asked the first time.
+            let shown = self.tabs.get(idx).filter(|tab| tab.current_url.as_ref() == Some(url)).map(|tab| tab.source_at(tab.index).client);
+            self.show_reader_view(idx, url, push_history, shown.unwrap_or_default());
             return;
         }
         if url.path == "text" {
@@ -1787,7 +1889,8 @@ impl App {
         self.show_internal(idx, &html, &url.to_string(), push_history);
     }
 
-    /// `rabbithole://...` links and forms of the internal pages.
+    /// `rabbithole://...` links and forms of the internal pages. The caller has
+    /// checked that one of them, and not a web page, asked.
     fn handle_internal_action(&mut self, idx: usize, url: &Url) {
         let path = url.path.trim_start_matches('/').to_string();
         let q = url.query.clone();
@@ -1986,10 +2089,10 @@ impl App {
             ("pause", Some(id)) => self.downloads.pause(id),
             ("resume", Some(id)) => self.resume_download(id),
             ("retry", Some(id)) => {
-                if let Some(u) = self.downloads.get(id).and_then(|d| Url::parse(&d.url)) {
+                if let Some((u, source)) = self.downloads.get(id).and_then(|d| Some((Url::parse(&d.url)?, d.source.clone()))) {
                     self.downloads.remove(id);
                     self.save_downloads();
-                    self.start_download(u);
+                    self.spawn_download(source.request(u));
                 }
             }
             ("open", Some(id)) => {
@@ -2045,8 +2148,17 @@ impl App {
 
     /// Download a URL directly (save link / image as, retry).
     pub(crate) fn start_download(&mut self, url: Url) {
+        self.spawn_download(Request::get(url).from_client(Initiator::Browser));
+    }
+
+    fn spawn_download(&mut self, request: Request) {
+        // The list may hold what a page asked for.
+        if !matches!(request.url.scheme.as_str(), "http" | "https" | "data") {
+            self.set_status("This download cannot be repeated.");
+            return;
+        }
         let sink = self.sink.clone();
-        loader::spawn_download(self.engine.loader.clone(), Request::get(url), self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
+        loader::spawn_download(self.engine.loader.clone(), request, self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
     }
 
     fn resume_download(&mut self, id: u64) {
@@ -2058,13 +2170,13 @@ impl App {
         d.control.pause.store(false, std::sync::atomic::Ordering::SeqCst);
         d.state = DownloadState::InProgress;
         d.sample = None;
-        let (path, control) = (d.path.clone(), d.control.clone());
+        let (path, control, source) = (d.path.clone(), d.control.clone(), d.source.clone());
         let sink = self.sink.clone();
-        loader::spawn_resume(self.engine.loader.clone(), url, path, id, control, move |e| sink(0, 0, FromContent::Download(e)));
+        loader::spawn_resume(self.engine.loader.clone(), url, source, path, id, control, move |e| sink(0, 0, FromContent::Download(e)));
     }
 
     /// A new document was committed on a tab's content thread.
-    fn on_committed(&mut self, idx: usize, url: Url, title: String, push_history: bool) {
+    fn on_committed(&mut self, idx: usize, url: Url, title: String, push_history: bool, source: EntrySource) {
         if idx == self.active { self.scrollbar_drag = None; }
         let host = url.host.clone();
         let url_str = url.to_string();
@@ -2095,6 +2207,9 @@ impl App {
             } else {
                 // Redirects: keep the final URL in the history entry.
                 tab.replace_history(url.clone());
+            }
+            if !std::mem::take(&mut tab.keep_source) || push_history {
+                tab.set_source(source);
             }
             tab.zoom = zoom;
         }
@@ -2161,7 +2276,20 @@ impl App {
             }
             return;
         }
-        self.navigate_tab(idx, &url.to_string(), false);
+        self.navigate_entry(idx, &url.to_string(), false);
+    }
+
+    /// Load the current history entry of a tab again, as whoever asked for
+    /// it; any other address is the browser's own load.
+    fn navigate_entry(&mut self, idx: usize, url: &str, push_history: bool) {
+        let entry = self.tabs.get(idx).and_then(|tab| {
+            let current = tab.history.get(tab.index).filter(|u| u.to_string() == url)?;
+            Some((current.clone(), tab.source_at(tab.index)))
+        });
+        match entry {
+            Some((url, source)) if source != EntrySource::default() => self.navigate_request(idx, source.request(url), push_history),
+            _ => self.navigate_tab(idx, url, push_history),
+        }
     }
 
     pub(crate) fn reload(&mut self, bypass_cache: bool) {
@@ -2178,7 +2306,7 @@ impl App {
         if let Some(url) = tab.current_url.as_ref().or(recovering_url) {
             let url = url.to_string();
             let push = tab.isolation_notice.is_some() && tab.retry_push;
-            self.navigate_tab(idx, &url, push);
+            self.navigate_entry(idx, &url, push);
         }
     }
 
@@ -2201,10 +2329,29 @@ impl App {
         self.set_status("Stopped");
     }
 
+    /// May the document of tab `idx` send the browser to `url`? Not for a
+    /// frame in another process: see `embedded`.
+    pub(crate) fn page_may_open(&self, idx: usize, url: &Url, client: &Initiator, new_tab: bool) -> bool {
+        // The reader view of a local file has no client of its own, so the
+        // browser's record of the tab's address says what it is.
+        let original = client.creator().is_none()
+            && self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref()).is_some_and(|page| reader_of(page, url));
+        (original || client_may_open(client, url)) && self.accepts_page_link(idx, url, new_tab)
+    }
+
     /// Only browser input can select a local object. A renderer-provided
     /// link can reuse the current selection in this tab, never create one.
     fn accepts_page_link(&self, idx: usize, url: &Url, new_tab: bool) -> bool {
-        if !sites::active() { return true; }
+        if !sites::active() {
+            let source = self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref());
+            let own = source.is_some_and(Initiator::is_browser_page);
+            return match url.scheme.as_str() {
+                // Only local documents and the browser's own pages link to files.
+                "file" => own || source.is_some_and(|s| s.scheme == "file" || reader_of(s, url)),
+                "rabbithole" => !new_tab && own,
+                _ => true,
+            };
+        }
         if Url::parse_absolute(&url.to_string()).as_ref() != Some(url) { return false; }
         let source = self.tabs.get(idx).and_then(|tab| tab.content.as_ref());
         match url.scheme.as_str() {
@@ -2214,22 +2361,40 @@ impl App {
         }
     }
 
+    /// Open a link of the page in a new window (context menu).
+    pub(crate) fn open_link_window(&mut self, link: Url, private: bool) {
+        // The new process cannot tell the link from a typed address.
+        if link.scheme == "rabbithole" || !self.accepts_page_link(self.active, &link, false) {
+            self.set_status("This link requires an explicit selection.");
+            return;
+        }
+        let from = if private { Initiator::default() } else { self.page_on_screen() };
+        self.open_window(Some(&link.to_string()), private, Some(from));
+    }
+
     /// Follow a link from the UI (context menu).
     pub(crate) fn follow_link(&mut self, link: Url, new_tab: bool) {
         if !self.accepts_page_link(self.active, &link, new_tab) {
             self.set_status("This link requires an explicit selection.");
             return;
         }
-        if new_tab {
-            self.new_tab(Some(&link.to_string()), true);
-            self.toast_new_tab();
-            return;
-        }
         // A link of the current page: the page is the initiator.
         let idx = self.active;
         let mut req = Request::get(link);
-        if let Some(r) = self.tabs.get(idx).and_then(|t| t.current_url.clone()).filter(|u| u.is_http()) {
-            req = req.with_referer(r);
+        match self.tabs.get(idx).and_then(|t| t.current_url.clone()) {
+            Some(r) if r.is_http() => {
+                let client = Initiator::of(&r);
+                req = req.with_referer(r);
+                if self.tabs[idx].opaque { req.set_client(Initiator::Opaque(client.creator().cloned())); }
+            }
+            // The browser's own pages (bookmarks, the home page) act for the user.
+            Some(r) if !Initiator::is_browser_page(&r) => req.set_client(Initiator::of(&r)),
+            _ => req.set_client(Initiator::Browser),
+        }
+        if new_tab {
+            self.open_link_tab(req);
+            self.toast_new_tab();
+            return;
         }
         self.navigate_request(idx, req, true);
     }
@@ -2448,15 +2613,20 @@ impl App {
         if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
             return; // from a replaced content thread
         }
-        if sites::active() {
-            let tab = &self.tabs[idx];
-            match &msg {
-                FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
-                    if !sites::same_document_url(tab.current_url.as_ref(), url) { return; }
+        if let FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } = &msg {
+            if !sites::same_document_url(self.tabs[idx].current_url.as_ref(), url) { return; }
+        }
+        let link = match &msg {
+            FromContent::Navigate { request, .. } => Some((&request.url, request.client(), false)),
+            FromContent::OpenTab(request) => Some((&request.url, request.client(), true)),
+            _ => None,
+        };
+        if let Some((url, client, new_tab)) = link {
+            if !self.page_may_open(idx, url, client, new_tab) {
+                if url.scheme == "rabbithole" {
+                    self.set_status(BLOCKED_ACTION);
                 }
-                FromContent::Navigate { request, .. } if !self.accepts_page_link(idx, &request.url, false) => return,
-                FromContent::OpenTab(url) if !self.accepts_page_link(idx, url, true) => return,
-                _ => {}
+                return;
             }
         }
         let active = idx == self.active;
@@ -2547,14 +2717,15 @@ impl App {
                     self.apply_restore_scroll(idx, false);
                 }
             }
-            FromContent::Committed { url, title, push_history } => {
+            FromContent::Committed { url, title, push_history, source, opaque } => {
                 if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
                     self.clear_button_press();
                 }
-                if self.commit_needs_swap(idx, &url, push_history) {
+                if self.commit_needs_swap(idx, &url, push_history, &source) {
                     return;
                 }
-                self.on_committed(idx, url, title, push_history)
+                self.on_committed(idx, url, title, push_history, source);
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) { tab.opaque = opaque; }
             }
             FromContent::Loading(phase) => {
                 let tab = &mut self.tabs[idx];
@@ -2644,7 +2815,11 @@ impl App {
                 #[cfg(not(target_os = "android"))]
                 let _ = (seq, prevented, touch_action);
             }
-            FromContent::ShortcutLinks(links) => self.pin_shortcut(links),
+            FromContent::ShortcutLinks(links) => {
+                if let Some(links) = self.asked_shortcut(idx, links) {
+                    self.pin_shortcut(links);
+                }
+            }
             FromContent::Console(lines) => {
                 self.tabs[idx].console.extend(lines);
                 if self.devtools_open && active {
@@ -2656,6 +2831,13 @@ impl App {
                 tab.console.push("result", r);
                 tab.console_scroll = 0;
                 self.request_redraw();
+            }
+            FromContent::ReloadEntry(url) => {
+                let tab = &self.tabs[idx];
+                if tab.history.get(tab.index) == Some(&url) {
+                    let request = tab.source_at(tab.index).request(url);
+                    self.navigate_request(idx, request, false);
+                }
             }
             FromContent::Navigate { request, push_history } => {
                 // This link is only an invitation to show a native prompt.
@@ -2669,19 +2851,18 @@ impl App {
                     }
                     return;
                 }
-                // Internal actions are for internal pages only: a web page
-                // linking to or scripting `rabbithole://` does nothing.
-                if request.url.scheme == "rabbithole" && !self.tabs[idx].current_url.as_ref().is_some_and(|u| u.scheme == "about") {
-                    self.set_status("Blocked an internal action from a web page".to_string());
-                    return;
-                }
                 if active && self.tabs[idx].state.editing {
                     self.ui_focus = UiFocus::Page;
                 }
+                if request.url.scheme == "rabbithole" && *request.client() == Initiator::Browser {
+                    self.wake_tab(idx, false);
+                    self.handle_internal_action(idx, &request.url);
+                    return;
+                }
                 self.navigate_request(idx, request, push_history);
             }
-            FromContent::OpenTab(url) => {
-                self.new_tab(Some(&url.to_string()), true);
+            FromContent::OpenTab(request) => {
+                self.open_link_tab(request);
                 self.toast_new_tab();
             }
             FromContent::Dialog(note) => self.push_toast(note),
@@ -2892,13 +3073,15 @@ impl App {
                 self.sync_view(i);
                 self.request_redraw();
             }
-            DownloadEvent::Started { id, url, filename, path, total, resumable, control } => {
+            DownloadEvent::Started { id, url, filename, path, total, resumable, control, source } => {
                 if let Some(d) = self.downloads.get_mut(id) {
                     // A retried / resumed entry.
                     d.total = total;
                     d.state = DownloadState::InProgress;
                 } else {
-                    self.downloads.items.push(DownloadItem::new(id, url, filename.clone(), path, total, resumable, control));
+                    let mut item = DownloadItem::new(id, url, filename.clone(), path, total, resumable, control);
+                    item.source = source;
+                    self.downloads.items.push(item);
                 }
                 #[cfg(target_os = "android")]
                 {
@@ -3394,7 +3577,7 @@ impl App {
             .tabs
             .iter()
             .filter(|t| !t.history.is_empty())
-            .map(|t| SessionTab { history: t.history_strings(), index: t.index, pinned: t.pinned, title: t.title.clone() })
+            .map(|t| SessionTab { history: t.history_strings(), sources: t.sources.clone(), index: t.index, pinned: t.pinned, title: t.title.clone() })
             .collect();
         let active_id = self.tab().map(|t| t.id);
         let active = self.tabs.iter().filter(|t| !t.history.is_empty()).position(|t| Some(t.id) == active_id).unwrap_or(0);
@@ -3461,7 +3644,10 @@ impl App {
         let explicit: Vec<String> = std::mem::take(&mut self.start_urls).into_iter().map(|u| self.resolve_input(&u)).collect();
         if !explicit.is_empty() {
             for (i, u) in explicit.iter().enumerate() {
-                self.new_tab(Some(u), i > 0);
+                match self.options.from_page.clone().zip(Url::parse(u)) {
+                    Some((from, url)) => self.open_link_tab(Request::get(url).from_client(from)),
+                    None => { self.new_tab(Some(u), i > 0); }
+                }
             }
         } else if self.is_main_window() && (self.settings.restore_session || self.recovered_crash || self.restore_after_background) {
             let session = Session::load(&self.profile.session_path());
@@ -3893,7 +4079,16 @@ impl App {
             }
         }
         let (on, orientation) = match self.tabs.get(active) {
-            Some(t) if t.state.fullscreen => (true, t.state.orientation),
+            Some(t) if t.state.fullscreen => {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                let orientation = match t.state.orientation {
+                    content::OrientationLock::None => t.embeds.fullscreen_orientation(),
+                    own => own,
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+                let orientation = t.state.orientation;
+                (true, orientation)
+            }
             _ => (false, content::OrientationLock::None),
         };
         if on == self.page_fullscreen && orientation == self.page_orientation {

@@ -4,7 +4,7 @@ use std::time::Duration;
 #[path="../../../tests/support/nested_frames.rs"] mod fixture;
 
 fn ok(agent:&mut Agent,name:&str,args:Value)->String {call(agent,name,&args).unwrap_or_else(|error|panic!("{name}: {error}")).text}
-fn agent()->Agent {Agent::new(Config{profile_dir:None,settle_cap:Duration::from_secs(3),..Config::default()})}
+fn agent()->Agent {Agent::new(Config{profile_dir:None,settle_cap:Duration::from_secs(3),allow_local: true, ..Config::default() })}
 
 #[test]
 fn nested_frameset_panels_are_real_contexts_in_snapshot_find_read_and_summary() {

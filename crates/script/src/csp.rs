@@ -23,9 +23,14 @@ fn policies_before(before: Option<rabbithole_dom::NodeId>) -> Vec<Policy> {
         return list;
     }
     let (url, headers) = with_env(|env| (env.document_url(), env.csp_headers()));
-    // An about:srcdoc document's 'self' is its creator's (its fallback
-    // base URL).
-    let url = if url.scheme == "about" && matches!(url.path.as_str(), "srcdoc" | "blank") { Some(with_env(|env| env.base_url())).filter(|b| b.is_http()).unwrap_or(url) } else { url };
+    // A blank or srcdoc document's 'self' is its origin, or (sandboxed into
+    // an opaque one) its creator's, which its fallback base URL names.
+    let url = if url.is_inherited_document() {
+        let own = Url::parse(&format!("{}/", with_env(|env| env.security_origin()))).filter(Url::is_http);
+        own.or_else(|| Some(with_env(|env| env.base_url())).filter(Url::is_http)).unwrap_or(url)
+    } else {
+        url
+    };
     let mut out: Vec<Policy> = headers.iter().flat_map(|(value, report_only)| csp::parse_header(value, &url, *report_only)).collect();
     // <meta http-equiv> policies count only as children of <head>.
     let metas: Vec<String> = with_doc(0, |doc| {
@@ -57,18 +62,18 @@ pub(crate) fn would_block_module(realm: &Realm, url: &Url, nonce: Option<&str>) 
 /// Check a module request: script modules as script elements that are not
 /// parser-inserted, with the nonce of the script that imports them; JSON
 /// and CSS modules by their own directive.
-pub(crate) fn blocks_module(realm: &mut Realm, effective: &str, url: &Url, nonce: Option<&str>, redirected: bool) -> bool {
+pub(crate) fn blocks_module(realm: &mut Realm, effective: &str, url: &Url, nonce: Option<&str>, redirected_from: Option<&Url>) -> bool {
     if effective != "script-src-elem" {
-        return blocks(realm, effective, url, redirected, None);
+        return blocks(realm, effective, url, redirected_from, None);
     }
     let policies = policies();
     if policies.is_empty() {
         return false;
     }
-    let violations = csp::check_script_element(&policies, url, nonce, None, false, redirected);
+    let violations = csp::check_script_element(&policies, url, nonce, None, false, redirected_from.is_some());
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
-        report(realm, v, url, None);
+        report(realm, v, redirected_from.unwrap_or(url), None);
     }
     blocked
 }
@@ -77,15 +82,19 @@ pub(crate) fn blocks_module(realm: &mut Realm, effective: &str, url: &Url, nonce
 /// `script-src-elem`), reporting every violation at `target` (an element,
 /// else the document or the worker global). Returns whether an enforced
 /// policy blocks it.
-pub(crate) fn blocks(realm: &mut Realm, effective: &str, url: &Url, redirected: bool, target: Option<NodeRef>) -> bool {
+///
+/// `redirected_from` is the URL first requested when `url` is where a
+/// redirect led: policies match `url`, and reports name the first one
+/// (CSP3 "strip URL for use in reports").
+pub(crate) fn blocks(realm: &mut Realm, effective: &str, url: &Url, redirected_from: Option<&Url>, target: Option<NodeRef>) -> bool {
     let policies = policies();
     if policies.is_empty() {
         return false;
     }
-    let violations = csp::check_url(&policies, effective, url, redirected);
+    let violations = csp::check_url(&policies, effective, url, redirected_from.is_some());
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
-        report(realm, v, url, target);
+        report(realm, v, redirected_from.unwrap_or(url), target);
     }
     blocked
 }
@@ -173,16 +182,16 @@ fn redirect_check_with(policies: Vec<Policy>, kind: RedirectKind) -> Option<(rab
 /// of `url` as a worker-src request of the worker's creator (HTML's
 /// "fetch a module worker script graph" fetches with the outside
 /// settings); violations are queued for the creator. `None` otherwise.
-pub(crate) fn worker_graph_blocks(realm: &Realm, url: &Url, redirected: bool) -> Option<bool> {
+pub(crate) fn worker_graph_blocks(realm: &Realm, url: &Url, redirected_from: Option<&Url>) -> Option<bool> {
     if realm.is_dynamic_module_load() {
         return None;
     }
     let st = crate::host::try_state()?;
     let mut s = st.try_borrow_mut().ok()?;
     let (policies, queue) = s.worker_graph_csp.as_mut()?;
-    let violations = csp::check_url(policies, "worker-src", url, redirected);
+    let violations = csp::check_url(policies, "worker-src", url, redirected_from.is_some());
     let blocked = violations.iter().any(|v| !v.report_only);
-    queue.extend(violations.into_iter().map(|v| (v, url.clone())));
+    queue.extend(violations.into_iter().map(|v| (v, redirected_from.unwrap_or(url).clone())));
     Some(blocked)
 }
 
@@ -234,17 +243,17 @@ fn nonceable_nonce(n: NodeRef) -> Option<String> {
 
 /// Check an external `<script>` element's request for `url` (its nonce
 /// and integrity attributes count, see `csp::check_script_element`).
-pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, parser_inserted: bool, redirected: bool) -> bool {
+pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, parser_inserted: bool, redirected_from: Option<&Url>) -> bool {
     let policies = policies_before(parser_inserted.then_some(n.node));
     if policies.is_empty() {
         return false;
     }
     let nonce = nonceable_nonce(n);
     let integrity = with_doc(n.doc, |doc| doc.attr(n.node, "integrity").map(str::to_owned));
-    let violations = csp::check_script_element(&policies, url, nonce.as_deref(), integrity.as_deref(), parser_inserted, redirected);
+    let violations = csp::check_script_element(&policies, url, nonce.as_deref(), integrity.as_deref(), parser_inserted, redirected_from.is_some());
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
-        report(realm, v, url, Some(n));
+        report(realm, v, redirected_from.unwrap_or(url), Some(n));
     }
     blocked
 }
@@ -453,16 +462,11 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
         Some(running.unwrap_or_else(|| csp::Location { file: csp::source_file_of(&document_url.to_string()), line: 0, column: 0 }))
     };
     let init = Value::Object(realm.new_object());
-    let strip = |u: &Url| {
-        let mut u = u.without_fragment();
-        u.username.clear();
-        u.password.clear();
-        u.to_string()
-    };
+    let document_uri = stripped(&document_url).to_string();
     let fields: [(&str, Value); 14] = [
         ("bubbles", Value::Bool(true)),
         ("composed", Value::Bool(true)),
-        ("documentURI", Value::str(&strip(&document_url))),
+        ("documentURI", Value::str(&document_uri)),
         ("referrer", Value::str("")),
         ("blockedURI", Value::str(blocked_uri)),
         ("violatedDirective", Value::str(&violation.effective_directive)),
@@ -489,7 +493,6 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
             crate::host::report_error(realm, &e, "securitypolicyviolation");
         }
     }
-    let document_uri = strip(&document_url);
     // The Reporting API: the report reaches this global's observers, and
     // (from a window) the endpoint a `report-to` directive names.
     let status = if document_url.is_http() { 200 } else { 0 };
@@ -499,6 +502,25 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
         return;
     }
     send_reports(violation, &document_uri, blocked_uri, sample, at.as_ref());
+}
+
+/// CSP3 "strip URL for use in reports", for an HTTP(S) document URL.
+fn stripped(url: &Url) -> Url {
+    let mut url = url.without_fragment();
+    url.username.clear();
+    url.password.clear();
+    url
+}
+
+/// A background report POST from the document at `document_url`, referred
+/// by it as its referrer policy says.
+fn report_request(document_url: &Url, endpoint: Url, content_type: &str, body: String, mode: rabbithole_net::RequestMode) -> rabbithole_net::Request {
+    let mut request = rabbithole_net::Request::post(endpoint, rabbithole_net::Body { content_type: content_type.into(), data: body.into_bytes() })
+        .with_referer(stripped(document_url))
+        .with_referrer_policy(crate::window::request_referrer_policy())
+        .with_mode(mode, rabbithole_net::CredentialsMode::SameOrigin);
+    request.dest = rabbithole_net::Destination::Empty;
+    request
 }
 
 /// Deliver a violation report to the `Reporting-Endpoints` endpoint named by
@@ -513,11 +535,8 @@ fn send_report_to(violation: &Violation, document_url: &Url, document_uri: &str,
     let Some(url) = Url::parse_absolute(&endpoint).filter(|u| u.is_http() || u.scheme == "https") else { return true };
     let user_agent = with_env(|env| env.user_agent());
     let payload = rabbithole_net::reporting::report_delivery_json("csp-violation", 0, document_uri, &user_agent, body);
-    let mut request = rabbithole_net::Request::post(url, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
-        .with_referer(document_url.clone())
-        .with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+    let mut request = report_request(document_url, url, "application/reports+json", payload, rabbithole_net::RequestMode::Cors);
     request.redirect = rabbithole_net::RedirectMode::Error;
-    request.dest = rabbithole_net::Destination::Empty;
     let _ = with_env(|env| env.fetch_background(request));
     true
 }
@@ -534,12 +553,7 @@ fn send_reports(violation: &Violation, document_uri: &str, blocked_uri: &str, sa
     let body = csp::csp_report_body_at(violation, document_uri, blocked_uri, sample, status, at);
     for endpoint in endpoints {
         let Some(url) = document_url.join(endpoint).filter(|u| u.is_http()) else { continue };
-        let request = rabbithole_net::Request::post(url, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
-            .with_referer(document_url.clone())
-            .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin);
-        let mut request = request;
-        request.redirect = rabbithole_net::RedirectMode::Error;
-        request.dest = rabbithole_net::Destination::Empty;
+        let request = report_request(&document_url, url, "application/csp-report", body.clone(), rabbithole_net::RequestMode::NoCors).refusing_redirects();
         let _ = with_env(|env| env.fetch_background(request));
     }
 }

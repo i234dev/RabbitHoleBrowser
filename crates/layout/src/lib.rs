@@ -10,6 +10,10 @@ pub mod tree;
 pub mod selection;
 
 mod anchor;
+
+/// What precedes the URL in the key of a CSS mask image in the map of CSS
+/// images: it is asked for with CORS, unlike a background of the same URL.
+pub const MASK_IMAGE_KEY_PREFIX: &str = " ";
 mod background;
 mod border_image;
 mod block;
@@ -56,6 +60,7 @@ mod tests_multicol;
 
 pub use damage::{item_bounds as display_item_bounds, anim_key, AnimSpace, AnimTable, AnimUse, diagnose as display_list_damage_diag, damage as display_list_damage, items_damage, run_bounds as items_bounds, picture_damage as picture_display_list_damage, video_damage as video_display_list_damage, merge_rects as merge_damage, with_damage_window};
 pub use incremental::{layout_incremental, take_cache_stats, LayoutDamage};
+pub use anchor::AnchorKey;
 pub use scroll_anchor::ScrollAnchor;
 pub use item_index::{IndexStats, ItemIndex};
 pub use display_list::{AnimatedRun, DisplayItem, DisplayList, LayerKind, LayerPlan, ScrollerSpan, StickyPatch, HitEntry, HitList, HitScope, HitScopeNode};
@@ -171,6 +176,11 @@ pub fn build_display_list_promoting(tree: &LayoutTree, ctx: &LayoutContext, high
 /// without the elements `vt` hides, then its pseudo-element tree.
 pub fn build_display_list_view_transition(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, resources: Option<&dyn rabbithole_svg::FilterResources>, vt: &view_transition::VtPaint) -> DisplayList {
     display_list::build_with_vt(tree, ctx, highlights, resources, None, Some((vt, view_transition::VtMode::Page)))
+}
+
+/// The snapshot of the `::backdrop` of the top-layer element `node`.
+pub fn capture_view_transition_backdrop(tree: &LayoutTree, ctx: &LayoutContext, resources: Option<&dyn rabbithole_svg::FilterResources>, node: rabbithole_dom::NodeId) -> Option<view_transition::VtSnapshot> {
+    display_list::capture_backdrop_snapshot(tree, ctx, resources, node)
 }
 
 /// The snapshot of a view transition's element (see

@@ -102,6 +102,13 @@ pub struct ObserverReg {
 
 #[allow(dead_code)]
 pub struct HostState {
+    /// The document has had a user activation.
+    pub(crate) has_been_active: bool,
+    /// When the document's own transient user activation ends, on the clock
+    /// of [`crate::env::HostEnv::now_ms`].
+    pub(crate) activation_until: f64,
+    /// Which realms this one may exchange compiled modules with.
+    pub(crate) agent_cluster: std::sync::Arc<crate::agent_cluster::AgentCluster>,
     pub(crate) indexed_db: Option<crate::indexed_db::Binding>,
     pub wrappers: HashMap<NodeRef, ObjectId>,
     pub(crate) frame_retirement_epoch: u64,
@@ -276,8 +283,9 @@ pub struct HostState {
     pub report_buffer: std::collections::VecDeque<String>,
     /// A ReportingObserver is observing: new reports go to the JS module.
     pub reporting_observed: bool,
-    /// `URL.createObjectURL` store: blob URL → (bytes, MIME type).
-    pub blob_urls: HashMap<String, (Vec<u8>, String)>,
+    /// `URL.createObjectURL` store: blob URL → (bytes, MIME type, the
+    /// creator's [`crate::HostEnv::origin_identity`]).
+    pub blob_urls: HashMap<String, (Vec<u8>, String, String)>,
     /// WebSocket / EventSource connections.
     pub sockets: crate::sockets::Sockets,
     /// Media players and MediaSources.
@@ -303,7 +311,6 @@ pub struct HostState {
     pub script_referrer_policies: HashMap<String, rabbithole_net::ReferrerPolicy>,
     pub service_worker: crate::service_worker::Context,
     /// Canvas 2D surfaces.
-    pub canvases: crate::canvas2d::CanvasStore,
     /// Live range / iterator slots of collected handles (see `live.rs`).
     pub live_freed: crate::live::FreedSlots,
     /// Script-created parsers (`document.open()`) of this realm's
@@ -1762,6 +1769,13 @@ pub(crate) fn log(level: &str, msg: &str) {
     with_env(|env| env.log(level, msg));
 }
 
+/// Note why a request failed, for whoever reads the console. Script is only
+/// told that it failed: the reason can name where a redirect led or quote
+/// the headers of another origin.
+pub(crate) fn log_network_failure(what: &str, detail: &str) {
+    log("warn", &format!("Failed to load {what}: {detail}"));
+}
+
 /// Report an uncaught exception.
 pub(crate) fn report_error(realm: &mut Realm, e: &Value, context: &str) {
     // "Report the exception": an ErrorEvent at the global (which logs it
@@ -1783,6 +1797,38 @@ pub(crate) fn report_error(realm: &mut Realm, e: &Value, context: &str) {
     let msg = realm.error_to_string(e);
     let text = if context.is_empty() { format!("Uncaught {msg}") } else { format!("Uncaught {msg} ({context})") };
     log("error", &text);
+}
+
+/// "Muted errors": a classic script of another origin, loaded without CORS,
+/// shows the page only that it failed. The console gets the exception.
+pub(crate) fn report_muted_error(realm: &mut Realm, e: &Value) {
+    let _error_root = realm.root(e.clone());
+    let report = state().borrow().factories.get("reportMutedError").cloned();
+    let unhandled = report.is_none_or(|report| match realm.call(report, Value::Undefined, &[]) {
+        Ok(result) => realm.to_boolean(&result),
+        Err(_) => true,
+    });
+    if unhandled {
+        let text = quiet_error_text(realm, e);
+        log("error", &format!("Uncaught {text}"));
+    }
+}
+
+/// An exception as text, running none of the page's code (which must not get
+/// to see the object): its own string `stack` or `message`, or the value
+/// itself when it is a primitive.
+fn quiet_error_text(realm: &mut Realm, e: &Value) -> String {
+    let Some(object) = e.as_object() else {
+        return realm.to_rust_string(e.clone()).unwrap_or_else(|_| "exception".into());
+    };
+    for key in ["stack", "message"] {
+        if let Some(property) = realm.get_own_property(object, &PropertyKey::str(key)) {
+            if let V::String(text) = property.value.v() {
+                return text.to_rust_string();
+            }
+        }
+    }
+    "exception".into()
 }
 
 /// Report an exception to the realm of the function that was invoked.

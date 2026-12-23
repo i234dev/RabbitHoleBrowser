@@ -1478,6 +1478,44 @@ fn grid_property(name: &str) -> bool {
     rabbithole_style::props::grid_css::is_longhand(name) || rabbithole_style::props::grid_css::longhands(name).is_some()
 }
 
+/// Multi-column and fragmentation properties whose specified value is
+/// validated against the property's own grammar.
+fn fragmentation_property(name: &str) -> bool {
+    matches!(name, "columns" | "column-width" | "column-fill" | "column-span" | "break-before" | "break-after" | "break-inside" | "box-decoration-break")
+}
+
+/// `[<'column-width'> || <'column-count'>] [ / <'column-height'>]?` in its
+/// canonical order, without the `auto`s that add nothing (CSS Multicol 2).
+/// The value has already been validated.
+fn specified_columns(parts: &[&[Token]]) -> String {
+    let text = |c: &[Token]| if matches!(c, [Token::Number(n, _)] if *n == 0.0) { "0px".to_string() } else { tokens_to_css(c) };
+    let slash = parts.iter().position(|c| matches!(c, [Token::Delim('/')]));
+    let (main, height) = parts.split_at(slash.unwrap_or(parts.len()));
+    let (mut width, mut count) = (None, None);
+    for &c in main {
+        if rabbithole_style::values::is_ident(c, "auto") {
+            continue;
+        }
+        // (A nonzero number, or an integer math function, is the count.)
+        if count.is_none() && rabbithole_style::props::multicol::column_count(c).is_some() {
+            count = Some(tokens_to_css(c));
+        } else {
+            width = Some(text(c));
+        }
+    }
+    let mut out: Vec<String> = [width, count].into_iter().flatten().collect();
+    if out.is_empty() {
+        out.push("auto".into());
+    }
+    if let [_, h] = height {
+        if !rabbithole_style::values::is_ident(h, "auto") {
+            out.push("/".into());
+            out.push(text(h));
+        }
+    }
+    out.join(" ")
+}
+
 /// Length properties of columns and gaps that do not take the unitless
 /// length quirk (CSSOM drops unitless and, for gaps, negative values).
 fn multicol_property(name: &str) -> bool {
@@ -1553,8 +1591,11 @@ fn typed_bit(name: &str) -> u8 {
 /// A non-negative number with a known length unit or `%` (`12px`, `.5em`, `50%`) written for a
 /// plain sizing property: valid as written, so it needs no tokenizing.
 fn plain_size_value(name: &str, value: &str) -> bool {
-    if !matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height") { return false; }
+    let inset = matches!(name, "top" | "right" | "bottom" | "left");
+    if !inset && !matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height") { return false; }
     let v = value.trim();
+    // (Insets take negative lengths.)
+    let v = if inset { v.strip_prefix('-').unwrap_or(v) } else { v };
     let split = v.bytes().position(|b| !(b.is_ascii_digit() || b == b'.')).unwrap_or(v.len());
     let (num, unit) = v.split_at(split);
     num.bytes().any(|b| b.is_ascii_digit()) && num.bytes().filter(|&b| b == b'.').count() <= 1
@@ -1582,13 +1623,13 @@ fn checked_property(name: &str) -> bool {
         || rabbithole_style::SvgGeometry::property(name)
         || rabbithole_style::props::effects::radius_property(name)
         || rabbithole_style::cascade::integer_validator(name).is_some()
-        || matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "contain-intrinsic-size")
+        || matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "contain-intrinsic-size" | "top" | "right" | "bottom" | "left" | "overlay")
         || wrap_property(name)
         || font_props::handles(name)
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
         || transforms::handles(name) || timeline::handles(name) || trigger::is_property(name) || gaps::handles(name) || scroll_edge_property(name)
-        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
+        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name) || fragmentation_property(name)
 }
 
 /// One `contain-intrinsic-*` value at the start of `parts`
@@ -1754,6 +1795,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random-item"))) {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
     }
+    if name == "overlay" && rabbithole_style::cascade::supports_declaration(name, tokens) == Some(false) { return None; }
     if border_image::handles(name) { return border_image::specified(name, tokens); }
     if let Some(v) = background::specified(name, tokens) { return v; }
     if let Some(v) = border_specified(name, tokens) { return v; }
@@ -2313,7 +2355,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         }
         return rabbithole_style::color_model::alpha_specified(c);
     }
-    if matches!(name, "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::flex::alignment_property(name) {
+    if matches!(name, "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::flex::alignment_property(name) {
         let parts = rabbithole_style::values::components(tokens);
         if let [value] = parts.as_slice() {
             if let Some(k) = rabbithole_style::values::ident(value).filter(|k| css_wide(k)) {
@@ -2325,7 +2367,8 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             if name == "anchor-name" { return rabbithole_style::props::anchor::names(&parts).map(|names| if names.is_empty() { "none".into() } else { names.join(", ") }); }
             if name == "position-anchor" {
                 let [c] = parts.as_slice() else { return None };
-                return if rabbithole_style::values::is_ident(c,"auto") { Some("auto".into()) } else { rabbithole_style::props::anchor::dashed_ident(c).map(str::to_owned) };
+                let keyword = ["normal","none","auto","match-parent"].into_iter().find(|k| rabbithole_style::values::is_ident(c,k));
+                return keyword.map(str::to_owned).or_else(|| rabbithole_style::props::anchor::dashed_ident(c).map(str::to_owned));
             }
             if name == "position-visibility" { return rabbithole_style::props::anchor::PositionVisibility::parse(&parts).map(|v| v.css().into()); }
             if name == "position-try" { return rabbithole_style::props::anchor::TryOrder::shorthand(&parts).map(|(order,list)| order.shorthand_css(&list,false)); }
@@ -2344,7 +2387,9 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
         let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
         if !substituted && !wide {
-            if parts.is_empty() || parts.len() > count {
+            // (A CSS-wide keyword is only valid on its own.)
+            if parts.is_empty() || parts.len() > count
+                || (parts.len() > 1 && parts.iter().any(|c| rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)))) {
                 return None;
             }
             rabbithole_style::install_supports_validator();
@@ -2357,8 +2402,10 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         return result;
     }
     {
-        let physical = logical_validation(name).map_or(name, |(p, _)| p);
-        if matches!(physical, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height")
+        // (Shorthands of several values were checked value by value above.)
+        let single = rabbithole_style::values::components(tokens).len() == 1;
+        let physical = match logical_validation(name) { Some((p, count)) if count == 1 || single => p, Some(_) => "", None => name };
+        if matches!(physical, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "top" | "right" | "bottom" | "left")
             && !rabbithole_style::specified_math::pending_substitution(tokens)
         {
             let parts = rabbithole_style::values::components(tokens);
@@ -2372,10 +2419,21 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     // (Invalid values, such as unitless lengths, which only some properties
     // accept in quirks mode, are dropped.)
+    if fragmentation_property(name) && !rabbithole_style::specified_math::pending_substitution(tokens) {
+        rabbithole_style::install_supports_validator();
+        if rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) { return None; }
+        let parts = rabbithole_style::values::components(tokens);
+        let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
+        if name == "columns" && !wide {
+            return Some(specified_columns(&parts));
+        }
+    }
     if multicol_property(name) {
         let parts = rabbithole_style::values::components(tokens);
         if let [[Token::Number(n, _)]] = parts.as_slice() {
             if *n != 0.0 { return None; }
+            // (Unitless zero serializes with its unit.)
+            if matches!(name, "column-width" | "column-rule-width") { return Some("0px".into()); }
         }
         let gap = matches!(name, "column-gap" | "row-gap");
         if let [[Token::Dimension(v, _) | Token::Percentage(v)]] = parts.as_slice() {
@@ -3286,10 +3344,13 @@ fn computed_display(s: &ComputedStyle) -> String {
     }
 }
 
-fn anchor_style(node: NodeRef, prop: &str, frame: Option<u64>, style: std::rc::Rc<ComputedStyle>) -> std::rc::Rc<ComputedStyle> {
+fn anchor_style(node: NodeRef, pseudo: Option<PseudoElement>, prop: &str, frame: Option<u64>, style: std::rc::Rc<ComputedStyle>) -> std::rc::Rc<ComputedStyle> {
     if (rabbithole_style::props::anchor_length::property(prop).is_some() && style.has_anchor_lengths())
-        || (style.position_try_fallbacks.is_some() && rabbithole_css::position_try::DESCRIPTORS.contains(&prop)) {
-        return with_env(|env| env.anchor_style(frame,node.node)).unwrap_or(style);
+        || (style.position_try_fallbacks.is_some() && rabbithole_css::position_try::DESCRIPTORS.contains(&prop))
+        || (matches!(prop,"top" | "right" | "bottom" | "left") && (!style.position_area.is_none()
+            || style.justify_self_flags.has(rabbithole_style::AlignFlags::ANCHOR_CENTER)
+            || style.align_self_flags.has(rabbithole_style::AlignFlags::ANCHOR_CENTER))) {
+        return with_env(|env| env.anchor_style(frame,node.node,pseudo)).unwrap_or(style);
     }
     style
 }
@@ -3633,7 +3694,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         // final-layout query; the other existing frame values use style.
         let s = with_env(|env| env.frame_computed_style(frame, n.node))?;
         if prop == "content" { return Some(generated::computed(&s, Some(n))); }
-        let s = anchor_style(n, prop, Some(frame), s);
+        let s = anchor_style(n, None, prop, Some(frame), s);
         if stage == ValueStage::Computed {
             if let Some(value) = computed_box_value(&s, prop) { return Some(value); }
         }
@@ -3655,7 +3716,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
     if prop == "content" { return Some(generated::computed(&style, Some(n))); }
     // Anchor queries and the winning @position-try rule affect computed
     // values too. Ordinary percentages stay unresolved in Typed OM.
-    let s = anchor_style(n, prop, None, style);
+    let s = anchor_style(n, None, prop, None, style);
     // CSS Flexbox 1 section 4.5: `min-width` / `min-height: auto` is a keyword
     // only for flex and grid items and boxes with an `aspect-ratio`; anywhere
     // else (and without a box) it resolves to 0px. (After the anchor functions
@@ -3697,7 +3758,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
             env.ensure_layout();
             (env.computed_style(n.node), ())
         });
-        st.map_or(s, |style| anchor_style(n,prop,None,style))
+        st.map_or(s, |style| anchor_style(n,None,prop,None,style))
     } else {
         s
     };
@@ -4284,18 +4345,30 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             if s.text_transform_extra & 2 != 0 { parts.push("full-size-kana"); }
             if parts.is_empty() { "none".to_string() } else { parts.join(" ") }
         }
-        "vertical-align" => match s.vertical_align {
-            rabbithole_style::VerticalAlign::Baseline => "baseline".into(),
-            rabbithole_style::VerticalAlign::Middle => "middle".into(),
-            rabbithole_style::VerticalAlign::Top => "top".into(),
-            rabbithole_style::VerticalAlign::Bottom => "bottom".into(),
-            rabbithole_style::VerticalAlign::TextTop => "text-top".into(),
-            rabbithole_style::VerticalAlign::TextBottom => "text-bottom".into(),
-            rabbithole_style::VerticalAlign::Sub => "sub".into(),
-            rabbithole_style::VerticalAlign::Super => "super".into(),
-            rabbithole_style::VerticalAlign::Center => "baseline".into(),
-            rabbithole_style::VerticalAlign::Length(v) => px(v),
-        },
+        "ruby-position" => if s.ruby_under { "under".into() } else { "over".into() },
+        "vertical-align" => {
+            use rabbithole_style::{props::keyword_props::declared, VerticalAlign as V};
+            let align = declared(s, "alignment-baseline").map(String::from).or_else(|| match s.vertical_align {
+                V::Middle => Some("middle".into()),
+                V::TextTop => Some("text-top".into()),
+                V::TextBottom => Some("text-bottom".into()),
+                _ => None,
+            });
+            let shift = declared(s, "baseline-shift").map(String::from).or_else(|| match s.vertical_align {
+                V::Top => Some("top".into()),
+                V::Bottom => Some("bottom".into()),
+                V::Sub => Some("sub".into()),
+                V::Super => Some("super".into()),
+                V::Length(v) => match declared(s, "-rh-vertical-align-shift") {
+                    Some(text) => Some(text.into()),
+                    None if v != 0.0 => Some(px(v)),
+                    None => None,
+                },
+                _ => None,
+            });
+            let words: Vec<String> = declared(s, "baseline-source").map(String::from).into_iter().chain(align).chain(shift).collect();
+            if words.is_empty() { "baseline".into() } else { words.join(" ") }
+        }
         "filter" => effects::filters(&s.filters),
         "backdrop-filter" => effects::filters(&s.backdrop_filters),
         "box-shadow" => effects::shadows(&s.box_shadow, true),
@@ -4653,13 +4726,20 @@ fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property
     read_style_value(realm, reference, property, ValueStage::Resolved)
 }
 
-fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &str, stage: ValueStage) -> JsResult<Value> {
+/// Hand the engine the stylesheet edits a script made in this task, before
+/// reading anything that depends on them.
+pub(crate) fn flush_pending_sheets(realm: &mut Realm) -> JsResult<()> {
     let flush = {
         let host = state();
         let host = host.borrow();
         if host.render.sheets_pending { host.factories.get("flushSheets").cloned() } else { None }
     };
     if let Some(flush) = flush { realm.call(flush, Value::Undefined, &[])?; }
+    Ok(())
+}
+
+fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &str, stage: ValueStage) -> JsResult<Value> {
+    flush_pending_sheets(realm)?;
     let ComputedReference { node, pseudo } = reference;
     if property == "overlay" && pseudo.is_some() {
         return Ok(Value::str("none"));
@@ -4687,6 +4767,7 @@ fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &
             })
         }
         Some(pseudo) => with_env(|env| env.computed_pseudo_style(node.node, pseudo))
+            .map(|style| anchor_style(node, Some(pseudo), property, None, style))
             .map(|style| computed_from_style(&style, property, Default::default(), Default::default()))
             .or_else(|| computed_value(node, property)),
         None => style_value(node, property, stage),
@@ -5135,6 +5216,8 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "rotate",
     "row-gap",
     "ruby-align",
+    "ruby-merge",
+    "ruby-overhang",
     "ruby-position",
     "rx",
     "ry",
@@ -5287,7 +5370,7 @@ fn ill_formed_pseudo(text: &str) -> bool {
     if arg.trim().is_empty() || arg.contains(['(', ')']) { return true; }
     // The pseudo-elements this engine knows without an argument take none.
     matches!(name, "before" | "after" | "first-line" | "first-letter" | "marker" | "placeholder" | "backdrop"
-        | "selection" | "target-text" | "spelling-error" | "grammar-error")
+        | "selection" | "target-text" | "search-text" | "spelling-error" | "grammar-error")
 }
 
 fn invalid_computed_pseudo(realm: &Realm, this: &Value) -> bool {
@@ -5335,6 +5418,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
             "::placeholder" => Some(PseudoElement::Placeholder),
             "::selection" => Some(PseudoElement::Selection),
             "::target-text" => Some(PseudoElement::TargetText),
+            "::search-text" => Some(PseudoElement::SearchText),
             "::spelling-error" => Some(PseudoElement::SpellingError),
             "::grammar-error" => Some(PseudoElement::GrammarError),
             name if name.trim_start().starts_with("::view-transition") => rabbithole_css::selector::parse_view_transition_pseudo(&text),

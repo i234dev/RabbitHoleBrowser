@@ -59,7 +59,7 @@
     syncSize(s);
     if (s.lost) return { error: GL.CONTEXT_LOST_WEBGL, value: null };
     // Native invocation consumes an array-like list, never a page iterator.
-    const nativeArgs = { __proto__: null, 0: s.surface.id, 1: command, length: args.length + 2 };
+    const nativeArgs = { __proto__: null, 0: s.surface.owner, 1: command, length: args.length + 2 };
     for (let i = 0; i < args.length; ++i) nativeArgs[i + 2] = args[i];
     const result = invoke(N.webglCall, N, nativeArgs);
     if (result.error) flag(s, result.error);
@@ -67,10 +67,10 @@
   };
   function resize(s, width, height) {
     if (s.lost) return;
-    const result = N.webglResize(s.surface.id, width, height);
+    const result = N.webglResize(s.surface.owner, width, height);
     s.logicalWidth = width; s.logicalHeight = height;
     if (result.error) {
-      N.webglLose(s.surface.id);
+      N.webglLose(s.surface.owner);
       s.lost = true; s.surface.lost = true;
       s.errors = [GL.CONTEXT_LOST_WEBGL];
       queueMicrotask(() => s.canvas.dispatchEvent(new WebGLContextEvent('webglcontextlost', { cancelable: true, statusMessage: 'Drawing buffer allocation failed' })));
@@ -78,7 +78,7 @@
   }
   function syncSize(s) {
     if (s.lost) return;
-    if (typeof HTMLCanvasElementC === 'function' && s.canvas instanceof HTMLCanvasElementC) N.canvasSurface(s.canvas);
+    if (typeof HTMLCanvasElementC === 'function' && s.canvas instanceof HTMLCanvasElementC) N.canvasRefresh(s.canvas);
     else if (s.logicalWidth !== s.surface.width || s.logicalHeight !== s.surface.height) resize(s, s.surface.width, s.surface.height);
   }
   function owned(s, object, kind, nullable = false, deleted = false) {
@@ -135,8 +135,11 @@
       if (f && f.attachments[attachment] === object) f.attachments[attachment] = null;
     }
   }
+  // The typed array class of a value from any realm ('' for other values).
+  const typedArrayTag = getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+  const typedName = (value) => (ArrayBuffer.isView(value) && invoke(typedArrayTag, value, [])) || '';
   function dataView(value) {
-    if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)) return new Uint8Array(value);
+    if (N.isArrayBuffer(value) || (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)) return new Uint8Array(value);
     if (!ArrayBuffer.isView(value)) throw new TypeError('Expected an ArrayBuffer or ArrayBufferView');
     return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   }
@@ -510,7 +513,7 @@
       if ((format >>> 0) !== wantFormat || (type >>> 0) !== wantType) { flag(s, GL.INVALID_OPERATION); return; }
       if (pixels !== null && !ArrayBuffer.isView(pixels)) throw new TypeError('Expected an ArrayBufferView');
       if (pixels === null) { flag(s, GL.INVALID_VALUE); return; }
-      if (kind === 0 ? !(pixels instanceof Uint8Array) && !(pixels instanceof Uint8ClampedArray) : !(pixels instanceof View)) { flag(s, GL.INVALID_OPERATION); return; }
+      if (kind === 0 ? typedName(pixels) !== 'Uint8Array' && typedName(pixels) !== 'Uint8ClampedArray' : typedName(pixels) !== View.name) { flag(s, GL.INVALID_OPERATION); return; }
       if (kind !== 0) {
         const layout = packLayout(s, width, height, 16);
         if (!layout) return;
@@ -714,14 +717,15 @@
   }
   // Typed array class a texImage `type` requires (WebGL 1 §5.14.8, WebGL 2 §5.36).
   function typedArrayOk(pixels, type) {
+    const name = typedName(pixels);
     switch (type) {
-      case GL.UNSIGNED_BYTE: return pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray;
-      case 0x1400: return pixels instanceof Int8Array;
-      case 0x1403: case 0x8363: case 0x8033: case 0x8034: case 0x140B: case 0x8D61: return pixels instanceof Uint16Array;
-      case 0x1402: return pixels instanceof Int16Array;
-      case 0x1405: case 0x8368: case 0x8C3B: case 0x8C3E: case 0x84FA: return pixels instanceof Uint32Array;
-      case 0x1404: return pixels instanceof Int32Array;
-      case GL.FLOAT: return pixels instanceof Float32Array;
+      case GL.UNSIGNED_BYTE: return name === 'Uint8Array' || name === 'Uint8ClampedArray';
+      case 0x1400: return name === 'Int8Array';
+      case 0x1403: case 0x8363: case 0x8033: case 0x8034: case 0x140B: case 0x8D61: return name === 'Uint16Array';
+      case 0x1402: return name === 'Int16Array';
+      case 0x1405: case 0x8368: case 0x8C3B: case 0x8C3E: case 0x84FA: return name === 'Uint32Array';
+      case 0x1404: return name === 'Int32Array';
+      case GL.FLOAT: return name === 'Float32Array';
       default: return false;
     }
   }
@@ -740,7 +744,7 @@
     [[0x1908, 0x1907, 0x1906, 0x1903, 0x8227, 0x8D94, 0x8228, 0x8D98, 0x8D99, 0x1909, 0x190A], [0x1401, 0x1400, 0x1403, 0x1402, 0x1405, 0x1404, 0x140B, 0x1406, 0x8033, 0x8034, 0x8363, 0x8368, 0x8C3B, 0x8C3E]],
   ];
   const readCombos = [[0x1908, 0x1401, Uint8Array], [0x1908, 0x1406, Float32Array], [0x8D99, 0x1404, Int32Array], [0x8D99, 0x1405, Uint32Array]];
-  function isSource(v) { return v !== null && typeof v === 'object' && !ArrayBuffer.isView(v) && !(v instanceof ArrayBuffer); }
+  function isSource(v) { return v !== null && typeof v === 'object' && !ArrayBuffer.isView(v) && !N.isArrayBuffer(v); }
   // Shared texImage/texSubImage 2D/3D path. `dims` is 2 or 3.
   function uploadTexture(s, sub, args, dims = 2) {
     const target = args[0] >>> 0, level = args[1] | 0;
@@ -789,8 +793,18 @@
     else call(s, 'texImageX', target, level, internal, width, height, depth, border, format, type, bytes, ...unpackArgs(s));
   }
   function uploadSource(s, sub, target, level, internal, x, y, z, width, height, depth, format, type, source, border = 0) {
-    const bitmap = source instanceof g.ImageBitmap;
-    const image = N.canvasSourcePixels(source); if (!image) { flag(s, GL.INVALID_VALUE); return; }
+    // (A canvas element may have been resized since its context last looked.)
+    if (typeof HTMLCanvasElementC === 'function' && source instanceof HTMLCanvasElementC) N.canvasRefresh(source);
+    // The native side resolves the source and checks its origin in the call
+    // that hands the pixels over. A texture can be read back: nothing of
+    // another origin goes in.
+    let image = N.canvasSourceRead(source);
+    if (image === true) image = source;
+    if (image === 'tainted') throw new g.DOMException('The image source is cross-origin and may not be loaded into a texture.', 'SecurityError');
+    if (image === 'closed') throw new g.DOMException('The image source is detached.', 'InvalidStateError');
+    if (image === false) throw new TypeError('The provided value is not a TexImageSource.');
+    if (!image) { flag(s, GL.INVALID_VALUE); return; }
+    const bitmap = !!image.bitmap;
     if (source.colorSpace && source.colorSpace !== 'srgb' && s.unpackColorspace !== GL.NONE) { flag(s, GL.INVALID_OPERATION); return; }
     if (border !== 0) { flag(s, GL.INVALID_VALUE); return; }
     const w = width === null ? image.width : width, h = height === null ? image.height : height;
@@ -798,11 +812,13 @@
     // UNPACK_FLIP_Y_WEBGL flips the whole source first; the w×(h·depth) rectangle at
     // UNPACK_SKIP_PIXELS/ROWS is then taken from the flipped image (WebGL 2 §5.35).
     // An ImageBitmap ignores the unpack flags and carries its own premultiplyAlpha choice.
-    const flip = !bitmap && !!s.flipY, premult = bitmap ? image.premultiplyAlpha === 'premultiply' : !!s.unpackPremultiplied;
+    const flip = !bitmap && !!s.flipY, premult = bitmap ? image.premultiply : !!s.unpackPremultiplied;
     const sx = s.unpackSkipPixels || 0, sy = s.unpackSkipRows || 0, rows = h * depth;
     // Slice z of a 3D upload starts UNPACK_IMAGE_HEIGHT (default: h) rows after slice z-1.
     const sliceRows = (target === 0x806F || target === 0x8C1A) && s.unpackImageHeight ? s.unpackImageHeight : h;
-    let data = image.data, flipped = false;
+    // (The native side hands a buffer; the page's own ImageData has a view.)
+    let data = ArrayBuffer.isView(image.data) ? image.data : new Uint8Array(image.data), flipped = false;
+    const pixels = data;
     // (Slices of a flipped 3D upload come from the flipped whole image, so they are cut here too.)
     if (w !== image.width || rows !== image.height || sx || sy || sliceRows !== h || (flip && depth > 1)) {
       data = new Uint8Array(w * rows * 4);
@@ -812,7 +828,7 @@
         for (let c = 0; c < w; c++) {
           const ix = sx + c; if (ix >= image.width) continue;
           const from = (iy * image.width + ix) * 4, to = (r * w + c) * 4;
-          for (let k = 0; k < 4; k++) data[to + k] = image.data[from + k];
+          for (let k = 0; k < 4; k++) data[to + k] = pixels[from + k];
         }
       }
       flipped = flip;
@@ -1135,7 +1151,7 @@
     const w = surface.width, h = surface.height;
     if (Math.max(w, 1) > limits.maxDimension || Math.max(h, 1) > limits.maxDimension || Math.max(w, 1) * Math.max(h, 1) > limits.maxPixels) return null;
     if (attrs.failIfMajorPerformanceCaveat) { canvas.dispatchEvent(new WebGLContextEvent('webglcontextcreationerror', { cancelable: true, statusMessage: 'The software renderer is a major performance caveat' })); return null; }
-    const result = N.webglNew(surface.id, w, h, attrs.alpha, attrs.premultipliedAlpha, version, attrs.depth, attrs.stencil, attrs.preserveDrawingBuffer);
+    const result = N.webglNew(surface.owner, w, h, attrs.alpha, attrs.premultipliedAlpha, version, attrs.depth, attrs.stencil, attrs.preserveDrawingBuffer);
     if (result.error) { canvas.dispatchEvent(new WebGLContextEvent('webglcontextcreationerror', { cancelable: true, statusMessage: 'Software drawing buffer creation failed' })); return null; }
     const ctx = Object.create(version === 2 ? WebGL2RenderingContext.prototype : WebGLRenderingContext.prototype);
     const s = { canvas, surface, attrs, version, drawFramebuffer: null, readFramebuffer: null, renderbuffer: null, currentVAO: null, defaultVAO: null, lost: false, errors: [], logicalWidth: w, logicalHeight: h, viewport: [0, 0, Math.max(w, 1), Math.max(h, 1)], scissor: [0, 0, Math.max(w, 1), Math.max(h, 1)], scissorEnabled: false, depthEnabled: false, blendEnabled: false, blendFactors: [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO], blendEquations: [GL.FUNC_ADD, GL.FUNC_ADD], blendColor: [0, 0, 0, 0], clearColor: [0, 0, 0, 0], clearDepth: 1, depthMask: true, depthFunc: GL.LESS, frontFace: GL.CCW, colorMask: [true, true, true, true], program: null, bindings: {}, activeTexture: 0, textures: Array.from({ length: limits.maxTextureUnits }, () => null), packAlignment: 4, unpackAlignment: 4, flipY: false, unpackPremultiplied: false, unpackColorspace: GL.BROWSER_DEFAULT_WEBGL, attribs: Array.from({ length: limits.maxVertexAttribs }, () => ({ enabled: false, buffer: null, size: 4, type: GL.FLOAT, normalized: false, stride: 0, offset: 0, divisor: 0, current: [0, 0, 0, 1] })) };
@@ -1145,5 +1161,5 @@
     return ctx;
   });
   hidden(exports, 'resizeWebGLSurface', function (surface, w, h) { if (surface.ctx) resize(state(surface.ctx), w, h); });
-  hidden(exports, 'webglSurfacePresented', function (surface) { const s = state(surface.ctx); if (!s.lost && !s.attrs.preserveDrawingBuffer) { const result = N.webglDiscard(surface.id); if (result.error) flag(s, result.error); } });
+  hidden(exports, 'webglSurfacePresented', function (surface) { const s = state(surface.ctx); if (!s.lost && !s.attrs.preserveDrawingBuffer) { const result = N.webglDiscard(surface.owner); if (result.error) flag(s, result.error); } });
 })

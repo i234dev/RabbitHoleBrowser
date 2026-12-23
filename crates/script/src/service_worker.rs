@@ -130,6 +130,9 @@ struct FetchTask {
     lifetime_done: bool,
     /// The navigation preload request's response, while it is awaited.
     preload: Option<std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>>,
+    /// The requesting document's fetcher, for a request the worker lets
+    /// through. None for a navigation, which its container reports.
+    fetcher: Option<rabbithole_net::Fetcher>,
 }
 struct Client {
     execution_ready: bool,
@@ -262,6 +265,10 @@ pub(crate) fn new_context(env: &mut dyn HostEnv, worker: Option<bool>) -> (Conte
         return (Context { registry: scope.registry, client: None, worker: Some(scope.worker) }, None);
     }
     let registry = env.service_worker_registry().unwrap_or_default();
+    // A document with an opaque origin is no service worker client.
+    if env.opaque_origin() {
+        return (Context { registry: Rc::downgrade(&registry.0), client: None, worker: None }, Some(registry));
+    }
     let url = env.document_url();
     if let Some(client) = env.service_worker_client() {
         if client.0.registry.upgrade().is_some_and(|s| Rc::ptr_eq(&s, &registry.0)) {
@@ -338,6 +345,9 @@ fn register(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let cache = arg_str(realm, args, 2)?;
     let module = realm.to_boolean(&arg(args, 4));
     let update = realm.to_boolean(&arg(args, 3));
+    if with_env(|env| env.opaque_origin()) {
+        return Err(exception(realm, "SecurityError", "Service workers require a non-opaque origin"));
+    }
     let c = context();
     let client = c.client.ok_or_else(|| exception(realm, "InvalidStateError", "Only clients can register service workers"))?;
     let store = registry(realm)?;
@@ -445,6 +455,7 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "storagePersisted", 0, storage_persisted);
     realm.define_method(n, "storageEstimate", 0, storage_estimate);
     realm.define_method(n, "cacheBatchOperation", 7, cache_batch_operation);
+    realm.define_method(n, "cacheCapture", 2, crate::fetch::cache_capture);
     realm.define_method(n, "cacheQuery", 4, cache_query);
     realm.define_method(n, "swRegister", 5, register);
     realm.define_method(n, "swUnregister", 1, unregister);
@@ -467,9 +478,11 @@ fn navigation_preload(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<V
     let id = realm.to_number(arg(args, 0))? as u64;
     let op = arg_str(realm, args, 1)?;
     let value = arg_str(realm, args, 2)?;
+    let origin = with_env(|e| e.security_origin());
     let store = registry(realm)?;
     let mut s = store.borrow_mut();
-    let Some(r) = s.registrations.get_mut(&id) else { return Err(exception(realm, "InvalidStateError", "The registration was unregistered.")) };
+    // Only the registrations of the document's origin are there for it.
+    let Some(r) = s.registrations.get_mut(&id).filter(|r| r.scope.origin() == origin) else { return Err(exception(realm, "InvalidStateError", "The registration was unregistered.")) };
     match op.as_str() {
         "enable" | "disable" => {
             if r.active.is_none() {
@@ -578,7 +591,7 @@ fn deliver_messages(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut
         None => return false,
     };
     if inbox.is_empty() { return false; }
-    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
     for message in inbox {
         runtime.host.enter(&mut wenv, |realm| {
             realm.begin_task();
@@ -599,6 +612,8 @@ pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Rec
     let c = context();
     if c.worker.is_some() || !request.url.is_http() { return None; }
     let registry = c.registry.upgrade()?;
+    let mut request = request.clone();
+    let fetcher = with_env(|env| env.request_fetcher(&mut request));
     let mut s = registry.borrow_mut();
     let client = c.client?;
     // A worker script request is controlled by the registration whose scope matches its URL, not by its creator.
@@ -611,10 +626,9 @@ pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Rec
     if !matches!(s.workers.get(&worker)?.state, "activating" | "activated") { return None; }
     let id = s.id(); let (tx, rx) = std::sync::mpsc::channel();
     let token = Rc::new(FetchCancellation::default());
-    let mut request = request.clone();
     // Fetch adds a default Accept header before a service worker sees the request.
     if !request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) { request.headers.push(("accept".into(), "*/*".into())); }
-    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None });
+    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None, fetcher });
     Some((rx, token))
 }
 /// A synchronous fetch (importScripts, synchronous XHR, module imports) through the controlling worker: runs the
@@ -650,23 +664,19 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     let request = store.borrow().fetches[&id].request.clone();
     let value = arg(args, 1); let o = value.as_object().filter(|o| realm.obj(*o).class_name() == Some("Response")).ok_or_else(|| realm.throw_type_error("respondWith requires a Response"))?;
     realm.native_root(value.clone());
-    let status = realm.get_str(value.clone(), "status")?; let status = realm.to_number(status)?;
-    let ty = realm.get_str(value.clone(), "type")?; let ty = realm.to_rust_string(ty)?;
+    // Everything about the response comes from its internal slots.
+    let crate::fetch::ResponseRecord { url, status, status_text, ty, redirected, mut headers } =
+        crate::fetch::response_record(realm, &value).ok_or_else(|| realm.throw_type_error("respondWith requires a Response"))?;
+    let status = f64::from(status);
     if (!(200.0..600.0).contains(&status) && !(status == 0.0 && matches!(ty.as_str(), "opaque" | "opaqueredirect"))) || ty == "error" || (ty == "cors" && request.mode == Some(rabbithole_net::RequestMode::SameOrigin)) || (ty == "opaque" && request.mode != Some(rabbithole_net::RequestMode::NoCors)) || (ty == "opaqueredirect" && request.redirect != rabbithole_net::RedirectMode::Manual) {
         return Err(realm.throw_type_error("Invalid service worker response type or status"));
     }
-    let redirected_flag = realm.get_str(value.clone(), "redirected")?;
-    let redirected_flag = realm.to_boolean(&redirected_flag);
-    if redirected_flag && request.redirect != rabbithole_net::RedirectMode::Follow {
+    if redirected && request.redirect != rabbithole_net::RedirectMode::Follow {
         return Err(realm.throw_type_error("A redirected response cannot answer a request whose redirect mode is not follow"));
     }
-    let status_text = realm.get_str(value.clone(), "statusText")?; let status_text = realm.to_rust_string(status_text)?;
-    let url = realm.get_str(value.clone(), "url")?; let url = realm.to_rust_string(url)?;
+    // A response the worker made itself has no URL: the request's is used.
     let url = if url.is_empty() { request.url.clone() } else { Url::parse_absolute(&url).ok_or_else(|| realm.throw_type_error("Invalid response URL"))? };
-    let headers = realm.get_str(value.clone(), "headers")?;
-    let mut headers = crate::fetch::headers_from_init(realm, &headers)?;
     headers.retain(|(name, _)| !matches!(name.to_ascii_lowercase().as_str(), "set-cookie" | "set-cookie2"));
-    let redirected = realm.get_str(value.clone(), "redirected")?; let redirected = realm.to_boolean(&redirected);
     // A generated redirect response (basic type, redirect status and a Location) is a redirect for the page's request.
     let (mut ty, mut status) = (ty, status);
     if ty == "basic" && request.mode != Some(rabbithole_net::RequestMode::Navigate) && matches!(status as u16, 301 | 302 | 303 | 307 | 308) && headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("location")) {
@@ -679,7 +689,7 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     let (body, reply_body) = crate::fetch::take_body_for_reply(realm, &Value::Object(o), !matches!(ty.as_str(), "opaque" | "opaqueredirect"))?;
     let content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_,v)| v.clone()).unwrap_or_default();
     let (content_type, charset) = rabbithole_net::parse_content_type(&content_type);
-    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, body: reply_body };
+    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, opaque: ty == "opaque", status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, body: reply_body };
     if let Some(f) = store.borrow_mut().fetches.get_mut(&id) { f.result = Some(Ok(reply)); }
     Ok(Value::Undefined)
 }
@@ -707,7 +717,7 @@ fn fetch_done(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 fn retain_fetch(task: &FetchTask) -> bool { !task.cancelled.get() || (task.dispatched && (!task.abort_notified || !task.lifetime_done)) }
 fn fetch_work(s: &Store, worker: u64) -> bool { s.fetches.values().any(|f| f.worker == worker && retain_fetch(f)) }
 fn worker_fetch_hook(runtime: &mut Runtime, env: &mut dyn HostEnv, name: &str, args: &[Value]) {
-    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
     runtime.host.enter(&mut wenv, |realm| {
         realm.begin_task();
         let hook = state().borrow().protos.get(name).copied();
@@ -733,7 +743,7 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
             let f = s.fetches.get_mut(&id).unwrap(); f.dispatched = true;
             (f.request.clone(), f.client, f.navigation, f.preload.is_some())
         };
-        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
         runtime.host.enter(&mut wenv, |realm| {
             realm.begin_task();
             // This entry originates in Rust rather than a native call scope.
@@ -772,7 +782,7 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
         }).collect()
     };
     for (id, result) in ready {
-        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
         runtime.host.enter(&mut wenv, |realm| {
             realm.begin_task();
             let root_mark = realm.native_roots.len();
@@ -805,7 +815,15 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
         }
         if task.fallback && task.result.is_none() && task.network.is_none() {
             task.fallback = false;
-            if let Some(rx) = env.fetch_background(task.request.clone()) { task.network = Some(rx); }
+            // The request stays its document's, whichever one is running.
+            let own = task.fetcher.take().or_else(|| if task.navigation { env.detached_fetcher() } else { None });
+            if let Some(fetcher) = own {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let request = task.request.clone();
+                std::thread::spawn(move || { let _ = tx.send(fetcher.request(&request).map_err(|e| e.to_string())); });
+                task.network = Some(rx);
+            }
+            else if let Some(rx) = env.fetch_background(task.request.clone()) { task.network = Some(rx); }
             else { task.result = Some(env.fetch(task.request.clone()).map(crate::fetch::FetchReply::from)); }
         }
         if let Some(rx) = &task.network {
@@ -851,26 +869,41 @@ fn cache_batch_strings(realm: &mut Realm, value: Value) -> JsResult<Vec<String>>
     }
     values.into_iter().map(|value| realm.to_rust_string(value)).collect()
 }
-/// `(id, removals, keys, urls, metas, bodies, revision)`: commit the batch
-/// if the caller still has the current metadata revision.
+/// The response record stored in `meta`.
+fn cache_record(meta: &str) -> Option<crate::fetch::ResponseRecord> {
+    let meta: serde_json::Value = serde_json::from_str(meta).ok()?;
+    let response = meta.get("response")?;
+    let text = |name: &str| response.get(name).and_then(|v| v.as_str()).map(str::to_string);
+    Some(crate::fetch::ResponseRecord {
+        url: text("url")?,
+        status: response.get("status")?.as_u64()?.try_into().ok()?,
+        status_text: text("statusText")?,
+        ty: text("type")?,
+        redirected: response.get("redirected")?.as_bool()?,
+        headers: serde_json::from_value(response.get("headers")?.clone()).ok()?,
+    })
+}
+
+/// `(id, removals, keys, urls, metas, captures, revision)`: commit the batch
+/// if the caller still has the current metadata revision. Bodies and response
+/// metadata come from the captures, never from the description in `metas`.
 fn cache_batch_operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = realm.to_number(arg(args, 0))? as u64;
     let removals = cache_batch_strings(realm, arg(args, 1))?;
     let keys = cache_batch_strings(realm, arg(args, 2))?;
     let urls = cache_batch_strings(realm, arg(args, 3))?;
-    let metas = cache_batch_strings(realm, arg(args, 4))?;
-    let bodies_value = arg(args, 5);
-    let mut bodies = Vec::with_capacity(keys.len());
-    if !bodies_value.is_undefined() {
-        for index in 0..keys.len() {
-            let item = realm.get_str(bodies_value.clone(), &index.to_string())?;
-            realm.native_root(item.clone());
-            bodies.push(if item.is_undefined() { Vec::new() } else { crate::fetch::buffer_source_bytes(realm, &item, "body")? });
-        }
-    }
-    bodies.resize(keys.len(), Vec::new());
+    let mut metas = cache_batch_strings(realm, arg(args, 4))?;
     if keys.len() != metas.len() || keys.len() != urls.len() || keys.iter().collect::<std::collections::BTreeSet<_>>().len() != keys.len() { return Err(realm.throw_type_error("Invalid Cache Storage batch")); }
     let revision = realm.to_number(arg(args, 6))? as u64;
+    let captures = arg(args, 5);
+    let mut bodies = Vec::with_capacity(keys.len());
+    for (index, meta) in metas.iter_mut().enumerate() {
+        let item = realm.get_str(captures.clone(), &index.to_string())?;
+        let capture = item.as_object().and_then(|o| realm.host_data::<crate::fetch::CacheCapture>(o));
+        let Some(capture) = capture else { return Err(realm.throw_type_error("Invalid Cache Storage batch")) };
+        bodies.push(capture.body.clone());
+        *meta = crate::cache_storage::encode_meta(meta, &capture.record).ok_or_else(|| realm.throw_type_error("Invalid Cache Storage batch"))?;
+    }
     let (store, origin) = cache_for(realm)?;
     let puts = keys.into_iter().zip(urls).zip(metas).zip(bodies).map(|(((key, url), meta), body)| CacheEntry { key, url, meta, body: body.into() }).collect();
     store.replace(id, &origin, revision, &removals, puts).map(Value::Bool).map_err(|error| cache_write_error(realm, error))
@@ -888,9 +921,17 @@ fn cache_query(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let root_mark = realm.native_roots.len();
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
-        let body = row.body.map(|bytes| crate::fetch::make_array_buffer(realm, bytes.to_vec())).unwrap_or(Value::Undefined);
-        realm.native_root(body.clone());
-        let entry = object(realm, &[("key", Value::str(&row.key)), ("meta", Value::str(&row.meta)), ("body", body)]);
+        // With the bytes comes the Response itself, built here so that its
+        // slots hold the stored record.
+        let response = match row.body {
+            Some(bytes) => {
+                let record = cache_record(&row.meta).ok_or_else(|| exception(realm, "UnknownError", "Cache Storage data is damaged"))?;
+                crate::fetch::make_recorded_response(realm, record, bytes.to_vec())
+            }
+            None => Value::Undefined,
+        };
+        realm.native_root(response.clone());
+        let entry = object(realm, &[("key", Value::str(&row.key)), ("meta", Value::str(&row.meta)), ("response", response)]);
         realm.native_root(entry.clone());
         entries.push(entry);
     }
@@ -912,7 +953,7 @@ fn storage_persisted(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value
 
 fn storage_estimate(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     let url = with_env(|env| env.document_url());
-    if !trustworthy(&url) { return Err(realm.throw_type_error("Storage is unavailable for this origin")); }
+    if !trustworthy(&url) || with_env(|env| env.opaque_origin()) { return Err(realm.throw_type_error("Storage is unavailable for this origin")); }
     let origin = url.origin();
     let (local_usage, local_quota, indexed_db, workers) = with_env(|env| {
         let (usage, quota) = env.local_storage_estimate(&origin);
@@ -992,10 +1033,12 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     let mut req = Request::get(job.script.clone());
     req.follow_redirects = false;
     req.dest = rabbithole_net::Destination::Script;
-    req.referer = registry.0.borrow().clients.get(&job.client).map(|c| c.url.clone());
+    // The registering client's request (the script's own URL once it is gone).
+    let client = registry.0.borrow().clients.get(&job.client).map_or_else(|| job.script.clone(), |c| c.url.clone());
+    req = req.with_referer(client);
     req.headers.push(("Service-Worker".into(), "script".into()));
     if job.cache != "all" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
-    let response = match env.fetch(req) {
+    let response = match crate::workers::detached_request(env, req) {
         Ok(r) if (200..300).contains(&r.status) && r.url.without_fragment() == job.script => r,
         _ => { reject_job(&mut registry.0.borrow_mut(), &job, "TypeError", "Service worker script could not be fetched (redirects are not allowed)"); return; }
     };
@@ -1022,10 +1065,11 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
             // An update is also due when an imported script changed (failed or missing imports count as unchanged).
             let imports_changed = same_main && imports.iter().any(|(url, old)| {
                 let Some(url) = Url::parse_absolute(url) else { return false };
-                let mut req = Request::get(url);
+                // Requested by the worker, as `importScripts` does.
+                let mut req = Request::get(url).with_referer(job.script.clone());
                 req.dest = rabbithole_net::Destination::Script;
                 if job.cache == "none" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
-                matches!(env.fetch(req), Ok(r) if (200..300).contains(&r.status) && rabbithole_net::decode_text(&r.body, r.charset.as_deref()) != *old)
+                matches!(crate::workers::detached_request(env, req), Ok(r) if (200..300).contains(&r.status) && rabbithole_net::decode_text(&r.body, r.charset.as_deref()) != *old)
             });
             let mut s = registry.0.borrow_mut();
             if same_main && !imports_changed {
@@ -1047,7 +1091,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     let mut doc = Document::new();
     let errors = Rc::new(RefCell::new(Vec::new()));
     let scope = ServiceWorkerScope { registry: Rc::downgrade(&registry.0), worker };
-    let mut wenv = WorkerEnv { outer: env, doc: &mut doc, url: job.script.clone(), errors: errors.clone(), service_worker: Some(scope) };
+    let mut wenv = WorkerEnv { outer: env, doc: &mut doc, url: job.script.clone(), errors: errors.clone(), service_worker: Some(scope), detached: true };
     let mut host = ScriptHost::new_worker(&mut wenv, "", false, worker as u32);
     let started = if job.module { host.run_external_module(&mut wenv, &source, &job.script.to_string()) } else { host.run_script(&mut wenv, &source, &job.script.to_string(), false) };
     if let Err(message) = started {
@@ -1065,7 +1109,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     s.notify(&job.script.origin(), Notice::simple("updatefound", registration, 0));
 }
 fn dispatch(runtime: &mut Runtime, env: &mut dyn HostEnv, kind: &str) {
-    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
     runtime.host.enter(&mut wenv, |realm| {
         realm.begin_task();
         let hook = state().borrow().protos.get("__sw_dispatch").copied();
@@ -1077,7 +1121,7 @@ fn dispatch(runtime: &mut Runtime, env: &mut dyn HostEnv, kind: &str) {
 }
 fn advance(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, id: u64, runtime: &mut Runtime, now: f64) -> bool {
     if runtime.host.next_due().is_some_and(|due| due <= now) {
-        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
         runtime.host.run_timers(&mut wenv, now);
         runtime.host.run_jobs(&mut wenv);
     }
@@ -1176,7 +1220,7 @@ impl ServiceWorkerRegistry {
 
     /// Synchronous embedding convenience using the same incremental runner.
     pub fn navigate(&self, env: &mut dyn HostEnv, url: Url, timeout: std::time::Duration) -> Result<Option<ServiceWorkerNavigation>, String> {
-        let Some(mut navigation) = self.begin_navigation(Request::get(url), timeout)? else { return Ok(None) };
+        let Some(mut navigation) = self.begin_navigation(Request::get(url).from_client(rabbithole_net::Initiator::Browser), timeout)? else { return Ok(None) };
         loop {
             match navigation.poll(env) {
                 std::task::Poll::Ready(result) => return result.map(Some),
@@ -1238,7 +1282,6 @@ impl ServiceWorkerNavigationHandle {
             // Main fetch applies referrer policy before exposing the Request
             // to a worker. Discarded path/query cannot reappear after cloning,
             // changing policy or redirecting back to the initiating origin.
-            self.request.initiator = self.request.initiator.as_ref().or(self.request.referer.as_ref()).and_then(|url| Url::parse_absolute(&format!("{}/", url.origin())));
             self.request.referer = self.request.referer.as_ref().and_then(|url| rabbithole_net::cors::referrer_for(url, &self.target, self.request.referrer_policy)).and_then(|url| Url::parse_absolute(&url));
             let mut request = self.request.clone(); request.url = self.target.without_fragment();
             if !request.dest.is_navigation() {
@@ -1261,7 +1304,7 @@ impl ServiceWorkerNavigationHandle {
                 let mut s = self.registry.0.borrow_mut(); let id = s.id();
                 // The worker sees the navigation URL with its fragment, as the request URL keeps it.
                 let mut request = request; request.url = self.target.clone();
-                s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload });
+                s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload, fetcher: None });
                 Some(NavigationPending::Worker(rx, token))
             } else {
                 match env.fetch_background(request) {
@@ -1315,7 +1358,7 @@ fn start_preload(env: &mut dyn HostEnv, request: Request) -> Option<std::sync::m
         let result = fetcher.request_stream(&request).map_err(|e| e.to_string()).map(|mut s| {
             let mut body = Vec::new();
             let _ = std::io::Read::read_to_end(&mut s.reader, &mut body);
-            rabbithole_net::Response { url: s.url, status: s.status, content_type: s.content_type, charset: s.charset, body, headers: s.headers, status_text: s.status_text }
+            rabbithole_net::Response { url: s.url, opaque: false, status: s.status, content_type: s.content_type, charset: s.charset, body, headers: s.headers, status_text: s.status_text }
         });
         let _ = tx.send(result);
     });

@@ -2708,3 +2708,47 @@ fn background_repeat_does_not_disable_the_native_appearance_of_a_widget() {
     let (doc, t) = styled("<button>x</button>", "button { background-position: 1px 1px }");
     assert!(style_of(&doc, &t, "button").author_widget_style);
 }
+
+#[test]
+fn registered_url_values_resolve_against_the_declaring_sheet() {
+    // CSS Properties and Values 1 §2.4.1: a relative URL in a registered
+    // <url> property is made absolute against its sheet, also when read
+    // through var() by another property.
+    let doc = rabbithole_html::parse("<div><p>x</p></div>");
+    let mut sheet = parse_stylesheet(
+        "@property --u { syntax: '<url>'; inherits: true; initial-value: url(/none.png) } \
+         @property --v { syntax: '<url>'; inherits: false; initial-value: url(/none.png) } \
+         div { --u: url(a.png); --raw: url(b.png); --v: var(--raw) } p { background-image: var(--u) } div { background-image: var(--v) }",
+    );
+    sheet.base_url = Some("https://cdn.example/css/site.css".into());
+    let state = MatchState::default();
+    let resolve = |base: &str, raw: &str| -> Option<String> {
+        if raw.contains("://") { return Some(raw.into()); }
+        Some(format!("{}/{raw}", base.rsplit_once('/').map_or(base, |(d, _)| d)))
+    };
+    let opts = StyleOptions { state: &state, resolve_url: &resolve, document_base: "https://example.com/page" };
+    let t = style_tree_with(&doc, &[sheet], &env(), &opts);
+    for (tag, url) in [("p", "https://cdn.example/css/a.png"), ("div", "https://cdn.example/css/b.png")] {
+        let style = style_of(&doc, &t, tag);
+        assert!(format!("{:?}", style.background_image).contains(url), "{tag}: {:?}", style.background_image);
+    }
+}
+
+#[test]
+fn a_var_cycle_through_registered_properties_leaves_initial_values() {
+    // CSS Variables 2 §2.3: every member of the cycle is invalid at
+    // computed-value time, so its fallback is not used either; registered
+    // ones take their initial value (and compute transform math).
+    let doc = rabbithole_html::parse("<div>x</div>");
+    let sheet = parse_stylesheet(
+        "@property --a { syntax: '<length>'; inherits: false; initial-value: 1px } \
+         @property --b { syntax: '<length>'; inherits: false; initial-value: 2px } \
+         @property --s { syntax: '<transform-list>'; inherits: false; initial-value: scale(calc(2 + 2)) } \
+         div { --a: var(--b, 10px); --b: var(--a, 20px); width: var(--a, 50px); height: var(--b, 60px) }",
+    );
+    let state = MatchState::default();
+    let opts = StyleOptions { state: &state, resolve_url: &|_, r| Some(r.to_string()), document_base: "https://t.test/" };
+    let t = style_tree_with(&doc, &[sheet], &env(), &opts);
+    let div = style_of(&doc, &t, "div");
+    assert_eq!((div.width, div.height), (Length::Px(1.0), Length::Px(2.0)));
+}

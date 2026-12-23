@@ -644,12 +644,12 @@ impl Engine {
                 let env = page_media_env(page, self.scripting, self.device_pixel_ratio);
                 if page.resources.background {
                     let mut deferred = Vec::new();
-                    page.sheets = self.loader.collect_stylesheets_deferred(&page.doc, &page.base_url, env, &mut deferred, Some(origin), &csp, &mut refused);
+                    page.sheets = self.loader.for_files_of(page).collect_stylesheets_deferred(&page.doc, &page.base_url, env, &mut deferred, Some(origin), &csp, &mut refused);
                     if !deferred.is_empty() {
                         self.start_css_loads(page, deferred);
                     }
                 } else {
-                    page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, env, Some(origin), &csp, &mut refused);
+                    page.sheets = self.loader.for_files_of(page).collect_stylesheets(&page.doc, &page.base_url, env, Some(origin), &csp, &mut refused);
                 }
                 page.apply_style_refusals(refused);
                 // The cosmetic sheet is recomputed only after `load` (above);
@@ -964,7 +964,7 @@ impl Engine {
                 })
                 .collect()
         };
-        if anim_full || !anim_changes.is_empty() {
+        if anim_full || !anim_changes.is_empty() || page.anim.has_removed_targets(&page.doc) {
             self.animations_after_style(page, anim_changes, anim_full);
         }
         if !restyled_bases.is_empty() && !anim_full {
@@ -1603,7 +1603,7 @@ fn collect_containers(
     root_style: Option<&rabbithole_style::ComputedStyle>,
     previous: &HashMap<NodeId, rabbithole_css::container::ContainerInfo>,
     motion: Option<(NodeId, (f32, f32))>,
-    applied_fallbacks: &HashMap<NodeId, String>,
+    applied_fallbacks: &HashMap<rabbithole_layout::AnchorKey, String>,
 ) -> HashMap<NodeId, rabbithole_css::container::ContainerInfo> {
     use rabbithole_css::container::{AnchoredInfo, ContainerInfo, ScrollInfo};
     let mut out = HashMap::new();
@@ -1709,7 +1709,7 @@ fn collect_containers(
                     root_cap: root_units.3,
                     root_lh: root_units.4,
                     scroll_state,
-                    anchored: s.container_anchored.then(|| AnchoredInfo { fallback: applied_fallbacks.get(&n).cloned() }),
+                    anchored: s.container_anchored.then(|| AnchoredInfo { fallback: applied_fallbacks.get(&(n, None)).cloned() }),
                 });
             }
         }

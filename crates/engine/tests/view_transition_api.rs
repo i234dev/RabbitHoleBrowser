@@ -399,3 +399,131 @@ fn a_fixed_element_past_the_end_of_a_vertical_page_is_captured() {
     let canvas = paint(&e, &mut page);
     assert_eq!(canvas.data[25 * 300 + 50] & 0xffffff, 0xff0000);
 }
+
+/// Start a transition with `update`, wait for `ready` and paint a frame.
+fn painted(html: &str, update: &str) -> impl Fn(usize, usize) -> u32 {
+    let (e, mut page) = load(html);
+    let r = run(&e, &mut page, &format!("document.startViewTransition(() => {{ {update} }}).ready.then(() => {{ window.result = 'ready'; }}, (x) => {{ window.result = x.message; }});"));
+    assert_eq!(r, "ready");
+    let _ = e.tick(&mut page);
+    let canvas = paint(&e, &mut page);
+    move |x, y| canvas.data[y * 300 + x] & 0xffffff
+}
+
+/// Old images held at their first frame over a pink background.
+const HELD: &str = "body { margin: 0; background: white }
+  html::view-transition { background: rgb(255, 192, 203) }
+  html::view-transition-group(*) { animation-duration: 300s; }
+  html::view-transition-group(root) { animation: unset; opacity: 0; }
+  html::view-transition-old(*) { animation: unset; opacity: 1 }
+  html::view-transition-new(*) { animation: unset; opacity: 0 }";
+
+#[test]
+fn an_authors_group_offset_applies_along_with_the_animated_transform() {
+    let px = painted(&format!("<!doctype html><style>{HELD}
+        #a {{ position: absolute; left: 0; top: 100px; width: 50px; height: 50px; background: rgb(255, 0, 0); view-transition-name: a }}
+        html::view-transition-group(a) {{ top: -100px }}
+    </style><div id=a></div>"), "");
+    assert_eq!(px(25, 25), 0xff0000);
+    assert_eq!(px(25, 125), 0xffc0cb);
+}
+
+#[test]
+fn pseudo_element_boxes_paint_their_borders() {
+    let px = painted(&format!("<!doctype html><style>{HELD}
+        #a {{ width: 50px; height: 50px; background: rgb(0, 0, 255); view-transition-name: a; view-transition-class: c d }}
+        html::view-transition-old(a) {{ border: 10px solid rgb(255, 0, 0) }}
+        html::view-transition-old(*.c.d) {{ border: 10px solid rgb(0, 128, 0) }}
+    </style><div id=a></div>"), "");
+    assert_eq!(px(5, 5), 0x008000, "border");
+    assert_eq!(px(35, 35), 0x0000ff, "image inside the border");
+}
+
+#[test]
+fn a_named_backdrop_is_captured_and_sized_by_its_style() {
+    let px = painted(&format!("<!doctype html><style>{HELD}
+        dialog {{ border: 0; padding: 0; margin: 0; width: 50px; height: 50px; background: rgb(0, 128, 0); view-transition-name: dialog }}
+        dialog::backdrop {{ width: 50px; height: 50px; background: rgb(0, 0, 255); view-transition-name: back }}
+        html::view-transition-group(back) {{ top: 100px }}
+    </style><dialog></dialog><script>document.querySelector('dialog').showModal()</script>"), "");
+    assert_eq!(px(25, 25), 0x008000, "the dialog");
+    assert_eq!(px(25, 125), 0x0000ff, "the backdrop, moved by its group");
+    assert_eq!(px(200, 25), 0xffc0cb, "not the whole viewport");
+}
+
+#[test]
+fn shadow_tree_names_count_only_through_the_documents_part_rules() {
+    let px = painted(&format!("<!doctype html><style>{HELD}
+        #h::part(p) {{ view-transition-name: parted }}
+    </style><div id=h></div><script>
+        document.getElementById('h').attachShadow({{ mode: 'open' }}).innerHTML =
+            '<style>div {{ width: 50px; height: 50px; background: rgb(255, 0, 0) }} #b {{ view-transition-name: inner }}</style><div part=p></div><div id=b></div>';
+    </script>"), "document.getElementById('h').style.display = 'none'");
+    assert_eq!(px(25, 25), 0xff0000, "the part's old image");
+    assert_eq!(px(25, 75), 0xffc0cb, "the shadow tree's own name is not seen by the document");
+}
+
+#[test]
+fn a_named_element_is_a_stacking_context() {
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } #a { view-transition-name: a; width: 50px; height: 50px; background: rgb(255, 0, 0) } #b { position: relative; z-index: -1; width: 50px; height: 50px; margin-top: -50px; background: rgb(0, 128, 0) } #a #b { margin-top: 0 }</style><div id=a><div id=b></div></div>");
+    let canvas = paint(&e, &mut page);
+    assert_eq!(canvas.data[25 * 300 + 25] & 0xffffff, 0x008000, "the negative z-index child stays above its parent's background");
+}
+
+#[test]
+fn fixed_boxes_of_a_vertical_root_use_the_physical_viewport() {
+    let (e, mut page) = load("<!doctype html><style>:root { writing-mode: vertical-lr } body { margin: 0 } #a { position: fixed; inset-block-end: 0; inset-inline-start: 0; block-size: 1000px; inline-size: 50px }</style><div id=a></div>");
+    assert_eq!(run(&e, &mut page, "window.result = document.getElementById('a').getBoundingClientRect().right"), "800");
+}
+
+#[test]
+fn an_inline_element_is_captured_from_its_lines() {
+    let px = painted(&format!("<!doctype html><style>{HELD}
+        body {{ font-size: 20px; line-height: 40px }}
+        #a {{ view-transition-name: a; padding: 0 30px; background: rgb(0, 128, 0) }}
+        html::view-transition-group(a) {{ top: 100px }}
+    </style><div><span id=a></span></div>"), "");
+    assert_eq!(px(10, 120), 0x008000, "the inline box's snapshot, moved by its group");
+    assert_eq!(px(10, 20), 0xffc0cb);
+}
+
+#[test]
+fn the_root_image_holds_the_opaque_canvas_and_old_images_take_their_transform() {
+    let px = painted("<!doctype html><style>
+        body { margin: 0 }
+        #a { width: 50px; height: 50px; background: rgb(0, 128, 0) }
+        html::view-transition { background: rgb(255, 0, 0) }
+        html::view-transition-group(root) { animation-duration: 300s }
+        html::view-transition-new(root) { animation: unset; opacity: 0 }
+        html::view-transition-old(root) { animation: unset; opacity: 1; transform: translateY(100px) }
+    </style><div id=a></div>", "");
+    assert_eq!(px(25, 125), 0x008000, "the old image moved by its transform");
+    assert_eq!(px(200, 150), 0xffffff, "the canvas is part of the image");
+}
+
+#[test]
+fn reserved_transition_types_never_match() {
+    let (e, mut page) = load("<!doctype html><style>
+        html:active-view-transition-type(foo) { --a: yes }
+        html:active-view-transition-type(none, -ua-x) { --b: yes }
+    </style>");
+    let r = run(&e, &mut page, r#"
+        document.startViewTransition({ types: ['foo', 'none', '-ua-x'] });
+        const cs = getComputedStyle(document.documentElement);
+        window.result = cs.getPropertyValue('--a') + '/' + cs.getPropertyValue('--b');
+    "#);
+    assert_eq!(r, "yes/");
+}
+
+#[test]
+fn nested_groups_move_and_clip_inside_their_parent_group() {
+    let px = painted(&format!("<!doctype html><style>{HELD}
+        #p {{ position: absolute; left: 20px; top: 20px; width: 60px; height: 60px; border: 10px solid rgb(0, 0, 255); view-transition-name: p; view-transition-group: contain }}
+        #c {{ position: relative; left: -10px; width: 100px; height: 20px; background: rgb(255, 0, 0); view-transition-name: c }}
+        html::view-transition-group(p) {{ top: 100px }}
+        html::view-transition-group-children(p) {{ overflow: clip }}
+    </style><div id=p><div id=c></div></div>"), "");
+    assert_eq!(px(50, 135), 0xff0000, "the child moves with its parent's group");
+    assert_eq!(px(25, 135), 0x0000ff, "clipped to the parent's padding box");
+    assert_eq!(px(50, 35), 0xffc0cb, "not at its own place");
+}

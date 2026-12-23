@@ -12,6 +12,7 @@
 //!   `top`, `frames[i]`, `iframe.contentWindow`) and talk across realms
 //!   with `postMessage`, which the engine routes after script activity.
 
+use rabbithole_net::Initiator;
 use crate::scripting::{EngineEnv, PendingNavigation, ScriptOutcome};
 use crate::{Engine, Loaded, Page, Viewport};
 use rabbithole_dom::{Document, NodeId};
@@ -313,6 +314,9 @@ pub struct ChildFrame {
     /// The owner (an `<object>` showing an SVG image) paints its image:
     /// the document is only there for scripts, never painted or hit.
     script_only: bool,
+    /// The element is fullscreen because a document in the frame is (one of
+    /// another process): it ends with that document.
+    implied_fullscreen: bool,
     /// The child changed: [`Engine::paint_frames`] must look at it.
     pub(crate) dirty: bool,
     /// The child changed since `image` was painted (it is painted again
@@ -530,15 +534,17 @@ pub(crate) enum FrameNavigation {
     /// source's URL is the referrer and its origin the initiator.
     /// A prepared request (a form submission) into an auxiliary context.
     Load(Box<Request>),
-    NavigateFrom { url: Url, referrer: Option<Url>, referrer_policy: ReferrerPolicy, initiator: Option<Url>, user_activation: bool },
+    NavigateFrom { url: Url, referrer: Option<Url>, referrer_policy: ReferrerPolicy, initiator: Initiator, user_activation: bool },
 }
 
 impl From<PendingNavigation> for FrameNavigation {
     fn from(nav: PendingNavigation) -> Self {
         if nav.reload_srcdoc {
             Self::ReloadSrcdoc(nav.request.url)
-        } else {
+        } else if nav.request.url.scheme == "javascript" {
             Self::Navigate(nav.request.url)
+        } else {
+            Self::Load(Box::new(nav.request))
         }
     }
 }
@@ -829,10 +835,58 @@ pub(crate) fn page_origin(page: &Page) -> String {
     origin_of(page)
 }
 
+/// The web address standing for a blank or `srcdoc` document where only its
+/// origin's will do (cookies, a policy's `'self'`): its URL says nothing of
+/// that origin. None for other documents and for opaque origins.
+pub(crate) fn inherited_url(page: &Page) -> Option<Url> {
+    if !page.url.is_inherited_document() {
+        return None;
+    }
+    let origin = serialize_origin(&page_origin(page));
+    let root = Url::parse(&format!("{origin}/")).filter(Url::is_http)?;
+    let descends_from = page.srcdoc.as_ref().map(|s| s.fallback_base.clone()).or_else(|| page.doc.fallback_base.as_deref().and_then(Url::parse_absolute));
+    Some(descends_from.into_iter().chain([page.base_url.clone()]).find(|url| url.origin() == origin).unwrap_or(root))
+}
+
+/// The origin a permissions policy compares: an opaque one that has no
+/// identity of its own yet gets the document's.
+pub(crate) fn policy_origin(page: &Page) -> String {
+    let origin = origin_of(page);
+    if origin == "null" { opaque_origin_of(page.frame_id) } else { origin }
+}
+
+/// The origin the frame element at `node` names for its document (`'src'` in
+/// its `allow` attribute): that of `src` against the parent's base URL, the
+/// parent's own for `srcdoc`, `about:blank` and no `src`, opaque ("null")
+/// when sandboxed into one and for URLs that have none.
+pub(crate) fn declared_frame_origin(parent: &Page, node: NodeId) -> String {
+    if parent.frame_origin_sandboxed || lacks_frame_sandbox_permission(&parent.doc, node, "allow-same-origin") {
+        return "null".to_string();
+    }
+    match frame_source(&parent.doc, node, &parent.base_url) {
+        FrameSource::Url(url) if url.scheme != "about" => url.origin(),
+        _ => policy_origin(parent),
+    }
+}
+
+/// The key of the `localStorage` and `sessionStorage` area of a document,
+/// `None` for an opaque origin. `file:` documents have no tuple origin:
+/// they, and the documents that inherit theirs, share one named area.
+pub(crate) fn storage_origin(page: &Page) -> Option<String> {
+    if page.frame_origin_sandboxed {
+        return None;
+    }
+    let origin = origin_of(page);
+    if !is_opaque_origin(&origin) {
+        return Some(origin);
+    }
+    (origin == "null" && page.file_origin).then(|| "file://".to_string())
+}
+
 /// The opaque origin of a sandboxed document. It is only equal to itself
 /// (and to the documents that inherit it), never to a tuple origin or to
 /// another opaque one; `serialize_origin` turns it into `"null"`.
-fn opaque_origin_of(frame: u64) -> String {
+pub(crate) fn opaque_origin_of(frame: u64) -> String {
     format!("null#{frame}")
 }
 
@@ -1003,6 +1057,7 @@ impl Engine {
         let id = page.frames.children.get(i)?.id;
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
         child.pointer.touch_compat = page.pointer.touch_compat;
+        child.pointer.automatic = page.pointer.automatic;
         let r = {
             let _g = AncestorGuard::push(page);
             let _detached = DetachedFrameGuard::push(&mut child);
@@ -1536,7 +1591,11 @@ impl Engine {
             match page.frames.children.iter_mut().find(|c| c.node == node) {
                 Some(c) if c.same_source(&source, page.doc.attr(node, "src"))
                     && !repeated_srcdoc.contains(&node)
-                    && !((c.lazy_navigation.is_some() || self.frame_isolation.is_some()) && changed_src.contains(&node)) => {}
+                    && !((c.lazy_navigation.is_some() || self.frame_isolation.is_some()) && changed_src.contains(&node))
+                    // Setting `src` loads a document again, even from the same
+                    // address (HTML §4.8.5); about:blank is left as it is.
+                    && !(changed_src.contains(&node) && c.has_document()
+                        && matches!(&source, FrameSource::Url(url) if url.scheme != "about")) => {}
                 Some(c) => {
                     // `src` changed: navigate the frame. The current
                     // document stays until the new one arrives (scripts
@@ -1558,7 +1617,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None, plane: None, popup: false });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None, plane: None, implied_fullscreen: false, popup: false });
                     if matches!(page.doc.tag(node), Some("iframe" | "frame")) {
                         page.doc.track_frame_owner(node);
                     }
@@ -1691,6 +1750,11 @@ impl Engine {
                 let Some((sandbox, policy, allowed)) = preflight else { continue };
                 c.sandbox = sandbox;
                 c.requested_policy = policy;
+                let local = match &c.source { FrameSource::Url(url) if url.scheme == "file" => Some(url.clone()), _ => None };
+                let allowed = allowed && !local.is_some_and(|url| page.refuses_local(&url));
+                let loading = loading_sandbox(page, node, page.frames.children[i].popup);
+                let requester = origin_of(page);
+                let c = &mut page.frames.children[i];
                 if !allowed {
                     c.block_navigation(self);
                     continue;
@@ -1701,11 +1765,13 @@ impl Engine {
                 if frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node) {
                     loader.load_scripts = false;
                 }
+                loader.sandbox = loading;
                 let dest = frame_destination(&page.doc, node, self.frame_isolation.is_some());
                 let worker_allowed = frame_service_worker_allowed(page.frame_origin_sandboxed, &page.doc, node)
                     && (self.frame_isolation.is_none() || loader.load_scripts);
                 match c.source.clone() {
                     FrameSource::Blank => {
+                        refuse_files_if_opaque(&mut loader);
                         let url = Url::parse("about:blank").expect("about:blank");
                         let fallback_base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
                         c.start_load(self, move |_| {
@@ -1714,6 +1780,7 @@ impl Engine {
                         });
                     }
                     FrameSource::Srcdoc(html) => {
+                        refuse_files_if_opaque(&mut loader);
                         let url = Url::parse("about:srcdoc").unwrap_or_else(|| page.url.clone());
                         let base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
                         c.start_load(self, move |_| {
@@ -1724,12 +1791,14 @@ impl Engine {
                         // Object URLs live in the creating realm's blob URL
                         // store (this page's or an ancestor's).
                         let key = url.to_string();
-                        let mut resp = page.script.host.as_ref().and_then(|h| h.blob_url_response(&key));
+                        // Only for a container of the creator's origin, which
+                        // the new document then has, opaque or not.
+                        let mut resp = page.script.host.as_ref().and_then(|h| h.blob_url_response(&key, &requester));
                         if resp.is_none() {
                             for a in crate::frames::ancestors() {
                                 // SAFETY: ancestor pages outlive this call (see AncestorGuard).
                                 let a = unsafe { &*a };
-                                resp = a.script.host.as_ref().and_then(|h| h.blob_url_response(&key));
+                                resp = a.script.host.as_ref().and_then(|h| h.blob_url_response(&key, &requester));
                                 if resp.is_some() {
                                     break;
                                 }
@@ -1744,7 +1813,7 @@ impl Engine {
                     }
                     FrameSource::Url(url) => {
                         let policy = c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy);
-                        let req = Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy).with_user_activation(activation);
+                        let req = base_loader.claim(Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy).with_user_activation(activation));
                         c.start_load(self, move |engine| engine.fetch_frame_request(req, loader, vp, worker_allowed));
                     }
                 }
@@ -1934,14 +2003,16 @@ impl Engine {
         let vp = Viewport { width: size.0.max(1.0), height: size.1.max(1.0) };
         let fallback_base = frame_document_base(page);
         let blank = Url::parse("about:blank").expect("about:blank");
-        let loaded = self.loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
+        let mut loader = self.loader.for_files_of(page);
+        loader.sandbox = loading_sandbox(page, node, popup);
+        let loaded = loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let escapes = popup_escapes_sandbox(page, popup);
-        let origin_sandboxed = !escapes && (page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin"));
+        let origin_sandboxed = !escapes && DocumentSandbox::for_frame(page, node).opaque_origin;
         let hidden = !popup && (page.frame_hidden || rect.is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -1972,7 +2043,7 @@ impl Engine {
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None, plane: None, popup });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None, plane: None, implied_fullscreen: false, popup });
         if !popup {
             page.doc.track_frame_owner(node);
         }
@@ -2240,7 +2311,9 @@ impl Engine {
                 i = index;
             }
             let now = self.start.elapsed().as_secs_f64() * 1000.0 + 0.5;
-            let run = page.frames.children[i].page.as_ref().map(|child| child.next_script_due().map(|d| d <= now).unwrap_or(false) || !child.frames.children.is_empty()).unwrap_or(false);
+            let run = page.frames.children[i].page.as_ref().map(|child| child.next_script_due().map(|d| d <= now).unwrap_or(false) || !child.frames.children.is_empty()
+                // Its Resource Timing records are delivered by its own tick.
+                || (child.script.host.is_some() && !child.resource_timings.lock().unwrap().is_empty())).unwrap_or(false);
             if run {
                 if let Some(o) = self.with_child(page, i, |child| self.tick(child)) {
                     let Some(index) = page.frames.index_after_callback(i, id) else { continue };
@@ -2292,6 +2365,7 @@ impl Engine {
     }
 
     fn advance_frame_navigation(&self, page: &mut Page, i: usize, out: &mut ScriptOutcome) -> bool {
+        let page_client = page.client();
         let frame = &mut page.frames.children[i];
         match frame.pending.as_mut() {
             Some(PendingFrameDocument::BeforeUnload(_)) => {
@@ -2334,10 +2408,13 @@ impl Engine {
                     *response = match result {
                         Ok(controlled) => {
                             let rabbithole_script::ServiceWorkerNavigation { response, client } = controlled;
+                            if let Some(timing) = &loader.fetcher.timing {
+                                navigation.report_to(&response, timing);
+                            }
                             if self.frame_isolation.is_some() && !response.url.is_http() {
                                 FrameFetch::document(loaded_frame_document(Err("Unsupported frame response URL".into())))
                             } else if self.requires_remote_frame(&response.url) {
-                                FrameFetch::Remote(Box::new(Request::get(response.url)))
+                                FrameFetch::Remote(Box::new(Request::get(response.url).from_client(page_client.clone())))
                             } else {
                                 let loader = loader.clone();
                                 let viewport = *viewport;
@@ -2375,15 +2452,22 @@ impl Engine {
     /// background: to the `Reporting-Endpoints` endpoint a `report-to`
     /// directive names (`application/reports+json`), else to the
     /// `report-uri` endpoints of the policy (`application/csp-report`).
-    fn send_frame_ancestors_report(&self, url: &Url, violation: &rabbithole_net::csp::Violation, endpoints: &[String], group: Option<&str>, named: &[(String, String)]) {
+    /// `referrer_policy` is the response's.
+    fn send_frame_ancestors_report(&self, url: &Url, referrer_policy: rabbithole_net::ReferrerPolicy, violation: &rabbithole_net::csp::Violation, endpoints: &[String], group: Option<&str>, named: &[(String, String)]) {
+        // CSP3 "strip URL for use in reports".
+        let mut url = url.without_fragment();
+        url.username.clear();
+        url.password.clear();
         let status = if url.is_http() { 200 } else { 0 };
         let mut requests = Vec::new();
         if let Some(group) = group {
-            let Some(target) = named.iter().find(|(name, _)| name == group).and_then(|(_, u)| Url::parse_absolute(u)) else { return };
+            let Some(target) = named.iter().find(|(name, _)| name == group).and_then(|(_, u)| Url::parse_absolute(u)).filter(Url::is_http) else { return };
             let payload = rabbithole_net::reporting::csp_violation_report_json(violation, &url.to_string(), &url.to_string(), "", status, &self.loader.fetcher.user_agent);
-            let request = rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
+            let mut request = rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
                 .with_referer(url.clone())
+                .with_referrer_policy(referrer_policy)
                 .with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+            request.redirect = rabbithole_net::RedirectMode::Error;
             requests.push(request);
         } else {
             let body = rabbithole_net::csp::csp_report_body(violation, &url.to_string(), &url.to_string(), "", status);
@@ -2392,14 +2476,17 @@ impl Engine {
                 requests.push(
                     rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
                         .with_referer(url.clone())
-                        .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin),
+                        .with_referrer_policy(referrer_policy)
+                        .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin)
+                        .refusing_redirects(),
                 );
             }
         }
         for mut request in requests {
-            request.redirect = rabbithole_net::RedirectMode::Error;
             request.dest = rabbithole_net::Destination::Empty;
-            let fetcher = self.loader.fetcher.clone();
+            let mut fetcher = self.loader.fetcher.clone();
+            // A report never writes to or reads from the filesystem.
+            fetcher.local_files = rabbithole_net::LocalFiles::Refused;
             std::thread::spawn(move || {
                 let _ = fetcher.request(&request);
             });
@@ -2437,6 +2524,7 @@ impl Engine {
         let mut result = result;
         if let Ok(Loaded::Page(p)) = &result {
             sandbox.opaque |= !self.frame_target_supported(page, &p.url);
+            sandbox.opaque |= self.frame_isolation.is_some() && p.sandbox.opaque_origin;
             if self.frame_isolation.is_some() && p.url.is_http()
                 && !allows_frame_target(&page.frames.children[i].requested_policy, &origin_of(page), &p.url, true) {
                 result = Err("Blocked by Content Security Policy".into());
@@ -2474,7 +2562,7 @@ impl Engine {
                 let ancestors = ancestor_origins_of(page);
                 let (blocked, reports) = frame_response_blocked(&p.csp_headers, p.x_frame_options.as_deref(), &p.url, &ancestors);
                 for (violation, endpoints, group) in &reports {
-                    self.send_frame_ancestors_report(&p.url, violation, endpoints, group.as_deref(), &p.reporting_endpoints);
+                    self.send_frame_ancestors_report(&p.url, p.referrer_policy.unwrap_or_default(), violation, endpoints, group.as_deref(), &p.reporting_endpoints);
                 }
                 if blocked {
                     // An empty document with an opaque origin: the parent
@@ -2489,20 +2577,23 @@ impl Engine {
             // origin, which the embedder cannot reach (`contentDocument` is null).
             Err(_) => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("data:text/html,").expect("data URL"), vp),
             // Downloads show an empty frame.
-            _ => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
+            _ => self.loader.for_files_of(page).load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
         };
-        let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
+        let about_or_javascript = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
+        // A blob: document also takes the creator's origin, which was
+        // matched with its container's above.
+        let takes_creator_origin = about_or_javascript || loaded.url.scheme == "blob";
         let name = if popup { self.frames.borrow().name(id) } else { page.doc.attr(node, "name").map(|s| s.to_string()) };
         let scripts_disabled = sandbox.scripts_disabled || frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let escapes = popup_escapes_sandbox(page, popup);
-        let origin_sandboxed = !escapes && (sandbox.opaque || page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin"));
+        let origin_sandboxed = !escapes && (sandbox.opaque || DocumentSandbox::for_frame(page, node).opaque_origin);
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, inherit_origin, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
-        if child.url.scheme == "about" && child.url.path == "blank"
+        if child.url.is_blank_document()
             && child.base_url == child.url && child.doc.fallback_base.is_none() {
             child.inherit_about_base(frame_document_base(page));
         }
@@ -2510,6 +2601,7 @@ impl Engine {
         // script. While that script calls back into its parent, lookups
         // reach this Page through DETACHED instead of the previous Page.
         let was_initial = page.frames.children[i].initial_document;
+        self.leave_frame_fullscreen(page, i);
         if let Some(old) = page.frames.children[i].page.take() {
             let roots: Vec<u64> = old.frames.children.iter().map(|d| d.id).collect();
             let mut entries = Vec::new();
@@ -2610,13 +2702,13 @@ impl Engine {
 
     fn navigate_frame_action(&self, page: &mut Page, node: NodeId, navigation: FrameNavigation) {
         match navigation {
-            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url),
+            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url, None),
             FrameNavigation::ReloadSrcdoc(url) => self.reload_frame_srcdoc(page, node, url),
             FrameNavigation::Load(request) => self.navigate_frame_request(page, node, *request),
             FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator, user_activation } => {
                 let mut request = Request::get(url).with_referrer_policy(referrer_policy).with_user_activation(user_activation);
                 if let Some(referrer) = referrer { request = request.with_referer(referrer); }
-                request.initiator = initiator;
+                let request = request.from_client(initiator);
                 self.navigate_frame_request(page, node, request);
             }
         }
@@ -2625,6 +2717,9 @@ impl Engine {
     fn reload_frame_srcdoc(&self, page: &mut Page, node: NodeId, url: Url) {
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let sandbox = self.frame_sandbox(page, node);
+        let mut loader = self.loader.for_files_of(page);
+        loader.sandbox = loading_sandbox(page, node, false);
+        refuse_files_if_opaque(&mut loader);
         let Some(frame) = page.frame_mut(node) else { return };
         let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
         frame.sandbox = sandbox;
@@ -2634,7 +2729,6 @@ impl Engine {
             frame.block_navigation(self);
             return;
         }
-        let mut loader = self.loader.clone();
         loader.defer_scripts = false;
         loader.xml_documents = true;
         loader.load_scripts &= !scripts_disabled;
@@ -2686,10 +2780,10 @@ impl Engine {
     }
 
     /// Load `url` in the frame hosted by `node`.
-    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url) {
+    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url, policy: Option<rabbithole_net::ReferrerPolicy>) {
         let mut request = Request::get(url).with_user_activation(false);
         if let Some(child) = page.frames.get(node).and_then(|frame| frame.page.as_ref()) {
-            request = request.with_referer(child.url.clone());
+            request = request.with_referer(child.url.clone()).from_client(child.client()).with_referrer_policy(policy.unwrap_or(child.referrer_policy));
         }
         self.navigate_frame_request(page, node, request);
     }
@@ -2780,8 +2874,8 @@ impl Engine {
                 // A frame that cannot script the top page still navigates it
                 // when its sandbox and the page's origin policy allow it.
                 if id == page.frame_id {
-                    if let FrameNavigation::Navigate(url) = navigation {
-                        out.navigation = Some(crate::scripting::PendingNavigation { request: Request::get(url), replace: false, reload_srcdoc: false });
+                    if let FrameNavigation::Load(request) = navigation {
+                        out.navigation = Some(crate::scripting::PendingNavigation { request: *request, replace: false, reload_srcdoc: false });
                     }
                     continue;
                 }
@@ -2892,8 +2986,8 @@ impl Engine {
         };
         page.frames.children[index].dirty = true;
         let action = match up.action {
-            crate::ClickAction::Navigate { url, new_tab: false } => {
-                self.navigate_frame_node(page, node, url);
+            crate::ClickAction::Navigate { url, new_tab: false, referrer_policy } => {
+                self.navigate_frame_node(page, node, url, referrer_policy);
                 crate::ClickAction::Changed
             }
             crate::ClickAction::Submit { form, submitter } => {
@@ -2903,7 +2997,14 @@ impl Engine {
                 }
                 crate::ClickAction::Changed
             }
-            a @ crate::ClickAction::Navigate { .. } => a,
+            // A new tab is asked for by the document that has the link.
+            crate::ClickAction::Navigate { url, referrer_policy, .. } => {
+                if let Some(child) = page.frames.children[index].page.as_ref().filter(|_| !page.pointer.automatic) {
+                    out.new_windows.push(Request::get(url).with_referer(child.navigation_source_url()).from_client(child.client())
+                        .with_referrer_policy(referrer_policy.unwrap_or(child.referrer_policy)));
+                }
+                crate::ClickAction::Changed
+            }
             _ => crate::ClickAction::Changed,
         };
         self.frame_side_effects(page, node, o, &mut out);
@@ -2923,6 +3024,22 @@ impl Engine {
         let Some(frame) = page.frame_mut(node) else { return };
         frame.sandbox = sandbox;
         frame.requested_policy = policy;
+        if page.refuses_local(&req.url) {
+            if let Some(frame) = page.frame_mut(node) {
+                frame.stale = false;
+                frame.block_navigation(self);
+            }
+            return;
+        }
+        // Only the navigation its container starts (the `src` attribute)
+        // is in the container's Resource Timing, not one made later.
+        let mut loader = self.loader.for_files_of(page);
+        loader.sandbox = loading_sandbox(page, node, popup);
+        loader.fetcher.timing = None;
+        if req.url.scheme == "about" {
+            refuse_files_if_opaque(&mut loader);
+        }
+        let Some(frame) = page.frame_mut(node) else { return };
         if !allowed || sandbox.forms_disabled && req.method != "GET"
             || self.requires_remote_frame(&req.url) && !remote::allowed_remote_payload(&req) {
             frame.stale = false;
@@ -2930,7 +3047,6 @@ impl Engine {
             return;
         }
         let viewport = Viewport { width: frame.size.0.max(1.0), height: frame.size.1.max(1.0) };
-        let mut loader = self.loader.clone();
         loader.defer_scripts = false;
         loader.xml_documents = true;
         if scripts_disabled { loader.load_scripts = false; }
@@ -3170,6 +3286,8 @@ pub(crate) struct FrameContext {
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     pub origin_sandboxed: bool,
+    /// The inherited origin is a `file:` document's.
+    pub file_origin: bool,
     /// `rabbithole_script::SANDBOX_*` bits.
     pub sandbox_flags: u32,
     pub hidden: bool,
@@ -3234,25 +3352,93 @@ fn frame_forms_disabled(page: &Page, node: NodeId) -> bool {
     page.frame_forms_disabled || lacks_frame_sandbox_permission(&page.doc, node, "allow-forms")
 }
 
-/// The restrictions the iframe's `sandbox` attribute adds to those of the
-/// document that hosts it.
-fn frame_sandbox_flags(page: &Page, node: NodeId) -> u32 {
+/// What sandboxing takes from a document. `Default` takes nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocumentSandbox {
+    pub opaque_origin: bool,
+    pub scripts_disabled: bool,
+    pub forms_disabled: bool,
+    /// `rabbithole_script::SANDBOX_*` bits.
+    pub flags: u32,
+}
+
+/// The restrictions of a sandboxed document given the `allow-*` `tokens`
+/// (of an iframe's `sandbox` attribute or a CSP `sandbox` directive).
+pub(crate) fn parse_sandbox(tokens: &str) -> DocumentSandbox {
     use rabbithole_script::{SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
-    let mut flags = page.frame_sandbox_flags;
-    if lacks_frame_sandbox_permission(&page.doc, node, "allow-popups-to-escape-sandbox") { flags |= SANDBOX_KEEP_IN_POPUPS; }
-    if lacks_frame_sandbox_permission(&page.doc, node, "allow-popups") { flags |= SANDBOX_NO_POPUPS; }
-    if lacks_frame_sandbox_permission(&page.doc, node, "allow-modals") { flags |= SANDBOX_NO_MODALS; }
-    if lacks_frame_sandbox_permission(&page.doc, node, "allow-downloads") { flags |= SANDBOX_NO_DOWNLOADS; }
+    let lacks = |permission: &str| !tokens.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(permission));
+    let mut flags = 0;
+    if lacks("allow-popups-to-escape-sandbox") { flags |= SANDBOX_KEEP_IN_POPUPS; }
+    if lacks("allow-popups") { flags |= SANDBOX_NO_POPUPS; }
+    if lacks("allow-modals") { flags |= SANDBOX_NO_MODALS; }
+    if lacks("allow-downloads") { flags |= SANDBOX_NO_DOWNLOADS; }
     // The by-user-activation variant is accepted as allowing navigation.
-    if lacks_frame_sandbox_permission(&page.doc, node, "allow-top-navigation")
-        && lacks_frame_sandbox_permission(&page.doc, node, "allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
-    flags
+    if lacks("allow-top-navigation") && lacks("allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
+    DocumentSandbox { opaque_origin: lacks("allow-same-origin"), scripts_disabled: lacks("allow-scripts"), forms_disabled: lacks("allow-forms"), flags }
+}
+
+/// Whether a response from `url` gives its own document an opaque origin,
+/// by the `sandbox` directive of a policy in its `headers`.
+pub fn response_is_opaque(headers: &[(String, String)], url: &Url) -> bool {
+    response_sandbox(headers, url).opaque_origin
+}
+
+/// The restrictions a response places on its own document: those of the
+/// `sandbox` directive of every enforced `Content-Security-Policy` header
+/// policy (CSP 3 §6.3.2). `<meta>` and report-only policies have none.
+pub(crate) fn response_sandbox(headers: &[(String, String)], url: &Url) -> DocumentSandbox {
+    embedding_headers(headers).0.iter()
+        .filter(|(_, report_only)| !report_only)
+        .flat_map(|(value, _)| rabbithole_net::csp::parse_header(value, url, false))
+        .filter_map(|policy| policy.directive("sandbox").map(|tokens| parse_sandbox(&tokens.join(" "))))
+        .fold(DocumentSandbox::default(), DocumentSandbox::restrict)
+}
+
+impl DocumentSandbox {
+    /// The restrictions of a document in the container `node` of `page`:
+    /// those of the page and those of an iframe's `sandbox` attribute.
+    pub(crate) fn for_frame(page: &Page, node: NodeId) -> DocumentSandbox {
+        let own = DocumentSandbox {
+            opaque_origin: page.frame_origin_sandboxed,
+            scripts_disabled: page.frame_scripts_disabled,
+            forms_disabled: page.frame_forms_disabled,
+            flags: page.frame_sandbox_flags,
+        };
+        match page.doc.attr(node, "sandbox").filter(|_| page.doc.is_element(node, "iframe")) {
+            Some(tokens) => own.restrict(parse_sandbox(tokens)),
+            None => own,
+        }
+    }
+
+    /// Both sets of restrictions.
+    pub(crate) fn restrict(self, other: DocumentSandbox) -> DocumentSandbox {
+        DocumentSandbox {
+            opaque_origin: self.opaque_origin || other.opaque_origin,
+            scripts_disabled: self.scripts_disabled || other.scripts_disabled,
+            forms_disabled: self.forms_disabled || other.forms_disabled,
+            flags: self.flags | other.flags,
+        }
+    }
+}
+
+/// The restrictions a document about to be loaded in the context `node` of
+/// `page` starts with, for its loader.
+fn loading_sandbox(page: &Page, node: NodeId, popup: bool) -> DocumentSandbox {
+    if popup_escapes_sandbox(page, popup) { DocumentSandbox::default() } else { DocumentSandbox::for_frame(page, node) }
 }
 
 /// A popup opened from a sandboxed document escapes the sandbox only when
 /// the framing iframe carried allow-popups-to-escape-sandbox.
 fn popup_escapes_sandbox(page: &Page, popup: bool) -> bool {
     popup && !page.frames.isolated_opaque && page.frame_sandbox_flags & rabbithole_script::SANDBOX_KEEP_IN_POPUPS == 0
+}
+
+/// An inline or blank frame document that sandboxing gives an opaque origin
+/// has no use of its creator's files.
+fn refuse_files_if_opaque(loader: &mut crate::Loader) {
+    if loader.sandbox.opaque_origin {
+        loader.fetcher.local_files = rabbithole_net::LocalFiles::Refused;
+    }
 }
 
 fn lacks_frame_sandbox_permission(doc: &Document, node: NodeId, permission: &str) -> bool {
@@ -3329,7 +3515,7 @@ fn target_origin_ok(target: &Page, m: &FrameMessage) -> bool {
 /// the changed area: same origin, not the one that changed it.
 fn storage_in_tree(engine: &Engine, page: &mut Page, n: &StorageNotice) -> ScriptOutcome {
     let mut out = ScriptOutcome::default();
-    if page.frame_id != n.from && page.url.origin() == n.origin {
+    if page.frame_id != n.from && storage_origin(page).as_ref() == Some(&n.origin) {
         if let Some(mut host) = page.script.host.take() {
             {
                 let mut env = EngineEnv { engine, page };
@@ -3432,18 +3618,14 @@ impl EngineEnv<'_> {
 
     /// Load a prepared request in auxiliary context `id`.
     pub(crate) fn load_aux_request(&mut self, id: u64, mut request: Request) {
-        if request.initiator.is_none() {
-            let origin = origin_of(self.page);
-            request.initiator = (origin != "null").then(|| Url::parse_absolute(&format!("{origin}/"))).flatten().filter(Url::is_http);
-        }
+        request.set_client(self.page.client());
         self.queue_frame_navigation(id, FrameNavigation::Load(Box::new(request)));
     }
 
     /// Navigate auxiliary context `id` from this document: the request's
     /// initiator is this document's origin, its referrer this document's URL.
     pub(crate) fn navigate_aux(&mut self, id: u64, url: Url, referrer: Option<Url>, referrer_policy: ReferrerPolicy) {
-        let origin = origin_of(self.page);
-        let initiator = (origin != "null").then(|| Url::parse_absolute(&format!("{origin}/"))).flatten().filter(Url::is_http);
+        let initiator = self.page.client();
         let user_activation = self.page.user_activation_active();
         self.queue_frame_navigation(id, FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator, user_activation });
     }

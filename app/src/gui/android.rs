@@ -768,6 +768,7 @@ fn external_view_url(input: &str) -> Option<String> {
 /// `MainActivity.nativeVisible(boolean)`: onStart (true) / onStop (false).
 extern "system" fn native_visible<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, visible: bool) {
     env.with_env(|_env| -> jni::errors::Result<()> {
+        super::crash::set_hidden(!visible);
         if let Ok(mut v) = PENDING_VISIBLE.lock() {
             *v = Some(visible);
         }

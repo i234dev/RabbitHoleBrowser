@@ -16,6 +16,8 @@ pub struct WindowInfo {
     /// Security identity. Opaque origins must have unique keys; an initial
     /// about:blank inherits the creator's key as well as its serialized origin.
     pub origin_key: String,
+    /// The origin is a `file:` document's, or was inherited from one.
+    pub file_origin: bool,
     pub opener: Option<u64>,
     pub closed: bool,
     pub name: String,
@@ -257,6 +259,9 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
     let url = if raw.is_empty() { None } else {
         Some(crate::host::in_entry_realm(realm, || crate::host::resolve_url(&raw)).ok_or_else(|| crate::misc::dom_exception(realm, "SyntaxError", "Invalid URL passed to window.open."))?)
     };
+    if url.as_ref().is_some_and(|url| with_env(|env| env.refuses_local(url))) {
+        return Ok(Value::Null);
+    }
     let noreferrer = feature(&features, "noreferrer");
     let noopener = noreferrer || feature(&features, "noopener");
     if !noopener {
@@ -295,7 +300,7 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
         if let Some(id) = with_env(|env| env.open_aux_window(request)) {
             return if noopener { Ok(Value::Null) } else { crate::frames::window_for(realm, Some(id)) };
         }
-        if let Some(url) = url { with_env(|env| env.open_window(url)); }
+        if let Some(url) = url { with_env(|env| env.open_window(url, noreferrer)); }
         return Ok(Value::Null);
     };
     let request = with_env(|env| WindowOpenRequest {

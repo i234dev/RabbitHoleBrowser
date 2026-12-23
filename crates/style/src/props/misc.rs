@@ -612,7 +612,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "box-decoration-break" | "-webkit-box-decoration-break" => {
-            match values::ident(c0).as_deref() {
+            match values::ident(c0).filter(|_| comps.len() == 1).as_deref() {
                 Some("clone") => style.box_decoration_clone = true,
                 Some("slice") => style.box_decoration_clone = false,
                 _ => {}

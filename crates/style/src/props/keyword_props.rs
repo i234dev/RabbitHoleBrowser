@@ -4,7 +4,7 @@
 //! in the rare style group, only for elements that declare them, so that
 //! getComputedStyle and animations see them.
 
-use super::super::computed::ComputedStyle;
+use super::super::computed::{ComputedStyle, VerticalAlign};
 use super::super::values;
 use rabbithole_css::Token;
 use std::rc::Rc;
@@ -72,6 +72,10 @@ props! {
     38 "page", false, "auto";
     39 "baseline-source", false, "auto";
     40 "baseline-shift", false, "0px";
+    // The percentage (or calc) a `vertical-align` shift was given as.
+    41 "-rh-vertical-align-shift", false, "";
+    42 "ruby-merge", true, "separate";
+    43 "ruby-overhang", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -242,6 +246,114 @@ pub fn initial_letter(style: &ComputedStyle) -> Option<(f32, u32)> {
     Some((size, sink))
 }
 
+/// The parts of a `vertical-align` value (CSS Inline 3 §4.3): `[ first |
+/// last ] || <'alignment-baseline'> || <'baseline-shift'>`. Initial parts
+/// (`baseline`, a zero shift) are `None`.
+pub struct VerticalAlignParts<'a> {
+    pub source: Option<&'static str>,
+    pub alignment: Option<String>,
+    pub shift: Option<&'a [Token]>,
+}
+
+pub fn vertical_align_parts<'a>(comps: &[&'a [Token]]) -> Option<VerticalAlignParts<'a>> {
+    let mut v = VerticalAlignParts { source: None, alignment: None, shift: None };
+    let (mut has_alignment, mut has_shift) = (false, false);
+    if comps.is_empty() || comps.len() > 3 {
+        return None;
+    }
+    for &c in comps {
+        let ident = values::ident(c);
+        match ident.as_deref() {
+            Some(k @ ("first" | "last")) if v.source.is_none() => v.source = Some(if k == "first" { "first" } else { "last" }),
+            Some("baseline" | "text-bottom" | "alphabetic" | "ideographic" | "middle" | "central" | "mathematical" | "hanging" | "text-top") if !has_alignment => {
+                has_alignment = true;
+                v.alignment = ident.filter(|k| k != "baseline");
+            }
+            Some("sub" | "super" | "top" | "center" | "bottom") if !has_shift => {
+                has_shift = true;
+                v.shift = Some(c);
+            }
+            None if !has_shift && (matches!(c, [Token::Function(_), ..]) || values::parse_length(c).is_some_and(|l| !l.is_auto())) => {
+                // A length or percentage (a math function included).
+                let zero = match c {
+                    [Token::Number(n, _)] if *n == 0.0 => true,
+                    [Token::Dimension(v, _)] => *v == 0.0 && values::parse_length(c).is_some(),
+                    _ => false,
+                };
+                has_shift = true;
+                v.shift = (!zero).then_some(c);
+            }
+            _ => return None,
+        }
+    }
+    Some(v)
+}
+
+/// The declared values `vertical-align` sets besides the alignment layout
+/// reads: the `baseline-source`, `alignment-baseline` and `baseline-shift`
+/// longhands (those not given are reset), and the text of a relative shift.
+pub fn set_vertical_align_longhands(style: &mut ComputedStyle, source: Option<&str>, alignment: Option<&str>, shift: Option<String>, relative: Option<String>) {
+    if style.rare.is_none() && source.is_none() && alignment.is_none() && shift.is_none() && relative.is_none() {
+        return;
+    }
+    store(style, 39, source.map(Rc::from));
+    store(style, 0, alignment.map(Rc::from));
+    store(style, 40, shift.map(Rc::from));
+    store(style, 41, relative.map(Rc::from));
+}
+
+/// The text of a `vertical-align` shift relative to the line height (the
+/// computed value keeps the percentage), `None` when there is no percentage.
+pub fn relative_shift_text(px: f32, percent: f32) -> Option<String> {
+    let (p, v) = (num_css(percent), num_css(px.abs()));
+    (p != "0").then(|| match v.as_str() {
+        "0" => format!("{p}%"),
+        _ if px < 0.0 => format!("calc({p}% - {v}px)"),
+        _ => format!("calc({p}% + {v}px)"),
+    })
+}
+
+/// The `(px, percent)` of a `vertical-align` shift that has a percentage.
+pub fn relative_shift(style: &ComputedStyle) -> Option<(f32, f32)> {
+    style.rare.as_ref()?;
+    let text = declared(style, "-rh-vertical-align-shift")?;
+    let Some(sum) = text.strip_prefix("calc(").and_then(|t| t.strip_suffix("px)")) else {
+        return Some((0.0, text.strip_suffix('%')?.parse().ok()?));
+    };
+    let (percent, rest) = sum.split_once("% ")?;
+    let (sign, px) = rest.split_once(' ')?;
+    let px: f32 = px.parse().ok()?;
+    Some((if sign == "-" { -px } else { px }, percent.parse().ok()?))
+}
+
+/// Set an animated `vertical-align`: `value` (whose length is the pixel part
+/// of the shift) plus `percent` of the line height. The shorthand sets the
+/// shift, so an earlier `baseline-shift` goes with a length.
+pub fn set_animated_vertical_align(style: &mut ComputedStyle, value: VerticalAlign, percent: f32) {
+    let px = match value {
+        VerticalAlign::Length(v) => v,
+        _ => 0.0,
+    };
+    style.vertical_align = match value {
+        VerticalAlign::Length(_) if percent != 0.0 => VerticalAlign::Length(px + style.line_height_px() * percent / 100.0),
+        other => other,
+    };
+    if style.rare.is_none() && percent == 0.0 {
+        return;
+    }
+    if matches!(value, VerticalAlign::Length(_) | VerticalAlign::Baseline) {
+        store(style, 40, None);
+    }
+    store(style, 41, relative_shift_text(px, percent).map(Rc::from));
+}
+
+/// `inherit` and `initial` of `vertical-align`.
+pub fn copy_vertical_align_longhands(from: &ComputedStyle, to: &mut ComputedStyle) {
+    for name in ["baseline-source", "alignment-baseline", "baseline-shift", "-rh-vertical-align-shift"] {
+        copy(name, from, to);
+    }
+}
+
 /// Set the `baseline-shift` of a style (animations).
 pub fn set_baseline_shift(style: &mut ComputedStyle, v: BaselineShift) {
     store(style, 40, Some(Rc::from(v.text())));
@@ -360,6 +472,9 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "mask-type" => single(comps, &["luminance", "alpha"])?,
         "print-color-adjust" => single(comps, &["economy", "exact"])?,
         "ruby-align" => single(comps, &["start", "center", "space-between", "space-around"])?,
+        "ruby-merge" => single(comps, &["separate", "merge", "auto"])?,
+        // (`none` is the older name of `spaces`.)
+        "ruby-overhang" => single(comps, &["auto", "spaces", "none"]).map(|k| if k == "none" { "spaces".into() } else { k })?,
         "scroll-snap-align" => match comps {
             [a] => one_of(a, &["none", "start", "end", "center"])?,
             [a, b] => {
@@ -607,6 +722,11 @@ pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
 /// invalid, `None` for other properties.
 pub fn view_transition_value(name: &str, comps: &[&[Token]]) -> Option<Option<String>> {
     matches!(name, "view-transition-name" | "view-transition-class" | "view-transition-group").then(|| parse(name, comps, &|_| None))
+}
+
+/// Whether `view-transition-name` is not `none`, without building the text.
+pub fn has_view_transition_name(style: &ComputedStyle) -> bool {
+    index("view-transition-name").is_some_and(|i| list(style, PROPS[i as usize].inherited).is_some_and(|l| l.iter().any(|(j, _)| *j == i)))
 }
 
 /// The computed value of `name`, or `None` for other properties.

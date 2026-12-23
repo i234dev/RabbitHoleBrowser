@@ -1226,7 +1226,9 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     minimum.resize(n, 0);
                     minimum[i + 1..=end].fill(k);
                 }
-                if avoid_inside && h <= g.height(k) + EPS && end < b {
+                // (A box with no height of its own keeps nothing whole:
+                // its positioned descendants still break.)
+                if avoid_inside && (!solid || h > EPS) && h <= g.height(k) + EPS && end < b {
                     // Kept whole: nothing inside breaks (what overflows it
                     // stays in its column).
                     locked[i] = true;
@@ -1658,11 +1660,16 @@ impl Mover<'_> {
         if owner.lock.is_none() && fragmentable_box(c)
             && (c.col_pieces.is_some() || self.g.column_at(start, minimum) < self.g.end_column(c.rect.bottom() + off))
         {
-            let sets = [Set { first: 0, end: 0, g: self.g, flow_end: f32::INFINITY }];
-            let mut sub = Mover { evs: &[], minimum, struts: &[], sets: &[], spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), first: None, locked: &[], lock: None, nested: 1, changed: false, misplaced: Vec::new() };
+            // Its contents are a parallel flow: they break by the same
+            // rules as the content of the columns.
+            let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: c.clips as u32, deltas: Default::default(), nested: 1 };
+            collector.contents(c);
+            let plan = paginate(&collector.evs, &collector.clipped, 0, collector.evs.len(), &self.g, off);
+            let sets = [Set { first: 0, end: collector.evs.len(), g: self.g, flow_end: f32::INFINITY }];
+            let mut sub = Mover { evs: &collector.evs, minimum, struts: &plan.struts, sets: &sets, spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), first: None, locked: &plan.locked, lock: None, nested: 1, changed: false, misplaced: Vec::new() };
             let _ = sub.contents(c);
-            let end = (c.rect.bottom() + off).max(start);
-            sub.sets = &sets;
+            let grown = if c.style.height.is_auto() { sub.off } else { off };
+            let end = (c.rect.bottom() + grown).max(start);
             sub.fragment(c, start, end, false, &[]);
             self.changed |= sub.changed;
         } else {

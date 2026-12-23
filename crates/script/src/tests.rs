@@ -28,8 +28,14 @@ pub(crate) struct MockEnv {
     pub(crate) opened: Vec<String>,
     random_requests: Vec<usize>,
     random_failure: bool,
+    /// Who the environment's requests are for, and who a socket was last
+    /// opened for.
+    pub(crate) client: Option<rabbithole_net::Initiator>,
+    pub(crate) opened_for: Option<rabbithole_net::Initiator>,
     /// Real network client for WebSocket / EventSource tests.
     pub(crate) net: Option<rabbithole_net::Fetcher>,
+    /// A realm without a fetcher, like a removed frame's.
+    pub(crate) no_media_fetcher: bool,
     pub(crate) service_worker_registry: Option<ServiceWorkerRegistry>,
     /// Video pictures the page took from players.
     pub(crate) video_images: u32,
@@ -69,7 +75,10 @@ impl MockEnv {
             opened: Vec::new(),
             random_requests: Vec::new(),
             random_failure: false,
+            client: None,
+            opened_for: None,
             net: None,
+            no_media_fetcher: false,
             service_worker_registry: None,
             video_images: 0,
             button_hits: Vec::new(),
@@ -106,6 +115,10 @@ impl HostEnv for MockEnv {
         let (top, bottom) = (self.scroll.1 - self.viewport.1, self.scroll.1 + 2.0 * self.viewport.1);
         r.y + r.h >= top && r.y <= bottom
     }
+    /// Every `<link>` of the mock document has a loaded, readable sheet.
+    fn linked_sheet(&mut self, _frame: Option<u64>, node: NodeId) -> crate::LinkedSheet {
+        if self.doc.is_element(node, "link") { crate::LinkedSheet::Text("".into()) } else { crate::LinkedSheet::NotLoaded }
+    }
     fn video_button_hit(&mut self, node: NodeId, x: f32, y: f32) -> bool {
         self.button_hits.iter().any(|(n, r)| *n == node && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
     }
@@ -118,13 +131,29 @@ impl HostEnv for MockEnv {
     fn doc(&mut self) -> &mut Document {
         &mut self.doc
     }
+    fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
+        (!self.no_media_fetcher).then(|| self.net.clone().unwrap_or_else(rabbithole_net::Fetcher::isolated))
+    }
+    fn client(&mut self) -> rabbithole_net::Initiator {
+        self.client.clone().unwrap_or_else(|| rabbithole_net::Initiator::of(&self.url))
+    }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        let client = self.client();
+        self.open_websocket_for(url, protocols, &client)
+    }
+    fn open_websocket_for(&mut self, url: Url, protocols: Vec<String>, client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        self.opened_for = Some(client.clone());
         let f = self.net.as_ref()?;
-        Some(rabbithole_net::WebSocket::connect(f, &url, &protocols, Some(&self.url), None))
+        Some(rabbithole_net::WebSocket::connect(f, &url, &protocols, client, None))
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
+        let client = self.client();
+        self.open_event_source_for(url, with_credentials, &client)
+    }
+    fn open_event_source_for(&mut self, url: Url, with_credentials: bool, client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
+        self.opened_for = Some(client.clone());
         let f = self.net.as_ref()?;
-        Some(rabbithole_net::EventSource::connect(f, &url, with_credentials, Some(&self.url), None))
+        Some(rabbithole_net::EventSource::connect(f, &url, with_credentials, Some(&self.url), client, None))
     }
     fn document_url(&self) -> Url {
         self.url.clone()
@@ -172,6 +201,7 @@ impl HostEnv for MockEnv {
         match self.fetches.get(&key) {
             Some((status, ct, body)) => Ok(Response {
                 url: req.url.clone(),
+                opaque: false,
                 status: *status,
                 content_type: ct.clone(),
                 charset: Some("utf-8".into()),
@@ -252,7 +282,7 @@ impl HostEnv for MockEnv {
         }
         Ok(())
     }
-    fn open_window(&mut self, url: Url) {
+    fn open_window(&mut self, url: Url, _: bool) {
         self.opened.push(url.to_string());
     }
     fn focus_node(&mut self, node: Option<NodeId>) {
@@ -342,7 +372,7 @@ fn webcrypto_random_failure_leaves_typed_arrays_and_blob_store_unchanged() {
         "blob:https://example.test/0b30557a-9fc4-490e-b358-7da2c7ec1136",
     ]);
     let urls_before_failure = host.state.borrow().blob_urls.clone();
-    assert_eq!(urls_before_failure[&out[1]], (b"kept".to_vec(), "text/plain".to_string()));
+    assert_eq!(urls_before_failure[&out[1]], (b"kept".to_vec(), "text/plain".to_string(), "https://example.test".to_string()));
 
     env.random_failure = true;
     let out = run(&mut env, &mut host, r#"
@@ -2977,6 +3007,7 @@ fn dynamic_script_run(prelude: &str, order: [(usize, bool); 2]) -> Vec<String> {
         let result = if ok {
             Ok(Response {
                 url: req.url.clone(),
+                opaque: false,
                 status: 200,
                 content_type: "application/javascript".into(),
                 charset: None,
@@ -3014,7 +3045,7 @@ fn dynamic_scripts_finishing_after_the_poll_wait_for_their_resource_timings() {
         host.poll_script_fetches();
         host.deliver_resource_timings(&mut env, &[]);
         tx.send(Ok(Response {
-            url: req.url, status, content_type: "application/javascript".into(),
+            url: req.url, opaque: false, status, content_type: "application/javascript".into(),
             charset: None, headers: Vec::new(), body: Vec::new(), status_text: None,
         })).unwrap();
         host.run_timers_after_script_poll(&mut env, 2000.0);
@@ -3023,10 +3054,8 @@ fn dynamic_scripts_finishing_after_the_poll_wait_for_their_resource_timings() {
 
         host.poll_script_fetches();
         host.deliver_resource_timings(&mut env, &[ResourceTiming {
-            name: name.clone(), url: name, initiator_type: "script", render_blocking: false,
-            start_ms: 1999.0, response_ms: 2000.0, status, response_type: "basic",
-            redirected: false, cross_origin_redirect: false, content_type: "application/javascript".into(),
-            content_encoding: String::new(), content_length: Some(0), timing_allow_origin: None,
+            name, initiator_type: "script", render_blocking: false,
+            start_ms: 1999.0, response_ms: 2000.0, status, content_type: "application/javascript".into(), detail: None,
         }]);
         host.run_timers_after_script_poll(&mut env, 2001.0);
         host.run_jobs(&mut env);
@@ -3058,7 +3087,7 @@ fn simultaneous_dynamic_scripts_fire_load_before_the_next_script_runs() {
         let name = req.url.path.rsplit('/').next().unwrap().trim_end_matches(".js");
         let body = format!("window.source = '{name}'").into_bytes();
         tx.send(Ok(Response {
-            url: req.url, status: 200, content_type: "application/javascript".into(),
+            url: req.url, opaque: false, status: 200, content_type: "application/javascript".into(),
             charset: None, headers: Vec::new(), body, status_text: None,
         })).unwrap();
     }

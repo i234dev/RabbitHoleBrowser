@@ -5,7 +5,13 @@
   'use strict';
   const g = globalThis, N = g.__rhNative;
   const { defineProperty, getOwnPropertyDescriptor, create } = Object;
+  const uncurry = Function.prototype.bind.bind(Function.prototype.call);
   const bindings = {
+    // For modules that handle the encoded form of messages: they run after
+    // page scripts, so they cannot look these up themselves.
+    mapGet: uncurry(Map.prototype.get), mapSet: uncurry(Map.prototype.set),
+    mapForEach: uncurry(Map.prototype.forEach), setForEach: uncurry(Set.prototype.forEach),
+    structuredCopy: g.structuredClone,
     g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set,
     defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
     setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,
@@ -14,6 +20,7 @@
     cloneCodec: g.__rhClone, stringify: JSON.stringify, parse: JSON.parse,
     uniformLength: getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), 'length').get,
     truncateOffset: Math.trunc, finiteOffset: Number.isFinite,
+    create, PixelView: Uint8ClampedArray, ByteView: Uint8Array,
   };
   function register(module, globals, hooks = '') {
     const names = globals.split(' ');
@@ -94,7 +101,7 @@
   // HTMLCanvasElement members, createImageBitmap and the clone codec
   // entries are installed now and load the module when used.
   const canvas = register('canvas', 'CanvasRenderingContext2D OffscreenCanvasRenderingContext2D OffscreenCanvas CanvasGradient CanvasPattern Path2D ImageData ImageBitmap ImageBitmapRenderingContext TextMetrics',
-    'svgPathPolys measureText canvasMarkDirty canvasSurface canvasSourcePixels');
+    'svgPathPolys measureText canvasMarkDirty canvasRefresh');
   const canvasHooks = () => canvas().__hooks;
   const invoke = Reflect.apply;
   const CE = g.HTMLCanvasElement;
@@ -113,7 +120,8 @@
     }
     hidden(CE.prototype, 'toDataURL', function toDataURL(type, quality) { return invoke(canvasHooks().toDataURL, this, arguments); });
     hidden(CE.prototype, 'toBlob', function toBlob(cb, type, quality) { return invoke(canvasHooks().toBlob, this, arguments); });
-    hidden(CE.prototype, 'captureStream', function () { return null; });
+    // (No streams yet, but a canvas that may not be read gives none either.)
+    hidden(CE.prototype, 'captureStream', function () { if (canvas.loaded()) canvasHooks().checkCapture(this); return null; });
   }
   hidden(g, 'createImageBitmap', function createImageBitmap(source, ...rest) { return invoke(canvasHooks().createImageBitmap, this, arguments); });
   const codec = bindings.cloneCodec;

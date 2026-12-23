@@ -121,6 +121,7 @@ fn set_attribute_inner(realm: &mut Realm, n: NodeRef, name: &str, value: Option<
         crate::aria::attribute_changed(n, &name);
     }
     crate::shadow::on_attribute(n, &name, old.clone(), value);
+    crate::canvas2d::attribute_changed(realm, n, &name);
     if value.is_some() && name == "async" && n.doc == 0 {
         // An added `async` attribute clears "force async".
         if let Some(flag) = state().borrow_mut().force_async_scripts.get_mut(&n.node) {
@@ -401,6 +402,7 @@ fn e_set_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         crate::aria::attribute_changed(n, &name);
     }
     crate::shadow::on_attribute(n, &name, old.clone(), Some(&value));
+    crate::canvas2d::attribute_changed(realm, n, &name);
     node::record_attribute(realm, n, &name, old);
     if n.doc == 0 {
         mark_dirty();
@@ -1443,14 +1445,22 @@ fn element_zoom(n: NodeRef) -> f32 {
     with_env(|env| env.computed_style(n.node)).map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 })
 }
 
+fn offset_size(n: NodeRef) -> (f32, f32) {
+    let fragments = if n.doc == 0 { with_env(|env| env.node_fragments_size(n.node)) } else { None };
+    fragments.unwrap_or_else(|| {
+        let r = node_rect(n);
+        (r.w, r.h)
+    })
+}
+
 fn e_offset_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetWidth")?;
-    Ok(Value::Number((node_rect(n).w / element_zoom(n)).round() as f64))
+    Ok(Value::Number((offset_size(n).0 / element_zoom(n)).round() as f64))
 }
 
 fn e_offset_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetHeight")?;
-    Ok(Value::Number((node_rect(n).h / element_zoom(n)).round() as f64))
+    Ok(Value::Number((offset_size(n).1 / element_zoom(n)).round() as f64))
 }
 
 /// Report the offset parent in a tree scope reachable from the original
@@ -5077,6 +5087,7 @@ fn e_remove_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
             crate::aria::attribute_changed(n, &k);
         }
         crate::shadow::on_attribute(n, &k, old.clone(), None);
+        crate::canvas2d::attribute_changed(realm, n, &k);
         node::record_attribute(realm, n, &k, old);
         if n.doc == 0 {
             mark_dirty();
@@ -5229,8 +5240,57 @@ pub(crate) fn bars_visible(_realm: &mut Realm, _: Value, _: &[Value]) -> JsResul
 /// lasts `ms` more milliseconds (0 consumes it).
 pub(crate) fn set_user_activation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let ms = realm.to_number(arg(args, 0))?;
-    with_env(|env| env.set_user_activation(if ms.is_finite() { ms.max(0.0) } else { 0.0 }));
+    let ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+    if ms > 0.0 {
+        let until = with_env(|env| env.now_ms()) + ms;
+        let state = state();
+        let mut st = state.borrow_mut();
+        st.activation_until = until;
+        st.has_been_active = true;
+    } else {
+        // Spending it takes it from every document.
+        state().borrow_mut().activation_until = 0.0;
+        for entry in crate::agent::table(realm).iter().flat_map(|table| table.entries.iter().flatten()) {
+            entry.state.borrow_mut().activation_until = 0.0;
+        }
+    }
+    with_env(|env| env.set_user_activation(ms));
     Ok(Value::Undefined)
+}
+
+/// `N.hasTransientActivation()`, from what was recorded here: the objects
+/// the page sees are not consulted.
+pub(crate) fn has_transient_activation(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    let now = with_env(|env| env.now_ms());
+    if state().borrow().activation_until > now {
+        return Ok(Value::Bool(true));
+    }
+    // A gesture also activates the ancestors of its document and its
+    // same-origin descendants (the agent's documents), not its siblings.
+    let activated: Vec<(u64, bool)> = crate::agent::table(realm).iter().flat_map(|table| table.entries.iter().flatten())
+        .filter(|entry| entry.state.borrow().activation_until > now)
+        .map(|entry| (entry.frame, entry.attached))
+        .collect();
+    let active = with_env(|env| {
+        let own = env.frame_id();
+        let below = |mut frame: u64, ancestor: u64| {
+            while let Some(parent) = env.frame_parent(frame) {
+                if parent == ancestor {
+                    return true;
+                }
+                frame = parent;
+            }
+            false
+        };
+        // (A document its frame has left no longer passes it downwards.)
+        activated.iter().any(|&(frame, attached)| below(frame, own) || attached && below(own, frame))
+    });
+    Ok(Value::Bool(active))
+}
+
+/// `N.hasStickyActivation()`: the document has had a user activation.
+pub(crate) fn has_sticky_activation(_: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(state().borrow().has_been_active))
 }
 
 /// `N.fullscreenAllowed()`: the "fullscreen" permissions-policy feature

@@ -59,6 +59,7 @@
 //! without renderer processes.
 
 use crate::cors::RequestMode;
+use crate::Initiator;
 use crate::fetch::{Destination, Request};
 use crate::url::Url;
 use std::collections::HashMap;
@@ -108,9 +109,9 @@ pub enum Verdict {
 pub struct Meta<'a> {
     pub mode: Option<RequestMode>,
     pub dest: Destination,
-    /// The request's origin (initiator, else the referer); None: unknown
+    /// Who the request is made for
     /// (counts as cross-origin).
-    pub initiator: Option<&'a Url>,
+    pub client: &'a Initiator,
     /// Every URL of the redirect chain, the last one is the response's.
     pub url_list: &'a [Url],
     pub status: u16,
@@ -280,9 +281,9 @@ pub fn applies(meta: &Meta) -> bool {
     }
     // Cross-origin to the initiator anywhere along the redirect chain (the
     // response is then opaque even if the chain came back).
-    match meta.initiator {
-        None => !meta.url_list.is_empty(),
-        Some(init) => meta.url_list.iter().any(|u| origins_differ(init, u)),
+    match meta.client {
+        Initiator::Page(init) => meta.url_list.iter().any(|u| origins_differ(init, u)),
+        _ => !meta.url_list.is_empty(),
     }
 }
 
@@ -756,12 +757,19 @@ impl<S: Eq + std::hash::Hash> MediaRanges<S> {
         {
             return check(MediaRequest::Other);
         }
-        let (Some(init), Some(target)) = (meta.initiator.filter(|u| u.is_http()), meta.url_list.last()) else {
+        // An opaque document is known by the URL it descends from, which is
+        // never an origin's key; one without such a URL gets no grant.
+        let client = match meta.client {
+            Initiator::Page(url) => Some(url.origin()),
+            Initiator::Opaque(Some(creator)) => Some(format!("opaque {creator}")),
+            _ => None,
+        };
+        let (Some(client), Some(target)) = (client, meta.url_list.last()) else {
             return check(MediaRequest::Other);
         };
         let key = MediaResource {
             scope,
-            origin: init.origin(),
+            origin: client,
             destination: meta.dest.as_str(),
             requested: req.url.without_fragment(),
             final_url: target.without_fragment(),
@@ -877,7 +885,7 @@ mod tests {
         fn run_prior(&self, body: &[u8], prior: bool) -> Verdict {
             let init = u(self.init);
             let list = [u(self.url)];
-            let meta = Meta { mode: self.mode, dest: self.dest, initiator: Some(&init), url_list: &list, status: self.status, headers: &self.headers };
+            let meta = Meta { mode: self.mode, dest: self.dest, client: &Initiator::of(&init), url_list: &list, status: self.status, headers: &self.headers };
             decide(&meta, body, prior)
         }
     }
@@ -981,7 +989,7 @@ mod tests {
         let init = u("https://a.test/");
         let list = [u("https://a.test/r"), u("https://b.test/x"), u("https://a.test/final")];
         let headers = hdrs(&[("content-type", "application/json")]);
-        let meta = Meta { mode: Some(RequestMode::NoCors), dest: Empty, initiator: Some(&init), url_list: &list, status: 200, headers: &headers };
+        let meta = Meta { mode: Some(RequestMode::NoCors), dest: Empty, client: &Initiator::of(&init), url_list: &list, status: 200, headers: &headers };
         assert_eq!(decide(&meta, b"{}", false), Block);
         let same = [u("https://a.test/r"), u("https://a.test/final")];
         let meta = Meta { url_list: &same, ..meta };
@@ -992,10 +1000,11 @@ mod tests {
     fn unknown_initiator_counts_as_cross_origin() {
         let list = [u("https://b.test/x")];
         let headers = hdrs(&[("content-type", "text/html")]);
-        let meta = Meta { mode: None, dest: Image, initiator: None, url_list: &list, status: 200, headers: &headers };
+        let meta = Meta { mode: None, dest: Image, client: &Initiator::Browser, url_list: &list, status: 200, headers: &headers };
         assert_eq!(decide(&meta, b"<html>", false), Block);
         let opaque = u("about:blank");
-        let meta = Meta { initiator: Some(&opaque), ..meta };
+        let opaque = Initiator::of(&opaque);
+        let meta = Meta { client: &opaque, ..meta };
         assert_eq!(decide(&meta, b"<html>", false), Block, "a null origin matches nothing");
     }
 
@@ -1186,7 +1195,7 @@ mod tests {
         let req = |offset| Request::get(list[0].clone()).with_dest(Video).with_header("Range", &format!("bytes={offset}-"));
         let run = |scope, req: Request, range, etag, bytes: &[u8]| {
             let headers = hdrs(&[("Content-Type", "application/octet-stream"), ("Content-Range", range), ("ETag", etag)]);
-            let meta = Meta { mode: None, dest: req.dest, initiator: Some(&init), url_list: &list, status: 206, headers: &headers };
+            let meta = Meta { mode: None, dest: req.dest, client: &Initiator::of(&init), url_list: &list, status: 206, headers: &headers };
             let passed = ranges.gate(scope, &req, &meta, Box::new(io::Cursor::new(bytes.to_vec())))?;
             let mut out = Vec::new();
             passed.body.take(64).read_to_end(&mut out).unwrap();
@@ -1213,6 +1222,31 @@ mod tests {
         // A new refused start must not leave the previous grant active.
         blocked(run(1, req(0), first, "\"a\"", b"<html>not media!"));
         blocked(tail());
+    }
+
+    #[test]
+    fn an_opaque_document_seeks_only_what_it_or_its_creators_url_started() {
+        let ranges = MediaRanges::<u8>::default();
+        let list = [u("https://b.test/movie")];
+        let run = |scope, client: &Initiator, offset: u64, range, bytes: &[u8]| {
+            let req = Request::get(list[0].clone()).with_dest(Video).with_header("Range", &format!("bytes={offset}-"));
+            let headers = hdrs(&[("Content-Type", "application/octet-stream"), ("Content-Range", range), ("ETag", "\"a\"")]);
+            let meta = Meta { mode: None, dest: Video, client, url_list: &list, status: 206, headers: &headers };
+            ranges.gate(scope, &req, &meta, Box::new(io::Cursor::new(bytes.to_vec()))).map(drop)
+        };
+        let movie = b"\0\0\0\x10ftypisom\0\0\0\0";
+        let (first, next) = ("bytes 0-15/20", "bytes 16-19/20");
+        let frame = Initiator::Opaque(Some(u("https://a.test/frame")));
+        let other = Initiator::Opaque(Some(u("https://a.test/other")));
+        let page = Initiator::of(&u("https://a.test/"));
+        run(1, &frame, 0, first, movie).unwrap();
+        run(1, &frame, 16, next, b"tail").unwrap();
+        assert!(run(1, &other, 16, next, b"tail").is_err(), "another creator");
+        assert!(run(2, &frame, 16, next, b"tail").is_err(), "another tab");
+        assert!(run(1, &page, 16, next, b"tail").is_err(), "a document with an origin");
+        assert!(run(1, &Initiator::default(), 16, next, b"tail").is_err(), "nobody");
+        run(1, &Initiator::default(), 0, first, movie).unwrap();
+        assert!(run(1, &Initiator::default(), 16, next, b"tail").is_err(), "nobody is never a key");
     }
 
     #[test]
@@ -1312,7 +1346,7 @@ mod tests {
         let init = u("https://a.test/");
         let list = [u("https://b.test/x")];
         let css = hdrs(&[("content-type", "text/css")]);
-        let meta = Meta { mode: None, dest: Style, initiator: Some(&init), url_list: &list, status: 200, headers: &css };
+        let meta = Meta { mode: None, dest: Style, client: &Initiator::of(&init), url_list: &list, status: 200, headers: &css };
         assert!(gate(&meta, Box::new(Panics), false).is_ok());
         let pdf = hdrs(&[("content-type", "application/pdf")]);
         let meta = Meta { headers: &pdf, ..meta };
@@ -1332,7 +1366,7 @@ mod tests {
         let init = u("https://a.test/");
         let list = [u("https://b.test/x")];
         let plain = hdrs(&[("content-type", "text/plain")]);
-        let meta = Meta { mode: None, dest: Script, initiator: Some(&init), url_list: &list, status: 200, headers: &plain };
+        let meta = Meta { mode: None, dest: Script, client: &Initiator::of(&init), url_list: &list, status: 200, headers: &plain };
         let mut data = b"console.log(1);".to_vec();
         data.resize(data.len() + 5000, b'x');
         let passed = gate(&meta, Box::new(io::Cursor::new(data.clone())), false).ok().unwrap();
@@ -1379,7 +1413,7 @@ mod tests {
         let init = u("https://a.test/");
         let list = [u("https://b.test/x")];
         let plain = hdrs(&[("content-type", "text/plain")]);
-        let meta = Meta { mode: None, dest: Script, initiator: Some(&init), url_list: &list, status: 200, headers: &plain };
+        let meta = Meta { mode: None, dest: Script, client: &Initiator::of(&init), url_list: &list, status: 200, headers: &plain };
         assert!(matches!(gate(&meta, Box::new(OneByte(b"   {\"a\":1}".to_vec(), 0)), false), Err(GateError::Blocked(_))));
         assert!(gate(&meta, Box::new(OneByte(b"   var a;".to_vec(), 0)), false).is_ok());
         let json = hdrs(&[("content-type", "application/json")]);
@@ -1394,7 +1428,7 @@ mod tests {
         let init = u("https://a.test/");
         let list = [u("https://b.test/x")];
         let plain = hdrs(&[("content-type", "text/plain")]);
-        let meta = Meta { mode: None, dest: Script, initiator: Some(&init), url_list: &list, status: 200, headers: &plain };
+        let meta = Meta { mode: None, dest: Script, client: &Initiator::of(&init), url_list: &list, status: 200, headers: &plain };
         let mut body = b"var x = 1;\n".to_vec();
         body.resize(SNIFF_WINDOW, b'a');
         let n = 20_000;

@@ -15,8 +15,8 @@ pub(super) use placeholder::Kind;
 use placeholder::{load_failure, Stopped};
 
 use super::App;
-use super::content::{ContentConfig, ContentHandle, Frame, FromContent, PageState, ToContent, ViewSize};
-use super::ipc::{embedding::{self, Embedding, Snapshot}, sites};
+use super::content::{ContentConfig, ContentHandle, Frame, FromContent, OrientationLock, PageState, ToContent, ViewSize};
+use super::ipc::{embedding::{self, Delegation, Embedding, Snapshot}, sites};
 use rabbithole_engine::{LocalStorage, RemoteFrame, RemoteMessage};
 use rabbithole_engine::net::{CookieJar, NetContext, Request, Url};
 use rabbithole_engine::script::{CacheStorage, IndexedDbRegistry};
@@ -34,6 +34,8 @@ const MAX_HELD_MESSAGES: usize = 16;
 /// A document younger than this is never released.
 const MIN_FRAME_AGE: Duration = Duration::from_secs(5);
 const FRAME_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an owner has to show the frame element fullscreen.
+const FULLSCREEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Unlike renderer-local frame ids, these pairs are never recycled.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -147,9 +149,50 @@ impl FrameLoad {
     }
 }
 
+/// A remote document's fullscreen element needs its frame element to be
+/// fullscreen too, in a renderer only the browser can reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Fullscreen {
+    #[default]
+    None,
+    /// The owner was told; its snapshot does not show it yet.
+    Asked,
+    Shown,
+    /// The owner left it; the document was told to.
+    Leaving,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FullscreenStep {
+    Owner(bool),
+    ExitDocument,
+}
+
+impl Fullscreen {
+    /// `wants`: the document has a fullscreen element (and may, see
+    /// `host.rs`). `shown`: the frame element is fullscreen in the owner.
+    fn next(self, wants: bool, shown: bool) -> (Self, Option<FullscreenStep>) {
+        match self {
+            Self::None if wants => (Self::Asked, Some(FullscreenStep::Owner(true))),
+            Self::Asked | Self::Shown if !wants => (Self::None, Some(FullscreenStep::Owner(false))),
+            Self::Asked if shown => (Self::Shown, None),
+            Self::Shown if !shown => (Self::Leaving, Some(FullscreenStep::ExitDocument)),
+            Self::Leaving if !wants => (Self::None, None),
+            same => (same, None),
+        }
+    }
+}
+
 struct Node {
     owner: Route,
     spec: RemoteFrame,
+    /// What the next document of this frame may be delegated: the browser's
+    /// record of the owner, and the frame elements as the owner reports them.
+    delegation: Delegation,
+    /// How far the document's own fullscreen has reached the owner.
+    fullscreen: Fullscreen,
+    /// When an owner that was asked and has not shown it is given up on.
+    fullscreen_deadline: Option<Instant>,
     /// Keep a tombstone after a denial, crash or failed bind. A repaint may
     /// update geometry but must never trigger another POST or restart loop.
     document: Option<Document>,
@@ -355,13 +398,88 @@ impl Tree {
         self.nodes[pos].evicted = None;
         self.nodes[pos].restoring = false;
         self.nodes[pos].held.clear();
+        self.leave_fullscreen(app, idx, pos);
         self.complete(app, idx, pos);
         if let Some(previous) = self.nodes[pos].document.take() {
             self.detach(Route::of(&previous.handle));
         }
     }
 
+    /// Carry the fullscreen state of the document in `pos` to its owner, and
+    /// the owner's back to it.
+    fn sync_fullscreen(&mut self, app: &App, idx: usize, pos: usize) {
+        let node = &self.nodes[pos];
+        let wants = node.document.as_ref().is_some_and(|d| d.state.fullscreen);
+        // An owner that hides the element it shows gives the window back.
+        if wants && node.fullscreen == Fullscreen::Shown && node.spec.rect.is_empty() {
+            return self.revoke_fullscreen(app, idx, pos);
+        }
+        let (next, step) = node.fullscreen.next(wants, node.spec.fullscreen);
+        if next != node.fullscreen {
+            self.nodes[pos].fullscreen_deadline = (next == Fullscreen::Asked).then(|| Instant::now() + FULLSCREEN_TIMEOUT);
+        }
+        self.nodes[pos].fullscreen = next;
+        match step {
+            Some(FullscreenStep::Owner(on)) => self.tell_owner_fullscreen(app, idx, pos, on),
+            Some(FullscreenStep::ExitDocument) => {
+                if let Some(document) = &self.nodes[pos].document { document.handle.send(ToContent::ExitFullscreen); }
+            }
+            None => {}
+        }
+    }
+
+    /// Take fullscreen back from a document that keeps asking for it.
+    fn revoke_fullscreen(&mut self, app: &App, idx: usize, pos: usize) {
+        self.leave_fullscreen(app, idx, pos);
+        self.nodes[pos].fullscreen = Fullscreen::Leaving;
+        if let Some(document) = &self.nodes[pos].document { document.handle.send(ToContent::ExitFullscreen); }
+    }
+
+    /// Owners that were asked and did not show their frame element in time.
+    fn expire_fullscreen(&mut self, app: &App, idx: usize, now: Instant) {
+        for pos in 0..self.nodes.len() {
+            if self.nodes[pos].fullscreen_deadline.is_some_and(|end| end <= now) { self.revoke_fullscreen(app, idx, pos); }
+        }
+    }
+
+    /// The document that asked for fullscreen is going away.
+    fn leave_fullscreen(&mut self, app: &App, idx: usize, pos: usize) {
+        self.nodes[pos].fullscreen_deadline = None;
+        if matches!(std::mem::take(&mut self.nodes[pos].fullscreen), Fullscreen::Asked | Fullscreen::Shown) {
+            self.tell_owner_fullscreen(app, idx, pos, false);
+        }
+    }
+
+    fn tell_owner_fullscreen(&self, app: &App, idx: usize, pos: usize, on: bool) {
+        let node = &self.nodes[pos];
+        if let Some(owner) = self.handle(app, idx, node.owner) {
+            owner.send(ToContent::RemoteFullscreen { id: node.spec.id, navigation: node.spec.navigation, on });
+        }
+    }
+
+    /// The first frame the browser covers the window for. Its record, not
+    /// the owner's report of an element being fullscreen.
+    fn covering(&self) -> Option<usize> {
+        self.nodes.iter().position(|n| matches!(n.fullscreen, Fullscreen::Asked | Fullscreen::Shown))
+    }
+
+    /// Tell the page and every frame that covers the window to leave it.
+    fn exit_fullscreen(&self, root: Option<&ContentHandle>) {
+        let frames = self.nodes.iter().filter(|n| matches!(n.fullscreen, Fullscreen::Asked | Fullscreen::Shown))
+            .filter_map(|n| n.document.as_ref().map(|d| &d.handle));
+        for handle in root.into_iter().chain(frames) { handle.send(ToContent::ExitFullscreen); }
+    }
+
+    /// The orientation a shown fullscreen document of another process locked.
+    pub(super) fn fullscreen_orientation(&self) -> OrientationLock {
+        self.nodes.iter().filter(|n| n.fullscreen == Fullscreen::Shown)
+            .filter_map(|n| Some(n.document.as_ref()?.state.orientation))
+            .find(|&o| o != OrientationLock::None).unwrap_or_default()
+    }
+
     fn fits(&self, pos: usize, view: ViewSize) -> bool {
+        // One frame covering the window is not dropped for what it covers.
+        if self.covering() == Some(pos) { return pixels(view) <= MAX_TREE_PIXELS; }
         let mut total = pixels(view);
         let mut count = 1;
         for (index, node) in self.nodes.iter().enumerate() {
@@ -375,6 +493,8 @@ impl Tree {
     }
 
     fn launch(&mut self, app: &mut App, idx: usize, pos: usize, request: Request, handoffs: u8) {
+        // Whatever happens next, the document that asked for fullscreen goes.
+        self.leave_fullscreen(app, idx, pos);
         let spec = &self.nodes[pos].spec;
         let site = sites::key_for_url(&request.url);
         if (spec.forms_disabled && request.method != "GET")
@@ -411,7 +531,9 @@ impl Tree {
             ancestors: spec.ancestors.clone(),
             scripts_disabled: spec.scripts_disabled,
             forms_disabled: spec.forms_disabled,
+            popups_disabled: spec.popups_disabled,
             frame_policy: spec.frame_policy.clone(),
+            delegation: self.nodes[pos].delegation.clone(),
         };
         // Keep the number of live frame documents within the budget: release
         // the farthest frames the user has not touched before starting this one.
@@ -496,14 +618,14 @@ impl Tree {
     /// Accept changes only from a live, committed owner. The inherited
     /// suffix of the ancestor chain is the browser's own record.
     fn snapshot(&mut self, app: &mut App, idx: usize, owner: Route, snapshot: Snapshot) {
-        let (url, inherited, scripts_disabled, forms_disabled) = if owner.tab & CHILD != 0 {
+        let (url, inherited, scripts_disabled, forms_disabled, popups_disabled) = if owner.tab & CHILD != 0 {
             let Some(pos) = self.position(owner) else { return };
             let node = &mut self.nodes[pos];
             let Some(document) = &mut node.document else { return };
             let Some(url) = &document.url else { return };
             if snapshot.revision <= document.revision { return; }
             document.revision = snapshot.revision;
-            (url.clone(), node.spec.ancestors.clone(), node.spec.scripts_disabled, node.spec.forms_disabled)
+            (url.clone(), node.spec.ancestors.clone(), node.spec.scripts_disabled, node.spec.forms_disabled, node.spec.popups_disabled)
         } else {
             let Some(url) = app.tabs[idx].current_url.clone() else { return };
             if !embedding::clean_url(&url) || snapshot.revision <= self.root_revision
@@ -512,9 +634,15 @@ impl Tree {
             }
             self.root_revision = snapshot.revision;
             if self.partition == 0 { self.partition = next_epoch(app); }
-            (url, Vec::new(), false, false)
+            (url, Vec::new(), false, false, false)
         };
         self.display.invalidate();
+        for pos in 0..self.nodes.len() {
+            let node = &self.nodes[pos];
+            if node.owner == owner && !snapshot.frames.iter().any(|f| node.matches(owner, f.id, f.navigation)) {
+                self.leave_fullscreen(app, idx, pos);
+            }
+        }
         let mut removed = Vec::new();
         self.nodes.retain(|node| {
             if node.owner != owner || snapshot.frames.iter().any(|f| node.matches(owner, f.id, f.navigation)) {
@@ -529,8 +657,16 @@ impl Tree {
         for route in removed { self.detach(route); }
 
         for mut frame in snapshot.frames {
+            // One element per document of the owner's renderer on the chain,
+            // or the report delegates nothing.
+            let containers = std::mem::take(&mut frame.containers);
+            let delegation = Delegation {
+                owner: snapshot.sender.clone(),
+                containers: if containers.len() + inherited.len() == frame.ancestors.len() { containers } else { Vec::new() },
+            };
             frame.scripts_disabled |= scripts_disabled;
             frame.forms_disabled |= forms_disabled;
+            frame.popups_disabled |= popups_disabled;
             // A warped frame's clip is the bounding box of its transformed box: it is
             // bounded by the owner's area when composing, and pixels still need the marker.
             if !frame.warped { frame.clip = frame.clip.intersect(&frame.rect); }
@@ -539,18 +675,21 @@ impl Tree {
                 let spec = &mut self.nodes[pos].spec;
                 // A request, policy or owner change needs a fresh navigation.
                 if !frame.placement_only || spec.name != frame.name || spec.ancestors != frame.ancestors || spec.scripts_disabled != frame.scripts_disabled
-                    || spec.forms_disabled != frame.forms_disabled || spec.request.url != frame.request.url
+                    || spec.forms_disabled != frame.forms_disabled || spec.popups_disabled != frame.popups_disabled || spec.request.url != frame.request.url
                     || spec.request.method != frame.request.method || spec.frame_policy != frame.frame_policy {
                     self.stop(app, idx, pos);
                     continue;
                 }
+                self.nodes[pos].delegation = delegation;
                 let spec = &mut self.nodes[pos].spec;
                 spec.rect = frame.rect;
                 spec.clip = frame.clip;
                 spec.anchor = frame.anchor;
                 spec.interactive = frame.interactive;
                 spec.warped = frame.warped;
+                spec.fullscreen = frame.fullscreen;
                 self.resize(app, idx, pos, hidden);
+                if pos < self.nodes.len() { self.sync_fullscreen(app, idx, pos); }
                 continue;
             }
 
@@ -571,7 +710,7 @@ impl Tree {
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
             let pos = self.nodes.len();
-            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false });
+            self.nodes.push(Node { owner, spec: frame, delegation, fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false });
             self.launch(app, idx, pos, request.unwrap(), 0);
         }
     }
@@ -896,7 +1035,10 @@ impl Tree {
                 return;
             }
             FromContent::VideoReady => {}
-            FromContent::State(state) => doc.state = state,
+            FromContent::State(state) => {
+                doc.state = state;
+                self.sync_fullscreen(app, idx, pos);
+            }
             FromContent::TouchAck { seq, prevented, touch_action } => {
                 // Only the document that took the finger can answer for it.
                 #[cfg(target_os = "android")]
@@ -917,6 +1059,15 @@ impl Tree {
             FromContent::ScrollTo { x, y } => { doc.scroll_to(x, y); }
             FromContent::ScrollBy { dx, dy, .. } if active => self.scroll_by(app, pos, dx, dy),
             FromContent::Navigate { request, .. } => self.navigate(app, idx, pos, request),
+            // The host has rebuilt it from this frame's document and matched
+            // it with the user's input.
+            FromContent::OpenTab(request) => {
+                if self.nodes[pos].spec.popups_disabled || !crate::gui::client_may_open(request.client(), &request.url) {
+                    return;
+                }
+                app.open_link_tab(request);
+                app.toast_new_tab();
+            }
             FromContent::Crashed(_) => {
                 #[cfg(target_os = "android")]
                 log::info!("isolation embedded stopped tab={} epoch={}", sender.tab, sender.epoch);
@@ -945,6 +1096,7 @@ impl Tree {
     /// without redirecting queued keys or pointer releases to the root.
     fn retire(&mut self, app: &App, idx: usize) {
         for pos in 0..self.nodes.len() {
+            self.leave_fullscreen(app, idx, pos);
             if self.nodes[pos].owner.tab & CHILD == 0 { self.complete(app, idx, pos); }
             if let Some(route) = self.nodes[pos].route() { self.input.revoke(route); }
         }
@@ -979,7 +1131,12 @@ impl App {
             });
             if idx == self.active { self.request_redraw(); }
         }
-        self.tabs.iter().flat_map(|tab| &tab.embeds.nodes).filter_map(|n| n.load.deadline).min()
+        for idx in 0..self.tabs.len() {
+            if !self.tabs[idx].embeds.nodes.iter().any(|n| n.fullscreen_deadline.is_some_and(|end| end <= now)) { continue; }
+            self.with_embeds(idx, |tree, app| tree.expire_fullscreen(app, idx, now));
+        }
+        self.tabs.iter().flat_map(|tab| &tab.embeds.nodes)
+            .flat_map(|n| [n.load.deadline, n.fullscreen_deadline]).flatten().min()
     }
 
     /// Take the tree out while handling the event so starting or closing
@@ -1075,7 +1232,7 @@ impl Tree {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: false, anchor: RemoteAnchor::Document,
             rect, clip: rect, interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false,
+            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false,
         };
         let document = Document {
             handle, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), frame: None,
@@ -1083,7 +1240,7 @@ impl Tree {
             first_url: Some(url), started: Instant::now(),
         };
         let owner = Route { tab: 1, epoch: 2 };
-        let node = Node { owner, spec, document: Some(document), load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false };
+        let node = Node { owner, spec, delegation: Delegation::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: Some(document), load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false };
         Tree { nodes: vec![node], ..Tree::default() }
     }
 }
@@ -1138,6 +1295,154 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fullscreen_follows_the_document_up_and_the_owner_down() {
+        use Fullscreen::{Asked, Leaving, Shown};
+        let none = Fullscreen::None;
+        assert_eq!(none.next(false, true), (none, None), "the owner's own");
+        assert_eq!(none.next(true, false), (Asked, Some(FullscreenStep::Owner(true))));
+        assert_eq!(Asked.next(true, false), (Asked, None), "not painted yet");
+        assert_eq!(Asked.next(true, true), (Shown, None));
+        assert_eq!(Asked.next(false, false), (none, Some(FullscreenStep::Owner(false))));
+        assert_eq!(Shown.next(false, true), (none, Some(FullscreenStep::Owner(false))));
+        assert_eq!(Shown.next(true, false), (Leaving, Some(FullscreenStep::ExitDocument)));
+        assert_eq!(Leaving.next(true, false), (Leaving, None), "asked once");
+        assert_eq!(Leaving.next(false, false), (none, None));
+    }
+
+    /// One granted frame, shown fullscreen by the page that owns it.
+    struct Covering {
+        app: App,
+        tree: Tree,
+        /// What the browser sends the owner and the framed document.
+        owner: Box<dyn Fn() -> Vec<ToContent>>,
+        child: Box<dyn Fn() -> Vec<ToContent>>,
+        route: Route,
+    }
+
+    impl Covering {
+        fn new(tag: &str) -> Self {
+            let mut app = crate::gui::snapshots::headless_app(tag);
+            let (owner, to_owner) = ContentHandle::detached(1, 2, Some(sites::key_for_url(&Url::parse_absolute("https://parent.test/").unwrap())));
+            let (child, to_child) = ContentHandle::detached(CHILD | 3, 3, None);
+            let route = Route::of(&child);
+            let mut tab = crate::gui::tab::Tab::new(1);
+            tab.content = Some(owner);
+            app.tabs.push(tab);
+            app.active = app.tabs.len() - 1;
+            let mut tree = Tree::with_frame_for_test(child);
+            tree.nodes[0].spec.ancestors = vec!["https://parent.test".into()];
+            tree.partition = 1;
+            Covering { app, tree, owner: Box::new(to_owner), child: Box::new(to_child), route }
+        }
+
+        fn state(&mut self, sender: Route, fullscreen: bool) {
+            let state = PageState { fullscreen, ..PageState::default() };
+            let idx = self.app.active;
+            self.tree.event(&mut self.app, idx, sender, FromContent::State(state));
+        }
+
+        /// The document asks and the owner's next layout shows it.
+        fn show(&mut self) {
+            self.state(self.route, true);
+            assert_eq!(self.told_owner(), [true]);
+            self.tree.nodes[0].spec.fullscreen = true;
+            self.state(self.route, true);
+            assert_eq!(self.tree.nodes[0].fullscreen, Fullscreen::Shown);
+        }
+
+        /// The fullscreen requests the owner got since the last look.
+        fn told_owner(&self) -> Vec<bool> {
+            (self.owner)().iter().filter_map(|m| match m { ToContent::RemoteFullscreen { on, .. } => Some(*on), _ => None }).collect()
+        }
+
+        fn child_told_to_exit(&self) -> bool {
+            (self.child)().iter().any(|m| matches!(m, ToContent::ExitFullscreen))
+        }
+    }
+
+    #[test]
+    fn only_the_frame_the_browser_covers_the_window_for_leaves_the_pixel_budget() {
+        use rabbithole_engine::{gfx::Rect, RemoteAnchor};
+        let large = ViewSize::new(2048, 1536, 1.0);
+        let mut covering = Covering::new("fs-budget");
+        for _ in 0..2 {
+            let mut node = node_at(Route { tab: 1, epoch: 2 }, Rect::new(0.0, 0.0, 1024.0, 768.0), RemoteAnchor::Document);
+            // The owner calls all of its frames fullscreen.
+            node.spec.fullscreen = true;
+            covering.tree.nodes.push(node);
+        }
+        covering.tree.nodes[0].document.as_mut().unwrap().view = large;
+        assert!(!covering.tree.fits(1, ViewSize::new(2048, 1537, 1.0)), "a report is not the browser's state");
+        covering.tree.nodes[1].fullscreen = Fullscreen::Asked;
+        covering.tree.nodes[2].fullscreen = Fullscreen::Shown;
+        assert!(covering.tree.fits(1, ViewSize::new(2048, 1537, 1.0)));
+        assert!(!covering.tree.fits(2, ViewSize::new(2048, 1537, 1.0)), "one frame at a time");
+    }
+
+    #[test]
+    fn a_new_document_in_the_frame_does_not_inherit_fullscreen() {
+        let _renderers = crate::gui::content::StandInRenderers::new();
+        let mut covering = Covering::new("fs-navigate");
+        covering.show();
+        let request = Request::get(Url::parse_absolute("https://127.0.0.1:1/next").unwrap());
+        let idx = covering.app.active;
+        covering.tree.event(&mut covering.app, idx, covering.route, FromContent::Navigate { request, push_history: true });
+        // Before the new document has said anything.
+        assert_eq!(covering.told_owner(), [false]);
+        let next = covering.tree.nodes[0].route().expect("the new document");
+        assert_ne!(next, covering.route);
+        // What the old document still had on the way changes nothing.
+        covering.state(covering.route, true);
+        assert_eq!(covering.told_owner(), Vec::<bool>::new());
+        assert!(!covering.tree.nodes[0].document.as_ref().unwrap().state.fullscreen);
+    }
+
+    #[test]
+    fn removing_hiding_or_crashing_a_fullscreen_frame_gives_the_window_back() {
+        let mut covering = Covering::new("fs-crash");
+        covering.show();
+        let idx = covering.app.active;
+        covering.tree.event(&mut covering.app, idx, covering.route, FromContent::Crashed("test".into()));
+        assert_eq!(covering.told_owner(), [false]);
+        assert_eq!(covering.tree.covering(), None);
+
+        let mut covering = Covering::new("fs-remove");
+        covering.show();
+        let idx = covering.app.active;
+        covering.app.tabs[idx].current_url = Some(Url::parse_absolute("https://parent.test/").unwrap());
+        let owner = Route { tab: 1, epoch: 2 };
+        covering.tree.snapshot(&mut covering.app, idx, owner, Snapshot { revision: 1, frames: Vec::new(), sender: Default::default() });
+        assert!(covering.tree.nodes.is_empty());
+        assert_eq!(covering.told_owner(), [false]);
+
+        let mut covering = Covering::new("fs-hide");
+        covering.show();
+        covering.tree.nodes[0].spec.rect = Default::default();
+        covering.state(covering.route, true);
+        assert_eq!(covering.told_owner(), [false]);
+        assert!(covering.child_told_to_exit());
+    }
+
+    #[test]
+    fn an_owner_that_never_shows_the_frame_is_given_up_on() {
+        let mut covering = Covering::new("fs-timeout");
+        covering.state(covering.route, true);
+        assert_eq!(covering.told_owner(), [true]);
+        let end = covering.tree.nodes[0].fullscreen_deadline.expect("a bounded wait");
+        let idx = covering.app.active;
+        covering.tree.expire_fullscreen(&covering.app, idx, end - Duration::from_millis(1));
+        assert!(!covering.child_told_to_exit());
+        covering.tree.expire_fullscreen(&covering.app, idx, end);
+        assert_eq!(covering.told_owner(), [false]);
+        assert!(covering.child_told_to_exit());
+        assert_eq!(covering.tree.covering(), None);
+        // The document complies; it may ask again.
+        covering.state(covering.route, false);
+        covering.state(covering.route, true);
+        assert_eq!(covering.told_owner(), [true]);
+    }
+
+    #[test]
     fn child_loads_complete_once_per_document_with_one_deadline_across_redirects() {
         let start = Instant::now();
         let mut load = FrameLoad::new(start);
@@ -1182,9 +1487,9 @@ mod tests {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url)), placement_only: true, anchor, rect, clip: rect,
             interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false,
+            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false,
         };
-        Node { owner, spec, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
+        Node { owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
     }
 
     #[test]

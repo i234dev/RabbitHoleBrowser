@@ -10,11 +10,14 @@
   const { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, queueMicrotask } = globalThis;
   const g = globalThis;
   const N = g.__rhNative;
+  // StructuredSerializeForStorage for history and navigation state.
+  const { storageClone } = g.__rhClone;
   const defineWindowProperty = Object.defineProperty;
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const S = Symbol('navigation');
+  const copy = g.structuredClone;
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
   const make = (C, st) => { const o = Object.create(C.prototype); hidden(o, S, st); return o; };
@@ -32,7 +35,7 @@
     get id() { return this[S].id; }
     get index() { return entries.indexOf(this); }
     get sameDocument() { return true; }
-    getState() { return this[S].navState === undefined ? undefined : g.structuredClone(this[S].navState); }
+    getState() { return this[S].navState === undefined ? undefined : copy(this[S].navState); }
   }
   tag(NavigationHistoryEntry, 'NavigationHistoryEntry');
   N.installHandlers(NavigationHistoryEntry.prototype, ['dispose']);
@@ -47,18 +50,20 @@
   // restored when traversing back to it.
   const saveScroll = (e) => { e[S].scroll = [g.scrollX, g.scrollY]; };
   hidden(H, 'pushState', function pushState(state, unused, url) {
+    const data = storageClone(state);
     saveScroll(entries[index]);
-    nativePush(state, unused, url);
+    nativePush(data, unused, url);
     for (const e of entries.splice(index + 1)) e.dispatchEvent(new Event('dispose'));
     const from = entries[index];
-    entries.push(entry(location.href, state, undefined));
+    entries.push(entry(location.href, data, undefined));
     index = entries.length - 1;
     fireCurrentChange(from, 'push');
   });
   hidden(H, 'replaceState', function replaceState(state, unused, url) {
-    nativeReplace(state, unused, url);
+    const data = storageClone(state);
+    nativeReplace(data, unused, url);
     const from = entries[index];
-    entries[index] = entry(location.href, state, from.getState(), from[S].key);
+    entries[index] = entry(location.href, data, from.getState(), from[S].key);
     fireCurrentChange(from, 'replace');
   });
   function traverse(delta) {
@@ -73,9 +78,10 @@
       const from = entries[index];
       const oldURL = location.href;
       saveScroll(from);
-      index = target;
-      const to = entries[index];
+      const to = entries[target];
+      // Throws, with the entries unchanged, for a URL this document may not take.
       N.historyTraverse(target - entries.indexOf(from), to[S].histState, to.url);
+      index = target;
       if (to[S].scroll && hist.scrollRestoration !== 'manual') g.scrollTo(to[S].scroll[0], to[S].scroll[1]);
       fireCurrentChange(from, 'traverse');
       g.dispatchEvent(new g.PopStateEvent('popstate', { state: to[S].histState }));
@@ -115,7 +121,7 @@
     get id() { return this[S].entry ? this[S].entry.id : ''; }
     get index() { return this[S].entry ? this[S].entry.index : -1; }
     get sameDocument() { return this[S].sameDocument; }
-    getState() { return this[S].state === undefined ? undefined : g.structuredClone(this[S].state); }
+    getState() { return this[S].state === undefined ? undefined : copy(this[S].state); }
   }
   tag(NavigationDestination, 'NavigationDestination');
   class NavigationTransition {
@@ -185,7 +191,7 @@
     constructor() { super(); ILLEGAL(); }
     entries() { return entries.slice(); }
     get currentEntry() { return entries[index]; }
-    updateCurrentEntry(options = {}) { if (!('state' in options)) throw new TypeError("Failed to execute 'updateCurrentEntry' on 'Navigation': required member state is undefined."); const from = entries[index]; from[S].navState = g.structuredClone(options.state); this.dispatchEvent(new NavigationCurrentEntryChangeEvent('currententrychange', { from, navigationType: null })); }
+    updateCurrentEntry(options = {}) { if (!('state' in options)) throw new TypeError("Failed to execute 'updateCurrentEntry' on 'Navigation': required member state is undefined."); const from = entries[index]; from[S].navState = storageClone(options.state); this.dispatchEvent(new NavigationCurrentEntryChangeEvent('currententrychange', { from, navigationType: null })); }
     get transition() { return transition; }
     get activation() { return activation; }
     get canGoBack() { return index > 0; }
@@ -226,13 +232,20 @@
     return { committed, finished: committed.then((e) => { navigation.dispatchEvent(new Event('navigatesuccess')); return e; }) };
     void target; void info;
   }
+  // HTML "can have its URL rewritten" (the natives enforce it).
+  function canRewrite(url) {
+    const a = new URL(location.href), b = new URL(url);
+    if (a.protocol !== b.protocol || a.username !== b.username || a.password !== b.password || a.host !== b.host) return false;
+    if (a.protocol === 'http:' || a.protocol === 'https:') return true;
+    return a.pathname === b.pathname && (a.protocol === 'file:' || a.search === b.search);
+  }
   // Dispatch `navigate`; run intercept handlers (same-document) or perform
   // the default (cross-document) navigation.
   function runNavigate(url, type, state, info, commitSameDoc) {
     const controller = new AbortController();
     const same = sameDoc(url, location.href);
     const dest = make(NavigationDestination, { url, entry: null, sameDocument: same, state });
-    const ev = new NavigateEvent('navigate', { cancelable: true, navigationType: type, destination: dest, canIntercept: new URL(url).origin === location.origin, hashChange: same && url.includes('#') && url.split('#')[0] === location.href.split('#')[0] && url !== location.href, signal: controller.signal, info });
+    const ev = new NavigateEvent('navigate', { cancelable: true, navigationType: type, destination: dest, canIntercept: canRewrite(url), hashChange: same && url.includes('#') && url.split('#')[0] === location.href.split('#')[0] && url !== location.href, signal: controller.signal, info });
     let resolveCommit, rejectCommit, resolveFinish, rejectFinish;
     const committed = new Promise((a, b) => { resolveCommit = a; rejectCommit = b; });
     const finished = new Promise((a, b) => { resolveFinish = a; rejectFinish = b; });
@@ -250,7 +263,7 @@
       if (commitSameDoc) {
         // Same-document commit through history.
         if (type === 'replace') H.replaceState.call(hist, null, '', url); else if (type === 'push') H.pushState.call(hist, null, '', url);
-        if (state !== undefined) entries[index][S].navState = g.structuredClone(state);
+        if (state !== undefined) entries[index][S].navState = storageClone(state);
       }
       resolveCommit(entries[index]);
       Promise.all(ev[S].handlers.map((h) => { try { return h(); } catch (e) { return Promise.reject(e); } })).then(() => {

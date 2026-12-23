@@ -77,16 +77,8 @@ pub(crate) fn should_block(req: &Request) -> bool {
     if req.dest == Destination::Document {
         return false;
     }
-    // The engine's loaders set `referer` to the page URL on subresource
-    // requests (the referrer policy is applied later, inside `Fetcher::run`,
-    // so `no-referrer` pages are still covered); `initiator` is set by
-    // script-originated requests.
-    let Some(initiator) = req
-        .initiator
-        .as_ref()
-        .or(req.referer.as_ref())
-        .filter(|i| i.is_http())
-    else {
+    // The page the request is made for, also a sandboxed one.
+    let Some(initiator) = req.client().creator().filter(|i| i.is_http()) else {
         return false;
     };
     if !req.url.is_http() || same_origin(initiator, &req.url) {
@@ -96,8 +88,8 @@ pub(crate) fn should_block(req: &Request) -> bool {
 }
 
 /// The same for a WebSocket handshake to `url` (`ws:` or `wss:`).
-pub(crate) fn should_block_websocket(url: &Url, initiator: Option<&Url>) -> bool {
-    let Some(initiator) = initiator.filter(|i| i.is_http()) else {
+pub(crate) fn should_block_websocket(url: &Url, client: &crate::Initiator) -> bool {
+    let Some(initiator) = client.creator().filter(|i| i.is_http()) else {
         return false;
     };
     // Hosts only: the scheme differs between `https:` and `wss:`, so a
@@ -258,8 +250,18 @@ mod tests {
     fn sub(url: &str, from: &str, dest: Destination) -> Request {
         let mut r = Request::get(u(url));
         r.dest = dest;
-        r.initiator = Some(u(from));
+        r.set_client(crate::Initiator::of(&u(from)));
         r
+    }
+
+    #[test]
+    fn an_opaque_client_is_blocked_like_its_creator() {
+        rabbithole_adblock::ensure_ready();
+        let mut r = Request::get(u("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"));
+        r.dest = Destination::Script;
+        r.set_client(crate::Initiator::Opaque(Some(u("https://page.test/"))));
+        assert!(should_block(&r));
+        assert!(should_block_websocket(&u("wss://pagead2.googlesyndication.com/s"), r.client()) == should_block_websocket(&u("wss://pagead2.googlesyndication.com/s"), &crate::Initiator::of(&u("https://page.test/"))));
     }
 
     #[test]
@@ -267,7 +269,7 @@ mod tests {
         rabbithole_adblock::ensure_ready();
         // Navigations are never blocked.
         let mut nav = Request::get(u("https://doubleclick.net/"));
-        nav.initiator = Some(u("https://page.test/"));
+        nav.set_client(crate::Initiator::of(&u("https://page.test/")));
         assert!(!should_block(&nav));
         // No initiator, or a non-http initiator (about:, rabbithole:): exempt.
         let mut r = Request::get(u(
@@ -275,7 +277,7 @@ mod tests {
         ));
         r.dest = Destination::Script;
         assert!(!should_block(&r));
-        r.initiator = Some(u("about:home"));
+        r.set_client(crate::Initiator::of(&u("about:home")));
         assert!(!should_block(&r));
         // Same origin: exempt, even for a host on a list.
         assert!(!should_block(&sub(

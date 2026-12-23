@@ -30,13 +30,13 @@ impl NetworkBroker for Broker {
             url: url.clone(), status: 200, reason: None,
             headers: vec![("content-type".into(), "text/html".into())],
             content_length: None, kind: ResponseType::Basic, url_list: vec![url],
-            raw_head: None, abort: None,
+            opaque: false, raw_head: None, abort: None,
             body: Box::new(std::io::Cursor::new(b"<body>local".to_vec())),
         })
     }
 
     fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
-    fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+    fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
         panic!("unexpected socket")
     }
 }

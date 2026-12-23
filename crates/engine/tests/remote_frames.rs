@@ -28,11 +28,15 @@ impl NetworkBroker for Broker {
             return Err(FetchError::Other(format!("{REMOTE_FRAME_REDIRECT}{CHILD}/after")));
         }
         let url = if req.url.path == "/foreign-head" { url(CHILD) } else { req.url.clone() };
+        let mut headers = vec![("content-type".to_string(), "text/html".to_string())];
+        if req.url.path == "/header" {
+            headers.push(("content-security-policy".into(), req.url.query.clone().unwrap_or_default().replace('+', " ")));
+        }
         Ok(BrokeredResponse {
             url: url.clone(), status: 200, reason: None,
-            headers: vec![("content-type".into(), "text/html".into())],
+            headers,
             content_length: None, kind: ResponseType::Basic, url_list: vec![url],
-            raw_head: None, abort: None,
+            opaque: false, raw_head: None, abort: None,
             body: Box::new(std::io::Cursor::new(if req.url.path == "/script-frame" {
                 b"<script>top.postMessage('U4','*')</script>".to_vec()
             } else { b"<body>local".to_vec() })),
@@ -40,7 +44,7 @@ impl NetworkBroker for Broker {
     }
 
     fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
-    fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+    fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
         panic!("unexpected socket")
     }
 }
@@ -477,6 +481,17 @@ fn remote_frames_reject_untrusted_clone_handles_and_wrong_parent_origin() {
     ] {
         child.deliver_remote_message(&mut page, message(packet), OWNER.into());
     }
+    // A view over anything but a buffer would be read as a length.
+    check(&child, &mut page, "var errors=0;addEventListener('messageerror',()=>errors++);true");
+    for packet in [
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"Uint8Array\",\"id\":0,\"b\":1000000000,\"o\":0}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"Uint8Array\",\"id\":0,\"b\":{\"t\":\"a\",\"id\":1,\"v\":[],\"l\":0},\"o\":0}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"constructor\",\"id\":0,\"v\":[]}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ck\",\"id\":0,\"v\":{}}","ports":[]}"#,
+    ] {
+        child.deliver_remote_message(&mut page, message(packet), OWNER.into());
+    }
+    check(&child, &mut page, "count===0 && errors===4");
     let valid = message(r#"{"t":"msg","d":"42","ports":[]}"#);
     child.deliver_remote_message(&mut page, valid.clone(), "https://other.test".into());
     check(&child, &mut page, "count===0");
@@ -512,6 +527,54 @@ fn remote_frames_forbid_sandbox_forms_popups_and_ancestor_navigation() {
         assert!(outcome.navigation.is_none() && outcome.new_windows.is_empty());
         let tick = child.tick(&mut page);
         assert!(tick.navigation.is_none() && tick.new_windows.is_empty());
+    }
+}
+
+/// The sandbox of the frame's own response adds to that of its iframe: a
+/// popup has to be allowed by both, and to leave both.
+#[test]
+fn a_remote_frames_response_can_only_take_popups_away() {
+    const KEEPS: &str = "sandbox+allow-scripts+allow-same-origin+allow-popups";
+    const LEAVES: &str = "sandbox+allow-scripts+allow-same-origin+allow-popups+allow-popups-to-escape-sandbox";
+    for (allowed, header, asks) in [
+        (true, "default-src+*", true),
+        (true, LEAVES, true),
+        (true, KEEPS, false),
+        (true, "sandbox+allow-scripts+allow-same-origin", false),
+        (false, LEAVES, false),
+        (false, "default-src+*", false),
+    ] {
+        let (mut child, _) = isolated(CHILD);
+        child.set_remote_parent(vec![OWNER.into()], false, false);
+        if allowed { child.allow_remote_popups(); }
+        let mut page = child.load(&format!("{CHILD}/header?{header}"), VIEW).unwrap();
+        let (value, outcome) = child.eval_with_outcome(&mut page, "window.open('/popup','_blank')===null");
+        assert_eq!(value, "true", "{allowed} {header}");
+        assert_eq!(outcome.new_windows.len(), usize::from(asks), "{allowed} {header}");
+    }
+}
+
+#[test]
+fn a_remote_frame_asks_for_popups_only_if_they_leave_its_sandbox() {
+    for (sandbox, asks) in [
+        ("", true),
+        ("sandbox='allow-scripts allow-same-origin'", false),
+        ("sandbox='allow-scripts allow-same-origin allow-popups'", false),
+        ("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", true),
+    ] {
+        let (mut owner, _) = isolated(OWNER);
+        let mut page = owner.load_html(&format!("<iframe {sandbox} src='https://child.test'></iframe>"), url(OWNER), VIEW);
+        let frame = first(&owner, &mut page);
+        assert_eq!(frame.popups_disabled, !asks, "{sandbox}");
+        let (mut child, _) = isolated(CHILD);
+        child.set_remote_parent(frame.ancestors, false, false);
+        if !frame.popups_disabled { child.allow_remote_popups(); }
+        let mut page = child.load_html("<iframe src='https://other.test'></iframe>", url(CHILD), VIEW);
+        // What the frame's own frame may do follows from it.
+        assert_eq!(first(&child, &mut page).popups_disabled, !asks, "{sandbox}");
+        let (value, outcome) = child.eval_with_outcome(&mut page, "window.open('/popup','_blank')===null");
+        assert_eq!(value, "true");
+        assert_eq!(outcome.new_windows.len(), usize::from(asks), "{sandbox}");
     }
 }
 
@@ -1835,4 +1898,35 @@ fn the_nested_stand_in_raster_cache_is_bounded_and_the_mattes_stay_equal() {
     assert_eq!(fast.len(), 1);
     assert_eq!(fast, slow);
     assert_eq!(page.nested_stand_in_stats(), (0, 0));
+}
+
+/// A document under a parent in another process has the features the browser
+/// gave it and no others; the owner only reports what its elements say.
+#[test]
+fn remote_documents_use_only_the_features_the_browser_granted() {
+    use rabbithole_engine::{delegated_features, ALL_FEATURES};
+    let (mut owner, _) = isolated(OWNER);
+    let mut parent_page = owner.load_html(
+        "<iframe allow='camera; autoplay' allowfullscreen src='https://child.test'></iframe>", url(OWNER), VIEW);
+    parent_page.permissions_policy = Some("geolocation=()".into());
+    let frame = first(&owner, &mut parent_page);
+    let container = &frame.containers[..];
+    assert_eq!(container.len(), 1);
+    assert_eq!(container[0].allow.as_deref(), Some("camera; autoplay"));
+    assert!(container[0].allowfullscreen);
+    assert_eq!(container[0].declared_origin, CHILD);
+    assert_eq!(container[0].header.as_deref(), Some("geolocation=()"));
+
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(frame.ancestors.clone(), false, false);
+    let mut page = child.load_html("<iframe></iframe>", url(CHILD), VIEW);
+    let may = "['camera','autoplay','fullscreen','microphone','clipboard-read','sync-xhr']\
+        .filter(f => document.permissionsPolicy.allowsFeature(f)).join()";
+    check(&child, &mut page, &format!("{may}===''"));
+    child.set_remote_grant(delegated_features(ALL_FEATURES, None, container, &frame.ancestors, CHILD));
+    check(&child, &mut page, &format!("{may}==='camera,autoplay,fullscreen,sync-xhr'"));
+    // A local frame of that document is bounded by the same grant.
+    check(&child, &mut page, "!frames[0].document.permissionsPolicy.allowsFeature('microphone')");
+    page.permissions_policy = Some("camera=()".into());
+    check(&child, &mut page, &format!("{may}==='autoplay,fullscreen,sync-xhr'"));
 }

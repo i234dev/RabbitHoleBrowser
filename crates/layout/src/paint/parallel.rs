@@ -90,6 +90,8 @@ pub static INJECT_PANIC_X: std::sync::atomic::AtomicI32 = std::sync::atomic::Ato
 pub static INJECT_PANIC_ALWAYS: AtomicBool = AtomicBool::new(false);
 
 fn raster_pixels(items: &[DisplayItem], index: Option<&ItemIndex>, rect: TileRect, view: &TileView, fast: Option<&super::FastImageSet>, fonts: &dyn TextRaster) -> Vec<u32> {
+    #[cfg(test)]
+    tests::hold_caller_until_a_pool_panic(rect);
     if rect.x == INJECT_PANIC_X.load(Ordering::Relaxed) && (INJECT_PANIC_ALWAYS.load(Ordering::Relaxed) || std::thread::current().name().is_some_and(|n| n.starts_with("rh-raster"))) {
         panic!("injected tile panic");
     }
@@ -368,6 +370,25 @@ mod tests {
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Set: a thread outside the pool waits at the first tile with the injected
+    /// panic until a pool thread has taken another one of them. Without it, a
+    /// busy machine can let the calling thread raster every tile by itself.
+    static HOLD_CALLER: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn hold_caller_until_a_pool_panic(rect: TileRect) {
+        if rect.x != INJECT_PANIC_X.load(Ordering::Relaxed) {
+            return;
+        }
+        if std::thread::current().name().is_some_and(|n| n.starts_with("rh-raster")) {
+            HOLD_CALLER.store(false, Ordering::Release);
+            return;
+        }
+        let start = std::time::Instant::now();
+        while HOLD_CALLER.load(Ordering::Acquire) && start.elapsed() < std::time::Duration::from_secs(60) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     fn items() -> Vec<DisplayItem> {
         let mut v = vec![DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 600.0, 300.0), color: Color::rgb(240, 240, 255), radius: 0.0 }];
         for i in 0..12 {
@@ -440,19 +461,14 @@ mod tests {
 
         // A panic on pool threads: retried on this thread, same pixels, pool alive.
         INJECT_PANIC_X.store(64, Ordering::Relaxed);
-        let mut retried = 0;
-        for _ in 0..200 {
-            let (done, report) = raster_tiles(&pool, &src, &fonts, &jobs);
-            assert_eq!(report.failed, 0);
-            for (d, r) in done.iter().zip(&reference) {
-                assert_eq!(**d.pixels.as_ref().unwrap(), *r);
-            }
-            retried += report.retried;
-            if retried > 0 {
-                break;
-            }
+        HOLD_CALLER.store(true, Ordering::Release);
+        let (done, report) = raster_tiles(&pool, &src, &fonts, &jobs);
+        assert!(!HOLD_CALLER.swap(false, Ordering::AcqRel), "no pool thread took a tile");
+        assert_eq!(report.failed, 0);
+        assert!(report.retried > 0);
+        for (d, r) in done.iter().zip(&reference) {
+            assert_eq!(**d.pixels.as_ref().unwrap(), *r);
         }
-        assert!(retried > 0, "no pool thread ever took a tile in 200 tries");
         assert!(pool.stats().panics > 0);
 
         // A panic everywhere: those tiles fail, the others are fine.

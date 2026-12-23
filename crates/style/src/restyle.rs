@@ -2323,7 +2323,9 @@ impl StyleEngine {
                 // (Layout looks these up only once any element has one.)
                 tree.any_first_letter |= tree.first_letter[node].is_some();
                 tree.any_first_line |= tree.first_line[node].is_some();
-                tree.any_position_area |= style.needs_anchor_layout();
+                tree.any_position_area |= style.needs_anchor_layout()
+                    || tree.before[node].as_ref().is_some_and(|s| s.needs_anchor_layout())
+                    || tree.after[node].as_ref().is_some_and(|s| s.needs_anchor_layout());
                 tree.any_reading_flow |= style.reading_flow.applies(style.display);
                 tree.any_cis_auto |= style.contain_intrinsic_width_auto || style.contain_intrinsic_height_auto;
                 tree.any_motion_path |= style.has_motion_path() || tree.before[node].as_ref().is_some_and(|s| s.has_motion_path())
@@ -2644,7 +2646,31 @@ impl StyleEngine {
                 out.color_components = o.color_components.clone();
             }
         }
+        // `background-color: currentcolor` is the highlight's own color,
+        // whatever that turned out to be on this element.
+        if raw.1.iter().any(|d| d == "background-color:currentcolor") {
+            out.background_color = out.color;
+        }
         Some(Rc::new(out))
+    }
+
+    /// Whether the `view-transition-name` of element `node` belongs to the
+    /// document tree, so that a document view transition sees it: names are
+    /// tree-scoped (CSS View Transitions 2 §tree-scoped names). An element
+    /// of a shadow tree has one only through a `::part()` rule of the
+    /// document.
+    pub fn document_view_transition_name(&self, doc: &Document, state: &MatchState, node: NodeId) -> bool {
+        let Some(root) = doc.containing_shadow_root(node) else { return true };
+        let Some(host) = doc.shadow_host(root).filter(|&h| doc.containing_shadow_root(h).is_none()) else { return false };
+        if doc.element(node).is_none_or(|e| e.attr("part").is_none()) {
+            return false;
+        }
+        let matcher = SelectorMatcher::new(doc, state);
+        let index = self.index.for_scope(None);
+        index.part.iter().any(|&i| {
+            let r = &index.rules[i];
+            r.decls.iter().any(|d| d.name.eq_ignore_ascii_case("view-transition-name")) && rabbithole_css::selector::matches_part(&matcher, &r.selector, doc, node, host, false)
+        })
     }
 
     /// The styles of the view transition pseudo-element tree of `root` (the
@@ -2685,7 +2711,7 @@ impl StyleEngine {
         };
         let decl = |n: &str, v: String| rabbithole_css::Declaration { name: n.to_string(), value: vec![rabbithole_css::Token::Ident(v)], important: false };
         let top = part(&origin, VtKind::Root, "", &[], false, &[]);
-        let mut out = Vec::with_capacity(groups.len());
+        let mut out: Vec<crate::VtGroupStyles> = Vec::with_capacity(groups.len());
         for g in groups {
             let mut anim = vec![decl("animation-name", format!("-ua-view-transition-group-anim-{}", g.name))];
             if let Some(((w, h), m)) = g.geometry {
@@ -2696,7 +2722,18 @@ impl StyleEngine {
                 anim.push(Declaration { name: "height".into(), value: tokens(format!("{h}px")), important: false });
                 anim.push(Declaration { name: "transform".into(), value: tokens(format!("matrix({}, {}, {}, {}, {}, {})", about[0], about[1], about[2], about[3], about[4], about[5])), important: false });
             }
-            let group = part(&top, VtKind::Group, &g.name, &g.group_classes, false, &anim);
+            // (A nested group inherits from the box holding it.)
+            let above = g.parent.and_then(|p| out.get(p)).and_then(|p| p.children.clone()).unwrap_or_else(|| top.clone());
+            let group = part(&above, VtKind::Group, &g.name, &g.group_classes, false, &anim);
+            let children = g.children_box.as_ref().map(|(w, radius)| {
+                use rabbithole_css::{Declaration, Tokenizer};
+                let ua = |name: &str, css: String| Declaration { name: name.into(), value: Tokenizer::tokenize(&css), important: false };
+                let mut extra = vec![ua("box-sizing", "border-box".into()), ua("border-style", "solid".into()), ua("border-color", "transparent".into()), ua("border-width", format!("{}px {}px {}px {}px", w[0], w[1], w[2], w[3]))];
+                if !radius.is_empty() {
+                    extra.push(ua("border-radius", radius.clone()));
+                }
+                part(&group, VtKind::Children, &g.name, &g.group_classes, false, &extra)
+            });
             let mut pair = part(&group, VtKind::ImagePair, &g.name, &g.group_classes, false, &[]);
             // (Inheriting its timing from the group copied the group's animation names.)
             if pair.animations.iter().any(|a| a.name != "none") {
@@ -2707,7 +2744,7 @@ impl StyleEngine {
             let only = g.old.is_some() != g.new.is_some();
             let old = g.old.as_ref().map(|c| part(&pair, VtKind::Old, &g.name, c, only, &[decl("animation-name", "-ua-view-transition-fade-out".into())]));
             let new = g.new.as_ref().map(|c| part(&pair, VtKind::New, &g.name, c, only, &[decl("animation-name", "-ua-view-transition-fade-in".into())]));
-            out.push(crate::VtGroupStyles { group, pair, old, new });
+            out.push(crate::VtGroupStyles { group, pair, old, new, children });
         }
         Some(crate::VtStyles { root: top, groups: out })
     }
@@ -2719,12 +2756,13 @@ impl StyleEngine {
     pub fn view_transition_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, root: NodeId, atom: u16) -> Option<Rc<ComputedStyle>> {
         use rabbithole_css::selector::{vt_pseudo, VtKind};
         let d = vt_pseudo(atom);
-        let spec = crate::VtGroupSpec { name: d.name.clone().unwrap_or_else(|| "*".into()), group_classes: d.classes.clone(), old: Some(d.classes.clone()), new: Some(d.classes.clone()), geometry: None };
+        let spec = crate::VtGroupSpec { name: d.name.clone().unwrap_or_else(|| "*".into()), group_classes: d.classes.clone(), old: Some(d.classes.clone()), new: Some(d.classes.clone()), geometry: None, parent: None, children_box: (d.kind == VtKind::Children).then(|| ([0.0; 4], String::new())) };
         let styles = self.view_transition_styles(doc, opts, tree, root, std::slice::from_ref(&spec))?;
         let g = styles.groups.into_iter().next()?;
         Some(match d.kind {
             VtKind::Root => styles.root,
             VtKind::Group => g.group,
+            VtKind::Children => g.children?,
             VtKind::ImagePair => g.pair,
             VtKind::Old => g.old?,
             VtKind::New => g.new?,

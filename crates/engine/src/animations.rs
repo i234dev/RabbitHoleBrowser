@@ -1032,7 +1032,9 @@ enum Val {
     /// `line-height`: `normal` (None), a length (px) or a number (the
     /// multiplier); lengths and numbers do not interpolate together.
     LineHeight(Option<f32>, Option<f32>),
-    VerticalAlign(rabbithole_style::VerticalAlign),
+    /// `vertical-align`: the value, whose length is the pixel part of the
+    /// shift, and the percentage of the line height added to it.
+    VerticalAlign(rabbithole_style::VerticalAlign, f32),
     BaselineShift(rabbithole_style::props::keyword_props::BaselineShift),
     Corner(rabbithole_style::CornerShape),
     /// A corner radius (horizontal, vertical).
@@ -1400,7 +1402,10 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ZIndex => Val::Int(s.z_index),
         Order => Val::Int(Some(s.order)),
         LineHeight => Val::LineHeight(s.line_height, s.line_height_number),
-        VerticalAlign => Val::VerticalAlign(s.vertical_align),
+        VerticalAlign => match rabbithole_style::props::keyword_props::relative_shift(s) {
+            Some((px, percent)) if matches!(s.vertical_align, rabbithole_style::VerticalAlign::Length(_)) => Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(px), percent),
+            _ => Val::VerticalAlign(s.vertical_align, 0.0),
+        },
         BaselineShift => Val::BaselineShift(rabbithole_style::props::keyword_props::baseline_shift(s).unwrap_or(rabbithole_style::props::keyword_props::BaselineShift::Length(0.0))),
         Perspective => Val::OptPx(s.perspective()),
         BorderTopWidth => Val::F(s.border_width.top),
@@ -1540,14 +1545,16 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.column_width = w.map(|w| w.max(0.0));
             s.multicol = s.column_count.is_some() || s.column_width.is_some() || s.column_height.is_some();
         }
+        // (Rule widths are line widths: snapped like border widths.)
         (ColumnRuleWidth, Val::F(w)) => {
+            let w = snap_line_width(*w);
             if s.column_rule_list & 1 != 0 {
-                rabbithole_style::props::gaps::set_width_list(s, true, vec![rabbithole_style::GapEntry::One(w.max(0.0))]);
+                rabbithole_style::props::gaps::set_width_list(s, true, vec![rabbithole_style::GapEntry::One(w)]);
             }
-            s.column_rule_width = w.max(0.0)
+            s.column_rule_width = w
         }
         (ColumnRuleWidth, Val::GapW(l)) => rabbithole_style::props::gaps::set_width_list(s, true, l.clone()),
-        (RowRuleWidth, Val::F(w)) => rabbithole_style::props::gaps::set_width_list(s, false, vec![rabbithole_style::GapEntry::One(w.max(0.0))]),
+        (RowRuleWidth, Val::F(w)) => rabbithole_style::props::gaps::set_width_list(s, false, vec![rabbithole_style::GapEntry::One(snap_line_width(*w))]),
         (RowRuleWidth, Val::GapW(l)) => rabbithole_style::props::gaps::set_width_list(s, false, l.clone()),
         (ColumnRuleColor | RowRuleColor, Val::GapC(l)) => {
             let list = rabbithole_style::props::gaps::map_list(l, |c| Some(*c));
@@ -1765,7 +1772,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 None => px.map(|v| v.max(0.0)),
             };
         }
-        (VerticalAlign, Val::VerticalAlign(v)) => s.vertical_align = *v,
+        (VerticalAlign, Val::VerticalAlign(v, percent)) => rabbithole_style::props::keyword_props::set_animated_vertical_align(s, *v, *percent),
         (BaselineShift, Val::BaselineShift(v)) => rabbithole_style::props::keyword_props::set_baseline_shift(s, *v),
         (Perspective, Val::OptPx(d)) => {
             let d = d.map(|d| d.max(0.0));
@@ -3060,7 +3067,12 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             _ => discrete(),
         },
         (Val::Inset(rabbithole_style::GapInset::Len(x)), Val::Inset(rabbithole_style::GapInset::Len(y))) => {
-            lerp_lp(x, y, t).map(|l| Val::Inset(rabbithole_style::GapInset::Len(l))).unwrap_or_else(discrete)
+            // A zero length against a percentage stays a percentage, also
+            // where the progress leaves it at zero.
+            let zero = Length::Px(0.0);
+            let percent = |l: &Length| if *l == zero { Length::Percent(0.0) } else { *l };
+            let (x, y) = if matches!(x, Length::Percent(_)) || matches!(y, Length::Percent(_)) { (percent(x), percent(y)) } else { (*x, *y) };
+            lerp_lp(&x, &y, t).map(|l| Val::Inset(rabbithole_style::GapInset::Len(l))).unwrap_or_else(discrete)
         }
         (Val::Ray(x, bx), Val::Ray(y, by)) => combine_ray(x, y, Some(t)).filter(|_| bx == by).map(|r| Val::Ray(r, *bx)).unwrap_or_else(discrete),
         (Val::Tracks(x), Val::Tracks(y)) => GridOperation::Interpolate(t).tracks(x, y).map(Val::Tracks).unwrap_or_else(discrete),
@@ -3085,8 +3097,8 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Int(Some(x)), Val::Int(Some(y))) => Val::Int(Some(lerp_integer(*x, *y, t))),
         (Val::LineHeight(Some(x), None), Val::LineHeight(Some(y), None)) => Val::LineHeight(Some(lerp(*x, *y, t).max(0.0)), None),
         (Val::LineHeight(_, Some(x)), Val::LineHeight(_, Some(y))) => Val::LineHeight(None, Some(lerp(*x, *y, t).max(0.0))),
-        (Val::VerticalAlign(x), Val::VerticalAlign(y)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
-            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(vertical_align_px(x).unwrap_or(0.0), vertical_align_px(y).unwrap_or(0.0), t)))
+        (Val::VerticalAlign(x, p), Val::VerticalAlign(y, q)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
+            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(vertical_align_px(x).unwrap_or(0.0), vertical_align_px(y).unwrap_or(0.0), t)), lerp(*p, *q, t))
         }
         (Val::BaselineShift(x), Val::BaselineShift(y)) => match baseline_shift_lerp(*x, *y, t) {
             Some(v) => Val::BaselineShift(v),
@@ -3487,6 +3499,40 @@ struct Animation {
     /// The `@keyframes` blocks its frames were resolved from: a changed rule
     /// resolves them again.
     raw: Option<Rc<[(Vec<f32>, Vec<rabbithole_css::Declaration>)]>>,
+    /// What else the frames were computed from, for keyframes whose values
+    /// depend on the element's or its parent's style or on a registration.
+    context: Option<Box<FrameContext>>,
+}
+
+/// The inputs of context-dependent keyframe values.
+#[derive(Debug, Clone)]
+struct FrameContext {
+    base: ComputedStyle,
+    parent: Rc<ComputedStyle>,
+    registrations: Option<rabbithole_style::registered::Registry>,
+}
+
+impl FrameContext {
+    fn matches(&self, page: &Page, base: &ComputedStyle, parent: Option<&Rc<ComputedStyle>>) -> bool {
+        let registrations = page.incr.style_engine().map(|s| s.registrations());
+        parent.map_or(true, |p| Rc::ptr_eq(p, &self.parent) || **p == *self.parent)
+            && self.base == *base
+            && match (&self.registrations, registrations) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    }
+}
+
+/// Whether a keyframe declaration computes differently with the style around
+/// it: custom properties, `currentcolor`, CSS-wide keywords and `var()`.
+fn context_dependent(d: &rabbithole_css::Declaration) -> bool {
+    use rabbithole_css::Token;
+    d.name.starts_with("--") || d.value.iter().any(|t| match t {
+        Token::Ident(i) => ["currentcolor", "inherit", "unset", "revert", "revert-layer"].iter().any(|k| i.eq_ignore_ascii_case(k)),
+        Token::Function(f) => f.eq_ignore_ascii_case("var"),
+        _ => false,
+    })
 }
 
 /// Where an animation's current time lies relative to its active interval.
@@ -3696,10 +3742,12 @@ struct ScriptFrames {
     base: usize,
     /// The parent's style they inherit from (pointer identity).
     parent: usize,
+    /// The property registrations (pointer identity).
+    registry: usize,
     frames: Vec<ScriptKeyframe>,
     /// The styles themselves: while held, a change of either is a new
     /// allocation, so the pointer identities above cannot be reused.
-    _held: (Rc<ComputedStyle>, Option<Rc<ComputedStyle>>),
+    _held: (Rc<ComputedStyle>, Option<Rc<ComputedStyle>>, Option<rabbithole_style::registered::Registry>),
 }
 
 #[derive(Debug)]
@@ -3718,10 +3766,17 @@ impl AnimationState {
         for style in self.base.values() {
             crate::images::style_image_urls(style, visit);
         }
-        let transitions = self.transitions.iter().flat_map(|t| [&t.from, &t.to]);
-        let css = self.animations.iter().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(_, v)| v));
-        let script = self.script_frames.values().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(_, v)| v));
-        for value in transitions.chain(css).chain(script) {
+        let transitions = self.transitions.iter().flat_map(|t| [(&t.prop, &t.from), (&t.prop, &t.to)]);
+        let css = self.animations.iter().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(p, v)| (p, v)));
+        let script = self.script_frames.values().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(p, v)| (p, v)));
+        for (prop, value) in transitions.chain(css).chain(script) {
+            // (Mask images are asked for, and kept, under names of their own.)
+            if matches!(prop, Prop::MaskImage) {
+                if let Val::Imgs(list) = value {
+                    list.iter().for_each(|i| i.for_each_url(&mut |u| visit(&crate::images::mask_key(u))));
+                }
+                continue;
+            }
             match value {
                 Val::Img(i) => i.for_each_url(visit),
                 Val::Imgs(list) => list.iter().for_each(|i| i.for_each_url(visit)),
@@ -3805,6 +3860,13 @@ impl AnimationState {
 
     /// Most elements promoted to layers at once (each costs a layer).
     pub const MAX_PROMOTED: usize = 6;
+
+    /// Whether a CSS animation or transition runs on an element that is no
+    /// longer in the document: it is to be cancelled.
+    pub(crate) fn has_removed_targets(&self, doc: &rabbithole_dom::Document) -> bool {
+        self.animations.iter().map(|a| a.node).chain(self.transitions.iter().map(|t| t.node))
+            .any(|n| !doc.is_connected(key_node(n)))
+    }
 
     pub(crate) fn has_effects(&self, node: NodeId) -> bool {
         self.transitions.iter().any(|t| t.node == node) || self.animations.iter().any(|a| a.node == node) || self.script_nodes.contains(&node)
@@ -3978,6 +4040,16 @@ impl Engine {
                 touched.push(node);
             }
         }
+        // Removing an element cancels its animations and transitions
+        // (CSS Animations 2 §4.2, CSS Transitions 2 §5).
+        if page.anim.has_removed_targets(&page.doc) {
+            let removed: Vec<NodeId> = page.anim.animations.iter().map(|a| a.node).chain(page.anim.transitions.iter().map(|t| t.node))
+                .filter(|&n| !page.doc.is_connected(key_node(n)))
+                .collect();
+            for node in removed {
+                self.cancel_effects(page, node, true);
+            }
+        }
         for (node, old, new) in changes {
             match &new {
                 Some(s) if !s.transitions.is_empty() => {
@@ -4023,6 +4095,21 @@ impl Engine {
             } else {
                 page.anim.base.remove(&node);
                 page.anim.sampled.remove(&node);
+            }
+        }
+        // Keyframes that inherit, or name a registered property, follow a
+        // parent or a registration that changed without the element's style.
+        let mut dependent: Vec<NodeId> = page.anim.animations.iter().filter(|a| a.context.is_some()).map(|a| a.node).collect();
+        dependent.sort_unstable();
+        dependent.dedup();
+        for node in dependent {
+            let Some(base) = page.anim.base.get(&node).cloned() else { continue };
+            let parent = parent_key(page, node).and_then(|p| style_of(page, p));
+            let outdated = page.anim.animations.iter()
+                .any(|a| a.node == node && a.context.as_deref().is_some_and(|c| !c.matches(page, &base, parent)));
+            if outdated {
+                self.sync_animations(page, node, None, &base, now);
+                touched.push(node);
             }
         }
         page.anim.registrations = page.incr.style_engine().map(|style| style.registrations().clone());
@@ -4241,6 +4328,13 @@ impl Engine {
                 (None, None) => true,
                 _ => false,
             };
+            // Frames computed from a style that has since changed are
+            // computed again; the animation keeps its time.
+            let outdated = existing.and_then(|i| page.anim.animations[i].context.as_deref()).is_some_and(|c| {
+                let parent = parent_key(page, node).and_then(|p| style_of(page, p));
+                !c.matches(page, after, parent)
+            });
+            let mut refresh = false;
             if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope && (a.cq.is_none() || a.cq == cq_now) && same_rule(a)) {
                 a.set_paused(spec.paused, now);
                 a.index = index;
@@ -4281,7 +4375,10 @@ impl Engine {
                 } else if let Some(t) = a.tl.as_mut() {
                     t.paused = spec.paused;
                 }
-                continue;
+                if !outdated {
+                    continue;
+                }
+                refresh = true;
             }
             if existing.is_none() && old_names.contains(&(spec.name.as_str(), name_scope)) && page.anim.base.contains_key(&node) {
                 continue;
@@ -4292,6 +4389,7 @@ impl Engine {
             let root_fs = page.styles.root_font_size;
             let mut frames: Vec<Keyframe> = Vec::new();
             let mut animates_transform = false;
+            let dependent = raw.iter().any(|(_, decls)| decls.iter().any(context_dependent));
             let uses_cq = raw.iter().any(|(_, decls)| {
                 decls.iter().any(|d| d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))))
             });
@@ -4318,7 +4416,7 @@ impl Engine {
                 }
                 animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
                 let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, after.interpolate_size_keywords))).collect();
-                custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut values);
+                custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut values);
                 for &o in offsets {
                     let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
                         .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
@@ -4327,6 +4425,16 @@ impl Engine {
                 }
             }
             frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+            let context = dependent.then(|| Box::new(FrameContext {
+                base: after.clone(),
+                parent: parent.clone(),
+                registrations: page.incr.style_engine().map(|s| s.registrations().clone()),
+            }));
+            if let Some(i) = existing.filter(|_| refresh) {
+                let a = &mut page.anim.animations[i];
+                (a.frames, a.animates_transform, a.cq, a.context) = (frames, animates_transform, cq, context);
+                continue;
+            }
             // A move into a shadow tree can change the matching keyframes
             // while the same animation name keeps its identity and time.
             let (id, clock, phase, iteration, finished) = if let Some(i) = existing {
@@ -4365,6 +4473,7 @@ impl Engine {
                 exposed: std::cell::Cell::new(existing.is_some_and(|i| page.anim.animations[i].exposed.get())),
                 cq,
                 raw: current_raw,
+                context,
             };
             let mut animation = animation;
             if animation.tl.is_some() {
@@ -4592,6 +4701,7 @@ impl Engine {
         let base_key = Rc::as_ptr(base) as usize;
         let parent_rc = parent_key(page, node).and_then(|p| style_of(page, p).cloned());
         let parent_key = parent_rc.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+        let registry_key = page.incr.style_engine().map_or(0, |s| Rc::as_ptr(s.registrations()).cast::<u8>() as usize);
         // The per-element index (linear scan when the registry changed
         // since it was built).
         let indexed: Vec<usize> = if page.anim.script_index_gen == reg.generation {
@@ -4607,10 +4717,10 @@ impl Engine {
                 break;
             }
             let Some(progress) = e.progress else { continue };
-            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key);
+            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key && f.registry == registry_key);
             if !fresh {
                 let frames = self.resolve_script_frames(page, node, base, &e.frames);
-                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, frames, _held: (base.clone(), parent_rc.clone()) });
+                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, registry: registry_key, frames, _held: (base.clone(), parent_rc.clone(), page.incr.style_engine().map(|s| s.registrations().clone())) });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
             // (`composite`, then ` accumulate` for an accumulating
@@ -4677,7 +4787,7 @@ impl Engine {
                     props_declared(&d.name, &mut declared);
                 }
                 let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, base.interpolate_size_keywords))).collect();
-                custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut values);
+                custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut values);
                 // Keyframes composite before any clamping: an opacity
                 // outside 0..1 keeps its value (the style clamps it).
                 for (name, text) in &f.decls {
@@ -4845,7 +4955,7 @@ impl Engine {
             }
             let mut values: Vec<(String, String)> = block.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&styled, p.name()))).collect();
             let mut custom_values = Vec::new();
-            custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut custom_values);
+            custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut custom_values);
             for (prop, v) in custom_values {
                 if let Val::Custom(value) = v {
                     values.push((prop.name().to_owned(), custom::serialize(&value)));
@@ -4948,9 +5058,9 @@ impl Engine {
             .anim
             .transitions
             .iter()
-            .filter(|t| !t.hidden && !is_pseudo(t.node) && !(t.finished && t.phase == Phase::After) && rendered(page, t.node))
+            .filter(|t| !t.hidden && !(t.finished && t.phase == Phase::After) && rendered(page, t.node))
             .map(|t| t.id)
-            .chain(page.anim.animations.iter().filter(|a| !is_pseudo(a.node) && !(a.finished && a.phase == Phase::After && !matches!(a.fill.as_str(), "forwards" | "both")) && rendered(page, a.node)).map(|a| a.id))
+            .chain(page.anim.animations.iter().filter(|a| !(a.finished && a.phase == Phase::After && !matches!(a.fill.as_str(), "forwards" | "both")) && rendered(page, a.node)).map(|a| a.id))
             .collect();
         ids.into_iter().filter_map(|id| self.css_info_of(page, id)).collect()
     }
@@ -5327,7 +5437,14 @@ impl Engine {
 
     /// Deliver queued transition/animation events.
     pub(crate) fn dispatch_animation_events(&self, page: &mut Page) -> ScriptOutcome {
-        let events = std::mem::take(&mut page.anim.events);
+        let mut events = std::mem::take(&mut page.anim.events);
+        // Events of one frame go out in composite order, which places an
+        // element's pseudo-elements between it and its children
+        // (css-animations-2 §4.1, css-transitions-2 §5.1). Stable: the
+        // events of one target keep their order.
+        if events.iter().any(|e| is_pseudo(e.node)) {
+            events.sort_by_cached_key(|e| (!e.transition, event_order(&page.doc, e.node)));
+        }
         // CSS events run before the script host pumps its animation frame.
         // Listeners must see the time of this sample, even after a long task.
         if !events.is_empty() {
@@ -5341,7 +5458,7 @@ impl Engine {
             if !page.doc.is_connected(key_node(e.node)) && !e.ty.ends_with("cancel") {
                 continue;
             }
-            let pseudo = key_pseudo(e.node).map(pseudo_event_name).unwrap_or_default();
+            let pseudo = key_pseudo(e.node).map_or("", rabbithole_script::pseudo_name).to_string();
             let init = EventInit {
                 bubbles: true,
                 cancelable: matches!(e.ty, "transitionrun" | "transitionstart" | "transitionend" | "transitioncancel") && false,
@@ -5354,19 +5471,32 @@ impl Engine {
     }
 }
 
-/// The `pseudoElement` an animation or transition event reports.
-fn pseudo_event_name(p: rabbithole_css::PseudoElement) -> String {
+/// Where a target key sorts among the events of a frame: its element's
+/// place in the tree, then the element itself, `::marker`, `::before`,
+/// other pseudo-elements and `::after`, all before the element's children.
+fn event_order(doc: &rabbithole_dom::Document, key: NodeId) -> Vec<(u8, usize)> {
     use rabbithole_css::PseudoElement::*;
-    match p {
-        Before => "::before",
-        After => "::after",
-        Marker => "::marker",
-        FirstLetter => "::first-letter",
-        FirstLine => "::first-line",
-        Backdrop => "::backdrop",
-        _ => "",
+    let mut node = key_node(key);
+    let mut path = Vec::new();
+    while let Some(parent) = doc.parent(node) {
+        let mut index = 0;
+        let mut at = node;
+        while let Some(previous) = doc.prev_sibling(at) {
+            index += 1;
+            at = previous;
+        }
+        path.push((1, index));
+        node = parent;
     }
-    .to_string()
+    path.reverse();
+    path.push((0, match key_pseudo(key) {
+        None => 0,
+        Some(Marker) => 1,
+        Some(Before) => 2,
+        Some(After) => 4,
+        Some(_) => 3,
+    }));
+    path
 }
 
 fn length_css(l: Length) -> String {
@@ -5628,8 +5758,8 @@ fn add_values(under: &Val, v: &Val) -> Val {
         (Val::Int(Some(a)), Val::Int(Some(b))) => Val::Int(Some(a.saturating_add(*b))),
         (Val::LineHeight(Some(a), None), Val::LineHeight(Some(b), None)) => Val::LineHeight(Some(a + b), None),
         (Val::LineHeight(_, Some(a)), Val::LineHeight(_, Some(b))) => Val::LineHeight(None, Some(a + b)),
-        (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(a)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(b))) => {
-            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(a + b))
+        (Val::VerticalAlign(a, p), Val::VerticalAlign(b, q)) if vertical_align_px(a).is_some() && vertical_align_px(b).is_some() => {
+            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(vertical_align_px(a).unwrap_or(0.0) + vertical_align_px(b).unwrap_or(0.0)), p + q)
         }
         (Val::BaselineShift(a), Val::BaselineShift(b)) => match baseline_shift_lerp(*a, *b, f32::NAN) {
             Some(r) => Val::BaselineShift(r),
@@ -5940,7 +6070,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Ray(x, bx), Val::Ray(y, by)) => bx == by && combine_ray(x, y, Some(0.5)).is_some(),
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
-        (Val::VerticalAlign(x), Val::VerticalAlign(y)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
+        (Val::VerticalAlign(x, _), Val::VerticalAlign(y, _)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
         (Val::BaselineShift(x), Val::BaselineShift(y)) => baseline_shift_lerp(*x, *y, 0.5).is_some(),
         (Val::Corner(_), Val::Corner(_)) => true,
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),

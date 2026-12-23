@@ -85,6 +85,7 @@ impl Grant {
         };
         Ok(Response {
             url: url.clone(),
+            opaque: false,
             status: 200,
             content_type: content_type.into(),
             charset,

@@ -1,0 +1,423 @@
+//! What the browser itself knows about each tab's document: what it asked the
+//! tab to load, what committed there, and whether the user touched it lately.
+//! A renderer's word on who it is or where it is gets held against this.
+
+use super::*;
+use crate::gui::content::KeyInput;
+use crate::profile::EntrySource;
+use rabbithole_engine::net::{CacheMode, Destination, Initiator};
+
+/// How long input counts as a user activation.
+const ACTIVATION: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(super) struct DocumentState {
+    /// The committed document's URL, as the browser accepted it.
+    committed: Option<Url>,
+    /// The load the browser last sent the tab and has not seen commit.
+    issued: Option<Request>,
+    /// The top-level request the browser ran for the tab since.
+    loading: Option<Request>,
+    /// Where the response it delivered came from, and whether that gives its
+    /// document an opaque origin.
+    delivered: Option<(Url, bool)>,
+    /// The committed document's origin is opaque, whatever its address.
+    pub(super) opaque: bool,
+    /// Who asked for the committed document.
+    source: Option<EntrySource>,
+    input: Option<Instant>,
+    /// A press or a key that has not opened a tab yet.
+    tab_input: Option<Instant>,
+}
+
+/// Keys that are no user activation: Escape and the bare modifier and lock
+/// keys, by the names the window system's keys are given.
+fn is_passive_key(key: &str) -> bool {
+    matches!(key, "Escape" | "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "Super" | "Hyper"
+        | "CapsLock" | "NumLock" | "ScrollLock" | "Fn" | "FnLock" | "Symbol" | "SymbolLock")
+}
+
+fn same_target(a: &Url, b: &Url) -> bool {
+    a.without_fragment().to_string() == b.without_fragment().to_string()
+}
+
+fn form_body(request: &Request) -> bool {
+    request.body.as_ref().is_some_and(|body| {
+        let kind = body.content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        matches!(kind.as_str(), "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain")
+    })
+}
+
+impl DocumentState {
+    /// A message the browser sends the tab.
+    pub(super) fn sent(&mut self, msg: &ToContent) {
+        let own = |url: Url| Request::get(url).from_client(Initiator::Browser);
+        let issued = match msg {
+            ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } if request.url.scheme != "javascript" => request.clone(),
+            ToContent::LoadHtml { url, .. } => own(url.clone()),
+            // Documents the renderer writes itself when asked to.
+            ToContent::ShowText => own(crate::gui::about_page("text")),
+            ToContent::ShowReader { source, client, .. } => match Url::parse(&crate::gui::reader_page::address(source)) {
+                Some(url) => Request::get(url).from_client(client.clone()),
+                None => return,
+            },
+            // A new tab takes a press: a finger may be scrolling (a tap sends
+            // PointerDown too), and a long press sends the right button.
+            ToContent::PointerDown { button: 0 | 1, .. } => {
+                self.input = Some(Instant::now());
+                self.tab_input = self.input;
+                return;
+            }
+            ToContent::Key(KeyInput { pressed: true, key, .. }) if !is_passive_key(key) => {
+                self.input = Some(Instant::now());
+                self.tab_input = self.input;
+                return;
+            }
+            ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } => {
+                self.input = Some(Instant::now());
+                return;
+            }
+            _ => return,
+        };
+        self.issued = Some(issued);
+        self.loading = None;
+        self.delivered = None;
+    }
+
+    /// Spend the input a new tab needs.
+    pub(super) fn take_tab_input(&mut self) -> bool {
+        self.tab_input.take().is_some_and(|at| at.elapsed() < ACTIVATION)
+    }
+
+    /// `rebuild` for a frame in this process: the client and referrer are its
+    /// committed document's, whatever it claims.
+    pub(super) fn rebuild_frame(&self, source: &Request, scope: &Scope) -> Request {
+        let mut request = self.rebuild(source, scope);
+        let own = self.committed.as_ref().map_or_else(Initiator::default, |url| self.client_of(url));
+        let opaque = matches!(request.client(), Initiator::Opaque(_));
+        request.set_client(if opaque { Initiator::Opaque(own.creator().cloned()) } else { own });
+        request.referer = request.referer.and_then(|_| self.committed.clone().filter(Url::is_http));
+        request
+    }
+
+    pub(super) fn delivered(&mut self, url: &Url, opaque: bool) {
+        self.delivered = Some((url.clone(), opaque));
+    }
+
+    /// May the renderer speak for `url`: the committed origin, or a site its
+    /// process is for.
+    fn believes(&self, url: &Url, scope: &Scope) -> bool {
+        self.may_use_origin(&url.origin(), scope) || (scope.restrict && scope.hosts(url))
+    }
+
+    /// Whether the document that commits now has an opaque origin: when the
+    /// renderer says so (`claimed`) or the response it was given does. One that
+    /// nothing was `asked` or delivered for descends from the document before
+    /// it, so the renderer cannot take back what a response said.
+    fn settle_opaque(&mut self, claimed: bool, asked: bool) {
+        let delivered = self.delivered.take().map(|(_, opaque)| opaque);
+        self.opaque = claimed || delivered.unwrap_or(!asked && self.opaque);
+    }
+
+    /// Who the committed document at `url` is.
+    fn client_of(&self, url: &Url) -> Initiator {
+        let client = Initiator::of(url);
+        if self.opaque { Initiator::Opaque(client.creator().cloned()) } else { client }
+    }
+
+    /// May the renderer act for `origin`: the committed document's, or one of
+    /// a site its process is for.
+    // The storage code to come calls it too.
+    pub(super) fn may_use_origin(&self, origin: &str, scope: &Scope) -> bool {
+        origin != "null"
+            && (!self.opaque && self.committed.as_ref().is_some_and(|c| c.origin() == origin)
+                || scope.restrict && Url::parse_absolute(origin).is_some_and(|url| url.origin() == origin && scope.hosts(&url)))
+    }
+
+    /// The request the browser makes for what the renderer's `source` asks of
+    /// its own document: method, address and form, and nothing it could not
+    /// have known for itself.
+    pub(super) fn rebuild(&self, source: &Request, scope: &Scope) -> Request {
+        let post = source.method == "POST" && form_body(source);
+        let mut request = Request::new(if post { "POST" } else { "GET" }, source.url.clone());
+        if post {
+            request.body = source.body.clone();
+        }
+        if matches!(source.cache, CacheMode::Reload | CacheMode::NoCache) {
+            request.cache = source.cache;
+        }
+        request.referrer_policy = source.referrer_policy;
+        // Only a browser page in a process without web sites acts for the user.
+        let own = self.committed.as_ref().map_or_else(Initiator::default, |url| {
+            if Initiator::is_browser_page(url) && scope.primary_url().is_none() { Initiator::Browser } else { self.client_of(url) }
+        });
+        request.set_client(match source.client() {
+            Initiator::Page(url) if self.believes(url, scope) => source.client().clone(),
+            Initiator::Opaque(from) => Initiator::Opaque(from.clone().filter(|url| self.believes(url, scope)).or_else(|| own.creator().cloned())),
+            _ => own,
+        });
+        request.referer = source.referer.as_ref().and_then(|claimed| {
+            Some(claimed.clone()).filter(|url| self.believes(url, scope)).or_else(|| self.committed.clone().filter(Url::is_http))
+        });
+        let touched = self.input.is_some_and(|at| at.elapsed() < ACTIVATION);
+        request.user_activation = source.user_activation && touched;
+        request
+    }
+
+    /// The top-level request to run for the renderer's `source`: the one the
+    /// browser sent the tab when it is that navigation, else a rebuilt one.
+    pub(super) fn fetch_for(&mut self, source: &Request, scope: &Scope) -> Request {
+        let issued = self.issued.as_ref().filter(|issued| issued.method == source.method && same_target(&issued.url, &source.url));
+        let mut request = match issued {
+            Some(issued) => {
+                let mut request = issued.clone();
+                if matches!(source.cache, CacheMode::Reload | CacheMode::NoCache) {
+                    request.cache = source.cache;
+                }
+                request
+            }
+            None => match self.reader_article(source) {
+                Some(request) => request,
+                None => self.rebuild(source, scope),
+            },
+        };
+        request.dest = Destination::Document;
+        self.loading = None;
+        request
+    }
+
+    /// A reader address the browser sent also asks, once, for its article: the
+    /// renderer loads that one itself when it does not have it.
+    fn reader_article(&mut self, source: &Request) -> Option<Request> {
+        let client = self.issued.as_ref().filter(|issued| {
+            source.method == "GET" && issued.url.scheme == "about" && issued.url.path == "reader"
+                && crate::gui::reader_page::source_of(&issued.url, issued.client()).is_some_and(|url| url == source.url)
+        })?.client().clone();
+        self.issued = None;
+        let mut request = Request::get(source.url.clone()).from_client(client);
+        if matches!(source.cache, CacheMode::Reload | CacheMode::NoCache) {
+            request.cache = source.cache;
+        }
+        Some(request)
+    }
+
+    /// The browser runs `request` for the tab. Only a web address it accepted
+    /// speaks for what commits next.
+    pub(super) fn accepted(&mut self, request: &Request) {
+        if request.url.is_http() {
+            let mut request = request.clone();
+            request.redirect_handoff = None;
+            self.loading = Some(request);
+        }
+    }
+
+    /// Whether the tab may show `url` as its document.
+    pub(super) fn may_show(&self, url: &Url, scope: &Scope) -> bool {
+        let named = self.issued.iter().chain(&self.loading).map(|r| &r.url).chain(self.delivered.iter().map(|(url, _)| url)).any(|u| same_target(u, url));
+        let shown = self.committed.as_ref().is_some_and(|c| same_target(c, url));
+        match url.scheme.as_str() {
+            "about" => named || shown || url.is_inherited_document(),
+            "http" | "https" | "blob" => {
+                !scope.restrict || named || self.believes(url, scope)
+                    || self.issued.as_ref().is_some_and(|r| r.url.origin() == url.origin())
+            }
+            "file" => named || shown || policy::allow_file(scope),
+            // Content the document made itself, with an origin of its own.
+            "data" => true,
+            _ => named || shown,
+        }
+    }
+
+    /// A window's address and origin as the renderer reports them.
+    pub(super) fn claims_hold(&self, url: &Url, origin: &str, scope: &Scope) -> bool {
+        let blank = url.is_inherited_document();
+        // A blank document takes the origin the browser gave it.
+        blank || self.may_show(url, scope)
+            && (origin == "null" || origin == url.origin() || matches!(url.scheme.as_str(), "about" | "file"))
+    }
+
+    /// The renderer reports `url` committed: who asked for it, by the
+    /// browser's record, or None when the tab was never given that address.
+    /// `opaque`: the renderer says its origin is (see [`Self::settle_opaque`]).
+    pub(super) fn commit(&mut self, url: &Url, opaque: bool, scope: &Scope) -> Option<EntrySource> {
+        if !self.may_show(url, scope) {
+            return None;
+        }
+        let issued = self.issued.take_if(|r| same_target(&r.url, url));
+        let fetched = self.loading.take().filter(|r| same_target(self.delivered.as_ref().map_or(&r.url, |(url, _)| url), url));
+        let request = fetched.or(issued);
+        let asked = request.is_some();
+        let source = match request {
+            Some(request) => EntrySource::of(&request),
+            // Nothing was asked for: the same document keeps its source, any
+            // other descends from the one before it and is never the user's.
+            None => match &self.committed {
+                Some(c) if same_target(c, url) => self.source.clone(),
+                Some(c) if c.is_http() => Some(EntrySource { client: self.client_of(c), referrer: None }),
+                _ => None,
+            }
+            .unwrap_or(EntrySource { client: Initiator::default(), referrer: None }),
+        };
+        self.settle_opaque(opaque, asked);
+        self.committed = Some(url.clone());
+        self.source = Some(source.clone());
+        Some(source)
+    }
+
+    /// An embedded document's commit, approved elsewhere.
+    pub(super) fn committed_embedded(&mut self, url: &Url, opaque: bool) {
+        self.settle_opaque(opaque, false);
+        self.committed = Some(url.clone());
+    }
+
+    /// The document moved itself to `url` without loading: same origin only.
+    pub(super) fn moved(&mut self, url: &Url, scope: &Scope) -> bool {
+        let allowed = match &self.committed {
+            Some(c) => {
+                let origin = c.origin();
+                origin == url.origin() && (origin != "null" || same_target(c, url))
+            }
+            None => self.may_show(url, scope),
+        };
+        if allowed {
+            self.committed = Some(url.clone());
+        }
+        allowed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_browser_page_in_a_web_process_does_not_act_for_the_user() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let target = Request::get(url("https://a.test/next")).from_client(Initiator::Browser);
+        for (keys, page, browser) in [("internal:", "about:bookmarks", true), ("https://a.test", "about:reader?x", false)] {
+            let scope = Scope::new(vec![keys.into()], true);
+            let mut state = DocumentState::default();
+            state.sent(&ToContent::LoadHtml { url: url(page), html: String::new(), push_history: true });
+            assert!(state.commit(&url(page), false, &scope).is_some(), "{page}");
+            assert_eq!(*state.rebuild(&target, &scope).client() == Initiator::Browser, browser, "{page}");
+        }
+    }
+
+    #[test]
+    fn a_commit_of_another_address_leaves_the_issued_load_waiting() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let scope = Scope::new(vec!["https://a.test".into()], true);
+        let mut state = DocumentState::default();
+        state.sent(&ToContent::Navigate { request: Request::get(url("https://a.test/typed")).from_client(Initiator::Browser), push_history: true });
+        state.commit(&url("https://a.test/other"), false, &scope).expect("own site");
+        assert_eq!(state.commit(&url("https://a.test/typed"), false, &scope).expect("issued").client, Initiator::Browser);
+    }
+
+    /// The response decides, whether the renderer says so or not; one it had
+    /// from elsewhere (a service worker's) is what the renderer says.
+    #[test]
+    fn a_sandboxed_response_makes_an_opaque_document() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let elsewhere = Scope::new(vec!["https://b.test".into()], true);
+        let page = url("https://a.test/page");
+        let policy = |value: &str| vec![("content-security-policy".to_string(), value.to_string())];
+        for (headers, claimed, opaque) in [
+            (policy("sandbox allow-scripts"), false, true),
+            (policy("sandbox allow-same-origin"), false, false),
+            (policy("default-src 'self'"), false, false),
+            (policy("default-src 'self'"), true, true),
+        ] {
+            let mut state = DocumentState::default();
+            state.sent(&ToContent::Navigate { request: Request::get(page.clone()).from_client(Initiator::Browser), push_history: true });
+            state.delivered(&page, rabbithole_engine::response_is_opaque(&headers, &page));
+            state.commit(&page, claimed, &elsewhere).expect("issued");
+            assert_eq!(state.opaque, opaque, "{headers:?}");
+            assert_eq!(state.may_use_origin("https://a.test", &elsewhere), !opaque, "{headers:?}");
+            let asked = state.rebuild(&Request::get(url("https://a.test/next")).from_client(Initiator::of(&page)), &elsewhere);
+            assert_eq!(matches!(asked.client(), Initiator::Opaque(Some(_))), opaque, "{headers:?}: {:?}", asked.client());
+            // Committing it again without a new load, or a blank document
+            // after it, takes nothing back.
+            for again in [page.clone(), url("about:blank"), page.clone()] {
+                if state.commit(&again, false, &Scope::new(vec!["https://a.test".into()], true)).is_some() {
+                    assert_eq!(state.opaque, opaque, "{headers:?}: {again}");
+                }
+            }
+            // The next document is judged by its own response.
+            state.sent(&ToContent::Navigate { request: Request::get(page.clone()).from_client(Initiator::Browser), push_history: true });
+            state.delivered(&page, false);
+            state.commit(&page, false, &elsewhere).expect("issued");
+            assert!(!state.opaque);
+        }
+    }
+
+    #[test]
+    fn a_frames_response_decides_like_a_pages() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let scope = Scope::new(vec!["https://b.test".into()], true);
+        let frame = url("https://a.test/frame");
+        let mut state = DocumentState::default();
+        for (delivered, claimed, opaque) in [(Some(true), false, true), (None, false, true), (Some(false), false, false), (None, true, true)] {
+            if let Some(opaque) = delivered { state.delivered(&frame, opaque); }
+            state.committed_embedded(&frame, claimed);
+            assert_eq!((state.opaque, state.may_use_origin("https://a.test", &scope)), (opaque, !opaque), "{delivered:?} {claimed}");
+            let asked = state.rebuild_frame(&Request::get(url("https://b.test/")).from_client(Initiator::of(&frame)), &scope);
+            assert_eq!(matches!(asked.client(), Initiator::Opaque(Some(_))), opaque, "{delivered:?} {claimed}: {:?}", asked.client());
+        }
+    }
+
+    #[test]
+    fn an_origin_is_the_documents_or_one_of_a_site_of_the_process() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let web = Scope::new(vec!["https://a.test".into()], true);
+        let none = Scope::new(vec!["internal:".into()], true);
+        let mut state = DocumentState::default();
+        assert!(!state.may_use_origin("https://b.test", &web), "nothing committed, foreign");
+        assert!(state.may_use_origin("https://a.test", &web), "nothing committed, own site");
+        assert!(!state.may_use_origin("https://a.test", &none));
+        state.committed_embedded(&url("https://doc.test/page"), false);
+        for (origin, scope, may) in [
+            ("https://doc.test", &web, true),
+            ("https://doc.test", &none, true),
+            ("null", &web, false),
+            ("https://www.a.test", &web, true),
+            ("https://a.test/path", &web, false),
+            ("https://b.test", &web, false),
+            ("https://a.test", &none, false),
+        ] {
+            assert_eq!(state.may_use_origin(origin, scope), may, "{origin}");
+        }
+    }
+
+    #[test]
+    fn the_reader_view_keeps_who_asked_for_it() {
+        let scope = Scope::new(vec!["https://a.test".into()], true);
+        let page = Initiator::of(&Url::parse_absolute("https://b.test/list").unwrap());
+        for client in [page, Initiator::Browser] {
+            let source = Url::parse_absolute("https://a.test/article").unwrap();
+            let shown = Url::parse(&crate::gui::reader_page::address(&source)).unwrap();
+            let mut state = DocumentState::default();
+            state.sent(&ToContent::ShowReader { source, push_history: true, client: client.clone() });
+            assert_eq!(state.commit(&shown, false, &scope).expect("issued").client, client);
+        }
+    }
+
+    #[test]
+    fn a_reader_address_stands_once_for_its_own_article() {
+        let scope = Scope::new(vec!["https://a.test".into()], true);
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let source = url("https://a.test/article");
+        let sent = || {
+            let mut state = DocumentState::default();
+            let shown = Url::parse(&crate::gui::reader_page::address(&source)).unwrap();
+            state.sent(&ToContent::Navigate { request: Request::get(shown).from_client(Initiator::Browser), push_history: true });
+            state
+        };
+        let article = Request::get(source.clone());
+        let mut state = sent();
+        assert_eq!(*state.fetch_for(&article, &scope).client(), Initiator::Browser);
+        assert_ne!(*state.fetch_for(&article, &scope).client(), Initiator::Browser, "once");
+        for other in [Request::get(url("https://a.test/other")), Request::new("POST", source.clone())] {
+            assert_ne!(*sent().fetch_for(&other, &scope).client(), Initiator::Browser);
+        }
+    }
+}

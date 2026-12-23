@@ -64,7 +64,9 @@ AGENT / MCP OPTIONS:
     --no-robots           With --bot: keep the bot identity but do not check robots.txt
     --ephemeral           In-memory profile (default: <profile>/agent, persistent)
     --profile <DIR>       Profile directory for the default context
-    --allow <D1,D2>       Only load these domains
+    --allow <D1,D2>       Only load these domains (and their subdomains)
+    --allow-local         Also reach localhost and private network addresses (blocked by default)
+    --allow-file          Allow file: URLs (blocked by default; web pages can never read them)
     --live                Serve a live view of the agent's tab on a local HTTP port
     --timeout <MS>        Cap of the auto-wait after loads and actions (default 5000)
 
@@ -182,12 +184,19 @@ fn run_headless(args: Vec<String>) -> ExitCode {
     std::process::exit(code)
 }
 
+/// A further window; `--from-page[=ORIGIN]` says its URLs are a page's links.
+fn run_window(rest: &[String], private: bool) -> Result<(), String> {
+    let from_page = rest.first().and_then(|arg| gui::from_page_arg(arg, private));
+    let urls = rest[usize::from(from_page.is_some())..].to_vec();
+    gui::run(urls, gui::GuiOptions { private, new_window: true, from_page })
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let first = args.first().map(String::as_str);
     match first {
         None => gui::run(Vec::new(), gui::GuiOptions::default()),
-        Some("--private") | Some("--incognito") => gui::run(args[1..].to_vec(), gui::GuiOptions { private: true, new_window: true }),
-        Some("--new-window") => gui::run(args[1..].to_vec(), gui::GuiOptions { private: false, new_window: true }),
+        Some("--private") | Some("--incognito") => run_window(&args[1..], true),
+        Some("--new-window") => run_window(&args[1..], false),
         Some("-h") | Some("--help") | Some("help") => {
             print!("{HELP}");
             Ok(())

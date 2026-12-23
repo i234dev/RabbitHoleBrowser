@@ -2,7 +2,7 @@
 //! non-blocking, poll-based API for the DOM bindings.
 //!
 //! ```ignore
-//! let ws = WebSocket::connect(&fetcher, &url, &[], Some(&page_url), None)?;
+//! let ws = WebSocket::connect(&fetcher, &url, &[], &crate::Initiator::of(&page_url), None)?;
 //! // later, from the event loop:
 //! for ev in ws.poll() { /* WsEvent::Open / Message / Error / Close */ }
 //! ws.send_text("hi");
@@ -13,6 +13,7 @@
 //! writes queued frames, so neither `send` nor `poll` ever blocks.
 
 use crate::cookies::CookieContext;
+use crate::Initiator;
 use crate::fetch::Fetcher;
 use crate::h1::{self, H1Conn};
 use crate::transport::{self, base64_encode, Alpn, ReadHalf, WriteHalf};
@@ -228,7 +229,7 @@ impl WebSocket {
     /// `Open` (or `Error` + `Close`) arrives through `poll`. `initiator`
     /// is the document URL (Origin, cookies). `waker` is called whenever
     /// an event is queued (to wake the embedder's event loop).
-    pub fn connect(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>, waker: Option<Waker>) -> Result<WebSocket, String> {
+    pub fn connect(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, waker: Option<Waker>) -> Result<WebSocket, String> {
         let mut url = url.clone();
         url.scheme = match url.scheme.as_str() {
             "ws" | "http" => "ws".into(),
@@ -259,15 +260,19 @@ impl WebSocket {
             fail(&shared, &ev_tx, "Restricted network port".into());
             return Ok(WebSocket { shared, events, cmd, url });
         }
+        if let Some(Err(refusal)) = fetcher.net.access().map(|a| a.check_url(&url)) {
+            fail(&shared, &ev_tx, refusal);
+            return Ok(WebSocket { shared, events, cmd, url });
+        }
         let fetcher = fetcher.clone();
         let protocols = protocols.to_vec();
-        let initiator = initiator.cloned();
+        let client = client.clone();
         let sh = shared.clone();
         let u = url.clone();
         let ctl = cmd.clone();
         std::thread::Builder::new()
             .name("rh-websocket".into())
-            .spawn(move || run(fetcher, u, protocols, initiator, sh, ev_tx, cmd_rx, ctl))
+            .spawn(move || run(fetcher, u, protocols, client, sh, ev_tx, cmd_rx, ctl))
             .map_err(|e| e.to_string())?;
         Ok(WebSocket { shared, events, cmd, url })
     }
@@ -437,14 +442,17 @@ fn handshake_key(random: impl FnOnce(&mut [u8]) -> io::Result<()>) -> Result<Str
 /// The opening handshake: HTTP/1.1 Upgrade, or for a `wss:` server that
 /// does not speak HTTP/1.1 (the connection fails before any response), an
 /// HTTP/2 extended CONNECT.
-fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, String> {
-    if fetcher.block_trackers && crate::blocker::should_block_websocket(url, initiator) {
+fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator) -> Result<Handshake, String> {
+    if fetcher.block_trackers && crate::blocker::should_block_websocket(url, client) {
         fetcher.blocked_requests.fetch_add(1, Ordering::Relaxed);
         return Err(format!("blocked ad/tracker host: {}", url.host));
     }
+    if let Some(access) = fetcher.net.access() {
+        access.check_url(url)?;
+    }
     let key = handshake_key(rabbithole_sandbox::random_bytes)?;
-    match handshake_h1(fetcher, url, protocols, initiator, &key) {
-        Err(HandshakeError::Connection(e)) if url.scheme == "wss" => handshake_h2(fetcher, url, protocols, initiator).map_err(|h2| if h2.is_empty() { e } else { h2 }),
+    match handshake_h1(fetcher, url, protocols, client, &key) {
+        Err(HandshakeError::Connection(e)) if url.scheme == "wss" => handshake_h2(fetcher, url, protocols, client).map_err(|h2| if h2.is_empty() { e } else { h2 }),
         Err(HandshakeError::Connection(e) | HandshakeError::Response(e)) => Err(e),
         Ok(h) => Ok(h),
     }
@@ -452,14 +460,14 @@ fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Opti
 
 /// The browser side of `NetworkBroker::websocket_connect`: the handshake,
 /// returned as plain reader/writer halves.
-pub(crate) fn connect_raw(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<crate::broker::BrokeredSocket, String> {
-    let (reader, writer, protocol, extensions, deflate) = handshake(fetcher, url, protocols, initiator)?;
+pub(crate) fn connect_raw(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator) -> Result<crate::broker::BrokeredSocket, String> {
+    let (reader, writer, protocol, extensions, deflate) = handshake(fetcher, url, protocols, client)?;
     Ok(crate::broker::BrokeredSocket { reader, writer: Arc::new(writer), protocol, extensions, deflate: deflate.map(|d| d.server_no_context_takeover) })
 }
 
 /// The handshake through the fetcher's network broker.
-fn handshake_brokered(broker: &dyn crate::broker::NetworkBroker, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, String> {
-    let s = broker.websocket_connect(url, protocols, initiator)?;
+fn handshake_brokered(broker: &dyn crate::broker::NetworkBroker, url: &Url, protocols: &[String], client: &Initiator) -> Result<Handshake, String> {
+    let s = broker.websocket_connect(url, protocols, client)?;
     // The extensions come from the browser: parse them again so a
     // misbehaving peer cannot make us inflate without having negotiated it.
     let deflate = match (parse_extensions(&s.extensions)?, s.deflate) {
@@ -478,15 +486,15 @@ enum HandshakeError {
 
 /// The request headers both handshakes send (besides the HTTP/1.1
 /// Upgrade/Connection/Sec-WebSocket-Key ones), with the cookie context.
-fn handshake_headers(fetcher: &Fetcher, http_url: &Url, protocols: &[String], initiator: Option<&Url>) -> (Vec<(String, String)>, CookieContext) {
+fn handshake_headers(fetcher: &Fetcher, http_url: &Url, protocols: &[String], client: &Initiator) -> (Vec<(String, String)>, CookieContext) {
     let mut headers: Vec<(String, String)> = vec![("Pragma".into(), "no-cache".into()), ("Cache-Control".into(), "no-cache".into()), ("User-Agent".into(), fetcher.user_agent.clone())];
-    if let Some(i) = initiator.filter(|i| i.is_http()) {
-        headers.push(("Origin".into(), i.origin()));
+    if let Some(origin) = client.origin() {
+        headers.push(("Origin".into(), origin));
     }
     headers.push(("Sec-WebSocket-Version".into(), "13".into()));
     headers.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
     headers.push(("Accept-Language".into(), fetcher.accept_language.clone()));
-    let ctx = CookieContext::new(initiator, http_url, false, "GET");
+    let ctx = CookieContext::new(client, http_url, false, "GET");
     if let Some(c) = fetcher.cookie_header(http_url, &ctx) {
         headers.push(("Cookie".into(), c));
     }
@@ -518,16 +526,17 @@ fn handshake_response(fetcher: &Fetcher, http_url: &Url, ctx: &CookieContext, pr
 
 /// RFC 8441 over a connection of its own. An empty error means HTTP/2 was
 /// not available (the HTTP/1.1 error is reported instead).
-fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, String> {
+fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator) -> Result<Handshake, String> {
     let port = url.port.or(url.default_port()).unwrap_or(443);
-    let Ok(c) = transport::connect(&url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout) else { return Err(String::new()) };
+    let access = fetcher.net.access().map(|a| &**a);
+    let Ok(c) = transport::connect_with(&url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout, access) else { return Err(String::new()) };
     if !c.h2 {
         return Err(String::new());
     }
     let conn = crate::h2::H2Conn::handshake(c.stream, fetcher.timeout).map_err(|e| e.to_string())?;
     let mut http_url = url.clone();
     http_url.scheme = "https".into();
-    let (headers, ctx) = handshake_headers(fetcher, &http_url, protocols, initiator);
+    let (headers, ctx) = handshake_headers(fetcher, &http_url, protocols, client);
     let headers: Vec<(String, crate::RequestHeaderValue)> = headers.into_iter().map(|(k, v)| (k, v.into())).collect();
     let mut path = if url.path.is_empty() { "/".to_string() } else { url.path.clone() };
     if let Some(q) = &url.query {
@@ -556,17 +565,18 @@ fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: O
     Ok((Box::new(body), WsWriter::H2(tunnel), protocol, extensions, deflate))
 }
 
-fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>, key: &str) -> Result<Handshake, HandshakeError> {
+fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, key: &str) -> Result<Handshake, HandshakeError> {
     use HandshakeError::{Connection, Response};
     let port = url.port.or(url.default_port()).unwrap_or(80);
-    let c = transport::connect(&url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout).map_err(|e| Connection(e.to_string()))?;
+    let access = fetcher.net.access().map(|a| &**a);
+    let c = transport::connect_with(&url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout, access).map_err(|e| Connection(e.to_string()))?;
     let mut conn = H1Conn::new(c.stream, false);
     let http_url = {
         let mut u = url.clone();
         u.scheme = if url.scheme == "wss" { "https".into() } else { "http".into() };
         u
     };
-    let (common, ctx) = handshake_headers(fetcher, &http_url, protocols, initiator);
+    let (common, ctx) = handshake_headers(fetcher, &http_url, protocols, client);
     let mut headers: Vec<(String, String)> = vec![("Upgrade".into(), "websocket".into())];
     for (k, v) in common {
         if k == "Sec-WebSocket-Extensions" {
@@ -667,10 +677,10 @@ fn write_frames(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(fetcher: Fetcher, url: Url, protocols: Vec<String>, initiator: Option<Url>, sh: Arc<Shared>, tx: Sender<WsEvent>, cmd_rx: Receiver<Cmd>, pong_tx: Sender<Cmd>) {
+fn run(fetcher: Fetcher, url: Url, protocols: Vec<String>, client: Initiator, sh: Arc<Shared>, tx: Sender<WsEvent>, cmd_rx: Receiver<Cmd>, pong_tx: Sender<Cmd>) {
     let handshake_result = match &fetcher.network_broker {
-        Some(broker) => handshake_brokered(broker.as_ref(), &url, &protocols, initiator.as_ref()),
-        None => handshake(&fetcher, &url, &protocols, initiator.as_ref()),
+        Some(broker) => handshake_brokered(broker.as_ref(), &url, &protocols, &client),
+        None => handshake(&fetcher, &url, &protocols, &client),
     };
     let (mut reader, writer, protocol, extensions, deflate) = match handshake_result {
         Ok(x) => x,
@@ -872,7 +882,7 @@ mod tests {
     fn restricted_port_rejects_the_websocket_handshake() {
         for scheme in ["ws", "wss"] {
             let url = Url::parse_absolute(&format!("{scheme}://127.0.0.1:25/")).unwrap();
-            let socket = WebSocket::connect(&Fetcher::default(), &url, &[], None, None).unwrap();
+            let socket = WebSocket::connect(&Fetcher::default(), &url, &[], &crate::Initiator::Browser, None).unwrap();
             assert_eq!(socket.ready_state(), CLOSED);
             assert_eq!(socket.poll(), vec![
                 WsEvent::Error("Restricted network port".into()),

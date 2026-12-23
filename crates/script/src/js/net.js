@@ -205,6 +205,11 @@
     return bodyUsed(value) || !!stream?.locked;
   }
   hidden(N, 'fetchBodyUnusable', bodyUnusable);
+  // { reason } once the fetch that delivers `value`'s body was aborted.
+  hidden(N, 'fetchBodyAbort', (value) => {
+    const state = liveBodies.get(value);
+    return state && state.aborted ? state : null;
+  });
   function liveBodyState(response) {
     let state = liveBodies.get(response);
     if (!state) {
@@ -522,7 +527,7 @@
         const reason = signal.reason;
         let serializedReason;
         try {
-          serializedReason = JSON.stringify(reason instanceof g.DOMException ? { kind:'exception', name:reason.name, message:reason.message } : { kind:'clone', value:cloneCodec.serialize(reason) });
+          serializedReason = cloneCodec.encodeRecord(reason instanceof g.DOMException ? { kind: 'exception', name: `${reason.name}`, message: `${reason.message}` } : { kind: 'clone', value: cloneCodec.serialize(reason) });
         } catch (_) { serializedReason = '{"kind":"exception","name":"AbortError","message":"Fetch aborted"}'; }
         if (!N.cancelFetch(nativePromise, serializedReason)) return;
         done = true;
@@ -697,7 +702,7 @@
       if (arguments.length < 1) throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.");
       const st = this[S];
       if (st.state === 0) throw domError("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
-      const isText = !(data instanceof ArrayBuffer || ArrayBuffer.isView(data) || data instanceof g.Blob);
+      const isText = !(N.isArrayBuffer(data) || ArrayBuffer.isView(data) || data instanceof g.Blob);
       if (isText) data = String(data);
       // After close() the data only counts towards bufferedAmount.
       if (st.state > 1 || st.id === null) { st.buffered += byteLen(data); return; }

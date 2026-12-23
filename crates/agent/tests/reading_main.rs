@@ -61,7 +61,7 @@ fn overview(page: &Page) -> String {
 #[test]
 fn read_dynamic_inline_cards_keeps_document_write_load_and_later_append() {
     let url = serve(DYNAMIC);
-    let mut agent = Agent::new(Config { profile_dir: None, settle_cap: Duration::from_secs(3), ..Config::default() });
+    let mut agent = Agent::new(Config { profile_dir: None, settle_cap: Duration::from_secs(3), allow_local: true, ..Config::default() });
     let opened = ok(&mut agent, "open", json!({"url": url}));
     assert!(opened.contains("chars in main (read shows it)"), "{opened}");
     assert!(opened.chars().count() < 900, "{opened}");

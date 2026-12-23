@@ -185,7 +185,13 @@ pub(crate) struct Layouter<'a> {
     /// The absolutely positioned boxes being laid out belong to a
     /// transformed containing block, which also contains fixed boxes.
     fixed_cb: bool,
+    /// The viewport in the coordinates of the vertical subtree the
+    /// positioned pass is in (`None`: physical, no wrapper above).
+    fixed_viewport: Option<Rect>,
     anchor_areas: crate::anchor::AnchoredLayout,
+    /// The margin-box width a replaced box with only an intrinsic ratio
+    /// fills, while an absolutely positioned one is laid out.
+    abs_fill_width: std::cell::Cell<Option<f32>>,
     /// The block children being laid out have a `-webkit-center` parent.
     center_blocks: bool,
     /// The containing block of the block children being laid out is
@@ -673,7 +679,9 @@ impl<'a> Layouter<'a> {
             feature_cache: HashMap::new(),
             abs_cb: HashMap::new(),
             fixed_cb: false,
+            fixed_viewport: None,
             anchor_areas: Default::default(),
+            abs_fill_width: Default::default(),
             center_blocks: false,
             cb_rtl: false,
             abs_cb_rtl: false,
@@ -689,12 +697,12 @@ impl<'a> Layouter<'a> {
     }
 
     /// Form controls that show one line of text (and keep its height when
-    /// empty).
+    /// empty). A `<button>` is not one: without content its box is just its
+    /// padding and border (HTML §15.5.4, as Blink and Gecko lay it out).
     fn is_line_control(&self, b: &LayoutBox) -> bool {
         let doc = self.ctx.doc;
         let Some(n) = b.node else { return false };
         match self.control_kind(b) {
-            CONTROL_BUTTON => true,
             CONTROL_SELECT => doc.attr(n, "multiple").is_none() && doc.attr(n, "size").and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0) <= 1,
             CONTROL_INPUT => !matches!(crate::build::input_type(doc, n).as_str(), "checkbox" | "radio" | "range" | "color" | "image" | "hidden"),
             _ => false,
@@ -794,15 +802,24 @@ impl<'a> Layouter<'a> {
     pub(crate) fn layout_document_with(&mut self, reuse: Option<&crate::incremental::Reuse>) -> LayoutTree {
         let initial = self.layout_pass(reuse);
         if !self.ctx.styles.any_position_area { return initial; }
-        let mut choices = HashMap::new();
+        let remembered = crate::anchor::remembered_choices(self.ctx);
+        // (Orders other than `normal` choose anew each time.)
+        let mut choices: HashMap<_,_> = remembered.iter().filter_map(|(&id,&choice)| Some((id,choice?)))
+            .filter(|((node,pseudo),_)| match pseudo {
+                None => self.ctx.styles.get(*node),
+                Some(p) => self.ctx.styles.pseudo(*node,*p),
+            }.is_some_and(|s| s.position_try_order == rabbithole_style::props::anchor::TryOrder::Normal))
+            .collect();
+        let mut restarted = std::collections::HashSet::new();
         let mut areas = crate::anchor::placements(self.ctx,&initial,&choices);
+        let targets = areas.fallback_targets.clone();
         let mut pending = std::mem::take(&mut areas.fallback_targets);
         let mut best = HashMap::new();
         let mut tree = initial;
         loop {
             let mut available = std::mem::take(&mut areas.available_space);
             let mut viewport_anchored = areas.viewport_anchored;
-            let mut physical: HashMap<rabbithole_dom::NodeId,Rect> = areas.areas.iter().map(|(id,p)| (*id,p.physical)).collect();
+            let mut physical: HashMap<crate::AnchorKey,Rect> = areas.areas.iter().map(|(id,p)| (*id,p.physical)).collect();
             if !areas.is_empty() {
                 let mut passes = if areas.chained { 3 } else { 0 };
                 loop {
@@ -822,9 +839,10 @@ impl<'a> Layouter<'a> {
             } else if !choices.is_empty() || !tree.resolved_anchor_styles.is_empty() {
                 tree = Self::new(self.ctx).layout_pass(None);
             }
-            if !crate::anchor::advance_fallbacks(self.ctx,&tree,&mut pending,&mut choices,&available,&mut best,&physical) {
+            if !crate::anchor::advance_fallbacks(self.ctx,&tree,&mut pending,&remembered,&mut restarted,&mut choices,&available,&mut best,&physical) {
                 crate::anchor::hide_targets(self.ctx,&mut tree,&physical);
                 tree.applied_fallbacks = crate::anchor::applied_fallbacks(self.ctx,&choices);
+                crate::anchor::remember_choices(self.ctx,&tree,&targets,&choices);
                 return tree;
             }
             areas = crate::anchor::placements(self.ctx,&tree,&choices);
@@ -1751,11 +1769,25 @@ impl<'a> Layouter<'a> {
         // `baseline-source` (CSS Inline 3 §5.3): an explicit `first` or
         // `last` takes the box's baseline from its first or last line, even
         // for a scroll container.
-        // (A text area keeps its own rule: its editor's lines are not where an
-        // author-visible first or last line would be.)
-        let source = if b.style.rare.is_some() && self.control_kind(b) != CONTROL_TEXTAREA { rabbithole_style::props::keyword_props::declared(style, "baseline-source") } else { None };
+        // (A text area keeps its own rule, unless its first line is asked
+        // for: that is at the top of its content box, whatever its value.)
+        let textarea = b.style.rare.is_some() && self.control_kind(b) == CONTROL_TEXTAREA;
+        if textarea && rabbithole_style::props::keyword_props::declared(style, "baseline-source") == Some("first") {
+            let mut above = self.control_line_ascent(style);
+            if style.central_baseline() {
+                // The central baseline is above the alphabetic one.
+                let font = self.font_for(style);
+                let m = self.ctx.fonts.line_metrics(font, style.font_size);
+                above -= (m.ascent - m.descent) / 2.0;
+            }
+            // (A scroll container's baseline stays inside its border box.)
+            b.baseline = Some((b.content_rect.y + above - b.rect.y).min(b.rect.h));
+            return;
+        }
+        let source = if b.style.rare.is_some() && !textarea { rabbithole_style::props::keyword_props::declared(style, "baseline-source") } else { None };
         b.baseline = if let Some(first) = source.map(|s| s == "first").filter(|_| matches!(source, Some("first" | "last"))) {
-            if first { b.first_baseline() } else { b.last_baseline() }.map(|bl| bl - b.rect.y)
+            let fieldset = first && b.node.is_some_and(|n| self.ctx.doc.tag(n) == Some("fieldset"));
+            if fieldset { self.fieldset_first_baseline(b) } else if first { b.first_baseline() } else { b.last_baseline() }.map(|bl| bl - b.rect.y)
         } else if b.clips && !control_baseline && !content_baseline {
             None
         } else if b.ruby == 1 {
@@ -1775,9 +1807,30 @@ impl<'a> Layouter<'a> {
             let font = self.font_for(style);
             let m = self.ctx.fonts.line_metrics(font, style.font_size);
             let lh = style.line_height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m));
-            let (above, _) = crate::inline::line_extents(m, style.line_height, style.central_baseline());
+            let above = self.control_line_ascent(style);
             let top = b.content_rect.y + (b.content_rect.h - lh) / 2.0;
             b.baseline = Some(top + above - b.rect.y);
+        } else if control_baseline && self.control_kind(b) == CONTROL_BUTTON && !style.contain_size && b.last_baseline().is_none() {
+            // A button without a line box aligns by the bottom of its
+            // content box.
+            b.baseline = Some(b.content_rect.y + b.content_rect.h - b.rect.y);
+        }
+    }
+
+    /// The distance from the top of a control's line of text to its baseline.
+    fn control_line_ascent(&mut self, style: &ComputedStyle) -> f32 {
+        let font = self.font_for(style);
+        let m = self.ctx.fonts.line_metrics(font, style.font_size);
+        crate::inline::line_extents(m, style.line_height, style.central_baseline()).0
+    }
+
+    /// A fieldset's rendered legend sits on its border: the baseline is its
+    /// content's.
+    fn fieldset_first_baseline(&self, b: &LayoutBox) -> Option<f32> {
+        let legend = b.children.iter().position(|c| c.is_in_flow() && c.node.is_some_and(|n| self.ctx.doc.tag(n) == Some("legend")));
+        match legend {
+            Some(at) => b.children.iter().enumerate().filter(|(i, c)| *i != at && c.is_in_flow()).find_map(|(_, c)| c.first_baseline()),
+            None => b.first_baseline(),
         }
     }
 
@@ -1904,7 +1957,7 @@ impl<'a> Layouter<'a> {
         let ignores = (ignore && edge(b.style.border_width.top, b.style.padding.top), ignore && edge(b.style.border_width.bottom, b.style.padding.bottom));
         let saved = std::mem::replace(&mut self.stretch_ignores_margins, ignores);
         let inherited = std::mem::take(&mut self.trim_active);
-        let eff = if matches!(b.formatting, Formatting::Block | Formatting::Inline) && b.style.writing_mode == rabbithole_style::WritingMode::HorizontalTb {
+        let eff = if matches!(b.formatting, Formatting::Block | Formatting::Inline) && crate::inline::trims_text_box(&b.style) {
             // An inherited trim stops at padding and borders of this box; its
             // own is not obstructed by them.
             let own = crate::inline::own_text_box_trim(&b.style);
@@ -2779,7 +2832,7 @@ impl<'a> Layouter<'a> {
             || b.image.as_ref().filter(|i| !i.broken).and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none() && v.height.is_none() && v.ratio.is_some()));
         let size_for = |sw: Option<f32>, sh: Option<f32>| {
             let sw = match (sw, sh) {
-                (None, None) if fill_width => Some(cbw.map(|c| (c - pb_h).max(0.0)).unwrap_or(300.0)),
+                (None, None) if fill_width => Some(self.abs_fill_width.get().or(cbw).map(|c| (c - pb_h).max(0.0)).unwrap_or(300.0)),
                 _ => sw,
             };
             match (sw, sh) {
@@ -2967,14 +3020,18 @@ impl<'a> Layouter<'a> {
 
     /// Lay out a float child and place it in the BFC.
     pub(crate) fn layout_float(&mut self, child: &mut LayoutBox, cb: &Cb, y: f32, bfc: &mut Bfc) {
-        let y = if child.style.clear != Clear::None { y.max(bfc.clear_y(child.style.clear)) } else { y };
+        let y = if child.style.clear != Clear::None { y.max(bfc.float_clear_y(child.style.clear)) } else { y };
         let mut inner = Bfc::new();
         self.layout_block(child, cb, y, &mut inner, WidthMode::ShrinkToFit);
         let m = child.margin;
         let w = child.rect.w + m.horizontal();
         let h = child.rect.h + m.vertical();
         let left = child.flow == Flow::FloatLeft;
-        let (fx, fy) = bfc.place(left, w, h, y, cb.x, cb.width);
+        let (fx, fy) = if crate::first_letter::is_initial_letter(child) {
+            bfc.place_initial(left, w, h, y, cb.x, cb.width)
+        } else {
+            bfc.place(left, w, h, y, cb.x, cb.width)
+        };
         let dx = fx + m.left - child.rect.x;
         let dy = fy + m.top - child.rect.y;
         child.translate(dx, dy);
@@ -3096,8 +3153,17 @@ impl<'a> Layouter<'a> {
         ancestor
     }
 
+    /// The viewport rectangle where fixed boxes are being positioned.
+    fn viewport_cb(&self) -> Rect {
+        self.fixed_viewport.unwrap_or_else(|| Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height))
+    }
+
     fn layout_abs_descendants_with(&mut self, b: &mut LayoutBox, cb: Rect, inline_cbs: &HashMap<rabbithole_dom::NodeId, Rect>, ancestors: &mut HashMap<rabbithole_dom::NodeId, Option<rabbithole_dom::NodeId>>, mode: PositionedDescendants) -> bool {
         // Into a vertical subtree's logical space.
+        let saved_viewport = self.fixed_viewport;
+        if let Some(m) = b.wm_transform {
+            self.fixed_viewport = Some(crate::wm::to_logical(m, self.viewport_cb()));
+        }
         let logical_cbs;
         let (cb, inline_cbs) = match b.wm_transform {
             Some(m) => {
@@ -3178,6 +3244,7 @@ impl<'a> Layouter<'a> {
                 found |= self.layout_abs_descendants_with(child, cb, inline_cbs, ancestors, PositionedDescendants::FixedOnly);
             }
         }
+        self.fixed_viewport = saved_viewport;
         found
     }
 
@@ -3219,13 +3286,13 @@ impl<'a> Layouter<'a> {
 
     fn layout_absolute_in(&mut self, c: &mut LayoutBox, cb: Rect, static_right: bool, static_rect: Option<StaticRect>, fixed_cb: bool, columns: Option<&crate::multicol::ColPieces>) {
         let cb = if c.style.position == Position::Fixed && !fixed_cb {
-            Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height)
+            if c.is_top_layer_root() { Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height) } else { self.viewport_cb() }
         } else {
             cb
         };
         let style = c.style.clone();
         let anchored = if self.anchor_areas.is_empty() { None } else {
-            c.abs_node().and_then(|n| self.anchor_areas.areas.get(&n)).copied()
+            c.anchor_key().and_then(|n| self.anchor_areas.areas.get(&n)).copied()
         };
         let containing = cb;
         // The area is in final document coordinates, while this box is laid
@@ -3240,7 +3307,7 @@ impl<'a> Layouter<'a> {
             a
         });
         let scrolled = match self.abs_cb_scrollable {
-            Some((padding, scrollable)) if self.anchor_areas.scrollable.contains(&c.abs_node().unwrap_or_default())
+            Some((padding, scrollable)) if c.anchor_key().is_some_and(|k| self.anchor_areas.scrollable.contains(&k))
                 && (padding.x - cb.x).abs() < 0.01 && (padding.y - cb.y).abs() < 0.01 && (padding.w - cb.w).abs() < 0.01 && (padding.h - cb.h).abs() < 0.01 => scrollable,
             _ => cb,
         };
@@ -3248,7 +3315,7 @@ impl<'a> Layouter<'a> {
         // `anchor-center` aligns in the inset-modified containing block, whose
         // auto insets are zero.
         let centered = if self.anchor_areas.is_empty() || anchored.is_some() { None } else {
-            c.abs_node().and_then(|n| self.anchor_areas.centers.get(&n)).copied().map(|mut k| {
+            c.anchor_key().and_then(|n| self.anchor_areas.centers.get(&n)).copied().map(|mut k| {
                 let (dx,dy) = k.origin.map_or((0.,0.),|o| (containing.x - o.0,containing.y - o.1));
                 k.x = k.x.map(|x| x + dx);
                 k.y = k.y.map(|y| y + dy);
@@ -3258,10 +3325,20 @@ impl<'a> Layouter<'a> {
         let auto = anchored.map(|_| 0.0);
         let auto_x = auto.or(centered.and_then(|k| k.x).map(|_| 0.0));
         let auto_y = auto.or(centered.and_then(|k| k.y).map(|_| 0.0));
-        let l = style.inset.left.resolve(cb.w).or(auto_x);
-        let r = style.inset.right.resolve(cb.w).or(auto_x);
+        let mut l = style.inset.left.resolve(cb.w).or(auto_x);
+        let mut r = style.inset.right.resolve(cb.w).or(auto_x);
         let t = style.inset.top.resolve(cb.h).or(auto_y);
-        let btm = style.inset.bottom.resolve(cb.h).or(auto_y);
+        let mut btm = style.inset.bottom.resolve(cb.h).or(auto_y);
+        // Insets that cross leave an inset-modified containing block of no
+        // size at the start inset (CSS Position 3, inset-modified containing block).
+        if let (Some(start), Some(end)) = (l, r) {
+            if start + end > cb.w {
+                if self.abs_cb_rtl { l = Some(cb.w - end) } else { r = Some(cb.w - start) }
+            }
+        }
+        if let (Some(start), Some(end)) = (t, btm) {
+            if start + end > cb.h { btm = Some(cb.h - start); }
+        }
         let ml = style.margin.left.resolve_or_zero(cb.w);
         let mr = style.margin.right.resolve_or_zero(cb.w);
         let mt = style.margin.top.resolve_or_zero(cb.w);
@@ -3356,8 +3433,6 @@ impl<'a> Layouter<'a> {
         let fit_h = static_rect.is_some()
             && anchored.is_none()
             && style.height.is_auto()
-            && !style.margin.top.is_auto()
-            && !style.margin.bottom.is_auto()
             && !matches!(style.align_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
             && abs_align_fraction_bl(style.align_self, rabbithole_style::AlignMods::of_item(style.align_self, style.align_self_flags), false, false, false).is_some();
         // A replaced box's `stretch` height fills the inset-modified block.
@@ -3381,7 +3456,8 @@ impl<'a> Layouter<'a> {
             self.forced_content_height = Some(height);
         } else if let (Some(t), Some(bt), true) = (t, btm, style.height.is_auto()) {
             if c.kind != BoxKind::Image && ratio.is_none() {
-                if (anchored.is_none() && !fit_h) || style.align_self == ItemAlign::Stretch {
+                // (A table is not stretched by the insets either.)
+                if (anchored.is_none() && !fit_h && !table) || style.align_self == ItemAlign::Stretch {
                     self.forced_content_height = Some((cb.h - t - bt - mt - mb - pb_v).max(0.0));
                 }
             }
@@ -3395,7 +3471,13 @@ impl<'a> Layouter<'a> {
         let mut bfc = Bfc::new();
         // (An absolutely positioned box's `stretch` height keeps its margins.)
         let saved_ignore = std::mem::replace(&mut self.stretch_ignores_margins, (false, false));
+        // (A replaced box with only a ratio fills the space the insets and
+        // margins leave, CSS 2.1 §10.3.8; its percentages still resolve
+        // against the containing block.)
+        let fill = (c.kind == BoxKind::Image).then(|| (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr).max(0.0));
+        let saved_fill = self.abs_fill_width.replace(fill);
         self.layout_block(c, &inner_cb, cb.y, &mut bfc, mode);
+        self.abs_fill_width.set(saved_fill);
         self.stretch_ignores_margins = saved_ignore;
         self.forced_content_height = None;
         // With both insets and a definite size, auto margins share the
@@ -3404,8 +3486,16 @@ impl<'a> Layouter<'a> {
         // (An auto width that max-width / min-width changed counts as
         // specified: CSS 2.1 §10.4 recomputes with it.)
         let clamped_w = !table && style.width.is_auto() && matches!((l, r), (Some(l), Some(r)) if (c.rect.w + ml + mr - (cb.w - l - r)).abs() > 0.01);
-        let sized_w = !style.width.is_auto() || c.kind == BoxKind::Image || ratio.is_some() || clamped_w;
-        let sized_h = !style.height.is_auto() || c.kind == BoxKind::Image || ratio.is_some();
+        // So do the auto margins of a box that fits its content: one a
+        // `justify-self` / `align-self` aligns, or a table.
+        let fit_w = static_rect.is_some() && anchored.is_none() && style.width.is_auto()
+            && !matches!(style.justify_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
+            && abs_align_fraction_bl(style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags), false, false, true).is_some();
+        let table_fits = table && anchored.is_none();
+        let sized_w = !style.width.is_auto() || c.kind == BoxKind::Image || ratio.is_some() || clamped_w || fit_w
+            || table_fits && style.justify_self != ItemAlign::Stretch;
+        let sized_h = !style.height.is_auto() || c.kind == BoxKind::Image || ratio.is_some() || fit_h
+            || table_fits && style.align_self != ItemAlign::Stretch;
         let x = if let (Some(l), Some(r), true) = (l, r, sized_w) {
             let free = cb.w - l - r - c.rect.w;
             // Over-constrained: `left` is ignored in a right-to-left
@@ -3433,7 +3523,10 @@ impl<'a> Layouter<'a> {
         } else {
             if static_right { c.static_pos.0 - mr - c.rect.w } else { c.static_pos.0 + ml }
         };
-        let y = if let (Some(t), Some(bt), true) = (t, btm, sized_h) {
+        // (A stretched box too big for its insets also centers.)
+        let overflows_h = style.margin.top.is_auto() && style.margin.bottom.is_auto()
+            && matches!((t, btm), (Some(t), Some(bt)) if c.rect.h > cb.h - t - bt + 0.01);
+        let y = if let (Some(t), Some(bt), true) = (t, btm, sized_h || overflows_h) {
             let free = cb.h - t - bt - c.rect.h;
             match (style.margin.top.is_auto(), style.margin.bottom.is_auto()) {
                 (true, true) => cb.y + t + free / 2.0,
@@ -3468,9 +3561,11 @@ impl<'a> Layouter<'a> {
             let (vw,vh) = (self.ctx.viewport_width,self.ctx.viewport_height);
             let scrollable = [!viewport || self.doc_extent.0 > vw + 0.5, !viewport || self.doc_extent.1 > vh + 0.5];
             let within_icb = |pos: f32, outer: f32, (start,end): (f32,f32), (cb_start,cb_end): (f32,f32), start_is_end: bool, axis: usize, flags: rabbithole_style::AlignFlags| {
-                if !icb || outer <= end - start || flags.has(rabbithole_style::AlignFlags::UNSAFE) { return pos; }
+                // (CSS Align 3 §4.4: an overflowing box stays within the
+                // containing block where it can.)
+                if outer <= end - start || flags.has(rabbithole_style::AlignFlags::UNSAFE) { return pos; }
                 let (mut low, mut high) = (cb_start.min(start), cb_end.max(end));
-                if !flags.has(rabbithole_style::AlignFlags::SAFE) && scrollable[axis] {
+                if icb && !flags.has(rabbithole_style::AlignFlags::SAFE) && scrollable[axis] {
                     if start_is_end { low = f32::NEG_INFINITY } else { high = f32::INFINITY }
                 }
                 if outer > high - low { if start_is_end { high - outer } else { low } } else { pos.clamp(low,high - outer) }
@@ -3527,7 +3622,7 @@ impl<'a> Layouter<'a> {
                         y = c.static_pos.1 - outer_h * f + mt;
                     }
                 }
-                (Some(t), Some(bt)) if (sized_h || fit_h) && !style.margin.top.is_auto() && !style.margin.bottom.is_auto() => {
+                (Some(t), Some(bt)) if sized_h && !style.margin.top.is_auto() && !style.margin.bottom.is_auto() => {
                     if let Some(f) = abs_align_fraction_bl(al, am, false, own_y, false) {
                         let free = cb.h - t - bt - outer_h;
                         let f = centered.and_then(|k| k.y).map_or(f, |center| if free.abs() < 0.001 { f } else { (center - outer_h / 2.0 - (cb.y + t)) / free });
@@ -3592,6 +3687,9 @@ impl<'a> Layouter<'a> {
             if moved && b.clips {
                 self.refresh_scroll_extent(b);
             }
+        }
+        if b.style.position == Position::Sticky {
+            b.sticky_end_left = cb_rtl;
         }
         let mut want = (0.0, 0.0);
         if b.style.position == Position::Relative {

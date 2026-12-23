@@ -42,7 +42,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySe
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use rabbithole_engine::net::{AbortHandle, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
+use rabbithole_engine::net::{AbortHandle, Initiator, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
 use rabbithole_engine::script::WindowHost;
 use rabbithole_engine::{FileStorageBroker, IdbChange, Loader, LocalStorage, StorageBroker};
 
@@ -70,9 +70,11 @@ use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromCon
 use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
+mod document;
 mod admission;
 mod frame_gate;
 mod local_file;
+mod response;
 use admission::{Choice, Slot};
 
 // On Windows the session driver cannot tee the renderers' stderr. Count
@@ -320,6 +322,8 @@ struct TabEntry {
     crashed: AtomicBool,
     /// What the browser last asked the tab to load (see `nav`).
     nav: Mutex<nav::NavState>,
+    /// What the tab was asked to show and shows (see `document`).
+    document: Mutex<document::DocumentState>,
     /// The tab's top-level URL as the UI last asked to load it. The browser's
     /// own knowledge (never the renderer's claim): the tracker exception
     /// follows this page's site, as in thread mode.
@@ -331,6 +335,9 @@ struct TabEntry {
     blocked_base: AtomicU64,
     /// The last `PageState` handed to the UI (with the browser's count).
     last_state: Mutex<PageState>,
+    /// The `Permissions-Policy` of this top-level tab's documents, from the
+    /// responses the browser delivered.
+    policy: Mutex<frame_gate::DocumentPolicy>,
 }
 
 impl TabEntry {
@@ -843,10 +850,12 @@ impl Host {
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
             nav: Mutex::default(),
+            document: Mutex::default(),
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
             last_state: Mutex::new(PageState::default()),
+            policy: Mutex::default(),
         });
         let start_msg = ToRenderer::StartTab {
             tab,
@@ -1160,7 +1169,7 @@ fn context_navigation_checks_the_target_and_inherited_origin_before_ipc() {
         id: 1, ticket: 1, request: Request::get(url(target)), replace: false, blank, javascript_origin: None,
     };
     let inherited = |origin: &str| Some(BlankOrigin {
-        origin: origin.into(), key: origin.into(), base_url: url(&format!("{origin}/path")),
+        origin: origin.into(), key: origin.into(), file_origin: false, base_url: url(&format!("{origin}/path")),
     });
     let route = |target, blank| context_handoff_site(&a, &navigation(target, blank));
     assert_eq!(route("https://b.test/path", None).as_deref(), Some("https://b.test"));
@@ -1217,6 +1226,7 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
             }
         }
         nav::note_sent(&entry, &msg);
+        lock(&entry.document).sent(&msg);
         match &msg {
             ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } => entry.begin_navigation(&request.url),
             ToContent::LoadHtml { url, .. } => entry.begin_navigation(url),
@@ -1432,7 +1442,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
         return false;
     }
     match decoded {
-        ToBrowser::FromTab { tab, epoch, msg } => {
+        ToBrowser::FromTab { tab, epoch, mut msg } => {
             if !fds.is_empty() {
                 return false;
             }
@@ -1441,13 +1451,61 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 process.refuse("navigation", "renderer cannot report a browser handoff");
                 return false;
             }
+            // The browser's record, not the renderer's word, says who asks for
+            // a load and where the document is.
+            let scope = process.scope();
+            match &mut msg {
+                FromContent::Navigate { request, .. } | FromContent::OpenTab(request) => {
+                    let mut rebuilt = match &entry.embedded {
+                        Some(_) => lock(&entry.document).rebuild_frame(request, &scope),
+                        None => lock(&entry.document).rebuild(request, &scope),
+                    };
+                    rebuilt.dest = rabbithole_engine::net::Destination::Document;
+                    *request = rebuilt;
+                }
+                FromContent::Committed { url, source, opaque, .. } => {
+                    let mut document = lock(&entry.document);
+                    if entry.embedded.is_some() {
+                        document.committed_embedded(url, *opaque);
+                        *opaque = document.opaque;
+                    } else if let Some(known) = document.commit(url, *opaque, &scope) {
+                        *source = known;
+                        *opaque = document.opaque;
+                    } else {
+                        process.refuse("commit", "an address the tab was not given");
+                        return true;
+                    }
+                }
+                FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
+                    if !lock(&entry.document).moved(url, &scope) {
+                        process.refuse("same-document address", "another origin");
+                        return true;
+                    }
+                }
+                _ => {}
+            }
             if let (Some(embedded), FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {
                 if !embedded.take_commit(url) {
                     process.refuse("embedded navigation", "unapproved commit");
                     return false;
                 }
             }
+            // A frame opens a tab only for input it was just sent, one each.
+            if entry.embedded.is_some() && matches!(msg, FromContent::OpenTab(_)) && !lock(&entry.document).take_tab_input() {
+                return true;
+            }
+            if let (None, FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {
+                lock(&entry.policy).commit(url);
+            }
             match msg {
+                FromContent::RemoteFrames(mut snapshot) => {
+                    // Who sent it, from the browser's records only.
+                    snapshot.sender = match &entry.embedded {
+                        Some(embedded) => embedded.sender(),
+                        None => lock(&entry.policy).sender(),
+                    };
+                    (entry.sink)(tab, epoch, FromContent::RemoteFrames(snapshot));
+                }
                 FromContent::Frame(frame) => {
                     if sane(&frame) {
                         #[cfg(target_os = "android")]
@@ -1460,6 +1518,12 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 FromContent::State(mut state) => {
                     // The blocker runs here: the count is the browser's.
                     state.blocked = entry.blocked_here();
+                    // So is the permission of an embedded document to cover
+                    // the screen: its renderer only asks.
+                    if entry.embedded.as_ref().is_some_and(|embedded| !embedded.may_fullscreen()) {
+                        state.fullscreen = false;
+                        state.orientation = Default::default();
+                    }
                     *lock(&entry.last_state) = state;
                     (entry.sink)(tab, epoch, FromContent::State(state));
                 }
@@ -1712,7 +1776,9 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
         }
         ToBrowser::Download { tab, epoch, request } => {
             if let Some(entry) = process.entry(tab, epoch) {
-                start_download(process, &entry, tab, epoch, request);
+                let mut checked = lock(&entry.document).rebuild(&request, &process.scope());
+                checked.dest = request.dest;
+                start_download(process, &entry, tab, epoch, checked);
             }
         }
         ToBrowser::Sandbox { layers } => {
@@ -2087,12 +2153,11 @@ fn orb_gate(
         Some((status, headers)) => (*status, headers.as_slice()),
         None => (response.status, response.headers.as_slice()),
     };
-    let initiator = req.initiator.as_ref().or(req.referer.as_ref());
     // A chain that is somehow empty must not switch the check off.
     let url_list = if response.url_list.is_empty() { std::slice::from_ref(&response.url) } else { response.url_list.as_slice() };
     // An untyped subresource is still subject to the opaque response check.
     let mode = req.mode.or(Some(rabbithole_engine::net::RequestMode::NoCors));
-    let meta = Meta { mode, dest: req.dest, initiator, url_list, status, headers };
+    let meta = Meta { mode, dest: req.dest, client: req.client(), url_list, status, headers };
     if !orb::applies(&meta) {
         return Ok(());
     }
@@ -2172,6 +2237,18 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         Ok(request) => request,
         Err(e) => return fail(e),
     };
+    // A top-level document: the browser's own request for it, if it made one.
+    let req = match tab.as_deref().filter(|t| nav.is_some() && t.entry.embedded.is_none()) {
+        Some(t) => lock(&t.entry.document).fetch_for(&req, &process.scope()),
+        // Only the browser's record speaks for the user.
+        None => {
+            let mut req = req;
+            if nav.is_none() && process.restrict && req.dest.is_navigation() && *req.client() == Initiator::Browser {
+                req.set_client(Initiator::default());
+            }
+            req
+        }
+    };
     let mut plan = match policy::plan_net(req, &process.scope()) {
         Ok(plan) => plan,
         Err(policy::Refusal(why)) => {
@@ -2192,6 +2269,13 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         Ok(boundary) => boundary,
         Err(e) => return fail(e),
     };
+    if let Err(why) = response::limit_request(&mut plan.request) {
+        process.refuse("network", why);
+        return fail(FetchError::Other(format!("refused by the browser: {why}")));
+    }
+    if let Some(t) = tab.as_deref().filter(|t| nav.is_some() && t.entry.embedded.is_none()) {
+        lock(&t.entry.document).accepted(&plan.request);
+    }
     let fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
     let check = has_check.then(|| {
         let (process, stream) = (process.clone(), stream.clone());
@@ -2241,6 +2325,12 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         return;
     }
+    if !response::cors_allows(&plan.request, &response) {
+        if let Some(abort) = lock(&stream.abort).take() {
+            abort();
+        }
+        return fail(FetchError::Cors("a cross-origin font needs the server's permission".into()));
+    }
     let scope = OrbScope { tab: tab.as_ref().map(|t| (t.tab, t.epoch)), credentials: plan.credentials };
     let check = orb_gate(process, stream, scope, &plan.request, &mut response);
     // Admission and parsing may have outlived their initiating document.
@@ -2258,10 +2348,19 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     // Authorize a single embedded commit after all response checks, using
     // the original headers even when Fetch would hide them from a renderer.
     let headers = response.raw_head.as_ref().map_or(response.headers.as_slice(), |(_, headers)| headers.as_slice());
-    if let Err(e) = guard.approve_delivery(&response.url, headers, tab.as_deref()) {
-        if let Some(abort) = lock(&stream.abort).take() { abort(); }
-        return fail(e);
+    match guard.approve_delivery(&response.url, headers, tab.as_deref()) {
+        // What the frames above gave this document, before its response:
+        // the renderer's scripts must find it in place.
+        Ok(Some(features)) => if let Some(t) = tab.as_ref() {
+            process.send(&ToRenderer::ToTab { tab: t.tab, epoch: t.epoch, msg: ToContent::FrameGrant(features) });
+        }
+        Ok(None) => {}
+        Err(e) => {
+            if let Some(abort) = lock(&stream.abort).take() { abort(); }
+            return fail(e);
+        }
     }
+    response::trim_headers(&plan.request, &mut response);
     use rabbithole_engine::net::ResponseType;
     if response.kind == ResponseType::Opaque {
         // Check the entire chain above, then keep the final location private.
@@ -2280,6 +2379,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             content_length: response.content_length,
             kind: response.kind,
             url_list: response.url_list,
+            opaque: response.opaque,
         }),
     });
     // Element loads use Basic responses and need their bytes after ORB.
@@ -2324,7 +2424,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
 }
 
 /// `WsConnect`: the handshake and the socket pump on threads of their own.
-fn start_websocket(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Option<Url>) {
+fn start_websocket(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Initiator) {
     let Some(stream) = process.open_stream(id) else {
         process.refuse("websocket", "too many streams in flight or a reused id");
         process.send(&ToRenderer::WsOpen { id, result: Err("too many connections in flight".into()) });
@@ -2351,22 +2451,22 @@ fn start_websocket(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<Str
     }
 }
 
-fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Option<Url>, stream: &Arc<NetStream>, opened: &std::cell::Cell<bool>) {
+fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Initiator, stream: &Arc<NetStream>, opened: &std::cell::Cell<bool>) {
     let fail = |why: String| process.send(&ToRenderer::WsOpen { id, result: Err(why) });
-    let (initiator, credentials) = match policy::plan_websocket(&url, &protocols, initiator.as_ref(), &process.scope()) {
+    let (initiator, credentials) = match policy::plan_websocket(&url, &protocols, &initiator, &process.scope()) {
         Ok(plan) => plan,
         Err(policy::Refusal(why)) => {
             process.refuse("websocket", why);
             return fail(format!("refused by the browser: {why}"));
         }
     };
-    if process.restrict && !frame_gate::socket_allowed(&process.scope(), &url, &protocols, initiator.as_ref()) {
+    if process.restrict && !frame_gate::socket_allowed(&process.scope(), &url, &protocols, &initiator) {
         process.refuse("websocket", "invalid handshake or origin");
         return fail("handshake refused by the browser".into());
     }
     let tab = lock(&stream.tab).clone();
     let fetcher = process.fetcher_for(tab.as_deref(), credentials);
-    let socket = match (LocalNetworkBroker { fetcher }).websocket_connect(&url, &protocols, initiator.as_ref()) {
+    let socket = match (LocalNetworkBroker { fetcher }).websocket_connect(&url, &protocols, &initiator) {
         Ok(socket) => socket,
         Err(e) => {
             if let Some(t) = &tab {
@@ -2588,12 +2688,12 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
         window_call => {
             let Some(entry) = process.entry(tab, epoch) else { return RpcReply::None };
             let (Some(binding), Some(host)) = (&entry.binding, &entry.host) else { return RpcReply::None };
-            run_window_call(process, &scope, binding, host.as_ref(), window_call)
+            run_window_call(process, &scope, &entry, binding, host.as_ref(), window_call)
         }
     }
 }
 
-fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, host: &dyn WindowHost, call: RpcCall) -> RpcReply {
+fn run_window_call(process: &Process, scope: &Scope, entry: &TabEntry, binding: &WindowBinding, host: &dyn WindowHost, call: RpcCall) -> RpcReply {
     match call {
         RpcCall::WindowOpen(request) => RpcReply::Id(host.open(request)),
         RpcCall::WindowInfo { id } => RpcReply::Info(host.info(id)),
@@ -2610,10 +2710,12 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
             // A top-level document of another site (a navigation the browser
             // has not moved to its own process yet) does not become the
             // window's origin.
-            if policy::allow_document_origin(&origin, scope) {
-                host.document_changed(id, url, origin);
-            } else {
+            if !policy::allow_document_origin(&origin, scope) {
                 process.refuse("document origin", "an origin of another site");
+            } else if !lock(&entry.document).claims_hold(&url, &origin, scope) {
+                process.refuse("document origin", "an address the tab was not given");
+            } else {
+                host.document_changed(id, url, origin);
             }
             RpcReply::None
         }
@@ -2625,8 +2727,13 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
             RpcReply::None
         }
         RpcCall::Acknowledge { id, ticket } => RpcReply::Bool(id == binding.id && binding.acknowledge(ticket)),
-        RpcCall::PrepareBlank { id, seed } => RpcReply::Bool(id == binding.id && binding.prepare_blank(seed)),
-        RpcCall::AllowJavascript { id, key } => RpcReply::Bool(id == binding.id && binding.allow_javascript(&key)),
+        RpcCall::PrepareBlank { id, ticket } => {
+            // The blank a process installs must be of a site it hosts.
+            let origin = binding.registry().and_then(|registry| registry.prepared_origin(id, ticket));
+            let hosted = origin.is_some_and(|origin| policy::allow_document_origin(&origin, scope));
+            RpcReply::Bool(id == binding.id && hosted && binding.prepare_blank(ticket))
+        }
+        RpcCall::AllowJavascript { id, ticket } => RpcReply::Bool(id == binding.id && binding.allow_javascript(ticket)),
         // Answered in `run_call`.
         _ => RpcReply::None,
     }
@@ -2636,6 +2743,8 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
 // exercises its Binder bootstrap through the device lab instead.
 #[cfg(all(test, unix, not(target_os = "android")))]
 pub(crate) mod tests {
+    mod response;
+
     use super::*;
     use crate::gui::content::{ContentHandle, ViewSize};
     use rabbithole_engine::gfx::Color;
@@ -3613,7 +3722,7 @@ pub(crate) mod tests {
 
     fn image_request(url: &str, initiator: Option<&str>) -> Request {
         let mut r = Request::get(u(url)).with_dest(Destination::Image);
-        r.initiator = initiator.map(u);
+        r.set_client(initiator.map_or_else(Initiator::default, |i| Initiator::of(&u(i))));
         r
     }
 
@@ -3649,7 +3758,8 @@ pub(crate) mod tests {
         raw.fetch(1, image_request(&format!("{own}own"), Some(&own))).unwrap();
         assert_eq!(cookie_of("/own"), "sid=secret", "an own initiator gets the cookie");
         raw.fetch(2, image_request(&format!("{own}none"), None)).unwrap();
-        assert_eq!(cookie_of("/none"), "sid=secret", "no initiator counts as the process's own site");
+        // Cross-site, so no Lax cookie; `plan_net`'s tests cover that credentials stay allowed.
+        assert_eq!(cookie_of("/none"), "", "no initiator is cross-site");
         raw.fetch(3, image_request(&format!("{own}foreign"), Some(foreign))).unwrap();
         assert_eq!(cookie_of("/foreign"), "", "a spoofed foreign initiator sends no cookie");
         raw.fetch(4, image_request(&format!("{own}set-foreign"), Some(foreign))).unwrap();
@@ -3658,12 +3768,12 @@ pub(crate) mod tests {
         assert!(jar.lock().unwrap().script_cookies(&u(&own)).contains("planted=1"), "an own request stores the response's cookie");
         // A navigation to an own site keeps its cookies whatever linked to it.
         let mut nav = Request::get(u(&format!("{own}nav"))).with_dest(Destination::Document);
-        nav.initiator = Some(u(foreign));
+        nav.set_client(Initiator::of(&u(foreign)));
         raw.fetch(6, nav).unwrap();
         assert!(cookie_of("/nav").contains("sid=secret"));
         // A script request from a foreign initiator is evaluated without credentials.
         let mut script = Request::get(u(&format!("{own}script"))).with_dest(Destination::Empty).with_mode(RequestMode::Cors, CredentialsMode::Include);
-        script.initiator = Some(u(foreign));
+        script.set_client(Initiator::of(&u(foreign)));
         let _ = raw.fetch(7, script);
         assert_eq!(cookie_of("/script"), "");
     }
@@ -3683,7 +3793,7 @@ pub(crate) mod tests {
             assert!(matches!(&result, Err(FetchError::Other(m)) if m.contains("refused")), "{url}: {result:?}");
         }
         let mut huge = Request::post(u("http://127.0.0.1:9/"), rabbithole_engine::net::Body { content_type: "x".into(), data: vec![0; policy::MAX_BODY + 1] });
-        huge.initiator = Some(u("http://127.0.0.1/"));
+        huge.set_client(Initiator::of(&u("http://127.0.0.1/")));
         let big = raw.fetch(20, huge);
         assert!(big.is_err(), "{big:?}");
         // The refusals were logged once per kind and the process lives on.
@@ -3712,7 +3822,7 @@ pub(crate) mod tests {
         assert!(text(raw.call(3, RpcCall::CookieScript { url: own.clone() })).unwrap().contains("mine=1"));
         assert!(!jar.lock().unwrap().script_cookies(&u("http://localhost/")).contains("evil"));
         // The request-cookie calls are not served at all (they would hand out HttpOnly cookies).
-        let ctx = rabbithole_engine::net::CookieContext::new(None, &own, true, "GET");
+        let ctx = rabbithole_engine::net::CookieContext::new(&Initiator::Browser, &own, true, "GET");
         assert_eq!(text(raw.call(4, RpcCall::CookieRequestHeader { url: own.clone(), ctx: ctx.clone() })), None);
         raw.notify(RpcCall::CookieStoreResponse { url: own.clone(), ctx, values: vec!["sneaky=1".into()] });
         assert!(!text(raw.call(5, RpcCall::CookieScript { url: own })).unwrap().contains("sneaky"));
@@ -4104,7 +4214,7 @@ pub(crate) mod tests {
         let (renderer_fetcher, process) = bridge(&["http://127.0.0.1"], &cfg);
         let url = u(&format!("ws://127.0.0.1:{port}/chat"));
         let t = Duration::from_secs(10);
-        let ws = WebSocket::connect(&renderer_fetcher, &url, &[], Some(&page), None).unwrap();
+        let ws = WebSocket::connect(&renderer_fetcher, &url, &[], &Initiator::of(&page), None).unwrap();
         assert!(matches!(ws.next_event(t), Some(WsEvent::Open { .. })));
         let origin = format!("http://127.0.0.1:{port}");
         assert_eq!(ws.next_event(t), Some(WsEvent::Message(WsMessage::Text(format!("cookie:ws=1;origin:{origin}")))));
@@ -4120,7 +4230,7 @@ pub(crate) mod tests {
         // handshake. The valid connection above also checked the actual
         // Origin, cookie and bidirectional streaming on this same bridge.
         let foreign = u("http://localhost:1/");
-        let ws = WebSocket::connect(&renderer_fetcher, &url, &[], Some(&foreign), None).unwrap();
+        let ws = WebSocket::connect(&renderer_fetcher, &url, &[], &Initiator::of(&foreign), None).unwrap();
         assert!(matches!(ws.next_event(t), Some(WsEvent::Error(message)) if message.contains("refused")));
         assert!(matches!(ws.next_event(t), Some(WsEvent::Close { code: 1006, was_clean: false, .. })));
         drop(ws);
@@ -4440,8 +4550,12 @@ pub(crate) mod tests {
     }
 
     fn add_tab_with(process: &Arc<Process>, tab: u64, epoch: u64, sink: Sink) -> Arc<TabEntry> {
+        add_entry(process, tab, epoch, sink, None)
+    }
+
+    fn add_entry(process: &Arc<Process>, tab: u64, epoch: u64, sink: Sink, embedded: Option<frame_gate::EmbeddedTab>) -> Arc<TabEntry> {
         let entry = Arc::new(TabEntry {
-            embedded: None,
+            embedded,
             sink,
             binding: None,
             host: None,
@@ -4456,10 +4570,12 @@ pub(crate) mod tests {
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
             nav: Mutex::default(),
+            document: Mutex::default(),
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
             last_state: Mutex::new(PageState::default()),
+            policy: Mutex::default(),
         });
         lock(&process.tabs).insert((tab, epoch), entry.clone());
         entry
@@ -5661,7 +5777,7 @@ pub(crate) mod tests {
 
     fn element_request(url: &str, dest: Destination, initiator: &str, mode: Option<RequestMode>) -> Request {
         let mut r = Request::get(u(url)).with_dest(dest);
-        r.initiator = Some(u(initiator));
+        r.set_client(Initiator::of(&u(initiator)));
         r.mode = mode;
         if mode == Some(RequestMode::Cors) {
             // A wildcard `Access-Control-Allow-Origin` needs a request without credentials.
@@ -5911,14 +6027,250 @@ pub(crate) mod tests {
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
             nav: Mutex::default(),
+            document: Mutex::default(),
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
             last_state: Mutex::new(PageState::default()),
+            policy: Mutex::default(),
         });
         entry.begin_navigation(&u(top));
         assert!(process.add_tab(tab, epoch, entry.clone()));
         (entry, rx)
+    }
+
+    /// A renderer's own report of `msg` for tab 1.
+    fn from_tab(raw: &Raw, msg: FromContent) {
+        raw.send(&ToBrowser::FromTab { tab: 1, epoch: 1, msg });
+    }
+
+    fn committed(url: &str, client: Initiator) -> FromContent {
+        let source = crate::profile::EntrySource { client, referrer: None };
+        FromContent::Committed { url: u(url), title: String::new(), push_history: true, source, opaque: false }
+    }
+
+    #[test]
+    fn what_a_renderer_asks_of_its_document_is_rebuilt() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (_entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        let next = || until(&rx, 10, |m| matches!(m, FromContent::Navigate { .. } | FromContent::OpenTab(_))).expect("a request");
+        from_tab(&raw, committed("http://127.0.0.1:1/page", Initiator::default()));
+        let mut forged = Request::new("PUT", u("http://localhost:1/target")).with_header("x-forged", "1");
+        forged.set_client(Initiator::Browser);
+        forged.referer = Some(u("http://localhost:1/private"));
+        forged.user_activation = true;
+        from_tab(&raw, FromContent::Navigate { request: forged, push_history: true });
+        let FromContent::Navigate { request, .. } = next() else { panic!("not a navigation") };
+        assert_eq!((request.method.as_str(), request.headers.len(), request.user_activation), ("GET", 0, false));
+        assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
+        assert_eq!(request.referer, Some(u("http://127.0.0.1:1/page")));
+        // A new tab: no body unless a form sent it.
+        let json = rabbithole_engine::net::Body { content_type: "application/json".into(), data: b"{}".to_vec() };
+        let mut forged = Request::post(u("http://127.0.0.1:1/api"), json);
+        forged.set_client(Initiator::of(&u("http://localhost:1/")));
+        from_tab(&raw, FromContent::OpenTab(forged));
+        let FromContent::OpenTab(request) = next() else { panic!("not a tab") };
+        assert_eq!((request.method.as_str(), request.body.is_none()), ("GET", true));
+        assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
+    }
+
+    #[test]
+    fn only_a_press_opens_a_tab_from_a_frames_process() {
+        use crate::gui::content::{KeyInput, TouchPhase};
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (sink, rx) = sink();
+        let params = crate::gui::ipc::embedding::Embedding {
+            name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+        };
+        let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
+        let raw = Raw::new(end);
+        lock(&entry.document).committed_embedded(&u("http://127.0.0.1:1/frame"), false);
+        let touch = |phase| ToContent::Touch { seq: 1, phase, id: 1, x: 1.0, y: 1.0, mods: Default::default(), cancelable: true };
+        let down = |button| ToContent::PointerDown { x: 1.0, y: 1.0, button, mods: Default::default(), click_count: 1 };
+        let up = |button| ToContent::PointerUp { x: 1.0, y: 1.0, button, mods: Default::default(), inside: true };
+        let key = |key: &str| ToContent::Key(KeyInput { key: key.into(), code: key.into(), text: None, mods: Default::default(), repeat: false, pressed: true, clipboard: None });
+        // The tabs that `messages` to the frame let it open, asked twice.
+        let opens = |messages: Vec<ToContent>| {
+            for message in &messages {
+                lock(&entry.document).sent(message);
+            }
+            for _ in 0..2 {
+                from_tab(&raw, FromContent::OpenTab(Request::get(u("http://127.0.0.1:1/next"))));
+            }
+            from_tab(&raw, FromContent::Dialog("seen".into()));
+            std::iter::from_fn(|| until(&rx, 10, |m| matches!(m, FromContent::OpenTab(_) | FromContent::Dialog(_))))
+                .take_while(|m| !matches!(m, FromContent::Dialog(_))).count()
+        };
+        let scroll = vec![touch(TouchPhase::Start), touch(TouchPhase::Move), touch(TouchPhase::End)];
+        assert_eq!(opens(scroll), 0, "a scroll");
+        assert_eq!(opens(vec![touch(TouchPhase::Start), touch(TouchPhase::Cancel)]), 0, "a cancelled touch");
+        assert_eq!(opens(vec![down(2), up(2)]), 0, "the right button");
+        for bare in ["Escape", "Control", "Shift", "Alt", "AltGraph", "Meta", "Super", "Hyper", "CapsLock", "NumLock", "ScrollLock", "Fn", "FnLock", "Symbol", "SymbolLock"] {
+            assert_eq!(opens(vec![key(bare)]), 0, "{bare}");
+        }
+        assert_eq!(opens(vec![key("Control"), down(0), up(0)]), 1, "Ctrl and a press");
+        assert_eq!(opens(vec![touch(TouchPhase::Start), touch(TouchPhase::End), down(0), up(0)]), 1, "a tap");
+        assert_eq!(opens(vec![down(1), up(1)]), 1, "the middle button");
+        assert_eq!(opens(vec![key("Enter")]), 1, "Enter");
+    }
+
+    /// A frame's process opens a tab only for input just sent to it, one
+    /// each, as the frame's own document.
+    #[test]
+    fn what_a_frames_process_claims_of_a_new_tab_is_not_taken() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (sink, rx) = sink();
+        let params = crate::gui::ipc::embedding::Embedding {
+            name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+        };
+        let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
+        let raw = Raw::new(end);
+        lock(&entry.document).committed_embedded(&u("http://127.0.0.1:1/frame"), false);
+        let forged = || {
+            let mut request = Request::get(u("http://127.0.0.1:1/next"));
+            request.set_client(Initiator::Browser);
+            request.referer = Some(u("https://parent.test/private"));
+            request.user_activation = true;
+            FromContent::OpenTab(request)
+        };
+        let press = || lock(&entry.document).sent(&ToContent::PointerDown { x: 1.0, y: 1.0, button: 0, mods: Default::default(), click_count: 1 });
+        let marker = || from_tab(&raw, FromContent::Dialog("seen".into()));
+        let tabs = || std::iter::from_fn(|| until(&rx, 10, |m| matches!(m, FromContent::OpenTab(_) | FromContent::Dialog(_))))
+            .take_while(|m| !matches!(m, FromContent::Dialog(_))).collect::<Vec<_>>();
+        // Without input, nothing.
+        from_tab(&raw, forged());
+        marker();
+        assert_eq!(tabs().len(), 0);
+        press();
+        from_tab(&raw, forged());
+        from_tab(&raw, forged());
+        marker();
+        let got = tabs();
+        assert_eq!(got.len(), 1);
+        let FromContent::OpenTab(request) = &got[0] else { panic!("not a tab") };
+        assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
+        assert_eq!(request.referer, Some(u("http://127.0.0.1:1/frame")));
+        // So the browser refuses these whatever the frame says of itself.
+        for url in ["file:///etc/passwd", "rabbithole://settings"] {
+            assert!(!crate::gui::client_may_open(request.client(), &u(url)), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_renderer_cannot_name_an_address_or_a_source_it_was_not_given() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (_entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        for url in ["https://bank.test/", "about:home", "file:///etc/passwd", "rabbithole://settings"] {
+            from_tab(&raw, committed(url, Initiator::Browser));
+        }
+        from_tab(&raw, committed("http://127.0.0.1:1/page", Initiator::Browser));
+        let seen = until(&rx, 10, |m| matches!(m, FromContent::Committed { .. }));
+        let Some(FromContent::Committed { url, source, .. }) = seen else { panic!("no commit") };
+        assert_eq!(url, u("http://127.0.0.1:1/page"), "the first address that was its own");
+        assert_eq!(source.client, Initiator::default(), "nobody asked the browser for it");
+        from_tab(&raw, FromContent::UrlChanged { url: u("http://localhost:1/x"), push_history: true });
+        from_tab(&raw, FromContent::HistoryTraversed { delta: -1, url: u("https://bank.test/") });
+        from_tab(&raw, FromContent::UrlChanged { url: u("http://127.0.0.1:1/y"), push_history: true });
+        let seen = until(&rx, 10, |m| matches!(m, FromContent::UrlChanged { .. } | FromContent::HistoryTraversed { .. }));
+        let Some(FromContent::UrlChanged { url, .. }) = seen else { panic!("no same-document move") };
+        assert_eq!(url, u("http://127.0.0.1:1/y"));
+    }
+
+    #[test]
+    fn a_download_asked_by_a_renderer_is_not_the_users() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let port = serve_conn(move |head, mut stream| {
+            lock(&log).push(head);
+            respond(&mut stream, "application/octet-stream", "", b"file");
+        });
+        let own = format!("http://127.0.0.1:{port}/");
+        let (mut cfg, jar) = cfg_with_jar();
+        let dir = std::env::temp_dir().join(format!("rh-ipc-download-{}", std::process::id()));
+        cfg.settings.download_dir = dir.clone();
+        jar.lock().unwrap().store_from_headers(&u(&own), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into()]);
+        // A process with no web site of its own.
+        let (process, end) = rig(&[], true, &cfg);
+        let (_entry, _rx) = rig_tab(&process, 1, 1, &cfg, &own);
+        let raw = Raw::new(end);
+        let request = Request::get(u(&own)).from_client(Initiator::Browser);
+        raw.send(&ToBrowser::Download { tab: 1, epoch: 1, request });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&seen).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let head = lock(&seen).first().cloned().expect("requested").to_ascii_lowercase();
+        assert!(!head.contains("s=1") && !head.contains("sec-fetch-site: none"), "{head}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refused_request_does_not_vouch_for_its_address() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (_entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        let request = Request::get(u("about:history")).with_dest(Destination::Document);
+        raw.send(&ToBrowser::NetStartNav { id: 1, tab: 1, epoch: 1, req: request, cancellable: false, has_redirect_check: false });
+        assert!(raw.next(Duration::from_secs(10)).is_some(), "refused");
+        from_tab(&raw, committed("about:history", Initiator::Browser));
+        from_tab(&raw, committed("http://127.0.0.1:1/page", Initiator::Browser));
+        let seen = until(&rx, 10, |m| matches!(m, FromContent::Committed { .. }));
+        let Some(FromContent::Committed { url, .. }) = seen else { panic!("no commit") };
+        assert_eq!(url, u("http://127.0.0.1:1/page"), "the refused address was not shown");
+    }
+
+    #[test]
+    fn a_plain_request_claiming_the_browser_gets_no_strict_cookies() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let port = serve_conn(move |head, mut stream| {
+            lock(&log).push(head);
+            respond(&mut stream, "text/html", "", b"<p>page</p>");
+        });
+        let own = format!("http://127.0.0.1:{port}/");
+        let (cfg, jar) = cfg_with_jar();
+        jar.lock().unwrap().store_from_headers(&u(&own), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into()]);
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let request = Request::get(u(&own)).with_dest(Destination::Document).from_client(Initiator::Browser);
+        let _ = raw.fetch(1, request);
+        let head = lock(&seen).first().cloned().expect("requested").to_ascii_lowercase();
+        assert!(!head.contains("s=1") && !head.contains("sec-fetch-site: none"), "{head}");
+    }
+
+    #[test]
+    fn a_navigation_the_browser_did_not_issue_never_looks_typed() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let port = serve_conn(move |head, mut stream| {
+            lock(&log).push(head);
+            respond(&mut stream, "text/html", "", b"<p>page</p>");
+        });
+        let own = format!("http://127.0.0.1:{port}/");
+        let (cfg, jar) = cfg_with_jar();
+        jar.lock().unwrap().store_from_headers(&u(&own), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into()]);
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (_entry, _rx) = rig_tab(&process, 1, 1, &cfg, &own);
+        let raw = Raw::new(end);
+        let mut forged = Request::get(u(&own)).with_dest(Destination::Document);
+        forged.set_client(Initiator::Browser);
+        raw.send(&ToBrowser::NetStartNav { id: 1, tab: 1, epoch: 1, req: forged, cancellable: false, has_redirect_check: false });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&seen).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let head = lock(&seen).first().cloned().expect("requested").to_ascii_lowercase();
+        assert!(head.contains("l=1") && !head.contains("s=1"), "{head}");
+        assert!(head.contains("sec-fetch-site: cross-site"), "{head}");
     }
 
     #[test]
@@ -5974,6 +6326,25 @@ pub(crate) mod tests {
         lock(&entry.settings).block_trackers = false;
         assert!(tab_fetcher.request(&script(&page)).is_ok());
         assert_eq!(entry.blocked_here(), 1);
+    }
+
+    #[test]
+    fn an_embedded_renderer_cannot_claim_fullscreen_it_was_not_given() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (sink, states) = sink();
+        let params = crate::gui::ipc::embedding::Embedding {
+            name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+        };
+        add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
+        let raw = Raw::new(end);
+        let claimed = PageState { editing: true, fullscreen: true, orientation: crate::gui::content::OrientationLock::Landscape, ..PageState::default() };
+        raw.send(&ToBrowser::FromTab { tab: 1, epoch: 1, msg: FromContent::State(claimed) });
+        let Some(FromContent::State(s)) = until(&states, 10, |m| matches!(m, FromContent::State(_))) else { panic!("a state") };
+        assert!(s.editing);
+        assert!(!s.fullscreen);
+        assert_eq!(s.orientation, Default::default());
     }
 
     #[test]

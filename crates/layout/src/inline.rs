@@ -653,22 +653,10 @@ impl<'a> Layouter<'a> {
         if b.pieces.is_some() {
             return;
         }
-        // Combined-upright compositions break like their text (a letter
-        // among letters), not like atomic inlines: (child, first, last).
-        // (Only vertical lines have them.)
-        let tcy: Vec<(usize, char, char)> = if !b.style.layout_transposed {
-            Vec::new()
-        } else {
-            b.children
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.wm_tcy)
-                .filter_map(|(i, c)| match c.children.first().and_then(|r| r.items.first()) {
-                    Some(InlineItem::Text { text, .. }) => Some((i, text.chars().next()?, text.chars().next_back()?)),
-                    _ => None,
-                })
-                .collect()
-        };
+        // Combined-upright compositions and ruby pairs break like their text
+        // (a letter among letters, the base's letters), not like atomic
+        // inlines (CSS Ruby 1 §3.4): (child, first, last).
+        let tcy: Vec<(usize, char, char)> = b.children.iter().enumerate().filter(|(_, c)| c.wm_tcy || c.ruby == 1).filter_map(|(i, c)| atomic_text_ends(c).map(|(first, last)| (i, first, last))).collect();
         let pieces = self.build_pieces(&b.items, &b.style, &tcy);
         b.aligned_inline = b.items.iter().any(|it| matches!(it, InlineItem::Open { style, .. } if style.layout_vertical_align() != VerticalAlign::Baseline));
         b.fallback_text = b.items.iter().any(|it| match it {
@@ -1031,7 +1019,12 @@ impl<'a> Layouter<'a> {
             b.lines = Vec::new();
             return 0.0;
         }
-        let (rel, rel_kids) = relative_offsets(&items, b.children.len(), cb.width, cb.height);
+        let (mut rel, mut rel_kids) = relative_offsets(&items, b.children.len(), cb.width, cb.height);
+        // (Lines that are mirrored once laid out take their offsets
+        // across the line mirrored in advance.)
+        if cstyle.writing_mode == rabbithole_style::WritingMode::VerticalLr && cstyle.layout_transposed {
+            rel.iter_mut().chain(rel_kids.iter_mut()).for_each(|r| r.1 = -r.1);
+        }
         let parent_open = open_parents(&items, &cstyle);
         let in_inline = if b.aligned_inline { InlineNesting::new(&items, b.children.len()) } else { InlineNesting::default() };
         let bidi_items = items.iter().any(|it| matches!(it, InlineItem::Open { style, .. } if style.unicode_bidi != UnicodeBidi::Normal));
@@ -1161,7 +1154,15 @@ impl<'a> Layouter<'a> {
         if b.style.writing_mode == rabbithole_style::WritingMode::VerticalLr && b.style.layout_transposed {
             mirror_reflected_lines(&mut lines, &mut b.children);
         }
-        let height = self.trim_text_box(b, &mut lines, height, clear_break, self.trim_eff);
+        // (A clearing break does not let the trim cut into the floats.)
+        let clear_floor = clear_break.then(|| bfc.max_bottom() - b.content_rect.y);
+        let height = self.trim_text_box(b, &mut lines, height, clear_floor, self.trim_eff);
+        // The height of a clamped container ends at its trimmed last line.
+        if self.trim_eff.1 {
+            if let Some(c) = self.clamp.as_mut().filter(|c| outer_clamp.is_some() && c.remaining == 0 && c.bottom.is_some()) {
+                c.bottom = Some(b.content_rect.y + height);
+            }
+        }
         // Keep the natural line for scrolling, ranges and hit testing.
         // Only a marker's metrics are shared by all overflowing lines.
         let skip_last = clamped && cstyle.block_ellipsis.is_some();
@@ -1225,16 +1226,32 @@ impl<'a> Layouter<'a> {
     /// `text-box-trim` (CSS Inline 3 §6): remove the half-leading above the
     /// first line and below the last one, down to the `text-box-edge`
     /// metrics of the block's font. Returns the new content height.
-    fn trim_text_box(&mut self, b: &mut LayoutBox, lines: &mut [crate::tree::LineBox], height: f32, clear_break: bool, eff: (bool, bool)) -> f32 {
-        if (!eff.0 && !eff.1) || lines.is_empty() || b.style.writing_mode != rabbithole_style::WritingMode::HorizontalTb {
+    fn trim_text_box(&mut self, b: &mut LayoutBox, lines: &mut [crate::tree::LineBox], height: f32, clear_floor: Option<f32>, eff: (bool, bool)) -> f32 {
+        if (!eff.0 && !eff.1) || lines.is_empty() || !trims_text_box(&b.style) {
             return height;
         }
         // The first line takes its metrics from `::first-line`; the last
         // one does too when it is the first.
         let first_style = b.node.and_then(|n| crate::pseudo_style(self.ctx.styles, n, rabbithole_css::PseudoElement::FirstLine)).unwrap_or_else(|| b.style.clone());
         let last_style = if lines.len() == 1 { first_style.clone() } else { b.style.clone() };
-        let over_metric = self.text_edge_metrics(&first_style).0;
-        let under_metric = self.text_edge_metrics(&last_style).1;
+        // The distances above and below the lines' baseline to the edges at
+        // the block start and end. A central baseline sits above the
+        // alphabetic one the metrics are measured from; a `vertical-lr`
+        // line is mirrored, its line-over side at the block end.
+        let central = b.style.central_baseline();
+        let flipped = b.style.writing_mode == rabbithole_style::WritingMode::VerticalLr;
+        let mut edges = |style: &Rc<ComputedStyle>| {
+            let (mut over, mut under) = self.text_edge_metrics(style);
+            if central {
+                let m = self.text_metrics(style);
+                let shift = (m.asc - m.desc) / 2.0;
+                over -= shift;
+                under += shift;
+            }
+            if flipped { (under, over) } else { (over, under) }
+        };
+        let over_metric = edges(&first_style).0;
+        let under_metric = edges(&last_style).1;
         let mut height = height;
         let top = if eff.0 {
             let first = &lines[0];
@@ -1242,8 +1259,7 @@ impl<'a> Layouter<'a> {
         } else {
             0.0
         };
-        // (A trailing clearing break keeps its line: the clearance wins.)
-        let bottom = if !clear_break && eff.1 {
+        let bottom = if eff.1 {
             let last = &lines[lines.len() - 1];
             last.rect.bottom() - last.baseline - under_metric
         } else {
@@ -1265,8 +1281,18 @@ impl<'a> Layouter<'a> {
             }
             height -= top;
         }
-        height - bottom
+        // (Clearance below the trimmed line wins.)
+        match clear_floor {
+            Some(floor) => (height - bottom).max(floor.min(height + top)),
+            None => height - bottom,
+        }
     }
+}
+
+/// Can the lines of `style` be trimmed: horizontal ones, and vertical ones
+/// laid out in the logical space of their subtree.
+pub(crate) fn trims_text_box(style: &rabbithole_style::ComputedStyle) -> bool {
+    style.writing_mode == rabbithole_style::WritingMode::HorizontalTb || style.layout_transposed
 }
 
 /// Does the box's own `text-box-trim` trim the block start and the block end
@@ -1335,6 +1361,19 @@ struct OpenInline {
     /// moves the box's start once placed (dropped at a line end, it does
     /// not).
     pending: f32,
+}
+
+/// The first and last characters of the text of a combined composition or a
+/// ruby pair's base.
+fn atomic_text_ends(b: &LayoutBox) -> Option<(char, char)> {
+    let holder = if b.ruby == 1 { b.children.iter().find(|c| c.ruby == 2)? } else { b.children.first()? };
+    let mut texts = holder.items.iter().filter_map(|it| match it {
+        InlineItem::Text { text, .. } => Some(text.trim_matches([' ', '\t', '\n', '\r', '\u{200B}'])),
+        _ => None,
+    }).filter(|t| !t.is_empty());
+    let head = texts.next()?;
+    let tail = texts.next_back().unwrap_or(head);
+    Some((head.chars().next()?, tail.chars().next_back()?))
 }
 
 /// Original text interval, with the margin and decoration at each side.
@@ -2308,7 +2347,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     }
 
     fn place_float(&mut self, c: usize) {
-        let y = self.cur.y;
+        if !self.cur.has_content && crate::first_letter::is_initial_letter(&self.children[c]) {
+            self.prepare_initial_letter(c);
+        }
+        let mut y = self.cur.y;
         // A float behind one that waits for the next line waits too: floats
         // keep their source order (CSS 2.1 §9.5.1 rule 5).
         if !self.pending_floats.is_empty() {
@@ -2330,10 +2372,29 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
         } else {
             self.layout_float_at(c, y);
+            if crate::first_letter::is_initial_letter(&self.children[c]) && !self.lay.trim_eff.0 {
+                // The text starts below the lines the letter rises over.
+                self.cur.y += crate::first_letter::initial_letter_rise(&self.children[c].style) * self.cstyle.line_height_px();
+                y = self.cur.y;
+            }
         }
         // The current (empty) line shrinks around the new float.
         let (l, r) = self.bfc.inline_available(y, self.strut_h().max(1.0), self.content_x, self.content_w);
         self.narrow_line(l, r);
+    }
+
+    /// The line an initial letter starts: it starts below the initial
+    /// letters before it on that side, and the letter takes the line's
+    /// indent (its margin includes it).
+    #[cold]
+    fn prepare_initial_letter(&mut self, c: usize) {
+        let child = &self.children[c];
+        let margin_top = child.style.margin.top.resolve_or_zero(self.content_w);
+        let below = self.bfc.initial_bottom(child.flow == crate::tree::Flow::FloatLeft) - margin_top;
+        self.cur.y = self.cur.y.max(below);
+        if self.indented() {
+            self.cur.x -= self.indent;
+        }
     }
 
     /// Move the current line's edges to `[l, r)` (floats beside it).

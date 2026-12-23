@@ -2102,6 +2102,9 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
     if n.doc != 0 && crate::host::frame_id_of(n.doc).is_none() {
         return None;
     }
+    if n.doc == 0 && crate::env::with_env(|env| env.author_scripts_disabled()) {
+        return None;
+    }
     let attr = format!("on{ty}");
     let body = with_doc(n.doc, |doc| doc.attr(n.node, &attr).map(|s| s.to_string()))?;
     let cached = state().borrow().inline_handlers.get(&(n, ty.to_string())).cloned();
@@ -2547,6 +2550,9 @@ fn base_target(doc: &Document) -> Option<String> {
 /// choosing a navigable"): the current one, a frame ancestor, a named frame
 /// or popup, or a new popup when the embedder keeps them.
 fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<String>, noopener: bool, noreferrer: bool) {
+    if with_env(|env| env.refuses_local(&url)) {
+        return;
+    }
     let name = target.unwrap_or_default();
     let lower = name.to_ascii_lowercase();
     if name.is_empty() || lower == "_self" {
@@ -2569,6 +2575,10 @@ fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<
             with_env(|env| env.navigate_frame(id, &url.to_string()));
             return;
         }
+    }
+    // A sandbox without allow-popups opens no new browsing context.
+    if with_env(|env| env.sandbox_flags()) & crate::env::SANDBOX_NO_POPUPS != 0 {
+        return;
     }
     let request = crate::env::AuxWindowOpen { url: Some(url.clone()), name: name.clone(), noopener, noreferrer, geometry: Default::default() };
     if with_env(|env| env.open_aux_window(request)).is_some() {

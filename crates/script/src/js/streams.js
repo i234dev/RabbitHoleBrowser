@@ -2152,7 +2152,10 @@
   const N = g.__rhNative;
   const FORMATS = ['deflate', 'deflate-raw', 'gzip', 'brotli'];
   const toBytes = (chunk) => {
-    if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+    const buffer = N.isArrayBuffer(chunk);
+    // Web IDL copies a detached BufferSource as no bytes.
+    if ((buffer || ArrayBuffer.isView(chunk)) && N.bufferSourceDetached(chunk)) return new Uint8Array(0);
+    if (buffer) return new Uint8Array(chunk);
     if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     if (g.SharedArrayBuffer && chunk instanceof g.SharedArrayBuffer) throw new TypeError('The provided value is a SharedArrayBuffer.');
     throw new TypeError('The provided value is not of type \'(ArrayBuffer or ArrayBufferView)\'');
@@ -2292,6 +2295,13 @@
     if (isRSLocked(ts.readable) || isWSLocked(ts.writable)) throw dataCloneError('A TransformStream whose sides are locked cannot be transferred');
     return stash({ k: 'TS', readable: takeTransferable(ts.readable), writable: takeTransferable(ts.writable) });
   }
+  // The stream can still be transferred (nothing is moved by asking).
+  function checkTransferable(item) {
+    if (rsOf(item)) { if (isRSLocked(item)) throw dataCloneError('A ReadableStream that is locked cannot be transferred'); return; }
+    if (wsOf(item)) { if (isWSLocked(item)) throw dataCloneError('A WritableStream that is locked cannot be transferred'); return; }
+    const ts = item[S];
+    if (isRSLocked(ts.readable) || isWSLocked(ts.writable)) throw dataCloneError('A TransformStream whose sides are locked cannot be transferred');
+  }
   function receiveTransferable(id) {
     const entry = transferTable.get(id);
     if (!entry) return undefined;
@@ -2331,7 +2341,7 @@
     // Registers the stream transfer steps with the structured clone codec.
     installTransfer: (codec) => {
       if (!codec.transferables) return;
-      codec.transferables.push({ is: isTransferableStream, take: takeTransferable });
+      codec.transferables.push({ is: isTransferableStream, check: checkTransferable, take: takeTransferable });
       codec.platform.push({ kind: 'xfer', encode: () => null, decode: receiveTransferable });
     },
   });

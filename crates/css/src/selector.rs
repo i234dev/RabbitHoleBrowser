@@ -289,6 +289,8 @@ pub enum PseudoElement {
     SpellingError,
     GrammarError,
     TargetText,
+    /// Find-in-page matches (`::search-text`), a highlight pseudo-element.
+    SearchText,
     /// Anonymous details summary box, with no author-facing selector.
     DetailsSummary,
 }
@@ -302,6 +304,8 @@ pub enum VtKind {
     Group,
     /// `::view-transition-image-pair(...)`
     ImagePair,
+    /// `::view-transition-group-children(...)`
+    Children,
     /// `::view-transition-old(...)`
     Old,
     /// `::view-transition-new(...)`
@@ -817,9 +821,19 @@ impl<'a> SelectorParser<'a> {
                             }
                             // Highlight pseudo-elements take no user-action
                             // pseudo-classes (CSS Pseudo-Elements 4 §3.2).
-                            if matches!(c.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::Highlight(_)))
+                            if matches!(c.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::SearchText | PseudoElement::Highlight(_)))
                                 && matches!(p, Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin) {
                                 return None;
+                            }
+                            // `::search-text` takes only `:current`, plain or
+                            // negated (CSS Pseudo-Elements 4 §3.3).
+                            if c.pseudo_element == Some(PseudoElement::SearchText) {
+                                let current = |at: usize| matches!(self.toks.get(at), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("current"));
+                                let plain = matches!(p, Pseudo::NeverState) && current(self.pos - 1);
+                                let negated = matches!(p, Pseudo::Not(_)) && self.pos >= 3 && current(self.pos - 2) && self.toks.get(self.pos - 3) == Some(&Token::Colon);
+                                if !plain && !negated {
+                                    return None;
+                                }
                             }
                             // `:only-child` of a functional view transition
                             // pseudo-element is part of what it selects.
@@ -960,6 +974,7 @@ impl<'a> SelectorParser<'a> {
                     "spelling-error" if pseudo_element => Some(PseudoElement::SpellingError),
                     "grammar-error" if pseudo_element => Some(PseudoElement::GrammarError),
                     "target-text" if pseudo_element => Some(PseudoElement::TargetText),
+                    "search-text" if pseudo_element => Some(PseudoElement::SearchText),
                     _ => None,
                 };
                 if self.in_has && (pseudo_element || element.is_some()) { return None; }
@@ -977,7 +992,7 @@ impl<'a> SelectorParser<'a> {
                     // Only the `-webkit-` prefix is accepted for compatibility.
                     let valid = lname.starts_with("-webkit-")
                         || matches!(lname.as_str(), "cue" | "cue-region" | "view-transition" | "details-content" | "checkmark" | "picker-icon"
-                            | "column" | "scroll-marker" | "scroll-marker-group" | "search-text" | "slider-thumb" | "slider-track" | "slider-fill" | "first-letter" | "first-line" | "spelling-error"
+                            | "column" | "scroll-marker" | "scroll-marker-group" | "slider-thumb" | "slider-track" | "slider-fill" | "first-letter" | "first-line" | "spelling-error"
                             | "grammar-error" | "target-text");
                     if !valid {
                         self.unknown_pseudo = true;
@@ -1086,7 +1101,7 @@ impl<'a> SelectorParser<'a> {
                     if lname == "view-transition" {
                         return None;
                     }
-                    if matches!(lname.as_str(), "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new") {
+                    if matches!(lname.as_str(), "view-transition-group" | "view-transition-group-children" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new") {
                         // `<pt-name-selector> <pt-class-selector>? | <pt-class-selector>`:
                         // `*` or a <custom-ident>, then `.class`es (no spaces).
                         let toks: &[Token] = {
@@ -1119,6 +1134,7 @@ impl<'a> SelectorParser<'a> {
                         self.vt_pseudo = 2;
                         let kind = match lname.as_str() {
                             "view-transition-group" => VtKind::Group,
+                            "view-transition-group-children" => VtKind::Children,
                             "view-transition-image-pair" => VtKind::ImagePair,
                             "view-transition-old" => VtKind::Old,
                             _ => VtKind::New,
@@ -1184,7 +1200,7 @@ impl<'a> SelectorParser<'a> {
                             }
                         }
                         // (Highlight pseudo-elements cannot be negated.)
-                        if lname == "not" && list.iter().any(|s| matches!(s.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::Highlight(_)))) {
+                        if lname == "not" && list.iter().any(|s| matches!(s.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::SearchText | PseudoElement::Highlight(_)))) {
                             return None;
                         }
                         if lname != "not" { list.retain(|s| s.pseudo_element.is_none()); }
@@ -2665,7 +2681,11 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::ActiveViewTransition => doc.view_transition_types().is_some() && doc.html_element() == Some(node),
             Pseudo::ActiveViewTransitionType(types) => {
                 doc.html_element() == Some(node)
-                    && doc.view_transition_types().is_some_and(|active| types.iter().any(|t| active.contains(t)))
+                    // (`none` and `-ua-` types are reserved: they never
+                    // match, CSS View Transitions 2 §types.)
+                    && doc.view_transition_types().is_some_and(|active| types.iter()
+                        .filter(|t| !t.eq_ignore_ascii_case("none") && !t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("-ua-")))
+                        .any(|t| active.contains(t)))
             }
             Pseudo::Scope => match state.scope {
                 Some(scope) => node == scope,

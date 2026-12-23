@@ -745,7 +745,8 @@ fn resolve(base: &Url, reference: &str) -> Option<String> {
         return None;
     }
     let u = base.join(r)?;
-    matches!(u.scheme.as_str(), "http" | "https" | "file").then(|| u.to_string())
+    // Only a local article may point at local files.
+    (matches!(u.scheme.as_str(), "http" | "https") || u.scheme == "file" && base.scheme == "file").then(|| u.to_string())
 }
 
 fn site_name(doc: &Document, base: &Url) -> Option<String> {

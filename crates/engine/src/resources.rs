@@ -133,10 +133,11 @@ impl Engine {
 
     /// Fetch stylesheets (and their imports) in the background.
     pub(crate) fn start_css_loads(&self, page: &mut Page, urls: Vec<CssRequest>) {
+        let loader = self.resource_loader(page);
         let res = &mut page.resources;
         let mut fresh = Vec::new();
         for u in urls {
-            if res.css_in_flight.insert(u.url.without_fragment().to_string()) {
+            if res.css_in_flight.insert(loader.css_request_key(&u)) {
                 fresh.push(u);
             }
         }
@@ -144,12 +145,11 @@ impl Engine {
             return;
         }
         res.clock.get_or_insert(self.start);
-        let loader = self.resource_loader(page);
         let tx = page.resources.tx.clone();
         let env = crate::page_media_env(page, self.scripting, self.device_pixel_ratio);
         std::thread::spawn(move || {
             loader.fetch_css_with_imports(&fresh, env);
-            let _ = tx.send(Done::Css(fresh.iter().map(|r| r.url.without_fragment().to_string()).collect()));
+            let _ = tx.send(Done::Css(fresh.iter().map(|r| loader.css_request_key(r)).collect()));
         });
     }
 

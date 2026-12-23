@@ -54,6 +54,7 @@ use rabbithole_engine::gfx::{Image, Rect};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::{LocalStorage, Loader, Modifiers, Viewport};
 use super::browsing_context::{BlankOrigin, WindowBinding};
+use crate::profile::EntrySource;
 
 use crate::gui::loader::{DownloadEvent, LoadResult};
 
@@ -174,6 +175,14 @@ pub struct KeyInput {
 pub enum ToContent {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteLoaded { id: u64, navigation: u64, document: u64 },
+    /// The browser's answer to which policy features this embedded document
+    /// got from the frames above; sent before its response.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    FrameGrant(rabbithole_engine::FeatureSet),
+    /// The document in this remote frame is (or no longer is) fullscreen:
+    /// its element here follows.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    RemoteFullscreen { id: u64, navigation: u64, on: bool },
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -263,7 +272,8 @@ pub enum ToContent {
     /// Read the manifest and icon links ("Add to home screen").
     ShortcutLinks,
     /// Show the reader view (about:reader?url=source) of the page at `source`.
-    ShowReader { source: Url, push_history: bool },
+    /// `client`: who asked, the user only when the browser's own UI did.
+    ShowReader { source: Url, push_history: bool, client: rabbithole_engine::net::Initiator },
     Settings(ContentSettings),
     /// Render the page to a PDF file.
     PrintPdf(PathBuf),
@@ -285,6 +295,12 @@ pub enum ToContent {
     /// compare what the UI shows ahead of a repaint with the repaint.
     #[cfg(test)]
     RepaintEveryScroll,
+    /// Tests: answer `Ok` once everything sent before has been handled and
+    /// nothing that would change the frame is left to do; after every turn
+    /// that is not there yet, answer `Err` with what is left. With `timers`
+    /// false, pending timers and animation frames do not count.
+    #[cfg(test)]
+    TestIdle { reply: std::sync::mpsc::Sender<Result<(), &'static str>>, timers: bool },
     /// Tests: the page takes touch input as on Android (`touch_compat`).
     #[cfg(test)]
     TestTouchCompat,
@@ -407,8 +423,9 @@ pub enum FromContent {
     /// whether a listener cancelled it, and the effective `touch-action`
     /// bits at the touch point (see `touch::TOUCH_ACTION_*`).
     TouchAck { seq: u32, prevented: bool, touch_action: u8 },
-    /// A new document replaced the old one (first paint follows).
-    Committed { url: Url, title: String, push_history: bool },
+    /// A new document replaced the old one (first paint follows). `opaque`:
+    /// its origin is, whatever its address (a sandboxed response).
+    Committed { url: Url, title: String, push_history: bool, source: EntrySource, opaque: bool },
     /// Load progress after the commit (None = finished).
     Loading(Option<&'static str>),
     Title(String),
@@ -431,7 +448,7 @@ pub enum FromContent {
     Navigate { request: Request, push_history: bool },
     /// The browser's forwarder stopped a context navigation before IPC.
     ContextHandoff { site: String, command: ToContent },
-    OpenTab(Url),
+    OpenTab(Request),
     OpenContext(u64),
     FocusContext(u64),
     CloseContext(u64),
@@ -464,6 +481,9 @@ pub enum FromContent {
     Crashed(String),
     /// Answer to `ToContent::ShortcutLinks`.
     ShortcutLinks(crate::gui::shortcut::PageLinks),
+    /// The history entry the UI is on is another document after all: load
+    /// it as the UI recorded it.
+    ReloadEntry(Url),
 }
 
 /// Callback receiving a tab's messages: (tab id, epoch, message). Called
@@ -575,6 +595,13 @@ impl ContentHandle {
     /// Start a content thread for a tab in the browser or a renderer process,
     /// according to the renderer mode.
     pub fn spawn(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
+        #[cfg(test)]
+        if STAND_IN_RENDERERS.get() {
+            let (mut handle, _) = Self::detached(tab_id, epoch, config.site);
+            // No such process: only the browser's bookkeeping sees it.
+            handle.renderer_pid = Some(i32::MAX as u32);
+            return handle;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if super::ipc::host::enabled() {
             return Self::spawn_remote(tab_id, epoch, config, sink);
@@ -697,6 +724,42 @@ impl ContentHandle {
     pub fn busy_since(&self) -> Option<u64> {
         let since = self.busy.load(Ordering::Relaxed);
         (since != 0).then_some(since)
+    }
+}
+
+#[cfg(test)]
+rabbithole_tls::thread_local! {
+    static STAND_IN_RENDERERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While this lives, `spawn` on this thread hands out handles that look bound
+/// to a renderer and have none, so tests of the browser's own state run on
+/// every platform.
+#[cfg(test)]
+pub(in crate::gui) struct StandInRenderers;
+
+#[cfg(test)]
+impl StandInRenderers {
+    pub(in crate::gui) fn new() -> Self {
+        STAND_IN_RENDERERS.set(true);
+        StandInRenderers
+    }
+}
+
+#[cfg(test)]
+impl Drop for StandInRenderers {
+    fn drop(&mut self) {
+        STAND_IN_RENDERERS.set(false);
+    }
+}
+
+#[cfg(test)]
+impl ContentHandle {
+    /// A handle nothing serves: the test reads what was sent to it.
+    pub(in crate::gui) fn detached(tab_id: u64, epoch: u64, site: Option<String>) -> (ContentHandle, impl Fn() -> Vec<ToContent>) {
+        let (tx, rx) = channel();
+        let handle = ContentHandle { tab_id, epoch, recovery_url: None, tx, busy: Arc::default(), window_context: None, renderer_pid: None, site, admission_rejected: false };
+        (handle, move || rx.try_iter().filter_map(|m| match m { Inbox::Ui(msg) => Some(msg), _ => None }).collect())
     }
 }
 

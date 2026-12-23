@@ -42,6 +42,38 @@ pub struct Image {
     /// stills so the pixels can be reduced to the displayed size (a
     /// *display variant*) and decoded again at full size when needed.
     pub source: Option<Arc<ImageSource>>,
+    /// Where the pixels of a loaded resource came from. It decides which
+    /// documents may read them back; `None` (unknown) is read by none.
+    pub access: Option<Arc<ImageAccess>>,
+}
+
+/// HTML "origin-clean" for the response an image was decoded from.
+#[derive(Debug)]
+pub struct ImageAccess {
+    /// The origin of every URL of the response: the request's, each
+    /// redirect target and the final one (`null`: opaque, such as
+    /// `file:`). Empty for a resource no server had a part in (`data:`, `blob:`), which every document may
+    /// read.
+    pub origins: Vec<String>,
+    /// The CORS request it answered: (`Origin` sent, with credentials), and
+    /// whether the response allowed it.
+    pub cors: Option<(String, bool, bool)>,
+}
+
+impl ImageAccess {
+    fn same_origin(&self, origin: &str) -> bool {
+        self.origins.iter().all(|o| o == origin)
+    }
+
+    /// Whether a document of `origin` may read the pixels it loaded with the
+    /// `crossorigin` setting `credentials` (`None`: without the attribute,
+    /// else whether it asks to send credentials).
+    pub fn readable_by(&self, origin: &str, credentials: Option<bool>) -> bool {
+        // An opaque origin ("null") is the same as no other.
+        self.origins.is_empty()
+            || (origin != "null" && self.same_origin(origin))
+            || matches!((&self.cors, credentials), (Some((o, c, true)), Some(asked)) if o == origin && *c == asked)
+    }
 }
 
 // Tiles are rastered on other threads from the same display list: its images
@@ -459,7 +491,7 @@ impl Image {
     /// Keep a producer's immutable RGBA allocation for the lifetime of the image.
     pub fn from_shared_rgba(width: u32, height: u32, rgba: Arc<Vec<u8>>) -> Image {
         debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
-        Image { width, height, rgba, video_frame: false, frame_raster: false, natural_width: width, natural_height: height, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None }
+        Image { width, height, rgba, video_frame: false, frame_raster: false, natural_width: width, natural_height: height, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None, access: None }
     }
 
     /// Marker image for a failed load (1×1 transparent, natural size 0).
@@ -595,6 +627,16 @@ impl Image {
         self.resized(nw, nh)
     }
 
+    /// Note where the pixels came from (also the stored ones of a turned
+    /// picture).
+    pub fn with_access(mut self, access: Arc<ImageAccess>) -> Image {
+        if let Some(stored) = self.unoriented.take() {
+            self.unoriented = Some(Arc::new(Arc::unwrap_or_clone(stored).with_access(access.clone())));
+        }
+        self.access = Some(access);
+        self
+    }
+
     /// Keep the encoded bytes this still was decoded from (large raster
     /// images only), so display variants can be made and undone.
     pub fn with_source(mut self, bytes: &[u8]) -> Image {
@@ -651,7 +693,9 @@ impl Image {
 
     /// Decode the kept bytes again at full size (natural size kept).
     pub fn decode_again(&self) -> Option<Image> {
-        self.source.as_ref()?.decode(self.natural_width, self.natural_height)
+        let mut full = self.source.as_ref()?.decode(self.natural_width, self.natural_height)?;
+        full.access = self.access.clone();
+        Some(full)
     }
 
     /// Box-filtered copy at `nw`×`nh` pixels (natural size preserved).
@@ -666,7 +710,7 @@ impl Image {
         Image { width: nw, height: nh, rgba: Arc::new(rgba), video_frame: self.video_frame, frame_raster: self.frame_raster, natural_width: self.natural_width, natural_height: self.natural_height, anim, broken: self.broken, no_ratio: self.no_ratio, vector: self.vector.clone(), unoriented: self.unoriented.as_ref().map(|u| {
             let swapped = u.width == self.height && u.height == self.width && self.width != self.height;
             Arc::new(if swapped { u.resized(nh, nw) } else { u.resized(nw, nh) })
-        }), source: self.source.clone() }
+        }), source: self.source.clone(), access: self.access.clone() }
     }
 
     /// Encode the current frame as PNG.

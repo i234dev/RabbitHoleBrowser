@@ -400,12 +400,13 @@ pub fn click_request(engine: &Engine, page: &mut Page, action: ClickAction, out:
         return Some(n.request);
     }
     match action {
-        ClickAction::Navigate { url, new_tab } => {
+        ClickAction::Navigate { url, new_tab, referrer_policy } => {
+            let request = Request::get(url).with_referer(page.url.clone()).from_client(page.client()).with_referrer_policy(referrer_policy.unwrap_or(page.referrer_policy));
             if new_tab {
-                out.new_windows.push(url);
+                out.new_windows.push(request);
                 None
             } else {
-                Some(Request::get(url).with_referer(page.url.clone()))
+                Some(request)
             }
         }
         ClickAction::Submit { form, submitter } => submit_request(engine, page, form, submitter, out),

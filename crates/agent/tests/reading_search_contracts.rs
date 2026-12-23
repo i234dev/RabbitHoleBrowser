@@ -10,7 +10,7 @@ fn fixture(name: &str) -> (Agent, String) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let base = rabbithole_engine::reftest::serve_dir(root).expect("fixture server");
     let url = format!("{base}{name}");
-    let mut agent = Agent::new(Config { profile_dir: None, settle_cap: Duration::from_secs(3), ..Config::default() });
+    let mut agent = Agent::new(Config { profile_dir: None, settle_cap: Duration::from_secs(3), allow_local: true, ..Config::default() });
     ok(&mut agent, "open", json!({"url":url}));
     (agent, url)
 }

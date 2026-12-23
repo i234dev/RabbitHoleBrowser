@@ -158,7 +158,7 @@ fn apply_click_navigation(engine: &Engine, page: &mut Page, up: PointerUp) {
     if up.outcome.navigation.is_some() {
         return;
     }
-    if let ClickAction::Navigate { url, new_tab: false } = up.action {
+    if let ClickAction::Navigate { url, new_tab: false, .. } = up.action {
         let current = page.location_url();
         if current.without_fragment() == url.without_fragment() && (current.fragment.is_some() || url.fragment.is_some()) {
             let push = current != url;
@@ -241,6 +241,29 @@ impl Finger {
     }
 }
 
+/// A user scroll by (dx, dy) over viewport point `at`, as the app applies
+/// it: the scroller there, else the page, then its `scroll` event.
+fn user_scroll(engine: &Engine, page: &mut Page, at: (f32, f32), dx: f32, dy: f32) {
+    let doc = (at.0 + page.page_scroll.0, at.1 + page.page_scroll.1);
+    let container = page.layout.scroll_container_under_axes(&page.doc, doc, at, (dx != 0.0, dy != 0.0)).map(|i| i.node);
+    if engine.scroll_at_view(page, doc, at, dx, dy) {
+        if let Some(node) = container {
+            let _ = engine.dispatch_event(page, node, "scroll", rabbithole_engine::script::EventInit::simple(false, false));
+        }
+        return;
+    }
+    if engine.overscroll_contained(page, doc, at, dx, dy) {
+        return;
+    }
+    let max = ((page.content_width() - page.viewport.width).max(0.0), (page.content_height() - page.viewport.height).max(0.0));
+    let (sx, sy) = page.page_scroll;
+    let to = ((sx + dx).clamp(0.0, max.0), (sy + dy).clamp(0.0, max.1));
+    if to != (sx, sy) {
+        engine.set_page_scroll(page, to.0, to.1);
+        let _ = engine.dispatch_window_event(page, "scroll");
+    }
+}
+
 /// Pan the scroller under the finger, else the page, by the finger's travel
 /// since the last step.
 fn touch_pan(engine: &Engine, page: &mut Page, f: &mut Finger) {
@@ -249,13 +272,7 @@ fn touch_pan(engine: &Engine, page: &mut Page, f: &mut Finger) {
     if dx == 0.0 && dy == 0.0 {
         return;
     }
-    let doc = (f.pos.0 + page.page_scroll.0, f.pos.1 + page.page_scroll.1);
-    if engine.scroll_at_view(page, doc, f.pos, dx, dy) {
-        return;
-    }
-    let max = ((page.content_width() - page.viewport.width).max(0.0), (page.content_height() - page.viewport.height).max(0.0));
-    let (sx, sy) = page.page_scroll;
-    engine.set_page_scroll(page, (sx + dx).clamp(0.0, max.0), (sy + dy).clamp(0.0, max.1));
+    user_scroll(engine, page, f.pos, dx, dy);
 }
 
 /// One action of a touch pointer source: the events of a finger, with the
@@ -383,7 +400,12 @@ fn perform_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Result<
                             let _ = engine.pointer_down_counted(page, px, py, button, m, count);
                         }
                         ("wheel", "scroll") => {
-                            let _ = engine.scroll_at(page, num(&a["x"]), num(&a["y"]), num(&a["deltaX"]), num(&a["deltaY"]));
+                            // Scripts see the wheel first and may cancel it.
+                            let (x, y, dx, dy) = (num(&a["x"]), num(&a["y"]), num(&a["deltaX"]), num(&a["deltaY"]));
+                            let (prevented, _) = engine.wheel(page, x, y, dx, dy, m);
+                            if !prevented {
+                                user_scroll(engine, page, (x, y), dx, dy);
+                            }
                         }
                         ("pointer", "pointerUp") => {
                             let count = pressed_click.take().filter(|(pressed, _)| *pressed == button).map_or(1, |(_, count)| count);

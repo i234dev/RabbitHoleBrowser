@@ -2780,6 +2780,27 @@ fn host_exit_leaves_fullscreen_in_the_frame_and_its_parent() {
     assert!(!page.exit_fullscreen_all());
 }
 
+/// The frame element is fullscreen for the document in it, not for whatever
+/// the frame shows next.
+#[test]
+fn navigating_a_fullscreen_frame_leaves_fullscreen() {
+    let mut e = engine();
+    let inner = r#"<style>body{margin:0}</style><button id="b" style="width:100px;height:40px">go</button>
+        <script>document.getElementById('b').addEventListener('click', () => document.body.requestFullscreen());</script>"#;
+    let mut page = load(
+        &mut e,
+        &format!(r#"<body style="margin:0"><script>window.changes = 0; document.addEventListener('fullscreenchange', () => {{ changes++; }});</script>
+            <iframe id="f" allowfullscreen style="border:0;width:300px;height:200px" srcdoc="{}"></iframe>"#, escape_attr(inner)),
+    );
+    e.click_at(&mut page, 50.0, 20.0, Modifiers::default());
+    settle(&e, &mut page);
+    assert!(page.fullscreen_active());
+    eval(&e, &mut page, "document.getElementById('f').srcdoc = '<p>next</p>'");
+    settle(&e, &mut page);
+    assert!(!page.fullscreen_active());
+    assert_eq!(eval(&e, &mut page, "String(document.fullscreenElement) + changes"), "null2");
+}
+
 /// `navigator.language(s)` report the `Accept-Language` the requests carry,
 /// so markup a server picked by that header agrees with what scripts see.
 #[test]
@@ -3260,4 +3281,26 @@ fn typed_paint_order_follows_adoption_and_frame_retirement() {
         return [before,after,type(),b.attributeStyleMap===m,b.style.paintOrder].join('/');
     })()"#);
     assert_eq!(out, "CSSKeywordValue/CSSStyleValue/CSSKeywordValue/true/stroke");
+}
+
+#[test]
+fn setting_the_same_frame_src_again_loads_it_again() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, "<!doctype html><iframe></iframe>");
+    eval(&engine, &mut page, "window.loads = 0; const frame = document.querySelector('iframe'); frame.onload = () => window.loads++; frame.src = 'data:text/html,a'");
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "window.loads"), "1");
+    eval(&engine, &mut page, "frame.src = frame.src");
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "window.loads"), "2");
+}
+
+#[test]
+fn overscroll_behavior_on_a_frame_root_keeps_the_scroll_inside() {
+    let mut engine = engine();
+    let page = load(&mut engine, r#"<!doctype html><style>body { margin: 0 } iframe { display: block; border: 0; width: 200px; height: 100px }</style>
+        <iframe srcdoc="<style>:root { overscroll-behavior-y: contain }</style>"></iframe>"#);
+    assert!(engine.overscroll_contained(&page, (50.0, 50.0), (50.0, 50.0), 0.0, -10.0));
+    assert!(!engine.overscroll_contained(&page, (50.0, 50.0), (50.0, 50.0), -10.0, 0.0));
+    assert!(!engine.overscroll_contained(&page, (50.0, 300.0), (50.0, 300.0), 0.0, -10.0));
 }

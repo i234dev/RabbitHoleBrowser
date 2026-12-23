@@ -21,12 +21,14 @@ pub(crate) struct Resolver<'a> {
     pub base: &'a Url,
     pub referrer_policy: ReferrerPolicy,
     pub cache: &'a Cache,
+    /// The document's Resource Timing records.
+    pub timings: &'a crate::ResourceTimings,
 }
 
 impl<'a> Resolver<'a> {
     pub fn for_page(loader: &'a Loader, page: &'a Page) -> Self {
         Self { loader, page_url: &page.url, inherited_origin: page.frame_origin.as_deref(), document: &page.url,
-            base: &page.base_url, referrer_policy: page.referrer_policy, cache: &page.svg_filters }
+            base: &page.base_url, referrer_policy: page.referrer_policy, cache: &page.svg_filters, timings: &page.resource_timings }
     }
 
     fn within_budget(&self) -> bool {
@@ -46,8 +48,9 @@ impl<'a> Resolver<'a> {
             .with_referer(self.page_url.clone())
             .with_referrer_policy(self.referrer_policy)
             .with_mode(RequestMode::SameOrigin, CredentialsMode::SameOrigin);
-        request.initiator = Some(Url::parse_absolute(&origin)?);
+        request.set_client(rabbithole_net::Initiator::page(&origin)?);
         let mut fetcher = self.loader.fetcher.clone();
+        crate::report_timings_to(&mut fetcher, self.timings);
         fetcher.max_body = 32 * 1024 * 1024;
         let response = fetcher.request(&request).ok()?;
         ((200..300).contains(&response.status) && response.url.origin() == origin).then_some(response)

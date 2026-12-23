@@ -41,6 +41,8 @@ pub struct BrokeredResponse {
     pub content_length: Option<u64>,
     pub kind: ResponseType,
     pub url_list: Vec<Url>,
+    /// See [`crate::Response::opaque`].
+    pub opaque: bool,
     /// The real status and headers of an opaque response (its own are empty),
     /// for Opaque Response Blocking in the browser; None from a renderer.
     pub raw_head: Option<(u16, Vec<(String, String)>)>,
@@ -84,10 +86,10 @@ pub trait NetworkBroker: Send + Sync {
     fn read_file(&self, url: &Url) -> Result<Response, FetchError>;
 
     /// Open a WebSocket (`ws:`/`wss:` URL, already validated by the caller):
-    /// handshake, cookies, Origin and blocker in the browser. `initiator` is
+    /// handshake, cookies, Origin and blocker in the browser. `client` is
     /// the document URL. Blocks until the handshake finished; the error is
     /// the message for the script's `error` event.
-    fn websocket_connect(&self, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<BrokeredSocket, String>;
+    fn websocket_connect(&self, url: &Url, protocols: &[String], client: &crate::Initiator) -> Result<BrokeredSocket, String>;
 }
 
 impl std::fmt::Debug for dyn NetworkBroker {
@@ -121,8 +123,8 @@ impl NetworkBroker for LocalNetworkBroker {
         self.fetcher.read_file_local(url)
     }
 
-    fn websocket_connect(&self, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<BrokeredSocket, String> {
+    fn websocket_connect(&self, url: &Url, protocols: &[String], client: &crate::Initiator) -> Result<BrokeredSocket, String> {
         let _browser = transport::browser_side();
-        crate::websocket::connect_raw(&self.fetcher, url, protocols, initiator)
+        crate::websocket::connect_raw(&self.fetcher, url, protocols, client)
     }
 }

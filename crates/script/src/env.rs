@@ -49,6 +49,17 @@ pub const SANDBOX_NO_DOWNLOADS: u32 = 8;
 /// Popups opened by the document keep its sandbox (no allow-popups-to-escape-sandbox).
 pub const SANDBOX_KEEP_IN_POPUPS: u32 = 16;
 
+/// What script may see of a linked stylesheet.
+#[derive(Debug, Clone)]
+pub enum LinkedSheet {
+    /// The text its CSSOM rules come from.
+    Text(std::sync::Arc<str>),
+    /// Loaded, but the document may not read its rules.
+    NotReadable,
+    /// Not fetched (yet), or refused.
+    NotLoaded,
+}
+
 pub trait HostEnv {
     fn indexed_db_registry(&self) -> Option<crate::IndexedDbRegistry> { None }
     /// Reserved client supplied when committing a service-worker navigation.
@@ -71,9 +82,28 @@ pub trait HostEnv {
     fn document_is_interactive(&self) -> bool { false }
     /// Effective origin, including inheritance by an initial about:blank.
     fn security_origin(&self) -> String { self.document_url().origin() }
+    /// The sheet of the stylesheet `<link>` element `node`, of this document
+    /// or of the scriptable frame `frame`, as script may see it.
+    fn linked_sheet(&mut self, _frame: Option<u64>, _node: NodeId) -> LinkedSheet { LinkedSheet::NotLoaded }
     /// The document has an opaque origin because a sandbox without
     /// `allow-same-origin` applies: no storage, cookies or `document.domain`.
     fn opaque_origin(&self) -> bool { false }
+    /// The document's sandbox lets none of its own script run.
+    fn author_scripts_disabled(&self) -> bool { false }
+    /// The document has no `localStorage` or `sessionStorage` area.
+    fn storage_denied(&self) -> bool { self.opaque_origin() }
+    /// The origin as the embedder tells origins apart: unlike
+    /// [`HostEnv::security_origin`], two opaque origins may differ.
+    fn origin_identity(&self) -> String { self.security_origin() }
+    /// The fetcher for a service worker's own requests: what it fetches is
+    /// made for the worker, not for this document, and listed in no
+    /// document's resource timing. None: an environment with no network of
+    /// its own to offer.
+    fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> { None }
+    /// The fetcher for a request this document makes now and whoever is
+    /// running later may send (a service worker letting it through): `req`
+    /// is stamped as this document's, and its timing goes to this document.
+    fn request_fetcher(&mut self, _req: &mut Request) -> Option<rabbithole_net::Fetcher> { None }
     /// Frame `id` exists with a document this realm may not access.
     fn frame_cross_origin(&mut self, _id: u64) -> bool { false }
     /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).
@@ -120,6 +150,9 @@ pub trait HostEnv {
     }
     /// Border box of a node in document coordinates (after `ensure_layout`).
     fn node_rect(&mut self, node: NodeId) -> Option<Rect>;
+    /// The `offsetWidth` / `offsetHeight` of a box broken across columns:
+    /// the size of the box around its fragments. `None` when unbroken.
+    fn node_fragments_size(&mut self, _node: NodeId) -> Option<(f32, f32)> { None }
     /// The used dimensions of an image inside an SVG viewport.
     fn svg_image_size(&mut self, _node: NodeId) -> Option<(f32, f32)> { None }
     /// Query addressable SVG characters in the text layout used for paint.
@@ -206,7 +239,7 @@ pub trait HostEnv {
     fn ex_height(&mut self, _node: NodeId) -> Option<f32> { None }
     /// Final Grid axis metadata after bringing this document's layout up to
     /// date. None for no box, a stacking axis or an unsupported completion.
-    fn anchor_style(&mut self, _frame: Option<u64>, _node: NodeId) -> Option<Rc<ComputedStyle>> { None }
+    fn anchor_style(&mut self, _frame: Option<u64>, _node: NodeId, _pseudo: Option<rabbithole_css::PseudoElement>) -> Option<Rc<ComputedStyle>> { None }
     fn used_grid_tracks(&mut self, _node: NodeId, _rows: bool) -> Option<Rc<rabbithole_style::UsedGridTrackList>> { None }
     /// Used margins and paddings (top, right, bottom, left) of a node's
     /// box after layout, for resolved values of percentages.
@@ -272,6 +305,16 @@ pub trait HostEnv {
     fn scroll_preview(&mut self, _on: bool) {}
     /// Synchronous resource fetch (same cookie jar / caches as the page).
     fn fetch(&mut self, req: Request) -> Result<Response, String>;
+    /// [`Self::fetch`] as the environment that made this one: HTML has the
+    /// static imports of a worker's own module script fetched for the
+    /// document or worker creating it, whatever the worker's origin.
+    fn fetch_as_creator(&mut self, req: Request) -> Result<Response, String> {
+        self.fetch(req)
+    }
+    /// [`Self::fetch_background`], as [`Self::fetch_as_creator`].
+    fn fetch_background_as_creator(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+        self.fetch_background(req)
+    }
     /// Start a fetch on a background thread; the result arrives on the
     /// returned channel. `None` (the default) means "not supported": the
     /// caller falls back to the synchronous `fetch`.
@@ -287,6 +330,10 @@ pub trait HostEnv {
     fn fetch_background_stream(&mut self, _req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         None
     }
+    /// Who this environment's requests are made for.
+    fn client(&mut self) -> rabbithole_net::Initiator {
+        rabbithole_net::Initiator::of(&self.document_url())
+    }
     /// Open a WebSocket (`new WebSocket(url, protocols)`); the bindings
     /// poll it from the event loop. `None` (default) = unsupported.
     fn open_websocket(&mut self, _url: Url, _protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
@@ -295,6 +342,14 @@ pub trait HostEnv {
     /// Open an EventSource (`new EventSource(url, {withCredentials})`);
     /// polled like WebSockets. `None` (default) = unsupported.
     fn open_event_source(&mut self, _url: Url, _with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
+        None
+    }
+    /// [`HostEnv::open_websocket`] for a client other than the document.
+    fn open_websocket_for(&mut self, _url: Url, _protocols: Vec<String>, _client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        None
+    }
+    /// [`HostEnv::open_event_source`] for a client other than the document.
+    fn open_event_source_for(&mut self, _url: Url, _with_credentials: bool, _client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
         None
     }
     /// The page's fetcher for media resources (range requests with the
@@ -308,6 +363,9 @@ pub trait HostEnv {
     fn set_user_activation(&mut self, _remaining_ms: f64) {}
     /// A permitted same-origin HTTP download initiated by a hyperlink.
     fn download_link(&mut self, _url: Url, _policy: rabbithole_net::ReferrerPolicy) {}
+    /// Whether this document may not navigate to `url` because it is a local
+    /// resource (the embedder reports it in the console).
+    fn refuses_local(&mut self, _url: &Url) -> bool { false }
     fn navigate(&mut self, url: Url, replace: bool);
     fn reload_document(&mut self, url: Url) { self.navigate(url, true); }
     fn history_url_changed(&mut self, _url: &str) {}
@@ -327,6 +385,12 @@ pub trait HostEnv {
     /// the EXIF orientation.
     fn image_pixels(&mut self, _node: NodeId, _honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
         None
+    }
+    /// HTML "origin-clean": whether the pixels [`HostEnv::image_pixels`]
+    /// gives for `node` may be read back by the document. `credentials` is
+    /// the element's CORS setting (`None` without `crossorigin`).
+    fn image_readable(&mut self, _node: NodeId, _credentials: Option<bool>, _video: Option<bool>) -> bool {
+        false
     }
     /// The decoded source together with its intrinsic dimensions. A host
     /// that only supplies pixels has one pixel per source coordinate.
@@ -352,6 +416,9 @@ pub trait HostEnv {
         self.set_video_image(node, width, height, rgba, reader);
     }
     fn trace_video_frame(&mut self, _node: NodeId, _timing: crate::FrameTiming) {}
+    /// Drop the video frame `node` shows, if it shows one (its poster, if it
+    /// has one, shows again).
+    fn reset_video_picture(&mut self, _node: NodeId) {}
     /// The embedder composites pictures of this size for the video `node`
     /// itself: the page needs no copy of them.
     /// `reader` is the player the picture comes from: a layer built for
@@ -435,7 +502,7 @@ pub trait HostEnv {
     /// contents on error, since the source may have written a partial result.
     fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()>;
     /// `window.open` / `target=_blank`.
-    fn open_window(&mut self, url: Url);
+    fn open_window(&mut self, url: Url, noreferrer: bool);
     /// Interaction state visible to DOM selector queries in an active document.
     fn selector_state(&mut self, _frame: Option<u64>) -> rabbithole_css::MatchState {
         rabbithole_css::MatchState::default()

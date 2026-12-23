@@ -84,7 +84,15 @@ pub fn parse_options(args: &[String]) -> Result<(ServerOptions, Vec<String>), St
             }
             "--ephemeral" => ephemeral = true,
             "--profile" => profile = Some(value()?.into()),
-            "--allow" => cfg.allowlist = value()?.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            "--allow" => {
+                let v = value()?;
+                cfg.allowlist = v.split(',').map(str::trim).filter(|s| !s.trim_start_matches("*.").trim_matches('.').is_empty()).map(str::to_string).collect();
+                if cfg.allowlist.is_empty() {
+                    return Err(format!("--allow needs at least one domain, got `{v}`"));
+                }
+            }
+            "--allow-local" => cfg.allow_local = true,
+            "--allow-file" => cfg.allow_file = true,
             "--no-js" => cfg.javascript = false,
             "--images" => cfg.images = true,
             "--system-fonts" => cfg.system_fonts = true,
@@ -260,6 +268,46 @@ mod tests {
         let tools = rabbithole_agent::tools::definitions();
         let open = tools.iter().find(|t| t["name"] == "open").unwrap();
         assert!(open["inputSchema"]["properties"]["bot"].is_object());
+    }
+
+    fn options(args: &[&str]) -> Result<ServerOptions, String> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        parse_options(&args).map(|(opts, _)| opts)
+    }
+
+    #[test]
+    fn local_and_file_access_are_off_unless_asked_on_the_command_line() {
+        let off = options(&["--ephemeral"]).unwrap().cfg;
+        assert!(!off.allow_local && !off.allow_file && off.allowlist.is_empty());
+        let on = options(&["--ephemeral", "--allow-local"]).unwrap().cfg;
+        assert!(on.allow_local && !on.allow_file);
+        let on = options(&["--ephemeral", "--allow-file"]).unwrap().cfg;
+        assert!(!on.allow_local && on.allow_file);
+        let list = options(&["--ephemeral", "--allow", " example.test,, *.other.test "]).unwrap().cfg;
+        assert_eq!(list.allowlist, ["example.test", "*.other.test"]);
+        for empty in ["", " ", ",", "*.", " , "] {
+            let e = options(&["--ephemeral", "--allow", empty]).unwrap_err();
+            assert!(e.contains("at least one domain"), "{empty:?}: {e}");
+        }
+        assert!(options(&["--allow"]).is_err());
+    }
+
+    #[test]
+    fn mcp_calls_follow_the_command_line_access() {
+        let call = |s: &mut ServerState, args: Value| {
+            let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "open", "arguments": args } });
+            let reply = parse(handle_message(s, &msg.to_string()));
+            (reply["result"]["isError"].as_bool().unwrap(), reply["result"]["content"][0]["text"].as_str().unwrap().to_string())
+        };
+        // Refused before any connection, so the port needs no server.
+        let mut s = ServerState::with_options(options(&["--ephemeral"]).unwrap());
+        let (failed, text) = call(&mut s, json!({ "url": "http://127.0.0.1:9/", "allow_local": true }));
+        assert!(failed && text.contains("--allow-local"), "{text}");
+        let (failed, text) = call(&mut s, json!({ "url": "file:///nonexistent", "allow_file": true }));
+        assert!(failed && text.contains("--allow-file"), "{text}");
+        let mut s = ServerState::with_options(options(&["--ephemeral", "--allow", "example.test"]).unwrap());
+        let (failed, text) = call(&mut s, json!({ "url": "http://other.test/", "allowlist": ["other.test"] }));
+        assert!(failed && text.contains("not in the domain allowlist"), "{text}");
     }
 
     #[test]

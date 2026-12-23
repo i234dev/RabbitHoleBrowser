@@ -2,8 +2,9 @@
 //! meaningful only together with the sending tab, epoch and navigation.
 //! Nothing in a renderer snapshot names a process, tab or storage partition.
 
+use rabbithole_engine::net::Initiator;
 use super::{policy, sites, wire::{Decode, Encode, Reader, WireError, Writer}};
-use rabbithole_engine::{RemoteAnchor, RemoteFrame, RemoteMessage, RemoteSibling, gfx::Rect, layout::display_list::StickyAnchor};
+use rabbithole_engine::{FeatureSet, FrameContainer, MAX_ALLOW, MAX_PERMISSIONS_HEADER, RemoteAnchor, RemoteFrame, RemoteMessage, RemoteSibling, gfx::Rect, layout::display_list::StickyAnchor};
 use rabbithole_engine::net::{Body, Destination, ReferrerPolicy, Request, Url};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -24,13 +25,37 @@ pub struct Embedding {
     pub ancestors: Vec<String>,
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
+    /// The child must know, so that its `window.open` answers null.
+    pub popups_disabled: bool,
     /// Parent policy stays in the browser, never in the child StartTab.
     pub frame_policy: Vec<String>,
+    /// Inputs of the permissions policy. Browser only, like `frame_policy`.
+    pub delegation: Delegation,
+}
+
+/// What the browser itself holds about the document that sent a snapshot:
+/// the features its containers gave it (not its own header applied) and the
+/// `Permissions-Policy` of its response, if the browser delivered it. The
+/// default has nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sender {
+    pub granted: FeatureSet,
+    pub header: Option<String>,
+}
+
+/// The owner as the browser knows it, and the frame elements as the owner
+/// reports them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Delegation {
+    pub owner: Sender,
+    pub containers: Vec<FrameContainer>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub revision: u64,
+    /// Filled in by the browser on receipt; never on the wire.
+    pub sender: Sender,
     pub frames: Vec<RemoteFrame>,
 }
 
@@ -69,6 +94,7 @@ impl Encode for Embedding {
         self.name.encode(w);
         self.scripts_disabled.encode(w);
         self.forms_disabled.encode(w);
+        self.popups_disabled.encode(w);
     }
 }
 
@@ -79,7 +105,7 @@ impl Decode for Embedding {
         Ok(Self {
             partition, ancestors: read_ancestors(r)?, name: read_text(r, MAX_NAME)?,
             scripts_disabled: bool::decode(r)?, forms_disabled: bool::decode(r)?,
-            frame_policy: Vec::new(),
+            popups_disabled: bool::decode(r)?, frame_policy: Vec::new(), delegation: Delegation::default(),
         })
     }
 }
@@ -200,7 +226,7 @@ pub(crate) fn navigation(source: &Request, initiator: &str) -> Option<Request> {
     request.body = source.body.clone();
     request.dest = Destination::IFrame;
     request.referrer_policy = source.referrer_policy;
-    request.initiator = Some(origin.clone());
+    request.set_client(Initiator::of(&origin));
     if source.referer.is_some() {
         request.referer = Some(origin);
     }
@@ -243,6 +269,7 @@ pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
         || frame.name.len() > MAX_NAME || frame.origin_sandboxed || !(1..=MAX_DEPTH).contains(&frame.ancestors.len())
         || !frame.ancestors.iter().all(|s| origin_url(s).is_some())
         || frame.frame_policy.len() > 16 || frame.frame_policy.iter().any(|s| s.len() > 4096)
+        || frame.containers.len() > frame.ancestors.len() || !frame.containers.iter().all(valid_container)
         || !valid_descriptor_request(frame) {
         return None;
     }
@@ -250,7 +277,23 @@ pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
     Some(256 + frame.name.len() + 8 + anchor_bytes(frame.anchor)? + frame.request.url.to_string().len()
         + frame.frame_policy.iter().map(|p| p.len() + 8).sum::<usize>()
         + frame.ancestors.iter().map(|o| o.len() + 8).sum::<usize>()
-        + frame.request.body.as_ref().map_or(0, |b| b.data.len() + b.content_type.len()))
+        + frame.request.body.as_ref().map_or(0, |b| b.data.len() + b.content_type.len())
+        + frame.containers.iter().map(|c| 32 + c.declared_origin.len() + c.allow.as_ref().map_or(0, String::len)
+            + c.header.as_ref().map_or(0, String::len)).sum::<usize>())
+}
+
+fn valid_container(container: &FrameContainer) -> bool {
+    container.allow.as_ref().is_none_or(|a| a.len() <= MAX_ALLOW)
+        && container.header.as_ref().is_none_or(|h| h.len() <= MAX_PERMISSIONS_HEADER)
+        && (container.declared_origin == "null" || origin_url(&container.declared_origin).is_some())
+}
+
+fn read_container(r: &mut Reader) -> Result<FrameContainer, WireError> {
+    let allow = bool::decode(r)?.then(|| read_text(r, MAX_ALLOW)).transpose()?;
+    let allowfullscreen = bool::decode(r)?;
+    let declared_origin = read_text(r, policy::MAX_ORIGIN)?;
+    let header = bool::decode(r)?.then(|| read_text(r, MAX_PERMISSIONS_HEADER)).transpose()?;
+    Ok(FrameContainer { allow, allowfullscreen, declared_origin, header })
 }
 
 impl Snapshot {
@@ -307,8 +350,17 @@ impl Encode for Snapshot {
             frame.name.encode(w);
             frame.scripts_disabled.encode(w);
             frame.forms_disabled.encode(w);
+            frame.popups_disabled.encode(w);
             frame.origin_sandboxed.encode(w);
             frame.frame_policy.encode(w);
+            frame.fullscreen.encode(w);
+            w.len(frame.containers.len());
+            for container in &frame.containers {
+                container.allow.encode(w);
+                container.allowfullscreen.encode(w);
+                container.declared_origin.encode(w);
+                container.header.encode(w);
+            }
         }
     }
 }
@@ -369,18 +421,23 @@ impl Decode for Snapshot {
             };
             let ancestors = read_ancestors(r)?;
             let name = read_text(r, MAX_NAME)?;
-            if referrer { request.referer = origin_url(&ancestors[0]); }
+            if referrer { if let Some(origin) = origin_url(&ancestors[0]) { request.set_client(Initiator::of(&origin)); request = request.with_referer(origin); } }
             let scripts_disabled = bool::decode(r)?;
             let forms_disabled = bool::decode(r)?;
+            let popups_disabled = bool::decode(r)?;
             let origin_sandboxed = bool::decode(r)?;
             let count = r.len(8)?;
             if count > 16 { return Err(WireError::Invalid("remote frame policies")); }
             let frame_policy = (0..count).map(|_| read_text(r, 4096)).collect::<Result<Vec<_>, _>>()?;
-            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy };
+            let fullscreen = bool::decode(r)?;
+            let count = r.len(3)?;
+            if count > ancestors.len() { return Err(WireError::Invalid("remote frame containers")); }
+            let containers = (0..count).map(|_| read_container(r)).collect::<Result<Vec<_>, _>>()?;
+            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, popups_disabled, frame_policy, containers, fullscreen };
             if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
             frames.push(frame);
         }
-        Ok(Self { revision, frames })
+        Ok(Self { revision, sender: Sender::default(), frames })
     }
 }
 

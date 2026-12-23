@@ -3197,3 +3197,280 @@ fn initial_letter_drops_the_first_letter_over_the_lines_of_text() {
         out.join(' ')";
     assert_eq!(eval(&e, &mut page, js), "true true false true true true true true true true true true");
 }
+
+#[test]
+fn pseudo_elements_are_anchors_and_anchor_positioned_boxes() {
+    // CSS Anchor Positioning 1 §2: a pseudo-element can be an anchor, can be
+    // positioned against one, and has its originating element as its implicit
+    // anchor.
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } .cb { position: relative; width: 300px; height: 200px; }\
+         #named::before { content: ''; display: block; width: 100px; height: 40px; anchor-name: --a; }\
+         #by-name { position: absolute; position-anchor: --a; left: anchor(right); top: anchor(bottom); width: 10px; height: 10px; }\
+         #origin { margin-left: 50px; width: 100px; height: 60px; }\
+         #origin::before { content: ''; position: absolute; position-anchor: auto; left: anchor(right); top: anchor(top); width: 10px; height: 10px; }\
+         #origin::after { content: ''; position: absolute; position-area: bottom center; width: 20px; height: 10px; }</style>\
+         <div class=cb><div id=named></div><div id=by-name></div></div><div id=origin></div>",
+    );
+    let js = "const t = document.getElementById('by-name'), o = document.getElementById('origin'); \
+        const b = getComputedStyle(o, '::before'); \
+        [t.offsetLeft, t.offsetTop, b.left, b.top].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "100 40 150px 200px");
+}
+
+#[test]
+fn match_parent_uses_the_default_anchor_of_the_parent_box() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } .cb { position: relative; width: 300px; height: 200px; }\
+         #a { position: absolute; anchor-name: --a; left: 20px; top: 20px; width: 50px; height: 20px; }\
+         #parent { position: fixed; inset: 0; position-anchor: --a; }\
+         #probe { position: fixed; position-anchor: match-parent; left: anchor(right, 1px); top: anchor(bottom, 2px); width: 10px; height: 10px; }</style>\
+         <div class=cb><div id=a></div><div id=parent><div id=probe></div></div></div>",
+    );
+    let js = "const p = document.getElementById('probe'); [p.offsetLeft, p.offsetTop].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "70 40");
+}
+
+#[test]
+fn absolute_boxes_with_crossing_insets_or_fitting_content_place_auto_margins() {
+    // CSS Position 3: crossing insets leave a zero-size containing
+    // block at the start inset; a box that fits its content (a table, or one
+    // `align-self` aligns) still centers with auto margins.
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } .cb { position: relative; width: 20px; height: 20px; }\
+         .cb > div { position: absolute; margin: auto; } #a { inset: 12px; width: 18px; height: 18px; }\
+         .c { inset: 0; } .c > p { margin: 0; width: 10px; height: 10px; } #b { align-self: start; } #c { display: table; }</style>\
+         <div class=cb><div id=a></div></div><div class=cb><div id=b class=c><p></p></div></div><div class=cb><div id=c class=c><p></p></div></div>",
+    );
+    let js = "['a','b','c'].map(i => { const t = document.getElementById(i); return t.offsetLeft + ',' + t.offsetTop + ',' + t.offsetHeight; }).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "12,3,18 0,5,10 5,5,10");
+}
+
+#[test]
+fn inset_and_anchor_keyword_values_are_validated_and_serialized() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'), out = []; \
+        for (const [p, v] of [['top','60'], ['top','10px 20%'], ['left','min-content'], ['inset-block','inherit auto'], ['overlay','browser'], ['inset-inline','0'], ['top','-4px'], ['position-anchor','none'], ['position-visibility','no-overflow anchors-valid']]) { \
+          t.style.cssText = ''; t.style.setProperty(p, v); out.push(t.style.getPropertyValue(p)); } out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "|||||0px|-4px|none|anchor-valid no-overflow");
+    let js = "const u = document.getElementById('t'); u.style.cssText = ''; ['top','right','bottom'].forEach(p => u.style[p] = '-30px'); \
+        u.style.left = '40px'; u.style.insetBlock = '1px 2px'; [u.style.left, u.style.insetBlock].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "40px|1px 2px");
+}
+
+#[test]
+fn a_position_try_option_that_still_fits_is_kept() {
+    // CSS Anchor Positioning 1 §5: the last successful option stays while it
+    // fits, and when nothing fits.
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } #cb { position: relative; width: 300px; height: 300px; }\
+         #a { position: absolute; anchor-name: --a; top: 40px; left: 0; width: 20px; height: 20px; }\
+         #t { position: absolute; position-anchor: --a; top: anchor(bottom); left: 0; width: 20px; height: 50px; position-try-fallbacks: --up; }\
+         @position-try --up { top: auto; bottom: anchor(top); }</style><div id=cb><div id=a></div><div id=t></div></div>",
+    );
+    let top = "String(document.getElementById('t').offsetTop)";
+    let mut out = vec![eval(&e, &mut page, top)];
+    for y in [260, 100, 10, 260, 30] {
+        e.tick(&mut page);
+        out.push(eval(&e, &mut page, &format!("document.getElementById('a').style.top = '{y}px'; {top}")));
+    }
+    // (y = 30: the option above no longer fits, the base style does.)
+    assert_eq!(out.join(" "), "60 210 50 30 210 50");
+    // Without a frame in between, a layout does not count.
+    let js = "const a = document.getElementById('a'), t = document.getElementById('t'); a.style.top = '260px'; t.offsetTop; a.style.top = '100px'; String(t.offsetTop)";
+    e.tick(&mut page);
+    assert_eq!(eval(&e, &mut page, js), "120");
+}
+
+#[test]
+fn a_ratio_only_image_fills_the_space_between_insets_and_margins() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } div { position: relative; width: 400px; height: 200px; }\
+         img { position: absolute; margin: 0 3px; bottom: 0; right: 0; }</style>\
+         <div><img id=a src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 10'/>\">\
+         <img id=b style='left:100px;right:100px' src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 10'/>\"></div>",
+    );
+    let js = "[a.offsetWidth, b.offsetWidth, b.offsetLeft].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "394 194 103");
+}
+
+#[test]
+fn overconstrained_sticky_insets_give_way_on_the_end_side() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } #s { width: 100px; height: 100px; overflow: auto; position: relative; display: flex; }\
+         #s > div { flex: none; width: 200px; height: 80px; } #t { position: sticky; left: 20px; right: 0; }</style>\
+         <div id=s><div></div><div id=t></div><div></div></div>",
+    );
+    let js = "const s = document.getElementById('s'), t = document.getElementById('t'); [0, 160, 220].map(x => { s.scrollLeft = x; return t.offsetLeft; }).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "20 180 240");
+}
+
+#[test]
+fn initial_letter_is_sized_and_placed_in_vertical_writing_modes() {
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        let (e, mut page) = load(&format!(
+            "<!doctype html><style>p {{ font: 20px/24px monospace; height: 230px; width: 200px; margin: 0; display: flow-root; writing-mode: {mode}; }} p::first-letter {{ initial-letter: 3; }}</style><p id=p>A<span id=a>bc</span><br><span id=b>def</span></p>"
+        ));
+        // Both lines start past the letter at the inline start (the bottom in
+        // `sideways-lr`).
+        let edge = if mode == "sideways-lr" { "p.bottom - r.bottom" } else { "r.top - p.top" };
+        let js = format!(
+            "const p = document.getElementById('p').getBoundingClientRect(); \
+             ['a', 'b'].map(id => {{ const r = document.getElementById(id).getClientRects()[0]; return {edge} > 30; }}).join(' ')"
+        );
+        assert_eq!(eval(&e, &mut page, &js), "true true", "{mode}");
+    }
+}
+
+#[test]
+fn initial_letter_takes_the_indent_and_floats_after_it_clear_it() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } div { font: 20px/24px monospace; width: 400px; display: flow-root; } \
+         .l::first-letter { initial-letter: 3; } .f { float: left; width: 50px; height: 50px; } #i { text-indent: 10px; }</style>\
+         <div id=i class=l>A<span id=a>bc</span><br><span id=b>def</span></div>\
+         <div id=p class=l><span class=f></span><span class=f></span>A<span id=c>bc</span><br>def</div>\
+         <div id=q class=l>Abc<br><span class=f id=g></span>def<br>ghi<br>jkl</div>\
+         <div id=s class=l>Abc</div><div id=t class=l>W<span id=w>xy</span></div>",
+    );
+    let js = "const r = id => document.getElementById(id).getBoundingClientRect(); const out = []; \
+        out.push(Math.abs(r('a').left - r('b').left) < 0.5); \
+        out.push(r('c').top - r('p').top < 10, r('c').left > 100); \
+        out.push(r('g').top - r('q').top > 70, r('g').left === 0); \
+        out.push(r('w').top - r('s').top > 70, r('w').left < 100); \
+        out.join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "true true true true true true true");
+}
+
+#[test]
+fn vertical_align_is_a_shorthand_of_the_baseline_longhands() {
+    let (e, mut page) = load("<!doctype html><style>#t { font-size: 20px; line-height: 40px; baseline-source: first; }</style><div id=t></div>");
+    let js = "const t = document.getElementById('t'), out = []; \
+        for (const v of ['0', 'baseline super', 'super middle first', 'text-top first 10%', 'first last', 'super 10px', 'none', '5s']) { t.style.verticalAlign = ''; t.style.verticalAlign = v; out.push(t.style.verticalAlign); } \
+        for (const v of ['baseline', '20%', 'calc(20% + 10px)', 'calc(5px - 0.5em)', 'text-top last 2px']) { t.style.verticalAlign = v; const c = getComputedStyle(t); out.push(c.verticalAlign + '/' + c.baselineSource); } \
+        out.join('|')";
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "baseline|super|first middle super|first text-top 10%||||\
+         |baseline/auto|20%/auto|calc(20% + 10px)/auto|-5px/auto|last text-top 2px/last"
+    );
+}
+
+#[test]
+fn text_box_trim_applies_to_vertical_lines() {
+    let mut out = String::new();
+    for (mode, side) in [("vertical-rl", "width"), ("vertical-lr", "width"), ("horizontal-tb", "height")] {
+        let (e, mut page) = load(&format!(
+            "<!doctype html><style>div {{ font: 20px/3 monospace; writing-mode: {mode}; display: inline-block; }} #t {{ text-box: trim-both text; }}</style><div id=u>a</div><div id=t>a</div>"
+        ));
+        // The block size: a whole line, and the line without its half-leading.
+        let js = format!("const s = id => document.getElementById(id).getBoundingClientRect().{side}; [Math.round(s('u')), s('t') < 30].join(',')");
+        out.push_str(&eval(&e, &mut page, &js));
+        out.push(' ');
+    }
+    assert_eq!(out, "60,true 60,true 60,true ");
+}
+
+#[test]
+fn baseline_source_first_skips_a_legend_and_reaches_a_textarea_line() {
+    let (e, mut page) = load(
+        "<!doctype html><style>div { font: 20px/20px monospace; } i { display: inline-block; width: 10px; height: 10px; } fieldset, textarea { display: inline-block; margin: 0; }\
+         textarea { vertical-align: baseline; height: 100px; line-height: 20px; } fieldset, textarea { baseline-source: first; }</style>\
+         <div><i id=a></i><fieldset id=f><legend>l</legend><i id=b></i><br><i></i></fieldset></div>\
+         <div><i id=c></i><textarea id=t>x</textarea></div>",
+    );
+    let js = "const r = id => document.getElementById(id).getBoundingClientRect(); \
+        [Math.abs(r('a').bottom - r('b').bottom) < 0.5, r('c').bottom - r('t').top < 30].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "true true");
+}
+
+#[test]
+fn a_ruby_pair_keeps_the_line_breaking_classes_of_its_base() {
+    // No break between an opening parenthesis and the ruby, nor between the
+    // ruby and a closing one.
+    let (e, mut page) = load(
+        "<!doctype html><style>div { font: 20px/40px monospace; width: 1px; }</style>\
+         <div id=a>\u{3042}\u{ff08}<ruby>\u{3079}<rt>\u{308b}</ruby>\u{304b}</div><div id=b>\u{3042}<ruby>\u{3079}<rt>\u{308b}</ruby>\u{ff09}\u{304b}</div>",
+    );
+    let js = "['a', 'b'].map(id => Math.round(document.getElementById(id).offsetHeight / 40)).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "3 3");
+}
+
+#[test]
+fn ruby_properties_parse_and_compute() {
+    let (e, mut page) = load("<!doctype html><div style='ruby-position: under'><span id=t></span></div>");
+    let js = "const t = document.getElementById('t'), out = [getComputedStyle(t).rubyPosition, getComputedStyle(t).rubyOverhang, getComputedStyle(t).rubyMerge]; \
+        for (const [p, v] of [['rubyOverhang', 'none'], ['rubyOverhang', 'auto spaces'], ['rubyMerge', 'collapse'], ['rubyAlign', 'left'], ['rubyPosition', 'over under'], ['rubyPosition', 'inter-character']]) { t.style[p] = ''; t.style[p] = v; out.push(t.style[p]); } \
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "under|auto|separate|spaces|||||inter-character");
+}
+
+#[test]
+fn relative_inline_boxes_move_the_right_way_in_vertical_lr() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; } div { writing-mode: vertical-lr; font: 20px/40px monospace; width: 100px; } span { position: relative; left: 30px; }</style><div><i id=a>a</i></div><div><span><i id=b>a</i></span></div>",
+    );
+    let js = "const x = id => document.getElementById(id).getBoundingClientRect().left; Math.round(x('b') - x('a'))";
+    assert_eq!(eval(&e, &mut page, js), "30");
+}
+
+#[test]
+fn multicol_and_fragmentation_specified_values_follow_their_grammars() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "const d = document.getElementById('d'); const v = (p, x) => { d.style.cssText = ''; d.style.setProperty(p, x); return d.style.getPropertyValue(p); }; \
+        [v('columns', 'auto 10em'), v('columns', '2 10px / auto'), v('columns', '1 0'), v('columns', '/ 100px'), v('column-width', '0'), v('column-width', '30%'), \
+         v('column-fill', 'none'), v('column-span', 'none all'), v('break-after', 'none'), v('box-decoration-break', 'slice clone')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "10em|10px 2|0px 1||0px|||||");
+}
+
+#[test]
+fn animated_rule_widths_snap_and_zero_insets_stay_percentages() {
+    let (e, mut page) = load(
+        "<!doctype html><style>#t { column-rule: solid; row-rule: solid; animation: a 100s -30s linear paused; } \
+         @keyframes a { from { column-rule-width: 3px; row-rule-width: 3px; column-rule-inset-junction-end: 0px } to { column-rule-width: 20px; row-rule-width: 40px; column-rule-inset-junction-end: -40% } } \
+         #u { animation: b 100s linear paused; } @keyframes b { from { column-rule-inset-junction-end: 0px } to { column-rule-inset-junction-end: -40% } }</style><div id=t></div><div id=u></div>",
+    );
+    let js = "const s = getComputedStyle(document.getElementById('t')); [s.columnRuleWidth, s.rowRuleWidth, getComputedStyle(document.getElementById('u')).columnRuleInsetJunctionEnd].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "8px 14px 0%");
+}
+
+#[test]
+fn offset_sizes_of_a_fragmented_box_span_its_fragments() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0 }</style><div style=\"columns:2; column-gap:0; width:200px; height:70px; column-fill:auto\"><div id=t style=\"width:50px; height:100px\"></div></div>",
+    );
+    let js = "const t = document.getElementById('t'); [t.offsetLeft, t.offsetTop, t.offsetWidth, t.offsetHeight].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "0 0 150 70");
+}
+
+#[test]
+fn vertical_align_animations_keep_the_percentage_of_the_line_height() {
+    let (e, mut page) = load(
+        "<!doctype html><style>div { line-height: 20px } #t { vertical-align: 10px }</style><div><span id=t>a</span><span id=u>b</span></div>",
+    );
+    let js = "const t = document.getElementById('t'), out = []; \
+        const run = (frames, options, times) => { const a = t.animate(frames, Object.assign({duration: 1000, fill: 'both'}, options)); a.pause(); \
+            for (const time of times) { a.currentTime = time; out.push(getComputedStyle(t).verticalAlign); } a.cancel(); }; \
+        run({verticalAlign: ['40px', '40%']}, {}, [0, 300, 1000]); \
+        run({verticalAlign: ['10%', '20%']}, {composite: 'add'}, [0, 1000]); \
+        out.push(getComputedStyle(t).verticalAlign); \
+        t.style.verticalAlign = '10%'; \
+        run({verticalAlign: ['100px', '20%']}, {composite: 'add'}, [0, 500, 1000]); \
+        run({verticalAlign: ['super', '40%']}, {}, [0, 1000]); \
+        out.join('|')";
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "40px|calc(12% + 28px)|40%|calc(10% + 10px)|calc(20% + 10px)|10px|calc(10% + 100px)|calc(20% + 50px)|30%|super|40%"
+    );
+}
+
+#[test]
+fn a_vertical_align_transition_moves_the_box_by_the_percentage() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; line-height: 50px } span { display: inline-block; width: 10px; height: 10px }</style><div><span id=r></span><span id=t></span></div>",
+    );
+    let js = "const t = document.getElementById('t'), r = document.getElementById('r'); \
+        const lift = () => Math.round(r.getBoundingClientRect().top - t.getBoundingClientRect().top); \
+        const a = t.animate({verticalAlign: ['0px', '40%']}, {duration: 1000, fill: 'both'}); a.pause(); \
+        const out = []; for (const time of [500, 1000]) { a.currentTime = time; out.push(lift()); } out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "10|20");
+}

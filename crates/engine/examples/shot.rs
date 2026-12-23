@@ -44,6 +44,7 @@ fn main() {
     if let Ok(path) = std::env::var("RH_INJECT") {
         let source = std::fs::read_to_string(&path).expect("read RH_INJECT");
         loaded.scripts.insert(0, rabbithole_engine::ScriptSource {
+            cors: None,
             node: rabbithole_engine::dom::Document::ROOT,
             url: None,
             source,
@@ -53,7 +54,7 @@ fn main() {
             is_async: false,
             render_blocking: false,
             fetched: false,
-            failed: false,
+            opaque: false, failed: false,
         });
     }
     let t1b = std::time::Instant::now();

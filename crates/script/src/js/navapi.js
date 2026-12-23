@@ -7,6 +7,7 @@
   const { setTimeout, clearTimeout, setInterval, clearInterval } = globalThis;
   const g = globalThis;
   const N = g.__rhNative;
+  const { storageClone } = g.__rhClone;
   const S = Symbol('navapi');
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
@@ -412,7 +413,7 @@
           image: o.image === undefined ? '' : url(o.image), icon: o.icon === undefined ? '' : url(o.icon), badge: o.badge === undefined ? '' : url(o.badge),
           timestamp: o.timestamp === undefined ? Date.now() : Math.trunc(Number(o.timestamp)), renotify: !!o.renotify,
           silent: o.silent === undefined || o.silent === null ? null : !!o.silent, requireInteraction: !!o.requireInteraction,
-          data: o.data === undefined ? null : g.structuredClone(o.data), actions: Object.freeze(actions.map((a) => Object.freeze({ action: String(a.action), title: String(a.title), icon: a.icon === undefined ? undefined : url(a.icon) }))), navigate: o.navigate === undefined || o.navigate === null ? '' : url(o.navigate),
+          data: o.data === undefined ? null : storageClone(o.data), actions: Object.freeze(actions.map((a) => Object.freeze({ action: String(a.action), title: String(a.title), icon: a.icon === undefined ? undefined : url(a.icon) }))), navigate: o.navigate === undefined || o.navigate === null ? '' : url(o.navigate),
           shown: false, closed: false, persistent: persistent !== null, record: null,
         });
         if (persistent !== null) { this[S].shown = true; return; }
@@ -568,7 +569,13 @@
     const denied = (name) => N.permissionOverride(name) === 'denied';
     const refuse = (what, msg) => Promise.reject(domError(`Failed to execute '${what}' on 'Clipboard': ${msg}`, 'NotAllowedError'));
     const guardRead = (what) => (!fullyActive() ? refuse(what, 'Document is not fully active.') : denied('clipboard-read') || !policy('clipboard-read') ? refuse(what, 'Read permission denied.') : null);
-    const guardWrite = (what) => (!fullyActive() ? refuse(what, 'Document is not fully active.') : denied('clipboard-write') || !policy('clipboard-write') ? refuse(what, 'Write permission denied.') : null);
+    // A cross-origin frame its embedder delegated to still writes only with the
+    // user's activation or a granted permission.
+    const unprompted = () => {
+      if (g.top === g || N.permissionOverride('clipboard-write') === 'granted' || (N.hasTransientActivation && N.hasTransientActivation())) return false;
+      try { return g.top.origin !== g.origin; } catch { return true; }
+    };
+    const guardWrite = (what) => (!fullyActive() ? refuse(what, 'Document is not fully active.') : denied('clipboard-write') || !policy('clipboard-write') || unprompted() ? refuse(what, 'Write permission denied.') : null);
     // What the user copied elsewhere in the browser is readable only once the
     // embedder has granted clipboard-read; otherwise a page reads what it wrote.
     const nativeText = () => { if (N.permissionOverride('clipboard-read') !== 'granted') return null; const c = N.editingReadClipboard(); return c ? c[0] : null; };

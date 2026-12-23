@@ -5,6 +5,7 @@ use std::ops::{Index, IndexMut};
 use rabbithole_engine::{Engine, Page};
 use rabbithole_engine::dom::{Document, DocumentWeak, NodeId};
 use rabbithole_engine::frames::FrameSource;
+use rabbithole_engine::net::AccessPolicy;
 use crate::browser::Frame;
 
 struct Entry {
@@ -28,14 +29,6 @@ fn page_by_id(page: &Page, id: u64) -> Option<&Page> {
     if page.frame_id == id { return Some(page); }
     page.frames.children.iter().filter_map(|child| child.page.as_deref())
         .find_map(|child| page_by_id(child, id))
-}
-
-fn allowed(url: &rabbithole_engine::net::Url, allowlist: &[String]) -> bool {
-    allowlist.is_empty() || allowlist.iter().any(|domain| {
-        let domain=domain.trim().trim_start_matches("*.").to_ascii_lowercase();
-        let host=url.host.to_ascii_lowercase();
-        host==domain || host.ends_with(&format!(".{domain}"))
-    })
 }
 
 impl FrameSet {
@@ -66,7 +59,7 @@ impl FrameSet {
 
     /// Rebuild only metadata; loading, DOM and script ownership remain in Engine.
     /// Return old-index mappings only for the same live context/document.
-    pub fn refresh(&mut self, allowlist: &[String]) -> Vec<Option<usize>> {
+    pub fn refresh(&mut self, policy: &AccessPolicy) -> Vec<Option<usize>> {
         let mut entries=Vec::new();
         if let Some(root)=self.root.as_ref() {
             entries.push(Entry { id:root.frame_id,parent:None,document:root.doc.weak_identity() });
@@ -84,11 +77,11 @@ impl FrameSet {
                             let Some(child)=page.frames.children.iter().find(|child| child.node==node) else { continue };
                             let permitted=match &child.source {
                                 FrameSource::Blank|FrameSource::Srcdoc(_) => true,
-                                FrameSource::Url(url) => (url.is_http() || url.scheme=="data") && allowed(url,allowlist),
+                                FrameSource::Url(url) => (url.is_http() || url.scheme=="data") && policy.check_url(url).is_ok(),
                             };
                             if !permitted { continue; }
                             let Some(child_page)=child.page.as_deref() else { continue };
-                            if child_page.url.is_http() && !allowed(&child_page.url,allowlist) { continue; }
+                            if child_page.url.is_http() && policy.check_url(&child_page.url).is_err() { continue; }
                             entries.push(Entry { id:child.id,parent:Some((index,node)),document:child_page.doc.weak_identity() });
                         }
                     }

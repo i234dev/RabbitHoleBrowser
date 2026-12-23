@@ -17,12 +17,31 @@ use crate::host::*;
 use rabbithole_gfx::path::{flatten, Polylines};
 use rabbithole_gfx::raster::{box_blur, rasterize, Mask};
 use rabbithole_gfx::{FillRule, FontContext, GlyphBitmap, LineCap, LineJoin, PathSeg, Point, StrokeStyle};
-use rabbithole_js::{JsResult, Realm, Value, V};
-use std::cell::RefCell;
+use rabbithole_js::{JsResult, ObjectId, Realm, Value, V};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+mod sources;
+pub(crate) use sources::{account, attribute_changed, charged, make_room};
+pub(crate) use sources::surface_id;
+
 pub struct Surface {
+    /// The size the canvas was given: the element's attributes, or what a
+    /// script set. `width` and `height` are those of the pixel buffer, which
+    /// is empty when that size cannot be allocated.
+    pub(crate) attr: (u32, u32),
+    /// The realm (serial) that made the canvas.
+    pub(crate) owner: u64,
+    /// The pixels' share of that realm's budget (not for a `<canvas>`).
+    charge: Option<Charge>,
+    /// HTML "origin-clean" is false. Only ever set; [`Surface::reset`],
+    /// which drops every pixel, is what clears it.
+    tainted: bool,
+    space: sources::Space,
+    /// Changes with every reset, which the context state follows.
+    generation: u32,
     pub width: u32,
     pub height: u32,
     /// The pixels once the recorded drawing is done (see [`Surface::flush`]).
@@ -37,12 +56,190 @@ pub struct Surface {
     full_clear: Option<(Vec<f64>, u32, u32)>,
 }
 
+/// The largest side and area (in pixels) of a bitmap.
+const MAX_SIDE: u32 = 65_535;
+const MAX_AREA: u64 = 1 << 28;
+
+/// The most memory the pixels of one realm's `OffscreenCanvas`es,
+/// `ImageBitmap`s and patterns take together: 512 MiB on Android, 1 GiB
+/// elsewhere. Those are freed when their objects are collected. A `<canvas>`
+/// element lives as long as its document, so it has only the limits of one
+/// bitmap. A WebGL context's own buffers (several times its canvas's pixels)
+/// are not counted.
+const MAX_REALM_BYTES: u64 = if cfg!(target_os = "android") { MAX_AREA * 2 } else { MAX_AREA * 4 };
+
+/// Collections start this long before the budget: once the budgeted pixels
+/// added since the last one pass this, or half of what was alive then.
+const MIN_GROWTH_BYTES: u64 = 64 << 20;
+/// Growth this many times the step past which a collection is asked for: it
+/// runs at once, whole.
+const COLLECT_NOW_STEPS: u64 = 4;
+
+static BUDGET_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+
+/// Test hook: the budget of every realm (0: the platform's).
+#[doc(hidden)]
+pub fn override_canvas_budget(bytes: u64) {
+    BUDGET_OVERRIDE.store(bytes, Ordering::Relaxed);
+}
+
+/// Test hook: the pixel bytes of every canvas surface of this thread.
+#[doc(hidden)]
+pub fn canvas_pixel_bytes() -> u64 {
+    // (Not through `store`, which frees what is due: this only looks.)
+    CANVASES.with(|st| st.borrow().surfaces.values().map(|s| s.rgba.len() as u64).sum())
+}
+
+/// Test hook: the most pixels a realm with little alive holds before a
+/// collection runs at once.
+#[doc(hidden)]
+pub fn canvas_hard_mark() -> u64 {
+    MIN_GROWTH_BYTES * COLLECT_NOW_STEPS
+}
+
+/// Test hook: how many times since the last call the growth step was passed,
+/// and so a collection asked for, on this thread.
+#[doc(hidden)]
+pub fn take_canvas_growth_requests() -> u64 {
+    store(|st| std::mem::take(&mut st.requests))
+}
+
+/// Test hook: the most budgeted bytes a realm of this thread has held since
+/// the last call.
+#[doc(hidden)]
+pub fn take_canvas_peak() -> u64 {
+    store(|st| std::mem::take(&mut st.peak))
+}
+
+fn budget() -> u64 {
+    match BUDGET_OVERRIDE.load(Ordering::Relaxed) {
+        0 => MAX_REALM_BYTES,
+        bytes => bytes,
+    }
+}
+
+/// The bytes a `width` × `height` bitmap takes.
+fn byte_len(width: u32, height: u32) -> u64 {
+    (width as u64 * height as u64).saturating_mul(4)
+}
+
+/// A copy of `pixels`, or None when the memory is not to be had.
+pub(crate) fn copied(pixels: &[u8]) -> Option<Vec<u8>> {
+    if !may_allocate() {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(pixels.len()).ok()?;
+    out.extend_from_slice(pixels);
+    Some(out)
+}
+
+/// The transparent pixels of a `width` × `height` bitmap, or None when that
+/// is over the limits or the memory is not to be had.
+fn zeroed(width: u32, height: u32) -> Option<Vec<u8>> {
+    let area = width as u64 * height as u64;
+    if area > 0 && (width > MAX_SIDE || height > MAX_SIDE || area > MAX_AREA) {
+        return None;
+    }
+    let len = if area == 0 { 0 } else { area as usize * 4 };
+    if len > 0 && !may_allocate() {
+        return None;
+    }
+    zeroed_bytes(len)
+}
+
+/// A drawing buffer of `len` zero bytes, or None when the memory is not to be
+/// had (the operation that needs it is then left undone).
+fn scratch(len: usize) -> Option<Vec<u8>> {
+    if len > 0 && !may_allocate() {
+        return None;
+    }
+    zeroed_bytes(len)
+}
+
+/// Whether `len` bytes can be had now: asked before pixels a script brought
+/// are copied.
+fn reservable(len: usize) -> bool {
+    may_allocate() && Vec::<u8>::new().try_reserve_exact(len).is_ok()
+}
+
+/// The bytes of a buffer a script passes as pixels; a RangeError when there
+/// is no memory for the copy.
+pub(crate) fn pixel_bytes(realm: &mut Realm, v: &Value) -> JsResult<Vec<u8>> {
+    let len = match v.as_object().map(|id| &realm.obj(id).kind) {
+        Some(rabbithole_js::ObjectKind::ArrayBuffer(buffer)) => buffer.bytes.borrow().len(),
+        Some(rabbithole_js::ObjectKind::TypedArray(view)) => rabbithole_js::builtins::typed_array::typed_array_length(realm, view).saturating_mul(view.kind.element_size()),
+        _ => 0,
+    };
+    if len > 0 && !reservable(len) {
+        return Err(realm.throw_range_error("The pixel data could not be allocated."));
+    }
+    bytes(realm, v)
+}
+
+/// `len` zero bytes, in pages the system zeroes as they are first touched (a
+/// large bitmap that is barely drawn costs little), or None when the memory
+/// is not to be had. (`vec![0; len]` aborts then.)
+fn zeroed_bytes(len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<u8>(len).ok()?;
+    // SAFETY: `layout` has a size above zero.
+    let start = unsafe { std::alloc::alloc_zeroed(layout) };
+    if start.is_null() {
+        return None;
+    }
+    // SAFETY: the global allocator just gave `len` initialized bytes with the
+    // layout a `Vec<u8>` of capacity `len` frees them with.
+    Some(unsafe { Vec::from_raw_parts(start, len, len) })
+}
+
+rabbithole_tls::thread_local! {
+    static FAILING_ALLOCATION: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Test hook: the `nth` pixel allocation from now on this thread fails (0:
+/// none does).
+#[doc(hidden)]
+pub fn fail_canvas_allocation(nth: u32) {
+    FAILING_ALLOCATION.with(|left| left.set(nth));
+}
+
+pub(crate) fn may_allocate() -> bool {
+    FAILING_ALLOCATION.with(|left| {
+        let now = left.get();
+        left.set(now.saturating_sub(1));
+        now != 1
+    })
+}
+
 /// Most memory recorded drawing holds before it is done anyway.
 const MAX_QUEUED_BYTES: usize = 32 << 20;
 
 impl Surface {
+    /// Bring the budget up to date with the buffer.
+    pub(crate) fn recharge(&mut self) {
+        if let Some(charge) = self.charge.as_mut() {
+            charge.set(self.rgba.len() as u64);
+        }
+    }
+
     pub(crate) fn new(width: u32, height: u32) -> Surface {
-        Surface { width, height, rgba: vec![0; (width as usize) * (height as usize) * 4], clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
+        let attr = (width, height);
+        let (width, height, rgba) = match zeroed(width, height) {
+            Some(rgba) => (width, height, rgba),
+            None => (0, 0, Vec::new()),
+        };
+        Surface { owner: 0, charge: None, attr, tainted: false, space: Default::default(), generation: 0, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
+    }
+
+    /// A new, transparent, origin-clean bitmap; recorded drawing is gone.
+    fn reset(&mut self, width: u32, height: u32) {
+        let (next_clip, space, generation) = (self.next_clip, self.space, self.generation.wrapping_add(1));
+        let (owner, charge) = (self.owner, self.charge.take());
+        *self = Surface { owner, charge, next_clip, space, generation, ..Surface::new(width, height) };
+        self.recharge();
     }
 
     fn record(&mut self, op: Op) {
@@ -100,7 +297,8 @@ impl Op {
             + match self {
                 Op::Fill { segs: g, src: c, .. } | Op::Stroke { segs: g, src: c, .. } => segs(g) + src(c),
                 Op::Clip { segs: g, .. } | Op::Clear { segs: g, .. } => segs(g),
-                Op::Put { data, .. } | Op::DrawImage { data, .. } => data.len(),
+                Op::Put { data, .. } => data.len(),
+                Op::DrawImage { data, .. } => data.len(),
                 Op::Text { glyphs, src: c, .. } => glyphs.len() * 24 + src(c),
                 Op::FreeClip(_) | Op::ClearAll => 0,
             }
@@ -145,7 +343,7 @@ enum Op {
     /// Every pixel cleared to transparent black.
     ClearAll,
     Put { data: Vec<u8>, v: [i64; 8] },
-    DrawImage { data: Vec<u8>, iw: i64, ih: i64, sr: [f64; 4], dr: [f64; 4], m: [f64; 6], smooth: bool, p: Params },
+    DrawImage { data: Rc<Vec<u8>>, iw: i64, ih: i64, sr: [f64; 4], dr: [f64; 4], m: [f64; 6], smooth: bool, p: Params },
     /// Glyph coverage at device pixel positions (left, top); strokeText
     /// dilates the coverage by `stroke` pixels.
     Text { glyphs: Vec<(std::sync::Arc<GlyphBitmap>, i32, i32)>, stroke: Option<i32>, src: Src, p: Params },
@@ -156,6 +354,175 @@ pub struct CanvasStore {
     pub(crate) surfaces: HashMap<u32, Surface>,
     pub(crate) webgl: crate::webgl::WebGlStore,
     next: u32,
+    /// The pixel bytes each realm holds in bitmaps and patterns.
+    held: HashMap<u64, Rc<Cell<u64>>>,
+    /// The budget gives way, up to twice its size, for the running
+    /// operation: no collection was possible, so what is charged may be
+    /// garbage.
+    lenient: bool,
+    /// How each realm's pixels grew since the last collection it saw.
+    growth: HashMap<u64, Growth>,
+    /// The most budgeted bytes a realm has held (for tests).
+    peak: u64,
+    /// The growth steps passed (for tests).
+    requests: u64,
+    /// Pixel bytes of `<canvas>` elements of documents that are gone, since a
+    /// collection was last asked for on their account.
+    orphaned: u64,
+    /// Surfaces whose canvas object was collected, not yet freed.
+    dead: Rc<RefCell<Vec<u32>>>,
+}
+
+/// Frees a surface once the canvas object holding this is collected. (The
+/// collector must not reach into the host state: it only leaves a note.)
+pub(crate) struct Releases {
+    id: u32,
+    dead: Rc<RefCell<Vec<u32>>>,
+}
+
+impl Drop for Releases {
+    fn drop(&mut self) {
+        // At once, so that the pixels of a page that was left do not wait for
+        // the next canvas call; noted down if the store is in use.
+        let freed = CANVASES.try_with(|st| st.try_borrow_mut().map(|mut st| st.remove(self.id)).is_ok());
+        if !matches!(freed, Ok(true)) {
+            self.dead.borrow_mut().push(self.id);
+        }
+    }
+}
+
+/// A realm's budgeted bytes added since the last collection it saw, how many
+/// collections had started by then, and whether passing the growth step has
+/// been counted since.
+#[derive(Default)]
+struct Growth {
+    grown: u64,
+    collections: i64,
+    requested: bool,
+}
+
+/// Bytes counted against a realm's budget for as long as this lives.
+pub(crate) struct Charge {
+    bytes: u64,
+    total: Rc<Cell<u64>>,
+}
+
+impl Charge {
+    fn set(&mut self, bytes: u64) {
+        self.total.set(self.total.get().saturating_sub(self.bytes) + bytes);
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.total.set(self.total.get().saturating_sub(self.bytes));
+    }
+}
+
+impl CanvasStore {
+    pub(crate) fn releases(&self, id: u32) -> Releases {
+        Releases { id, dead: self.dead.clone() }
+    }
+
+    /// Free the surfaces of collected canvases.
+    fn reap(&mut self) {
+        let dead = std::mem::take(&mut *self.dead.borrow_mut());
+        for id in dead {
+            self.remove(id);
+        }
+    }
+
+    fn remove(&mut self, id: u32) {
+        self.surfaces.remove(&id);
+        self.webgl.contexts.remove(&id);
+    }
+
+    /// The bytes realm `owner` has charged.
+    pub(crate) fn charged(&self, owner: u64) -> u64 {
+        self.held.get(&owner).map_or(0, |t| t.get())
+    }
+
+    /// The bytes realm `owner` may still take, not counting surface `except`
+    /// (the one about to be replaced).
+    pub(crate) fn room(&self, owner: u64, except: Option<u32>) -> u64 {
+        let replaced = except.and_then(|id| self.surfaces.get(&id)).and_then(|s| s.charge.as_ref()).map_or(0, |c| c.bytes);
+        let limit = budget().saturating_mul(if self.lenient { 2 } else { 1 });
+        limit.saturating_sub(self.charged(owner).saturating_sub(replaced))
+    }
+
+    pub(crate) fn set_lenient(&mut self, lenient: bool) {
+        self.lenient = lenient;
+    }
+
+    /// Before `bytes` more for realm `owner`, `collections` having started
+    /// so far: how far growth is past the point where a collection is due
+    /// (0: not yet; 1: ask for one; 2: collect now).
+    pub(crate) fn pressure(&mut self, owner: u64, bytes: u64, collections: i64) -> u8 {
+        let charged = self.charged(owner);
+        let growth = self.growth.entry(owner).or_default();
+        if collections != growth.collections {
+            *growth = Growth { collections, ..Growth::default() };
+        }
+        let due = (charged.saturating_sub(growth.grown) / 2).max(MIN_GROWTH_BYTES);
+        let grown = growth.grown.saturating_add(bytes);
+        let level = u8::from(grown > due) + u8::from(grown > due.saturating_mul(COLLECT_NOW_STEPS));
+        if level == 1 && !std::mem::replace(&mut growth.requested, true) {
+            self.requests += 1;
+        }
+        level
+    }
+
+    /// Note what an operation added to (or gave back of) the budgeted bytes.
+    pub(crate) fn grew(&mut self, owner: u64, before: u64, now: u64) {
+        let growth = self.growth.entry(owner).or_default();
+        growth.grown = if now > before { growth.grown.saturating_add(now - before) } else { growth.grown.saturating_sub(before - now) };
+        self.peak = self.peak.max(now);
+    }
+
+    /// Count `bytes` for realm `owner`, if it has the room.
+    fn charge(&mut self, owner: u64, bytes: u64) -> Option<Charge> {
+        if bytes > self.room(owner, None) {
+            return None;
+        }
+        let total = self.held.entry(owner).or_default().clone();
+        total.set(total.get() + bytes);
+        Some(Charge { bytes, total })
+    }
+
+    /// The surface of a new canvas, empty when its size cannot be had: a
+    /// `budgeted` one (not a `<canvas>`) also when the realm lacks the room.
+    fn canvas_surface(&mut self, owner: u64, budgeted: bool, width: u32, height: u32) -> Surface {
+        let charge = if budgeted { self.charge(owner, 0) } else { None };
+        let fits = !budgeted || byte_len(width, height) <= self.room(owner, None);
+        let made = if fits { Surface::new(width, height) } else { Surface::new(0, 0) };
+        let mut surface = Surface { owner, charge, attr: (width, height), ..made };
+        surface.recharge();
+        surface
+    }
+
+    /// Give surface `id` a new, clean bitmap of this size.
+    fn reset_surface(&mut self, id: u32, width: u32, height: u32) {
+        let fits = self.has_room(id, width, height);
+        if let Some(s) = self.surfaces.get_mut(&id) {
+            if fits {
+                s.reset(width, height);
+            } else {
+                s.reset(0, 0);
+                s.attr = (width, height);
+            }
+        }
+    }
+
+    /// Whether surface `id` counts against a budget (not a `<canvas>`).
+    pub(crate) fn is_budgeted(&self, id: u32) -> bool {
+        self.surfaces.get(&id).is_some_and(|s| s.charge.is_some())
+    }
+
+    /// Whether surface `id` may be given a buffer of this size.
+    pub(crate) fn has_room(&self, id: u32, width: u32, height: u32) -> bool {
+        self.surfaces.get(&id).is_some_and(|s| s.charge.is_none() || byte_len(width, height) <= self.room(s.owner, Some(id)))
+    }
 }
 
 rabbithole_tls::thread_local! {
@@ -187,9 +554,52 @@ fn materialize(id: u32, page_read: bool) {
 /// Access to the canvas store without copying pending WebGL drawing into the surfaces.
 /// For the WebGL bridge itself, which is the writer.
 pub(crate) fn store_unsynced<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
-    let st = state();
-    let mut st = st.borrow_mut();
-    f(&mut st.canvases)
+    CANVASES.with(|st| {
+        let mut st = st.borrow_mut();
+        st.reap();
+        f(&mut st)
+    })
+}
+
+/// The host of the document whose nodes have the wrappers `nodes` is gone
+/// (a canvas adopted elsewhere is no longer among them). `alone`, its realm
+/// (serial `owner`) goes with it, and so does everything it made. A frame's
+/// realm stays while something can still run it, and its objects stay usable:
+/// the pixels of its `<canvas>` elements wait for the collector, which is
+/// asked for once enough of them have piled up.
+pub(crate) fn document_gone(realm: &mut Realm, owner: u64, nodes: &[ObjectId], alone: bool) {
+    let ids: Vec<u32> = nodes.iter().filter_map(|&n| sources::element_surface(realm, n)).collect();
+    let due = store(|st| {
+        if alone {
+            let gone: Vec<u32> = st.surfaces.iter().filter(|(id, s)| s.owner == owner || ids.contains(id)).map(|(&id, _)| id).collect();
+            for id in gone {
+                st.remove(id);
+            }
+            st.held.remove(&owner);
+            st.growth.remove(&owner);
+            return false;
+        }
+        st.orphaned += ids.iter().filter_map(|id| st.surfaces.get(id)).map(|s| s.rgba.len() as u64).sum::<u64>();
+        let due = st.orphaned >= MIN_GROWTH_BYTES;
+        if due {
+            st.orphaned = 0;
+        }
+        due
+    });
+    if due {
+        realm.request_collection();
+    }
+}
+
+/// Free the surfaces whose canvases have been collected.
+pub(crate) fn reap() {
+    store(|_| ());
+}
+
+rabbithole_tls::thread_local! {
+    /// One store for all the realms of a thread, with ids that are unique in
+    /// it: a canvas adopted into another realm's document keeps its surface.
+    static CANVASES: RefCell<CanvasStore> = RefCell::new(CanvasStore::default());
 }
 
 fn dnum(realm: &mut Realm, v: &Value, k: &str) -> JsResult<f64> {
@@ -381,7 +791,7 @@ fn read_stops(realm: &mut Realm, v: &Value) -> JsResult<Vec<(f64, [f32; 4])>> {
 }
 
 /// Paint descriptor from JS: { kind, ... } (see canvas.js `paintOf`).
-fn read_paint(realm: &mut Realm, p: &Value, matrix: [f64; 6]) -> JsResult<Src> {
+fn read_paint(realm: &mut Realm, p: &Value, matrix: [f64; 6]) -> JsResult<(Src, bool)> {
     let kind = dict_str(realm, p, "kind")?.unwrap_or_default();
     let n = |realm: &mut Realm, k: &str| -> JsResult<f64> {
         let v = dict_value(realm, p, k)?;
@@ -389,29 +799,25 @@ fn read_paint(realm: &mut Realm, p: &Value, matrix: [f64; 6]) -> JsResult<Src> {
     };
     let inv = invert(matrix);
     Ok(match kind.as_str() {
-        "linear" => Src::Linear { inv, x0: n(realm, "x0")?, y0: n(realm, "y0")?, x1: n(realm, "x1")?, y1: n(realm, "y1")?, stops: { let s = dict_value(realm, p, "stops")?; read_stops(realm, &s)? } },
-        "radial" => Src::Radial { inv, x0: n(realm, "x0")?, y0: n(realm, "y0")?, r0: n(realm, "r0")?, x1: n(realm, "x1")?, y1: n(realm, "y1")?, r1: n(realm, "r1")?, stops: { let s = dict_value(realm, p, "stops")?; read_stops(realm, &s)? } },
-        "conic" => Src::Conic { inv, x: n(realm, "x0")?, y: n(realm, "y0")?, angle: n(realm, "angle")?, stops: { let s = dict_value(realm, p, "stops")?; read_stops(realm, &s)? } },
+        "linear" => (Src::Linear { inv, x0: n(realm, "x0")?, y0: n(realm, "y0")?, x1: n(realm, "x1")?, y1: n(realm, "y1")?, stops: { let s = dict_value(realm, p, "stops")?; read_stops(realm, &s)? } }, false),
+        "radial" => (Src::Radial { inv, x0: n(realm, "x0")?, y0: n(realm, "y0")?, r0: n(realm, "r0")?, x1: n(realm, "x1")?, y1: n(realm, "y1")?, r1: n(realm, "r1")?, stops: { let s = dict_value(realm, p, "stops")?; read_stops(realm, &s)? } }, false),
+        "conic" => (Src::Conic { inv, x: n(realm, "x0")?, y: n(realm, "y0")?, angle: n(realm, "angle")?, stops: { let s = dict_value(realm, p, "stops")?; read_stops(realm, &s)? } }, false),
         "pattern" => {
-            let w = n(realm, "width")? as u32;
-            let h = n(realm, "height")? as u32;
-            let data = dict_value(realm, p, "data")?;
-            let rgba = bytes(realm, &data)?;
+            let pattern = dict_value(realm, p, "pattern")?;
             let rep = dict_str(realm, p, "repetition")?.unwrap_or_else(|| "repeat".into());
             // Pattern space = user space × pattern transform.
             let pm = dict_value(realm, p, "matrix")?;
             let pm = if pm.is_object() { let f = floats(realm, &pm)?; [f[0], f[1], f[2], f[3], f[4], f[5]] } else { [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
             let full = [matrix[0] * pm[0] + matrix[2] * pm[1], matrix[1] * pm[0] + matrix[3] * pm[1], matrix[0] * pm[2] + matrix[2] * pm[3], matrix[1] * pm[2] + matrix[3] * pm[3], matrix[0] * pm[4] + matrix[2] * pm[5] + matrix[4], matrix[1] * pm[4] + matrix[3] * pm[5] + matrix[5]];
-            if rgba.len() != (w * h * 4) as usize || w == 0 || h == 0 {
-                Src::Solid([0.0; 4])
-            } else {
-                Src::Pattern { inv: invert(full), w, h, rgba: Rc::new(rgba), rx: rep == "repeat" || rep == "repeat-x", ry: rep == "repeat" || rep == "repeat-y" }
+            match sources::pattern_pixels(realm, &pattern) {
+                Some((w, h, rgba, tainted)) if w > 0 && h > 0 => (Src::Pattern { inv: invert(full), w, h, rgba, rx: rep == "repeat" || rep == "repeat-x", ry: rep == "repeat" || rep == "repeat-y" }, tainted),
+                _ => (Src::Solid([0.0; 4]), false),
             }
         }
         _ => {
             let c = dict_value(realm, p, "color")?;
             let f = floats(realm, &c)?;
-            Src::Solid([(f.first().copied().unwrap_or(0.0) / 255.0) as f32, (f.get(1).copied().unwrap_or(0.0) / 255.0) as f32, (f.get(2).copied().unwrap_or(0.0) / 255.0) as f32, f.get(3).copied().unwrap_or(1.0) as f32])
+            (Src::Solid([(f.first().copied().unwrap_or(0.0) / 255.0) as f32, (f.get(1).copied().unwrap_or(0.0) / 255.0) as f32, (f.get(2).copied().unwrap_or(0.0) / 255.0) as f32, f.get(3).copied().unwrap_or(1.0) as f32]), false)
         }
     })
 }
@@ -499,6 +905,11 @@ struct Params {
 }
 
 impl Params {
+    /// Source-over at full opacity, without clip or shadow.
+    fn plain() -> Params {
+        Params { alpha: 1.0, op: "source-over".into(), clip: None, shadow: None }
+    }
+
     fn resolve(&self, s: &Surface) -> DrawParams {
         DrawParams { alpha: self.alpha, op: self.op.clone(), clip: self.clip.and_then(|id| s.clips.get(&id).cloned()), shadow: self.shadow }
     }
@@ -537,7 +948,7 @@ fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
         let mw = mask.width as i32 + 2 * pad;
         let mh = mask.height as i32 + 2 * pad;
         if mw > 0 && mh > 0 && (mw as i64) * (mh as i64) < 64_000_000 {
-            let mut data = vec![0u8; (mw * mh) as usize];
+            let Some(mut data) = scratch((mw * mh) as usize) else { return };
             // The shadow's opacity is the coverage times the source's alpha
             // (transparent gradients and patterns cast no shadow).
             let solid = matches!(src, Src::Solid(_));
@@ -637,7 +1048,7 @@ fn draw(s: &mut Surface, op: Op) {
         Op::Clip { id, segs, even, prev } => {
             let mask = rasterize(&fill_polys(&segs), if even { FillRule::EvenOdd } else { FillRule::NonZero }, limit(s));
             let (w, h) = (s.width as i32, s.height as i32);
-            let mut full = vec![0u8; (w * h) as usize];
+            let Some(mut full) = scratch((w * h) as usize) else { return };
             let prev = prev.and_then(|id| s.clips.get(&id).cloned());
             for y in mask.y0.max(0)..(mask.y0 + mask.height as i32).min(h) {
                 for x in mask.x0.max(0)..(mask.x0 + mask.width as i32).min(w) {
@@ -705,7 +1116,7 @@ fn draw(s: &mut Surface, op: Op) {
             let poly = Polylines { contours: vec![rabbithole_gfx::path::Contour { points: pts, closed: true }] };
             let mask = rasterize(&poly, FillRule::NonZero, limit(s));
             let inv = invert(m);
-            let img = Rc::new(data);
+            let img = data;
             let (sx, sy, sw, sh) = (sr[0], sr[1], sr[2], sr[3]);
             // Map device → user → image space.
             let full = {
@@ -782,13 +1193,13 @@ fn draw(s: &mut Surface, op: Op) {
                 return;
             }
             let (mw, mh) = ((bb.2 - bb.0 + 1) as u32, (bb.3 - bb.1 + 1) as u32);
-            let mut data = vec![0u8; (mw * mh) as usize];
+            let Some(mut data) = scratch((mw * mh) as usize) else { return };
             for ((px, py), c) in mask_data {
                 data[((py - bb.1) as u32 * mw + (px - bb.0) as u32) as usize] = c;
             }
             if let Some(r) = stroke {
                 // strokeText: outline = dilated coverage minus the glyph interior.
-                let mut out = vec![0u8; data.len()];
+                let Some(mut out) = scratch(data.len()) else { return };
                 for yy in 0..mh as i32 {
                     for xx in 0..mw as i32 {
                         let mut mx = 0u8;
@@ -814,43 +1225,14 @@ fn draw(s: &mut Surface, op: Op) {
 
 // ------------------------------------------------------------- natives
 
-fn canvas_new(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let w = num(realm, args, 0)?.max(0.0) as u32;
-    let h = num(realm, args, 1)?.max(0.0) as u32;
-    let id = store(|st| {
-        st.next += 1;
-        let id = st.next;
-        st.surfaces.insert(id, Surface::new(w, h));
-        id
-    });
-    Ok(Value::Number(id as f64))
-}
-
 fn with_surface<R>(realm: &mut Realm, id: &Value, f: impl FnOnce(&mut Realm, &mut Surface) -> JsResult<R>) -> JsResult<R> {
-    let id = realm.to_number(id.clone())? as u32;
+    let id = sources::surface_id(realm, id)?;
     materialize(id, true);
     let surface = store(|st| st.surfaces.remove(&id));
     let Some(mut s) = surface else { return Err(realm.throw_type_error("canvas surface is gone")) };
     let r = f(realm, &mut s);
     store(|st| st.surfaces.insert(id, s));
     r
-}
-
-fn canvas_resize(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let w = num(realm, args, 1)?.max(0.0) as u32;
-    let h = num(realm, args, 2)?.max(0.0) as u32;
-    let id = num(realm, args, 0)? as u32;
-    if store(|st| st.webgl.contexts.contains_key(&id)) {
-        crate::webgl::resize_surface(id, w, h).map_err(|_| realm.throw_range_error("Canvas drawing buffer is too large"))?;
-        return Ok(Value::Undefined);
-    }
-    with_surface(realm, &arg(args, 0), |_, s| {
-        // The bitmap is reset: recorded drawing cannot show.
-        let next_clip = s.next_clip;
-        *s = Surface::new(w, h);
-        s.next_clip = next_clip;
-        Ok(Value::Undefined)
-    })
 }
 
 /// `canvasFreeClip(id, clipId)`: drop a clip mask no state refers to.
@@ -860,12 +1242,6 @@ fn canvas_free_clip(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         s.record(Op::FreeClip(clip));
         Ok(Value::Undefined)
     })
-}
-
-fn canvas_free(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let id = num(realm, args, 0)? as u32;
-    store(|st| { st.webgl.contexts.remove(&id); st.surfaces.remove(&id) });
-    Ok(Value::Undefined)
 }
 
 fn read_matrix(realm: &mut Realm, v: &Value) -> JsResult<[f64; 6]> {
@@ -878,9 +1254,10 @@ fn canvas_fill(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     let f = floats(realm, &arg(args, 1))?;
     let even = arg_str(realm, args, 2)? == "evenodd";
     let m = read_matrix(realm, &arg(args, 4))?;
-    let src = read_paint(realm, &arg(args, 3), m)?;
+    let (src, tainted) = read_paint(realm, &arg(args, 3), m)?;
     with_surface(realm, &arg(args, 0), |realm, s| {
         let p = read_params(realm, &arg(args, 5))?;
+        s.tainted |= tainted;
         s.record(Op::Fill { segs: decode_path(&f), even, src, p });
         Ok(Value::Undefined)
     })
@@ -912,9 +1289,10 @@ fn canvas_stroke(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
     let f = floats(realm, &arg(args, 1))?;
     let style = read_stroke(realm, &arg(args, 2))?;
     let m = read_matrix(realm, &arg(args, 4))?;
-    let src = read_paint(realm, &arg(args, 3), m)?;
+    let (src, tainted) = read_paint(realm, &arg(args, 3), m)?;
     with_surface(realm, &arg(args, 0), |realm, s| {
         let p = read_params(realm, &arg(args, 5))?;
+        s.tainted |= tainted;
         s.record(Op::Stroke { segs: decode_path(&f), style, m, src, p });
         Ok(Value::Undefined)
     })
@@ -947,59 +1325,13 @@ fn canvas_clear(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     })
 }
 
-/// `canvasGetImageData(id, x, y, w, h)` → ArrayBuffer (RGBA).
-fn canvas_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let (sx, sy) = (num(realm, args, 1)? as i64, num(realm, args, 2)? as i64);
-    let (sw, sh) = (num(realm, args, 3)? as i64, num(realm, args, 4)? as i64);
-    let out = with_surface(realm, &arg(args, 0), |_, s| {
-        s.flush();
-        let mut out = vec![0u8; (sw.max(0) * sh.max(0) * 4) as usize];
-        for y in 0..sh {
-            let yy = sy + y;
-            if yy < 0 || yy >= s.height as i64 {
-                continue;
-            }
-            for x in 0..sw {
-                let xx = sx + x;
-                if xx < 0 || xx >= s.width as i64 {
-                    continue;
-                }
-                let si = ((yy * s.width as i64 + xx) * 4) as usize;
-                let di = ((y * sw + x) * 4) as usize;
-                out[di..di + 4].copy_from_slice(&s.rgba[si..si + 4]);
-            }
-        }
-        Ok(out)
-    })?;
-    Ok(crate::fetch::make_array_buffer(realm, out))
-}
-
 /// `canvasPutImageData(id, data, w, h, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH)`
 fn canvas_put(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let data = bytes(realm, &arg(args, 1))?;
+    let data = pixel_bytes(realm, &arg(args, 1))?;
     let v: Vec<i64> = (2..10).map(|i| num(realm, args, i).map(|n| n as i64)).collect::<JsResult<_>>()?;
     let v: [i64; 8] = v.try_into().expect("eight numbers");
     with_surface(realm, &arg(args, 0), |_, s| {
         s.record(Op::Put { data, v });
-        Ok(Value::Undefined)
-    })
-}
-
-/// `canvasDrawImage(id, srcData, srcW, srcH, [sx, sy, sw, sh], [dx, dy, dw,
-/// dh], matrix, params, smoothing)`.
-fn canvas_draw_image(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let data = bytes(realm, &arg(args, 1))?;
-    let (iw, ih) = (num(realm, args, 2)? as i64, num(realm, args, 3)? as i64);
-    let sr = floats(realm, &arg(args, 4))?;
-    let dr = floats(realm, &arg(args, 5))?;
-    let m = read_matrix(realm, &arg(args, 6))?;
-    let smooth = realm.to_boolean(&arg(args, 8));
-    if sr.len() < 4 || dr.len() < 4 || iw <= 0 || ih <= 0 || data.len() < (iw * ih * 4) as usize {
-        return Ok(Value::Undefined);
-    }
-    with_surface(realm, &arg(args, 0), |realm, s| {
-        let p = read_params(realm, &arg(args, 7))?;
-        s.record(Op::DrawImage { data, iw, ih, sr: [sr[0], sr[1], sr[2], sr[3]], dr: [dr[0], dr[1], dr[2], dr[3]], m, smooth, p });
         Ok(Value::Undefined)
     })
 }
@@ -1248,7 +1580,7 @@ fn canvas_fill_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     let (x, y) = (num(realm, args, 2)?, num(realm, args, 3)?);
     let font = arg_str(realm, args, 4)?;
     let m = read_matrix(realm, &arg(args, 6))?;
-    let src = read_paint(realm, &arg(args, 5), m)?;
+    let (src, tainted) = read_paint(realm, &arg(args, 5), m)?;
     let stroke_w = num(realm, args, 8).unwrap_or(0.0);
     let fc = fonts();
     let (size, fid) = resolve_font(&fc, &font).ok_or_else(|| realm.throw_type_error("invalid Canvas font shorthand"))?;
@@ -1275,76 +1607,10 @@ fn canvas_fill_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
             })
             .collect();
         let stroke = (stroke_w > 0.0).then(|| ((stroke_w * scale) / 2.0).ceil().max(1.0) as i32);
+        s.tainted |= tainted;
         s.record(Op::Text { glyphs: placed, stroke, src, p });
         Ok(Value::Undefined)
     })
-}
-
-/// `canvasPresent(id, canvasElement)`: hand the bitmap to the engine.
-fn canvas_present(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(n) = node_of(realm, &arg(args, 1)) else { return Ok(Value::Undefined) };
-    if n.doc != 0 {
-        return Ok(Value::Undefined);
-    }
-    let id = num(realm, args, 0)? as u32;
-    let webgl = store(|st| st.webgl.contexts.contains_key(&id));
-    let deferred = webgl && crate::webgl::present_info(id, n.node);
-    // A canvas in another color space is shown converted to sRGB.
-    let space = match arg(args, 2).v() {
-        V::Undefined | V::Null => None,
-        _ => Some(arg_str(realm, args, 2)?).filter(|s| s != "srgb"),
-    };
-    if deferred {
-        // The engine takes the pixels when the canvas can be seen, which is
-        // when they are rasterised.
-        let size = store_unsynced(|st| st.surfaces.get(&id).map(|s| (s.width, s.height)));
-        if let Some((w, h)) = size {
-            if space.is_none() && with_env(|env| env.set_canvas_surface(n.node, id, w, h)) {
-                return Ok(Value::Undefined);
-            }
-        }
-        // (This is presentation, not a read by the page.)
-        materialize(id, false);
-    }
-    with_surface(realm, &arg(args, 0), |_, s| {
-        let (w, h) = (s.width, s.height);
-        // 2D drawing is done when the engine shows it.
-        if !webgl && space.is_none() && w > 0 && h > 0 && with_env(|env| env.set_canvas_surface(n.node, id, w, h)) {
-            return Ok(Value::Undefined);
-        }
-        s.flush();
-        let rgba = if w > 0 && h > 0 {
-            let mut px = s.rgba.clone();
-            if let Some(space) = &space {
-                pixels_to_srgb(&mut px, space);
-            }
-            Some(px)
-        } else {
-            None
-        };
-        with_env(|env| env.set_canvas_image(n.node, w, h, rgba));
-        Ok(Value::Undefined)
-    })
-}
-
-/// Convert straight RGBA pixels encoded in a canvas color space
-/// (`display-p3`, `srgb-linear`, `display-p3-linear`) to sRGB.
-fn pixels_to_srgb(px: &mut [u8], space: &str) {
-    let p3 = space.starts_with("display-p3");
-    let linear = space.ends_with("-linear");
-    let decode = |c: f64| if linear { c } else if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-    let encode = |c: f64| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-    const M: [f64; 9] = [1.2249401, -0.2249404, 0.0, -0.0420569, 1.0420571, 0.0, -0.0196376, -0.0786361, 1.0982735];
-    let mut memo: HashMap<[u8; 3], [u8; 3]> = HashMap::new();
-    for p in px.chunks_exact_mut(4) {
-        let key = [p[0], p[1], p[2]];
-        let out = *memo.entry(key).or_insert_with(|| {
-            let l = key.map(|c| decode(c as f64 / 255.0));
-            let l = if p3 { [M[0] * l[0] + M[1] * l[1] + M[2] * l[2], M[3] * l[0] + M[4] * l[1] + M[5] * l[2], M[6] * l[0] + M[7] * l[1] + M[8] * l[2]] } else { l };
-            l.map(|c| (encode(c.clamp(0.0, 1.0)) * 255.0).round() as u8)
-        });
-        p[..3].copy_from_slice(&out);
-    }
 }
 
 /// The pixels of surface `id` with its recorded drawing done: (width,
@@ -1354,22 +1620,8 @@ pub(crate) fn surface_pixels(id: u32) -> Option<(u32, u32, Vec<u8>)> {
     store(|st| {
         let s = st.surfaces.get_mut(&id)?;
         s.flush();
-        (s.width > 0 && s.height > 0).then(|| (s.width, s.height, s.rgba.clone()))
+        (s.width > 0 && s.height > 0).then(|| copied(&s.rgba)).flatten().map(|rgba| (s.width, s.height, rgba))
     })
-}
-
-/// `canvasEncode(id, type, quality)` → ArrayBuffer of PNG / JPEG bytes.
-fn canvas_encode(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let ty = arg_str(realm, args, 1).unwrap_or_default();
-    let quality = num(realm, args, 2).ok().filter(|q| (0.0..=1.0).contains(q)).unwrap_or(0.92);
-    let out = with_surface(realm, &arg(args, 0), |_, s| {
-        s.flush();
-        Ok(rabbithole_gfx::image::encode(s.width, s.height, &s.rgba, &ty, quality as f32))
-    })?;
-    match out {
-        Some(b) => Ok(crate::fetch::make_array_buffer(realm, b)),
-        None => Ok(Value::Null),
-    }
 }
 
 /// `decodeImage(bytes)` → { width, height, data } or null (createImageBitmap(blob)).
@@ -1378,7 +1630,7 @@ fn decode_image(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     match rabbithole_gfx::Image::decode(&data) {
         Some(img) => {
             let (w, h) = (img.width, img.height);
-            let px = img.pixels().to_vec();
+            let Some(px) = copied(img.pixels()) else { return Ok(Value::Null) };
             let ab = crate::fetch::make_array_buffer(realm, px);
             Ok(object_from(realm, vec![("width", Value::Number(w as f64)), ("height", Value::Number(h as f64)), ("data", ab)]))
         }
@@ -1387,24 +1639,65 @@ fn decode_image(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
 }
 
 pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
-    realm.define_method(o, "canvasNew", 2, canvas_new);
-    realm.define_method(o, "canvasResize", 3, canvas_resize);
-    realm.define_method(o, "canvasFree", 1, canvas_free);
+    sources::install(realm, o);
     realm.define_method(o, "canvasFill", 6, canvas_fill);
     realm.define_method(o, "canvasStroke", 6, canvas_stroke);
     realm.define_method(o, "canvasClip", 4, canvas_clip);
     realm.define_method(o, "canvasFreeClip", 2, canvas_free_clip);
     realm.define_method(o, "canvasClear", 3, canvas_clear);
-    realm.define_method(o, "canvasGetImageData", 5, canvas_get);
     realm.define_method(o, "canvasPutImageData", 10, canvas_put);
-    realm.define_method(o, "canvasDrawImage", 9, canvas_draw_image);
     realm.define_method(o, "canvasValidFont", 1, canvas_valid_font);
     realm.define_method(o, "canvasMeasureText", 2, canvas_measure);
     realm.define_method(o, "canvasInheritedRtl", 1, canvas_inherited_rtl);
     realm.define_method(o, "canvasSerializeFont", 2, canvas_serialize_font);
     realm.define_method(o, "canvasAddFont", 4, canvas_add_font);
     realm.define_method(o, "canvasFillText", 9, canvas_fill_text);
-    realm.define_method(o, "canvasPresent", 2, canvas_present);
-    realm.define_method(o, "canvasEncode", 3, canvas_encode);
     realm.define_method(o, "decodeImage", 1, decode_image);
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    #[test]
+    fn zeroed_bytes_are_zero_and_refusal_is_not_fatal() {
+        assert_eq!(zeroed_bytes(0), Some(Vec::new()));
+        assert_eq!(zeroed_bytes(3 << 20).map(|v| (v.len(), v.iter().all(|&b| b == 0))), Some((3 << 20, true)));
+        assert_eq!(zeroed_bytes(isize::MAX as usize), None);
+        assert_eq!(zeroed_bytes(usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_budget_that_gave_way_holds_again_when_the_operation_ends() {
+        let owner = u64::MAX;
+        store(|st| {
+            let whole = st.room(owner, None);
+            st.set_lenient(true);
+            assert_eq!(st.room(owner, None), whole * 2);
+        });
+        let operation = || -> Result<(), ()> {
+            let _room = sources::Room;
+            Err(())
+        };
+        assert!(operation().is_err());
+        store(|st| assert_eq!(st.room(owner, None), budget()));
+    }
+
+    #[test]
+    fn each_realm_counts_its_own_growth() {
+        store(|st| {
+            let (one, other) = (u64::MAX - 1, u64::MAX - 2);
+            st.grew(one, 0, MIN_GROWTH_BYTES);
+            assert_eq!(st.pressure(one, 1, 0), 1);
+            assert_eq!(st.pressure(other, 1, 0), 0);
+            // (A collection one realm saw does not clear another's count.)
+            assert_eq!(st.pressure(other, 1, 7), 0);
+            assert_eq!(st.pressure(one, 1, 0), 1);
+        });
+    }
 }

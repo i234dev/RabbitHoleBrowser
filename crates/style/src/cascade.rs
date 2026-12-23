@@ -215,7 +215,7 @@ pub(crate) struct RuleIndex {
     slotted: Vec<usize>,
     /// `::part(...)` rules (applied to parts of shadow trees of hosts in
     /// this scope).
-    part: Vec<usize>,
+    pub(crate) part: Vec<usize>,
     functions: HashMap<String, (u32, std::sync::Arc<FunctionRule>)>,
 }
 
@@ -778,7 +778,7 @@ impl ScopeIndex {
     }
 
     /// The index for the tree rooted at `root` (`None`: the document).
-    fn for_scope(&self, root: Option<NodeId>) -> &RuleIndex {
+    pub(crate) fn for_scope(&self, root: Option<NodeId>) -> &RuleIndex {
         match root {
             None => &self.doc,
             Some(r) => match self.by_root.get(&r) {
@@ -1364,7 +1364,7 @@ pub(crate) struct VarsMemo {
 /// previous restyle the previous map is returned as is, so neither a copy
 /// of the map nor a deep comparison with the old one is needed.
 fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> Rc<Vars> {
-    custom_properties_registered(local, parent_vars, memo, functions, pseudo).0
+    custom_properties_registered(local, parent_vars, memo, functions, pseudo, None).0
 }
 
 /// The custom properties of an element with the registered ones
@@ -1372,7 +1372,7 @@ fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mu
 /// defaulted to their initial values. Also returns the registered
 /// properties the element declares, whose values still need computing
 /// against its own units ([`compute_registered`]).
-fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> (Rc<Vars>, Vec<String>) {
+fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool, urls: Option<&StyleOptions>) -> (Rc<Vars>, Vec<String>) {
     let vars = custom_properties_unregistered(local, parent_vars, memo, functions, pseudo);
     let registry = crate::registered::active();
     // CSS-wide keywords of unregistered custom properties: `initial` is the
@@ -1409,6 +1409,37 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
     if registry.is_empty() {
         return (vars, Vec::new());
     }
+    // A relative URL in a typed registered property resolves against the
+    // sheet that declares it (CSS Properties and Values 1 §2.4.1), so the
+    // declared values are made absolute before any var() reads them.
+    let absolute = |name: &str, value: &[Token]| -> Option<Vec<Token>> {
+        let opts = urls.filter(|_| registry.get(name).is_some_and(|r| !r.syntax.is_universal()))?;
+        let base = local.iter().rev().find(|m| m.decl.name == name)?.base.unwrap_or(opts.document_base);
+        absolute_urls(value, &|raw| (opts.resolve_url)(base, raw))
+    };
+    let mut resolved: Option<Vars> = None;
+    for m in local.iter().filter(|m| m.decl.name.starts_with("--")) {
+        let name = m.decl.name.as_str();
+        let Some(value) = vars.get(name).and_then(|v| absolute(name, v)) else { continue };
+        resolved.get_or_insert_with(|| Vars::child_of(&vars)).insert_with_origin(name, Rc::from(value), vars.from_attr(name));
+    }
+    let vars = resolved.map_or(vars, Rc::new);
+    // A var() cycle through a registered property makes every member invalid
+    // at computed-value time, fallbacks included (CSS Variables 2 §2.3): the
+    // registered ones take their initial value, which others then read.
+    let cyclic: Vec<&str> = local.iter().map(|m| m.decl.name.as_str())
+        .filter(|name| name.starts_with("--") && registered_cycle(name, &vars, &registry))
+        .collect();
+    let vars = if cyclic.is_empty() { vars } else {
+        let mut broken = Vars::child_of(&vars);
+        for name in cyclic {
+            match registry.get(name).and_then(|r| r.initial.clone()) {
+                Some(initial) => broken.insert(name, initial),
+                None => broken.remove(name),
+            }
+        }
+        Rc::new(broken)
+    };
     let mut layer: Option<Vars> = None;
     let mut pending = Vec::new();
     for (name, reg) in registry.iter() {
@@ -1441,6 +1472,7 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
                         Some(v) if crate::registered::matches(&reg.syntax, &v)
                             && (reg.syntax.is_universal() || !from_attr || !attr_origin::has_url(&v)) => {
                             pending.push(name.clone());
+                            let v = absolute(name, &v).unwrap_or(v);
                             Some(Rc::from(rabbithole_css::function::trim(&v)))
                         }
                         // Invalid at computed-value time: unset.
@@ -1473,6 +1505,59 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
         }
     }
     (layer.map_or(vars, Rc::new), pending)
+}
+
+/// Whether `name` refers back to itself through `var()` references (those in
+/// fallbacks included) and the chain holds a registered property.
+fn registered_cycle(name: &str, vars: &Vars, registry: &crate::registered::Registry) -> bool {
+    fn references<'a>(value: &'a [Token]) -> impl Iterator<Item = &'a str> + 'a {
+        value.iter().enumerate().filter_map(move |(i, t)| match t {
+            Token::Function(f) if f.eq_ignore_ascii_case("var") => value[i + 1..].iter().find_map(|t| match t {
+                Token::Whitespace => None,
+                Token::Ident(name) => Some(Some(&**name)),
+                _ => Some(None),
+            }).flatten(),
+            _ => None,
+        })
+    }
+    // Depth first, each path carrying whether it met a registration.
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<(&str, bool)> = vec![(name, registry.contains_key(name))];
+    while let Some((at, registered)) = stack.pop() {
+        for next in vars.get(at).into_iter().flat_map(references) {
+            if next == name && registered {
+                return true;
+            }
+            let registered = registered || registry.contains_key(next);
+            if next != name && seen.insert((next, registered)) {
+                stack.push((next, registered));
+            }
+        }
+    }
+    false
+}
+
+/// `tokens` with the targets of `url()` resolved, or `None` when nothing
+/// changes.
+fn absolute_urls(tokens: &[Token], resolve: &dyn Fn(&str) -> Option<String>) -> Option<Vec<Token>> {
+    let mut out: Option<Vec<Token>> = None;
+    let mut in_url = false;
+    for (i, token) in tokens.iter().enumerate() {
+        let new = match token {
+            Token::Url(raw) => resolve(raw).filter(|url| url != raw).map(Token::Url),
+            Token::String(raw) if in_url => resolve(raw).filter(|url| url != raw).map(Token::String),
+            _ => None,
+        };
+        match token {
+            Token::Function(f) => in_url = f.eq_ignore_ascii_case("url"),
+            Token::Whitespace => {}
+            _ => in_url = false,
+        }
+        if let Some(new) = new {
+            out.get_or_insert_with(|| tokens.to_vec())[i] = new;
+        }
+    }
+    out
 }
 
 /// Compute the registered properties an element declares (`pending`)
@@ -1748,7 +1833,7 @@ fn cascade_matched(
     }
 
     // Custom properties.
-    let (vars, mut pending) = custom_properties_registered(&local, parent_vars, memo, functions, false);
+    let (vars, mut pending) = custom_properties_registered(&local, parent_vars, memo, functions, false, Some(opts));
     let mut replacements = Vec::new();
     let vars = font_cycles::resolve(doc, node, is_root, &mut local, &mut pending, vars, parent_vars, &mut replacements);
 
@@ -1794,7 +1879,9 @@ fn cascade_matched(
             // (Only some properties apply to ::first-line, CSS Pseudo 4 §2.2.)
             .filter(|m| which != PseudoElement::FirstLine || first_line_property(&m.decl.name))
             // (Only some properties apply to ::marker, CSS Pseudo 4 §2.3.)
-            .filter(|m| which != PseudoElement::Marker || slot.is_some() || marker_property(&m.decl.name))
+            .filter(|m| which != PseudoElement::Marker || slot.is_some() || marker_property(&m.decl.name)
+                // (The user-agent sheet may set more: `text-indent`.)
+                || matches!(m.rank, Rank::UaNormal | Rank::UaImportant))
             .copied()
             .collect();
         if decls.is_empty() {
@@ -2446,6 +2533,11 @@ fn apply_declarations(
         style.will_change_cb = cb && !is_root;
         style.will_change_abs_cb = abs_cb && !is_root;
     }
+    // An element with a `view-transition-name` is a stacking context (CSS
+    // View Transitions 1 §2.1), transition or not.
+    if !pseudo && props::keyword_props::has_view_transition_name(&style) {
+        style.creates_stacking_context = true;
+    }
     // A box with a hidden back face in a 3D rendering context is a plane of
     // its own (as in browsers: it paints as a stacking context).
     if style.transform3d.as_ref().is_some_and(|t| t.backface_hidden) && parent.preserves_3d() {
@@ -2557,7 +2649,11 @@ pub fn apply_over_resolving(
     let mut style = base.clone();
     let uses_lh = decls.iter().any(|d| d.value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
     let line_height = |s: &ComputedStyle| if uses_lh { s.line_height_px() } else { 0.0 };
-    let active = |d: &&Declaration| !d.name.starts_with("--") && !d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
+    // (`revert-layer` in a keyframe rolls back the animation origin, leaving
+    // the underlying value, presentational hints included: CSS Cascade 5
+    // §7.3.4.)
+    let active = |d: &&Declaration| !d.name.starts_with("--") && !d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))
+        && !matches!(rabbithole_css::function::trim(&d.value), [Token::Ident(k)] if k.eq_ignore_ascii_case("revert-layer"));
     let mut font = decls.iter().filter(|d| matches!(d.name.as_str(), "font" | "font-size") && active(d)).peekable();
     if font.peek().is_some() {
         // A size in a keyframe is relative to the parent. Other em lengths
@@ -2617,7 +2713,8 @@ pub(crate) fn collect_font_faces(author: &[Stylesheet], env: &MediaEnv, opts: &S
         sheet.font_faces(env, &mut faces);
         let base = sheet.base_url.as_deref().unwrap_or(opts.document_base);
         for decls in faces {
-            if let Some(f) = parse_font_face(decls, base, opts) {
+            if let Some(mut f) = parse_font_face(decls, base, opts) {
+                f.from_script = sheet.from_script();
                 out.push(f);
             }
         }
@@ -2779,7 +2876,7 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
             _ => {}
         }
     }
-    Some(FontFace { family: family?, sources, weight, italic, stretch, display, unicode_range, feature_settings, metric_overrides })
+    Some(FontFace { family: family?, sources, weight, italic, stretch, display, unicode_range, feature_settings, metric_overrides, from_script: false })
 }
 
 /// `U+0025-00FF`, `U+4??`, `U+20AC` (also tolerates a missing `+`, which
@@ -4171,7 +4268,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "white-space-collapse" => to.set_white_space_parts(Some(from.ws_collapse), None),
         "text-wrap-mode" => to.set_white_space_parts(None, Some(from.ws_nowrap)),
-        "vertical-align" => to.vertical_align = from.vertical_align,
+        "vertical-align" => {
+            to.vertical_align = from.vertical_align;
+            props::keyword_props::copy_vertical_align_longhands(from, to);
+        }
         "list-style" => {
             to.set_list_style_type(from.list_style_type, from.list_style_name().cloned());
             to.list_style_position = from.list_style_position;
@@ -4841,6 +4941,54 @@ pub(crate) fn nonnegative_box_length(c: &[Token], ctx: &LengthContext, allow_anc
 }
 
 /// Resolve a length that may not be `auto` or negative-sensitive.
+/// `vertical-align` is a shorthand (CSS Inline 3 §4.3). Layout reads the
+/// alignment as one value: a box alignment (`middle`, `text-top`,
+/// `text-bottom`), else the shift. A shift that comes with an alignment is
+/// kept as `baseline-shift`.
+fn apply_vertical_align(comps: &[&[Token]], style: &mut ComputedStyle, ctx: &LengthContext) {
+    use props::keyword_props::{set_vertical_align_longhands, vertical_align_parts};
+    let Some(parts) = vertical_align_parts(comps) else { return };
+    let boxed = match parts.alignment.as_deref() {
+        Some("middle") => Some(VerticalAlign::Middle),
+        Some("text-top") => Some(VerticalAlign::TextTop),
+        Some("text-bottom") => Some(VerticalAlign::TextBottom),
+        _ => None,
+    };
+    let mut align = VerticalAlign::Baseline;
+    // The shift as `baseline-shift` stores it, and its text when it is
+    // relative to the line height.
+    let (mut stored, mut relative) = (None, None);
+    if let Some(c) = parts.shift {
+        if let Some(kw) = values::ident(c) {
+            align = match kw.as_str() {
+                "sub" => VerticalAlign::Sub,
+                "super" => VerticalAlign::Super,
+                "top" => VerticalAlign::Top,
+                "bottom" => VerticalAlign::Bottom,
+                _ => VerticalAlign::Baseline,
+            };
+            if parts.alignment.is_some() || kw == "center" {
+                stored = Some(kw);
+            }
+        } else {
+            let Some(l) = resolve_len_no_auto(c, ctx) else { return };
+            let (px, percent) = match l {
+                Length::Px(v) => (v, 0.0),
+                Length::Percent(p) => (0.0, p),
+                Length::Calc(v, p) => (v, p),
+                _ => return,
+            };
+            align = VerticalAlign::Length(px + style.line_height_px() * percent / 100.0);
+            relative = props::keyword_props::relative_shift_text(px, percent);
+            if parts.alignment.is_some() {
+                stored = Some(if percent != 0.0 { format!("{percent}%") } else { format!("{px}px") });
+            }
+        }
+    }
+    style.vertical_align = boxed.unwrap_or(align);
+    set_vertical_align_longhands(style, parts.source, parts.alignment.as_deref(), stored, relative);
+}
+
 fn resolve_len_no_auto(c: &[Token], ctx: &LengthContext) -> Option<Length> {
     let l = values::parse_length(c)?;
     if l.is_auto() {
@@ -5461,7 +5609,7 @@ const SINGLE_VALUE: &[&str] = &[
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "border-top-color",
     "border-right-color", "border-bottom-color", "border-left-color", "box-sizing", "top", "right", "bottom", "left",
     "color", "background-color", "opacity", "font-weight", "line-height", "letter-spacing", "word-spacing",
-    "text-align", "vertical-align", "list-style-type",
+    "text-align", "list-style-type",
     "list-style-position", "overflow-x", "overflow-y", "visibility", "z-index", "font-size",
     "border-collapse", "table-layout", "caption-side", "empty-cells",
 ];
@@ -6513,28 +6661,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 style.set_white_space_parts(None, Some(nowrap));
             }
         }
-        "vertical-align" => {
-            if let Some(kw) = values::ident(c0) {
-                style.vertical_align = match kw.as_str() {
-                    "baseline" => VerticalAlign::Baseline,
-                    "middle" => VerticalAlign::Middle,
-                    "top" => VerticalAlign::Top,
-                    "bottom" => VerticalAlign::Bottom,
-                    "text-top" => VerticalAlign::TextTop,
-                    "text-bottom" => VerticalAlign::TextBottom,
-                    "sub" => VerticalAlign::Sub,
-                    "super" => VerticalAlign::Super,
-                    _ => return,
-                };
-            } else if let Some(l) = resolve_len_no_auto(c0, ctx) {
-                style.vertical_align = match l {
-                    Length::Px(v) => VerticalAlign::Length(v),
-                    Length::Percent(p) => VerticalAlign::Length(style.line_height_px() * p / 100.0),
-                    Length::Calc(v, p) => VerticalAlign::Length(v + style.line_height_px() * p / 100.0),
-                    _ => return,
-                };
-            }
-        }
+        "vertical-align" => apply_vertical_align(&comps, style, ctx),
         "list-style" => {
             if let Some(list) = props::content::parse_list_style(&comps, style.color, ctx) {
                 style.set_list_style_type(list.marker.0, list.marker.1);
@@ -6645,7 +6772,7 @@ const SUPPORTS_PROBE: &[(&str, &str)] = &[
     ("border-top-color", "rgb(1, 2, 3)"), ("border-radius", "2px"),
     ("columns", "7px 3 / 7px"), ("column-wrap", "wrap"), ("column-fill", "auto"), ("column-span", "all"), ("column-rule", "7px dotted rgb(1, 2, 3)"),
     ("break-before", "column"), ("break-after", "column"), ("break-inside", "avoid-column"), ("orphans", "7"), ("widows", "7"),
-    ("column-gap", "7px"), ("row-gap", "7px"),
+    ("column-gap", "7px"), ("row-gap", "7px"), ("box-decoration-break", "clone"),
 ];
 
 /// Properties every value of which `SUPPORTS_PROBE` detects.
@@ -6657,7 +6784,7 @@ const SUPPORTS_CHECKED: &[&str] = &[
     "min-height", "max-width", "max-height", "color", "background-color", "opacity", "z-index", "box-sizing", "text-align", "white-space",
     "text-transform", "font-style", "font-weight", "flex-direction", "flex-wrap", "border-top-width", "border-top-style", "border-top-color",
     "columns", "column-count", "column-width", "column-height", "column-wrap", "column-fill", "column-span", "column-rule", "column-rule-width", "column-rule-style",
-    "column-rule-color", "break-before", "break-after", "break-inside", "orphans", "widows", "column-gap", "row-gap",
+    "column-rule-color", "break-before", "break-after", "break-inside", "orphans", "widows", "column-gap", "row-gap", "box-decoration-break",
     "background", "background-image", "background-position", "background-position-x", "background-position-y", "background-size",
     "background-repeat", "background-attachment", "background-origin", "background-clip",
 ];
@@ -6751,6 +6878,14 @@ pub fn sizing_value_valid(name: &str, value: &[Token]) -> Option<bool> {
     let max = match name {
         "width" | "height" | "min-width" | "min-height" => false,
         "max-width" | "max-height" => true,
+        // Insets (CSS Position 3): `auto | <length-percentage>`; the
+        // math and anchor functions are left to their own parsers.
+        "top" | "right" | "bottom" | "left" => {
+            if value.iter().any(|t| matches!(t, Token::Function(_))) { return None; }
+            let comps = values::components(value);
+            let [c] = comps.as_slice() else { return Some(false) };
+            return Some(values::is_ident(c, "auto") || values::parse_length(c).is_some());
+        }
         _ => return None,
     };
     if value.iter().any(|t| matches!(t, Token::Function(_))) {
@@ -6875,6 +7010,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return Some(matches!(values::components(value).as_slice(), [c] if line_height_of(c, 16.0, &ctx).is_some()));
     }
+    if name == "vertical-align" {
+        return Some(props::keyword_props::vertical_align_parts(&values::components(value)).is_some());
+    }
     if props::keyword_props::handles(name) {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return props::keyword_props::valid(name, &values::components(value), &|c| props::px(c, &ctx));
@@ -6954,7 +7092,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if name == "anchor-scope" { return Some(props::anchor::AnchorScope::parse(&values::components(value)).is_some()); }
     if name == "anchor-name" { return Some(props::anchor::names(&values::components(value)).is_some()); }
-    if name == "position-anchor" { return Some(matches!(values::components(value).as_slice(), [c] if values::is_ident(c,"auto") || props::anchor::dashed_ident(c).is_some())); }
+    if name == "position-anchor" { return Some(matches!(values::components(value).as_slice(), [c] if ["normal","none","auto","match-parent"].iter().any(|k| values::is_ident(c,k)) || props::anchor::dashed_ident(c).is_some())); }
     if name == "position-visibility" { return Some(props::anchor::PositionVisibility::parse(&values::components(value)).is_some()); }
     if name == "position-try" { return Some(props::anchor::TryOrder::shorthand(&values::components(value)).is_some()); }
     if name == "position-try-order" { return Some(matches!(values::components(value).as_slice(), [v] if props::anchor::TryOrder::parse(v).is_some())); }
