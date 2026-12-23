@@ -320,6 +320,18 @@ pub trait HostEnv {
     }
     /// Open a WebSocket (`new WebSocket(url, protocols)`); the bindings
     /// poll it from the event loop. `None` (default) = unsupported.
+    /// Who this environment's requests are made for.
+    fn client(&mut self) -> rabbithole_net::Initiator {
+        rabbithole_net::Initiator::of(&self.document_url())
+    }
+    /// [`HostEnv::open_websocket`] for a client other than the document.
+    fn open_websocket_for(&mut self, _url: Url, _protocols: Vec<String>, _client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        None
+    }
+    /// [`HostEnv::open_event_source`] for a client other than the document.
+    fn open_event_source_for(&mut self, _url: Url, _with_credentials: bool, _client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
+        None
+    }
     fn open_websocket(&mut self, _url: Url, _protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
         None
     }

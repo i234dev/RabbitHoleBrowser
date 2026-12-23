@@ -240,3 +240,32 @@ fn typed_and_same_site_loads_keep_strict_cookies() {
     let top = server.saw("/fromframe");
     assert_eq!((top.cookie.as_str(), top.site.as_str()), ("s=1; l=1", "same-origin"));
 }
+
+fn opaque_requests(path: &str, port: u16) -> String {
+    let script = |tag: &str| {
+        format!(
+            "fetch('http://127.0.0.1:{port}/{tag}-fetch',{{credentials:'include'}}).catch(function(){{}});\
+             new EventSource('http://127.0.0.1:{port}/{tag}-events',{{withCredentials:true}});\
+             new WebSocket('ws://127.0.0.1:{port}/{tag}-socket');"
+        )
+    };
+    match path {
+        "/data-worker" => format!("<script>new Worker(\"data:text/javascript,{}\")</script>", script("worker")),
+        "/sandboxed-frame" => format!("<iframe sandbox='allow-scripts' srcdoc=\"<script>{}</script>\"></iframe>", script("frame")),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn data_workers_and_sandboxed_frames_send_a_null_origin_and_no_strict_cookie() {
+    for (page_path, tag) in [("/data-worker", "worker"), ("/sandboxed-frame", "frame")] {
+        let server = Server::start(opaque_requests);
+        let mut engine = server.engine();
+        let mut page = engine.load(&server.url(page_path), VIEW).unwrap();
+        for kind in ["fetch", "events", "socket"] {
+            let seen = server.wait(&mut engine, &mut page, &format!("/{tag}-{kind}"));
+            assert_eq!(seen.origin.as_deref(), Some("null"), "{tag} {kind}: {seen:?}");
+            assert!(!seen.cookie.contains("s=1"), "{tag} {kind}: {seen:?}");
+        }
+    }
+}

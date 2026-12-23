@@ -399,6 +399,8 @@ pub struct Request {
     /// Who the request is made for; `None` while nothing has said (see
     /// [`Request::client`]).
     client: Option<Initiator>,
+    /// Whether the client was named, not derived from a referrer.
+    client_named: bool,
     /// Prior manual navigation hops; None preserves legacy fetch behavior.
     pub navigation_redirect: Option<NavigationRedirectContext>,
     /// Follow redirects (default true). `false` returns 3xx responses as
@@ -450,6 +452,7 @@ impl Request {
             headers: Vec::new(),
             referer: None,
             client: None,
+            client_named: false,
             navigation_redirect: None,
             follow_redirects: true,
             dest: Destination::Document,
@@ -506,6 +509,13 @@ impl Request {
     /// Say who the request is for. A referrer set later does not change it.
     pub fn set_client(&mut self, client: Initiator) {
         self.client = Some(client);
+        self.client_named = true;
+    }
+
+    /// Whether [`Request::set_client`] named the client: a referrer only
+    /// suggests one.
+    pub fn has_named_client(&self) -> bool {
+        self.client_named
     }
     pub fn get(url: Url) -> Request {
         Request::new("GET", url)
