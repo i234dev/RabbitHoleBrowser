@@ -2444,9 +2444,10 @@ impl Engine {
         if let Some(group) = group {
             let Some(target) = named.iter().find(|(name, _)| name == group).and_then(|(_, u)| Url::parse_absolute(u)).filter(Url::is_http) else { return };
             let payload = rabbithole_net::reporting::csp_violation_report_json(violation, &url.to_string(), &url.to_string(), "", status, &self.loader.fetcher.user_agent);
-            let request = rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
+            let mut request = rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
                 .with_referer(url.clone())
                 .with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+            request.redirect = rabbithole_net::RedirectMode::Error;
             requests.push(request);
         } else {
             let body = rabbithole_net::csp::csp_report_body(violation, &url.to_string(), &url.to_string(), "", status);
@@ -2455,12 +2456,12 @@ impl Engine {
                 requests.push(
                     rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
                         .with_referer(url.clone())
-                        .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin),
+                        .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin)
+                        .refusing_redirects(),
                 );
             }
         }
         for mut request in requests {
-            request.redirect = rabbithole_net::RedirectMode::Error;
             request.dest = rabbithole_net::Destination::Empty;
             let mut fetcher = self.loader.fetcher.clone();
             // A report never writes to or reads from the filesystem.

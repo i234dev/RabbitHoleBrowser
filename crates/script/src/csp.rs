@@ -537,8 +537,7 @@ fn send_reports(violation: &Violation, document_uri: &str, blocked_uri: &str, sa
         let request = rabbithole_net::Request::post(url, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
             .with_referer(document_url.clone())
             .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin);
-        let mut request = request;
-        request.redirect = rabbithole_net::RedirectMode::Error;
+        let mut request = request.refusing_redirects();
         request.dest = rabbithole_net::Destination::Empty;
         let _ = with_env(|env| env.fetch_background(request));
     }

@@ -593,6 +593,14 @@ impl Request {
         self.redirect = r;
         self
     }
+    /// Fail at the first redirect. Unlike [`RedirectMode::Error`], which a
+    /// script's no-CORS request to another origin may not combine, this also
+    /// serves the browser's own reports.
+    pub fn refusing_redirects(mut self) -> Request {
+        self.redirect = RedirectMode::Follow;
+        self.redirect_check = Some(RedirectCheck(std::sync::Arc::new(|_| true)));
+        self
+    }
     pub fn with_redirect_check(mut self, check: Option<RedirectCheck>) -> Request {
         self.redirect_check = check;
         self
