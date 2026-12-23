@@ -20,6 +20,7 @@ struct Placement {
     warped: bool,
     scripts_disabled: bool,
     forms_disabled: bool,
+    popups_disabled: bool,
     ancestors: Vec<String>,
     frame_policy: Vec<String>,
     containers: Vec<rabbithole_engine::FrameContainer>,
@@ -31,7 +32,7 @@ impl From<&RemoteFrame> for Placement {
         Self {
             id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip, anchor: frame.anchor,
             interactive: frame.interactive, warped: frame.warped, scripts_disabled: frame.scripts_disabled,
-            forms_disabled: frame.forms_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
+            forms_disabled: frame.forms_disabled, popups_disabled: frame.popups_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
             containers: frame.containers.clone(), fullscreen: frame.fullscreen,
         }
     }
@@ -73,6 +74,7 @@ impl State {
             engine.set_remote_parent(parent.ancestors.clone(), parent.scripts_disabled, false);
             engine.set_remote_frame_name(parent.name.clone());
             if parent.forms_disabled { engine.disable_remote_forms(); }
+            if !parent.popups_disabled { engine.allow_remote_popups(); }
         }
         State { enabled: true, ..Default::default() }
     }

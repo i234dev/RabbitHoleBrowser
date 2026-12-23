@@ -3358,7 +3358,7 @@ impl Engine {
             frame_forms_disabled: frame.as_ref().is_some_and(|f| f.forms_disabled),
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
             file_origin,
-            frame_sandbox_flags: frame.as_ref().map_or(0, |f| f.sandbox_flags),
+            frame_sandbox_flags: frame.as_ref().map_or_else(|| self.remote_sandbox_flags(), |f| f.sandbox_flags),
             frame_ancestor_origins: frame.as_ref().map(|f| f.ancestor_origins.clone()).unwrap_or_default(),
             frame_hidden: frame.as_ref().is_some_and(|f| f.hidden),
             offscreen: false,
@@ -3391,7 +3391,7 @@ impl Engine {
         page.frame_sandbox_flags |= loaded_sandbox.flags;
         // A window the embedder opens in a tab of its own cannot take the
         // sandbox with it, so a document whose popups must keep it opens none.
-        if page.frame_depth == 0 && !self.aux_windows && self.window_context.is_some()
+        if page.frame_depth == 0 && !self.aux_windows && (self.window_context.is_some() || self.has_remote_parent())
             && loaded_sandbox.flags & rabbithole_script::SANDBOX_KEEP_IN_POPUPS != 0 {
             page.frame_sandbox_flags |= rabbithole_script::SANDBOX_NO_POPUPS;
         }

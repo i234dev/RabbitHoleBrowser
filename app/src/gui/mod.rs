@@ -455,6 +455,19 @@ pub struct App {
     pub(crate) evict_on_full: bool,
 }
 
+/// May a document whose requests are `client`'s send the browser to `url`?
+/// The tab it is in does not count: a web frame of a local file or of one of
+/// the browser's pages is still the web. The reader view of a local file may
+/// go back to that file and no other.
+pub(crate) fn client_may_open(client: &Initiator, url: &Url) -> bool {
+    let local = *client == Initiator::Browser
+        || client.creator().is_some_and(|from| from.scheme == "file" || Initiator::is_browser_page(from) || reader_of(from, url));
+    local || match url.scheme.as_str() {
+        "file" | "rabbithole" => false,
+        _ => true,
+    }
+}
+
 /// Is `page` the reader view of the local file `url`? Only the user gets one.
 fn reader_of(page: &Url, url: &Url) -> bool {
     page.scheme == "about" && page.path == "reader"
@@ -2595,12 +2608,12 @@ impl App {
             if !sites::same_document_url(self.tabs[idx].current_url.as_ref(), url) { return; }
         }
         let link = match &msg {
-            FromContent::Navigate { request, .. } => Some((&request.url, false)),
-            FromContent::OpenTab(request) => Some((&request.url, true)),
+            FromContent::Navigate { request, .. } => Some((&request.url, request.client(), false)),
+            FromContent::OpenTab(request) => Some((&request.url, request.client(), true)),
             _ => None,
         };
-        if let Some((url, new_tab)) = link {
-            if !self.accepts_page_link(idx, url, new_tab) {
+        if let Some((url, client, new_tab)) = link {
+            if !client_may_open(client, url) || !self.accepts_page_link(idx, url, new_tab) {
                 if url.scheme == "rabbithole" {
                     self.set_status(BLOCKED_ACTION);
                 }
