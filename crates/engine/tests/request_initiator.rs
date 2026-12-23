@@ -414,3 +414,45 @@ fn an_empty_about_path_is_a_blank_document_like_about_blank() {
         assert!(seen.iter().all(|s| s.path != "/image"), "{path}: {seen:?}");
     }
 }
+
+#[test]
+fn a_new_tab_link_in_a_frame_is_asked_for_by_the_frame() {
+    use rabbithole_engine::Modifiers;
+    fn pages(path: &str, port: u16) -> String {
+        let at = "style='position:absolute;left:0;top:0;width:300px;height:200px;border:0;margin:0'";
+        let link = |target: &str| format!("<a {target} href='/next' style='position:absolute;left:0;top:0;width:100px;height:40px'>go</a>");
+        let frame = |src: &str| format!("<iframe {at} src='http://localhost:{port}{src}'></iframe>");
+        match path {
+            "/plain" => frame("/link"),
+            "/blank" => frame("/blank-link"),
+            "/nested" => frame("/plain"),
+            "/sandboxed" => format!("<iframe {at} sandbox='allow-popups' srcdoc=\"{}\"></iframe>", link("target=_blank").replace("/next", &format!("http://localhost:{port}/next"))),
+            "/link" => link(""),
+            "/blank-link" => link("target=_blank"),
+            _ => String::new(),
+        }
+    }
+    let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+    // (page, button, modifiers); button 1 is the middle one.
+    for (path, button, modifiers) in [("/plain", 0, ctrl), ("/plain", 1, Modifiers::default()), ("/blank", 0, Modifiers::default()), ("/nested", 0, ctrl), ("/sandboxed", 0, Modifiers::default())] {
+        let server = Server::start(pages);
+        let mut engine = server.engine();
+        let mut page = engine.load(&server.url(path), VIEW).unwrap();
+        let until = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < until {
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        engine.pointer_down(&mut page, 10.0, 10.0, button, modifiers);
+        let up = engine.pointer_up(&mut page, 10.0, 10.0, button, modifiers);
+        let request = up.outcome.new_windows.first().unwrap_or_else(|| panic!("{path} {button}: {:?} left to the top page", up.action));
+        assert_eq!(request.url.path, "/next", "{path}");
+        let want = if path == "/sandboxed" {
+            Some("null".to_string())
+        } else {
+            Some(format!("http://localhost:{}", server.port))
+        };
+        assert_eq!(request.client().origin(), want, "{path} {button}");
+        assert!(request.referer.is_some(), "{path} {button}");
+    }
+}
