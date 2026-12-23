@@ -237,3 +237,34 @@ fn typed_and_same_site_loads_keep_strict_cookies() {
     let top = server.saw("/fromframe");
     assert_eq!((top.cookie.as_str(), top.site.as_str()), ("s=1; l=1", "same-origin"));
 }
+
+#[test]
+fn a_sandboxed_frame_without_a_url_keeps_its_creator_and_gets_no_origin() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let nested = "<iframe sandbox='allow-scripts' srcdoc=\"<iframe></iframe>\"></iframe>";
+    for frame in ["<iframe sandbox='allow-scripts' srcdoc='<p>x</p>'></iframe>", "<iframe sandbox='allow-scripts'></iframe>", nested] {
+        let mut page = engine.load_html(frame, Url::parse("https://a.test/dir/page").unwrap(), VIEW);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let innermost = |page: &Page| {
+            let (mut pages, mut depth) = (page.frame_pages(), 0);
+            while let Some(&(_, child)) = pages.first() {
+                depth += 1;
+                let next = child.frame_pages();
+                if next.is_empty() {
+                    return Some((child.client(), depth));
+                }
+                pages = next;
+            }
+            None
+        };
+        let want = if frame == nested { 2 } else { 1 };
+        while innermost(&page).is_none_or(|(_, depth)| depth < want) && Instant::now() < deadline {
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (client, _) = innermost(&page).unwrap_or_else(|| panic!("{frame}: no frame"));
+        assert_eq!(client.origin().as_deref(), Some("null"), "{frame}: {client:?}");
+        assert!(client.is_secure(), "{frame}: {client:?}");
+        assert_eq!(client.creator().map(|url| url.host.as_str()), Some("a.test"), "{frame}: {client:?}");
+    }
+}

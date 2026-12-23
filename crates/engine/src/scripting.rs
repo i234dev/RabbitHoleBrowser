@@ -3553,7 +3553,7 @@ impl Page {
     /// `page_origin`'s; the browser's own pages act for the user.
     pub fn client(&self) -> Initiator {
         if self.frame_origin_sandboxed {
-            return Initiator::Opaque(Some(self.url.clone()).filter(Url::is_http));
+            return self.opaque_client();
         }
         let top = self.frame_depth == 0 && self.frame_origin.is_none();
         if top && Initiator::is_browser_page(&self.url) {
@@ -3562,9 +3562,15 @@ impl Page {
         let origin = crate::frames::page_origin(self);
         // A blank document with no origin to inherit, or a sandbox's.
         if self.url.scheme == "about" && (top || origin.starts_with("null#")) {
-            return Initiator::default();
+            return if top { Initiator::default() } else { self.opaque_client() };
         }
         Initiator::of_document(&origin, &self.navigation_source_url())
+    }
+
+    /// An opaque document's client. It keeps the web address it descends
+    /// from, for mixed content and the tracker blocker: never an origin.
+    fn opaque_client(&self) -> Initiator {
+        Initiator::Opaque(Some(self.navigation_source_url()).filter(Url::is_http))
     }
 
     pub(crate) fn navigation_source_url(&self) -> Url {
