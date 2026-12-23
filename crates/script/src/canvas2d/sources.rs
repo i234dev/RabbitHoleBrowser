@@ -419,13 +419,14 @@ fn resampled(p: Pixels, natural: Option<&Natural>) -> Pixels {
         for x in 0..w as usize {
             let x0 = x * pw / w as usize;
             let x1 = (x0 + 1).max((x + 1) * pw / w as usize);
-            let mut sum = [0u32; 4];
-            let mut count = 0;
+            // (One output pixel can cover more than a u32 of them adds up to.)
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
             for sy in y0..y1 {
                 for sx in x0..x1 {
                     let i = (sy * pw + sx) * 4;
                     for k in 0..4 {
-                        sum[k] += p.rgba[i + k] as u32;
+                        sum[k] += p.rgba[i + k] as u64;
                     }
                     count += 1;
                 }
@@ -962,4 +963,17 @@ pub(super) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "canvasBitmapTransfer", 2, bitmap_transfer);
     realm.define_method(o, "canvasBitmapClone", 1, bitmap_clone);
     realm.define_method(o, "canvasPresent", 2, present);
+}
+
+#[cfg(test)]
+mod resampled_tests {
+    use super::*;
+
+    #[test]
+    fn a_large_area_averages_to_its_color() {
+        let (width, height) = (4200, 4200);
+        let p = Pixels { width, height, rgba: Rc::new(vec![255; width as usize * height as usize * 4]), space: Space::default(), tainted: false, page: false };
+        let out = resampled(p, Some(&Natural { width: 1, height: 1, vector: true }));
+        assert_eq!(*out.rgba, [255; 4]);
+    }
 }
