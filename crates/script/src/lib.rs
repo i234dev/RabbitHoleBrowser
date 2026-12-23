@@ -69,7 +69,7 @@ mod inner_text;
 mod input_value;
 mod canvas2d;
 mod webcrypto;
-pub use webcrypto::integrity_matches;
+pub use webcrypto::{integrity_has_hash, integrity_matches};
 pub use csp::digest_base64;
 mod webgl;
 mod natives;

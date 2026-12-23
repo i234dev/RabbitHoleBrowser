@@ -799,11 +799,7 @@ pub(crate) fn page_files(local: bool) -> LocalFiles {
 /// with a known hash needs a response the document may read (same origin, or
 /// one that passed CORS) whose body matches.
 fn sri_allows(metadata: &str, readable: bool, body: &[u8]) -> bool {
-    let known = metadata.split_ascii_whitespace().any(|item| {
-        let alg = item.split('-').next().unwrap_or("");
-        ["sha256", "sha384", "sha512"].iter().any(|a| alg.eq_ignore_ascii_case(a))
-    });
-    !known || readable && rabbithole_script::integrity_matches(metadata, body)
+    !rabbithole_script::integrity_has_hash(metadata) || readable && rabbithole_script::integrity_matches(metadata, body)
 }
 
 #[derive(Clone)]

@@ -1444,11 +1444,7 @@ fn integrity_ok(integrity: Option<&ScriptIntegrity>, resp: &rabbithole_net::Resp
 /// must be CORS-same-origin (same origin, or allowed by
 /// Access-Control-Allow-Origin for a `crossorigin` element) and match them.
 pub fn script_integrity_allows(metadata: &str, crossorigin: bool, origin: &str, resp: &rabbithole_net::Response) -> bool {
-    let known = metadata.split_ascii_whitespace().any(|item| {
-        let alg = item.split('-').next().unwrap_or("");
-        ["sha256", "sha384", "sha512"].iter().any(|a| alg.eq_ignore_ascii_case(a))
-    });
-    if !known {
+    if !crate::webcrypto::integrity_has_hash(metadata) {
         return true;
     }
     // (A CORS request that was not allowed has already failed. Without
