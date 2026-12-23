@@ -975,7 +975,9 @@ impl Engine {
         let m = Modifiers::default();
         // Top-page viewport point of the target, if it can be hit there.
         if let Some((x, y)) = top_point(page, frames, node) {
+            page.pointer.automatic = true;
             let mut up = self.click_at(page, x, y, m);
+            page.pointer.automatic = false;
             let out = std::mem::take(&mut up.outcome);
             return (up.action, out, true);
         }
