@@ -426,6 +426,39 @@ fn errors_of_a_no_cors_script_of_another_origin_are_muted() {
     assert_eq!(eval(&engine, &mut page, "taken.filter(x => String(x && x.constructor && x.constructor.name).includes('SyntaxError')).length"), "0");
 }
 
+/// Muted errors go by the whole redirect chain, not only by the URL the
+/// script came from in the end.
+#[test]
+fn errors_stay_muted_through_redirects_between_origins() {
+    // `/out?<own origin>`: on to that origin's script; `/back.js`: a script.
+    let far = serve(|path, _| match path.split_once('?') {
+        Some(("/back", own)) => ("text/plain", format!("Location: {own}/own.js?there-and-back\r\n"), String::new()),
+        Some(("/home", own)) => ("text/plain", format!("Location: {}/own.js?sent-home\r\n", own.split('&').next().unwrap_or(own)), String::new()),
+        _ => ("text/javascript", String::new(), "throw new TypeError('secret');".into()),
+    });
+    let base = far.origin.clone();
+    let page_server = serve(move |path, head| {
+        let host = head.lines().find_map(|l| l.strip_prefix("host: ")).unwrap_or("").trim();
+        match path.split('?').next().unwrap_or(path) {
+            "/own.js" => ("text/javascript", String::new(), "throw new TypeError('secret');".into()),
+            // Own origin, then the other one, then own again.
+            "/leave" => ("text/plain", format!("Location: {base}/back?http://{host}\r\n"), String::new()),
+            "/stay" => ("text/plain", "Location: /own.js?stayed\r\n".into(), String::new()),
+            _ => ("text/html", String::new(), format!("<!doctype html><body><script>window.seen = []; \
+                onerror = message => {{ seen.push(message); }};</script>\
+                <script src='/leave'></script><script src='{base}/home?http://{host}'></script><script src='/stay'></script>\
+                <script>for (const src of ['/leave?later', '{base}/home?http://{host}&later', '/stay?later']) {{ \
+                    const s = document.createElement('script'); s.src = src; document.body.append(s); }}</script>")),
+        }
+    });
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "seen.length === 6");
+    let got = eval(&engine, &mut page, "seen.sort().join()");
+    assert_eq!(got.matches("Script error.").count(), 4, "{got}");
+    assert_eq!(got.matches("secret").count(), 2, "{got}");
+}
+
 /// A data: worker's origin is opaque: its imports and fetches are not its
 /// creator's requests.
 #[test]

@@ -1390,6 +1390,7 @@ mod tests {
                 id: 9,
                 payload: RpcReply::File(Ok(Response {
                     url: url("file:///tmp/a.txt"),
+                    via: Vec::new(),
                     status: 200,
                     content_type: "text/plain".into(),
                     charset: None,

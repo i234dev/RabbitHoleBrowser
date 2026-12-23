@@ -23,6 +23,8 @@ use std::time::Duration;
 pub struct Response {
     /// Final URL after redirects.
     pub url: Url,
+    /// The URLs redirected from on the way to `url`: the request's first.
+    pub via: Vec<Url>,
     pub status: u16,
     /// Lower-cased MIME type without parameters, e.g. `text/html`.
     pub content_type: String,
@@ -82,7 +84,7 @@ impl StreamedResponse {
     /// Read the whole body (up to `limit` bytes) into a `Response`.
     pub fn into_response(mut self, limit: usize) -> Result<Response, FetchError> {
         let body = read_limited(&mut self.reader, limit)?;
-        Ok(Response { url: self.url, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
+        Ok(Response { url: self.url, via: Vec::new(), status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
     }
 
     /// Stream the body to `dest`, reporting progress; returns false from
@@ -1767,6 +1769,7 @@ impl Fetcher {
                 if url.path == "blank" || url.path.is_empty() {
                     Ok(Response {
                         url: url.clone(),
+                        via: Vec::new(),
                         status: 200,
                         content_type: "text/html".into(),
                         charset: Some("utf-8".into()),
@@ -1854,7 +1857,8 @@ impl Fetcher {
         } else {
             native_response_headers(out.headers)
         };
-        Ok((Response { url: out.url, status: out.status, content_type, charset, body, headers, status_text: out.reason }, url_list))
+        let via = url_list.split_last().map_or_else(Vec::new, |(_, before)| before.to_vec());
+        Ok((Response { url: out.url, via, status: out.status, content_type, charset, body, headers, status_text: out.reason }, url_list))
     }
 
     /// Fetch-API request (`fetch()` / `XMLHttpRequest`): `req.mode`
@@ -1892,7 +1896,7 @@ impl Fetcher {
         let body = if opaque { Vec::new() } else { read_limited(out.body, self.max_body)? };
         let redirected = out.url_list.len() > 1;
         Ok(ApiResponse {
-            response: Response { url: out.url, status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason },
+            response: Response { url: out.url, via: Vec::new(), status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason },
             kind: out.kind,
             redirected,
             url_list: out.url_list,
@@ -1963,6 +1967,7 @@ impl Fetcher {
         }
         let meta = Response {
             url: stream.url.clone(),
+            via: Vec::new(),
             status: stream.status,
             content_type: stream.content_type.clone(),
             charset: stream.charset.clone(),
@@ -2660,7 +2665,7 @@ impl Fetcher {
             }
             let has_body = req.method != "HEAD" && !matches!(status, 0 | 101 | 103 | 204 | 205 | 304);
             let head = ApiResponse {
-                response: Response { url, status, content_type, charset, body: Vec::new(), headers, status_text: reason },
+                response: Response { url, via: Vec::new(), status, content_type, charset, body: Vec::new(), headers, status_text: reason },
                 kind,
                 redirected: url_list.len() > 1,
                 url_list,
@@ -2905,6 +2910,7 @@ impl Fetcher {
             html.push_str("</ul></body></html>");
             return Ok(Response {
                 url: url.clone(),
+                via: Vec::new(),
                 status: 200,
                 content_type: "text/html".into(),
                 charset: Some("utf-8".into()),
@@ -2920,6 +2926,7 @@ impl Fetcher {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         Ok(Response {
             url: url.clone(),
+            via: Vec::new(),
             status: 200,
             content_type: mime_for_extension(ext).into(),
             charset: None,
@@ -3085,7 +3092,7 @@ fn fetch_data(url: &Url) -> Result<Response, FetchError> {
     let header = crate::mime::parse_and_serialize(&mime).unwrap_or_else(|| "text/plain;charset=US-ASCII".into());
     let essence = header.split(';').next().unwrap_or("").to_string();
     let charset = crate::mime::charset(&header);
-    Ok(Response { url: url.clone(), status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None })
+    Ok(Response { url: url.clone(), via: Vec::new(), status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None })
 }
 
 /// `mime` without a final `;` + spaces + `base64` (ASCII case-insensitive),

@@ -685,7 +685,7 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     let (body, reply_body) = crate::fetch::take_body_for_reply(realm, &Value::Object(o), !matches!(ty.as_str(), "opaque" | "opaqueredirect"))?;
     let content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_,v)| v.clone()).unwrap_or_default();
     let (content_type, charset) = rabbithole_net::parse_content_type(&content_type);
-    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, body: reply_body };
+    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, via: Vec::new(), status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, body: reply_body };
     if let Some(f) = store.borrow_mut().fetches.get_mut(&id) { f.result = Some(Ok(reply)); }
     Ok(Value::Undefined)
 }
@@ -1331,7 +1331,7 @@ fn start_preload(env: &mut dyn HostEnv, request: Request) -> Option<std::sync::m
         let result = fetcher.request_stream(&request).map_err(|e| e.to_string()).map(|mut s| {
             let mut body = Vec::new();
             let _ = std::io::Read::read_to_end(&mut s.reader, &mut body);
-            rabbithole_net::Response { url: s.url, status: s.status, content_type: s.content_type, charset: s.charset, body, headers: s.headers, status_text: s.status_text }
+            rabbithole_net::Response { url: s.url, via: Vec::new(), status: s.status, content_type: s.content_type, charset: s.charset, body, headers: s.headers, status_text: s.status_text }
         });
         let _ = tx.send(result);
     });

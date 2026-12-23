@@ -2663,7 +2663,7 @@ impl Engine {
                     host.include_module_credentials(&name);
                 }
                 let _ = host.run_external_module(env, &script.source, &name);
-            } else if !script.is_module && script.cors.is_none() && script.response_url.as_ref().is_some_and(|url| rabbithole_script::mutes_errors(url, &env.security_origin())) {
+            } else if !script.is_module && script.cors.is_none() && script.response_url.as_ref().is_some_and(|(url, via)| rabbithole_script::mutes_errors(url, via, &env.security_origin())) {
                 let _ = host.run_muted_script(env, &script.source, &name);
             } else {
                 let _ = host.run_script(env, &script.source, &name, script.is_module);

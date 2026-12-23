@@ -247,6 +247,7 @@ fn drawing(e: &mut Engine, attrs: &str, body: &str) -> Page {
     let svg = format!("<svg xmlns='{}' {attrs}>{body}</svg>", rabbithole_dom::Namespace::SVG);
     let response = rabbithole_engine::net::Response {
         url: Url::parse("https://example.test/drawing.svg").unwrap(),
+        via: Vec::new(),
         status: 200,
         content_type: "image/svg+xml".into(),
         charset: Some("utf-8".into()),

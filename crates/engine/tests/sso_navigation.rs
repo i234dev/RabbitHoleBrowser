@@ -19,6 +19,7 @@ fn idp() -> Url {
 fn response(html: &str, headers: &[(&str, &str)]) -> Response {
     Response {
         url: idp(),
+        via: Vec::new(),
         status: 200,
         content_type: "text/html".into(),
         charset: Some("utf-8".into()),
