@@ -30,7 +30,18 @@ pub(super) fn limit_request(req: &mut Request) -> Result<(), &'static str> {
         return Ok(());
     }
     match req.mode {
-        Some(RequestMode::NoCors) => req.headers.retain(|(name, value)| safelisted(name, value.as_bytes())),
+        Some(RequestMode::NoCors) => {
+            req.headers.retain(|(name, value)| safelisted(name, value.as_bytes()));
+            // A body's type travels beside the headers. The engine's own
+            // policy violation report keeps its type: it follows no redirect,
+            // so it stays on the origin it names.
+            let report = req.redirect == RedirectMode::Error;
+            if let Some(body) = &mut req.body {
+                if !(report && body.content_type == "application/csp-report") && !safelisted("content-type", body.content_type.as_bytes()) {
+                    body.content_type.clear();
+                }
+            }
+        }
         None => {
             if !req.method.eq_ignore_ascii_case("GET") || req.body.is_some() {
                 return Err("an element load may only GET");

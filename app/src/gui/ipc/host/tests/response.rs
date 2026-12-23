@@ -183,6 +183,24 @@ fn no_cors_requests_lose_the_headers_a_page_cannot_set() {
     let head = &seen.last().expect("sent").2;
     assert!(head.contains("accept-language: es"), "{head}");
     assert!(!head.contains("x-token") && !head.contains("authorization"), "{head}");
+    drop(seen);
+    // The body's type is a header too.
+    let post = |url: String, content_type: &str, redirect| {
+        let mut req = r.request(&url, Destination::Empty).with_mode(RequestMode::NoCors, CredentialsMode::Include).with_redirect(redirect);
+        req.method = "POST".into();
+        req.body = Some(rabbithole_engine::net::Body { content_type: content_type.into(), data: b"{}".to_vec() });
+        r.fetch(req).unwrap_or_else(|e| panic!("{content_type}: {e}"));
+    };
+    let last = |seen: &Seen| seen.lock().unwrap().last().expect("sent").2.clone();
+    for content_type in ["application/json", "application/csp-report"] {
+        post(format!("{other}/image"), content_type, RedirectMode::Follow);
+        assert!(!last(&r.seen).contains("content-type:"), "{content_type}: {}", last(&r.seen));
+    }
+    post(format!("{other}/image"), "text/plain;charset=UTF-8", RedirectMode::Follow);
+    assert!(last(&r.seen).contains("content-type: text/plain;charset=utf-8"), "{}", last(&r.seen));
+    // A violation report to the page's own server, as the engine sends it.
+    post(format!("{}page", r.own), "application/csp-report", RedirectMode::Error);
+    assert!(last(&r.own_seen).contains("content-type: application/csp-report"), "{}", last(&r.own_seen));
 }
 
 #[test]
@@ -213,6 +231,12 @@ fn a_cross_origin_answer_outside_cors_carries_only_what_the_loaders_read() {
     let mut got = names(&head);
     got.sort();
     assert_eq!(got, ["content-length", "content-type", "timing-allow-origin"]);
+    // A CORS answer is cut to the safelisted and exposed names here too.
+    let req = r.request(&format!("{other}/cors"), Destination::Empty).with_mode(RequestMode::Cors, CredentialsMode::SameOrigin);
+    let (head, _) = r.fetch(req).unwrap();
+    let mut got = names(&head);
+    got.sort();
+    assert_eq!(got, ["content-length", "content-type"]);
     for (url, dest) in [(format!("{own}script"), Destination::Script), (format!("{own}page"), Destination::Document)] {
         let (head, _) = r.fetch(r.request(&url, dest)).unwrap();
         assert!(names(&head).iter().any(|n| n == "x-secret"), "{url}: {:?}", names(&head));
