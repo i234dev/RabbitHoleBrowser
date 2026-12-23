@@ -6,7 +6,7 @@
 
 mod agent;
 mod agent_cluster;
-pub use agent_cluster::message_module_bytes;
+pub use agent_cluster::{message_module_bytes, override_message_module_cap};
 pub use node::{is_js_mime, script_block_type, script_reference, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;

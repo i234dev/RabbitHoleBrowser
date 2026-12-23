@@ -709,7 +709,10 @@ fn serialize_module(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Val
     crate::webcrypto::fill_random(realm, &mut random)?;
     let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let handle = format!("{random}-{:x}", KEPT.fetch_add(1, Ordering::Relaxed));
-    let Some(handle) = cluster.keep(&bytes, handle) else { return Err(realm.throw_type_error("WebAssembly.Module could not be kept for a message")); };
+    let Some(handle) = cluster.keep(&bytes, handle) else {
+        let message = "Failed to execute 'postMessage': WebAssembly.Module could not be cloned: too many bytes of modules are kept for messages.";
+        return Err(crate::misc::dom_exception(realm, "DataCloneError", message));
+    };
     Ok(Value::str(&handle))
 }
 

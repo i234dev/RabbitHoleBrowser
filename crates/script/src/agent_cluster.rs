@@ -7,10 +7,30 @@
 //! the same `messageerror`. A message may be delivered many times or never,
 //! so entries are not counted per message: there is one per distinct module
 //! the cluster has sent, and all are freed with the cluster's last realm.
+//! The table holds up to `MODULE_TABLE_CAP` bytes of binaries.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+
+/// The most bytes of module binaries the table of one cluster holds. A module
+/// that does not fit cannot be sent; those in the table still can.
+const MODULE_TABLE_CAP: usize = 256 << 20;
+
+static CAP_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Test hook: the cap of every cluster (0: `MODULE_TABLE_CAP`).
+#[doc(hidden)]
+pub fn override_message_module_cap(bytes: usize) {
+    CAP_OVERRIDE.store(bytes, Ordering::Relaxed);
+}
+
+fn module_table_cap() -> usize {
+    match CAP_OVERRIDE.load(Ordering::Relaxed) {
+        0 => MODULE_TABLE_CAP,
+        cap => cap,
+    }
+}
 
 /// Bytes in the tables of all live clusters.
 static KEPT_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -63,7 +83,8 @@ impl AgentCluster {
 
     /// Keep `bytes` under `handle` (fresh random text), unless they are
     /// there already, and return the handle they are under. `None` if
-    /// `handle` names other bytes: an entry is never replaced.
+    /// `handle` names other bytes (an entry is never replaced) or the bytes
+    /// would take the table past its cap.
     pub(crate) fn keep(&self, bytes: &[u8], handle: String) -> Option<String> {
         let mut modules = self.modules.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = modules.handles.get(bytes) {
@@ -72,8 +93,10 @@ impl AgentCluster {
         if modules.by_handle.contains_key(&handle) {
             return None;
         }
+        // Under the lock that inserts, so two senders cannot both take the last room.
+        let total = modules.bytes.checked_add(bytes.len()).filter(|&total| total <= module_table_cap())?;
         let bytes: Arc<[u8]> = bytes.into();
-        modules.bytes += bytes.len();
+        modules.bytes = total;
         KEPT_BYTES.fetch_add(bytes.len(), Ordering::Relaxed);
         modules.handles.insert(bytes.clone(), handle.clone());
         modules.by_handle.insert(handle.clone(), bytes);
