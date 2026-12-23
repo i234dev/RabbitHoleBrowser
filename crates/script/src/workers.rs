@@ -541,6 +541,11 @@ impl ScriptHost {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_worker_cluster(&self) -> Option<std::sync::Arc<crate::agent_cluster::AgentCluster>> {
+        self.workers.last().map(|w| w.host.state.borrow().agent_cluster.clone())
+    }
+
     /// Start requested workers, deliver messages in both directions and run
     /// the workers' timers. Returns whether anything ran.
     pub fn pump_workers(&mut self, env: &mut dyn HostEnv, now_ms: f64) -> bool {
@@ -822,6 +827,11 @@ impl ScriptHost {
         let host = {
             let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut doc, url: url.clone(), errors: errors.clone(), service_worker: None, detached: false };
             let mut host = Box::new(ScriptHost::new_worker(&mut wenv, &name, shared.is_some(), id));
+            // A dedicated worker is in its owner's agent cluster, whatever
+            // its script's URL.
+            if shared.is_none() {
+                host.state.borrow_mut().agent_cluster = self.state.borrow().agent_cluster.clone();
+            }
             let graph_csp = (module && !creator_csp.is_empty()).then(|| creator_csp.clone());
             let graph_checked = graph_csp.is_some();
             host.set_worker_csp(crate::csp::worker_policies(&url, &response.headers, creator_csp));

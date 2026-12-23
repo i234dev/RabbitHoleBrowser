@@ -601,6 +601,25 @@ fn instance_obj(realm: &mut Realm, inst: Rc<Instance>, proto: Option<ObjectId>) 
     id
 }
 
+// ------------------------------------------------------------------ structured clone
+
+/// The binary of `v` if it is a `WebAssembly.Module`, the one serializable
+/// object of the namespace.
+pub fn module_binary(realm: &Realm, v: &Value) -> Option<Rc<[u8]>> {
+    let id = host::<WModule>(realm, v)?;
+    Some(realm.host_data::<WModule>(id)?.0.module.bytes.clone())
+}
+
+/// The deserialization steps of a `Module` in the running realm, from the
+/// binary of one already compiled in this agent cluster. Not a compilation
+/// by script, so the receiver's Content Security Policy is not consulted.
+pub fn module_from_clone(realm: &mut Realm, bytes: &[u8]) -> JsResult<Value> {
+    match CompiledModule::new(bytes) {
+        Ok(m) => Ok(Value::Object(module_obj(realm, Rc::new(m), None))),
+        Err(_) => Err(realm.throw_type_error("Invalid serialized WebAssembly.Module")),
+    }
+}
+
 // ------------------------------------------------------------------ natives: namespace
 
 fn buffer_source(realm: &mut Realm, v: &Value) -> JsResult<Vec<u8>> {

@@ -250,7 +250,7 @@
     const st = tx[S];
     const was = st.active;
     st.active = false;
-    try { return deepCopy(v); } finally { st.active = was; }
+    try { return cloneCodec.storageClone(v); } finally { st.active = was; }
   }
   function lowerBoundIdx(list, key, field = 'key') {
     let lo = 0, hi = list.length;
