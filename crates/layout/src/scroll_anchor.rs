@@ -7,7 +7,7 @@
 //! inserted or resized above the visible area then does not push what the
 //! reader is looking at.
 
-use crate::tree::{BoxKind, Flow, LayoutBox, LayoutTree};
+use crate::tree::{BoxKind, Flow, FragmentKind, LayoutBox, LayoutTree};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
 use rabbithole_style::{ComputedStyle, Length, Position, StyledTree};
@@ -25,6 +25,9 @@ pub struct ScrollAnchor {
     /// starts from it, not from an offset a shrinking layout clamped.
     pub offset: (f32, f32),
     scroller: Option<NodeId>,
+    /// The text node in `node`'s lines that was selected: `rect` is that
+    /// of its first fragment.
+    text: Option<NodeId>,
     path: Vec<(NodeId, Option<Rc<ComputedStyle>>)>,
 }
 
@@ -46,8 +49,11 @@ impl LayoutTree {
         let pad = root.style.rare.as_ref().and_then(|r| r.scroll()).map(|e| e.padding);
         let view = optimal_region(Rect::new(scroll.0, scroll.1, self.viewport.0, self.viewport.1), pad);
         // (The initial containing block is inside the document scroller.)
-        let (node, rect) = priority.and_then(|p| self.priority_candidate(doc, styles, p, view)).or_else(|| find(root, view, true))?;
-        Some(ScrollAnchor { node, rect, offset: scroll, scroller: None, path: path_of(doc, styles, node, None) })
+        let (node, rect, text) = priority
+            .and_then(|p| self.priority_candidate(doc, styles, p, view))
+            .map(|(n, r)| (n, r, None))
+            .or_else(|| find(root, view, true))?;
+        Some(ScrollAnchor { node, rect, offset: scroll, scroller: None, text, path: path_of(doc, styles, node, None) })
     }
 
     /// Select the anchor node of the element scroller `scroller` (§2.1);
@@ -63,12 +69,14 @@ impl LayoutTree {
         // (Layout has already moved the contents by the offset.)
         let view = optimal_region(p, pad);
         let priority = priority.filter(|&n| std::iter::successors(doc.flat_parent(n), |&a| doc.flat_parent(a)).any(|a| a == scroller));
-        let (node, mut rect) = priority
+        let (node, mut rect, text) = priority
             .and_then(|n| self.priority_candidate(doc, styles, n, view))
-            .or_else(|| find(s, view, s.style.establishes_abs_containing_block()))?;
+            .map(|(n, r)| (n, r, None))
+            .or_else(|| find(s, view, s.style.establishes_abs_containing_block()))
+            .or_else(|| first_text(s, view).map(|(t, r)| (scroller, r, Some(t))))?;
         rect.x -= s.content_rect.x - offset.0;
         rect.y -= s.content_rect.y - offset.1;
-        Some(ScrollAnchor { node, rect, offset, scroller: Some(scroller), path: path_of(doc, styles, node, Some(scroller)) })
+        Some(ScrollAnchor { node, rect, offset, scroller: Some(scroller), text, path: path_of(doc, styles, node, Some(scroller)) })
     }
 
     /// The box selected for priority candidate `node` when it is viable:
@@ -126,7 +134,11 @@ impl LayoutTree {
             }
             None => 0.0,
         };
-        let dy = b.rect.y - origin - anchor.rect.y;
+        let y = match anchor.text {
+            Some(t) => text_rect(b, t)?.y,
+            None => b.rect.y,
+        };
+        let dy = y - origin - anchor.rect.y;
         (dy.abs() >= 0.5 && dy.is_finite()).then_some(dy)
     }
 }
@@ -183,7 +195,36 @@ fn excluded(b: &LayoutBox, contained: bool) -> bool {
     b.style.overflow_anchor_none || b.flow == Flow::Absolute && (!contained || b.style.position == Position::Fixed) || b.style.position == Position::Sticky || b.wm_transform.is_some()
 }
 
-fn find(parent: &LayoutBox, view: Rect, contained: bool) -> Option<(NodeId, Rect)> {
+/// The text fragments of `b` and of the anonymous boxes in it, in order.
+fn text_fragments(b: &LayoutBox, out: &mut Vec<(NodeId, Rect)>) {
+    for f in b.lines.iter().flat_map(|l| &l.fragments) {
+        if let FragmentKind::Text { hidden: false, src, .. } = &f.kind {
+            if let Some(t) = crate::tree::text_src(*src) {
+                out.push((t, f.rect));
+            }
+        }
+    }
+    for c in b.children.iter().filter(|c| c.node.is_none()) {
+        text_fragments(c, out);
+    }
+}
+
+/// The first text node of `b`'s lines whose start is fully in view.
+fn first_text(b: &LayoutBox, view: Rect) -> Option<(NodeId, Rect)> {
+    let mut all = Vec::new();
+    text_fragments(b, &mut all);
+    let mut seen = std::collections::HashSet::new();
+    all.into_iter().find(|&(t, r)| seen.insert(t) && r.y >= view.y && r.bottom() <= view.bottom() && overlaps(r, view))
+}
+
+/// Where the first fragment of text node `t` in `b`'s lines is.
+fn text_rect(b: &LayoutBox, t: NodeId) -> Option<Rect> {
+    let mut all = Vec::new();
+    text_fragments(b, &mut all);
+    all.into_iter().find(|&(node, _)| node == t).map(|(_, r)| r)
+}
+
+fn find(parent: &LayoutBox, view: Rect, contained: bool) -> Option<(NodeId, Rect, Option<NodeId>)> {
     for c in &parent.children {
         if excluded(c, contained) {
             continue;
@@ -195,6 +236,10 @@ fn find(parent: &LayoutBox, view: Rect, contained: bool) -> Option<(NodeId, Rect
             if r.w > 0.0 && r.h > 0.0 && overlaps(r, view) {
                 if let Some(found) = find(c, view, contained) {
                     return Some(found);
+                }
+                // Text of the parent that an anonymous box holds.
+                if let (Some(p), Some((t, at))) = (parent.node, first_text(c, view)) {
+                    return Some((p, at, Some(t)));
                 }
             }
             continue;
@@ -213,14 +258,18 @@ fn find(parent: &LayoutBox, view: Rect, contained: bool) -> Option<(NodeId, Rect
             continue;
         }
         if r.y >= view.y && r.bottom() <= view.bottom() {
-            return Some((node, r));
+            return Some((node, r, None));
         }
         if !c.scroll_container {
             if let Some(found) = find(c, view, inside) {
                 return Some(found);
             }
+            // A partly visible block with no box to choose: its text.
+            if let Some((t, at)) = first_text(c, view) {
+                return Some((node, at, Some(t)));
+            }
         }
-        return Some((node, r));
+        return Some((node, r, None));
     }
     None
 }

@@ -60,3 +60,10 @@ fn absolutely_positioned_contents_of_the_document_can_be_the_anchor() {
     let js = "document.getElementById('a').getBoundingClientRect().y + ' ' + document.scrollingElement.scrollTop";
     assert_eq!(eval(&e, &mut page, js), "0 150");
 }
+
+#[test]
+fn text_that_rewraps_above_keeps_the_text_in_view_in_place() {
+    let (e, mut page) = load("<!doctype html><body style='margin: 0; font: 100px/100px monospace; width: 200px; height: 4000px'>abc <b id=b>def</b> ghi");
+    let js = "document.scrollingElement.scrollTop = 150; b.previousSibling.nodeValue = 'abcd efg '; String(document.scrollingElement.scrollTop)";
+    assert_eq!(eval(&e, &mut page, js), "250");
+}
