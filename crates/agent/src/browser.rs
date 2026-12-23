@@ -594,33 +594,35 @@ impl Agent {
     }
 
     fn drain_console(&mut self, ti: usize, page: &mut Page) {
-        for line in page.take_console() {
-            self.keep_console(ti, line);
-        }
+        let (lines, refused) = (page.take_console(), page.take_refused_local());
+        self.keep_console(ti, lines, refused);
     }
 
-    fn keep_console(&mut self, ti: usize, line: (String, String)) {
+    /// `refused` is a local file the engine itself would not open: no request
+    /// reaches the policy, so the tool result has to say why nothing happened.
+    fn keep_console(&mut self, ti: usize, lines: Vec<(String, String)>, refused: Option<Url>) {
         let hint = if self.cfg.allow_file { "" } else { " (local files need --allow-file, and web pages never open them)" };
         let tab = &mut self.tabs[ti];
-        // The engine refuses these itself, so no request reaches the policy:
-        // the tool result has to say why nothing happened.
-        if line.0 == "error" && line.1.starts_with("Not allowed to load local resource: ") {
-            let refusal = format!("{}{hint}", line.1);
+        if let Some(url) = refused {
+            let refusal = format!("Not allowed to load local resource: {}{hint}", esc(&short_url(&url.to_string())));
             tab.events.push(format!("Navigation blocked: {refusal}"));
             tab.refused_file = Some(refusal);
         }
-        if tab.console.len() >= 500 {
-            tab.console.pop_front();
+        for line in lines {
+            if tab.console.len() >= 500 {
+                tab.console.pop_front();
+            }
+            tab.console.push_back(line);
         }
-        tab.console.push_back(line);
     }
 
     pub(crate) fn drain_all_consoles(&mut self, ti: usize) {
-        let mut lines = Vec::new();
-        self.tabs[ti].frames.visit_mut(|page| lines.extend(page.take_console()));
-        for line in lines {
-            self.keep_console(ti, line);
-        }
+        let (mut lines, mut refused) = (Vec::new(), None);
+        self.tabs[ti].frames.visit_mut(|page| {
+            lines.extend(page.take_console());
+            refused = page.take_refused_local().or(refused.take());
+        });
+        self.keep_console(ti, lines, refused);
         let tab = &mut self.tabs[ti];
         let errors = tab.console.iter().filter(|(l, _)| l == "error").count();
         if errors > tab.console_reported_errors {

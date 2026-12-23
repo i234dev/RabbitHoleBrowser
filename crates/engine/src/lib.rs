@@ -2283,6 +2283,9 @@ pub struct Page {
     /// May this document read and navigate to `file:` URLs? Only local
     /// documents, and those inheriting from one.
     pub(crate) local_files: bool,
+    /// The last local resource refused to this document. Embedders report it
+    /// from here: a page can write anything to its console.
+    refused_local: Option<Url>,
     /// The document's referrer policy (`Referrer-Policy` header, then
     /// `<meta name=referrer>`), for the navigations it starts.
     pub referrer_policy: rabbithole_net::ReferrerPolicy,
@@ -2419,8 +2422,14 @@ impl Page {
         let refused = url.scheme == "file" && !self.local_files;
         if refused {
             self.script.console.push(("error".into(), rabbithole_net::local_refusal(url)));
+            self.refused_local = Some(url.clone());
         }
         refused
+    }
+
+    /// Take the last local resource this document was refused, if any.
+    pub fn take_refused_local(&mut self) -> Option<Url> {
+        self.refused_local.take()
     }
 }
 
@@ -2836,6 +2845,7 @@ impl Engine {
         let mut page = Page {
             live: LivePage::new(),
             local_files: loaded.local_files && !frame.as_ref().is_some_and(|f| f.origin_sandboxed),
+            refused_local: None,
             referrer_policy,
             csp_headers: loaded.csp_headers,
             permissions_policy: loaded.permissions_policy,

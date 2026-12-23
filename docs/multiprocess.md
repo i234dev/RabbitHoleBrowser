@@ -175,6 +175,12 @@ Downloads the user saves outside the profile remain on disk.
 
 ### Local files and directories
 
+In every mode, headless commands and agent mode included, only a `file:`
+document, the `about:` documents that inherit from it and the user's own
+actions may load or open `file:` URLs. The engine refuses them to web, `data:`,
+`blob:` and sandboxed documents and logs `Not allowed to load local resource`.
+The rest of this section is the browser-process check for `file://` renderers.
+
 A browser selection establishes the only allowed root for a `file://`
 renderer. `LocalSelection` records the target once and opens it on the first
 brokered read. The browser retains the open object for the grant's lifetime.

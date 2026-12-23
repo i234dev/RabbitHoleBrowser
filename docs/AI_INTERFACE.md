@@ -478,6 +478,7 @@ Errors are sentences an agent can act on:
 | Allowlist | `Navigation blocked: host is not in the domain allowlist (set by --allow or the call's allowlist).` |
 | Local address | `Navigation blocked: localhost is a local or private network address. Agent mode only reaches public addresses; whoever starts the server can allow it with --allow-local.` |
 | Local file | `Navigation blocked: Local files are blocked in agent mode; whoever starts the server can allow them with --allow-file.` |
+| File from a web page | `Clicked @e1 …: navigation blocked: Not allowed to load local resource: file:///…` (never allowed, with or without `--allow-file`) |
 | Frame     | the same texts after `Frame navigation blocked: ` |
 | Timeout   | `… (not settled after 5.0 s: waiting for GET /api/feed (8.0 s))` |
 | Validation| `Not submitted: 2 invalid field(s):` + one line per field: `@e5 "Email": required (empty)`, `@e6 "Usuario": does not match the required pattern (solo minúsculas)` |
