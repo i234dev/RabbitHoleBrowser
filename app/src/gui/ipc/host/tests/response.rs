@@ -20,9 +20,16 @@ fn redirect(stream: &mut TcpStream, extra: &str, to: &str) {
 
 const EXTRA: &str = "X-Secret: 1\r\nServer: s\r\nTiming-Allow-Origin: *\r\nCache-Control: no-store\r\n";
 
+/// Closing with a body unread would reset the connection under the answer.
+fn drain_body(head: &str, stream: &mut TcpStream) {
+    let length = header_of(head, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let _ = std::io::Read::read_exact(stream, &mut vec![0; length]);
+}
+
 /// The other site. `allow` is the origin `/cors` and `/font-own` admit.
 fn other_server(allow: Arc<Mutex<String>>, seen: Seen) -> u16 {
     serve_conn(move |head, mut stream| {
+        drain_body(&head, &mut stream);
         let path = path_of(&head);
         seen.lock().unwrap().push((method_of(&head), path.clone(), head.to_ascii_lowercase()));
         let allow = allow.lock().unwrap().clone();
@@ -60,6 +67,7 @@ impl Rig {
         let other = format!("http://localhost:{}", other_server(allow.clone(), seen.clone()));
         let (record, target) = (own_seen.clone(), other.clone());
         let port = serve_conn(move |head, mut stream| {
+            drain_body(&head, &mut stream);
             let path = path_of(&head);
             record.lock().unwrap().push((method_of(&head), path.clone(), head.to_ascii_lowercase()));
             let name = path.trim_start_matches('/').split('/').next().unwrap_or("").to_string();
