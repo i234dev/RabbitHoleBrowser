@@ -1016,26 +1016,27 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
     }
 
     /// Every way a page may name an address, all with an internal action that
-    /// would clear the history.
+    /// would clear the history. `DONE` tells the server the attempt was made; a
+    /// route through `AWAY` is seen there.
     const ROUTES: &[&str] = &[
-        "<script>location.href=T</script>",
-        "<script>location.replace(T)</script>",
-        "<script>location.assign('/away')</script>",
-        "<script>window.open(T)</script>",
-        "<script>window.open(T,'_self')</script>",
-        "<script>var w=window.open('about:blank');if(w)w.location=T</script>",
-        "<meta http-equiv=refresh content='0;url=rabbithole://history/clear'>",
-        "<form action='rabbithole://history/clear'><input name=a value=1></form><script>document.forms[0].submit()</script>",
-        "<form method=post action='rabbithole://history/clear'><input name=a></form><script>document.forms[0].submit()</script>",
-        "<form target=_blank action='rabbithole://history/clear'><input name=a></form><script>document.forms[0].submit()</script>",
-        "<form action='/away'><input name=a></form><script>document.forms[0].submit()</script>",
-        "<iframe src='rabbithole://history/clear'></iframe><iframe src='/away'></iframe>",
-        "<iframe srcdoc=\"<script>top.location='rabbithole://history/clear'</script>\"></iframe>",
-        "<a href='rabbithole://history/clear'>go</a>",
-        "<a href='rabbithole://history/clear' target=_blank>go</a>",
-        "<a href='rabbithole://history/clear' download=x>go</a>",
-        "<a href='/away'>go</a>",
-        "<a href='/away' target=_blank>go</a>",
+        "<script>try{location.href=T}finally{DONE}</script>",
+        "<script>try{location.replace(T)}finally{DONE}</script>",
+        "<script>location.assign('AWAY')</script>",
+        "<script>try{window.open(T)}finally{DONE}</script>",
+        "<script>try{window.open(T,'_self')}finally{DONE}</script>",
+        "<script>try{var w=window.open('about:blank');if(w)w.location=T}finally{DONE}</script>",
+        "<meta http-equiv=refresh content='0;url=rabbithole://history/clear'><script>onload=function(){setTimeout(function(){DONE},100)}</script>",
+        "<form action='rabbithole://history/clear'><input name=a value=1></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
+        "<form method=post action='rabbithole://history/clear'><input name=a></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
+        "<form target=_blank action='rabbithole://history/clear'><input name=a></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
+        "<form action='AWAY'><input name=a></form><script>document.forms[0].submit()</script>",
+        "<iframe src='rabbithole://history/clear'></iframe><iframe src='AWAY'></iframe>",
+        "<iframe srcdoc=\"<script>try{top.location='rabbithole://history/clear'}finally{DONE}</script>\"></iframe>",
+        "<a href='rabbithole://history/clear' onclick=\"DONE\">go</a>",
+        "<a href='rabbithole://history/clear' target=_blank onclick=\"DONE\">go</a>",
+        "<a href='rabbithole://history/clear' download=x onclick=\"DONE\">go</a>",
+        "<a href='AWAY'>go</a>",
+        "<a href='AWAY' target=_blank>go</a>",
     ];
 
     fn no_route_reaches_an_internal_action() {
@@ -1056,12 +1057,16 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
                     let head = String::from_utf8_lossy(&head).into_owned();
                     let path = head.split(' ').nth(1).unwrap_or("").to_string();
                     let route = path.strip_prefix("/route").and_then(|n| n.parse::<usize>().ok()).and_then(|n| ROUTES.get(n));
+                    let done = path.starts_with("/done");
                     log.lock().unwrap().push(path);
                     let _ = match route {
                         Some(route) => {
+                            let n = ROUTES.iter().position(|r| r == route).unwrap();
+                            let route = route.replace("DONE", &format!("new Image().src='http://127.0.0.1:{port}/done{n}'")).replace("AWAY", &format!("/away{n}"));
                             let body = format!("<!doctype html><title>page</title><script>T='rabbithole://history/clear'</script>{route}");
                             write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                         }
+                        None if done => write!(conn, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
                         None => write!(conn, "HTTP/1.1 302 Found\r\nLocation: rabbithole://history/clear\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                     };
                 });
@@ -1071,19 +1076,36 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         s.app.history.add("https://kept.example/", "kept");
         let history = rabbithole_engine::net::Url::parse("about:history").unwrap();
         let kept = |s: &mut Session| s.app.about_html(&history, None).contains("https://kept.example/");
+        // Each step waits for the server to be asked, not for time.
+        let reached = |s: &mut Session, path: String| {
+            let end = Instant::now() + Duration::from_secs(30);
+            while !asked.lock().unwrap().contains(&path) {
+                if Instant::now() > end { return false; }
+                s.pump(Duration::from_millis(20));
+            }
+            true
+        };
         for (n, route) in ROUTES.iter().enumerate() {
             let url = format!("http://127.0.0.1:{port}/route{n}");
-            assert_eq!(s.run_script(&format!("newtab {url}\nwait 1")), 0, "{route}");
+            assert_eq!(s.run_script(&format!("newtab {url}\nwait-load 30")), 0, "{route}");
+            assert!(reached(&mut s, format!("/route{n}")), "{route}: not loaded");
             if route.starts_with("<a") {
-                assert_eq!(s.run_script("click-text go\nwait 0.5"), 0, "{route}");
+                assert_eq!(s.run_script("wait 0.2\nclick-text go"), 0, "{route}");
             }
-            assert!(asked.lock().unwrap().iter().any(|p| *p == format!("/route{n}")), "{route}: not loaded");
+            // A link that goes away may carry its query: the path starts alike.
+            let signal = if route.contains("AWAY") { format!("/away{n}") } else { format!("/done{n}") };
+            let form_query = format!("{signal}?a=");
+            let end = Instant::now() + Duration::from_secs(30);
+            while !asked.lock().unwrap().iter().any(|p| *p == signal || *p == form_query) {
+                assert!(Instant::now() < end, "{route}: the attempt was not made: {:?}", asked.lock().unwrap());
+                s.pump(Duration::from_millis(20));
+            }
+            s.pump(Duration::from_millis(500));
             assert!(kept(&mut s), "{route}");
             while s.app.tabs.len() > 1 {
                 s.run_script("close-tab");
             }
         }
-        assert!(asked.lock().unwrap().iter().filter(|p| p.starts_with("/away")).count() >= 5, "{:?}", asked.lock().unwrap());
 
         // Typed, restored, reopened and started with: an address like any other.
         let action = "rabbithole://history/clear";
