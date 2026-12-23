@@ -2312,7 +2312,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             }),
         };
     }
-    if matches!(name, "page" | "touch-action" | "-ms-touch-action" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scrollbar-color" | "scrollbar-gutter" | "scrollbar-width")
+    if matches!(name, "page" | "touch-action" | "-ms-touch-action" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scroll-initial-target" | "scrollbar-color" | "scrollbar-gutter" | "scrollbar-width")
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
     {
         // Keyword properties without cascade effects: invalid values are

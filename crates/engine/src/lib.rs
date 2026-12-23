@@ -2843,6 +2843,7 @@ pub struct Page {
     pub scroll_anchored: bool,
     /// Layout count and snap signatures at the last re-snap check.
     pub(crate) snap_layouts: u64,
+    pub(crate) initial_scroll: snap::InitialScroll,
     /// A re-snap is running (its own scrolls lay out again).
     pub(crate) snapping: bool,
     /// A `scrollBy` is in progress (snapping keeps its direction).
@@ -3399,6 +3400,7 @@ impl Engine {
             requested_scroll: None,
             scroll_anchored: false,
             snap_layouts: 0,
+            initial_scroll: Default::default(),
             snapping: false,
             scroll_by: false,
             scroll_in_flight: Vec::new(),
@@ -3760,6 +3762,7 @@ impl Engine {
             return;
         }
         page.page_scroll = (x, y);
+        page.initial_scroll.note_scroll(None);
         page.anim.tl_pending |= page.anim.has_timelines();
         // Scrolling invalidates the scroll anchor; select it again now
         // when the layout is current (else after the next layout, which
@@ -3849,6 +3852,7 @@ impl Engine {
         };
         let (nx, ny) = (snap(info.offset.0, nx, end_x), snap(info.offset.1, ny, end_y));
         let delta = (nx - info.offset.0, ny - info.offset.1);
+        page.initial_scroll.note_scroll(Some(info.node));
         self.apply_scroll_motion(page, info.node, info.axes.to_layout((nx, ny)), Some(delta));
         true
     }
@@ -3937,6 +3941,7 @@ impl Engine {
         if !b.scroll_container {
             return false;
         }
+        page.initial_scroll.note_scroll(Some(node));
         let (x, y) = axes.to_layout((x, y));
         // The scrolling area may extend past what layout recorded (content
         // overflowing through negative margins, end padding).

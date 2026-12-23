@@ -76,6 +76,7 @@ props! {
     41 "-rh-vertical-align-shift", false, "";
     42 "ruby-merge", true, "separate";
     43 "ruby-overhang", true, "auto";
+    44 "scroll-initial-target", false, "none";
 }
 
 /// The property a name stands for (aliases included).
@@ -483,6 +484,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             }
             _ => return None,
         },
+        "scroll-initial-target" => single(comps, &["none", "nearest"])?,
         "scroll-snap-stop" => single(comps, &["normal", "always", "before"])?,
         "scroll-snap-type" => match comps {
             [a] if values::is_ident(a, "none") => "none".into(),
@@ -599,6 +601,16 @@ pub fn specified(name: &str, comps: &[&[Token]]) -> Option<String> {
     parse(name, comps, &|_| None)
 }
 
+rabbithole_tls::thread_local! {
+    static INITIAL_TARGET_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether some element was styled `scroll-initial-target: nearest` since
+/// the last call.
+pub fn take_initial_target_seen() -> bool {
+    INITIAL_TARGET_SEEN.with(|c| c.replace(false))
+}
+
 /// Apply a declaration of one of these properties. Returns false for
 /// other properties.
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn Fn(&[Token]) -> Option<f32>) -> bool {
@@ -615,6 +627,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
     let name = canonical(name);
     let Some(i) = index(name) else { return false };
     if let Some(v) = parse(name, comps, px) {
+        if name == "scroll-initial-target" && v == "nearest" {
+            INITIAL_TARGET_SEEN.with(|c| c.set(true));
+        }
         store(style, i, Some(Rc::from(v)));
     }
     true

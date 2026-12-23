@@ -653,7 +653,9 @@ fn collect_containers(b: &rabbithole_layout::LayoutBox, out: &mut Vec<Option<Nod
 /// A snap target belongs to its nearest scrolling ancestor, skipping
 /// boxes escaped by absolute positioning. Check for transforms on this
 /// walk so an ordinary target needs no matrix work or extra traversal.
-fn snap_area(page: &Page, html: NodeId, port: Option<NodeId>, d: NodeId, style: &ComputedStyle) -> Option<rabbithole_gfx::Rect> {
+/// The scroll container whose snap area `d` is (`None`: the viewport), and
+/// whether a transform stands between them.
+fn area_container(page: &Page, html: NodeId, d: NodeId, style: &ComputedStyle) -> (Option<NodeId>, bool) {
     let mut escaping = style.position == Position::Absolute;
     let mut transformed = style.has_transform();
     let mut container = None;
@@ -675,11 +677,123 @@ fn snap_area(page: &Page, html: NodeId, port: Option<NodeId>, d: NodeId, style: 
         }
         cur = page.doc.flat_parent(a);
     }
+    (container, transformed)
+}
+
+fn snap_area(page: &Page, html: NodeId, port: Option<NodeId>, d: NodeId, style: &ComputedStyle) -> Option<rabbithole_gfx::Rect> {
+    let (container, transformed) = area_container(page, html, d, style);
     if container != port {
         return None;
     }
     let r = page.layout_rect_of(d)?;
     if transformed { crate::geometry::transformed_snap_area(page, d, port, r) } else { Some(r) }
+}
+
+/// What `scroll-initial-target` keeps: the containers something else has
+/// scrolled, which it leaves alone from then on (`None`: the viewport).
+#[derive(Default)]
+pub(crate) struct InitialScroll {
+    layouts: u64,
+    scrolled: std::collections::HashSet<Option<NodeId>>,
+}
+
+impl InitialScroll {
+    pub(crate) fn note_scroll(&mut self, node: Option<NodeId>) {
+        self.scrolled.insert(node);
+    }
+}
+
+/// Where `node` is scrolled to show the area of its descendant `d`, in
+/// layout axes: aligned as `scroll-snap-align` says, `start` without it,
+/// within `scroll-margin` and `scroll-padding`.
+fn initial_position(page: &Page, html: NodeId, node: Option<NodeId>, d: NodeId, st: &ComputedStyle) -> Option<(f32, f32)> {
+    let style = page.styles.get(node.unwrap_or(html))?;
+    let (port, origin, offset, max, axes) = match node {
+        None => {
+            let vp = page.viewport;
+            let max = ((page.content_width() - vp.width).max(0.0), (page.content_height() - vp.height).max(0.0));
+            ((vp.width, vp.height), (0.0, 0.0), (0.0, 0.0), max, rabbithole_layout::tree::ScrollAxes::default())
+        }
+        Some(n) => {
+            let (b, p, axes) = page.layout.scrollport(&page.doc, n)?;
+            if !b.scroll_container {
+                return None;
+            }
+            let area = scrolling_area(b);
+            let max = b.scroll_end((b.scroll_width.max(area.0), b.scroll_height.max(area.1)));
+            ((p.w, p.h), (p.x, p.y), axes.to_physical(b.scroll_offset), axes.to_physical(max), axes)
+        }
+    };
+    let r = snap_area(page, html, node, d, st)?;
+    let edges = style.rare.as_ref().and_then(|r| r.scroll()).cloned().unwrap_or_default();
+    let pad = |i: usize, base: f32| edges.padding[i].resolve(base).unwrap_or(0.0);
+    let (pt, pr, pb, pl) = (pad(0, port.1), pad(1, port.0), pad(2, port.1), pad(3, port.0));
+    let (port_w, port_h) = ((port.0 - pl - pr).max(0.0), (port.1 - pt - pb).max(0.0));
+    let m = st.rare.as_ref().and_then(|r| r.scroll()).map(|e| e.margin).unwrap_or([0.0; 4]);
+    let (ax, ay) = snap_align(st, style.writing_mode.is_vertical());
+    let start = |a: Align| if a == Align::None { Align::Start } else { a };
+    let ax = orient(start(ax), if r.w + m[3] + m[1] > port_w { st } else { style }, true);
+    let ay = orient(start(ay), if r.h + m[0] + m[2] > port_h { st } else { style }, false);
+    let (x, y) = (r.x + offset.0 - origin.0, r.y + offset.1 - origin.1);
+    let x = AreaAxis { lo: x - m[3], hi: x + r.w + m[1], align: ax, stop: false, in_corridor: false };
+    let y = AreaAxis { lo: y - m[0], hi: y + r.h + m[2], align: ay, stop: false, in_corridor: false };
+    Some(axes.to_layout((clamp_scroll(x.aligned(pl, port_w), max.0), clamp_scroll(y.aligned(pt, port_h), max.1))))
+}
+
+impl crate::Engine {
+    /// CSS Scroll Snap 2 §scroll-initial-target: until something else
+    /// scrolls a container, it shows the first of its targets in tree order.
+    pub(crate) fn scroll_to_initial_targets(&self, page: &mut Page) {
+        if !page.incr.has_initial_target {
+            return;
+        }
+        let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        if page.initial_scroll.layouts == layouts {
+            return;
+        }
+        page.initial_scroll.layouts = layouts;
+        let Some(html) = page.doc.html_element() else { return };
+        let targets: Vec<NodeId> = page.doc.shadow_including_descendants(rabbithole_dom::Document::ROOT).into_iter()
+            .filter(|&d| d != html && page.styles.get(d).is_some_and(|s| keyword_props::declared(s, "scroll-initial-target") == Some("nearest")))
+            .collect();
+        let mut done: Vec<Option<NodeId>> = Vec::new();
+        for d in targets {
+            // Moving an outer container lays out again: read afresh.
+            let Some(st) = page.styles.get(d) else { continue };
+            if page.layout_rect_of(d).is_none() {
+                continue;
+            }
+            let container = area_container(page, html, d, st).0;
+            if done.contains(&container) || page.initial_scroll.scrolled.contains(&container) {
+                continue;
+            }
+            let current = match container {
+                None => page.page_scroll,
+                Some(n) => match page.layout.box_of(&page.doc, n) {
+                    Some(b) => b.scroll_offset,
+                    None => continue,
+                },
+            };
+            let Some(pos) = initial_position(page, html, container, d, st) else { continue };
+            done.push(container);
+            if pos == current {
+                continue;
+            }
+            match container {
+                None => {
+                    page.page_scroll = pos;
+                    page.requested_scroll = Some(pos);
+                    page.scroll_anchored = true;
+                    page.script.scroll_event_pending = true;
+                    page.incr.dl_dirty = true;
+                }
+                Some(n) => {
+                    self.apply_scroll_offset(page, n, pos);
+                    if self.scripting { page.script.queue_element_scroll(&page.doc, n); }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
