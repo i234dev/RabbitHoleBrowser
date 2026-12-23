@@ -575,16 +575,14 @@
   // `autoplay` attribute is ignored, unless the site is allowed to autoplay.
   function mayStartVideo(el, s) {
     if (el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed()) return true;
-    const ua = g.navigator && g.navigator.userActivation;
-    return !!(ua && ua.isActive);
+    return N.hasTransientActivation();
   }
   const autoplayPermitted = (el, s) => el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed();
   function allowedToPlay(el, s) {
     if (!mayStartVideo(el, s)) { s.blockedPlay = true; if (el.localName === 'video') blockedVideos.add(el); syncUi(el, s); return false; }
     if (isMuted(el, s) || s.volume === 0) return true;
     if (N.mediaAutoplayEnv()) return true;
-    const ua = g.navigator && g.navigator.userActivation;
-    return !!(ua && ua.hasBeenActive);
+    return N.hasStickyActivation();
   }
 
   // ------------------------------------------------------------ properties
@@ -691,7 +689,7 @@
     else if (s.preloadNone && !s.id) { s.forceLoad = true; const url = s.currentSrc; s.networkState = NETWORK_LOADING; startFetch(el, s, url, null); }
     if (s.ended && s.playbackRate !== -1) { seek(el, s, 0); }
     s.autoplaying = false;
-    { const ua = g.navigator && g.navigator.userActivation; s.autoStarted = !(ua && ua.isActive); }
+    s.autoStarted = !N.hasTransientActivation();
     if (s.paused) {
       s.paused = false;
       s.ended = false;

@@ -5240,8 +5240,28 @@ pub(crate) fn bars_visible(_realm: &mut Realm, _: Value, _: &[Value]) -> JsResul
 /// lasts `ms` more milliseconds (0 consumes it).
 pub(crate) fn set_user_activation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let ms = realm.to_number(arg(args, 0))?;
-    with_env(|env| env.set_user_activation(if ms.is_finite() { ms.max(0.0) } else { 0.0 }));
+    let ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+    let until = if ms > 0.0 { with_env(|env| env.now_ms()) + ms } else { 0.0 };
+    if let Some(table) = crate::agent::table_mut(realm) {
+        table.activation_until = until;
+    }
+    if ms > 0.0 {
+        state().borrow_mut().has_been_active = true;
+    }
+    with_env(|env| env.set_user_activation(ms));
     Ok(Value::Undefined)
+}
+
+/// `N.hasTransientActivation()`, from what was recorded here: the objects
+/// the page sees are not consulted.
+pub(crate) fn has_transient_activation(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    let until = crate::agent::table(realm).map_or(0.0, |table| table.activation_until);
+    Ok(Value::Bool(until > with_env(|env| env.now_ms())))
+}
+
+/// `N.hasStickyActivation()`: the document has had a user activation.
+pub(crate) fn has_sticky_activation(_: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(state().borrow().has_been_active))
 }
 
 /// `N.fullscreenAllowed()`: the "fullscreen" permissions-policy feature
