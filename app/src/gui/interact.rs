@@ -1,7 +1,6 @@
 //! Mouse and keyboard handling on the UI thread. Chrome input is handled
 //! here; page input is forwarded to the tab's content thread.
 
-use rabbithole_engine::net::Initiator;
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::NodeId;
@@ -2038,15 +2037,15 @@ mod link_menu_tests {
             (kept, app.tabs.len() - tabs)
         };
         for source in ["https://example.test/", "about:blank", "data:text/html,x"] {
-            assert_eq!(from(&mut app, source, FromContent::OpenTab(u(clear))), (true, 0), "{source}");
+            assert_eq!(from(&mut app, source, FromContent::OpenTab(Request::get(u(clear)))), (true, 0), "{source}");
             assert_eq!(from(&mut app, source, navigate(clear)), (true, 0), "{source}");
-            assert_eq!(from(&mut app, source, FromContent::OpenTab(u("file:///etc/hosts"))), (true, 0), "{source}");
+            assert_eq!(from(&mut app, source, FromContent::OpenTab(Request::get(u("file:///etc/hosts")))), (true, 0), "{source}");
             // The menu's window entries would start a process: refused before that.
             app.open_link_window(u(clear), false);
             app.open_link_window(u("file:///etc/hosts"), true);
             assert_eq!(app.status.as_ref().unwrap().0, "This link requires an explicit selection.");
         }
-        assert_eq!(from(&mut app, "https://example.test/", FromContent::OpenTab(u("about:blank"))).1, 1);
+        assert_eq!(from(&mut app, "https://example.test/", FromContent::OpenTab(Request::get(u("about:blank")))).1, 1);
         if !crate::gui::ipc::sites::active() {
             assert_eq!(from(&mut app, "about:history", navigate(clear)), (false, 0), "the browser's own page");
         }
