@@ -1456,8 +1456,12 @@ fn resize_rows_to_limits(tracks: &mut [Track], contribs: &[Contribution], style:
         size_tracks_with_space(tracks, contribs, GridSpace::Definite(min), gap, stretch);
         return Some(min);
     }
-    if let Some(max) = definite_height_limit_in(style, cbw, cb_h, true).filter(|&max| used > max + 0.01 && tracks.iter().any(|t| t.is_flex())) {
-        size_tracks_with_space(tracks, contribs, GridSpace::Definite(max), gap, stretch);
+    if let Some(max) = definite_height_limit_in(style, cbw, cb_h, true).filter(|&max| used > max + 0.01) {
+        // (Only flexible rows are sized again: the others keep their sizes
+        // and are aligned in the clamped height.)
+        if tracks.iter().any(|t| t.is_flex()) {
+            size_tracks_with_space(tracks, contribs, GridSpace::Definite(max), gap, stretch);
+        }
         return Some(max);
     }
     None

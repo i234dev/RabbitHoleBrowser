@@ -160,6 +160,13 @@ fn a_zero_width_or_height_is_a_natural_dimension_of_an_svg_image() {
 }
 
 #[test]
+fn grid_rows_align_inside_a_maximum_height() {
+    let html = "<!doctype html><style>body { margin: 0 }</style>\
+        <div style='position: relative; display: grid; grid-template-rows: 150px; max-height: 100px; align-content: unsafe end'><div id=a></div></div>";
+    assert_eq!(offsets(html, "#a", "Top"), "-50");
+}
+
+#[test]
 fn table_cells_inherit_the_vertical_alignment_of_their_row() {
     let html = "<!doctype html><style>body { margin: 0 } table { border-spacing: 0 } td { padding: 0 } \
         span { display: block; height: 10px }</style>\
