@@ -2447,7 +2447,15 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "border-shape") {
         if rabbithole_style::cascade::supports_declaration(name,tokens) == Some(false) { return None; }
-        if name == "shape-outside" { return Some(shapes::specified(tokens,"margin-box")); }
+        if name == "shape-outside" {
+            let parts = rabbithole_style::values::components(tokens);
+            if let [c] = parts.as_slice() {
+                if background::is_image(c) && !rabbithole_style::values::is_ident(c, "none") {
+                    return background::image_text(c);
+                }
+            }
+            return Some(shapes::specified(tokens,"margin-box"));
+        }
         if name == "clip-path" { return Some(shapes::specified(tokens,"border-box")); }
         if name == "border-shape" { return Some(shapes::border_specified(tokens)); }
     }

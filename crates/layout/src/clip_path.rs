@@ -167,7 +167,7 @@ pub fn geometry(b: &LayoutBox, cp: &ClipPath) -> Option<ClipGeometry> {
             let rounded = if ellipse { rabbithole_style::shapes::basic_shape_rounded(shape, r) } else { None };
             Some(ClipGeometry { path, rule, rounded })
         }
-        ClipPath::Url(_) => None,
+        ClipPath::Url(_) | ClipPath::Image(_) => None,
     }
 }
 

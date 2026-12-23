@@ -815,12 +815,22 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "shape-outside" => {
+            // `<image>`: a url or a gradient.
+            if let [c] = comps {
+                if !values::is_ident(c, "none") {
+                    if let Some(image) = super::background::parse_image(c, style.color, ctx) {
+                        style.shape_outside_position_explicit = false;
+                        style.shape_outside = Some(std::sync::Arc::new(ClipPath::Image(image)));
+                        return true;
+                    }
+                }
+            }
             if let Some(value) = super::clip_path::parse_shape_value(comps, ctx, ShapeBox::Margin) {
                 let valid_box = |which: &ShapeBox| matches!(which, ShapeBox::Margin | ShapeBox::Border | ShapeBox::Padding | ShapeBox::Content);
                 if match &value {
                     None => true,
                     Some(ClipPath::Shape(_, which) | ClipPath::Box(which)) => valid_box(which),
-                    Some(ClipPath::Url(_)) => false,
+                    Some(ClipPath::Url(_) | ClipPath::Image(_)) => false,
                 } {
                     style.shape_outside_position_explicit = comps.iter().any(|component| component.iter().any(|t| matches!(t, Token::Ident(name) if name.eq_ignore_ascii_case("at"))));
                     style.shape_outside = value.map(std::sync::Arc::new);

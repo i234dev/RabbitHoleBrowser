@@ -1702,11 +1702,11 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         }
         (Color, Val::Cw(c)) => {
             s.color = c.to_gfx();
-            s.color_components = Some(std::rc::Rc::new(rabbithole_style::ComputedColor(*c)));
+            s.color_components = Some(std::sync::Arc::new(rabbithole_style::ComputedColor(*c)));
         }
         (BackgroundColor, Val::Cw(c)) => {
             s.background_color = c.to_gfx();
-            s.background_color_components = Some(std::rc::Rc::new(rabbithole_style::ComputedColor(*c)));
+            s.background_color_components = Some(std::sync::Arc::new(rabbithole_style::ComputedColor(*c)));
         }
         (BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor, Val::Cw(c)) => {
             rabbithole_style::cascade::apply_animated_border_color(s, border_side(p), c.to_gfx());
@@ -3860,6 +3860,11 @@ impl AnimationState {
                 continue;
             }
             match value {
+                Val::Cp(Some(shape), _) => {
+                    if let ClipPath::Image(i) = &**shape {
+                        i.for_each_url(&mut |u| visit(&crate::images::mask_key(u)));
+                    }
+                }
                 Val::Img(i) => i.for_each_url(visit),
                 Val::Imgs(list) => list.iter().for_each(|i| i.for_each_url(visit)),
                 Val::Discrete(d) if d.name == "list-style-image" => {

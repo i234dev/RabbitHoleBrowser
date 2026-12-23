@@ -43,7 +43,7 @@ fn at(position: OffsetPosition, reference: Rect, auto: Point, normal: Point) -> 
 fn resolve(b: &LayoutBox, container: Option<&LayoutBox>, viewport: Rect) -> Option<Matrix> {
     let m = b.style.motion();
     let p = m.path.as_deref()?;
-    let which = match p { ClipPath::Box(k) | ClipPath::Shape(_,k) => *k, ClipPath::Url(_) => return None };
+    let which = match p { ClipPath::Box(k) | ClipPath::Shape(_,k) => *k, ClipPath::Url(_) | ClipPath::Image(_) => return None };
     let (rb, radii) = container.map_or((viewport, [(0.0,0.0);4]), |c| crate::clip_path::reference_box(c,which));
     let top_left = Point::new(b.rect.x,b.rect.y);
     if let Some(ray) = m.ray {
@@ -118,7 +118,7 @@ fn resolve(b: &LayoutBox, container: Option<&LayoutBox>, viewport: Rect) -> Opti
             }
             rabbithole_style::shapes::basic_shape_path(shape,rb).0
         }
-        ClipPath::Url(_) => return None,
+        ClipPath::Url(_) | ClipPath::Image(_) => return None,
     };
     let (point,mut tangent) = point_on_path(&path::flatten(&outline,&IDENTITY,0.05),m.distance)?;
     if let Some(r) = ellipse.filter(|r| r.w > 0.0 && r.h > 0.0) {

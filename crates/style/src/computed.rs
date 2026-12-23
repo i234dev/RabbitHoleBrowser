@@ -1211,7 +1211,7 @@ pub struct GradientStop {
     /// (`color` is its sRGB clip); `None` for legacy sRGB colors.
     pub wide: Option<crate::Wide>,
     /// Unclipped color in its original coordinate system for CSSOM.
-    pub components: Option<std::rc::Rc<crate::ComputedColor>>,
+    pub components: Option<std::sync::Arc<crate::ComputedColor>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1255,7 +1255,7 @@ pub enum BackgroundImage {
     CrossFade(Vec<(BackgroundImage, Option<f32>)>),
     /// A `<color>` operand of `cross-fade()`: a solid image with no natural
     /// size (and the color's own notation, for CSSOM).
-    Solid(Color, Option<std::rc::Rc<crate::ComputedColor>>),
+    Solid(Color, Option<std::sync::Arc<crate::ComputedColor>>),
     LinearGradient {
         direction: GradientDirection,
         stops: Vec<GradientStop>,
@@ -1808,7 +1808,7 @@ impl Default for GapAxis {
 }
 
 /// See [`GapAxis::modern`].
-pub type ModernGapColors = (Vec<GapEntry<Option<Color>>>, Vec<GapEntry<Option<std::rc::Rc<crate::ComputedColor>>>>);
+pub type ModernGapColors = (Vec<GapEntry<Option<Color>>>, Vec<GapEntry<Option<std::sync::Arc<crate::ComputedColor>>>>);
 
 /// The CSS Gaps 1 properties of a container.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -2453,7 +2453,16 @@ pub enum ClipPath {
     Box(ShapeBox),
     /// `url(#id)`: an SVG `<clipPath>` element of the document.
     Url(String),
+    /// `shape-outside: <image>`: the shape follows its alpha channel
+    /// (CSS Shapes 1 §3.2). No other property takes one.
+    Image(BackgroundImage),
 }
+
+/// Paint threads share computed shapes.
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<ClipPath>();
+};
 
 /// `writing-mode` (`sideways-rl` is treated as `vertical-rl`: Latin text
 /// is set sideways in both).
@@ -2831,8 +2840,8 @@ pub struct ComputedStyle {
 
     pub color: Color,
     pub background_color: Color,
-    pub color_components: Option<std::rc::Rc<crate::ComputedColor>>,
-    pub background_color_components: Option<std::rc::Rc<crate::ComputedColor>>,
+    pub color_components: Option<std::sync::Arc<crate::ComputedColor>>,
+    pub background_color_components: Option<std::sync::Arc<crate::ComputedColor>>,
     /// Resolved URL string of `background-image: url(...)`, if any.
     pub background_image: Option<String>,
     pub opacity: f32,
@@ -3694,7 +3703,7 @@ impl ComputedStyle {
         self.contain_layout || self.contain_paint || self.contain_size || self.contain_inline_size || self.contain_style || self.container_inline
     }
 
-    pub(crate) fn resolve_color_components(&self, tokens: &[rabbithole_css::Token]) -> Option<std::rc::Rc<crate::ComputedColor>> {
+    pub(crate) fn resolve_color_components(&self, tokens: &[rabbithole_css::Token]) -> Option<std::sync::Arc<crate::ComputedColor>> {
         if crate::values::is_ident(tokens, "currentcolor") {
             self.color_components.clone()
         } else {
@@ -4336,6 +4345,12 @@ fn zoom_image(image: &mut BackgroundImage, ratio: f32) {
 
 fn zoom_shape(clip: &mut Option<std::sync::Arc<ClipPath>>, ratio: f32) {
     let Some(clip) = clip else { return };
+    if matches!(**clip, ClipPath::Image(_)) {
+        if let ClipPath::Image(image) = std::sync::Arc::make_mut(clip) {
+            zoom_image(image, ratio);
+        }
+        return;
+    }
     // A reference or an SVG path contains no computed CSS lengths.
     if matches!(**clip, ClipPath::Url(_) | ClipPath::Box(_) | ClipPath::Shape(BasicShape::Path { .. }, _)) { return; }
     zoom_clip(std::sync::Arc::make_mut(clip), ratio);

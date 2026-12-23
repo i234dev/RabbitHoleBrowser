@@ -556,6 +556,55 @@ fn raster_premul(image: &LayerImage, w: u32, h: u32, images: &HashMap<String, Ar
     }
 }
 
+/// The float area of `shape-outside: <image>` (CSS Shapes 1 §3.2): the
+/// image drawn over the content box, as one rectangle for each run of pixel
+/// rows with the same first and last pixel of alpha above `threshold` (lines
+/// only meet the outer edges of the shape).
+///
+/// `all` is the page's image map, and only its CORS entries are read: the
+/// layout shows the alpha channel to the page. `None`: no shape (not loaded,
+/// or the response did not allow this origin).
+pub(crate) fn shape_image_contours(image: &BackgroundImage, all: &HashMap<String, Arc<Image>>, style: &ComputedStyle, content: Rect, threshold: f32) -> Option<Vec<Vec<Point>>> {
+    let mut images = HashMap::new();
+    image.for_each_url(&mut |u| {
+        if let Some(i) = all.get(&format!("{}{u}", crate::MASK_IMAGE_KEY_PREFIX)) {
+            images.insert(u.clone(), i.clone());
+        }
+    });
+    if image.has_url() && images.is_empty() {
+        return None;
+    }
+    let resolved = layer_image(image, &images, style)?;
+    let (w, h) = (content.w.round().max(0.0), content.h.round().max(0.0));
+    if w < 1.0 || h < 1.0 {
+        return Some(Vec::new());
+    }
+    const MAX_PIXELS: f32 = 4_000_000.0;
+    let scale = (MAX_PIXELS / (w * h)).sqrt().min(1.0);
+    // (A gradient's lengths are not scaled with its box.)
+    if scale < 1.0 && matches!(resolved, LayerImage::Gradient(_)) {
+        return None;
+    }
+    let (pw, ph) = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
+    let Some(pixels) = raster_premul(&resolved, pw, ph, &images, style) else { return Some(Vec::new()) };
+    let (sx, sy) = (content.w / pw as f32, content.h / ph as f32);
+    // (First and last opaque pixel, first row, end row.)
+    let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (y, row) in pixels.chunks_exact(pw as usize).enumerate() {
+        let Some(first) = row.iter().position(|p| p[3] > threshold) else { continue };
+        let last = row.iter().rposition(|p| p[3] > threshold).unwrap_or(first);
+        match runs.last_mut() {
+            Some(run) if run.0 == first && run.1 == last && run.3 == y => run.3 = y + 1,
+            _ => runs.push((first, last, y, y + 1)),
+        }
+    }
+    Some(runs.into_iter().map(|(first, last, top, bottom)| {
+        let (x0, x1) = (content.x + first as f32 * sx, content.x + (last + 1) as f32 * sx);
+        let (y0, y1) = (content.y + top as f32 * sy, content.y + bottom as f32 * sy);
+        vec![Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)]
+    }).collect())
+}
+
 /// A `cross-fade()` drawn into an image of the tile size (device pixels,
 /// capped).
 fn raster_fade(image: &LayerImage, tw: f32, th: f32, images: &HashMap<String, Arc<Image>>, style: &ComputedStyle) -> Option<Arc<Image>> {

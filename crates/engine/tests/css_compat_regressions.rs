@@ -3811,3 +3811,16 @@ fn a_mixed_currentcolor_shadow_keeps_its_mix_in_the_computed_filter() {
     assert!(!mixed.contains("255, 0, 0"), "{mixed}");
     assert!(followed.contains("0, 255, 0"), "{followed}");
 }
+
+#[test]
+fn lines_wrap_around_the_alpha_of_a_shape_image() {
+    let float = |style: &str| format!("<div style='height:42px;clear:both'><div style='float:left;width:40px;height:40px;{style}'></div><span>x</span></div>");
+    let half = "shape-outside:linear-gradient(to right, black 50%, transparent 50%)";
+    let steps = "shape-outside:linear-gradient(to right, black 25%, rgb(0 0 0 / 40%) 25% 50%, transparent 50%)";
+    let html = [float(half), float(steps), float(&format!("{steps};shape-image-threshold:0.5")), float(&format!("{half};shape-margin:5px")), float("shape-outside:linear-gradient(transparent, transparent)")].concat();
+    let (e, mut page) = load(&format!("<!doctype html><style>body{{margin:0}}</style>{html}"));
+    let js = "[...document.querySelectorAll('span')].map(s => Math.round(s.getBoundingClientRect().left - s.parentNode.getBoundingClientRect().left)).join()";
+    assert_eq!(eval(&e, &mut page, js), "20,20,10,25,0");
+    let js = "getComputedStyle(document.querySelector('div > div')).shapeOutside.startsWith('linear-gradient(')";
+    assert_eq!(eval(&e, &mut page, js), "true");
+}

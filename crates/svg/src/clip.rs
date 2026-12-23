@@ -74,6 +74,8 @@ impl<'a, 'f> Resolver<'a, 'f> {
         };
         let (path, rule) = match cp {
             ClipPath::Url(id) => return self.reference(id, fill, m, None),
+            // (Only `shape-outside` takes an image.)
+            ClipPath::Image(_) => return None,
             ClipPath::Box(b) => (rabbithole_gfx::path::rect_path(reference(*b)), FillRule::NonZero),
             ClipPath::Shape(shape, b) => rabbithole_style::shapes::basic_shape_path(shape, reference(*b)),
         };

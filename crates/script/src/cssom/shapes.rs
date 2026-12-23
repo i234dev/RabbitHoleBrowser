@@ -514,6 +514,7 @@ pub(super) fn computed(value: Option<&ClipPath>, explicit: bool, default_box: Sh
     let (shape,which) = match value {
         Some(ClipPath::Shape(shape,which)) => (Some(shape),which),
         Some(ClipPath::Box(which)) => (None,which),
+        Some(ClipPath::Image(image)) => return super::images::image(image),
         _ => return "none".into(),
     };
     let name = match which {
