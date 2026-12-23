@@ -1442,3 +1442,196 @@ mod initiator_tests {
         assert_eq!(from_page_arg("https://a.test", false), None);
     }
 }
+
+/// A link in a frame against the same link in the top page.
+#[cfg(test)]
+mod frame_link_tests {
+    use super::*;
+    use crate::gui::content::KeyInput;
+    use std::io::{Read, Write};
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// `/child` has one control per 30 px row; `/top` shows it in a frame of
+    /// another site (`localhost` inside `127.0.0.1`).
+    fn serve() -> (u16, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = Default::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (body, set) = match path.as_str() {
+                        "/set" => (String::new(), "Set-Cookie: s=1; SameSite=Strict; Path=/\r\nSet-Cookie: l=1; SameSite=Lax; Path=/\r\n"),
+                        "/top" => (frame("", &format!("http://localhost:{port}/child")), ""),
+                        "/sandboxed" => (frame("sandbox='allow-scripts allow-same-origin'", &format!("http://localhost:{port}/child")), ""),
+                        "/child" => (child(port), ""),
+                        "/onload" => (frame("", &format!("http://localhost:{port}/opens")), ""),
+                        "/opens" => (format!("<script>setTimeout(function(){{window.open('http://127.0.0.1:{port}/timer','_blank')}},100)</script>"), ""),
+                        "/web" => (local_links(), ""),
+                        _ => ("<p>page</p>".to_string(), ""),
+                    };
+                    if path != "/favicon.ico" {
+                        log.lock().unwrap().push(format!("{path} referer={} cookie={} site={}", get("referer"), get("cookie"), get("sec-fetch-site")));
+                    }
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn frame(attrs: &str, src: &str) -> String {
+        format!("<body style='margin:0'><iframe {attrs} style='position:absolute;left:0;top:0;width:400px;height:520px;border:0' src='{src}'></iframe>")
+    }
+
+    fn row(i: usize) -> String {
+        format!("style='position:absolute;left:0;top:{}px;width:200px;height:24px;margin:0;display:block'", i * 30)
+    }
+
+    const CASES: &[&str] = &["blank", "ctrl", "middle", "noreferrer", "noopener", "about-blank", "about-history", "data", "blob", "javascript", "file", "window-open", "ctrl-enter", "enter"];
+
+    fn child(port: u16) -> String {
+        let t = |x: &str| format!("http://127.0.0.1:{port}/{x}");
+        let links = [
+            format!("target=_blank href='{}'", t("blank")),
+            format!("href='{}'", t("ctrl")),
+            format!("href='{}'", t("middle")),
+            format!("target=_blank rel=noreferrer href='{}'", t("noreferrer")),
+            format!("target=_blank rel=noopener href='{}'", t("noopener")),
+            "target=_blank href='about:blank'".into(),
+            "target=_blank href='about:history'".into(),
+            "target=_blank href='data:text/html,data'".into(),
+            "target=_blank id=blob".into(),
+            "target=_blank href='javascript:void(0)'".into(),
+            "target=_blank href='file:///etc/hosts'".into(),
+        ];
+        let mut body = String::from("<body style='margin:0'>");
+        for (i, link) in links.iter().enumerate() {
+            body += &format!("<a {link} {}>x</a>", row(i));
+        }
+        body += &format!("<button {} onclick=\"window.open('{}','_blank')\">open</button>", row(11), t("window-open"));
+        body += &format!("<input {}><a target=_self href='{}' {}>k</a>", row(12), t("key"), row(13));
+        body + "<script>blob.href=URL.createObjectURL(new Blob(['b'],{type:'text/html'}))</script>"
+    }
+
+    fn local_links() -> String {
+        let secret = "file:///etc/hosts";
+        format!("<body style='margin:0'><a target=_blank href='{secret}' {}>a</a><a href='{secret}' {}>b</a><button {} onclick=\"window.open('{secret}')\">c</button><a target=_blank href='about:history' {}>d</a><a target=_blank href='/ok' {}>e</a>", row(0), row(1), row(2), row(3), row(4))
+    }
+
+    fn click(s: &mut Session, row: usize, button: u8, mods: Modifiers) {
+        let (x, y) = (20.0, row as f32 * 30.0 + 12.0);
+        s.app.send_active(ToContent::PointerMove { x, y, mods });
+        s.app.send_active(ToContent::PointerDown { x, y, button, mods, click_count: 1 });
+        s.app.send_active(ToContent::PointerUp { x, y, button, mods, inside: true });
+        s.run_script("wait 1.5");
+    }
+
+    fn key(s: &mut Session, key: &str, mods: Modifiers) {
+        for pressed in [true, false] {
+            s.app.send_active(ToContent::Key(KeyInput { key: key.into(), code: key.into(), text: None, mods, repeat: false, pressed, clipboard: None }));
+        }
+        s.run_script("wait 0.5");
+    }
+
+    /// Load `page`, do `case` and say everything that came of it.
+    fn outcome(s: &mut Session, seen: &Seen, port: u16, page: &str, case: &str) -> String {
+        assert_eq!(s.run_script(&format!("open http://{page}\nwait-load 20\nwait 1.5")), 0);
+        seen.lock().unwrap().clear();
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        let none = Modifiers::default();
+        let row = CASES.iter().position(|c| *c == case).unwrap_or(0);
+        match case {
+            "ctrl" => click(s, row, 0, ctrl),
+            "middle" => click(s, row, 1, none),
+            "ctrl-enter" | "enter" => {
+                // A click beside the links, then Tab to the first one.
+                for msg in [ToContent::PointerDown { x: 300.0, y: 5.0, button: 0, mods: none, click_count: 1 }, ToContent::PointerUp { x: 300.0, y: 5.0, button: 0, mods: none, inside: true }] {
+                    s.app.send_active(msg);
+                }
+                s.run_script("wait 0.5");
+                key(s, "Tab", none);
+                key(s, "Enter", if case == "enter" { none } else { ctrl });
+            }
+            _ => click(s, row, 0, none),
+        }
+        s.run_script("wait 0.5");
+        let mut requests = seen.lock().unwrap().clone();
+        requests.sort();
+        let (tabs, active) = (s.app.tabs.len(), s.app.active);
+        let mut got = format!("{case}: tabs={tabs} active={active} {requests:?}");
+        while s.app.tabs.len() > 1 {
+            let last = s.app.tabs.len() - 1;
+            s.app.activate_tab(last);
+            s.run_script("wait-load 20\nwait 0.5");
+            let url = s.app.tabs[last].current_url.as_ref().map(|u| if u.scheme == "blob" { "blob:".into() } else { u.to_string() });
+            let opener = s.eval("String(window.opener)").unwrap_or_default();
+            got += &format!(" new={url:?} opener={opener}");
+            s.run_script("close-tab");
+        }
+        got
+    }
+
+    fn compare() {
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/set\nwait-load 20")), 0);
+        let mut differ = Vec::new();
+        for &case in CASES {
+            // Enter does not follow a link in a same-process frame yet.
+            if case.ends_with("enter") { continue; }
+            let top = outcome(&mut s, &seen, port, &format!("localhost:{port}/child"), case);
+            let framed = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/top"), case);
+            eprintln!("LINK top    {top}\nLINK framed {framed}");
+            // A frame's own navigation is not a top-level one. `window.open` in
+            // the top page goes through the window host (the new tab is shown
+            // and has an opener); a frame has none, so only the load counts.
+            let same = |line: &str| if case == "window-open" { line.split(" new=").next().unwrap_or_default().replace("active=1", "active=0") } else { line.to_string() };
+            if same(&top) != same(&framed) && case != "enter" { differ.push(format!("top {top}\nframe {framed}")); }
+            let opens = !matches!(case, "javascript" | "file" | "enter");
+            assert_eq!(framed.contains("tabs=2"), opens, "{framed}");
+        }
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
+        s.finish();
+    }
+
+    #[test]
+    fn a_frames_link_opens_what_the_same_link_opens_in_the_page() {
+        compare();
+    }
+
+    /// A web frame of a local file is still the web.
+    #[test]
+    fn a_web_frame_of_a_local_file_opens_no_local_file() {
+        let (port, seen) = serve();
+        let dir = std::env::temp_dir().join(format!("rh-frame-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.html"), frame("", &format!("http://127.0.0.1:{port}/web"))).unwrap();
+        let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+        let mut s = Session::new(None, false).unwrap();
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 2")), 0);
+        for (row, mods) in [(0, Modifiers::default()), (1, ctrl), (2, Modifiers::default())] {
+            click(&mut s, row, 0, mods);
+            assert_eq!(s.app.tabs.len(), 1, "row {row}: {:?}", s.app.tabs.last().and_then(|t| t.current_url.as_ref()));
+        }
+        // The frame's clicks do arrive: a web link of it opens.
+        click(&mut s, 4, 0, Modifiers::default());
+        assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
+        s.finish();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
