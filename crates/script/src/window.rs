@@ -142,14 +142,14 @@ fn loc_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 fn scroll_to_fragment(frag: &str) {
+    let Some(target) = with_env(|env| env.doc().element_by_id(frag)) else { return };
+    if crate::element::hidden_contents(target) {
+        return;
+    }
     with_env(|env| {
-        let doc = env.doc();
-        let target = doc.element_by_id(frag);
-        if let Some(t) = target {
-            env.ensure_layout();
-            if let Some(r) = env.node_rect(t) {
-                env.set_scroll(0.0, r.y.max(0.0));
-            }
+        env.ensure_layout();
+        if let Some(r) = env.node_rect(target) {
+            env.set_scroll(0.0, r.y.max(0.0));
         }
     });
 }

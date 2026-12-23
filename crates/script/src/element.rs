@@ -1942,15 +1942,11 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     Ok(Value::Undefined)
 }
 
-fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAncestors) {
-    let only_if_needed = ancestors == ScrollAncestors::IfNeeded;
-    if n.doc != 0 || !with_doc(0, |doc| doc.is_connected(n.node)) {
-        return;
-    }
-    // Contents hidden by `content-visibility: hidden` cannot be scrolled to
-    // (CSS Contain 2 §4); those `auto` skips are laid out for it.
-    let hidden = with_env(|env| {
-        let mut cur = env.doc().flat_parent(n.node);
+/// Contents hidden by `content-visibility: hidden` cannot be scrolled to (CSS
+/// Contain 2 §4); those `auto` skips are laid out for it.
+pub(crate) fn hidden_contents(node: NodeId) -> bool {
+    with_env(|env| {
+        let mut cur = env.doc().flat_parent(node);
         while let Some(a) = cur {
             if env.computed_style(a).is_some_and(|s| s.skips_contents() && !s.content_visibility_auto) {
                 return true;
@@ -1958,8 +1954,15 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
             cur = env.doc().flat_parent(a);
         }
         false
-    });
-    if hidden {
+    })
+}
+
+fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAncestors) {
+    let only_if_needed = ancestors == ScrollAncestors::IfNeeded;
+    if n.doc != 0 || !with_doc(0, |doc| doc.is_connected(n.node)) {
+        return;
+    }
+    if hidden_contents(n.node) {
         return;
     }
     // The new offset along one axis of a scrollport [lo, hi) for a target
