@@ -28,17 +28,21 @@ pub(crate) struct DrawingContext {
 }
 
 impl DrawingContext {
-    fn sync(&self, surface: &mut Surface) {
+    /// False when the surface's copy of the buffer could not be allocated.
+    fn sync(&self, surface: &mut Surface) -> bool {
         let (w, h) = self.ctx.dimensions();
         surface.width = w;
         surface.height = h;
         surface.rgba.clear();
         let pixels = self.ctx.framebuffer_rgba();
-        if surface.rgba.try_reserve_exact(pixels.len()).is_err() {
+        if !canvas2d::may_allocate() || surface.rgba.try_reserve_exact(pixels.len()).is_err() {
             (surface.width, surface.height) = (0, 0);
-            return;
+            surface.rgba = Vec::new();
+            surface.recharge();
+            return false;
         }
         surface.rgba.extend_from_slice(pixels);
+        surface.recharge();
         for pixel in surface.rgba.chunks_exact_mut(4) {
             if !self.alpha {
                 pixel[3] = 255;
@@ -55,6 +59,7 @@ impl DrawingContext {
                 }
             }
         }
+        true
     }
 }
 
@@ -169,6 +174,8 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let version = number(realm, args, 5)? as u32;
     let depth = realm.to_boolean(&arg(args, 6));
     let stencil = realm.to_boolean(&arg(args, 7));
+    canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
+    let before = canvas2d::charged();
     let result = match version {
         1 => Context::new(w, h),
         2 => Context::new_webgl2(w, h),
@@ -191,11 +198,14 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 alpha,
                 premultiplied,
             };
-            context.sync(store.surfaces.get_mut(&id).expect("checked canvas"));
+            if !context.sync(store.surfaces.get_mut(&id).expect("checked canvas")) {
+                return Err(OUT_OF_MEMORY);
+            }
             store.webgl.contexts.insert(id, context);
             Ok(Reply::Void)
         })
     });
+    canvas2d::account(realm, before);
     Ok(response(realm, result))
 }
 
@@ -221,10 +231,11 @@ fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let w = number(realm, args, 1)? as u32;
     let h = number(realm, args, 2)? as u32;
-    Ok(response(
-        realm,
-        resize_surface(id, w, h).map(|_| Reply::Void),
-    ))
+    canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
+    let before = canvas2d::charged();
+    let result = resize_surface(id, w, h).map(|_| Reply::Void);
+    canvas2d::account(realm, before);
+    Ok(response(realm, result))
 }
 
 fn lose(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {

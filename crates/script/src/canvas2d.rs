@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 mod sources;
+pub(crate) use sources::{account, attribute_changed, charged, make_room};
 pub(crate) use sources::surface_id;
 
 pub struct Surface {
@@ -30,8 +31,10 @@ pub struct Surface {
     /// script set. `width` and `height` are those of the pixel buffer, which
     /// is empty when that size cannot be allocated.
     pub(crate) attr: (u32, u32),
-    /// The realm (serial) whose memory budget the pixels count against.
+    /// The realm (serial) that made the canvas.
     owner: u64,
+    /// The pixels' share of that realm's budget (not for a `<canvas>`).
+    charge: Option<Charge>,
     /// HTML "origin-clean" is false. Only ever set; [`Surface::reset`],
     /// which drops every pixel, is what clears it.
     tainted: bool,
@@ -56,8 +59,11 @@ pub struct Surface {
 const MAX_SIDE: u32 = 65_535;
 const MAX_AREA: u64 = 1 << 28;
 
-/// The most memory the pixels of one realm's canvases, bitmaps and patterns
-/// take together: that of one bitmap of the largest area (1 GiB).
+/// The most memory the pixels of one realm's `OffscreenCanvas`es,
+/// `ImageBitmap`s and patterns take together: that of one bitmap of the
+/// largest area (1 GiB). Those are freed when their objects are collected.
+/// A `<canvas>` element lives as long as its document, so it has only the
+/// limits of one bitmap. (Give a platform its own value here.)
 const MAX_REALM_BYTES: u64 = MAX_AREA * 4;
 
 /// The bytes a `width` × `height` bitmap takes.
@@ -67,6 +73,9 @@ fn byte_len(width: u32, height: u32) -> u64 {
 
 /// A copy of `pixels`, or None when the memory is not to be had.
 pub(crate) fn copied(pixels: &[u8]) -> Option<Vec<u8>> {
+    if !may_allocate() {
+        return None;
+    }
     let mut out = Vec::new();
     out.try_reserve_exact(pixels.len()).ok()?;
     out.extend_from_slice(pixels);
@@ -81,22 +90,58 @@ fn zeroed(width: u32, height: u32) -> Option<Vec<u8>> {
         return None;
     }
     let len = if area == 0 { 0 } else { area as usize * 4 };
-    let mut out = Vec::new();
-    out.try_reserve_exact(len).ok()?;
-    out.resize(len, 0);
-    Some(out)
+    if len > 0 && !may_allocate() {
+        return None;
+    }
+    zeroed_bytes(len)
+}
+
+/// `len` zero bytes, in pages the system zeroes as they are first touched (a
+/// large bitmap that is barely drawn costs little), or None when the memory
+/// is not to be had. (`vec![0; len]` aborts then.)
+fn zeroed_bytes(len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<u8>(len).ok()?;
+    // SAFETY: `layout` has a size above zero.
+    let start = unsafe { std::alloc::alloc_zeroed(layout) };
+    if start.is_null() {
+        return None;
+    }
+    // SAFETY: the global allocator just gave `len` initialized bytes with the
+    // layout a `Vec<u8>` of capacity `len` frees them with.
+    Some(unsafe { Vec::from_raw_parts(start, len, len) })
+}
+
+rabbithole_tls::thread_local! {
+    static FAILING_ALLOCATION: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Test hook: the `nth` pixel allocation from now on this thread fails (0:
+/// none does).
+#[doc(hidden)]
+pub fn fail_canvas_allocation(nth: u32) {
+    FAILING_ALLOCATION.with(|left| left.set(nth));
+}
+
+pub(crate) fn may_allocate() -> bool {
+    FAILING_ALLOCATION.with(|left| {
+        let now = left.get();
+        left.set(now.saturating_sub(1));
+        now != 1
+    })
 }
 
 /// Most memory recorded drawing holds before it is done anyway.
 const MAX_QUEUED_BYTES: usize = 32 << 20;
 
 impl Surface {
-    /// The canvas bitmap of realm `owner`, which may take `room` bytes: empty
-    /// when it takes more, like one over the size limits.
-    fn within(owner: u64, width: u32, height: u32, room: u64) -> Surface {
-        let fits = byte_len(width, height) <= room;
-        let made = if fits { Surface::new(width, height) } else { Surface::new(0, 0) };
-        Surface { owner, attr: (width, height), ..made }
+    /// Bring the budget up to date with the buffer.
+    pub(crate) fn recharge(&mut self) {
+        if let Some(charge) = self.charge.as_mut() {
+            charge.set(self.rgba.len() as u64);
+        }
     }
 
     fn new(width: u32, height: u32) -> Surface {
@@ -105,14 +150,15 @@ impl Surface {
             Some(rgba) => (width, height, rgba),
             None => (0, 0, Vec::new()),
         };
-        Surface { owner: 0, attr, tainted: false, space: Default::default(), generation: 0, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
+        Surface { owner: 0, charge: None, attr, tainted: false, space: Default::default(), generation: 0, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
     }
 
     /// A new, transparent, origin-clean bitmap; recorded drawing is gone.
     fn reset(&mut self, width: u32, height: u32) {
         let (next_clip, space, generation) = (self.next_clip, self.space, self.generation.wrapping_add(1));
-        let owner = self.owner;
-        *self = Surface { owner, next_clip, space, generation, ..Surface::new(width, height) };
+        let (owner, charge) = (self.owner, self.charge.take());
+        *self = Surface { owner, charge, next_clip, space, generation, ..Surface::new(width, height) };
+        self.recharge();
     }
 
     fn record(&mut self, op: Op) {
@@ -229,12 +275,34 @@ pub struct CanvasStore {
     next: u32,
     /// The pixel bytes each realm holds in bitmaps and patterns.
     held: HashMap<u64, Rc<Cell<u64>>>,
+    /// Surfaces whose canvas object was collected, not yet freed.
+    dead: Rc<RefCell<Vec<u32>>>,
+}
+
+/// Frees a surface once the canvas object holding this is collected. (The
+/// collector must not reach into the host state: it only leaves a note.)
+pub(crate) struct Releases {
+    id: u32,
+    dead: Rc<RefCell<Vec<u32>>>,
+}
+
+impl Drop for Releases {
+    fn drop(&mut self) {
+        self.dead.borrow_mut().push(self.id);
+    }
 }
 
 /// Bytes counted against a realm's budget for as long as this lives.
 pub(crate) struct Charge {
     bytes: u64,
     total: Rc<Cell<u64>>,
+}
+
+impl Charge {
+    fn set(&mut self, bytes: u64) {
+        self.total.set(self.total.get().saturating_sub(self.bytes) + bytes);
+        self.bytes = bytes;
+    }
 }
 
 impl Drop for Charge {
@@ -244,15 +312,32 @@ impl Drop for Charge {
 }
 
 impl CanvasStore {
+    pub(crate) fn releases(&self, id: u32) -> Releases {
+        Releases { id, dead: self.dead.clone() }
+    }
+
+    /// Free the surfaces of collected canvases.
+    fn reap(&mut self) {
+        let dead = std::mem::take(&mut *self.dead.borrow_mut());
+        for id in dead {
+            self.surfaces.remove(&id);
+            self.webgl.contexts.remove(&id);
+        }
+    }
+
+    /// The bytes realm `owner` has charged.
+    pub(crate) fn charged(&self, owner: u64) -> u64 {
+        self.held.get(&owner).map_or(0, |t| t.get())
+    }
+
     /// The bytes realm `owner` may still take, not counting surface `except`
     /// (the one about to be replaced).
     pub(crate) fn room(&self, owner: u64, except: Option<u32>) -> u64 {
-        let surfaces: u64 = self.surfaces.iter().filter(|(&id, s)| s.owner == owner && Some(id) != except).map(|(_, s)| s.rgba.len() as u64).sum();
-        let held = self.held.get(&owner).map_or(0, |t| t.get());
-        MAX_REALM_BYTES.saturating_sub(surfaces + held)
+        let replaced = except.and_then(|id| self.surfaces.get(&id)).and_then(|s| s.charge.as_ref()).map_or(0, |c| c.bytes);
+        MAX_REALM_BYTES.saturating_sub(self.charged(owner).saturating_sub(replaced))
     }
 
-    /// Count `bytes` of a bitmap or pattern, if realm `owner` has the room.
+    /// Count `bytes` for realm `owner`, if it has the room.
     fn charge(&mut self, owner: u64, bytes: u64) -> Option<Charge> {
         if bytes > self.room(owner, None) {
             return None;
@@ -262,10 +347,20 @@ impl CanvasStore {
         Some(Charge { bytes, total })
     }
 
+    /// The surface of a new canvas, empty when its size cannot be had: a
+    /// `budgeted` one (not a `<canvas>`) also when the realm lacks the room.
+    fn canvas_surface(&mut self, owner: u64, budgeted: bool, width: u32, height: u32) -> Surface {
+        let charge = if budgeted { self.charge(owner, 0) } else { None };
+        let fits = !budgeted || byte_len(width, height) <= self.room(owner, None);
+        let made = if fits { Surface::new(width, height) } else { Surface::new(0, 0) };
+        let mut surface = Surface { owner, charge, attr: (width, height), ..made };
+        surface.recharge();
+        surface
+    }
+
     /// Give surface `id` a new, clean bitmap of this size.
     fn reset_surface(&mut self, id: u32, width: u32, height: u32) {
-        let Some(owner) = self.surfaces.get(&id).map(|s| s.owner) else { return };
-        let fits = byte_len(width, height) <= self.room(owner, Some(id));
+        let fits = self.has_room(id, width, height);
         if let Some(s) = self.surfaces.get_mut(&id) {
             if fits {
                 s.reset(width, height);
@@ -278,7 +373,7 @@ impl CanvasStore {
 
     /// Whether surface `id` may be given a buffer of this size.
     pub(crate) fn has_room(&self, id: u32, width: u32, height: u32) -> bool {
-        self.surfaces.get(&id).is_some_and(|s| byte_len(width, height) <= self.room(s.owner, Some(id)))
+        self.surfaces.get(&id).is_some_and(|s| s.charge.is_none() || byte_len(width, height) <= self.room(s.owner, Some(id)))
     }
 }
 
@@ -296,6 +391,7 @@ fn fonts() -> Rc<FontContext> {
 pub(crate) fn store<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
     let st = state();
     let mut st = st.borrow_mut();
+    st.canvases.reap();
     f(&mut st.canvases)
 }
 
@@ -1348,4 +1444,17 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "canvasAddFont", 4, canvas_add_font);
     realm.define_method(o, "canvasFillText", 9, canvas_fill_text);
     realm.define_method(o, "decodeImage", 1, decode_image);
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    #[test]
+    fn zeroed_bytes_are_zero_and_refusal_is_not_fatal() {
+        assert_eq!(zeroed_bytes(0), Some(Vec::new()));
+        assert_eq!(zeroed_bytes(3 << 20).map(|v| (v.len(), v.iter().all(|&b| b == 0))), Some((3 << 20, true)));
+        assert_eq!(zeroed_bytes(isize::MAX as usize), None);
+        assert_eq!(zeroed_bytes(usize::MAX), None);
+    }
 }

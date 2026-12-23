@@ -8,6 +8,7 @@ mod agent;
 pub use node::{is_js_mime, script_block_type, script_reference, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
+pub use canvas2d::fail_canvas_allocation;
 mod aria;
 mod compression;
 mod cssom;
@@ -108,6 +109,8 @@ mod tests_worker_nested_ports;
 mod tests_workers_loading;
 #[cfg(test)]
 mod tests_url_lifetime;
+#[cfg(test)]
+mod tests_canvas_lifetime;
 #[cfg(test)]
 mod tests_canvas_fonts;
 #[cfg(test)]

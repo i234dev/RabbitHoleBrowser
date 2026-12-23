@@ -1462,6 +1462,32 @@ impl Realm {
         }
     }
 
+    /// Give back `bytes` noted with [`Realm::note_external_bytes`] that the
+    /// host has released itself.
+    pub fn release_external_bytes(&mut self, bytes: isize) {
+        self.gc_external_bytes = (self.gc_external_bytes - bytes.max(0)).max(0);
+        if self.gc_external_bytes <= self.gc_bytes_budget.max(GC_EXTERNAL_MIN_BYTES) {
+            self.gc_external_due = false;
+        }
+    }
+
+    /// Collect now, from within a native that is not `gc_safe`, to get back
+    /// what garbage holds. `held` are the heap values its Rust frames still
+    /// use. Nothing is done (false) while another native forbids it.
+    pub fn collect_in_native(&mut self, held: &[Value]) -> bool {
+        if !self.gc_enabled || self.gc_block != 1 {
+            return false;
+        }
+        let mark = self.native_roots.len();
+        self.native_roots.extend_from_slice(held);
+        self.native_roots.extend(self.current_callee.map(Value::Object));
+        self.gc_block -= 1;
+        self.gc();
+        self.gc_block += 1;
+        self.native_roots.truncate(mark);
+        true
+    }
+
     /// Thresholds for the next cycle, from the heap left by this one.
     fn gc_cycle_done(&mut self, cycle_start: std::time::Instant) {
         self.flush_stress();
