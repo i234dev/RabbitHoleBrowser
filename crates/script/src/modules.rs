@@ -401,7 +401,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     let directive = kind.directive();
     // Imports carry the nonce of the script that imports them.
     let nonce = crate::csp::nonce_for(realm, referrer);
-    let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, redirected: bool| match crate::csp::worker_graph_blocks(realm, u, redirected) {
+    let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, from: Option<&rabbithole_net::Url>| match crate::csp::worker_graph_blocks(realm, u, from) {
         Some(blocked) => {
             // A static import the creator's policy refuses is a failure to
             // load the worker's module graph, not an exception it threw.
@@ -410,9 +410,9 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
             }
             blocked
         }
-        None => crate::csp::blocks_module(realm, directive, u, nonce.as_deref(), redirected),
+        None => crate::csp::blocks_module(realm, directive, u, nonce.as_deref(), from),
     };
-    if graph_check(realm, &url, false) {
+    if graph_check(realm, &url, None) {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
         if !realm.is_dynamic_module_load() {
             host::log("error", &msg);
@@ -453,7 +453,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     // directive of the module's type).
     let mut redirect_blocked = false;
     for target in &targets {
-        redirect_blocked |= graph_check(realm, target, true);
+        redirect_blocked |= graph_check(realm, target, Some(&url));
     }
     if redirect_blocked {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
@@ -464,7 +464,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     }
     if let (Ok(r), true) = (&resp, targets.is_empty()) {
         let redirected = r.url.without_fragment() != url.without_fragment();
-        if redirected && graph_check(realm, &r.url, true) {
+        if redirected && graph_check(realm, &r.url, Some(&url)) {
             let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
             if !realm.is_dynamic_module_load() {
                 host::log("error", &msg);
@@ -551,7 +551,7 @@ pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value
             return Ok(Value::Null);
         }
         let local = url.scheme == "blob";
-        if crate::csp::blocks(realm, "script-src-elem", &url, false, None) {
+        if crate::csp::blocks(realm, "script-src-elem", &url, None, None) {
             return Ok(Value::Null);
         }
         let key = url.to_string();
@@ -570,10 +570,10 @@ pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value
         let targets = guard.map(|g| g.take()).unwrap_or_default();
         let mut blocked = false;
         for target in &targets {
-            blocked |= crate::csp::blocks(realm, "script-src-elem", target, true, None);
+            blocked |= crate::csp::blocks(realm, "script-src-elem", target, Some(&url), None);
         }
         let Ok(resp) = resp else { return Ok(Value::Null) };
-        if blocked || (targets.is_empty() && !local && resp.url.without_fragment() != url.without_fragment() && crate::csp::blocks(realm, "script-src-elem", &resp.url, true, None)) {
+        if blocked || (targets.is_empty() && !local && resp.url.without_fragment() != url.without_fragment() && crate::csp::blocks(realm, "script-src-elem", &resp.url, Some(&url), None)) {
             return Ok(Value::Null);
         }
         if resp.status >= 400 || !ModuleKind::JavaScript.accepts(&url, &resp.content_type) {
@@ -985,6 +985,7 @@ mod tests {
         assert!(result.unwrap_err().contains("Content Security Policy"));
         let violations = host.set_worker_graph_csp(None);
         assert_eq!(violations.len(), 1);
-        assert_eq!(violations[0].1, target);
+        // The report names what was asked for, not where the redirect led.
+        assert_eq!(violations[0].1, request.url);
     }
 }

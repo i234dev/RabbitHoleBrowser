@@ -242,7 +242,7 @@ fn click_follows_link_with_modifiers_and_target() {
     );
     let up = e.click_at(&mut page, 5.0, 10.0, Modifiers::default());
     match up.action {
-        ClickAction::Navigate { url, new_tab } => {
+        ClickAction::Navigate { url, new_tab, .. } => {
             assert_eq!(url.to_string(), "https://example.test/dir/next.html");
             assert!(!new_tab);
         }

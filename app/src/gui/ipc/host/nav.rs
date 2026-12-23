@@ -62,6 +62,8 @@ pub(super) struct NavWatch {
     redirect: Option<(bool, u64)>,
     /// The request a handed-off redirect asked for.
     moved: Mutex<Option<Request>>,
+    /// Who asked, for a response that turns out to be a download.
+    source: crate::profile::EntrySource,
 }
 
 /// Start watching the navigation `req` of tab `(tab, epoch)`. None: no such
@@ -80,7 +82,8 @@ pub(super) fn watch(process: &Arc<Process>, tab: u64, epoch: u64, req: &Request)
     } else {
         None
     };
-    Some(Arc::new(NavWatch { entry, process: process.clone(), tab, epoch, redirect, moved: Mutex::new(None) }))
+    let source = crate::profile::EntrySource::of(req);
+    Some(Arc::new(NavWatch { entry, process: process.clone(), tab, epoch, redirect, moved: Mutex::new(None), source }))
 }
 
 impl NavWatch {
@@ -126,6 +129,6 @@ impl NavWatch {
         let settings = lock(&self.entry.settings).clone();
         let prefs = DownloadPrefs { dir: settings.download_dir, ask: settings.ask_download, next_id: self.entry.next_download_id.clone() };
         let (sink, tab, epoch) = (self.entry.sink.clone(), self.tab, self.epoch);
-        loader::spawn_save_stream(response.into_streamed(), prefs, move |d| sink(tab, epoch, FromContent::Download(d)));
+        loader::spawn_save_stream(response.into_streamed(), self.source.clone(), prefs, move |d| sink(tab, epoch, FromContent::Download(d)));
     }
 }

@@ -130,6 +130,9 @@ struct FetchTask {
     lifetime_done: bool,
     /// The navigation preload request's response, while it is awaited.
     preload: Option<std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>>,
+    /// The requesting document's fetcher, for a request the worker lets
+    /// through. None for a navigation, which its container reports.
+    fetcher: Option<rabbithole_net::Fetcher>,
 }
 struct Client {
     execution_ready: bool,
@@ -468,9 +471,11 @@ fn navigation_preload(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<V
     let id = realm.to_number(arg(args, 0))? as u64;
     let op = arg_str(realm, args, 1)?;
     let value = arg_str(realm, args, 2)?;
+    let origin = with_env(|e| e.security_origin());
     let store = registry(realm)?;
     let mut s = store.borrow_mut();
-    let Some(r) = s.registrations.get_mut(&id) else { return Err(exception(realm, "InvalidStateError", "The registration was unregistered.")) };
+    // Only the registrations of the document's origin are there for it.
+    let Some(r) = s.registrations.get_mut(&id).filter(|r| r.scope.origin() == origin) else { return Err(exception(realm, "InvalidStateError", "The registration was unregistered.")) };
     match op.as_str() {
         "enable" | "disable" => {
             if r.active.is_none() {
@@ -579,7 +584,7 @@ fn deliver_messages(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut
         None => return false,
     };
     if inbox.is_empty() { return false; }
-    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
     for message in inbox {
         runtime.host.enter(&mut wenv, |realm| {
             realm.begin_task();
@@ -600,6 +605,8 @@ pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Rec
     let c = context();
     if c.worker.is_some() || !request.url.is_http() { return None; }
     let registry = c.registry.upgrade()?;
+    let mut request = request.clone();
+    let fetcher = with_env(|env| env.request_fetcher(&mut request));
     let mut s = registry.borrow_mut();
     let client = c.client?;
     // A worker script request is controlled by the registration whose scope matches its URL, not by its creator.
@@ -612,10 +619,9 @@ pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Rec
     if !matches!(s.workers.get(&worker)?.state, "activating" | "activated") { return None; }
     let id = s.id(); let (tx, rx) = std::sync::mpsc::channel();
     let token = Rc::new(FetchCancellation::default());
-    let mut request = request.clone();
     // Fetch adds a default Accept header before a service worker sees the request.
     if !request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) { request.headers.push(("accept".into(), "*/*".into())); }
-    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None });
+    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None, fetcher });
     Some((rx, token))
 }
 /// A synchronous fetch (importScripts, synchronous XHR, module imports) through the controlling worker: runs the
@@ -704,7 +710,7 @@ fn fetch_done(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 fn retain_fetch(task: &FetchTask) -> bool { !task.cancelled.get() || (task.dispatched && (!task.abort_notified || !task.lifetime_done)) }
 fn fetch_work(s: &Store, worker: u64) -> bool { s.fetches.values().any(|f| f.worker == worker && retain_fetch(f)) }
 fn worker_fetch_hook(runtime: &mut Runtime, env: &mut dyn HostEnv, name: &str, args: &[Value]) {
-    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
     runtime.host.enter(&mut wenv, |realm| {
         realm.begin_task();
         let hook = state().borrow().protos.get(name).copied();
@@ -730,7 +736,7 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
             let f = s.fetches.get_mut(&id).unwrap(); f.dispatched = true;
             (f.request.clone(), f.client, f.navigation, f.preload.is_some())
         };
-        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
         runtime.host.enter(&mut wenv, |realm| {
             realm.begin_task();
             // This entry originates in Rust rather than a native call scope.
@@ -769,7 +775,7 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
         }).collect()
     };
     for (id, result) in ready {
-        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
         runtime.host.enter(&mut wenv, |realm| {
             realm.begin_task();
             let root_mark = realm.native_roots.len();
@@ -802,7 +808,15 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
         }
         if task.fallback && task.result.is_none() && task.network.is_none() {
             task.fallback = false;
-            if let Some(rx) = env.fetch_background(task.request.clone()) { task.network = Some(rx); }
+            // The request stays its document's, whichever one is running.
+            let own = task.fetcher.take().or_else(|| if task.navigation { env.detached_fetcher() } else { None });
+            if let Some(fetcher) = own {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let request = task.request.clone();
+                std::thread::spawn(move || { let _ = tx.send(fetcher.request(&request).map_err(|e| e.to_string())); });
+                task.network = Some(rx);
+            }
+            else if let Some(rx) = env.fetch_background(task.request.clone()) { task.network = Some(rx); }
             else { task.result = Some(env.fetch(task.request.clone()).map(crate::fetch::FetchReply::from)); }
         }
         if let Some(rx) = &task.network {
@@ -932,7 +946,7 @@ fn storage_persisted(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value
 
 fn storage_estimate(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     let url = with_env(|env| env.document_url());
-    if !trustworthy(&url) { return Err(realm.throw_type_error("Storage is unavailable for this origin")); }
+    if !trustworthy(&url) || with_env(|env| env.opaque_origin()) { return Err(realm.throw_type_error("Storage is unavailable for this origin")); }
     let origin = url.origin();
     let (local_usage, local_quota, indexed_db, workers) = with_env(|env| {
         let (usage, quota) = env.local_storage_estimate(&origin);
@@ -1012,12 +1026,12 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     let mut req = Request::get(job.script.clone());
     req.follow_redirects = false;
     req.dest = rabbithole_net::Destination::Script;
-    if let Some(referrer) = registry.0.borrow().clients.get(&job.client).map(|c| c.url.clone()) {
-        req = req.with_referer(referrer);
-    }
+    // The registering client's request (the script's own URL once it is gone).
+    let client = registry.0.borrow().clients.get(&job.client).map_or_else(|| job.script.clone(), |c| c.url.clone());
+    req = req.with_referer(client);
     req.headers.push(("Service-Worker".into(), "script".into()));
     if job.cache != "all" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
-    let response = match env.fetch(req) {
+    let response = match crate::workers::detached_request(env, req) {
         Ok(r) if (200..300).contains(&r.status) && r.url.without_fragment() == job.script => r,
         _ => { reject_job(&mut registry.0.borrow_mut(), &job, "TypeError", "Service worker script could not be fetched (redirects are not allowed)"); return; }
     };
@@ -1044,10 +1058,11 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
             // An update is also due when an imported script changed (failed or missing imports count as unchanged).
             let imports_changed = same_main && imports.iter().any(|(url, old)| {
                 let Some(url) = Url::parse_absolute(url) else { return false };
-                let mut req = Request::get(url).from_client(rabbithole_net::Initiator::of(&job.script));
+                // Requested by the worker, as `importScripts` does.
+                let mut req = Request::get(url).with_referer(job.script.clone());
                 req.dest = rabbithole_net::Destination::Script;
                 if job.cache == "none" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
-                matches!(env.fetch(req), Ok(r) if (200..300).contains(&r.status) && rabbithole_net::decode_text(&r.body, r.charset.as_deref()) != *old)
+                matches!(crate::workers::detached_request(env, req), Ok(r) if (200..300).contains(&r.status) && rabbithole_net::decode_text(&r.body, r.charset.as_deref()) != *old)
             });
             let mut s = registry.0.borrow_mut();
             if same_main && !imports_changed {
@@ -1069,7 +1084,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     let mut doc = Document::new();
     let errors = Rc::new(RefCell::new(Vec::new()));
     let scope = ServiceWorkerScope { registry: Rc::downgrade(&registry.0), worker };
-    let mut wenv = WorkerEnv { outer: env, doc: &mut doc, url: job.script.clone(), errors: errors.clone(), service_worker: Some(scope) };
+    let mut wenv = WorkerEnv { outer: env, doc: &mut doc, url: job.script.clone(), errors: errors.clone(), service_worker: Some(scope), detached: true };
     let mut host = ScriptHost::new_worker(&mut wenv, "", false, worker as u32);
     let started = if job.module { host.run_external_module(&mut wenv, &source, &job.script.to_string()) } else { host.run_script(&mut wenv, &source, &job.script.to_string(), false) };
     if let Err(message) = started {
@@ -1087,7 +1102,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     s.notify(&job.script.origin(), Notice::simple("updatefound", registration, 0));
 }
 fn dispatch(runtime: &mut Runtime, env: &mut dyn HostEnv, kind: &str) {
-    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+    let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
     runtime.host.enter(&mut wenv, |realm| {
         realm.begin_task();
         let hook = state().borrow().protos.get("__sw_dispatch").copied();
@@ -1099,7 +1114,7 @@ fn dispatch(runtime: &mut Runtime, env: &mut dyn HostEnv, kind: &str) {
 }
 fn advance(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, id: u64, runtime: &mut Runtime, now: f64) -> bool {
     if runtime.host.next_due().is_some_and(|due| due <= now) {
-        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None, detached: true };
         runtime.host.run_timers(&mut wenv, now);
         runtime.host.run_jobs(&mut wenv);
     }
@@ -1282,7 +1297,7 @@ impl ServiceWorkerNavigationHandle {
                 let mut s = self.registry.0.borrow_mut(); let id = s.id();
                 // The worker sees the navigation URL with its fragment, as the request URL keeps it.
                 let mut request = request; request.url = self.target.clone();
-                s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload });
+                s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload, fetcher: None });
                 Some(NavigationPending::Worker(rx, token))
             } else {
                 match env.fetch_background(request) {

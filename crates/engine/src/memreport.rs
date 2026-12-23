@@ -69,7 +69,7 @@ pub struct CacheDetail {
 impl Loader {
     pub fn cache_detail(&self) -> CacheDetail {
         let c = self.caches.lock().unwrap();
-        let mut d = CacheDetail { css_entries: c.css.len(), css_bytes: c.css.values().map(|s| s.len()).sum(), ..Default::default() };
+        let mut d = CacheDetail { css_entries: c.css.len(), css_bytes: c.css.values().map(|s| s.text.len()).sum(), ..Default::default() };
         d.font_entries = c.fonts.len();
         for f in c.fonts.values().flatten() {
             d.font_bytes += f.len();
@@ -77,8 +77,8 @@ impl Loader {
                 d.font_unshared_bytes += f.len();
             }
         }
-        d.integrity_entries = c.css_integrity.len();
-        d.integrity_bytes = c.css_integrity.values().map(|(b, _, _)| b.len()).sum();
+        d.integrity_entries = c.css.values().filter(|s| s.raw.is_some()).count();
+        d.integrity_bytes = c.css.values().filter_map(|s| s.raw.as_ref()).map(|b| b.len()).sum();
         d.documents = c.documents.len();
         (d.image_entries, d.image_bytes, d.image_unreferenced_entries, d.image_unreferenced_bytes) = c.image_cache_stats();
         d.image_failed_entries = c.images.len() - d.image_entries;

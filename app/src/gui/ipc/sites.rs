@@ -83,7 +83,7 @@ pub fn same_document_url(current: Option<&Url>, next: &Url) -> bool {
         return false;
     }
     if !current.is_http() {
-        return current.without_fragment() == next.without_fragment();
+        return rabbithole_engine::script::can_rewrite_url(current, next);
     }
     next.has_host && !next.opaque_path && !next.host.is_empty()
         && current.scheme == next.scheme && current.host == next.host && current.port == next.port
@@ -177,6 +177,8 @@ mod tests {
         assert!(same_document_url(Some(&internal), &u("about:home#features")));
         assert!(!same_document_url(Some(&internal), &u("about:settings")));
         assert!(!same_document_url(Some(&u("data:text/plain,x")), &u("data:text/plain,y")));
+        assert!(same_document_url(Some(&u("file:///d/a.html")), &u("file:///d/a.html?q=1#c")));
+        assert!(!same_document_url(Some(&u("file:///d/a.html")), &u("file:///d/b.html")));
     }
 
     #[test]

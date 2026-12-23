@@ -331,6 +331,12 @@ pub struct MediaEnv {
 }
 
 impl Stylesheet {
+    /// The embedder gives the `@font-face` rules of `document.fonts` an even
+    /// `source_id`, and every sheet of the document an odd one.
+    pub fn from_script(&self) -> bool {
+        self.source_id != 0 && self.source_id & 1 == 0
+    }
+
     /// Collect the style rules that apply under `env`, in source order,
     /// flattening `@media` / `@supports` groups.
     pub fn active_rules<'a>(&'a self, env: &MediaEnv, out: &mut Vec<&'a StyleRule>) {

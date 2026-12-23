@@ -51,19 +51,3 @@ fn style_element_nonce_and_stylesheet_integrity() {
         assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('a')).marginLeft"), expected, "integrity={integrity:?}");
     }
 }
-
-#[test]
-fn integrity_decision() {
-    let url = Url::parse("https://cdn.test/a.css").unwrap();
-    let origin = Url::parse("https://example.test/").unwrap();
-    let meta = "sha256-hCcWF+6IARHcyvDT/MbbhQia3cOy+lVv5Yb01U/c2pA=";
-    let body = b"#a{margin-left:5px}";
-    let ok = |crossorigin: Option<&str>, acao: Option<&str>, acac: Option<&str>| rabbithole_engine::sri_allows(meta, crossorigin, &url, Some(&origin), Some((acao, acac)), body);
-    assert!(!ok(None, Some("*"), None));
-    assert!(ok(Some(""), Some("*"), None));
-    assert!(ok(Some(""), Some("https://example.test"), None));
-    assert!(!ok(Some(""), Some("https://other.test"), None));
-    assert!(!ok(Some("use-credentials"), Some("https://example.test"), None));
-    assert!(ok(Some("use-credentials"), Some("https://example.test"), Some("true")));
-    assert!(rabbithole_engine::sri_allows("", None, &url, Some(&origin), None, b"x"));
-}

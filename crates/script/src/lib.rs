@@ -143,8 +143,9 @@ mod tests_webgl_facing;
 #[cfg(test)]
 mod tests_webgl_color_types;
 
-pub use env::{AuxWindowOpen, ScrollBehavior, FormSubmissionValue, HostEnv, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
+pub use env::{LinkedSheet, AuxWindowOpen, ScrollBehavior, FormSubmissionValue, HostEnv, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
 pub use windows::PopupGeometry;
+pub use window::can_rewrite_url;
 pub use host::{NodeRef, SessionChange, TargetKey};
 pub use rabbithole_js::exclude_from_watchdog;
 pub use rabbithole_js as js;
@@ -174,25 +175,29 @@ pub fn element_render_blocking(doc: &Document, node: NodeId, implicit: bool) -> 
 }
 
 /// A finished subresource fetch for Resource Timing, reported by the
-/// embedder (times in ms on the engine clock that `now_ms` uses).
+/// embedder (times in ms on the engine clock that `now_ms` uses). It holds
+/// only what the document may see: the embedder decides that.
 #[derive(Debug, Clone)]
 pub struct ResourceTiming {
     /// The request URL before redirects.
     pub name: String,
-    /// The final response URL.
-    pub url: String,
     pub initiator_type: &'static str,
     pub render_blocking: bool,
     pub start_ms: f64,
     pub response_ms: f64,
+    /// 0 unless the response is CORS-same-origin.
     pub status: u16,
-    pub response_type: &'static str,
-    pub redirected: bool,
-    pub cross_origin_redirect: bool,
+    /// Empty unless the response is CORS-same-origin.
     pub content_type: String,
+    /// Present when the response passed the timing allow check.
+    pub detail: Option<TimingDetail>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TimingDetail {
+    pub redirected: bool,
+    pub body_size: u64,
     pub content_encoding: String,
-    pub content_length: Option<u64>,
-    pub timing_allow_origin: Option<String>,
 }
 
 /// Web APIs implemented in JavaScript, evaluated in order at startup.
@@ -645,6 +650,8 @@ impl ScriptHost {
             realm.new_private_symbol(rabbithole_js::JsStr::new("URLSearchParams.url")),
         );
         let state = Rc::new(RefCell::new(HostState {
+            has_been_active: false,
+            activation_until: 0.0,
             indexed_db: None,
             wrappers: HashMap::default(),
             frame_retirement_epoch: 0,
@@ -1036,9 +1043,9 @@ impl ScriptHost {
 
     /// The response for a `blob:` URL created by this realm
     /// (`URL.createObjectURL`), e.g. to navigate a frame to it.
-    pub fn blob_url_response(&self, url: &str) -> Option<rabbithole_net::Response> {
+    pub fn blob_url_response(&self, url: &str, requester: &str) -> Option<rabbithole_net::Response> {
         let _s = StateGuard::enter(self.state.clone());
-        fetch::blob_url_response(url)
+        fetch::blob_entry(url, requester)
     }
 
     pub fn mark_script_ran(&mut self, node: NodeId) {
@@ -1197,14 +1204,15 @@ impl ScriptHost {
             let mut items = Vec::with_capacity(records.len());
             for r in records {
                 let o = realm.new_object();
+                let detail = r.detail.as_ref();
                 for (key, value) in [
-                    ("name", Value::str(&r.name)), ("url", Value::str(&r.url)), ("initiatorType", Value::str(r.initiator_type)),
+                    ("name", Value::str(&r.name)), ("initiatorType", Value::str(r.initiator_type)),
                     ("renderBlocking", Value::Bool(r.render_blocking)),
                     ("startTime", Value::Number(r.start_ms - origin)), ("responseStart", Value::Number(r.response_ms - origin)),
-                    ("status", Value::Number(r.status as f64)), ("responseType", Value::str(r.response_type)), ("redirected", Value::Bool(r.redirected)), ("crossOriginRedirect", Value::Bool(r.cross_origin_redirect)),
-                    ("contentType", Value::str(&r.content_type)), ("contentEncoding", Value::str(&r.content_encoding)),
-                    ("contentLength", r.content_length.map_or(Value::Null, |n| Value::Number(n as f64))),
-                    ("timingAllowOrigin", r.timing_allow_origin.as_deref().map_or(Value::Null, Value::str)),
+                    ("status", Value::Number(r.status as f64)), ("contentType", Value::str(&r.content_type)),
+                    ("detailed", Value::Bool(detail.is_some())), ("redirected", Value::Bool(detail.is_some_and(|d| d.redirected))),
+                    ("contentEncoding", Value::str(detail.map_or("", |d| &d.content_encoding))),
+                    ("size", Value::Number(detail.map_or(0, |d| d.body_size) as f64)),
                 ] {
                     realm.define_property(o, key, value, rabbithole_js::ALL);
                 }
@@ -1871,7 +1879,7 @@ impl ScriptHost {
     pub fn csp_blocks_script(&mut self, env: &mut dyn HostEnv, node: NodeId, url: Option<&Url>, source: &str) -> bool {
         let n = NodeRef { doc: 0, node };
         self.enter(env, |realm| match url {
-            Some(url) => crate::csp::blocks_script_element(realm, n, url, true, false),
+            Some(url) => crate::csp::blocks_script_element(realm, n, url, true, None),
             None => crate::csp::blocks_inline_script(realm, n, source, true),
         })
     }
@@ -1889,7 +1897,7 @@ impl ScriptHost {
     /// e.g. `img-src`) at the element; returns whether a policy blocks it.
     pub fn csp_report_url(&mut self, env: &mut dyn HostEnv, effective: &str, node: NodeId, url: &Url) -> bool {
         let n = NodeRef { doc: 0, node };
-        self.enter(env, |realm| crate::csp::blocks(realm, effective, url, false, Some(n)))
+        self.enter(env, |realm| crate::csp::blocks(realm, effective, url, None, Some(n)))
     }
 
     /// Report the Content Security Policy violations of a stylesheet:
@@ -1954,7 +1962,7 @@ impl ScriptHost {
         }
         self.location_override()
             .and_then(|href| rabbithole_net::Url::parse_absolute(&href))
-            .filter(|url| url.origin() == document_url.origin())
+            .filter(|url| can_rewrite_url(&document_url, url))
             .unwrap_or(document_url)
     }
 

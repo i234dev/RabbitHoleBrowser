@@ -154,12 +154,26 @@ impl App {
             } else if !super::android::can_pin_shortcut() {
                 self.set_status("This launcher cannot pin shortcuts");
             } else {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.shortcut_asked = true;
+                }
                 self.send_active(super::content::ToContent::ShortcutLinks);
                 self.set_status("Preparing the shortcut…");
             }
         }
         #[cfg(not(target_os = "android"))]
         self.set_status("Add to home screen is only available on Android");
+    }
+
+    /// A tab's answer to the shortcut the user asked for, about the page the
+    /// browser knows it shows. None when nothing was asked.
+    pub(crate) fn asked_shortcut(&mut self, idx: usize, mut links: super::shortcut::PageLinks) -> Option<super::shortcut::PageLinks> {
+        let tab = self.tabs.get_mut(idx)?;
+        if !std::mem::take(&mut tab.shortcut_asked) {
+            return None;
+        }
+        links.page = tab.current_url.clone().filter(rabbithole_engine::net::Url::is_http)?;
+        Some(links)
     }
 
     /// The page's links arrived: fetch the manifest and icon off the UI

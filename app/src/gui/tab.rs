@@ -1,6 +1,7 @@
 //! Per-tab state on the UI thread. The page itself lives on the tab's
 //! content thread; the UI keeps what it needs to draw and route input.
 
+use crate::profile::EntrySource;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -63,6 +64,11 @@ pub struct Tab {
     /// commits carry the URL they stand for and say nothing about the process
     /// (site process model).
     pub generated_docs: u8,
+    /// The user asked for a home screen shortcut and the page's links are due.
+    pub shortcut_asked: bool,
+    /// The coming commit is the browser's page about the current entry, which
+    /// stays as it was asked for.
+    pub keep_source: bool,
     /// The renderer was already replaced for the navigation in progress after
     /// it committed on another site (redirect): the loop guard.
     pub redirect_swapped: bool,
@@ -90,6 +96,8 @@ pub struct Tab {
     /// URL being shown (for the address bar).
     pub current_url: Option<Url>,
     pub history: Vec<Url>,
+    /// Who asked for each entry of `history`.
+    pub sources: Vec<EntrySource>,
     pub index: usize,
     /// The document each history entry belongs to (`document` values;
     /// 0 or missing: unknown, e.g. restored entries). Entries of the
@@ -145,6 +153,8 @@ impl Tab {
             discarded: false,
             restore_scroll: None,
             generated_docs: 0,
+            shortcut_asked: false,
+            keep_source: false,
             redirect_swapped: false,
             nav_not_replayable: false,
             handoffs: 0,
@@ -161,6 +171,7 @@ impl Tab {
             history: Vec::new(),
             index: 0,
             history_docs: Vec::new(),
+            sources: Vec::new(),
             document: 0,
             scroll: (0.0, 0.0),
             zoom: 1.0,
@@ -242,9 +253,13 @@ impl Tab {
             self.set_entry_document(self.index);
             return;
         }
+        // A new entry of the same document keeps its source; a commit sets it.
+        let source = self.source_at(self.index);
         if !self.history.is_empty() {
             self.history.truncate(self.index + 1);
         }
+        self.sources.resize(self.history.len(), EntrySource::default());
+        self.sources.push(source);
         self.history.push(url);
         self.index = self.history.len() - 1;
         self.set_entry_document(self.index);
@@ -259,6 +274,18 @@ impl Tab {
         let i = self.index.min(self.history.len() - 1);
         self.history[i] = url;
         self.set_entry_document(i);
+    }
+
+    pub fn source_at(&self, i: usize) -> EntrySource {
+        self.sources.get(i).cloned().unwrap_or_default()
+    }
+
+    /// The current entry was asked for by `source`.
+    pub fn set_source(&mut self, source: EntrySource) {
+        self.sources.resize(self.history.len(), EntrySource::default());
+        if let Some(entry) = self.sources.get_mut(self.index) {
+            *entry = source;
+        }
     }
 
     fn set_entry_document(&mut self, i: usize) {

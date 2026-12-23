@@ -446,18 +446,11 @@
       return Promise.reject(new TypeError("Failed to execute 'requestFullscreen' on 'Element': The provided value is not a valid FullscreenNavigationUI."));
     const lock = options == null || options.keyboardLock === undefined ? 'none' : String(options.keyboardLock);
     let error = !fsReady(el);
-    // A request consumes the user activation it needs (activation reaches
-    // a frame's same-origin ancestors and descendants).
-    const active = [];
-    try {
-      for (let w = g; w; w = w.parent === w ? null : w.parent) {
-        const ua = w.navigator && w.navigator.userActivation;
-        if (ua && ua.isActive) active.push(w);
-        if (w.parent === w) break;
-      }
-    } catch (_) {}
-    if (!active.length) error = true;
-    if (N.consumeUserActivation) N.consumeUserActivation();
+    // A request consumes the user activation it needs.
+    // (A document without activation has none to spend: a refused request
+    // leaves that of other documents alone.)
+    if (!N.hasTransientActivation()) error = true;
+    else N.consumeUserActivation();
     return new Promise((resolve, reject) => {
       queueMicrotask(() => {
         if (error || !fsActive(doc) || !fsReady(el)) {
@@ -687,22 +680,21 @@
   method(g.Navigator, 'getGamepads', function () { return []; });
   method(g.Navigator, 'requestMediaKeySystemAccess', function () { return Promise.reject(domError('Unsupported keySystem or supportedConfigurations.', 'NotSupportedError')); });
 
-  // Capture the monotonic clock before page scripts can replace it. Expiry is
-  // state, not a queued task: it must not keep an otherwise idle page pending,
-  // and a later gesture must extend activation beyond an earlier one's expiry.
-  const activationNow = g.performance.now.bind(g.performance);
-  class UserActivation { constructor() { ILLEGAL(); } get hasBeenActive() { return this[S].been; } get isActive() { return this[S].expiresAt > activationNow(); } }
+  // The host records activation and answers for it, here and to the APIs it
+  // gates. Expiry is state, not a queued task: it must not keep an otherwise
+  // idle page pending, and a later gesture extends it.
+  class UserActivation { constructor() { ILLEGAL(); } get hasBeenActive() { return this[S].branded && N.hasStickyActivation(); } get isActive() { return this[S].branded && N.hasTransientActivation(); } }
   tag(UserActivation, 'UserActivation');
   define('UserActivation', UserActivation);
-  const ua = make(UserActivation, { been: false, expiresAt: 0 });
+  const ua = make(UserActivation, { branded: true });
   setNav('userActivation', ua);
-  // For APIs gated on transient activation (showPicker(), ...).
-  N.hasTransientActivation = () => ua[S].expiresAt > activationNow();
-  N.consumeUserActivation = () => { ua[S].expiresAt = 0; N.setUserActivation(0); };
+  N.consumeUserActivation = () => N.setUserActivation(0);
   // Activation-triggering input events: keydown (not Escape), mousedown,
   // pointerdown of a mouse, pointerup of a pen or touch, touchend.
-  const triggersActivation = (e) => e.isTrusted && (e.type === 'keydown' ? e.key !== 'Escape' : e.type === 'pointerdown' ? e.pointerType === 'mouse' : e.type === 'pointerup' ? e.pointerType !== 'mouse' : true);
-  for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (triggersActivation(e)) { ua[S].been = true; ua[S].expiresAt = activationNow() + 5000; N.setUserActivation(5000); } }, true);
+  // (The page can redefine Event.prototype.isTrusted: keep the real getter.)
+  const isTrusted = g.Function.prototype.call.bind(Object.getOwnPropertyDescriptor(g.Event.prototype, 'isTrusted').get);
+  const triggersActivation = (e) => isTrusted(e) && (e.type === 'keydown' ? e.key !== 'Escape' : e.type === 'pointerdown' ? e.pointerType === 'mouse' : e.type === 'pointerup' ? e.pointerType !== 'mouse' : true);
+  for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (triggersActivation(e)) N.setUserActivation(5000); }, true);
 
   // ------------------------------------------------------------------ Origin
   class Origin {

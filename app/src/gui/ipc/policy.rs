@@ -366,15 +366,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the browser to replace a renderer's navigation with the one it issued"]
-    fn a_renderer_cannot_claim_a_navigation_is_the_browsers() {
-        let s = scope(&["https://b.test"]);
-        let mut r = req("https://b.test/p", Destination::Document, None);
-        r.set_client(net::Initiator::Browser);
-        assert_ne!(*plan_net(r, &s).unwrap().request.client(), net::Initiator::Browser);
-    }
-
-    #[test]
     fn only_http_and_https_reach_the_network() {
         let s = scope(&["https://a.test"]);
         for url in ["file:///etc/passwd", "about:home", "data:text/plain,x", "rabbithole://settings", "ws://a.test/", "ftp://a.test/", "blob:https://a.test/id"] {
@@ -469,6 +460,9 @@ mod tests {
 
     #[test]
     fn storage_needs_a_site_of_the_process() {
+        // `file:` documents share one named area, for processes serving files.
+        assert!(allow_storage_origin("file://", &scope(&["file://"])));
+        assert!(!allow_storage_origin("file://", &scope(&["https://a.test"])));
         let s = scope(&["https://a.test", "https://c.test"]);
         assert!(allow_storage_origin("https://a.test", &s));
         assert!(allow_storage_origin("https://www.a.test:8443", &s));

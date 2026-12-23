@@ -49,6 +49,17 @@ pub const SANDBOX_NO_DOWNLOADS: u32 = 8;
 /// Popups opened by the document keep its sandbox (no allow-popups-to-escape-sandbox).
 pub const SANDBOX_KEEP_IN_POPUPS: u32 = 16;
 
+/// What script may see of a linked stylesheet.
+#[derive(Debug, Clone)]
+pub enum LinkedSheet {
+    /// The text its CSSOM rules come from.
+    Text(std::sync::Arc<str>),
+    /// Loaded, but the document may not read its rules.
+    NotReadable,
+    /// Not fetched (yet), or refused.
+    NotLoaded,
+}
+
 pub trait HostEnv {
     fn indexed_db_registry(&self) -> Option<crate::IndexedDbRegistry> { None }
     /// Reserved client supplied when committing a service-worker navigation.
@@ -71,9 +82,26 @@ pub trait HostEnv {
     fn document_is_interactive(&self) -> bool { false }
     /// Effective origin, including inheritance by an initial about:blank.
     fn security_origin(&self) -> String { self.document_url().origin() }
+    /// The sheet of the stylesheet `<link>` element `node`, of this document
+    /// or of the scriptable frame `frame`, as script may see it.
+    fn linked_sheet(&mut self, _frame: Option<u64>, _node: NodeId) -> LinkedSheet { LinkedSheet::NotLoaded }
     /// The document has an opaque origin because a sandbox without
     /// `allow-same-origin` applies: no storage, cookies or `document.domain`.
     fn opaque_origin(&self) -> bool { false }
+    /// The document has no `localStorage` or `sessionStorage` area.
+    fn storage_denied(&self) -> bool { self.opaque_origin() }
+    /// The origin as the embedder tells origins apart: unlike
+    /// [`HostEnv::security_origin`], two opaque origins may differ.
+    fn origin_identity(&self) -> String { self.security_origin() }
+    /// The fetcher for a service worker's own requests: what it fetches is
+    /// made for the worker, not for this document, and listed in no
+    /// document's resource timing. None: an environment with no network of
+    /// its own to offer.
+    fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> { None }
+    /// The fetcher for a request this document makes now and whoever is
+    /// running later may send (a service worker letting it through): `req`
+    /// is stamped as this document's, and its timing goes to this document.
+    fn request_fetcher(&mut self, _req: &mut Request) -> Option<rabbithole_net::Fetcher> { None }
     /// Frame `id` exists with a document this realm may not access.
     fn frame_cross_origin(&mut self, _id: u64) -> bool { false }
     /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).
@@ -290,6 +318,10 @@ pub trait HostEnv {
     fn fetch_background_stream(&mut self, _req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         None
     }
+    /// Who this environment's requests are made for.
+    fn client(&mut self) -> rabbithole_net::Initiator {
+        rabbithole_net::Initiator::of(&self.document_url())
+    }
     /// Open a WebSocket (`new WebSocket(url, protocols)`); the bindings
     /// poll it from the event loop. `None` (default) = unsupported.
     fn open_websocket(&mut self, _url: Url, _protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
@@ -298,6 +330,14 @@ pub trait HostEnv {
     /// Open an EventSource (`new EventSource(url, {withCredentials})`);
     /// polled like WebSockets. `None` (default) = unsupported.
     fn open_event_source(&mut self, _url: Url, _with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
+        None
+    }
+    /// [`HostEnv::open_websocket`] for a client other than the document.
+    fn open_websocket_for(&mut self, _url: Url, _protocols: Vec<String>, _client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        None
+    }
+    /// [`HostEnv::open_event_source`] for a client other than the document.
+    fn open_event_source_for(&mut self, _url: Url, _with_credentials: bool, _client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
         None
     }
     /// The page's fetcher for media resources (range requests with the
@@ -442,7 +482,7 @@ pub trait HostEnv {
     /// contents on error, since the source may have written a partial result.
     fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()>;
     /// `window.open` / `target=_blank`.
-    fn open_window(&mut self, url: Url);
+    fn open_window(&mut self, url: Url, noreferrer: bool);
     /// Interaction state visible to DOM selector queries in an active document.
     fn selector_state(&mut self, _frame: Option<u64>) -> rabbithole_css::MatchState {
         rabbithole_css::MatchState::default()

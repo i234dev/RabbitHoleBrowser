@@ -70,9 +70,11 @@ use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromCon
 use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
+mod document;
 mod admission;
 mod frame_gate;
 mod local_file;
+mod response;
 use admission::{Choice, Slot};
 
 // On Windows the session driver cannot tee the renderers' stderr. Count
@@ -320,6 +322,8 @@ struct TabEntry {
     crashed: AtomicBool,
     /// What the browser last asked the tab to load (see `nav`).
     nav: Mutex<nav::NavState>,
+    /// What the tab was asked to show and shows (see `document`).
+    document: Mutex<document::DocumentState>,
     /// The tab's top-level URL as the UI last asked to load it. The browser's
     /// own knowledge (never the renderer's claim): the tracker exception
     /// follows this page's site, as in thread mode.
@@ -846,6 +850,7 @@ impl Host {
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
             nav: Mutex::default(),
+            document: Mutex::default(),
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
@@ -1164,7 +1169,7 @@ fn context_navigation_checks_the_target_and_inherited_origin_before_ipc() {
         id: 1, ticket: 1, request: Request::get(url(target)), replace: false, blank, javascript_origin: None,
     };
     let inherited = |origin: &str| Some(BlankOrigin {
-        origin: origin.into(), key: origin.into(), base_url: url(&format!("{origin}/path")),
+        origin: origin.into(), key: origin.into(), file_origin: false, base_url: url(&format!("{origin}/path")),
     });
     let route = |target, blank| context_handoff_site(&a, &navigation(target, blank));
     assert_eq!(route("https://b.test/path", None).as_deref(), Some("https://b.test"));
@@ -1221,6 +1226,7 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
             }
         }
         nav::note_sent(&entry, &msg);
+        lock(&entry.document).sent(&msg);
         match &msg {
             ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } => entry.begin_navigation(&request.url),
             ToContent::LoadHtml { url, .. } => entry.begin_navigation(url),
@@ -1436,7 +1442,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
         return false;
     }
     match decoded {
-        ToBrowser::FromTab { tab, epoch, msg } => {
+        ToBrowser::FromTab { tab, epoch, mut msg } => {
             if !fds.is_empty() {
                 return false;
             }
@@ -1444,6 +1450,34 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             if !frame_gate::renderer_event_allowed(&msg) {
                 process.refuse("navigation", "renderer cannot report a browser handoff");
                 return false;
+            }
+            // The browser's record, not the renderer's word, says who asks for
+            // a load and where the document is.
+            let scope = process.scope();
+            match &mut msg {
+                FromContent::Navigate { request, .. } | FromContent::OpenTab(request) => {
+                    let mut rebuilt = lock(&entry.document).rebuild(request, &scope);
+                    rebuilt.dest = rabbithole_engine::net::Destination::Document;
+                    *request = rebuilt;
+                }
+                FromContent::Committed { url, source, .. } => {
+                    let mut document = lock(&entry.document);
+                    if entry.embedded.is_some() {
+                        document.committed_embedded(url);
+                    } else if let Some(known) = document.commit(url, &scope) {
+                        *source = known;
+                    } else {
+                        process.refuse("commit", "an address the tab was not given");
+                        return true;
+                    }
+                }
+                FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
+                    if !lock(&entry.document).moved(url, &scope) {
+                        process.refuse("same-document address", "another origin");
+                        return true;
+                    }
+                }
+                _ => {}
             }
             if let (Some(embedded), FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {
                 if !embedded.take_commit(url) {
@@ -1733,7 +1767,9 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
         }
         ToBrowser::Download { tab, epoch, request } => {
             if let Some(entry) = process.entry(tab, epoch) {
-                start_download(process, &entry, tab, epoch, request);
+                let mut checked = lock(&entry.document).rebuild(&request, &process.scope());
+                checked.dest = request.dest;
+                start_download(process, &entry, tab, epoch, checked);
             }
         }
         ToBrowser::Sandbox { layers } => {
@@ -2192,6 +2228,18 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         Ok(request) => request,
         Err(e) => return fail(e),
     };
+    // A top-level document: the browser's own request for it, if it made one.
+    let req = match tab.as_deref().filter(|t| nav.is_some() && t.entry.embedded.is_none()) {
+        Some(t) => lock(&t.entry.document).fetch_for(&req, &process.scope()),
+        // Only the browser's record speaks for the user.
+        None => {
+            let mut req = req;
+            if nav.is_none() && process.restrict && req.dest.is_navigation() && *req.client() == Initiator::Browser {
+                req.set_client(Initiator::default());
+            }
+            req
+        }
+    };
     let mut plan = match policy::plan_net(req, &process.scope()) {
         Ok(plan) => plan,
         Err(policy::Refusal(why)) => {
@@ -2212,6 +2260,13 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         Ok(boundary) => boundary,
         Err(e) => return fail(e),
     };
+    if let Err(why) = response::limit_request(&mut plan.request) {
+        process.refuse("network", why);
+        return fail(FetchError::Other(format!("refused by the browser: {why}")));
+    }
+    if let Some(t) = tab.as_deref().filter(|t| nav.is_some() && t.entry.embedded.is_none()) {
+        lock(&t.entry.document).accepted(&plan.request);
+    }
     let fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
     let check = has_check.then(|| {
         let (process, stream) = (process.clone(), stream.clone());
@@ -2261,6 +2316,12 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         return;
     }
+    if !response::cors_allows(&plan.request, &response) {
+        if let Some(abort) = lock(&stream.abort).take() {
+            abort();
+        }
+        return fail(FetchError::Cors("a cross-origin font needs the server's permission".into()));
+    }
     let scope = OrbScope { tab: tab.as_ref().map(|t| (t.tab, t.epoch)), credentials: plan.credentials };
     let check = orb_gate(process, stream, scope, &plan.request, &mut response);
     // Admission and parsing may have outlived their initiating document.
@@ -2290,6 +2351,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             return fail(e);
         }
     }
+    response::trim_headers(&plan.request, &mut response);
     use rabbithole_engine::net::ResponseType;
     if response.kind == ResponseType::Opaque {
         // Check the entire chain above, then keep the final location private.
@@ -2616,12 +2678,12 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
         window_call => {
             let Some(entry) = process.entry(tab, epoch) else { return RpcReply::None };
             let (Some(binding), Some(host)) = (&entry.binding, &entry.host) else { return RpcReply::None };
-            run_window_call(process, &scope, binding, host.as_ref(), window_call)
+            run_window_call(process, &scope, &entry, binding, host.as_ref(), window_call)
         }
     }
 }
 
-fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, host: &dyn WindowHost, call: RpcCall) -> RpcReply {
+fn run_window_call(process: &Process, scope: &Scope, entry: &TabEntry, binding: &WindowBinding, host: &dyn WindowHost, call: RpcCall) -> RpcReply {
     match call {
         RpcCall::WindowOpen(request) => RpcReply::Id(host.open(request)),
         RpcCall::WindowInfo { id } => RpcReply::Info(host.info(id)),
@@ -2638,10 +2700,12 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
             // A top-level document of another site (a navigation the browser
             // has not moved to its own process yet) does not become the
             // window's origin.
-            if policy::allow_document_origin(&origin, scope) {
-                host.document_changed(id, url, origin);
-            } else {
+            if !policy::allow_document_origin(&origin, scope) {
                 process.refuse("document origin", "an origin of another site");
+            } else if !lock(&entry.document).claims_hold(&url, &origin, scope) {
+                process.refuse("document origin", "an address the tab was not given");
+            } else {
+                host.document_changed(id, url, origin);
             }
             RpcReply::None
         }
@@ -2653,8 +2717,13 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
             RpcReply::None
         }
         RpcCall::Acknowledge { id, ticket } => RpcReply::Bool(id == binding.id && binding.acknowledge(ticket)),
-        RpcCall::PrepareBlank { id, seed } => RpcReply::Bool(id == binding.id && binding.prepare_blank(seed)),
-        RpcCall::AllowJavascript { id, key } => RpcReply::Bool(id == binding.id && binding.allow_javascript(&key)),
+        RpcCall::PrepareBlank { id, ticket } => {
+            // The blank a process installs must be of a site it hosts.
+            let origin = binding.registry().and_then(|registry| registry.prepared_origin(id, ticket));
+            let hosted = origin.is_some_and(|origin| policy::allow_document_origin(&origin, scope));
+            RpcReply::Bool(id == binding.id && hosted && binding.prepare_blank(ticket))
+        }
+        RpcCall::AllowJavascript { id, ticket } => RpcReply::Bool(id == binding.id && binding.allow_javascript(ticket)),
         // Answered in `run_call`.
         _ => RpcReply::None,
     }
@@ -2664,6 +2733,8 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
 // exercises its Binder bootstrap through the device lab instead.
 #[cfg(all(test, unix, not(target_os = "android")))]
 pub(crate) mod tests {
+    mod response;
+
     use super::*;
     use crate::gui::content::{ContentHandle, ViewSize};
     use rabbithole_engine::gfx::Color;
@@ -4489,6 +4560,7 @@ pub(crate) mod tests {
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
             nav: Mutex::default(),
+            document: Mutex::default(),
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
@@ -5945,6 +6017,7 @@ pub(crate) mod tests {
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
             nav: Mutex::default(),
+            document: Mutex::default(),
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
@@ -5954,6 +6027,154 @@ pub(crate) mod tests {
         entry.begin_navigation(&u(top));
         assert!(process.add_tab(tab, epoch, entry.clone()));
         (entry, rx)
+    }
+
+    /// A renderer's own report of `msg` for tab 1.
+    fn from_tab(raw: &Raw, msg: FromContent) {
+        raw.send(&ToBrowser::FromTab { tab: 1, epoch: 1, msg });
+    }
+
+    fn committed(url: &str, client: Initiator) -> FromContent {
+        let source = crate::profile::EntrySource { client, referrer: None };
+        FromContent::Committed { url: u(url), title: String::new(), push_history: true, source }
+    }
+
+    #[test]
+    fn what_a_renderer_asks_of_its_document_is_rebuilt() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (_entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        let next = || until(&rx, 10, |m| matches!(m, FromContent::Navigate { .. } | FromContent::OpenTab(_))).expect("a request");
+        from_tab(&raw, committed("http://127.0.0.1:1/page", Initiator::default()));
+        let mut forged = Request::new("PUT", u("http://localhost:1/target")).with_header("x-forged", "1");
+        forged.set_client(Initiator::Browser);
+        forged.referer = Some(u("http://localhost:1/private"));
+        forged.user_activation = true;
+        from_tab(&raw, FromContent::Navigate { request: forged, push_history: true });
+        let FromContent::Navigate { request, .. } = next() else { panic!("not a navigation") };
+        assert_eq!((request.method.as_str(), request.headers.len(), request.user_activation), ("GET", 0, false));
+        assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
+        assert_eq!(request.referer, Some(u("http://127.0.0.1:1/page")));
+        // A new tab: no body unless a form sent it.
+        let json = rabbithole_engine::net::Body { content_type: "application/json".into(), data: b"{}".to_vec() };
+        let mut forged = Request::post(u("http://127.0.0.1:1/api"), json);
+        forged.set_client(Initiator::of(&u("http://localhost:1/")));
+        from_tab(&raw, FromContent::OpenTab(forged));
+        let FromContent::OpenTab(request) = next() else { panic!("not a tab") };
+        assert_eq!((request.method.as_str(), request.body.is_none()), ("GET", true));
+        assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
+    }
+
+    #[test]
+    fn a_renderer_cannot_name_an_address_or_a_source_it_was_not_given() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (_entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        for url in ["https://bank.test/", "about:home", "file:///etc/passwd", "rabbithole://settings"] {
+            from_tab(&raw, committed(url, Initiator::Browser));
+        }
+        from_tab(&raw, committed("http://127.0.0.1:1/page", Initiator::Browser));
+        let seen = until(&rx, 10, |m| matches!(m, FromContent::Committed { .. }));
+        let Some(FromContent::Committed { url, source, .. }) = seen else { panic!("no commit") };
+        assert_eq!(url, u("http://127.0.0.1:1/page"), "the first address that was its own");
+        assert_eq!(source.client, Initiator::default(), "nobody asked the browser for it");
+        from_tab(&raw, FromContent::UrlChanged { url: u("http://localhost:1/x"), push_history: true });
+        from_tab(&raw, FromContent::HistoryTraversed { delta: -1, url: u("https://bank.test/") });
+        from_tab(&raw, FromContent::UrlChanged { url: u("http://127.0.0.1:1/y"), push_history: true });
+        let seen = until(&rx, 10, |m| matches!(m, FromContent::UrlChanged { .. } | FromContent::HistoryTraversed { .. }));
+        let Some(FromContent::UrlChanged { url, .. }) = seen else { panic!("no same-document move") };
+        assert_eq!(url, u("http://127.0.0.1:1/y"));
+    }
+
+    #[test]
+    fn a_download_asked_by_a_renderer_is_not_the_users() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let port = serve_conn(move |head, mut stream| {
+            lock(&log).push(head);
+            respond(&mut stream, "application/octet-stream", "", b"file");
+        });
+        let own = format!("http://127.0.0.1:{port}/");
+        let (mut cfg, jar) = cfg_with_jar();
+        let dir = std::env::temp_dir().join(format!("rh-ipc-download-{}", std::process::id()));
+        cfg.settings.download_dir = dir.clone();
+        jar.lock().unwrap().store_from_headers(&u(&own), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into()]);
+        // A process with no web site of its own.
+        let (process, end) = rig(&[], true, &cfg);
+        let (_entry, _rx) = rig_tab(&process, 1, 1, &cfg, &own);
+        let raw = Raw::new(end);
+        let request = Request::get(u(&own)).from_client(Initiator::Browser);
+        raw.send(&ToBrowser::Download { tab: 1, epoch: 1, request });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&seen).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let head = lock(&seen).first().cloned().expect("requested").to_ascii_lowercase();
+        assert!(!head.contains("s=1") && !head.contains("sec-fetch-site: none"), "{head}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refused_request_does_not_vouch_for_its_address() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (_entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        let request = Request::get(u("about:history")).with_dest(Destination::Document);
+        raw.send(&ToBrowser::NetStartNav { id: 1, tab: 1, epoch: 1, req: request, cancellable: false, has_redirect_check: false });
+        assert!(raw.next(Duration::from_secs(10)).is_some(), "refused");
+        from_tab(&raw, committed("about:history", Initiator::Browser));
+        from_tab(&raw, committed("http://127.0.0.1:1/page", Initiator::Browser));
+        let seen = until(&rx, 10, |m| matches!(m, FromContent::Committed { .. }));
+        let Some(FromContent::Committed { url, .. }) = seen else { panic!("no commit") };
+        assert_eq!(url, u("http://127.0.0.1:1/page"), "the refused address was not shown");
+    }
+
+    #[test]
+    fn a_plain_request_claiming_the_browser_gets_no_strict_cookies() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let port = serve_conn(move |head, mut stream| {
+            lock(&log).push(head);
+            respond(&mut stream, "text/html", "", b"<p>page</p>");
+        });
+        let own = format!("http://127.0.0.1:{port}/");
+        let (cfg, jar) = cfg_with_jar();
+        jar.lock().unwrap().store_from_headers(&u(&own), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into()]);
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let request = Request::get(u(&own)).with_dest(Destination::Document).from_client(Initiator::Browser);
+        let _ = raw.fetch(1, request);
+        let head = lock(&seen).first().cloned().expect("requested").to_ascii_lowercase();
+        assert!(!head.contains("s=1") && !head.contains("sec-fetch-site: none"), "{head}");
+    }
+
+    #[test]
+    fn a_navigation_the_browser_did_not_issue_never_looks_typed() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let port = serve_conn(move |head, mut stream| {
+            lock(&log).push(head);
+            respond(&mut stream, "text/html", "", b"<p>page</p>");
+        });
+        let own = format!("http://127.0.0.1:{port}/");
+        let (cfg, jar) = cfg_with_jar();
+        jar.lock().unwrap().store_from_headers(&u(&own), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into()]);
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (_entry, _rx) = rig_tab(&process, 1, 1, &cfg, &own);
+        let raw = Raw::new(end);
+        let mut forged = Request::get(u(&own)).with_dest(Destination::Document);
+        forged.set_client(Initiator::Browser);
+        raw.send(&ToBrowser::NetStartNav { id: 1, tab: 1, epoch: 1, req: forged, cancellable: false, has_redirect_check: false });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&seen).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let head = lock(&seen).first().cloned().expect("requested").to_ascii_lowercase();
+        assert!(head.contains("l=1") && !head.contains("s=1"), "{head}");
+        assert!(head.contains("sec-fetch-site: cross-site"), "{head}");
     }
 
     #[test]

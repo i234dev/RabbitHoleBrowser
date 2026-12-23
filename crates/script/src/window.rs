@@ -38,7 +38,30 @@ pub(crate) fn referrer_source(document_url: Url) -> Url {
         }
     }
     let moved = crate::host::try_state().and_then(|s| s.try_borrow().ok().and_then(|s| s.location_override.clone()));
-    moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| u.origin() == document_url.origin()).unwrap_or(document_url)
+    moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| can_rewrite_url(&document_url, u)).unwrap_or(document_url)
+}
+
+/// HTML "can have its URL rewritten": whether a document at `document`
+/// may take `target` as its URL without a navigation (`pushState`,
+/// `replaceState`, history traversal).
+pub fn can_rewrite_url(document: &Url, target: &Url) -> bool {
+    if document.scheme != target.scheme || document.username != target.username || document.password != target.password
+        || document.has_host != target.has_host || document.host != target.host || document.port != target.port
+    {
+        return false;
+    }
+    match document.scheme.as_str() {
+        "http" | "https" => true,
+        "file" => document.path == target.path,
+        _ => document.path == target.path && document.query == target.query,
+    }
+}
+
+/// Throw the SecurityError of a history URL change the document may not make.
+fn refuse_url_change(realm: &mut Realm, method: &str, url: &str) -> rabbithole_js::Value {
+    let document = with_env(|env| env.document_url());
+    crate::misc::dom_exception(realm, "SecurityError", &format!(
+        "Failed to execute '{method}' on 'History': A history state object with URL '{url}' cannot be created in a document with URL '{document}'."))
 }
 
 /// A request of a document whose URL does not say who it is (about:blank,
@@ -301,7 +324,7 @@ fn loc_reload(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
     let u = current_url();
     // Reloading an about:blank document (an iframe's initial one, whose
     // own navigation may still be pending, e.g. lazy loading) leaves it.
-    if u.scheme == "about" && u.path == "blank" {
+    if u.is_blank_document() {
         return Ok(Value::Undefined);
     }
     with_env(|env| env.reload_document(u));
@@ -374,10 +397,17 @@ fn hist_update(realm: &mut Realm, args: &[Value], push: bool) -> JsResult<Value>
     let st_val = arg(args, 0);
     let url = arg_str_opt(realm, args, 2)?;
     let current = current_url();
+    let method = if push { "pushState" } else { "replaceState" };
     let target = match url {
-        Some(u) => current.join(&u).unwrap_or(current),
+        Some(u) => match current.join(&u) {
+            Some(target) => target,
+            None => return Err(refuse_url_change(realm, method, &u)),
+        },
         None => current,
     };
+    if !can_rewrite_url(&with_env(|env| env.document_url()), &target) {
+        return Err(refuse_url_change(realm, method, &target.to_string()));
+    }
     let href = target.to_string();
     record_url_change(realm, &href, !push, st_val);
     state().borrow_mut().location_override = Some(href.clone());
@@ -396,6 +426,10 @@ pub(crate) fn history_traverse_native(realm: &mut Realm, _this: Value, args: &[V
     let value = arg(args, 1);
     let url = arg_str(realm, args, 2)?;
     let Some(target) = current_url().join(&url) else { return Ok(Value::Undefined) };
+    // The URL comes from script objects: check it like a new one.
+    if !can_rewrite_url(&with_env(|env| env.document_url()), &target) {
+        return Err(refuse_url_change(realm, "go", &target.to_string()));
+    }
     root_value(realm, &value);
     let href = target.to_string();
     let st = state();
@@ -506,7 +540,7 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
         return Err(realm.throw_type_error(&format!("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S), not '{url}'")));
     }
     // connect-src governs beacons; a blocked one is reported and refused.
-    if crate::csp::blocks(realm, "connect-src", &u, false, None) {
+    if crate::csp::blocks(realm, "connect-src", &u, None, None) {
         return Ok(Value::Bool(false));
     }
     // Mixed Content: a secure document cannot beacon to an insecure URL.
@@ -1208,7 +1242,7 @@ fn win_is_secure(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Valu
     let url = current_url();
     // about:blank and about:srcdoc documents are as secure as the origin
     // they inherit from their creator.
-    if url.scheme == "about" && matches!(url.pathname().as_str(), "blank" | "srcdoc") {
+    if url.is_inherited_document() {
         let origin = with_env(|env| env.security_origin());
         return Ok(Value::Bool(Url::parse_absolute(&origin).is_some_and(|o| crate::service_worker::trustworthy(&o))));
     }
@@ -1240,7 +1274,16 @@ struct StorageRef {
     local: bool,
 }
 
+/// A document with an opaque origin has no storage area.
+fn require_storage_access(realm: &mut Realm) -> JsResult<()> {
+    if with_env(|env| env.storage_denied()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "Access is denied for this document."));
+    }
+    Ok(())
+}
+
 fn storage_target(realm: &mut Realm, args: &[Value]) -> JsResult<bool> {
+    require_storage_access(realm)?;
     match (arg(args, 0)).v() {
         V::Object(o) => match realm.host_data::<StorageRef>(o) {
             Some(r) => Ok(r.local),
@@ -1251,6 +1294,7 @@ fn storage_target(realm: &mut Realm, args: &[Value]) -> JsResult<bool> {
 }
 
 fn storage_this(realm: &mut Realm, this: &Value) -> JsResult<bool> {
+    require_storage_access(realm)?;
     match host_obj(realm, this) {
         Some(o) => match realm.host_data::<StorageRef>(o) {
             Some(r) => Ok(r.local),
@@ -1706,7 +1750,7 @@ fn replaceable_value(realm: &mut Realm, name: &str, value: Value) {
 /// A read-only attribute of the global object holding a fixed value: an
 /// accessor, as Web IDL defines attributes (scripts read its getter).
 /// `localStorage` and `sessionStorage`: the getter throws a SecurityError
-/// in a document whose origin is opaque (sandbox without allow-same-origin).
+/// in a document whose origin is opaque.
 fn storage_accessor(realm: &mut Realm, name: &str, value: Value) {
     let g = realm.global();
     let get = realm.new_native_function_full(&format!("get {name}"), 0, win_storage_getter, None, vec![value], false);
@@ -1714,9 +1758,7 @@ fn storage_accessor(realm: &mut Realm, name: &str, value: Value) {
 }
 
 fn win_storage_getter(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    if with_env(|env| env.opaque_origin()) {
-        return Err(crate::misc::dom_exception(realm, "SecurityError", "Access is denied for this document."));
-    }
+    require_storage_access(realm)?;
     Ok(native_captures(realm).into_iter().next().unwrap_or(Value::Undefined))
 }
 

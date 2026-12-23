@@ -1420,6 +1420,7 @@ impl Engine {
                     continue;
                 }
             }
+            page.resource_timings.lock().unwrap().asked_by_element(&url);
             let delays_load = !preload && !lazy && !environment_update && existing.is_none_or(|request| request.url != key || request.cors != cors || request.delays_load);
             let mut request = Req { url: key, cors, density, status: Status::Loading, delays_load, removed: false };
             // Content Security Policy (img-src): a refused request fails.

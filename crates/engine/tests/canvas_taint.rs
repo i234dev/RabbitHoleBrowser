@@ -565,9 +565,8 @@ fn hostile_reentrancy_through_a_canvas_leaks_nothing() {
 fn anonymous_requests_of_opaque_documents_send_no_cookies() {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = asked.clone();
-    // An opaque document is cross-site to everything, so the cookie is one
-    // that still travels from there (`SameSite=None`; a loopback address
-    // counts as secure): only the CORS credentials mode keeps it home.
+    // A sandboxed frame is cross-site to every site: the cookies are
+    // SameSite=None, and only the CORS credentials mode keeps them home.
     let inner = format!("<!doctype html><body><script>{LIBRARY}</script><script>main({{control: () => image('/plain.png').then(() => 'ok'), cors: () => image('/cors.png', 'anonymous').then(() => 'ok'), film: () => video('/film.webm', 'anonymous').then(() => 'ok')}}).then(() => parent.postMessage(out, '*'))</script>");
     let page = "<!doctype html><body><script>var out = [], done = false; onmessage = e => { out = e.data; done = true; };</script><iframe sandbox='allow-scripts' src='/inner'></iframe>";
     let server = serve_cookies(move |path, cookie| {
@@ -575,13 +574,17 @@ fn anonymous_requests_of_opaque_documents_send_no_cookies() {
         if path.ends_with(".webm") { return ok("video/webm", "Access-Control-Allow-Origin: *\r\n", WEBM); }
         if path.ends_with(".png") { return ok("image/png", "Access-Control-Allow-Origin: *\r\n", PNG); }
         if path == "/inner" { return ok("text/html", "", inner.as_bytes()); }
-        ok("text/html", "Set-Cookie: seen=1; SameSite=None; Secure; Path=/\r\n", page.as_bytes())
+        ok("text/html", "Set-Cookie: seen=1; Path=/; Secure; SameSite=None\r\nSet-Cookie: near=1; Path=/; SameSite=Strict\r\n", page.as_bytes())
     });
     assert_eq!(collect(&format!("{server}/")), "control:ok cors:ok film:ok");
     let asked = asked.lock().unwrap().join(", ");
     assert!(asked.contains("/cors.png") && asked.contains("/film.webm"), "{asked}");
     // (The control: this frame's cookies do travel with other requests.)
     assert!(asked.contains("/plain.png seen=1"), "{asked}");
+    // The frame's document is asked for by the page around it, which is
+    // same-site, and the picture by the frame.
+    let near: Vec<&str> = asked.split(", ").filter(|a| a.contains("near=1") && !a.contains("favicon")).filter_map(|a| a.split(' ').next()).collect();
+    assert_eq!(near, ["/inner"], "{asked}");
     assert!(!asked.contains("cors.png seen") && !asked.contains("film.webm seen"), "{asked}");
 }
 
@@ -951,7 +954,7 @@ fn a_status_zero_answer_grants_nothing() {
             })
         }
         fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
-        fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_net::Initiator) -> Result<BrokeredSocket, String> { panic!("unexpected socket") }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> { panic!("unexpected socket") }
     }
     let verdict = |status| {
         let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();

@@ -5533,13 +5533,14 @@ fn fetch_attributes_are_prototype_getters() {
 fn resource_timing_records_from_the_embedder() {
     use crate::ResourceTiming;
     let (mut env, mut host) = setup("<!doctype html>");
-    let record = |name: &str, tao: Option<&str>| ResourceTiming {
-        name: name.into(), url: name.into(), initiator_type: "img", render_blocking: false, start_ms: 1.0, response_ms: 2.0, status: 404,
-        response_type: "basic", redirected: false, cross_origin_redirect: false, content_type: "application/x-javascript".into(),
-        content_encoding: String::new(), content_length: Some(10), timing_allow_origin: tao.map(Into::into),
+    // (The embedder has already blanked what the document may not see.)
+    let record = |name: &str, readable: bool, detailed: bool| ResourceTiming {
+        name: name.into(), initiator_type: "img", render_blocking: false, start_ms: 1.0, response_ms: 2.0,
+        status: if readable { 404 } else { 0 }, content_type: if readable { "application/x-javascript".into() } else { String::new() },
+        detail: detailed.then(|| crate::TimingDetail { redirected: false, body_size: 10, content_encoding: String::new() }),
     };
     let origin = env.url.origin();
-    let records = [record(&format!("{origin}/a.png"), None), record("https://other.test/b.png", None), record("https://other.test/c.png", Some("*"))];
+    let records = [record(&format!("{origin}/a.png"), true, true), record("https://other.test/b.png", false, false), record("https://other.test/c.png", false, true)];
     host.deliver_resource_timings(&mut env, &records);
     let out = run(&mut env, &mut host, r#"
         console.log(performance.getEntriesByType('resource').map(e => [e.initiatorType, e.responseStatus, e.contentType, e.transferSize, e.nextHopProtocol, e.responseEnd >= e.startTime].join(',')).join(' '));
@@ -5557,9 +5558,8 @@ fn resource_timing_buffer_is_bounded() {
     run(&mut env, &mut host, "performance.setResourceTimingBufferSize(2); performance.mark('m');");
     let origin = env.url.origin();
     let records: Vec<_> = (0..5).map(|i| ResourceTiming {
-        name: format!("{origin}/{i}.png"), url: format!("{origin}/{i}.png"), initiator_type: "img", render_blocking: false, start_ms: 1.0, response_ms: 2.0, status: 200,
-        response_type: "basic", redirected: false, cross_origin_redirect: false, content_type: String::new(),
-        content_encoding: String::new(), content_length: None, timing_allow_origin: None,
+        name: format!("{origin}/{i}.png"), initiator_type: "img", render_blocking: false, start_ms: 1.0, response_ms: 2.0, status: 200,
+        content_type: String::new(), detail: None,
     }).collect();
     host.deliver_resource_timings(&mut env, &records);
     let out = run(&mut env, &mut host, r#"
@@ -6733,4 +6733,34 @@ fn indexeddb_transactions_yield_without_nesting_web_timers() {
         if !host.run_timers(&mut env, now) { break; }
     }
     assert_eq!(run(&mut env, &mut host, status), ["20 true"]);
+}
+
+#[test]
+fn user_activation_is_answered_by_the_host() {
+    let (mut env, mut host) = setup("<div id=a>A</div><input id=i type=file><video id=v></video><button>Go</button>");
+    // The page's own objects claim an activation that never happened.
+    run(&mut env, &mut host, r#"
+        const ua = navigator.userActivation, proto = Object.getPrototypeOf(ua);
+        for (const s of Object.getOwnPropertySymbols(ua)) ua[s] = { been: true, expiresAt: 1e15 };
+        Object.defineProperty(proto, 'isActive', { get: () => true, configurable: true });
+        Object.defineProperty(proto, 'hasBeenActive', { get: () => true, configurable: true });
+        globalThis.log = [];
+        a.requestFullscreen().then(() => log.push('fullscreen'), e => log.push('fullscreen ' + e.name));
+    "#);
+    run(&mut env, &mut host, "try { i.showPicker(); log.push('picker') } catch (e) { log.push('picker ' + e.name) }");
+    run(&mut env, &mut host, "log.push('copy ' + document.execCommand('copy'), 'audio ' + new AudioContext().state)");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.sort().join())"), vec!["audio suspended,copy false,fullscreen TypeError,picker NotAllowedError"]);
+}
+
+#[test]
+fn a_gesture_activates_whatever_the_page_did_to_its_own_objects() {
+    let (mut env, mut host) = setup("<div id=a>A</div><button>Go</button>");
+    let button = env.doc.find_element("button").unwrap();
+    run(&mut env, &mut host, "const ua = navigator.userActivation; for (const s of Object.getOwnPropertySymbols(ua)) Object.defineProperty(ua, s, { value: Object.freeze({ been: false, expiresAt: 0 }) })");
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, "globalThis.log=[]; a.requestFullscreen().then(()=>log.push('resolved'),e=>log.push('rejected '+e.name))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), vec!["resolved"]);
+    // The request consumed it, and a synthetic event does not give it back.
+    run(&mut env, &mut host, "log=[]; Object.defineProperty(Event.prototype, 'isTrusted', { get: () => true, configurable: true }); document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); document.exitFullscreen(); a.requestFullscreen().then(()=>log.push('resolved'),e=>log.push('rejected '+e.name))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), vec!["rejected TypeError"]);
 }

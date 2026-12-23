@@ -534,8 +534,9 @@ pub struct CssFontFace {
     pub stretch: String,
     pub unicode_range: String,
     pub display: String,
-    /// The first `url()` source (resolved), for `load()`.
-    pub url: String,
+    /// Whether it has a `url()` source to load. The URL itself stays in the
+    /// engine: the sheet it came from may not be readable by the page.
+    pub has_url: bool,
     pub status: &'static str,
 }
 
