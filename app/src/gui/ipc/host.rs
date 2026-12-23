@@ -73,6 +73,7 @@ mod nav;
 mod admission;
 mod frame_gate;
 mod local_file;
+mod response;
 use admission::{Choice, Slot};
 
 // On Windows the session driver cannot tee the renderers' stderr. Count
@@ -2290,6 +2291,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             return fail(e);
         }
     }
+    response::trim_headers(&mut response);
     use rabbithole_engine::net::ResponseType;
     if response.kind == ResponseType::Opaque {
         // Check the entire chain above, then keep the final location private.
@@ -2664,6 +2666,8 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
 // exercises its Binder bootstrap through the device lab instead.
 #[cfg(all(test, unix, not(target_os = "android")))]
 pub(crate) mod tests {
+    mod response;
+
     use super::*;
     use crate::gui::content::{ContentHandle, ViewSize};
     use rabbithole_engine::gfx::Color;
