@@ -1384,6 +1384,19 @@ fn webgl_surface_is_copied_once_per_read_not_once_per_draw() {
 }
 
 #[test]
+fn work_on_other_canvases_does_not_copy_a_drawing_buffer() {
+    let (mut env, mut host) = setup("<canvas id=a width=2 height=2></canvas>");
+    run(&mut env, &mut host, "globalThis.gl = document.getElementById('a').getContext('webgl', { preserveDrawingBuffer: true }); globalThis.kept = [];");
+    crate::webgl::SYNCS.with(|n| n.set(0));
+    run(&mut env, &mut host, r#"
+      for (let i = 0; i < 5; i++) { gl.clearColor(i / 4, 0.5, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); kept.push(new OffscreenCanvas(4, 4)); }
+    "#);
+    host.gc();
+    let copies = crate::webgl::SYNCS.with(|n| n.get());
+    assert_eq!(copies, 1, "{copies} copies for one present");
+}
+
+#[test]
 fn webgl_discard_clears_the_buffer_but_keeps_the_presented_surface() {
     let (mut env, mut host) = setup("<canvas id=a width=2 height=2></canvas><canvas id=b width=2 height=2></canvas>");
     let out = run(&mut env, &mut host, r#"

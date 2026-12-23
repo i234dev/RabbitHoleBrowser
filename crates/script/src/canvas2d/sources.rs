@@ -180,17 +180,17 @@ fn attribute_size(n: NodeRef) -> (u32, u32) {
 pub(crate) fn make_room(realm: &mut Realm, bytes: u64, except: Option<u32>, held: &[Value]) -> Room {
     let owner = serial();
     // (What a `<canvas>` holds is not freed by collecting.)
-    if except.is_some_and(|id| !store(|st| st.is_budgeted(id))) {
+    if except.is_some_and(|id| !store_unsynced(|st| st.is_budgeted(id))) {
         return Room;
     }
     let collections = realm.gc_pacing_report()[3];
-    let (short, pressure) = store(|st| {
+    let (short, pressure) = store_unsynced(|st| {
         st.set_lenient(false);
         (bytes > st.room(owner, except), st.pressure(owner, bytes, collections))
     });
     if short || pressure > 1 || collect_always() {
         let collected = realm.collect_in_native(held);
-        store(|st| st.set_lenient(short && !collected));
+        store_unsynced(|st| st.set_lenient(short && !collected));
     } else if pressure > 0 {
         // (Done in slices at the script's next safe points.)
         realm.request_collection();
@@ -205,7 +205,7 @@ pub(crate) struct Room;
 
 impl Drop for Room {
     fn drop(&mut self) {
-        store(|st| st.set_lenient(false));
+        store_unsynced(|st| st.set_lenient(false));
     }
 }
 
@@ -226,7 +226,7 @@ fn collect_always() -> bool {
 /// The budgeted bytes of the realm, for [`account`].
 pub(crate) fn charged() -> u64 {
     let owner = serial();
-    store(|st| st.charged(owner))
+    store_unsynced(|st| st.charged(owner))
 }
 
 /// Tell the collector what changed since `before`: only budgeted pixels are
@@ -234,7 +234,7 @@ pub(crate) fn charged() -> u64 {
 pub(crate) fn account(realm: &mut Realm, before: u64) {
     let now = charged();
     let owner = serial();
-    store(|st| st.grew(owner, before, now));
+    store_unsynced(|st| st.grew(owner, before, now));
     if now > before {
         realm.note_external_bytes((now - before) as isize);
     } else {
@@ -247,7 +247,7 @@ fn new_canvas(realm: &mut Realm, obj: ObjectId, w: u32, h: u32) -> u32 {
     let budgeted = canvas_element(realm, &Value::Object(obj)).is_none();
     let _room = (budgeted || collect_always()).then(|| make_room(realm, super::byte_len(w, h), None, &[Value::Object(obj)]));
     let before = charged();
-    let (id, surface_life) = store(|st| {
+    let (id, surface_life) = store_unsynced(|st| {
         let surface = st.canvas_surface(owner, budgeted, w, h);
         st.next += 1;
         st.surfaces.insert(st.next, surface);

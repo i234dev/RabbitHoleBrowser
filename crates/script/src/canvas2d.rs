@@ -101,14 +101,14 @@ pub fn canvas_hard_mark() -> u64 {
 /// and so a collection asked for, on this thread.
 #[doc(hidden)]
 pub fn take_canvas_growth_requests() -> u64 {
-    store(|st| std::mem::take(&mut st.requests))
+    store_unsynced(|st| std::mem::take(&mut st.requests))
 }
 
 /// Test hook: the most budgeted bytes a realm of this thread has held since
 /// the last call.
 #[doc(hidden)]
 pub fn take_canvas_peak() -> u64 {
-    store(|st| std::mem::take(&mut st.peak))
+    store_unsynced(|st| std::mem::take(&mut st.peak))
 }
 
 fn budget() -> u64 {
@@ -552,7 +552,8 @@ fn materialize(id: u32, page_read: bool) {
 }
 
 /// Access to the canvas store without copying pending WebGL drawing into the surfaces.
-/// For the WebGL bridge itself, which is the writer.
+/// For the WebGL bridge itself, which is the writer, and for accounts that look at no
+/// pixels: an operation on one canvas must not copy the buffers of all the others.
 pub(crate) fn store_unsynced<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
     CANVASES.with(|st| {
         let mut st = st.borrow_mut();
@@ -593,7 +594,7 @@ pub(crate) fn document_gone(realm: &mut Realm, owner: u64, nodes: &[ObjectId], a
 
 /// Free the surfaces whose canvases have been collected.
 pub(crate) fn reap() {
-    store(|_| ());
+    store_unsynced(|_| ());
 }
 
 rabbithole_tls::thread_local! {
