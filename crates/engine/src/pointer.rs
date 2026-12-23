@@ -48,7 +48,7 @@ pub struct PointerState {
     enter_chain: Vec<NodeId>,
     /// Last viewport position of the pointer, for hover refreshes after
     /// the layout or tree changes under a still pointer.
-    last_pos: Option<(f32, f32)>,
+    pub(crate) last_pos: Option<(f32, f32)>,
     /// What the last frame-driven refresh looked at: layout generation,
     /// scroll offset and the over target's state. The next one only hit-tests
     /// when it differs.
@@ -65,7 +65,7 @@ pub struct PointerState {
     /// Target and button of the press in progress.
     pub down: Option<(NodeId, u8)>,
     /// Bitmask of the buttons held down.
-    buttons: u8,
+    pub(crate) buttons: u8,
     /// Keyboard modifiers at the last pointer or key input.
     pub(crate) modifiers: Modifiers,
     /// Presses on an anonymous summary, whose events target its details host.

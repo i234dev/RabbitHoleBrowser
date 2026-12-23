@@ -108,6 +108,13 @@ pub(crate) struct ScrollAnimation {
     serial: u64,
 }
 
+impl Page {
+    /// Where a running smooth scroll of an element ends.
+    pub(crate) fn scroll_destination(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.scroll_animations.iter().find(|a| a.target.node() == Some(node)).map(|a| a.to)
+    }
+}
+
 fn step_for(key: &str, m: Modifiers) -> Option<Step> {
     if m.ctrl || m.alt || m.meta {
         return None;

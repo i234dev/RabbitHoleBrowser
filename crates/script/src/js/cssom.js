@@ -188,6 +188,7 @@
   const coveredByAll = (k) => !k.startsWith('--') && k !== 'direction' && k !== 'unicode-bidi';
   // A zero length serializes with its unit (CSSOM, "serialize a CSS value").
   const lengthOnly = /^(?:(?:min-|max-)?(?:width|height|inline-size|block-size)|top|right|bottom|left|(?:margin|padding)-(?:top|right|bottom|left))$/;
+  const lineClampNames = new Set(['line-clamp','-webkit-line-clamp','max-lines','continue','block-ellipsis']);
   function appendDeclaration(list, name, value, important) {
     name = canonicalPropertyName(name);
     if (value === '0' && lengthOnly.test(name)) value = '0px';
@@ -204,6 +205,10 @@
     if (name === 'marker') {
       for (const k of markerLonghands) list.push([k,value,important]);
       return;
+    }
+    // Setting line-clamp replaces what its longhands said (CSS Overflow 4 §4).
+    if (name === 'line-clamp' || name === '-webkit-line-clamp') {
+      for (let i=list.length-1; i>=0; i--) if (lineClampNames.has(list[i][0]) && (important || !list[i][2])) list.splice(i,1);
     }
     const parts = (name === 'flex' || name === 'flex-flow' || name === 'border-image' || sideLonghands.has(name) || pairedLonghands.has(name) || cornerCandidate(name)) && N.cssomExpandPlace(name,value);
     if (parts) {

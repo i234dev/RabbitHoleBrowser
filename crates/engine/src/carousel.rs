@@ -9,7 +9,7 @@ use rabbithole_css::PseudoElement;
 use rabbithole_layout::LayoutBox;
 use rabbithole_dom::NodeId;
 use rabbithole_style::carousel::{CarouselStates, CarouselStyles};
-use rabbithole_style::StyleOptions;
+use rabbithole_style::{Overflow, StyleOptions};
 use std::collections::HashMap;
 
 /// What a page keeps for its carousel pseudo-elements.
@@ -37,12 +37,44 @@ fn group_markers(page: &Page, origin: NodeId) -> Vec<NodeId> {
         if styles.is_some_and(|c| c.marker.is_some()) {
             out.push(node);
         }
-        if styles.is_some_and(|c| c.group.is_some()) {
+        if styles.is_some_and(|c| c.group.is_some()) && is_scroll_container(page, node) {
             continue;
         }
         stack.extend(page.doc.flat_children(node).into_iter().rev());
     }
     out
+}
+
+fn is_scroll_container(page: &Page, node: NodeId) -> bool {
+    let scrolls = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+    page.styles.get(node).is_some_and(|s| scrolls(s.overflow_x) || scrolls(s.overflow_y))
+}
+
+/// The carousel pseudo-element box under a point of the document: its
+/// originating element, its part and, for a column marker, its column. A
+/// subtree made inert has none.
+fn box_under(page: &Page, x: f32, y: f32) -> Option<(NodeId, CarouselPart, u32)> {
+    fn find(b: &LayoutBox, x: f32, y: f32, column: u32, out: &mut Option<(NodeId, CarouselPart, u32)>) {
+        if let (Some(PseudoElement::Carousel(c)), Some(node)) = (b.pseudo, b.node) {
+            if rabbithole_style::props::keyword_props::computed(&b.style, "interactivity").as_deref() == Some("inert") {
+                return;
+            }
+            let r = b.rect;
+            if c.part != CarouselPart::Group && x >= r.x && y >= r.y && x < r.right() && y < r.bottom() {
+                *out = Some((node, c.part, column));
+            }
+        }
+        let mut columns = 0;
+        for child in &b.children {
+            find(child, x, y, columns, out);
+            if matches!(child.pseudo, Some(PseudoElement::Carousel(c)) if c.part == CarouselPart::ColumnMarker) {
+                columns += 1;
+            }
+        }
+    }
+    let mut found = None;
+    find(&page.layout.root, x, y, 0, &mut found);
+    found
 }
 
 impl Engine {
@@ -122,20 +154,8 @@ impl Engine {
         if page.styles.carousel.is_empty() {
             return false;
         }
-        fn find(b: &LayoutBox, x: f32, y: f32, out: &mut Option<(NodeId, CarouselPart)>) {
-            if let (Some(PseudoElement::Carousel(c)), Some(node)) = (b.pseudo, b.node) {
-                let r = b.rect;
-                if matches!(c.part, CarouselPart::Button(_) | CarouselPart::Marker) && x >= r.x && y >= r.y && x < r.right() && y < r.bottom() {
-                    *out = Some((node, c.part));
-                }
-            }
-            for child in &b.children {
-                find(child, x, y, out);
-            }
-        }
-        let mut found = None;
-        find(&page.layout.root, x + page.page_scroll.0, y + page.page_scroll.1, &mut found);
-        let Some((node, part)) = found.filter(|f| f.0 == target || page.doc.descendants(f.0).any(|d| d == target)) else { return false };
+        let found = box_under(page, x + page.page_scroll.0, y + page.page_scroll.1);
+        let Some((node, part, column)) = found.filter(|f| f.0 == target || page.doc.descendants(f.0).any(|d| d == target)) else { return false };
         match part {
             CarouselPart::Button(direction) => {
                 if page.carousel.states.get(&(node, part)).is_some_and(|s| s & state::DISABLED != 0) {
@@ -154,7 +174,20 @@ impl Engine {
                 self.set_element_scroll(page, node, s.offset.0 + dx, s.offset.1 + dy);
                 page.scroll_by = relative;
             }
-            _ => {
+            CarouselPart::ColumnMarker => {
+                let Some(b) = page.layout.box_of(&page.doc, node) else { return true };
+                let step = b.columns.1.max(1.0);
+                let Some(s) = self.carousel_scroller(page, node) else { return true };
+                self.set_element_scroll(page, node, (column as f32 * step).clamp(s.x.0, s.x.1), s.offset.1);
+                // Sequential navigation goes on from the column's start.
+                let first = page.doc.descendants(node).find(|&n| {
+                    matches!(page.doc.node(n).data, rabbithole_dom::NodeData::Element(_)) && page.layout.box_of(&page.doc, n).is_some_and(|b| ((b.rect.x - s.port.x + s.offset.0) / step).floor() >= column as f32)
+                });
+                if let Some(first) = first {
+                    self.start_focus_before(page, first);
+                }
+            }
+            CarouselPart::Marker => {
                 let Some((&origin, _)) = page.styles.carousel.iter().find(|(&n, c)| c.group.is_some() && group_markers(page, n).contains(&node)) else { return true };
                 let Some(s) = self.carousel_scroller(page, origin) else { return true };
                 let Some(rect) = page.layout.box_of(&page.doc, node).map(|b| b.rect) else { return true };
@@ -166,10 +199,29 @@ impl Engine {
                 self.set_element_scroll(page, origin, to.0, to.1);
                 let offset = self.carousel_scroller(page, origin).map_or(to, |s| s.offset);
                 page.carousel.pinned = Some((origin, node, offset));
+                self.start_focus_before(page, node);
             }
+            _ => return false,
+
         }
         self.flush_layout(page);
         true
+    }
+
+    /// Make the next sequential focus navigation start at `node`, itself
+    /// included.
+    fn start_focus_before(&self, page: &mut Page, node: NodeId) {
+        let mut before = None;
+        for n in page.doc.descendants(rabbithole_dom::Document::ROOT) {
+            if n == node {
+                break;
+            }
+            before = Some(n);
+        }
+        if page.state.focused.is_some() {
+            self.set_focus(page, None);
+        }
+        page.pointer.sequential_focus_start = before;
     }
 
     fn carousel_states(&self, page: &Page) -> CarouselStates {
@@ -197,6 +249,15 @@ impl Engine {
                 }
             }
         }
+        // The user action states of the box under the pointer.
+        if let Some((x, y)) = page.pointer.last_pos {
+            if let Some((node, part, _)) = box_under(page, x + page.page_scroll.0, y + page.page_scroll.1) {
+                if part != CarouselPart::ColumnMarker {
+                    let held = if page.pointer.buttons & 1 != 0 { state::HOVER | state::ACTIVE } else { state::HOVER };
+                    *states.entry((node, part)).or_default() |= held;
+                }
+            }
+        }
         states
     }
 
@@ -208,6 +269,7 @@ impl Engine {
             return None;
         }
         let (offset, size) = self.element_scroll(page, node)?;
+        let offset = page.scroll_destination(node).unwrap_or(offset);
         let sign = axes.to_physical((1.0, 1.0));
         let range = |sign: f32, size: f32, client: f32| {
             let end = (size - client).max(0.0);
