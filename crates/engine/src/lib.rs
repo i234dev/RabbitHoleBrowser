@@ -518,6 +518,9 @@ pub struct ScriptSource {
     /// The element's CORS setting (`None` without `crossorigin`, else
     /// whether it is `use-credentials`); module scripts always have one.
     pub cors: Option<bool>,
+    /// An external script's response was opaque (see `Response::opaque`):
+    /// its errors are muted.
+    pub opaque: bool,
     /// An external script already fetched, including an empty response.
     pub fetched: bool,
     /// An external script whose fetch failed (network error or HTTP
@@ -543,6 +546,7 @@ impl ScriptSource {
             (Some(metadata), Ok(resp)) => resp.status < 400 && !rabbithole_script::script_integrity_allows(metadata, self.cors.is_some(), origin, resp),
             _ => false,
         };
+        self.opaque = result.as_ref().is_ok_and(|resp| resp.opaque);
         match result {
             _ if refused => {
                 self.source.clear();
@@ -932,7 +936,7 @@ pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>
     use rabbithole_net::csp::parse_header;
     // An about:srcdoc document's 'self' is its creator's URL.
     // About:blank documents in frames get theirs too (their base URL).
-    let blank_base = (page.url.scheme == "about" && page.url.path == "blank" && page.base_url.is_http()).then_some(&page.base_url);
+    let blank_base = (page.url.is_blank_document() && page.base_url.is_http()).then_some(&page.base_url);
     let self_url = page.srcdoc.as_ref().map_or(blank_base.unwrap_or(&page.url), |s| &s.fallback_base);
     let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
     let header_len = out.len();
@@ -1372,7 +1376,7 @@ impl Loader {
         let css_font_faces = css_font_faces(&styles.font_faces, &fonts, &HashSet::new());
         drop(styles);
         let mut doc = doc;
-        if let Some(inherited) = fallback_base.filter(|_| url.scheme == "about" && matches!(url.path.as_str(), "blank" | "srcdoc")) {
+        if let Some(inherited) = fallback_base.filter(|_| url.is_inherited_document()) {
             doc.fallback_base = Some(inherited.to_string());
         }
         doc.css_font_faces = css_font_faces;
@@ -2450,7 +2454,8 @@ impl Loader {
             let origin = self.initiator.as_ref().map(|u| u.origin());
             let cors_ok = |u: &Url, resp: &rabbithole_net::Response| -> bool {
                 let Some(origin) = &origin else { return true };
-                if u.origin() == *origin || u.scheme == "data" {
+                // A redirect may have left the origin the URL names.
+                if u.scheme == "data" || u.origin() == *origin && resp.url.origin() == *origin {
                     return true;
                 }
                 let header = |name: &str| resp.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim().to_string());
@@ -2587,6 +2592,7 @@ impl Loader {
                 render_blocking: rabbithole_script::element_render_blocking(doc, n,
                     !is_module && el.attr("async").is_none() && el.attr("defer").is_none()),
                 cors: el.attr("crossorigin").map(|v| v.eq_ignore_ascii_case("use-credentials")).or(is_module.then_some(false)),
+                opaque: false,
                 fetched: false,
                 failed: false,
                 integrity: None,
@@ -3291,7 +3297,7 @@ impl Engine {
         let inherited_policy = frame.as_mut().and_then(|f| f.inherited_policy.take());
         // Documents with a local scheme inherit their creator's policies,
         // ahead of any of their own.
-        let local_scheme = loaded.url.scheme == "blob" || loaded.url.scheme == "data" || (loaded.url.scheme == "about" && matches!(loaded.url.path.as_str(), "blank" | "srcdoc"));
+        let local_scheme = loaded.url.scheme == "blob" || loaded.url.scheme == "data" || loaded.url.is_inherited_document();
         if local_scheme {
             if let Some(f) = frame.as_mut() {
                 let mut headers = std::mem::take(&mut f.inherited_csp);
@@ -3398,7 +3404,7 @@ impl Engine {
         }
         if page.frame_depth == 0 {
             if let Some(context) = &self.window_context {
-                if page.url.scheme == "about" && page.url.path == "blank" {
+                if page.url.is_blank_document() {
                     if let Some(info) = context.host.info(context.id) {
                         // A popup inherits from the document that opened it.
                         page.local_files &= info.opener.is_none() && info.origin == "null";
@@ -4958,6 +4964,12 @@ impl Page {
         })?;
         let href = self.doc.attr(a, "href")?;
         self.resolve(href)
+    }
+
+    /// The referrer policy the link of a node asks for itself.
+    pub fn link_referrer_policy_of(&self, node: NodeId) -> Option<rabbithole_net::ReferrerPolicy> {
+        let a = self.doc.ancestor_or_self(node, |n| self.doc.element(n).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area") && e.attr("href").is_some()))?;
+        pointer::link_referrer_policy(&self.doc, a)
     }
 
     /// Resolve a reference against the page's base URL ("encoding-parse a

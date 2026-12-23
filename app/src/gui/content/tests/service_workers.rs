@@ -163,3 +163,15 @@ fn gui_manual_redirects_apply_response_policy_and_preserve_cross_site_taint(){
     assert!(!headers.contains("strict=one")&&!headers.contains("referer:")&&!headers.contains("secret-value"),"redirect chain privacy/cookie taint lost: {headers}");
     let hop=b.requests.lock().unwrap();assert!(hop.iter().filter(|(path,_)|path=="/app/hop").all(|(_,headers)|!headers.to_ascii_lowercase().contains("referer:")),"HTTP redirect hop must not send referrer: {hop:?}");
 }
+
+#[test]
+fn gui_response_cookies_are_not_readable_by_page_or_worker_script(){
+    let worker=r#"var seen=[];function note(k,r){seen.push(k+':'+r.headers.get('set-cookie')+':'+r.headers.getSetCookie().length+':'+[...r.headers.keys()].includes('set-cookie2')+':'+r.headers.get('x-mark'));return r;}
+    onactivate=e=>e.waitUntil(clients.claim());onfetch=e=>{const p=new URL(e.request.url).pathname;if(p==='/app/seen')e.respondWith(new Response(seen.join(';')));else if(p==='/app/next'||p==='/app/data')e.respondWith(fetch(e.request).then(r=>note(p.slice(5),r)));};"#;
+    let next="<!doctype html><title>Next</title><script>var out=[];function xhr(async){return new Promise(done=>{const x=new XMLHttpRequest();x.open('GET','data',async);x.onload=()=>{out.push(x.getResponseHeader('set-cookie')+':'+/set-cookie/i.test(x.getAllResponseHeaders())+':'+x.getResponseHeader('x-mark'));done();};x.send();});}fetch('data').then(r=>out.push(r.headers.get('set-cookie')+':'+r.headers.getSetCookie().length+':'+r.headers.get('x-mark'))).then(()=>xhr(true)).then(()=>xhr(false)).then(()=>fetch('seen')).then(r=>r.text()).then(t=>{window.done=out.join(';')+'|'+t;});</script>";
+    let mark:&[(&str,&str)]=&[("Set-Cookie","sid=1; Path=/"),("Set-Cookie2","two=2"),("X-Mark","m")];
+    let server=Server::new(&[("/app/start",200,"text/html",START,&[]),("/app/sw.js",200,"text/javascript",worker,&[]),("/app/next",200,"text/html",next,mark),("/app/data",200,"text/plain","d",mark)]);
+    let (sink,rx)=sink();let h=spawn(76,&sink);navigate(&h,&format!("{}/app/start",server.origin));committed(&rx,76,"Start");until(&h,&rx,76,"controlled===true");
+    navigate(&h,&format!("{}/app/next",server.origin));committed(&rx,76,"Next");until(&h,&rx,76,"typeof done==='string'");
+    assert_eq!(eval(&h,&rx,76,"done"),"null:0:m;null:false:m;null:false:m|next:null:0:false:m;data:null:0:false:m;data:null:0:false:m;data:null:0:false:m");
+}

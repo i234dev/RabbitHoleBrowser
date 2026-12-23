@@ -54,6 +54,7 @@ fn main() {
             is_async: false,
             render_blocking: false,
             fetched: false,
+            opaque: false,
             failed: false,
             integrity: None,
         });

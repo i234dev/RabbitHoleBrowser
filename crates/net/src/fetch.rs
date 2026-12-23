@@ -23,6 +23,10 @@ use std::time::Duration;
 pub struct Response {
     /// Final URL after redirects.
     pub url: Url,
+    /// The answer to a no-CORS request that went through an origin other
+    /// than its client's, at any hop: the standard's opaque tainting. The
+    /// redirect loop decides it (in the browser, for a renderer).
+    pub opaque: bool,
     pub status: u16,
     /// Lower-cased MIME type without parameters, e.g. `text/html`.
     pub content_type: String,
@@ -82,7 +86,7 @@ impl StreamedResponse {
     /// Read the whole body (up to `limit` bytes) into a `Response`.
     pub fn into_response(mut self, limit: usize) -> Result<Response, FetchError> {
         let body = read_limited(&mut self.reader, limit)?;
-        Ok(Response { url: self.url, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
+        Ok(Response { url: self.url, opaque: false, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
     }
 
     /// Stream the body to `dest`, reporting progress; returns false from
@@ -399,6 +403,8 @@ pub struct Request {
     /// Who the request is made for; `None` while nothing has said (see
     /// [`Request::client`]).
     client: Option<Initiator>,
+    /// Whether the client was named, not derived from a referrer.
+    client_named: bool,
     /// Prior manual navigation hops; None preserves legacy fetch behavior.
     pub navigation_redirect: Option<NavigationRedirectContext>,
     /// Follow redirects (default true). `false` returns 3xx responses as
@@ -450,6 +456,7 @@ impl Request {
             headers: Vec::new(),
             referer: None,
             client: None,
+            client_named: false,
             navigation_redirect: None,
             follow_redirects: true,
             dest: Destination::Document,
@@ -506,6 +513,13 @@ impl Request {
     /// Say who the request is for. A referrer set later does not change it.
     pub fn set_client(&mut self, client: Initiator) {
         self.client = Some(client);
+        self.client_named = true;
+    }
+
+    /// Whether [`Request::set_client`] named the client: a referrer only
+    /// suggests one.
+    pub fn has_named_client(&self) -> bool {
+        self.client_named
     }
     pub fn get(url: Url) -> Request {
         Request::new("GET", url)
@@ -1567,6 +1581,8 @@ struct Outcome {
     h1_framing: Option<Framing>,
     kind: ResponseType,
     url_list: Vec<Url>,
+    /// See [`Response::opaque`].
+    opaque: bool,
     /// `Timing-Allow-Origin` of each response of `url_list` (empty when a
     /// broker made the hops).
     hop_timing_allow: Vec<Option<String>>,
@@ -1754,9 +1770,10 @@ impl Fetcher {
             }
             "data" => fetch_data(url),
             "about" => {
-                if url.path == "blank" || url.path.is_empty() {
+                if url.is_blank_document() {
                     Ok(Response {
                         url: url.clone(),
+                        opaque: false,
                         status: 200,
                         content_type: "text/html".into(),
                         charset: Some("utf-8".into()),
@@ -1844,7 +1861,7 @@ impl Fetcher {
         } else {
             native_response_headers(out.headers)
         };
-        Ok((Response { url: out.url, status: out.status, content_type, charset, body, headers, status_text: out.reason }, url_list))
+        Ok((Response { url: out.url, opaque: out.opaque, status: out.status, content_type, charset, body, headers, status_text: out.reason }, url_list))
     }
 
     /// Fetch-API request (`fetch()` / `XMLHttpRequest`): `req.mode`
@@ -1882,7 +1899,7 @@ impl Fetcher {
         let body = if opaque { Vec::new() } else { read_limited(out.body, self.max_body)? };
         let redirected = out.url_list.len() > 1;
         Ok(ApiResponse {
-            response: Response { url: out.url, status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason },
+            response: Response { url: out.url, opaque: out.opaque, status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason },
             kind: out.kind,
             redirected,
             url_list: out.url_list,
@@ -1953,6 +1970,7 @@ impl Fetcher {
         }
         let meta = Response {
             url: stream.url.clone(),
+            opaque: false,
             status: stream.status,
             content_type: stream.content_type.clone(),
             charset: stream.charset.clone(),
@@ -2287,6 +2305,7 @@ impl Fetcher {
                 h1_framing: None,
                 kind: r.kind,
                 url_list: r.url_list,
+                opaque: r.opaque,
                 hop_timing_allow: Vec::new(),
                 body_abort: if cancellable { r.abort.map(BodyAbort::new) } else { None },
                 raw_head: r.raw_head,
@@ -2423,7 +2442,7 @@ impl Fetcher {
             let location = hop.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| native_response_value(v).trim().to_string());
             // A redirect status without a Location is still an opaque redirect in manual mode.
             if is_redirect && location.is_none() && api && (!req.follow_redirects || req.redirect == RedirectMode::Manual) {
-                return Ok(Outcome { url, status: 0, reason: Some(String::new()), headers: Vec::new(), body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind: ResponseType::OpaqueRedirect, url_list, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
+                return Ok(Outcome { url, status: 0, reason: Some(String::new()), headers: Vec::new(), body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind: ResponseType::OpaqueRedirect, url_list, opaque: false, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
             }
             if let (true, Some(loc)) = (is_redirect, location) {
                 let redirect_mode = if !req.follow_redirects { RedirectMode::Manual } else { req.redirect };
@@ -2434,7 +2453,7 @@ impl Fetcher {
                         let kind = if api && req.mode != Some(RequestMode::Navigate) { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
                         let reason = if kind == ResponseType::OpaqueRedirect { Some(String::new()) } else { hop.reason };
-                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
+                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, opaque: false, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -2514,7 +2533,9 @@ impl Fetcher {
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
             let reason = if kind == ResponseType::Opaque { Some(String::new()) } else { hop.reason };
-            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, hop_timing_allow, body_abort: hop.body_abort, raw_head });
+            let opaque = req.mode.is_none_or(|mode| mode == RequestMode::NoCors)
+                && client.origin().is_some_and(|own| url_list.iter().any(|url| url.is_http() && url.origin() != own));
+            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, opaque, hop_timing_allow, body_abort: hop.body_abort, raw_head });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -2524,8 +2545,8 @@ impl Fetcher {
     /// The same URL listed several times (a font shared by several
     /// `@font-face` rules, an image used twice…) is fetched once.
     pub fn fetch_many_for(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>) -> Vec<Result<Response, FetchError>> {
-        // Without a referrer the caller is the operator, not a page.
-        let client = initiator.map_or(Initiator::Browser, Initiator::of);
+        // Without a referrer nobody is named: never the user's own request.
+        let client = initiator.map_or_else(Initiator::default, Initiator::of);
         self.fetch_many_with_policy(urls, parallelism, dest, initiator, &client, &|_| ReferrerPolicy::default())
     }
 
@@ -2643,14 +2664,14 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, raw_head: _, hop_timing_allow: _ } = outcome;
+            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, opaque: _, raw_head: _, hop_timing_allow: _ } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
             }
             let has_body = req.method != "HEAD" && !matches!(status, 0 | 101 | 103 | 204 | 205 | 304);
             let head = ApiResponse {
-                response: Response { url, status, content_type, charset, body: Vec::new(), headers, status_text: reason },
+                response: Response { url, opaque: false, status, content_type, charset, body: Vec::new(), headers, status_text: reason },
                 kind,
                 redirected: url_list.len() > 1,
                 url_list,
@@ -2850,6 +2871,7 @@ impl Fetcher {
             content_length: o.content_length,
             kind: o.kind,
             url_list: o.url_list,
+            opaque: o.opaque,
             raw_head: o.raw_head,
             body: o.body,
             abort: o.body_abort.map(|a| Box::new(move || a.cancel()) as crate::broker::AbortHandle),
@@ -2895,6 +2917,7 @@ impl Fetcher {
             html.push_str("</ul></body></html>");
             return Ok(Response {
                 url: url.clone(),
+                opaque: false,
                 status: 200,
                 content_type: "text/html".into(),
                 charset: Some("utf-8".into()),
@@ -2910,6 +2933,7 @@ impl Fetcher {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         Ok(Response {
             url: url.clone(),
+            opaque: false,
             status: 200,
             content_type: mime_for_extension(ext).into(),
             charset: None,
@@ -3075,7 +3099,7 @@ fn fetch_data(url: &Url) -> Result<Response, FetchError> {
     let header = crate::mime::parse_and_serialize(&mime).unwrap_or_else(|| "text/plain;charset=US-ASCII".into());
     let essence = header.split(';').next().unwrap_or("").to_string();
     let charset = crate::mime::charset(&header);
-    Ok(Response { url: url.clone(), status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None })
+    Ok(Response { url: url.clone(), opaque: false, status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None })
 }
 
 /// `mime` without a final `;` + spaces + `base64` (ASCII case-insensitive),

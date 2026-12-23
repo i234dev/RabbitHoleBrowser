@@ -42,7 +42,9 @@ impl Initiator {
     /// user's: `rabbithole:` and `about:`, except the blank and srcdoc
     /// documents that web pages create.
     pub fn is_browser_page(url: &Url) -> bool {
-        url.scheme == "rabbithole" || (url.scheme == "about" && !matches!(url.path.as_str(), "blank" | "srcdoc"))
+        url.scheme == "rabbithole"
+            || (url.scheme == "about"
+                && matches!(url.path.as_str(), "home" | "newtab" | "about" | "version" | "history" | "bookmarks" | "downloads" | "settings" | "preferences" | "autocookies" | "crashes" | "media" | "text"))
     }
 
     /// A document whose serialized origin is `origin` (`null`: opaque).

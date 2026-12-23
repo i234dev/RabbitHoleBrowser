@@ -447,8 +447,10 @@
     const lock = options == null || options.keyboardLock === undefined ? 'none' : String(options.keyboardLock);
     let error = !fsReady(el);
     // A request consumes the user activation it needs.
+    // (A document without activation has none to spend: a refused request
+    // leaves that of other documents alone.)
     if (!N.hasTransientActivation()) error = true;
-    if (N.consumeUserActivation) N.consumeUserActivation();
+    else N.consumeUserActivation();
     return new Promise((resolve, reject) => {
       queueMicrotask(() => {
         if (error || !fsActive(doc) || !fsReady(el)) {
@@ -651,6 +653,9 @@
   }
   hidden(g, 'reportError', reportError);
   N.setFactory('reportException', reportError);
+  // A muted script's error: nothing of the exception reaches the page.
+  // True unless canceled.
+  N.setFactory('reportMutedError', () => dispatchRuntimeError(new RuntimeErrorEvent('error', { message: 'Script error.', error: null, cancelable: true })));
 
   // Plugins / MIME types (the PDF viewer entries every desktop browser has).
   class MimeType { constructor() { ILLEGAL(); } get type() { return this[S].type; } get description() { return 'Portable Document Format'; } get suffixes() { return 'pdf'; } get enabledPlugin() { return this[S].plugin; } }

@@ -70,7 +70,7 @@ pub struct ScriptState {
     pub(crate) user_activation_until: Option<std::time::Instant>,
     pub(crate) meta_refresh_dirty: bool,
     pub(crate) declarative_refresh_document: Option<rabbithole_dom::DocumentWeak>,
-    pub new_windows: Vec<Url>,
+    pub new_windows: Vec<Request>,
     pub console: Vec<(String, String)>,
     pub dialogs: Vec<Dialog>,
     pub scripts_ran: bool,
@@ -1477,11 +1477,22 @@ impl HostEnv for EngineEnv<'_> {
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         Some(self.page_fetcher())
     }
+    fn client(&mut self) -> Initiator {
+        self.page.client()
+    }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
-        Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, &self.page.client(), None))
+        let client = self.page.client();
+        self.open_websocket_for(url, protocols, &client)
+    }
+    fn open_websocket_for(&mut self, url: Url, protocols: Vec<String>, client: &Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, client, None))
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
-        Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), &self.page.client(), None))
+        let client = self.page.client();
+        self.open_event_source_for(url, with_credentials, &client)
+    }
+    fn open_event_source_for(&mut self, url: Url, with_credentials: bool, client: &Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
+        Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), client, None))
     }
     fn image_pixels(&mut self, node: NodeId, honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
         let img = self.canvas_image(node, honor_orientation)?;
@@ -1583,7 +1594,7 @@ impl HostEnv for EngineEnv<'_> {
         });
     }
     fn reload_document(&mut self, url: Url) {
-        if url.scheme == "about" && url.path == "blank" && crate::frames::initial_lazy_navigation_pending(self.page.frame_id) {
+        if url.is_blank_document() && crate::frames::initial_lazy_navigation_pending(self.page.frame_id) {
             return;
         }
         self.navigate(url, true);
@@ -1751,8 +1762,12 @@ impl HostEnv for EngineEnv<'_> {
     fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         fill_random(buf)
     }
-    fn open_window(&mut self, url: Url) {
-        if !self.engine.has_remote_parent() { self.page.script.new_windows.push(url); }
+    fn open_window(&mut self, url: Url, noreferrer: bool) {
+        if !self.engine.has_remote_parent() {
+            let policy = if noreferrer { ReferrerPolicy::NoReferrer } else { self.page.referrer_policy };
+            let request = Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(policy);
+            self.page.script.new_windows.push(request);
+        }
     }
     fn image_src_changed(&mut self, node: NodeId) -> bool {
         self.page.image_state.script_changed(node);
@@ -2415,7 +2430,7 @@ pub struct ScriptOutcome {
     /// A navigation requested by scripts.
     pub navigation: Option<PendingNavigation>,
     /// `window.open` requests.
-    pub new_windows: Vec<Url>,
+    pub new_windows: Vec<Request>,
     /// Dialogs requested by scripts.
     pub dialogs: Vec<Dialog>,
     /// Scroll position requested by scripts.
@@ -2653,6 +2668,8 @@ impl Engine {
                     host.include_module_credentials(&name);
                 }
                 let _ = host.run_external_module(env, &script.source, &name);
+            } else if !script.is_module && script.opaque {
+                let _ = host.run_muted_script(env, &script.source, &name);
             } else {
                 let _ = host.run_script(env, &script.source, &name, script.is_module);
             }
@@ -3660,18 +3677,31 @@ impl Page {
     /// `page_origin`'s; the browser's own pages act for the user.
     pub fn client(&self) -> Initiator {
         if self.frame_origin_sandboxed {
-            return Initiator::Opaque(Some(self.url.clone()).filter(Url::is_http));
+            return self.opaque_client();
         }
         let top = self.frame_depth == 0 && self.frame_origin.is_none();
+        // The reader view shows an article: it acts for the article's origin.
+        if self.url.scheme == "about" && self.url.path == "reader" {
+            return reader_source(&self.url).map_or_else(Initiator::default, |source| Initiator::of(&source));
+        }
         if top && Initiator::is_browser_page(&self.url) {
             return Initiator::Browser;
         }
         let origin = crate::frames::page_origin(self);
         // A blank document with no origin to inherit, or a sandbox's.
         if self.url.scheme == "about" && (top || origin.starts_with("null#")) {
-            return Initiator::default();
+            return if top { Initiator::default() } else { self.opaque_client() };
         }
         Initiator::of_document(&origin, &self.navigation_source_url())
+    }
+
+    /// An opaque document's client. It keeps the web address it descends
+    /// from, for mixed content and the tracker blocker: never an origin.
+    fn opaque_client(&self) -> Initiator {
+        let source = self.navigation_source_url();
+        let inherited = || self.url.is_blank_document().then(|| self.doc.fallback_base.as_deref().and_then(Url::parse_absolute)).flatten();
+        let creator = if source.is_http() { Some(source) } else { inherited() };
+        Initiator::Opaque(creator.filter(Url::is_http))
     }
 
     pub(crate) fn navigation_source_url(&self) -> Url {
@@ -3864,6 +3894,12 @@ pub fn plain_init(cancelable: bool) -> EventInit {
 #[allow(dead_code)]
 fn _unused(_: &RefCell<()>) {}
 
+/// The web page an `about:reader?url=...` address shows.
+fn reader_source(url: &Url) -> Option<Url> {
+    let value = url.query.as_deref()?.split('&').find_map(|pair| pair.strip_prefix("url="))?;
+    Url::parse_absolute(&rabbithole_net::url::percent_decode(value)).filter(Url::is_http)
+}
+
 impl EngineEnv<'_> {
     /// A script's request is made for this document: a referrer (a module's
     /// URL, about:blank) does not say who that is.
@@ -3873,7 +3909,13 @@ impl EngineEnv<'_> {
             return;
         }
         let own = self.page.client();
-        if matches!(own, Initiator::Opaque(_)) || !matches!(req.client(), Initiator::Page(_)) {
+        // A named opaque client (a `data:` worker's) stays opaque.
+        let kept = match req.client() {
+            Initiator::Page(_) => true,
+            Initiator::Opaque(_) => req.has_named_client(),
+            Initiator::Browser => false,
+        };
+        if matches!(own, Initiator::Opaque(_)) || !kept {
             req.set_client(own);
         }
     }

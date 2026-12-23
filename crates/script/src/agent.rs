@@ -123,9 +123,6 @@ pub(crate) struct AgentTable {
     /// objects.
     pub(crate) agent_symbols: std::collections::HashMap<String, SymbolId>,
     pub(crate) agent_private_symbols: std::collections::HashMap<String, SymbolId>,
-    /// When the transient user activation of the agent's documents ends, on
-    /// the clock of [`crate::env::HostEnv::now_ms`].
-    pub(crate) activation_until: f64,
 }
 
 /// A private symbol shared by every realm of the agent: Request, Response
@@ -436,7 +433,7 @@ impl HostEnv for DetachedEnv<'_> {
     fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         self.outer.random_bytes(buf)
     }
-    fn open_window(&mut self, _url: Url) {}
+    fn open_window(&mut self, _url: Url, _: bool) {}
     fn focus_node(&mut self, _node: Option<NodeId>) {}
     fn submit_form(&mut self, _form: NodeId, _submitter: Option<NodeId>) {}
 }

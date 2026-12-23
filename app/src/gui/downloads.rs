@@ -2,6 +2,7 @@
 
 use crate::gui::loader::DownloadControl;
 use crate::gui::pages::DownloadRow;
+use crate::profile::EntrySource;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -39,11 +40,13 @@ pub struct DownloadItem {
     /// or the fallback folder when storage access was refused). Empty =
     /// show `path`.
     pub location: String,
+    /// Who asked for it, kept for retry and resume.
+    pub source: EntrySource,
 }
 
 impl DownloadItem {
     pub fn new(id: u64, url: String, filename: String, path: PathBuf, total: Option<u64>, resumable: bool, control: DownloadControl) -> DownloadItem {
-        DownloadItem { id, url, filename, path, done: 0, total, state: DownloadState::InProgress, control, resumable, sample: None, speed: None, uri: None, location: String::new() }
+        DownloadItem { id, url, filename, path, done: 0, total, state: DownloadState::InProgress, control, resumable, sample: None, speed: None, uri: None, location: String::new(), source: EntrySource::default() }
     }
 
     /// Record progress and update the speed estimate.
@@ -176,7 +179,7 @@ fn clean(s: &str) -> String {
 impl Downloads {
     /// One line per finished, failed or cancelled download (oldest first):
     /// `id TAB state TAB done TAB total TAB filename TAB path TAB url TAB
-    /// uri TAB location TAB error`. Downloads still running when the
+    /// uri TAB location TAB error TAB client TAB client url TAB referrer`. Downloads still running when the
     /// browser stops are saved as interrupted (the partial file cannot be
     /// resumed across runs), so "retry" is offered for them.
     pub fn serialize(&self) -> String {
@@ -190,8 +193,10 @@ impl Downloads {
                 DownloadState::Failed(e) => ("failed", e.clone()),
                 DownloadState::InProgress | DownloadState::Paused | DownloadState::Saving => ("failed", "interrupted".to_string()),
             };
+            let source = d.source.save();
+            let source = source.trim_end_matches('\n').strip_prefix("from\t").unwrap_or_default();
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{source}\n",
                 d.id,
                 state,
                 d.done,
@@ -226,6 +231,10 @@ impl Downloads {
             d.state = state;
             d.uri = f.get(7).map(|u| u.to_string()).filter(|u| !u.is_empty());
             d.location = f.get(8).map(|l| l.to_string()).unwrap_or_default();
+            // An entry written without it is the user's, as in the session file.
+            if f.len() > 10 {
+                d.source = EntrySource::load(&f[10..].join("\t"));
+            }
             items.push(d);
         }
         if items.len() > MAX_PERSISTED {
@@ -312,6 +321,7 @@ pub fn show_in_folder(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rabbithole_engine::net::{Initiator, Url};
 
     #[test]
     fn unique_names() {
@@ -401,5 +411,20 @@ mod tests {
         back.save(&path);
         assert!(Downloads::load(&path).items.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn who_asked_for_a_download_survives_a_restart() {
+        let page = Url::parse("https://a.test/page").unwrap();
+        let mut item = DownloadItem::new(1, "https://b.test/f".into(), "f".into(), PathBuf::from("/tmp/f"), None, false, DownloadControl::default());
+        item.source = EntrySource { client: Initiator::of(&page), referrer: Some(page) };
+        let mut list = Downloads::default();
+        list.items.push(item.clone());
+        let kept = Downloads::parse(&list.serialize());
+        assert_eq!(kept.items[0].source.client, item.source.client);
+        assert_eq!(kept.items[0].source.referrer, item.source.referrer);
+        // Written before the source was kept: the user's.
+        let old = Downloads::parse("1\tdone\t0\t\tf\t/tmp/f\thttps://b.test/f\t\t\t\n");
+        assert_eq!(old.items[0].source.client, Initiator::Browser);
     }
 }

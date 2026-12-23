@@ -224,8 +224,8 @@ const TABLE: &[(&str, &str)] = &[
     ("order cors-then-plain/novary", "1[cors +O] load w40 yes > load w40 tainted rt2"),
     ("304 cors-cors/with-acao", "1[cors +O] load w40 yes > load w40 TypeError rt1+0"),  // Known gap. Chrome: 2[cors +O; cors +O inm] load w40 yes > load w40 yes rt1+1
     ("304 cors-cors/without-acao", "1[cors +O] load w40 yes > load w40 TypeError rt1+0"),  // Known gap. Chrome: 2[cors +O; cors +O inm] load w40 yes > load w40 yes rt1+1
-    ("304 plain-cors/with-acao", "2[no-cors +C; cors +O inm] load w40 tainted > load w40 TypeError rt2+0"),  // Known gap. Chrome: 2[no-cors +C; cors +O inm] load w40 tainted > load w40 yes rt1+1
-    ("304 plain-cors/without-acao", "2[no-cors +C; cors +O inm] load w40 tainted > load w40 TypeError rt2+0"),  // Known gap. Chrome: 2[no-cors +C; cors +O inm] load w40 tainted > load w40 yes rt1+1
+    ("304 plain-cors/with-acao", "2[no-cors +C; cors +O inm] load w40 tainted > load w40 TypeError rt1+1"),  // Known gap. Chrome: 2[no-cors +C; cors +O inm] load w40 tainted > load w40 yes rt1+1
+    ("304 plain-cors/without-acao", "2[no-cors +C; cors +O inm] load w40 tainted > load w40 TypeError rt1+1"),  // Known gap. Chrome: 2[no-cors +C; cors +O inm] load w40 tainted > load w40 yes rt1+1
     ("304 same-doc/without-acao", "2[no-cors +C; cors +O inm] load w40 tainted > load w40 yes rt2"),
 ];
 

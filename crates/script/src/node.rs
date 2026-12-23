@@ -1254,6 +1254,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         return;
     }
     let external = src.is_some();
+    let mut muted = false;
     // A src attribute that is the empty string: an error event (queued).
     if !external && with_doc(0, |doc| doc.attr(n.node, "src").is_some() && doc.element(n.node).is_some_and(|e| e.ns != Namespace::Svg)) {
         state().borrow_mut().pending_script_events.push((n, "error"));
@@ -1335,7 +1336,10 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                     schedule_script_events(realm);
                     return;
                 }
-                Ok(r) if r.status < 400 && !is_module => (rabbithole_net::decode_script(&r.body, r.charset.as_deref(), script_encoding), url.to_string()),
+                Ok(r) if r.status < 400 && !is_module => {
+                    muted = r.opaque;
+                    (rabbithole_net::decode_script(&r.body, r.charset.as_deref(), script_encoding), url.to_string())
+                }
                 Ok(r) if r.status < 400 && crate::modules::module_script_text(&r).is_some() => {
                     (crate::modules::module_script_text(&r).unwrap_or_default(), url.to_string())
                 }
@@ -1381,7 +1385,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         realm.eval(&source, &url)
     };
     state().borrow_mut().current_script = prev;
-    let event = script_outcome(realm, r, is_module, &url);
+    let event = script_outcome(realm, r, is_module, &url, muted);
     // Only scripts from an external file fire load (any can fire error).
     if external || event == "error" {
         state().borrow_mut().pending_script_events.push((n, event));
@@ -1391,14 +1395,18 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
 
 /// Report a script's exception; a module graph that failed to fetch fires
 /// `error` at the element instead. The event to fire.
-fn script_outcome(realm: &mut Realm, r: JsResult<Value>, is_module: bool, url: &str) -> &'static str {
+fn script_outcome(realm: &mut Realm, r: JsResult<Value>, is_module: bool, url: &str, muted: bool) -> &'static str {
     let Err(e) = r else { return "load" };
     if is_module && std::mem::take(&mut state().borrow_mut().modules.fetch_failed) {
         let msg = realm.error_to_string(&e);
         crate::host::log("error", &format!("{msg} ({url})"));
         return "error";
     }
-    report_error(realm, &e, url);
+    if muted {
+        crate::host::report_muted_error(realm, &e);
+    } else {
+        report_error(realm, &e, url);
+    }
     "load"
 }
 
@@ -1572,7 +1580,8 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                     eprintln!("[script] async done  {url} in {:?}", t.elapsed());
                 }
                 state().borrow_mut().current_script = prev;
-                let event = script_outcome(realm, r, is_module, &url);
+                let muted = !is_module && resp.opaque;
+                let event = script_outcome(realm, r, is_module, &url, muted);
                 state().borrow_mut().pending_script_events.push((n, event));
             }
             _ => state().borrow_mut().pending_script_events.push((n, "error")),
@@ -2101,7 +2110,7 @@ pub(crate) fn node_base_url(n: NodeRef) -> rabbithole_net::Url {
     }
     let url = rabbithole_net::Url::parse_absolute(&crate::document::document_url(n.doc)).unwrap_or_else(base_url);
     with_doc(n.doc, |doc| {
-        let fallback = if url.scheme == "about" && matches!(url.path.as_str(), "blank" | "srcdoc") {
+        let fallback = if url.is_inherited_document() {
             doc.fallback_base.as_deref().and_then(rabbithole_net::Url::parse_absolute).unwrap_or(url)
         } else {
             url

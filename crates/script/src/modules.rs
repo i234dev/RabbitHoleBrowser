@@ -893,6 +893,7 @@ mod tests {
     fn response(url: &Url, source: &str) -> Response {
         Response {
             url: url.clone(),
+            opaque: false,
             status: 200,
             content_type: "text/javascript".into(),
             charset: None,

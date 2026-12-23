@@ -43,7 +43,7 @@ use crate::gui::content::Pixels;
 use super::shm::SharedBuffer;
 use super::transport::Channel;
 use super::wire::{from_bytes, to_bytes, Encode, Writer};
-use crate::gui::browsing_context::{BlankOrigin, ContextBackend, WindowBinding};
+use crate::gui::browsing_context::{ContextBackend, WindowBinding};
 use crate::gui::content::{now_ms, spawn_worker_thread, ContentConfig, DownloadHook, Frame, FromContent, Inbox, Sink, ToContent, VideoLayer};
 
 #[cfg(target_os = "android")]
@@ -730,6 +730,7 @@ impl NetworkBroker for RemoteNetworkBroker {
             content_length: head.content_length,
             kind: head.kind,
             url_list: head.url_list,
+            opaque: head.opaque,
             raw_head: None,
             body: Box::new(RemoteBody { net: self.net.clone(), id, stream, current: Vec::new(), pos: 0, unacked: 0 }),
             abort,
@@ -979,11 +980,11 @@ impl ContextBackend for RemoteContexts {
     fn acknowledge(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
         matches!(self.0.call(tab, epoch, RpcCall::Acknowledge { id, ticket }), RpcReply::Bool(true))
     }
-    fn prepare_blank(&self, id: u64, tab: u64, epoch: u64, seed: BlankOrigin) -> bool {
-        matches!(self.0.call(tab, epoch, RpcCall::PrepareBlank { id, seed }), RpcReply::Bool(true))
+    fn prepare_blank(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
+        matches!(self.0.call(tab, epoch, RpcCall::PrepareBlank { id, ticket }), RpcReply::Bool(true))
     }
-    fn allow_javascript(&self, id: u64, tab: u64, epoch: u64, expected: &str) -> bool {
-        matches!(self.0.call(tab, epoch, RpcCall::AllowJavascript { id, key: expected.to_string() }), RpcReply::Bool(true))
+    fn allow_javascript(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
+        matches!(self.0.call(tab, epoch, RpcCall::AllowJavascript { id, ticket }), RpcReply::Bool(true))
     }
     fn host(&self, _id: u64, tab: u64, epoch: u64) -> Arc<dyn WindowHost> {
         Arc::new(RemoteWindowHost { rpc: self.0.clone(), tab, epoch })
