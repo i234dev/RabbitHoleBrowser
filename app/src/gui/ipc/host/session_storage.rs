@@ -53,12 +53,12 @@ impl Leaving {
     }
 }
 
-/// The one place that decides whose area a tab's renderer may reach: the
-/// origins it may use for `localStorage`.
-fn may_use(_entry: &TabEntry, origin: &str, scope: &Scope) -> bool {
-    // One spelling per origin, so that a renderer cannot multiply areas.
-    let canonical = origin == "file://" || Url::parse_absolute(origin).is_some_and(|url| url.origin() == origin);
-    canonical && policy::allow_storage_origin(origin, scope)
+/// The one place that decides whose area a tab's renderer may reach: what the
+/// browser's record of the tab's document answers for, in one spelling per
+/// origin. Files have no origin in that record.
+fn may_use(entry: &TabEntry, origin: &str, scope: &Scope) -> bool {
+    origin.len() <= policy::MAX_ORIGIN
+        && (lock(&entry.document).may_use_origin(origin, scope) || origin == "file://" && policy::allow_storage_origin(origin, scope))
 }
 
 pub(super) fn serve(process: &Process, scope: &Scope, tab: u64, epoch: u64, call: RpcCall) -> RpcReply {
