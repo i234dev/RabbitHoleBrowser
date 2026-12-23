@@ -3859,3 +3859,10 @@ fn image_colors_and_image_resolution_serialize_canonically() {
     let js = "const u = document.getElementById('t'); u.style.backgroundImage = 'image(red)'; getComputedStyle(u).backgroundImage";
     assert_eq!(eval(&e, &mut page, js), "image(rgb(255, 0, 0))");
 }
+
+#[test]
+fn a_computed_shape_path_keeps_horizontal_and_vertical_lines() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); t.style.clipPath = 'path(evenodd, \"M10,10h80v80z\")'; getComputedStyle(t).clipPath";
+    assert_eq!(eval(&e, &mut page, js), "path(evenodd, \"M 10 10 H 90 V 90 Z\")");
+}

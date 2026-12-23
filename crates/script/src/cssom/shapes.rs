@@ -491,8 +491,12 @@ fn basic(shape: &BasicShape, explicit: bool) -> String {
             s.extend(points.iter().map(|(x,y)| pair(x,y)));
             format!("polygon({})",s.join(", "))
         }
-        Path{evenodd,path,..} => {
+        Path{evenodd,path,source} => {
             let rule = if *evenodd { "evenodd, " } else { "" };
+            // As written, made absolute: `H` and `V` stay.
+            if let Some(d) = source {
+                return computed_path(d).replacen("path(\"", &format!("path({rule}\""), 1);
+            }
             let mut out = format!("path({rule}\"");
             for (i, segment) in path.iter().enumerate() {
                 if i != 0 { out.push(' '); }
