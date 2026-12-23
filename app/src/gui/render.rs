@@ -367,12 +367,14 @@ impl App {
         self.draw_notice_bar(bar, &[&text], [(wait, "Wait", p.text), (stop, "Stop", p.accent)]);
     }
 
-    /// "RabbitHole closed unexpectedly" with Copy report / Dismiss buttons.
+    /// The report's wording with Copy report / Dismiss buttons.
     fn draw_crash_bar(&mut self) {
         let Some((bar, copy, dismiss)) = self.crash_bar() else { return };
         let p = pal();
-        // The short text on narrow (phone) bars.
-        self.draw_notice_bar(bar, &["RabbitHole closed unexpectedly", "RabbitHole crashed"], [(copy, "Copy report", p.accent), (dismiss, "Dismiss", p.text)]);
+        // Shorter texts on narrow (phone) bars.
+        let words = self.crash_words.clone();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        self.draw_notice_bar(bar, &words, [(copy, "Copy report", p.accent), (dismiss, "Dismiss", p.text)]);
     }
 
     /// A notice bar over the top of the page: the first of `texts` that

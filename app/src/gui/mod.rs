@@ -414,6 +414,8 @@ pub struct App {
     /// Transient banners for script dialogs (`alert`, ...).
     pub(crate) toasts: Vec<(String, Instant)>,
     pub(crate) save_prompt: Option<SavePrompt>,
+    /// The wording of the report in the bar, longest first.
+    crash_words: Vec<String>,
     /// Name of the report selected for the "closed unexpectedly" bar at startup.
     crash_banner: Option<String>,
     pub(crate) scroll_anim: Option<ScrollAnim>,
@@ -591,6 +593,9 @@ impl App {
             toasts: Vec::new(),
             save_prompt: None,
             crash_banner: crash::global_dir().and_then(|d| d.banner_report(crash::unix_now())),
+            crash_words: crash::global_dir()
+                .and_then(|d| d.banner_report(crash::unix_now()).map(|n| crash::report_words(crash::name_kind(&n), &d.read(&n).unwrap_or_default())))
+                .unwrap_or_else(|| crash::report_words("unexpected", "")),
             scroll_anim: None,
             session_dirty: false,
             session_saved: Instant::now(),
