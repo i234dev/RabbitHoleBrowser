@@ -286,7 +286,7 @@ impl Boundary {
             Some(child) => child.approve(url, headers).map(Some),
             None => {
                 lock(&entry.policy).delivered(url, headers);
-                lock(&entry.document).delivered(url);
+                lock(&entry.document).delivered(url, rabbithole_engine::response_is_opaque(headers, url));
                 Ok(None)
             }
         }

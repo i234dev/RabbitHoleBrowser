@@ -1460,12 +1460,13 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     rebuilt.dest = rabbithole_engine::net::Destination::Document;
                     *request = rebuilt;
                 }
-                FromContent::Committed { url, source, .. } => {
+                FromContent::Committed { url, source, opaque, .. } => {
                     let mut document = lock(&entry.document);
                     if entry.embedded.is_some() {
                         document.committed_embedded(url);
-                    } else if let Some(known) = document.commit(url, &scope) {
+                    } else if let Some(known) = document.commit(url, *opaque, &scope) {
                         *source = known;
+                        *opaque = document.opaque;
                     } else {
                         process.refuse("commit", "an address the tab was not given");
                         return true;
@@ -6036,7 +6037,7 @@ pub(crate) mod tests {
 
     fn committed(url: &str, client: Initiator) -> FromContent {
         let source = crate::profile::EntrySource { client, referrer: None };
-        FromContent::Committed { url: u(url), title: String::new(), push_history: true, source }
+        FromContent::Committed { url: u(url), title: String::new(), push_history: true, source, opaque: false }
     }
 
     #[test]

@@ -3364,6 +3364,12 @@ pub(crate) fn parse_sandbox(tokens: &str) -> DocumentSandbox {
     DocumentSandbox { opaque_origin: lacks("allow-same-origin"), scripts_disabled: lacks("allow-scripts"), forms_disabled: lacks("allow-forms"), flags }
 }
 
+/// Whether a response from `url` gives its own document an opaque origin,
+/// by the `sandbox` directive of a policy in its `headers`.
+pub fn response_is_opaque(headers: &[(String, String)], url: &Url) -> bool {
+    response_sandbox(headers, url).opaque_origin
+}
+
 /// The restrictions a response places on its own document: those of the
 /// `sandbox` directive of every enforced `Content-Security-Policy` header
 /// policy (CSP 3 §6.3.2). `<meta>` and report-only policies have none.

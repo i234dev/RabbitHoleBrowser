@@ -17,8 +17,11 @@ pub(super) struct DocumentState {
     issued: Option<Request>,
     /// The top-level request the browser ran for the tab since.
     loading: Option<Request>,
-    /// Where the response it delivered came from.
-    delivered: Option<Url>,
+    /// Where the response it delivered came from, and whether that gives its
+    /// document an opaque origin.
+    delivered: Option<(Url, bool)>,
+    /// The committed document's origin is opaque, whatever its address.
+    pub(super) opaque: bool,
     /// Who asked for the committed document.
     source: Option<EntrySource>,
     input: Option<Instant>,
@@ -59,8 +62,8 @@ impl DocumentState {
         self.delivered = None;
     }
 
-    pub(super) fn delivered(&mut self, url: &Url) {
-        self.delivered = Some(url.clone());
+    pub(super) fn delivered(&mut self, url: &Url, opaque: bool) {
+        self.delivered = Some((url.clone(), opaque));
     }
 
     /// May the renderer speak for `url`: the committed origin, or a site its
@@ -69,12 +72,18 @@ impl DocumentState {
         self.may_use_origin(&url.origin(), scope) || (scope.restrict && scope.hosts(url))
     }
 
+    /// Who the committed document at `url` is.
+    fn client_of(&self, url: &Url) -> Initiator {
+        let client = Initiator::of(url);
+        if self.opaque { Initiator::Opaque(client.creator().cloned()) } else { client }
+    }
+
     /// May the renderer act for `origin`: the committed document's, or one of
     /// a site its process is for.
     // The storage code to come calls it too.
     pub(super) fn may_use_origin(&self, origin: &str, scope: &Scope) -> bool {
         origin != "null"
-            && (self.committed.as_ref().is_some_and(|c| c.origin() == origin)
+            && (!self.opaque && self.committed.as_ref().is_some_and(|c| c.origin() == origin)
                 || scope.restrict && Url::parse_absolute(origin).is_some_and(|url| url.origin() == origin && scope.hosts(&url)))
     }
 
@@ -93,7 +102,7 @@ impl DocumentState {
         request.referrer_policy = source.referrer_policy;
         // Only a browser page in a process without web sites acts for the user.
         let own = self.committed.as_ref().map_or_else(Initiator::default, |url| {
-            if Initiator::is_browser_page(url) && scope.primary_url().is_none() { Initiator::Browser } else { Initiator::of(url) }
+            if Initiator::is_browser_page(url) && scope.primary_url().is_none() { Initiator::Browser } else { self.client_of(url) }
         });
         request.set_client(match source.client() {
             Initiator::Page(url) if self.believes(url, scope) => source.client().clone(),
@@ -157,7 +166,7 @@ impl DocumentState {
 
     /// Whether the tab may show `url` as its document.
     pub(super) fn may_show(&self, url: &Url, scope: &Scope) -> bool {
-        let named = self.issued.iter().chain(&self.loading).map(|r| &r.url).chain(&self.delivered).any(|u| same_target(u, url));
+        let named = self.issued.iter().chain(&self.loading).map(|r| &r.url).chain(self.delivered.iter().map(|(url, _)| url)).any(|u| same_target(u, url));
         let shown = self.committed.as_ref().is_some_and(|c| same_target(c, url));
         match url.scheme.as_str() {
             "about" => named || shown || url.is_inherited_document(),
@@ -182,24 +191,26 @@ impl DocumentState {
 
     /// The renderer reports `url` committed: who asked for it, by the
     /// browser's record, or None when the tab was never given that address.
-    pub(super) fn commit(&mut self, url: &Url, scope: &Scope) -> Option<EntrySource> {
+    /// `opaque`: the renderer says its origin is, which the response it was
+    /// given can only add to.
+    pub(super) fn commit(&mut self, url: &Url, opaque: bool, scope: &Scope) -> Option<EntrySource> {
         if !self.may_show(url, scope) {
             return None;
         }
         let issued = self.issued.take_if(|r| same_target(&r.url, url));
-        let fetched = self.loading.take().filter(|r| same_target(self.delivered.as_ref().unwrap_or(&r.url), url));
+        let fetched = self.loading.take().filter(|r| same_target(self.delivered.as_ref().map_or(&r.url, |(url, _)| url), url));
         let source = match fetched.or(issued) {
             Some(request) => EntrySource::of(&request),
             // Nothing was asked for: the same document keeps its source, any
             // other descends from the one before it and is never the user's.
             None => match &self.committed {
                 Some(c) if same_target(c, url) => self.source.clone(),
-                Some(c) if c.is_http() => Some(EntrySource { client: Initiator::of(c), referrer: None }),
+                Some(c) if c.is_http() => Some(EntrySource { client: self.client_of(c), referrer: None }),
                 _ => None,
             }
             .unwrap_or(EntrySource { client: Initiator::default(), referrer: None }),
         };
-        self.delivered = None;
+        self.opaque = opaque || self.delivered.take().is_some_and(|(_, opaque)| opaque);
         self.committed = Some(url.clone());
         self.source = Some(source.clone());
         Some(source)
@@ -238,7 +249,7 @@ mod tests {
             let scope = Scope::new(vec![keys.into()], true);
             let mut state = DocumentState::default();
             state.sent(&ToContent::LoadHtml { url: url(page), html: String::new(), push_history: true });
-            assert!(state.commit(&url(page), &scope).is_some(), "{page}");
+            assert!(state.commit(&url(page), false, &scope).is_some(), "{page}");
             assert_eq!(*state.rebuild(&target, &scope).client() == Initiator::Browser, browser, "{page}");
         }
     }
@@ -249,8 +260,38 @@ mod tests {
         let scope = Scope::new(vec!["https://a.test".into()], true);
         let mut state = DocumentState::default();
         state.sent(&ToContent::Navigate { request: Request::get(url("https://a.test/typed")).from_client(Initiator::Browser), push_history: true });
-        state.commit(&url("https://a.test/other"), &scope).expect("own site");
-        assert_eq!(state.commit(&url("https://a.test/typed"), &scope).expect("issued").client, Initiator::Browser);
+        state.commit(&url("https://a.test/other"), false, &scope).expect("own site");
+        assert_eq!(state.commit(&url("https://a.test/typed"), false, &scope).expect("issued").client, Initiator::Browser);
+    }
+
+    /// The response decides, whether the renderer says so or not; one it had
+    /// from elsewhere (a service worker's) is what the renderer says.
+    #[test]
+    fn a_sandboxed_response_makes_an_opaque_document() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let elsewhere = Scope::new(vec!["https://b.test".into()], true);
+        let page = url("https://a.test/page");
+        let policy = |value: &str| vec![("content-security-policy".to_string(), value.to_string())];
+        for (headers, claimed, opaque) in [
+            (policy("sandbox allow-scripts"), false, true),
+            (policy("sandbox allow-same-origin"), false, false),
+            (policy("default-src 'self'"), false, false),
+            (policy("default-src 'self'"), true, true),
+        ] {
+            let mut state = DocumentState::default();
+            state.sent(&ToContent::Navigate { request: Request::get(page.clone()).from_client(Initiator::Browser), push_history: true });
+            state.delivered(&page, rabbithole_engine::response_is_opaque(&headers, &page));
+            state.commit(&page, claimed, &elsewhere).expect("issued");
+            assert_eq!(state.opaque, opaque, "{headers:?}");
+            assert_eq!(state.may_use_origin("https://a.test", &elsewhere), !opaque, "{headers:?}");
+            let asked = state.rebuild(&Request::get(url("https://a.test/next")).from_client(Initiator::of(&page)), &elsewhere);
+            assert_eq!(matches!(asked.client(), Initiator::Opaque(Some(_))), opaque, "{headers:?}: {:?}", asked.client());
+            // The next document is judged by its own response.
+            state.sent(&ToContent::Navigate { request: Request::get(page.clone()).from_client(Initiator::Browser), push_history: true });
+            state.delivered(&page, false);
+            state.commit(&page, false, &elsewhere).expect("issued");
+            assert!(!state.opaque);
+        }
     }
 
     #[test]
@@ -285,7 +326,7 @@ mod tests {
             let shown = Url::parse(&crate::gui::reader_page::address(&source)).unwrap();
             let mut state = DocumentState::default();
             state.sent(&ToContent::ShowReader { source, push_history: true, client: client.clone() });
-            assert_eq!(state.commit(&shown, &scope).expect("issued").client, client);
+            assert_eq!(state.commit(&shown, false, &scope).expect("issued").client, client);
         }
     }
 
