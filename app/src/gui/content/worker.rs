@@ -61,9 +61,11 @@ const AHEAD_STEP: f32 = 0.25;
 const AHEAD_KEEP: f32 = 0.75;
 /// When a scroll has ended, top the margins up to the rest margin unless this fraction of it is painted both ways.
 const REST_KEEP: f32 = 0.9;
-/// Speeds are estimated from scroll messages at least this far apart; a longer gap restarts the estimate.
+/// Speeds are estimated from scroll messages at least this far apart; a gap as long as the one that
+/// ends a scroll restarts the estimate. (Shorter gaps are the tab's own turns: the messages of a
+/// long one are read in one burst after it, and the next burst's first message measures them.)
 const VEL_MIN_DT: Duration = Duration::from_millis(4);
-const VEL_MAX_DT: Duration = Duration::from_millis(150);
+const VEL_MAX_DT: Duration = SCROLL_DIR_TTL;
 const VEL_ALPHA: f32 = 0.4;
 
 /// Largest margin ahead, in viewport heights. A tile row of the A50 (1080 px
