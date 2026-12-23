@@ -254,3 +254,18 @@ fn a_hidden_document_runs_no_animation_frames() {
     page.frames(3);
     assert_eq!(page.rasters(), done + 6);
 }
+
+/// The replay comes late: the surface copy it needs may not be had by then.
+/// The canvas is then blank, not stale, and the next frames are drawn.
+#[test]
+fn a_deferred_picture_without_memory_leaves_the_canvas_blank() {
+    let mut page = Page::new("");
+    page.run(LOOP);
+    page.frames(20);
+    assert_eq!(page.rasters(), 6);
+    crate::fail_canvas_allocation(1);
+    assert_eq!(page.eval("canvas.toDataURL()"), "data:,");
+    crate::fail_canvas_allocation(0);
+    page.frames(2);
+    assert_eq!(page.eval("seen() === level(frame)"), "true");
+}
