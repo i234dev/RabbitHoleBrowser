@@ -3508,3 +3508,16 @@ fn path_commands_of_different_types_do_not_interpolate() {
         [at('path(\"M 10 0 H 11\")', 'path(\"M 20 0 V 2\")'), at('path(\"M 0 0 H 10\")', 'path(\"M 10 0 H 20\")'), at('inset(10px)', 'inset(20px round 50%)')].join('|')";
     assert_eq!(eval(&e, &mut page, js), "path(\"M 20 0 V 2\")|path(\"M 5 0 H 15\")|inset(15px round 25%)");
 }
+
+#[test]
+fn if_style_queries_take_wide_keywords_and_failed_values_are_false() {
+    let (e, mut page) = load(
+        "<!doctype html><style>@property --length { syntax: '<length>'; inherits: false; initial-value: 3px; } \
+         #o { --inherited: outer; } #t { --inherited: outer; --x: initial; \
+         --a: if(style(--x: initial): yes; else: no); --b: if(style(--inherited: inherit): yes; else: no); \
+         --c: if(style(--length: initial): yes; else: no); --d: if(style(not (--x: var(--missing))): yes; else: no); \
+         --e: if(media(height <= 999999px): yes; else: no); }</style><div id=o><div id=t></div></div>",
+    );
+    let js = "const c = getComputedStyle(document.getElementById('t')); ['a', 'b', 'c', 'd', 'e'].map(n => c.getPropertyValue('--' + n).trim()).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "yes yes yes yes yes");
+}
