@@ -1,6 +1,9 @@
 //! A `WebAssembly.Module` posted between windows arrives in a document of
 //! the same agent cluster, and as `messageerror` in any other.
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+
 use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Page, Viewport};
 
@@ -31,6 +34,43 @@ fn a_module_reaches_same_origin_frames_and_no_opaque_ones() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     assert_eq!(reports, "'opaque messageerror,same 42'");
+}
+
+/// A frame of another site is told, rather than left waiting, and what is
+/// sent after the module still arrives.
+#[test]
+fn a_module_sent_to_a_cross_site_frame_is_a_messageerror() {
+    const CHILD: &str = r#"<!doctype html><script>
+        var errors = [];
+        addEventListener('messageerror', e => errors.push(e.data + ' ' + e.origin));
+        addEventListener('message', e => parent.postMessage(errors.join() + '; ' + e.data, '*'));
+    </script>"#;
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let Some(Ok(start)) = lines.next() else { continue };
+            while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+            let body = if start.contains(" /child ") { CHILD } else { "" };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let html = format!(r#"<!doctype html><script>var report = ''; addEventListener('message', e => report = e.data);</script>
+        <iframe src="http://localhost:{port}/child" onload="const m = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]));
+            frames[0].postMessage(m, '*'); frames[0].postMessage('after', '*')"></iframe>"#);
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let mut page = engine.load_html(&html, url, Viewport { width: 800.0, height: 600.0 });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while engine.eval_in_page(&mut page, "report") == "''" && std::time::Instant::now() < deadline {
+        engine.tick(&mut page);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(engine.eval_in_page(&mut page, "report"), format!("'null http://127.0.0.1:{port}; after'"));
 }
 
 /// Calling into a same-origin frame that has its own heap is not a
