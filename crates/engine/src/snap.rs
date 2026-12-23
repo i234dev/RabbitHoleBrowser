@@ -781,13 +781,11 @@ impl crate::Engine {
     /// CSS Conditional 5: the scroll state queried is a snapshot taken as
     /// the rendering updates; one that changed restyles its container.
     pub(crate) fn update_scroll_states(&self, page: &mut Page) {
-        if !page.incr.has_containers {
+        // (The containers of the last layout: other pages do no work here.)
+        if !page.incr.has_containers || !page.state.containers.values().any(|c| c.scroll_state.is_some()) {
             return;
         }
         self.flush_layout(page);
-        if !page.state.containers.values().any(|c| c.scroll_state.is_some()) {
-            return;
-        }
         self.resnap_after_layout(page);
         let found = scroll_snapshots(page);
         if found != page.scroll_snapshots {
