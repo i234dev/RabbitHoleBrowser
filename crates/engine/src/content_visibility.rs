@@ -325,13 +325,23 @@ impl Engine {
     /// The same for contents hidden by `content-visibility: hidden`: they
     /// stay laid out, though never painted, until the next frame.
     pub(crate) fn lay_out_hidden(&self, page: &mut Page, node: NodeId) {
-        let mut added = false;
-        let mut cur = page.doc.flat_parent(node);
-        while let Some(a) = cur {
-            if page.styles.get(a).is_some_and(|s| s.content_visibility_hidden && !s.content_visibility_auto) {
-                added |= page.doc.forced_contents.insert(a);
+        // Nothing under `display: none` gets a box however it is laid out,
+        // and a `display: contents` element has none of its own.
+        let mut hidden = Vec::new();
+        let mut cur = Some(node);
+        while let Some(a) = cur.filter(|&a| a != Document::ROOT) {
+            let Some(s) = page.styles.get(a) else { return };
+            if s.display.is_none() || a == node && s.display == rabbithole_style::Display::Contents {
+                return;
+            }
+            if a != node && s.content_visibility_hidden && !s.content_visibility_auto {
+                hidden.push(a);
             }
             cur = page.doc.flat_parent(a);
+        }
+        let mut added = false;
+        for a in hidden {
+            added |= page.doc.forced_contents.insert(a);
         }
         if added {
             page.incr.invalidate_layout();

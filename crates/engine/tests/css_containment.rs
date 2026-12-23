@@ -297,3 +297,18 @@ fn resize_observers_wait_for_skipped_contents_to_be_rendered() {
     e.update_rendering(&mut page);
     assert_eq!(eval(&e, &mut page, "seen.join()"), "50,100");
 }
+
+#[test]
+fn forced_hidden_contents_are_not_hit_and_boxless_elements_force_nothing() {
+    let (e, mut page) = load(
+        "<!doctype html><body style='margin:0; font: 20px monospace'><div id=h style='content-visibility: hidden; height: 100px'><div id=n style='display: none'></div><div style='display: none'><span id=m>x</span></div><div id=k style='display: contents'></div><p id=p style='margin: 0'>word word</p></div>",
+    );
+    e.update_rendering(&mut page);
+    let layouts = |page: &rabbithole_engine::Page| page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+    let before = layouts(&page);
+    assert_eq!(eval(&e, &mut page, "[n.getBoundingClientRect().width, m.offsetWidth, k.getClientRects().length].join()"), "0,0,0");
+    assert_eq!(layouts(&page), before);
+    let hit = "(() => { const r = p.getBoundingClientRect(), x = r.left + 25, y = r.top + 10; const c = document.caretPositionFromPoint(x, y); return [r.height > 0, c !== null && c.offsetNode === p.firstChild]; })().join()";
+    assert_eq!(eval(&e, &mut page, hit), "true,false");
+    assert_eq!(eval(&e, &mut page, "(() => { const r = p.getBoundingClientRect(), x = r.left + 25, y = r.top + 10; return [document.elementFromPoint(x, y).id, document.elementsFromPoint(x, y).includes(p)]; })().join()"), "h,false");
+}
