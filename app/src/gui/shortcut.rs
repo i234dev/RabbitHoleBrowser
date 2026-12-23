@@ -11,7 +11,7 @@
 
 use rabbithole_engine::dom::Document;
 use rabbithole_engine::gfx::Image;
-use rabbithole_engine::net::{site_of, Fetcher, Url};
+use rabbithole_engine::net::{site_of, CredentialsMode, Destination, Fetcher, Initiator, Request, Url};
 use rabbithole_engine::Page;
 
 /// Edge of the icon handed to the launcher.
@@ -240,13 +240,21 @@ pub fn shortcut_id(url: &str) -> String {
     format!("rh-{h:016x}")
 }
 
-fn fetch_text(f: &Fetcher, url: &Url) -> Option<String> {
-    let r = f.fetch(url).ok().filter(|r| r.status == 200 && r.body.len() <= (1 << 20))?;
+/// A request the page makes, not the user.
+fn page_request(page: &Url, url: &Url, dest: Destination) -> Request {
+    Request::get(url.clone()).from_client(Initiator::of(page)).with_dest(dest)
+}
+
+/// The manifest, without credentials.
+fn fetch_text(f: &Fetcher, page: &Url, url: &Url) -> Option<String> {
+    let mut request = page_request(page, url, Destination::Empty);
+    request.credentials = CredentialsMode::Omit;
+    let r = f.request(&request).ok().filter(|r| r.status == 200 && r.body.len() <= (1 << 20))?;
     String::from_utf8(r.body).ok()
 }
 
-fn fetch_icon(f: &Fetcher, c: &IconCandidate) -> Option<IconPixels> {
-    let r = f.fetch(&c.url).ok().filter(|r| r.status == 200 && r.body.len() <= MAX_ICON_BYTES)?;
+fn fetch_icon(f: &Fetcher, page: &Url, c: &IconCandidate) -> Option<IconPixels> {
+    let r = f.request(&page_request(page, &c.url, Destination::Image)).ok().filter(|r| r.status == 200 && r.body.len() <= MAX_ICON_BYTES)?;
     let img = Image::decode(&r.body)?;
     Some(to_icon_pixels(&img))
 }
@@ -260,7 +268,7 @@ pub fn build(fetcher: &Fetcher, links: &PageLinks) -> Shortcut {
         fetcher.local_files = rabbithole_engine::net::LocalFiles::Refused;
     }
     let fetcher = &fetcher;
-    let manifest = links.manifest.as_ref().and_then(|u| fetch_text(fetcher, u).map(|t| parse_manifest(&t, u))).unwrap_or_default();
+    let manifest = links.manifest.as_ref().and_then(|u| fetch_text(fetcher, &links.page, u).map(|t| parse_manifest(&t, u))).unwrap_or_default();
     let host = links.page.host.clone();
     let label = manifest
         .name
@@ -272,7 +280,7 @@ pub fn build(fetcher: &Fetcher, links: &PageLinks) -> Shortcut {
     let url = manifest.start_url.filter(|u| site_of(&u.host) == site_of(&links.page.host)).unwrap_or_else(|| links.page.clone());
     let mut candidates = rank_icons(manifest.icons);
     candidates.extend(rank_icons(links.icons.clone()));
-    let icon = candidates.iter().take(5).find_map(|c| fetch_icon(fetcher, c)).unwrap_or_else(|| letter_icon(&label));
+    let icon = candidates.iter().take(5).find_map(|c| fetch_icon(fetcher, &links.page, c)).unwrap_or_else(|| letter_icon(&label));
     let url = url.to_string();
     Shortcut { id: shortcut_id(&url), label, url, icon }
 }
@@ -283,6 +291,39 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn the_manifest_and_icon_are_requests_of_the_page() {
+        use std::io::{Read, Write};
+        use rabbithole_engine::net::CookieJar;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = [0u8; 4096];
+                let n = stream.read(&mut head).unwrap_or(0);
+                let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+                log.lock().unwrap().push((head.split_whitespace().nth(1).unwrap_or_default().to_string(), head.contains("cookie:")));
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let at = |path: &str| u(&format!("http://127.0.0.1:{port}{path}"));
+        let jar = std::sync::Arc::new(std::sync::Mutex::new(CookieJar::new()));
+        jar.lock().unwrap().store_from_headers(&at("/"), &["s=1; SameSite=Strict; Path=/".into()]);
+        let mut fetcher = Fetcher::isolated();
+        fetcher.cookies = Some(jar);
+        for (page, icon_path, cookie) in [(format!("http://localhost:{port}/"), "/cross.png", false), (format!("http://127.0.0.1:{port}/"), "/own.png", true)] {
+            let links = PageLinks { page: u(&page), title: "T".into(), manifest: Some(at("/m.json")), icons: vec![IconCandidate { url: at(icon_path), size: None }] };
+            seen.lock().unwrap().clear();
+            build(&fetcher, &links);
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.iter().find(|s| s.0 == icon_path).map(|s| s.1), Some(cookie), "{page}: {seen:?}");
+            assert_eq!(seen.iter().find(|s| s.0 == "/m.json").map(|s| s.1), Some(false), "a manifest goes without credentials: {seen:?}");
+        }
     }
 
     #[test]

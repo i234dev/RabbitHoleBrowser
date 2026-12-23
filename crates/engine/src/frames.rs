@@ -1030,6 +1030,7 @@ impl Engine {
         let id = page.frames.children.get(i)?.id;
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
         child.pointer.touch_compat = page.pointer.touch_compat;
+        child.pointer.automatic = page.pointer.automatic;
         let r = {
             let _g = AncestorGuard::push(page);
             let _detached = DetachedFrameGuard::push(&mut child);
@@ -2541,7 +2542,7 @@ impl Engine {
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
-        if child.url.scheme == "about" && child.url.path == "blank"
+        if child.url.is_blank_document()
             && child.base_url == child.url && child.doc.fallback_base.is_none() {
             child.inherit_about_base(frame_document_base(page));
         }
@@ -2650,7 +2651,7 @@ impl Engine {
 
     fn navigate_frame_action(&self, page: &mut Page, node: NodeId, navigation: FrameNavigation) {
         match navigation {
-            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url),
+            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url, None),
             FrameNavigation::ReloadSrcdoc(url) => self.reload_frame_srcdoc(page, node, url),
             FrameNavigation::Load(request) => self.navigate_frame_request(page, node, *request),
             FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator, user_activation } => {
@@ -2727,10 +2728,10 @@ impl Engine {
     }
 
     /// Load `url` in the frame hosted by `node`.
-    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url) {
+    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url, policy: Option<rabbithole_net::ReferrerPolicy>) {
         let mut request = Request::get(url).with_user_activation(false);
         if let Some(child) = page.frames.get(node).and_then(|frame| frame.page.as_ref()) {
-            request = request.with_referer(child.url.clone()).from_client(child.client());
+            request = request.with_referer(child.url.clone()).from_client(child.client()).with_referrer_policy(policy.unwrap_or(child.referrer_policy));
         }
         self.navigate_frame_request(page, node, request);
     }
@@ -2933,8 +2934,8 @@ impl Engine {
         };
         page.frames.children[index].dirty = true;
         let action = match up.action {
-            crate::ClickAction::Navigate { url, new_tab: false } => {
-                self.navigate_frame_node(page, node, url);
+            crate::ClickAction::Navigate { url, new_tab: false, referrer_policy } => {
+                self.navigate_frame_node(page, node, url, referrer_policy);
                 crate::ClickAction::Changed
             }
             crate::ClickAction::Submit { form, submitter } => {
@@ -2944,7 +2945,14 @@ impl Engine {
                 }
                 crate::ClickAction::Changed
             }
-            a @ crate::ClickAction::Navigate { .. } => a,
+            // A new tab is asked for by the document that has the link.
+            crate::ClickAction::Navigate { url, referrer_policy, .. } => {
+                if let Some(child) = page.frames.children[index].page.as_ref().filter(|_| !page.pointer.automatic) {
+                    out.new_windows.push(Request::get(url).with_referer(child.navigation_source_url()).from_client(child.client())
+                        .with_referrer_policy(referrer_policy.unwrap_or(child.referrer_policy)));
+                }
+                crate::ClickAction::Changed
+            }
             _ => crate::ClickAction::Changed,
         };
         self.frame_side_effects(page, node, o, &mut out);

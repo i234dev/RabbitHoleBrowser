@@ -231,7 +231,7 @@ impl HostEnv for MockEnv {
         }
         Ok(())
     }
-    fn open_window(&mut self, url: Url) {
+    fn open_window(&mut self, url: Url, _: bool) {
         self.opened.push(url.to_string());
     }
     fn focus_node(&mut self, node: Option<NodeId>) {

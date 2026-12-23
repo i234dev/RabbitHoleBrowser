@@ -255,6 +255,16 @@ mod tests {
     }
 
     #[test]
+    fn an_opaque_client_is_blocked_like_its_creator() {
+        rabbithole_adblock::ensure_ready();
+        let mut r = Request::get(u("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"));
+        r.dest = Destination::Script;
+        r.set_client(crate::Initiator::Opaque(Some(u("https://page.test/"))));
+        assert!(should_block(&r));
+        assert!(should_block_websocket(&u("wss://pagead2.googlesyndication.com/s"), r.client()) == should_block_websocket(&u("wss://pagead2.googlesyndication.com/s"), &crate::Initiator::of(&u("https://page.test/"))));
+    }
+
+    #[test]
     fn fast_paths_skip_the_engine() {
         rabbithole_adblock::ensure_ready();
         // Navigations are never blocked.

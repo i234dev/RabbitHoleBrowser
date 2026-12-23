@@ -15,7 +15,6 @@ use rabbithole_engine::script::{
 };
 
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
-use crate::gui::browsing_context::BlankOrigin;
 use crate::gui::content::{ContentSettings, FromContent, ToContent, ViewSize};
 
 mod cache;
@@ -360,8 +359,8 @@ pub enum RpcCall {
     // Registry calls of the worker
     Ready { id: u64 },
     Acknowledge { id: u64, ticket: u64 },
-    PrepareBlank { id: u64, seed: BlankOrigin },
-    AllowJavascript { id: u64, key: String },
+    PrepareBlank { id: u64, ticket: u64 },
+    AllowJavascript { id: u64, ticket: u64 },
     // `CookieBroker`
     CookieRequestHeader { url: Url, ctx: CookieContext },
     CookieStoreResponse { url: Url, ctx: CookieContext, values: Vec<String> },
@@ -724,8 +723,8 @@ impl Encode for RpcCall {
             RpcCall::WindowDocumentChanged { id, url, origin } => { w.tag(8); id.encode(w); url.encode(w); origin.encode(w); }
             RpcCall::Ready { id } => { w.tag(9); id.encode(w); }
             RpcCall::Acknowledge { id, ticket } => { w.tag(10); id.encode(w); ticket.encode(w); }
-            RpcCall::PrepareBlank { id, seed } => { w.tag(11); id.encode(w); seed.encode(w); }
-            RpcCall::AllowJavascript { id, key } => { w.tag(12); id.encode(w); key.encode(w); }
+            RpcCall::PrepareBlank { id, ticket } => { w.tag(11); id.encode(w); ticket.encode(w); }
+            RpcCall::AllowJavascript { id, ticket } => { w.tag(12); id.encode(w); ticket.encode(w); }
             RpcCall::CookieRequestHeader { url, ctx } => { w.tag(13); url.encode(w); ctx.encode(w); }
             RpcCall::CookieStoreResponse { url, ctx, values } => { w.tag(14); url.encode(w); ctx.encode(w); values.encode(w); }
             RpcCall::CookieScript { url } => { w.tag(15); url.encode(w); }
@@ -766,8 +765,8 @@ impl Decode for RpcCall {
             8 => RpcCall::WindowDocumentChanged { id: u64::decode(r)?, url: Url::decode(r)?, origin: String::decode(r)? },
             9 => RpcCall::Ready { id: u64::decode(r)? },
             10 => RpcCall::Acknowledge { id: u64::decode(r)?, ticket: u64::decode(r)? },
-            11 => RpcCall::PrepareBlank { id: u64::decode(r)?, seed: BlankOrigin::decode(r)? },
-            12 => RpcCall::AllowJavascript { id: u64::decode(r)?, key: String::decode(r)? },
+            11 => RpcCall::PrepareBlank { id: u64::decode(r)?, ticket: u64::decode(r)? },
+            12 => RpcCall::AllowJavascript { id: u64::decode(r)?, ticket: u64::decode(r)? },
             13 => RpcCall::CookieRequestHeader { url: Url::decode(r)?, ctx: CookieContext::decode(r)? },
             14 => RpcCall::CookieStoreResponse { url: Url::decode(r)?, ctx: CookieContext::decode(r)?, values: Vec::<String>::decode(r)? },
             15 => RpcCall::CookieScript { url: Url::decode(r)? },
@@ -1072,7 +1071,7 @@ mod tests {
             RpcCall::WindowNavigate { source: 1, target: 2, url: url("https://a.example.test/"), replace: true },
             RpcCall::WindowPostMessage { source: 1, target: 2, data: "{}".into(), target_origin_key: Some("k".into()) },
             RpcCall::WindowDocumentChanged { id: 1, url: url("about:blank"), origin: "null".into() },
-            RpcCall::PrepareBlank { id: 1, seed: BlankOrigin { origin: "o".into(), key: "k".into(), base_url: url("https://a.example.test/") } },
+            RpcCall::PrepareBlank { id: 1, ticket: 3 },
             RpcCall::CookieRequestHeader { url: url("https://a.example.test/"), ctx: CookieContext::new(&Initiator::Browser, &url("https://a.example.test/"), true, "GET") },
             RpcCall::CookieStoreResponse { url: url("https://a.example.test/"), ctx: CookieContext::default(), values: vec!["a=b".into(), "c=d; Secure".into()] },
             RpcCall::CookieStoreScript { url: url("https://a.example.test/"), value: "x=y".into() },

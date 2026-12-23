@@ -1393,6 +1393,16 @@ impl Url {
         is_special_scheme(&self.scheme)
     }
 
+    /// `about:blank`, or `about:` with no path, which loads the same way.
+    pub fn is_blank_document(&self) -> bool {
+        self.scheme == "about" && matches!(self.path.as_str(), "blank" | "")
+    }
+
+    /// A blank or `srcdoc` document: it takes after its creator.
+    pub fn is_inherited_document(&self) -> bool {
+        self.is_blank_document() || (self.scheme == "about" && self.path == "srcdoc")
+    }
+
     pub fn is_http(&self) -> bool {
         self.scheme == "http" || self.scheme == "https"
     }

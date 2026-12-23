@@ -257,7 +257,7 @@ impl App {
     /// A browser-generated page carries the address it represents. A web
     /// document outside its site, on the other hand, must be retired. Only
     /// an idempotent navigation may be corrected and only once.
-    pub(super) fn commit_needs_swap(&mut self, idx: usize, url: &Url, push_history: bool) -> bool {
+    pub(super) fn commit_needs_swap(&mut self, idx: usize, url: &Url, push_history: bool, source: &crate::profile::EntrySource) -> bool {
         if !sites::active() {
             return false;
         }
@@ -289,7 +289,8 @@ impl App {
         let tab = &mut self.tabs[idx];
         tab.redirect_swapped = true;
         tab.loading = Some(url.clone());
-        tab.send(ToContent::Navigate { request: Request::get(url.clone()), push_history });
+        // The same load again, for whom it was made.
+        tab.send(ToContent::Navigate { request: source.request(url.clone()), push_history });
         true
     }
 }
