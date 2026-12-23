@@ -2103,7 +2103,8 @@ impl Loader {
             let origin = self.initiator.as_ref().map(|u| u.origin());
             let cors_ok = |u: &Url, resp: &rabbithole_net::Response| -> bool {
                 let Some(origin) = &origin else { return true };
-                if u.origin() == *origin || u.scheme == "data" {
+                // A redirect may have left the origin the URL names.
+                if u.scheme == "data" || u.origin() == *origin && resp.url.origin() == *origin {
                     return true;
                 }
                 let header = |name: &str| resp.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim().to_string());

@@ -74,6 +74,7 @@ mod document;
 mod admission;
 mod frame_gate;
 mod local_file;
+mod response;
 use admission::{Choice, Slot};
 
 // On Windows the session driver cannot tee the renderers' stderr. Count
@@ -2252,6 +2253,10 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         Ok(boundary) => boundary,
         Err(e) => return fail(e),
     };
+    if let Err(why) = response::limit_request(&mut plan.request) {
+        process.refuse("network", why);
+        return fail(FetchError::Other(format!("refused by the browser: {why}")));
+    }
     let fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
     let check = has_check.then(|| {
         let (process, stream) = (process.clone(), stream.clone());
@@ -2301,6 +2306,12 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         return;
     }
+    if !response::cors_allows(&plan.request, &response) {
+        if let Some(abort) = lock(&stream.abort).take() {
+            abort();
+        }
+        return fail(FetchError::Cors("a cross-origin font needs the server's permission".into()));
+    }
     let scope = OrbScope { tab: tab.as_ref().map(|t| (t.tab, t.epoch)), credentials: plan.credentials };
     let check = orb_gate(process, stream, scope, &plan.request, &mut response);
     // Admission and parsing may have outlived their initiating document.
@@ -2330,6 +2341,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             return fail(e);
         }
     }
+    response::trim_headers(&plan.request, &mut response);
     use rabbithole_engine::net::ResponseType;
     if response.kind == ResponseType::Opaque {
         // Check the entire chain above, then keep the final location private.
@@ -2711,6 +2723,8 @@ fn run_window_call(process: &Process, scope: &Scope, entry: &TabEntry, binding: 
 // exercises its Binder bootstrap through the device lab instead.
 #[cfg(all(test, unix, not(target_os = "android")))]
 pub(crate) mod tests {
+    mod response;
+
     use super::*;
     use crate::gui::content::{ContentHandle, ViewSize};
     use rabbithole_engine::gfx::Color;
