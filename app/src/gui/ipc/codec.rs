@@ -1646,7 +1646,7 @@ impl Encode for FromContent {
         match self {
             FromContent::Frame(frame) => { w.tag(0); encode_frame(frame, w, true); }
             FromContent::VideoReady => w.tag(1),
-            FromContent::Committed { url, title, push_history, source } => { w.tag(2); url.encode(w); title.encode(w); push_history.encode(w); source.client.encode(w); source.referrer.encode(w); }
+            FromContent::Committed { url, title, push_history, source, opaque } => { w.tag(2); url.encode(w); title.encode(w); push_history.encode(w); source.client.encode(w); source.referrer.encode(w); opaque.encode(w); }
             FromContent::Loading(phase) => { w.tag(3); phase.map(str::to_string).encode(w); }
             FromContent::Title(title) => { w.tag(4); title.encode(w); }
             FromContent::UrlChanged { url, push_history } => { w.tag(5); url.encode(w); push_history.encode(w); }
@@ -1714,7 +1714,7 @@ impl FromContent {
             0 if !allow_inline_frame => return Err(WireError::Invalid("frame requires an image credit")),
             0 => FromContent::Frame(decode_frame(r, None)?),
             1 => FromContent::VideoReady,
-            2 => FromContent::Committed { url: Url::decode(r)?, title: String::decode(r)?, push_history: bool::decode(r)?, source: crate::profile::EntrySource { client: Initiator::decode(r)?, referrer: Option::<Url>::decode(r)? } },
+            2 => FromContent::Committed { url: Url::decode(r)?, title: String::decode(r)?, push_history: bool::decode(r)?, source: crate::profile::EntrySource { client: Initiator::decode(r)?, referrer: Option::<Url>::decode(r)? }, opaque: bool::decode(r)? },
             3 => FromContent::Loading(Option::<String>::decode(r)?.map(|s| known(&PHASES, &s))),
             4 => FromContent::Title(String::decode(r)?),
             5 => FromContent::UrlChanged { url: Url::decode(r)?, push_history: bool::decode(r)? },
@@ -1996,7 +1996,7 @@ mod tests {
         vec![
             F::Frame(frame()),
             F::VideoReady,
-            F::Committed { url: url("https://example.test/"), title: "T".into(), push_history: true, source: Default::default() },
+            F::Committed { url: url("https://example.test/"), title: "T".into(), push_history: true, source: Default::default(), opaque: true },
             F::Loading(Some("Loading images")),
             F::Title("título".into()),
             F::UrlChanged { url: url("https://example.test/#a"), push_history: false },

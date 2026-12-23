@@ -2097,7 +2097,7 @@ impl Worker {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.remote.reset();
-        self.send(FromContent::Committed { url: page.url.clone(), title, push_history, source: self.committing.clone() });
+        self.send(FromContent::Committed { url: page.url.clone(), title, push_history, source: self.committing.clone(), opaque: matches!(page.client(), rabbithole_engine::net::Initiator::Opaque(_)) });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
         self.consent = self.consent_choice(&page).map(|c| ConsentDriver::new(c, Instant::now()));

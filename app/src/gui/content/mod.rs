@@ -425,8 +425,9 @@ pub enum FromContent {
     /// whether a listener cancelled it, and the effective `touch-action`
     /// bits at the touch point (see `touch::TOUCH_ACTION_*`).
     TouchAck { seq: u32, prevented: bool, touch_action: u8 },
-    /// A new document replaced the old one (first paint follows).
-    Committed { url: Url, title: String, push_history: bool, source: EntrySource },
+    /// A new document replaced the old one (first paint follows). `opaque`:
+    /// its origin is, whatever its address (a sandboxed response).
+    Committed { url: Url, title: String, push_history: bool, source: EntrySource, opaque: bool },
     /// Load progress after the commit (None = finished).
     Loading(Option<&'static str>),
     Title(String),

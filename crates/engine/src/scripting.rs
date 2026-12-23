@@ -306,8 +306,9 @@ impl AsyncScriptLoads {
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => Err(FetchError::Other("async script download interrupted".to_owned())),
             };
+            let origin = self.loader.document_origin(&self.initiator);
             for mut script in fetch.scripts.drain(..) {
-                script.finish_fetch(&result);
+                script.finish_fetch(&result, &origin);
                 ready.push_back(script);
             }
             false
@@ -823,6 +824,9 @@ impl EngineEnv<'_> {
         // `rel=opener`, `_blank` forms open with no opener.
         let blank = target.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("_blank"));
         let fresh = blank || target.as_deref().is_some_and(|name| !name.starts_with('_'));
+        if fresh && self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_POPUPS != 0 {
+            return;
+        }
         if fresh && self.engine.aux_windows && !self.engine.has_remote_parent() {
             let has = |token: &str| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token));
             let noopener = has("noopener") || has("noreferrer") || (blank && !has("opener"));
@@ -1010,6 +1014,7 @@ impl HostEnv for EngineEnv<'_> {
         LinkedSheet::Text(sheet.applicable(doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks, &origin).unwrap_or_else(|| "".into()))
     }
     fn opaque_origin(&self) -> bool { self.page.frame_origin_sandboxed }
+    fn author_scripts_disabled(&self) -> bool { self.page.frame_scripts_disabled }
     fn storage_denied(&self) -> bool { crate::frames::storage_origin(self.page).is_none() }
     fn origin_identity(&self) -> String { crate::frames::page_origin(self.page) }
     fn sandbox_flags(&self) -> u32 { self.page.frame_sandbox_flags }
@@ -4030,6 +4035,28 @@ impl EngineEnv<'_> {
         };
         if matches!(own, Initiator::Opaque(_)) || !kept {
             req.set_client(own);
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_client_tests {
+    use super::*;
+
+    /// A request that names no client goes out as the document's own.
+    #[test]
+    fn a_request_without_a_client_is_the_documents() {
+        let engine = Engine::new_bundled_fonts_only();
+        let url = Url::parse("https://example.test/").unwrap();
+        let mut page = engine.build_page_unscripted(engine.loader.load_html("", url.clone(), Viewport { width: 10.0, height: 10.0 }), Viewport { width: 10.0, height: 10.0 });
+        for sandboxed in [false, true] {
+            page.frame_origin_sandboxed = sandboxed;
+            page.frame_origin = sandboxed.then(|| "null".to_string());
+            let own = page.client();
+            assert_eq!(matches!(own, Initiator::Opaque(_)), sandboxed, "{own:?}");
+            let mut request = Request::get(url.clone());
+            EngineEnv { engine: &engine, page: &mut page }.stamp_client(&mut request);
+            assert_eq!(request.client(), &own);
         }
     }
 }

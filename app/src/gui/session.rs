@@ -1463,6 +1463,69 @@ mod initiator_tests {
         assert_eq!(of("/other"), [("s=1; l=1", "none", "")]);
     }
 
+    /// What the user opens from a page whose response sandboxes it is asked
+    /// for as an opaque origin's, not as its address's.
+    fn links_of_a_sandboxed_page() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Default::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let set = match path.as_str() {
+                        "/set" => "Set-Cookie: s=1; SameSite=Strict\r\n",
+                        "/sandboxed" => "Content-Security-Policy: sandbox allow-scripts\r\n",
+                        _ => "",
+                    };
+                    log.lock().unwrap().push((path, get("cookie"), get("sec-fetch-site")));
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 11\r\n\r\n<p>page</p>");
+                });
+            }
+        });
+        let app = format!("http://127.0.0.1:{port}");
+        let mut s = Session::new(None, false).unwrap();
+        let mut failed = s.run_script(&format!("open {app}/set\nwait-load 20\nopen {app}/plain\nwait-load 20"));
+        assert_eq!(s.app.page_on_screen(), Initiator::of(&Url::parse_absolute(&format!("{app}/")).unwrap()));
+        s.app.follow_link(Url::parse_absolute(&format!("{app}/from-plain")).unwrap(), true);
+        failed += s.run_script(&format!("wait 2\nopen {app}/sandboxed\nwait-load 20"));
+        assert!(matches!(s.app.page_on_screen(), Initiator::Opaque(_)), "{:?}", s.app.page_on_screen());
+        s.app.follow_link(Url::parse_absolute(&format!("{app}/from-sandboxed")).unwrap(), true);
+        failed += s.run_script(&format!("wait 2\nopen {app}/plain\nwait-load 20"));
+        assert!(matches!(s.app.page_on_screen(), Initiator::Page(_)), "the next document is judged by its own response");
+        s.finish();
+        assert_eq!(failed, 0);
+        let seen = seen.lock().unwrap().clone();
+        let of = |path: &str| seen.iter().filter(|r| r.0 == path).map(|r| (r.1.as_str(), r.2.as_str())).collect::<Vec<_>>();
+        assert_eq!(of("/from-plain"), [("s=1", "same-origin")]);
+        assert_eq!(of("/from-sandboxed"), [("", "cross-site")]);
+    }
+
+    #[test]
+    fn links_of_a_page_sandboxed_by_its_response_are_an_opaque_origins() {
+        links_of_a_sandboxed_page();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn links_of_a_page_sandboxed_by_its_response_are_an_opaque_origins_with_renderers() {
+        let _host = crate::gui::ipc::host::tests::TestHost::new(crate::gui::ipc::host::ProcessModel::Site, 12);
+        links_of_a_sandboxed_page();
+    }
+
     #[test]
     fn the_reader_view_is_not_a_browser_page_for_its_links() {
         if crate::gui::ipc::sites::active() { return; }

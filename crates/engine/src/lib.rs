@@ -19,7 +19,7 @@ pub mod forms;
 pub mod frames;
 mod geometry;
 pub use permissions_policy::{delegated_features, feature_bit, own_features, FeatureSet, FrameContainer, ALL_FEATURES, MAX_ALLOW, MAX_PERMISSIONS_HEADER};
-pub use frames::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
+pub use frames::{response_is_opaque, allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 mod home;
 mod service_worker_navigation;
 mod storage_broker;
@@ -529,6 +529,9 @@ pub struct ScriptSource {
     /// An external script whose fetch failed (network error or HTTP
     /// error status): it does not run and gets an `error` event.
     pub failed: bool,
+    /// An external script's `integrity` attribute, as the element had it
+    /// when the script was planned.
+    pub integrity: Option<String>,
 }
 
 impl ScriptSource {
@@ -539,10 +542,19 @@ impl ScriptSource {
         }
     }
 
-    fn finish_fetch(&mut self, result: &Result<Response, FetchError>) {
+    /// Take the fetched script of a document of origin `origin`.
+    fn finish_fetch(&mut self, result: &Result<Response, FetchError>, origin: &str) {
         self.fetched = true;
+        let refused = match (&self.integrity, result) {
+            (Some(metadata), Ok(resp)) => resp.status < 400 && !rabbithole_script::script_integrity_allows(metadata, self.cors.is_some(), origin, resp),
+            _ => false,
+        };
         self.opaque = result.as_ref().is_ok_and(|resp| resp.opaque);
         match result {
+            _ if refused => {
+                self.source.clear();
+                self.failed = true;
+            }
             Ok(resp) if resp.status < 400 && !self.is_module => {
                 self.source = rabbithole_net::decode_script(&resp.body, resp.charset.as_deref(), self.script_encoding);
             }
@@ -790,11 +802,7 @@ pub(crate) fn page_files(local: bool) -> LocalFiles {
 /// with a known hash needs a response the document may read (same origin, or
 /// one that passed CORS) whose body matches.
 fn sri_allows(metadata: &str, readable: bool, body: &[u8]) -> bool {
-    let known = metadata.split_ascii_whitespace().any(|item| {
-        let alg = item.split('-').next().unwrap_or("");
-        ["sha256", "sha384", "sha512"].iter().any(|a| alg.eq_ignore_ascii_case(a))
-    });
-    !known || readable && rabbithole_script::integrity_matches(metadata, body)
+    !rabbithole_script::integrity_has_hash(metadata) || readable && rabbithole_script::integrity_matches(metadata, body)
 }
 
 #[derive(Clone)]
@@ -990,6 +998,9 @@ pub struct LoadedPage {
     pub reporting_endpoints: Vec<(String, String)>,
     /// The Resource Timing records of this document's own requests.
     pub resource_timings: ResourceTimings,
+    /// The sandboxing the document was loaded under: its requests were made
+    /// for it, and the page takes it.
+    pub(crate) sandbox: frames::DocumentSandbox,
 }
 
 impl LoadedPage {
@@ -998,6 +1009,10 @@ impl LoadedPage {
     pub fn bind_loader(&self, loader: &Loader) -> Loader {
         let mut loader = loader.clone();
         loader.report_to(&self.resource_timings);
+        loader.sandbox = self.sandbox;
+        if self.sandbox.opaque_origin {
+            loader.initiator = Some(self.url.clone());
+        }
         loader
     }
 }
@@ -1133,9 +1148,10 @@ impl Loader {
         // Subresources follow the response's Referrer-Policy (a <meta
         // name=referrer> found while loading overrides it).
         let header_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
-        // (A response's own restrictions, a CSP `sandbox`, would be added to
-        // `self.sandbox` here, ahead of the first request of its document.)
-        let bound = Loader { initiator: Some(resp.url.clone()), origin: None, client: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), ..self.clone() };
+        // The response's own restrictions bind its document's first request.
+        let sandbox = self.sandbox.restrict(frames::response_sandbox(&resp.headers, &resp.url));
+        let load_scripts = self.load_scripts && !sandbox.scripts_disabled;
+        let bound = Loader { initiator: Some(resp.url.clone()), origin: None, client: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), sandbox, load_scripts, ..self.clone() };
         bound.load_response_bound(resp, viewport)
     }
 
@@ -1374,6 +1390,7 @@ impl Loader {
         doc.css_font_faces = css_font_faces;
 
         LoadedPage {
+            sandbox: self.sandbox,
             url,
             base_url,
             srcdoc: None,
@@ -1899,6 +1916,9 @@ impl Loader {
     }
 
     fn font_client(&self) -> Initiator {
+        if self.sandbox.opaque_origin {
+            return Initiator::Opaque(self.initiator.clone().filter(Url::is_http));
+        }
         self.client.clone().or_else(|| self.initiator.as_ref().map(Initiator::of)).unwrap_or_default()
     }
 
@@ -2443,7 +2463,7 @@ impl Loader {
             let mut caches = self.caches.lock().unwrap();
             // Fonts are fetched in CORS mode (CSS Fonts 4 §4.9): a
             // cross-origin font needs the server's permission.
-            let origin = self.initiator.as_ref().map(|u| u.origin());
+            let origin = self.client_origin();
             let cors_ok = |u: &Url, resp: &rabbithole_net::Response| -> bool {
                 let Some(origin) = &origin else { return true };
                 // A redirect may have left the origin the URL names.
@@ -2515,9 +2535,18 @@ impl Loader {
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = MAX_SCRIPT_BYTES;
         let results = fetcher.request_many(&requests, 6);
+        let origin = self.document_origin(page_url);
         for (idx, index) in external {
-            scripts[idx].finish_fetch(&results[index]);
+            scripts[idx].finish_fetch(&results[index], &origin);
         }
+    }
+
+    /// The serialized origin of the document at `url` this loader loads for.
+    fn document_origin(&self, url: &Url) -> String {
+        if self.sandbox.opaque_origin {
+            return "null".into();
+        }
+        self.client.as_ref().and_then(Initiator::origin).unwrap_or_else(|| url.origin())
     }
 
     fn script_request(&self, url: Url, initiator: &Url, script: &ScriptSource) -> Request {
@@ -2578,11 +2607,13 @@ impl Loader {
                 opaque: false,
                 fetched: false,
                 failed: false,
+                integrity: None,
             });
             match rabbithole_script::script_reference(el).map(str::trim).filter(|s| !s.is_empty()) {
                 Some(src) => match document_base.as_ref().unwrap_or(fallback_base).join(src) {
                     Some(u) => {
                         out[idx].url = Some(u);
+                        out[idx].integrity = el.attr("integrity").filter(|v| !v.trim().is_empty()).map(str::to_owned);
                         if !is_module && el.ns == rabbithole_dom::Namespace::Html {
                             out[idx].script_encoding = el.attr("charset").and_then(rabbithole_net::script_encoding);
                         }
@@ -3286,6 +3317,7 @@ impl Engine {
             }
         }
         let has_dynamic_rules = loaded.sheets.iter().any(sheet_has_dynamic_rules);
+        let loaded_sandbox = loaded.sandbox;
         let mut frame = self.frame_context.borrow_mut().take();
         let inherited_policy = frame.as_mut().and_then(|f| f.inherited_policy.take());
         // Documents with a local scheme inherit their creator's policies,
@@ -3386,6 +3418,21 @@ impl Engine {
             page.frame_forms_disabled = true;
             page.frame_scripts_disabled = true;
         }
+        // What the document was loaded under, on top of its container's.
+        if loaded_sandbox.opaque_origin && !page.frame_origin_sandboxed {
+            page.frame_origin = Some(frames::opaque_origin_of(page.frame_id));
+            page.frame_origin_sandboxed = true;
+            page.local_files = false;
+        }
+        page.frame_scripts_disabled |= loaded_sandbox.scripts_disabled;
+        page.frame_forms_disabled |= loaded_sandbox.forms_disabled;
+        page.frame_sandbox_flags |= loaded_sandbox.flags;
+        // A window the embedder opens in a tab of its own cannot take the
+        // sandbox with it, so a document whose popups must keep it opens none.
+        if page.frame_depth == 0 && !self.aux_windows && (self.window_context.is_some() || self.has_remote_parent())
+            && loaded_sandbox.flags & rabbithole_script::SANDBOX_KEEP_IN_POPUPS != 0 {
+            page.frame_sandbox_flags |= rabbithole_script::SANDBOX_NO_POPUPS;
+        }
         for key in initial_web_fonts {
             page.incr.register_web_font(key);
         }
@@ -3406,7 +3453,7 @@ impl Engine {
                         page.inherit_about_base(info.base_url);
                     }
                 }
-                context.host.document_changed(context.id, page.url.clone(), frames::page_origin(&page));
+                context.host.document_changed(context.id, page.url.clone(), frames::serialize_origin(&frames::page_origin(&page)));
             }
         }
         page.script.dialog_policy = self.dialog_policy.clone();
