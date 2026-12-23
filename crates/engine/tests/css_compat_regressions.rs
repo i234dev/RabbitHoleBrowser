@@ -3677,3 +3677,10 @@ fn dynamic_range_limit_interpolates_as_a_mix() {
     let js = "const a = d.animate([{ dynamicRangeLimit: 'no-limit' }, { dynamicRangeLimit: 'standard' }], { duration: 1000, fill: 'both' }); a.pause(); a.currentTime = 250; getComputedStyle(d).dynamicRangeLimit";
     assert_eq!(eval(&e, &mut page, js), "dynamic-range-limit-mix(standard 25%, no-limit 75%)");
 }
+
+#[test]
+fn border_and_outline_widths_above_one_pixel_round_down() {
+    let (e, mut page) = load("<!doctype html><div id=d style='border: solid 2.999px; outline: solid 2.999px'></div>");
+    let js = "const c = getComputedStyle(d); c.borderTopWidth + ' ' + c.outlineWidth";
+    assert_eq!(eval(&e, &mut page, js), "2px 2px");
+}

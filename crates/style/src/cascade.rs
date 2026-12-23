@@ -5138,7 +5138,7 @@ fn border_width(c: &[Token], ctx: &LengthContext) -> Option<f32> {
         // Widths snap to whole device pixels, never below 1px when not
         // zero (Blink).
         Length::Px(v) if v > 0.0 && v < 1.0 => Some(1.0),
-        Length::Px(v) => Some((v.max(0.0) + 0.01).floor()),
+        Length::Px(v) => Some((v.max(0.0) + 0.0005).floor()),
         _ => None,
     }
 }
