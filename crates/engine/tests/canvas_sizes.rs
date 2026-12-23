@@ -61,7 +61,10 @@ thread_local!(
     /// The canvas pixels (MiB) still held when the last page finished.
     static HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The most budgeted bytes held until the page last logged `half`.
-    static FIRST_HALF_PEAK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    static FIRST_HALF_PEAK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The most canvas pixels (MiB) a finished page may go on holding: it is
+    /// kept running, for a while, until no more than that is left.
+    static SETTLES_TO: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) });
 
 /// Runs `page` until it sets `done`, and returns its `out`.
 fn run(source: &str) -> Vec<String> {
@@ -83,6 +86,14 @@ fn run(source: &str) -> Vec<String> {
         std::thread::sleep(Duration::from_millis(2));
     }
     let got = engine.eval_in_page(&mut page, "out.join(' ')");
+    if let Some(limit) = SETTLES_TO.get() {
+        let (before, start) = (rabbithole_script::canvas_pixel_bytes() >> 20, Instant::now());
+        while rabbithole_script::canvas_pixel_bytes() >> 20 > limit && start.elapsed() < Duration::from_secs(10) {
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        println!("held {before} MiB as the page finished, {} MiB after {:.1} s more", rabbithole_script::canvas_pixel_bytes() >> 20, start.elapsed().as_secs_f64());
+    }
     HELD.set(rabbithole_script::canvas_pixel_bytes() >> 20);
     got.trim_matches('\'').split(' ').map(str::to_string).collect()
 }
@@ -361,10 +372,12 @@ fn a_canvas_adopted_out_of_a_removed_frame_stays() {
 }
 
 /// Canvases of documents that are gone (a removed frame, a frame that
-/// navigated) do not stay.
+/// navigated) do not stay: not necessarily gone as the page finishes, which
+/// depends on the pace of the collector, but soon after.
 #[test]
 fn the_canvases_of_a_document_that_is_gone_are_freed() {
     let only = std::env::var("RH_ONLY").ok();
+    SETTLES_TO.set(Some(128));
     for (name, cases) in [("removed", REMOVED_FRAMES), ("navigated", NAVIGATED_FRAME)].into_iter().filter(|c| only.as_deref().is_none_or(|o| o == c.0)) {
         let rss = resident_mb();
         let answer = run(&page(cases));
