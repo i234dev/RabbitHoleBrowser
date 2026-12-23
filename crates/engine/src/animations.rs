@@ -3460,6 +3460,9 @@ struct Transition {
     /// Ran to its end and a script still holds it (`exposed`): it stays so
     /// the script can seek it again.
     finished: bool,
+    /// Past its end in skipped contents: it needs no frames until a style
+    /// change may have shown them.
+    held: bool,
     exposed: std::cell::Cell<bool>,
     /// The longhand a `background-position-x` / `-y` transition was declared
     /// for (the position animates as one value; events name the longhand).
@@ -3535,6 +3538,8 @@ struct Animation {
     /// Current iteration at the last frame (while active).
     iteration: i64,
     finished: bool,
+    /// As [`Transition::held`].
+    held: bool,
     /// Driven by a scroll or view timeline (None: the document timeline).
     tl: Option<TlBinding>,
     /// A script asked for it (`getAnimations()`): it outlives its end so
@@ -3849,7 +3854,7 @@ impl AnimationState {
 
     /// Anything running (or events to deliver)?
     pub fn active(&self) -> bool {
-        !self.transitions.is_empty() || self.animations.iter().any(|a| !a.finished && a.tl.is_none()) || !self.events.is_empty() || (self.has_tl && self.tl_pending)
+        self.transitions.iter().any(|t| !t.held) || self.animations.iter().any(|a| !a.finished && !a.held && a.tl.is_none()) || !self.events.is_empty() || (self.has_tl && self.tl_pending)
     }
 
     /// Is there a scroll-driven animation that was never sampled?
@@ -4016,6 +4021,9 @@ impl Engine {
     /// elements whose computed style changed (incremental restyle);
     /// `full` means every style was recomputed from scratch.
     pub(crate) fn animations_after_style(&self, page: &mut Page, changes: Vec<Change>, full: bool) {
+        // Styles changed: look again at what was held in skipped contents.
+        page.anim.transitions.iter_mut().for_each(|t| t.held = false);
+        page.anim.animations.iter_mut().for_each(|a| a.held = false);
         if changes.is_empty() && !full && page.anim.base.is_empty() {
             return;
         }
@@ -4336,6 +4344,7 @@ impl Engine {
                 timing: spec.timing.clone(),
                 phase: Phase::Idle,
                 finished: false,
+                held: false,
                 exposed: std::cell::Cell::new(false),
                 longhand,
                 hidden: follows,
@@ -4523,6 +4532,7 @@ impl Engine {
                 iteration,
                 finished,
                 tl,
+                held: false,
                 exposed: std::cell::Cell::new(existing.is_some_and(|i| page.anim.animations[i].exposed.get())),
                 cq,
                 raw: current_raw,
@@ -5264,6 +5274,7 @@ impl Engine {
             let old = t.phase;
             if new != old && in_hidden_contents(&page.doc, &page.styles, t.node) {
                 // (Seen again, and reported, once the contents are shown.)
+                page.anim.transitions[i].held = new == Phase::After && page.anim.transitions[i].clock.rate >= 0.0;
                 i += 1;
                 continue;
             }
@@ -5327,6 +5338,7 @@ impl Engine {
             let old = a.phase;
             let changes = new != old || new == Phase::Active && a.current_iteration(now) != a.iteration;
             if changes && in_hidden_contents(&page.doc, &page.styles, a.node) {
+                a.held = (new == Phase::After && a.clock.rate >= 0.0) || (new == Phase::Before && a.clock.rate < 0.0);
                 continue;
             }
             let active = a.active_duration();
@@ -5598,14 +5610,13 @@ fn length_css(l: Length) -> String {
     }
 }
 
-/// Is the target in the skipped contents of a `content-visibility: hidden`
-/// ancestor? Its animations run on, but send no events there (CSS Contain 2
-/// §4).
+/// Is the target in skipped contents? Its animations run on, but send no
+/// events there (CSS Contain 2 §4).
 fn in_hidden_contents(doc: &rabbithole_dom::Document, styles: &rabbithole_style::StyledTree, key: NodeId) -> bool {
     let node = key_node(key);
     let first = if key_pseudo(key).is_some() { Some(node) } else { doc.flat_parent(node) };
     std::iter::successors(first, |&a| doc.flat_parent(a))
-        .any(|a| styles.get(a).is_some_and(|s| s.content_visibility_hidden && !s.content_visibility_auto))
+        .any(|a| styles.get(a).is_some_and(|s| s.skips_contents()))
 }
 
 /// Is `node` connected and rendered (not `display: none`)?

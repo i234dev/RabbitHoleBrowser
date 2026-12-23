@@ -313,27 +313,46 @@ fn forced_hidden_contents_are_not_hit_and_boxless_elements_force_nothing() {
     assert_eq!(eval(&e, &mut page, "(() => { const r = p.getBoundingClientRect(), x = r.left + 25, y = r.top + 10; return [document.elementFromPoint(x, y).id, document.elementsFromPoint(x, y).includes(p)]; })().join()"), "h,false");
 }
 
-#[test]
-fn animations_in_hidden_contents_report_nothing_until_shown() {
-    let (e, mut page) = load(
-        "<!doctype html><style>@keyframes a { from { opacity: 0 } to { opacity: 1 } } #t { animation: a 10s linear 2 }</style><div id=c><div id=t></div></div><script>window.log = []; t.addEventListener('animationiteration', () => log.push('iteration'));</script>",
-    );
-    let frames = |e: &Engine, page: &mut Page| {
-        for _ in 0..3 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            e.tick(page);
-            e.update_rendering(page);
-            e.flush_display_list(page);
-        }
-    };
+/// A few animation frames, as an embedder runs them.
+fn frames(e: &Engine, page: &mut Page) {
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        e.tick(page);
+        e.update_rendering(page);
+        e.flush_display_list(page);
+    }
+}
+
+const ANIMATED: &str = "<!doctype html><style>@keyframes a { from { opacity: 0 } to { opacity: 1 } } #t { height: 100px; animation: a 10s linear 2 } .auto { content-visibility: auto }</style><div id=s></div><div id=c><div id=t></div></div><script>window.log = []; for (const n of ['iteration', 'end']) t.addEventListener('animation' + n, () => log.push(n));</script>";
+
+/// `hide` puts the animation in skipped contents and `show` brings it back.
+fn held_while_skipped(setup: &str, hide: &str, show: &str) {
+    let (e, mut page) = load(ANIMATED);
+    eval(&e, &mut page, setup);
     frames(&e, &mut page);
-    eval(&e, &mut page, "window.an = t.getAnimations()[0]; an.finished.then(() => log.push('finished')); c.style.contentVisibility = 'hidden'; an.currentTime = 15000; ''");
+    eval(&e, &mut page, "window.an = t.getAnimations()[0]; an.finished.then(() => log.push('finished')); ''");
+    eval(&e, &mut page, hide);
+    frames(&e, &mut page);
+    eval(&e, &mut page, "an.currentTime = 15000; ''");
     frames(&e, &mut page);
     assert_eq!(eval(&e, &mut page, "[log.join(), getComputedStyle(t).opacity.slice(0, 3)].join('|')"), "|0.5");
     eval(&e, &mut page, "an.currentTime = 19999; ''");
     frames(&e, &mut page);
     assert_eq!(eval(&e, &mut page, "log.join()"), "");
-    eval(&e, &mut page, "c.style.contentVisibility = ''; ''");
+    // Past its end and held: nothing left to wake up for.
+    assert!(page.next_script_due().is_none());
+    eval(&e, &mut page, show);
     frames(&e, &mut page);
-    assert_eq!(eval(&e, &mut page, "log.join()"), "finished");
+    frames(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "log.slice().sort().join()"), "end,finished");
+}
+
+#[test]
+fn animations_in_hidden_contents_report_nothing_until_shown() {
+    held_while_skipped("''", "c.style.contentVisibility = 'hidden'; ''", "c.style.contentVisibility = ''; ''");
+}
+
+#[test]
+fn animations_in_offscreen_auto_contents_report_nothing_until_shown() {
+    held_while_skipped("c.className = 'auto'; ''", "s.style.height = '5000px'; ''", "s.style.height = '0'; ''");
 }

@@ -1149,13 +1149,16 @@
   let replaceCheck = false;     // a finished filling animation may replace others
   const cssAnims = new Map();  // engine id -> CSSAnimation / CSSTransition
   const cssTicking = new Set(); // those running (their finish is watched)
+  const cssHeld = new Set();    // ended in skipped contents, not reported yet
 
   function refreshActive() {
     // Frames are only needed for time-driven work. Animations on scroll or
     // view timelines only change when the timeline can have (scrolling,
     // layout), which the host watches: they ask for a frame then.
     let timed = pendingSet.size > 0 || eventQueue.length > 0 || cssTicking.size > 0 || replaceCheck;
-    let watch = false;
+    // What is held in skipped contents is looked at again when the
+    // geometry changes: no frames of its own.
+    let watch = cssHeld.size > 0;
     if (!timed) {
       for (const a of ticking) { if (isProgress(a[S].timeline)) watch = true; else { timed = true; break; } }
     }
@@ -1373,10 +1376,11 @@
   }
   function finishNotification(a) {
     const st = a[S];
+    cssHeld.delete(a);
     if (playStateOf(a) !== 'finished') return;
     // A CSS animation or transition in skipped contents reports its end
     // when they are shown again.
-    if (st.external && st.effect && N.inSkippedContents(st.effect[S].target)) return;
+    if (st.external && st.effect && N.inSkippedContents(st.effect[S].target)) { cssHeld.add(a); return; }
     st.finishedState = 'resolved';
     st.finishedResolve(a);
     // Scheduled at the time the end was reached.
@@ -1522,6 +1526,7 @@
         updateFinishedState(a, false, false);
       }
       for (const a of Array.from(cssTicking)) cssRefresh(a);
+      for (const a of Array.from(cssHeld)) if (cssAnims.has(a[S].cssId)) cssRefresh(a); else finishNotification(a);
       replaceCheck = false;
       removeReplaced();
       refreshActive();

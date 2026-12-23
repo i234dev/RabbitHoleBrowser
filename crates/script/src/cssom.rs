@@ -4861,7 +4861,7 @@ pub(crate) fn in_skipped_contents_native(realm: &mut Realm, _: Value, args: &[Va
     Ok(Value::Bool(with_env(|env| {
         let mut cur = env.doc().flat_parent(n.node);
         while let Some(a) = cur.filter(|&a| a != rabbithole_dom::Document::ROOT) {
-            if env.computed_style(a).is_some_and(|s| s.content_visibility_hidden && s.display != Display::Inline) {
+            if env.computed_style(a).is_some_and(|s| s.skips_contents()) {
                 return true;
             }
             cur = env.doc().flat_parent(a);

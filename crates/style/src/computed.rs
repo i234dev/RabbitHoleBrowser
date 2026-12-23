@@ -591,6 +591,12 @@ pub enum WhiteSpace {
 }
 
 impl ComputedStyle {
+    /// Are the contents skipped (CSS Contain 2 §4): hidden, or `auto` and
+    /// not relevant now? It does not apply to boxless and inline boxes.
+    pub fn skips_contents(&self) -> bool {
+        self.content_visibility_hidden && !matches!(self.display, Display::Inline | Display::Contents)
+    }
+
     /// Set `white-space-collapse` and/or `text-wrap-mode` (the other keeps its
     /// value) and derive the layout keyword.
     pub fn set_white_space_parts(&mut self, collapse: Option<u8>, nowrap: Option<bool>) {
