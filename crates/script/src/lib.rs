@@ -125,6 +125,8 @@ mod tests_webgl;
 #[cfg(test)]
 mod tests_webgl_defer;
 #[cfg(test)]
+mod tests_webgl_watchdog;
+#[cfg(test)]
 mod tests_webgl_uniform_validation;
 #[cfg(test)]
 mod tests_webgl_matrix_validation;

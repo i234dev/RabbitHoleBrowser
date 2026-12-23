@@ -27,21 +27,33 @@ unsafe impl Send for Scope {}
 unsafe impl Sync for Scope {}
 
 struct Pool {
-    queue: Mutex<VecDeque<Arc<Scope>>>,
+    queue: Mutex<Queue>,
     wake: Condvar,
-    workers: Mutex<usize>,
 }
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<Arc<Scope>>,
+    workers: usize,
+    /// Workers not running a job.
+    idle: usize,
+}
+
+/// Workers there may be. One draw asks for at most
+/// [`MAX_THREADS`](super::raster::MAX_THREADS); more are started while others
+/// are busy, so that draws of several contexts (tabs, web workers) do not wait
+/// for each other.
+const MAX_WORKERS: usize = 32;
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
 fn pool() -> &'static Pool {
-    POOL.get_or_init(|| Pool { queue: Mutex::new(VecDeque::new()), wake: Condvar::new(), workers: Mutex::new(0) })
+    POOL.get_or_init(|| Pool { queue: Mutex::default(), wake: Condvar::new() })
 }
 
 /// Worker threads created so far (they are never destroyed).
 #[cfg(test)]
 pub(crate) fn worker_count() -> usize {
-    *pool().workers.lock().unwrap()
+    pool().queue.lock().unwrap().workers
 }
 
 fn worker() {
@@ -50,29 +62,34 @@ fn worker() {
         let scope = {
             let mut q = pool.queue.lock().unwrap();
             loop {
-                if let Some(s) = q.pop_front() {
-                    break s;
+                let Some(s) = q.jobs.pop_front() else {
+                    q = pool.wake.wait(q).unwrap();
+                    continue;
+                };
+                // Joined while the queue is held, so that a worker is never
+                // counted busy with a scope that was already over.
+                let mut st = s.state.lock().unwrap();
+                if st.closed {
+                    continue;
                 }
-                q = pool.wake.wait(q).unwrap();
+                st.started += 1;
+                q.idle -= 1;
+                drop(st);
+                break s;
             }
         };
-        participate(&scope);
+        participate(pool, &scope);
     }
 }
 
-/// Runs the scope's closure on this thread unless its caller already closed it.
-fn participate(scope: &Scope) {
-    {
-        let mut st = scope.state.lock().unwrap();
-        if st.closed {
-            return;
-        }
-        st.started += 1;
-    }
-    // SAFETY: the scope is open and this participant is counted in `started`, so the
-    // caller is still inside `run_parallel` and the closure is alive.
+/// Runs the closure of a scope this worker has joined.
+fn participate(pool: &Pool, scope: &Scope) {
+    // SAFETY: this participant is counted in `started`, so the caller is still
+    // inside `run_parallel` and the closure is alive.
     let f = unsafe { &*scope.f };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    // Free again before the caller can return and ask for the next draw.
+    pool.queue.lock().unwrap().idle += 1;
     let mut st = scope.state.lock().unwrap();
     st.finished += 1;
     if let Err(p) = result {
@@ -81,13 +98,15 @@ fn participate(scope: &Scope) {
     scope.idle.notify_all();
 }
 
-/// Runs `f` on the calling thread and on up to `threads - 1` pool workers at the
-/// same time, and returns when all of them are done. `f` is expected to pull its
-/// work from a shared queue, so the result does not depend on how many threads
-/// took part. A panic in any participant is raised again here.
+/// Runs `f` on up to `threads` pool workers at the same time while the calling
+/// thread sleeps, and returns when all of them are done. `f` is expected to pull
+/// its work from a shared queue until that is empty, so the result does not depend
+/// on how many threads took part. A panic in any participant is raised again here.
+///
+/// The caller does not help: it is a tab's thread, whose CPU time is what limits a
+/// script, and a thread that never sleeps is not moved to a faster core on phones.
 pub(crate) fn run_parallel(threads: usize, f: &(dyn Fn() + Sync)) {
-    let helpers = threads.saturating_sub(1);
-    if helpers == 0 {
+    if threads <= 1 {
         f();
         return;
     }
@@ -96,34 +115,103 @@ pub(crate) fn run_parallel(threads: usize, f: &(dyn Fn() + Sync)) {
     let erased: *const (dyn Fn() + Sync) = unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(f) };
     let scope = Arc::new(Scope { f: erased, state: Mutex::new(State { started: 0, finished: 0, closed: false, panic: None }), idle: Condvar::new() });
     {
-        let mut workers = pool.workers.lock().unwrap();
-        while *workers < helpers.min(super::raster::MAX_THREADS - 1) {
+        let mut q = pool.queue.lock().unwrap();
+        let wanted = threads.min(super::raster::MAX_THREADS);
+        let mut free = q.idle.saturating_sub(q.jobs.len());
+        while free < wanted && q.workers < MAX_WORKERS {
             if std::thread::Builder::new().name("webgl-raster".into()).spawn(worker).is_err() {
                 break;
             }
-            *workers += 1;
+            q.workers += 1;
+            q.idle += 1;
+            free += 1;
         }
-    }
-    {
-        let mut q = pool.queue.lock().unwrap();
-        for _ in 0..helpers {
-            q.push_back(scope.clone());
+        // With no worker to be had the caller does the work itself.
+        if free == 0 {
+            drop(q);
+            f();
+            return;
+        }
+        for _ in 0..free.min(wanted) {
+            q.jobs.push_back(scope.clone());
         }
     }
     pool.wake.notify_all();
-    let own = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    // Helpers that have not started yet find the scope closed and do nothing.
+    // A participant returns when the work is all taken: later ones find the scope
+    // closed and do nothing.
     let mut st = scope.state.lock().unwrap();
+    while st.finished == 0 {
+        st = scope.idle.wait(st).unwrap();
+    }
     st.closed = true;
+    drop(st);
+    // Entries nobody took up would count against the free workers.
+    pool.queue.lock().unwrap().jobs.retain(|s| !Arc::ptr_eq(s, &scope));
+    let mut st = scope.state.lock().unwrap();
     while st.finished < st.started {
         st = scope.idle.wait(st).unwrap();
     }
-    let helper_panic = st.panic.take();
+    let panic = st.panic.take();
     drop(st);
-    if let Err(p) = own {
+    if let Some(p) = panic {
         std::panic::resume_unwind(p);
     }
-    if let Some(p) = helper_panic {
-        std::panic::resume_unwind(p);
+}
+
+#[cfg(test)]
+mod shared_pool_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Draws of other contexts hold every worker they asked for: a new draw
+    /// still gets its own, and past the cap its caller does the work.
+    #[test]
+    fn a_blocked_draw_does_not_hold_up_another() {
+        let _one = crate::raster::pool_test_lock();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered, has_entered) = mpsc::channel();
+        let mut blocked = Vec::new();
+        // Runs a draw on another thread and reports whether it got through
+        // without that thread doing the work.
+        let other = || {
+            let (done, is_done) = mpsc::channel();
+            std::thread::spawn(move || {
+                let caller = std::thread::current().id();
+                let on_caller = AtomicUsize::new(0);
+                run_parallel(8, &|| {
+                    if std::thread::current().id() == caller {
+                        on_caller.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                done.send(on_caller.into_inner()).unwrap();
+            });
+            is_done.recv_timeout(Duration::from_secs(20)).expect("the draw waited for the blocked ones")
+        };
+        // Four draws of eight fill the pool.
+        for holders in 1..=4 {
+            let (release, entered) = (release.clone(), entered.clone());
+            blocked.push(std::thread::spawn(move || {
+                run_parallel(8, &|| {
+                    entered.send(()).unwrap();
+                    let mut free = release.0.lock().unwrap();
+                    while !*free {
+                        free = release.1.wait(free).unwrap();
+                    }
+                });
+            }));
+            for _ in 0..8 {
+                has_entered.recv_timeout(Duration::from_secs(20)).expect("a draw did not get its workers");
+            }
+            if holders < 4 {
+                assert_eq!(other(), 0, "with {holders} draws blocked");
+            }
+        }
+        assert_eq!(other(), 1, "with every worker taken the caller shades");
+        assert_eq!(worker_count(), 32);
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        blocked.into_iter().for_each(|t| t.join().unwrap());
     }
 }
