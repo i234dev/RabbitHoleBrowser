@@ -1548,6 +1548,8 @@ mod frame_link_tests {
                         "/nested-escape" => (frame("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", &format!("http://localhost:{port}/mid")), ""),
                         "/mid" => (frame("", &format!("http://127.0.0.1:{port}/child")), ""),
                         "/listens" => (frame("", &format!("http://localhost:{port}/listener")), ""),
+                        "/plain" => (frame("", &format!("http://localhost:{port}/link")), ""),
+                        "/link" => (tap_link(port), ""),
                         "/listener" => (listening(port), ""),
                         "/twice" => (frame("", &format!("http://localhost:{port}/two")), ""),
                         "/two" => (two(port), ""),
@@ -1567,9 +1569,13 @@ mod frame_link_tests {
         (port, seen)
     }
 
-    /// Asks for a window from every touch event, and has a link below.
+    fn tap_link(port: u16) -> String {
+        format!("<body style='margin:0'><a target=_blank href='http://127.0.0.1:{port}/tapped' style='display:block;height:30px'>x</a>")
+    }
+
+    /// The link, and a window asked for from every touch event.
     fn listening(port: u16) -> String {
-        format!("<body style='margin:0'><a target=_blank href='http://127.0.0.1:{port}/tapped' style='display:block;height:30px'>x</a><script>for (const type of ['touchstart','touchmove','touchend']) addEventListener(type, () => {{ fetch('/saw-' + type); window.open('http://127.0.0.1:{port}/from-' + type, '_blank'); }});</script>")
+        tap_link(port) + &format!("<script>for (const type of ['touchstart','touchmove','touchend']) addEventListener(type, () => {{ fetch('/saw-' + type); window.open('http://127.0.0.1:{port}/from-' + type, '_blank'); }});</script>")
     }
 
     /// One click, two windows.
@@ -1739,13 +1745,30 @@ mod frame_link_tests {
             assert!(got.contains(&format!("/saw-{type_}")), "the frame did not hear {type_}: {got}");
         }
         assert_eq!(s.app.tabs.len(), 1, "a scroll: {got}");
-        // A tap as Android sends it.
-        touch(&mut s, 6, TouchPhase::Start, 12.0);
-        touch(&mut s, 7, TouchPhase::End, 12.0);
-        click(&mut s, 0, 0, mods);
-        s.run_script("wait 2");
+        // The touch events of a tap ask too: still one tab for its press.
+        tap(&mut s);
         assert_eq!(s.app.tabs.len(), 2, "a tap: {:?}", seen.lock().unwrap());
-        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/tapped ")));
+        s.finish();
+    }
+
+    /// A tap as Android sends it, on the first row.
+    fn tap(s: &mut Session) {
+        for (seq, phase) in [(6, TouchPhase::Start), (7, TouchPhase::End)] {
+            s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y: 12.0, mods: Modifiers::default(), cancelable: true });
+        }
+        click(s, 0, 0, Modifiers::default());
+        s.run_script("wait 2");
+    }
+
+    #[test]
+    fn a_tap_on_a_link_in_a_frame_in_another_process_opens_it() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/plain\nwait-load 20\nwait 2")), 0);
+        tap(&mut s);
+        assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
+        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/tapped ")), "{:?}", seen.lock().unwrap());
         s.finish();
     }
 
@@ -1855,29 +1878,30 @@ mod reader_original_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Such a view has no client of its own: the tab's address decides.
     #[test]
     fn only_the_reader_view_of_a_file_may_open_that_file() {
         use rabbithole_engine::net::{Initiator, Url};
         let url = |u: &str| Url::parse_absolute(u).unwrap();
-        let reader = |of: &str| Initiator::Opaque(Some(url(&crate::gui::reader_page::address(&url(of)))));
-        let may = |client: &Initiator, to: &str| crate::gui::client_may_open(client, &url(to));
+        let view = |of: &str| crate::gui::reader_page::address(&url(of));
         let file = "file:///tmp/a.html";
-        assert!(may(&reader(file), file));
-        assert!(may(&reader(file), "file:///tmp/a.html#part"));
-        assert!(!may(&reader(file), "file:///tmp/b.html"));
-        assert!(!may(&reader(file), "rabbithole://history/clear"));
-        for client in [
-            reader("https://a.test/"),
-            Initiator::page("https://a.test").unwrap(),
-            Initiator::Opaque(Some(url("https://a.test/reader?url=file%3A%2F%2F%2Ftmp%2Fa.html"))),
-            Initiator::Opaque(Some(url("about:blank?url=file%3A%2F%2F%2Ftmp%2Fa.html"))),
-            Initiator::Opaque(Some(url("data:text/html,reader?url=file:///tmp/a.html"))),
-            Initiator::Opaque(None),
-            // A web frame, wherever it is.
-            Initiator::of_document("https://a.test", &url("https://a.test/frame")),
-        ] {
-            assert!(!may(&client, file), "{client:?}");
+        let mut s = Session::new(None, false).unwrap();
+        let idx = s.app.active;
+        let mut may = |page: &str, client: &Initiator, to: &str| {
+            s.app.tabs[idx].current_url = Some(url(page));
+            s.app.page_may_open(idx, &url(to), client, false)
+        };
+        let none = Initiator::default();
+        assert!(may(&view(file), &none, file));
+        assert!(may(&view(file), &none, "file:///tmp/a.html#part"));
+        assert!(!may(&view(file), &none, "file:///tmp/b.html"));
+        assert!(!may(&view(file), &none, "rabbithole://history/clear"));
+        for page in [view("https://a.test/"), "https://a.test/reader?url=file%3A%2F%2F%2Ftmp%2Fa.html".into(), "data:text/html,x".into(), "about:blank".into()] {
+            assert!(!may(&page, &none, file), "{page}");
         }
+        // A client with an address of its own is judged by it.
+        assert!(!may(&view(file), &Initiator::page("https://a.test").unwrap(), file));
+        s.finish();
     }
 
     #[test]
