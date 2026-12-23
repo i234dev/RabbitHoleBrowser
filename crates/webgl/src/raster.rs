@@ -6,6 +6,16 @@ const MAX_WORK: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INSTANCES: u32 = 1 << 20;
 const MAX_INSTANCE_VERTICES: usize = 4_194_304;
 const MAX_PREPARED_BYTES: usize = 64 * 1024 * 1024;
+/// Vertex shader work (runs x instructions, loops not counted) from which it
+/// is shared out over the raster threads.
+const PARALLEL_VERTEX_WORK: usize = 256 * 1024;
+/// Vertices a thread takes at a time.
+const VERTEX_CHUNK: usize = 256;
+/// Vertex outputs of several instances held at once, when split.
+const VERTEX_BATCH: usize = 64 * 1024;
+#[cfg(test)]
+static VERTEX_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> = std::sync::Mutex::new(Vec::new());
+
 /// What one run of the vertex shader produced.
 struct Shaded {
     vertex: Vertex,
@@ -248,12 +258,19 @@ impl Context {
         let (unique, slots) = if independent { unique_indices(indices) } else { (std::borrow::Cow::Borrowed(indices), None) };
         let slot = |i: usize| slots.as_ref().map_or(i, |s| s[i] as usize);
         let per = unique.len();
-        let mut shaded: Vec<Shaded>;
+        let split = independent && per.saturating_mul(instances as usize).saturating_mul(executable.vertex.program.code.len()) >= PARALLEL_VERTEX_WORK;
+        // Instances shaded together: bounded, so their outputs are too.
+        let batch = if split { (VERTEX_BATCH / per).max(1) as u32 } else { 1 };
+        let mut shaded: Vec<Shaded> = Vec::new();
         let count_vertices = indices.len();
         for instance in 0..instances {
-            self.vertex_runs += unique.len() as u64;
-            shaded = self.shade_vertices(&executable, &unique, instance, &mut vmem, capture)?;
-            let block = &shaded;
+            if instance % batch == 0 {
+                drop(std::mem::take(&mut shaded));
+                let these = instance..instances.min(instance.saturating_add(batch));
+                self.vertex_runs += (per * these.len()) as u64;
+                shaded = self.shade_vertices(&executable, &unique, these, &mut vmem, capture, split)?;
+            }
+            let block = &shaded[(instance % batch) as usize * per..][..per];
             if capture {
                 captured.extend((0..count_vertices).map(|i| block[slot(i)].captured.clone()));
             }
@@ -409,14 +426,50 @@ impl Context {
         }
         Ok(())
     }
-    /// Runs the vertex shader for each of `indices` in one instance.
-    fn shade_vertices(&self, e: &Executable, indices: &[u32], instance: u32, vmem: &mut [u32], capture: bool) -> Result<Vec<Shaded>> {
-        let mut out = Vec::new();
-        out.try_reserve_exact(indices.len()).map_err(|_| Error::OutOfMemory)?;
-        for &index in indices {
-            out.push(self.shade_vertex(e, index, instance, vmem, capture).ok_or(Error::OutOfMemory)?);
+    /// Runs the vertex shader for `indices` in each of `instances`; the
+    /// results are in that order. With `split` the work is shared out over the
+    /// raster threads, each with its own copy of the shader's memory: only for
+    /// shaders that carry nothing from one vertex to the next.
+    fn shade_vertices(&self, e: &Executable, indices: &[u32], instances: std::ops::Range<u32>, vmem: &mut [u32], capture: bool, split: bool) -> Result<Vec<Shaded>> {
+        let per = indices.len();
+        let n = per * instances.len();
+        let mut out: Vec<Option<Shaded>> = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+        out.resize_with(n, || None);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let run = |at: usize, part: &mut [Option<Shaded>], vmem: &mut [u32]| {
+            for (i, to) in part.iter_mut().enumerate() {
+                let i = at + i;
+                match self.shade_vertex(e, indices[i % per], instances.start + (i / per) as u32, vmem, capture) {
+                    Some(v) => *to = Some(v),
+                    None => {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+        };
+        let threads = if split { std::thread::available_parallelism().map_or(1, |t| t.get()).min(MAX_THREADS).min(n.div_ceil(VERTEX_CHUNK)) } else { 1 };
+        if threads <= 1 {
+            run(0, &mut out, vmem);
+        } else {
+            let queue = std::sync::Mutex::new(out.chunks_mut(VERTEX_CHUNK).enumerate());
+            let base: &[u32] = vmem;
+            crate::pool::run_parallel(threads, &|| {
+                #[cfg(test)]
+                VERTEX_THREADS.lock().unwrap().push(std::thread::current().id());
+                let mut local = base.to_vec();
+                loop {
+                    let next = queue.lock().unwrap().next();
+                    let Some((chunk, part)) = next else { break };
+                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    run(chunk * VERTEX_CHUNK, part, &mut local);
+                }
+            });
         }
-        Ok(out)
+        out.into_iter().collect::<Option<Vec<_>>>().ok_or(Error::OutOfMemory)
     }
     /// One run of the vertex shader; `None` when it was aborted.
     fn shade_vertex(&self, executable: &Executable, index: u32, instance: u32, vmem: &mut [u32], capture: bool) -> Option<Shaded> {
@@ -1284,6 +1337,8 @@ mod vertex_stage_tests {
     use super::*;
     use crate::gl::*;
 
+    use super::pool_test_lock;
+
     const VS: &str = "#version 300 es
 layout(location=0) in vec2 a;uniform sampler2D t;out vec3 c;flat out int id;
 float wave(float x){float s=0.0;for(int i=0;i<6;i++){if(i>2){s+=sin(x*float(i));}else{s-=cos(x);}}return s;}
@@ -1373,9 +1428,14 @@ precision highp float;in vec3 c;flat in int id;out vec4 o;void main(){o=vec4(c.x
         assert_eq!(c.vertex_runs - before, 10 * 3);
     }
 
-    /// Every byte as shading every index makes it.
+    /// Each vertex shaded once, by the pool and not by the drawing thread,
+    /// and every byte as the serial stage makes it.
     #[test]
-    fn shading_unique_indices_once_changes_no_byte() {
+    fn split_vertex_shading_gives_the_serial_result() {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            return;
+        }
+        let _one = pool_test_lock();
         let (v, ix) = grid(96);
         let (all, row) = (ix.len() as u32, 95 * 6);
         let (mut c, _) = context(VS, &v, &ix);
@@ -1384,17 +1444,22 @@ precision highp float;in vec3 c;flat in int id;out vec4 o;void main(){o=vec4(c.x
                 c.serial_vertices = true;
                 let serial = draw(&mut c, mode, elements, count, instances);
                 c.serial_vertices = false;
-                let reused = draw(&mut c, mode, elements, count, instances);
+                VERTEX_THREADS.lock().unwrap().clear();
+                let split = draw(&mut c, mode, elements, count, instances);
                 let case = format!("mode {mode} elements {elements:?} count {count} x{instances}");
-                assert!(serial.0 == reused.0, "picture differs: {case}");
-                assert!(serial.1 == reused.1, "capture differs: {case}");
+                assert!(serial.0 == split.0, "picture differs: {case}");
+                assert!(serial.1 == split.1, "capture differs: {case}");
                 assert!(serial.0.iter().any(|b| *b != 0) && serial.1.iter().any(|b| *b != 0), "nothing drawn: {case}");
+                let threads = VERTEX_THREADS.lock().unwrap();
+                assert!(!threads.is_empty(), "not split: {case}");
+                assert!(!threads.contains(&std::thread::current().id()), "the drawing thread shaded: {case}");
             }
         }
     }
 
     #[test]
     fn a_deferred_draw_replays_to_the_same_picture() {
+        let _one = pool_test_lock();
         let (v, ix) = grid(48);
         let mut pictures = Vec::new();
         for (serial, defer) in [(true, false), (false, true)] {
@@ -1411,14 +1476,19 @@ precision highp float;in vec3 c;flat in int id;out vec4 o;void main(){o=vec4(c.x
     }
 
     #[test]
-    fn an_aborted_vertex_leaves_the_picture_alone() {
+    fn an_aborted_vertex_on_a_worker_leaves_the_picture_alone() {
+        let _one = pool_test_lock();
         let (v, ix) = grid(192);
         let vs = "#version 300 es
 layout(location=0) in vec2 a;out vec3 c;flat out int id;
 void main(){c=vec3(1.0);id=0;int n=0;while(gl_VertexID==30000){n++;}gl_Position=vec4(a,float(n),1.0);gl_PointSize=3.0;}";
         let (mut c, _) = context(vs, &v, &ix);
         let before = c.read_pixels(0, 0, 64, 64).unwrap();
+        VERTEX_THREADS.lock().unwrap().clear();
         assert!(c.draw_arrays(POINTS, 0, 192 * 192).is_err());
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) > 1 {
+            assert!(!VERTEX_THREADS.lock().unwrap().is_empty(), "not split");
+        }
         assert!(c.read_pixels(0, 0, 64, 64).unwrap() == before);
         c.draw_arrays(POINTS, 0, 20000).unwrap();
         assert!(c.read_pixels(0, 0, 64, 64).unwrap() != before);
