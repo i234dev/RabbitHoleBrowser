@@ -107,6 +107,8 @@ pub struct HostState {
     /// When the document's own transient user activation ends, on the clock
     /// of [`crate::env::HostEnv::now_ms`].
     pub(crate) activation_until: f64,
+    /// Which realms this one may exchange compiled modules with.
+    pub(crate) agent_cluster: std::sync::Arc<crate::agent_cluster::AgentCluster>,
     pub(crate) indexed_db: Option<crate::indexed_db::Binding>,
     pub wrappers: HashMap<NodeRef, ObjectId>,
     pub(crate) frame_retirement_epoch: u64,

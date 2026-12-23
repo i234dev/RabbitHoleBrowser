@@ -10,6 +10,8 @@
   const { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, queueMicrotask } = globalThis;
   const g = globalThis;
   const N = g.__rhNative;
+  // StructuredSerializeForStorage for history and navigation state.
+  const { storageClone } = g.__rhClone;
   const defineWindowProperty = Object.defineProperty;
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
@@ -48,18 +50,20 @@
   // restored when traversing back to it.
   const saveScroll = (e) => { e[S].scroll = [g.scrollX, g.scrollY]; };
   hidden(H, 'pushState', function pushState(state, unused, url) {
+    const data = storageClone(state);
     saveScroll(entries[index]);
-    nativePush(state, unused, url);
+    nativePush(data, unused, url);
     for (const e of entries.splice(index + 1)) e.dispatchEvent(new Event('dispose'));
     const from = entries[index];
-    entries.push(entry(location.href, state, undefined));
+    entries.push(entry(location.href, data, undefined));
     index = entries.length - 1;
     fireCurrentChange(from, 'push');
   });
   hidden(H, 'replaceState', function replaceState(state, unused, url) {
-    nativeReplace(state, unused, url);
+    const data = storageClone(state);
+    nativeReplace(data, unused, url);
     const from = entries[index];
-    entries[index] = entry(location.href, state, from.getState(), from[S].key);
+    entries[index] = entry(location.href, data, from.getState(), from[S].key);
     fireCurrentChange(from, 'replace');
   });
   function traverse(delta) {
@@ -187,7 +191,7 @@
     constructor() { super(); ILLEGAL(); }
     entries() { return entries.slice(); }
     get currentEntry() { return entries[index]; }
-    updateCurrentEntry(options = {}) { if (!('state' in options)) throw new TypeError("Failed to execute 'updateCurrentEntry' on 'Navigation': required member state is undefined."); const from = entries[index]; from[S].navState = copy(options.state); this.dispatchEvent(new NavigationCurrentEntryChangeEvent('currententrychange', { from, navigationType: null })); }
+    updateCurrentEntry(options = {}) { if (!('state' in options)) throw new TypeError("Failed to execute 'updateCurrentEntry' on 'Navigation': required member state is undefined."); const from = entries[index]; from[S].navState = storageClone(options.state); this.dispatchEvent(new NavigationCurrentEntryChangeEvent('currententrychange', { from, navigationType: null })); }
     get transition() { return transition; }
     get activation() { return activation; }
     get canGoBack() { return index > 0; }
@@ -259,7 +263,7 @@
       if (commitSameDoc) {
         // Same-document commit through history.
         if (type === 'replace') H.replaceState.call(hist, null, '', url); else if (type === 'push') H.pushState.call(hist, null, '', url);
-        if (state !== undefined) entries[index][S].navState = copy(state);
+        if (state !== undefined) entries[index][S].navState = storageClone(state);
       }
       resolveCommit(entries[index]);
       Promise.all(ev[S].handlers.map((h) => { try { return h(); } catch (e) { return Promise.reject(e); } })).then(() => {

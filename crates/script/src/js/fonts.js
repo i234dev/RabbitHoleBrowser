@@ -139,8 +139,8 @@
           else st.local = true;
           if (bad) failFace(st, `Failed to construct 'FontFace': Failed to set '${bad}' descriptor.`);
         }
-      } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
-        const bytes = source instanceof ArrayBuffer ? new Uint8Array(source) : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+      } else if (N.isArrayBuffer(source) || ArrayBuffer.isView(source)) {
+        const bytes = N.isArrayBuffer(source) ? new Uint8Array(source) : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
         st.binary = bytes.slice();
         if (bad) failFace(st, `Failed to construct 'FontFace': Failed to set '${bad}' descriptor.`);
         else {

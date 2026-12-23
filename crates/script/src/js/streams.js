@@ -2152,7 +2152,10 @@
   const N = g.__rhNative;
   const FORMATS = ['deflate', 'deflate-raw', 'gzip', 'brotli'];
   const toBytes = (chunk) => {
-    if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+    const buffer = N.isArrayBuffer(chunk);
+    // Web IDL copies a detached BufferSource as no bytes.
+    if ((buffer || ArrayBuffer.isView(chunk)) && N.bufferSourceDetached(chunk)) return new Uint8Array(0);
+    if (buffer) return new Uint8Array(chunk);
     if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     if (g.SharedArrayBuffer && chunk instanceof g.SharedArrayBuffer) throw new TypeError('The provided value is a SharedArrayBuffer.');
     throw new TypeError('The provided value is not of type \'(ArrayBuffer or ArrayBufferView)\'');
