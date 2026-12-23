@@ -133,16 +133,16 @@ pub fn local_refusal(url: &Url) -> String {
 
 /// Whether the path of a `file:` URL can name something other than a file of
 /// this machine on Windows: a network share or device namespace (`//host`,
-/// `\\?\`, `\\.\`, also percent-encoded) or a reserved device name. A policy
-/// refuses these on every system.
-fn is_network_or_device_path(url: &Url) -> bool {
+/// `\\?\`, `\\.\`, also percent-encoded) or, with `devices`, a reserved device
+/// name, which elsewhere is an ordinary file such as `aux.c`.
+fn is_network_or_device_path(url: &Url, devices: bool) -> bool {
     if !url.host.is_empty() && !url.host.eq_ignore_ascii_case("localhost") {
         return true;
     }
     let path = crate::url::percent_decode(&url.path);
     let separator = ['/', '\\'];
     let rest = path.strip_prefix(separator).unwrap_or(&path);
-    rest.starts_with(separator) || rest.starts_with("??") || rest.split(separator).any(is_device_name)
+    rest.starts_with(separator) || rest.starts_with("??") || devices && rest.split(separator).any(is_device_name)
 }
 
 fn is_device_name(component: &str) -> bool {
@@ -221,7 +221,7 @@ impl AccessPolicy {
             "file" => {
                 return match () {
                     _ if !self.allow_file => Err(NO_FILES.into()),
-                    _ if is_network_or_device_path(url) => Err(NOT_A_FILE.into()),
+                    _ if is_network_or_device_path(url, cfg!(windows)) => Err(NOT_A_FILE.into()),
                     _ => Ok(()),
                 }
             }
@@ -398,16 +398,20 @@ mod tests {
         for bad in [
             "file:////example.invalid/share/x", "file://example.invalid/share/x", "file:///%5Cexample.invalid/share",
             "file:///%5C%5Cexample.invalid/share", "file:///%2Fexample.invalid/share", "file:////?/C:/x", "file:////./pipe/x",
-            "file:///%3F%3F/C:/x", "file:///C:/dir/CON", "file:///tmp/nul.txt", "file:///C:/Aux%20/x", "file:///tmp/com1",
-            "file:///C:/LPT9.log", "file:///tmp/conin$",
+            "file:///%3F%3F/C:/x",
         ] {
             let refused = |e: String| assert!(e.contains("network or device"), "{bad}: {e}");
             refused(policy.check_url(&url(bad)).unwrap_err());
             refused(fetcher.fetch(&url(bad)).unwrap_err().to_string());
             refused(fetcher.request(&crate::Request::get(url(bad))).unwrap_err().to_string());
         }
+        for device in ["C:/dir/CON", "tmp/nul.txt", "C:/Aux%20/x", "tmp/com1", "C:/LPT9.log", "tmp/conin$"] {
+            let device = url(&format!("file:///{device}"));
+            assert!(is_network_or_device_path(&device, true), "{device}");
+            assert_eq!(policy.check_url(&device).is_err(), cfg!(windows), "{device}");
+        }
         for ok in ["file:///tmp/a.txt", "file:///C:/Users/x/console.txt", "file://localhost/tmp/a", "file:///tmp//double", "file:///tmp/com10", "file:///tmp/nullable"] {
-            assert!(policy.check_url(&url(ok)).is_ok(), "{ok}");
+            assert!(!is_network_or_device_path(&url(ok), true) && policy.check_url(&url(ok)).is_ok(), "{ok}");
         }
         // Without a policy a web page is refused all the same.
         let plain = crate::Fetcher::isolated();
