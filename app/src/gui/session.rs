@@ -1256,6 +1256,19 @@ mod initiator_tests {
     }
 
     #[test]
+    fn a_shortcut_is_only_the_one_asked_for_and_of_the_tabs_page() {
+        let mut s = Session::new(None, false).unwrap();
+        s.app.new_tab(None, false);
+        let idx = s.app.active;
+        s.app.tabs[idx].current_url = Url::parse("https://a.test/page");
+        let claimed = || crate::gui::shortcut::PageLinks { page: Url::parse("file:///etc/hosts").unwrap(), title: "t".into(), manifest: None, icons: Vec::new() };
+        assert!(s.app.asked_shortcut(idx, claimed()).is_none(), "nothing asked");
+        s.app.tabs[idx].shortcut_asked = true;
+        assert_eq!(s.app.asked_shortcut(idx, claimed()).expect("asked").page, Url::parse("https://a.test/page").unwrap());
+        assert!(s.app.asked_shortcut(idx, claimed()).is_none(), "answered once");
+    }
+
+    #[test]
     fn a_further_window_takes_only_an_exact_web_origin_for_its_page() {
         use crate::gui::from_page_arg;
         let opaque = Some(Initiator::default());

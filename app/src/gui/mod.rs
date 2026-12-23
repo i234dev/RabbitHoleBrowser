@@ -2762,7 +2762,11 @@ impl App {
                 #[cfg(not(target_os = "android"))]
                 let _ = (seq, prevented, touch_action);
             }
-            FromContent::ShortcutLinks(links) => self.pin_shortcut(links),
+            FromContent::ShortcutLinks(links) => {
+                if let Some(links) = self.asked_shortcut(idx, links) {
+                    self.pin_shortcut(links);
+                }
+            }
             FromContent::Console(lines) => {
                 self.tabs[idx].console.extend(lines);
                 if self.devtools_open && active {
