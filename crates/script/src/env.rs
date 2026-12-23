@@ -98,6 +98,10 @@ pub trait HostEnv {
     /// document's resource timing. None: an environment with no network of
     /// its own to offer.
     fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> { None }
+    /// The fetcher for a request this document makes now and whoever is
+    /// running later may send (a service worker letting it through): `req`
+    /// is stamped as this document's, and its timing goes to this document.
+    fn request_fetcher(&mut self, _req: &mut Request) -> Option<rabbithole_net::Fetcher> { None }
     /// Frame `id` exists with a document this realm may not access.
     fn frame_cross_origin(&mut self, _id: u64) -> bool { false }
     /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).
