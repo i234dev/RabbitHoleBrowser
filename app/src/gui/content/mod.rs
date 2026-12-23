@@ -716,7 +716,9 @@ impl ContentHandle {
 }
 
 #[cfg(test)]
-thread_local!(static STAND_IN_RENDERERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+rabbithole_tls::thread_local! {
+    static STAND_IN_RENDERERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// While this lives, `spawn` on this thread hands out handles that look bound
 /// to a renderer and have none, so tests of the browser's own state run on
