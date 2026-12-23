@@ -1006,6 +1006,20 @@ fn policy_route(path: &str) -> Option<(&'static str, String)> {
     }
 }
 
+/// Tells the server when this page stood still for nearly as long as a
+/// click's activation or the browser's wait for an owner lasts (both 5 s).
+const STALL_PROBE: &str = r#"<script>
+var beat = performance.now();
+setInterval(() => {
+    var now = performance.now();
+    if (now - beat > 4000) fetch('/fs-stalled-' + Math.round(now - beat)).catch(() => {});
+    beat = now;
+}, 100);
+</script>"#;
+
+/// The pauses the pages of the fullscreen test reported, in milliseconds.
+static STALLS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
 /// A framed player: a click asks for fullscreen. Tells the top whether it is
 /// fullscreen, how wide it is, and when it is refused.
 const PLAYER: &str = r#"<!doctype html><body style="margin:0"><button style="display:block;width:300px;height:150px">play</button><script>
@@ -1027,12 +1041,17 @@ window.full = () => document.fullscreenElement ? document.fullscreenElement.id :
 </script><body>"#;
 
 fn fullscreen_route(path: &str) -> Option<String> {
-    Some(match path.strip_prefix("/fs-")? {
+    let page = path.strip_prefix("/fs-")?;
+    if let Some(pause) = page.strip_prefix("stalled-") {
+        STALLS.lock().unwrap().push(pause.parse().ok()?);
+        return Some(String::new());
+    }
+    Some(match page {
         "owner" => format!(r#"{PLAYER_OWNER}<iframe id="granted" allow="autoplay; fullscreen" allowfullscreen src="$B/fs-granted"></iframe>
-            <iframe id="denied" src="$B/fs-denied"></iframe>"#),
-        "nested" => format!(r#"{PLAYER_OWNER}<iframe id="mid" allowfullscreen src="$B/fs-mid"></iframe>"#),
+            <iframe id="denied" src="$B/fs-denied"></iframe>{STALL_PROBE}"#),
+        "nested" => format!(r#"{PLAYER_OWNER}<iframe id="mid" allowfullscreen src="$B/fs-mid"></iframe>{STALL_PROBE}"#),
         "mid" => r#"<!doctype html><body style="margin:0"><iframe allowfullscreen style="border:0;width:300px;height:150px" src="$C/fs-leaf"></iframe>"#.into(),
-        _ => PLAYER.into(),
+        _ => format!("{PLAYER}{STALL_PROBE}"),
     })
 }
 
@@ -2628,5 +2647,16 @@ wait-eval window.seen['leaf.full'] true
 wait-eval Number(window.seen['leaf.width'])===innerWidth true
 eval document.exitFullscreen();true
 wait-eval window.seen['leaf.full'] false"#;
-    loopback_session(script, 12, |_| {});
+    // On a starved machine a renderer can stand still past those limits, and
+    // the request is then rightly refused or taken back. Only a session in
+    // which that happened is repeated, twice at most; any other failure counts.
+    for repeats_left in (0..3).rev() {
+        STALLS.lock().unwrap().clear();
+        let run = std::panic::catch_unwind(|| { loopback_session(script, 12, |_| {}); });
+        let Err(failure) = run else { return };
+        let stalls = STALLS.lock().unwrap().clone();
+        if repeats_left == 0 || stalls.is_empty() { std::panic::resume_unwind(failure); }
+        // Not eprintln!: the harness hides that when the test passes.
+        writeln!(std::io::stderr(), "fullscreen test: a page stood still for {stalls:?} ms, repeating the session").unwrap();
+    }
 }
