@@ -1674,6 +1674,11 @@ impl ScriptHost {
         self.state.borrow().hidden
     }
 
+    /// Number of animation frames run so far.
+    pub fn frame_serial(&self) -> u64 {
+        self.state.borrow().frame_serial
+    }
+
     /// Earliest time (ms, same clock as `now_ms`) at which a timer or
     /// animation frame is due, if any.
     pub fn next_due(&self) -> Option<f64> {

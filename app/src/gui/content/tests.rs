@@ -30,6 +30,7 @@ mod service_workers;
 mod sso;
 mod scroll_events;
 mod scroll_ahead;
+mod scroll_batch;
 mod scroll_reuse;
 mod spa;
 mod throttle;

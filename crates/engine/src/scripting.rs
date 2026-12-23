@@ -3655,6 +3655,12 @@ impl Page {
     pub fn has_scripts(&self) -> bool {
         self.script.host.is_some()
     }
+
+    /// Animation frames run so far by this document and its frames.
+    pub fn animation_frame_serial(&self) -> u64 {
+        let own = self.script.host.as_ref().map_or(0, |h| h.frame_serial());
+        own + self.frames.children.iter().filter_map(|c| c.page.as_ref()).map(|p| p.animation_frame_serial()).sum::<u64>()
+    }
 }
 
 /// Build a mouse event init for a click at document coordinates.

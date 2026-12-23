@@ -521,6 +521,9 @@ struct Worker {
     /// (the last position of a gesture must reach scroll listeners and
     /// IntersectionObservers).
     scroll_event_pending: bool,
+    /// Containers scrolled since the last rendering update, in the order
+    /// first scrolled: each is owed one `scroll` event.
+    scrolled_containers: Vec<NodeId>,
     /// Vertical direction of the last page scroll (-1 up, 1 down, 0 none)
     /// and when it happened: the overscan is biased ahead of it.
     scroll_dir: i8,
@@ -677,6 +680,7 @@ impl Worker {
             post_navigation_due: None,
             reclaim_retry: None,
             scroll_event_pending: false,
+            scrolled_containers: Vec::new(),
             scroll_dir: 0,
             scroll_dir_at: Instant::now(),
             scroll_v: 0.0,
@@ -787,11 +791,20 @@ impl Worker {
             let t0 = Instant::now();
             let cpu0 = if debug_content() { rabbithole_js::realm::thread_cpu_time() } else { None };
             let mut messages_start = t0;
+            // At most one animation frame per turn: scrolling must not
+            // start one where this counter has already moved.
+            let frames = self.animation_frames();
+            let mut scrolls_delivered = false;
             if self.tick_deferred {
                 // Timers held back last turn (a frame went out first) run
                 // before anything that arrived since.
                 self.tick_deferred = false;
-                self.tick_if_due(true);
+                if self.scrolled_containers.is_empty() {
+                    self.tick_if_due(true);
+                } else {
+                    self.deliver_container_scrolls();
+                    scrolls_delivered = true;
+                }
                 if debug_content() {
                     messages_start = Instant::now();
                 }
@@ -815,6 +828,13 @@ impl Worker {
                 }
             }
             self.poll_service_worker_navigation();
+            // Every queued scroll step has been applied: the containers get
+            // their events and one rendering update, unless a frame already
+            // ran in this turn (then in the next one).
+            if !self.scrolled_containers.is_empty() && self.animation_frames() == frames {
+                self.deliver_container_scrolls();
+                scrolls_delivered = true;
+            }
             let t1 = Instant::now();
             self.flush_scroll_event();
             let t2 = Instant::now();
@@ -824,10 +844,10 @@ impl Worker {
             // After a long stretch of event handlers or scripts, paint and
             // send a frame first: due timers run at the start of the next
             // turn, before the messages that arrived meanwhile.
-            if t0.elapsed() < SCRIPT_SLICE {
-                self.tick_if_due(timed_out);
-            } else {
+            if t0.elapsed() >= SCRIPT_SLICE {
                 self.tick_deferred = true;
+            } else if !scrolls_delivered || self.animation_frames() == frames {
+                self.tick_if_due(timed_out);
             }
             self.consent_tick();
             self.send_session_changes();
@@ -1047,7 +1067,7 @@ impl Worker {
 
     /// How long to wait for messages before running timers.
     fn next_wakeup(&self) -> Option<Duration> {
-        if self.running_scripts.is_some() || self.tick_deferred {
+        if self.running_scripts.is_some() || self.tick_deferred || (!self.scrolled_containers.is_empty() && self.page.is_some()) {
             return Some(Duration::ZERO);
         }
         let mut wait: Option<f64> = self.service_worker_navigation.as_ref().map(|_| 10.0);
@@ -1140,15 +1160,30 @@ impl Worker {
         };
         if scrolled {
             self.dirty = true;
-            // The container fires `scroll` (not bubbling); its
-            // IntersectionObservers re-check.
-            if let Some(node) = container {
-                self.dispatch_to(node, "scroll", EventInit::simple(false, false));
-                self.after_script_activity();
+            // The container fires `scroll` in the next rendering update,
+            // once however many steps were queued.
+            if let Some(node) = container.filter(|n| !self.scrolled_containers.contains(n)) {
+                self.scrolled_containers.push(node);
             }
         } else {
             self.send(FromContent::ScrollBy { dx, dy, precise });
         }
+    }
+
+    fn animation_frames(&self) -> u64 {
+        self.page.as_ref().map_or(0, |p| p.animation_frame_serial())
+    }
+
+    /// The rendering update owed to scrolled containers: one `scroll` event
+    /// (not bubbling) each, then their IntersectionObservers re-check.
+    fn deliver_container_scrolls(&mut self) {
+        // Taken first: a handler that scrolls again is served by a later turn.
+        for node in std::mem::take(&mut self.scrolled_containers) {
+            if self.page.as_ref().is_some_and(|p| p.doc.is_connected(node)) {
+                self.dispatch_to(node, "scroll", EventInit::simple(false, false));
+            }
+        }
+        self.after_script_activity();
     }
 
     fn remaining_load_phase(&self) -> Option<&'static str> {
@@ -2004,6 +2039,7 @@ impl Worker {
         self.find.matches.clear();
         self.find.current = 0;
         self.scroll = (0.0, 0.0);
+        self.scrolled_containers.clear();
         self.painted = None;
         self.reset_scale_tracking();
         self.cache = None;
