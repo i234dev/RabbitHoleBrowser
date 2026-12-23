@@ -438,3 +438,58 @@ fn tampered_realm_kmac_verification() {
     "#);
     assert_eq!(until_logs(&mut env, &mut host, 1, "case "), ["case false,false,true leaked=false"]);
 }
+
+/// Record and index lists are changed in place: an aborted transaction leaves
+/// no trace, and a cursor over an index may delete as it goes.
+#[test]
+fn indexed_db_abort_and_deleting_index_cursors() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, r#"
+      const open = indexedDB.open('walk', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('s').createIndex('i', 'n');
+      open.onsuccess = () => {
+        const db = open.result;
+        const done = (t) => new Promise((ok) => { t.oncomplete = () => ok('complete'); t.onabort = () => ok('abort'); });
+        const store = () => { const t = db.transaction('s', 'readwrite'); return [t, t.objectStore('s')]; };
+        const fill = () => {
+          const [t, s] = store();
+          s.clear();
+          [3, 1, 2, 1, 3, 2].forEach((n, i) => s.put({ n }, i + 1));
+          return done(t);
+        };
+        const state = () => new Promise((ok) => {
+          const [t, s] = store();
+          const keys = s.getAllKeys(), values = s.getAll(), indexed = s.index('i').getAllKeys();
+          t.oncomplete = () => ok(keys.result.join('') + '/' + values.result.map((v) => v.n).join('') + '/' + indexed.result.join(''));
+        });
+        (async () => {
+          await fill();
+          const [t, s] = store();
+          s.delete(IDBKeyRange.bound(2, 3));
+          s.put({ n: 9 }, 1);
+          s.delete(6);
+          s.index('i').openCursor().onsuccess = (e) => { const c = e.target.result; if (c) { c.delete(); c.continue(); } };
+          const count = s.count();
+          count.onsuccess = () => t.abort();
+          console.log('case', 'abort', await done(t), await state());
+          for (const direction of ['next', 'prev', 'nextunique', 'prevunique']) {
+            await fill();
+            const [t, s] = store(), seen = [];
+            s.index('i').openCursor(null, direction).onsuccess = (e) => {
+              const c = e.target.result;
+              if (c) { seen.push(c.primaryKey); c.delete(); c.continue(); }
+            };
+            await done(t);
+            console.log('case', direction, seen.join(''), await state());
+          }
+        })().catch((e) => console.log('case', e.name, e.message));
+      };
+    "#);
+    assert_eq!(until_logs(&mut env, &mut host, 5, "case "), [
+        "case abort abort 123456/312132/243615",
+        "case next 243615 //",
+        "case prev 516342 //",
+        "case nextunique 231 456/132/465",
+        "case prevunique 132 456/132/465",
+    ]);
+}
