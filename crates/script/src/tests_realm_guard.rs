@@ -485,7 +485,7 @@ fn cache_put_stops_reading_at_the_storage_budget() {
     env.url = rabbithole_net::Url::parse_absolute(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     env.net = Some(rabbithole_net::Fetcher::isolated());
     let mut host = ScriptHost::new(&mut env);
-    // A body that never ends, until the reader goes away.
+    // A body that never ends: past 64 MiB the server only holds the connection.
     std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(socket.try_clone().unwrap());
@@ -496,9 +496,11 @@ fn cache_put_stops_reading_at_the_storage_budget() {
         }
         let chunk = [b'x'; 65536];
         let mut written = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n");
-        while written.is_ok() {
+        for _ in 0..1024 {
+            if written.is_err() { return; }
             written = socket.write_all(&chunk);
         }
+        std::thread::sleep(Duration::from_secs(30));
     });
     run(&mut env, &mut host, r#"
       (async () => {
