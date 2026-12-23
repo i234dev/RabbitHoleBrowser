@@ -3627,9 +3627,12 @@ fn inline_boxes_anchor_at_their_fragments_and_inside_inline_containing_blocks() 
       #vt { position: absolute; position-anchor: --b; left: anchor(right); top: anchor(top); width: 10px; height: 10px }
     </style>
     <div class=rel><span class=rel><span class=rel><span id=t class=t></span><span id=a class=a>12</span></span></span></div>
-    <div id=v><div style="width:50px"></div><span style="anchor-name: --b">A</span><div id=vt></div></div>"#);
+    <div id=v><div style="width:50px"></div><span id=vb style="anchor-name: --b">A</span><div id=vt></div></div>"#);
     assert_eq!(eval(&e, &mut page, "String(t.offsetWidth > 0 && t.offsetWidth === a.offsetWidth)"), "true");
-    assert_eq!(eval(&e, &mut page, "vt.offsetLeft"), "150");
+    // The inline box is as thick as its font, not as its line: it is
+    // centred in the second line from the right (130px to 150px).
+    let js = "const b = vb.getBoundingClientRect(); [(b.left + b.right) / 2, vt.getBoundingClientRect().left - b.right].join()";
+    assert_eq!(eval(&e, &mut page, js), "140,0");
 }
 
 #[test]
