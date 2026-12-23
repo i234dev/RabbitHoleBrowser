@@ -297,6 +297,18 @@ pub trait HostEnv {
         self.scroll()
     }
     fn set_scroll(&mut self, x: f32, y: f32);
+    /// Smooth scrolls, for the promises of the scroll methods: a mark before
+    /// a call, the scrolls it started, and whether one ended interrupted
+    /// (`None` while it runs).
+    fn scroll_mark(&mut self) -> u64 {
+        0
+    }
+    fn scrolls_since(&self, _mark: u64) -> Vec<u64> {
+        Vec::new()
+    }
+    fn scroll_outcome(&self, _serial: u64) -> Option<bool> {
+        Some(false)
+    }
     /// The behavior of the scrolls the script makes next (`set_scroll`,
     /// `set_element_scroll`) until it is set back to `Instant`.
     fn set_scroll_behavior(&mut self, _b: ScrollBehavior) {}

@@ -1747,6 +1747,15 @@ impl HostEnv for EngineEnv<'_> {
             self.engine.end_scroll_preview(self.page);
         }
     }
+    fn scroll_mark(&mut self) -> u64 {
+        self.page.mark_scrolls()
+    }
+    fn scrolls_since(&self, mark: u64) -> Vec<u64> {
+        self.page.scrolls_since(mark)
+    }
+    fn scroll_outcome(&self, serial: u64) -> Option<bool> {
+        self.page.scroll_outcome(serial)
+    }
     fn set_scroll_behavior(&mut self, b: rabbithole_script::ScrollBehavior) {
         self.page.script_scroll_behavior = b;
     }

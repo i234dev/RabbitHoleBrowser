@@ -2844,6 +2844,11 @@ pub struct Page {
     pub(crate) scroll_by: bool,
     /// The smooth scrolls being advanced right now (their listeners can ask for them again).
     pub(crate) scroll_in_flight: Vec<keyscroll::ScrollAnimation>,
+    /// The last smooth scroll's serial; those that reached their end; those
+    /// the current scroll method call joined.
+    pub(crate) scroll_serial: u64,
+    pub(crate) scroll_done: Vec<u64>,
+    pub(crate) scroll_joined: Vec<u64>,
     /// Smooth scrolls of a running `scrollIntoView`, laid out at their destination until it ends.
     pub(crate) scroll_preview: Option<Vec<keyscroll::ScrollAnimation>>,
     /// Boxes whose smooth scroll was replaced or cancelled since it was last cleared.
@@ -3384,6 +3389,9 @@ impl Engine {
             snapping: false,
             scroll_by: false,
             scroll_in_flight: Vec::new(),
+            scroll_serial: 0,
+            scroll_done: Vec::new(),
+            scroll_joined: Vec::new(),
             scroll_preview: None,
             scroll_cancelled: Vec::new(),
             script_scroll_behavior: rabbithole_script::ScrollBehavior::Instant,

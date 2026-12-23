@@ -104,6 +104,8 @@ pub(crate) struct ScrollAnimation {
     /// something else (the user, the embedder) moved the scroller, which
     /// ends the animation.
     last: Option<(f32, f32)>,
+    /// Identifies this scroll to the promise a script holds for it.
+    serial: u64,
 }
 
 fn step_for(key: &str, m: Modifiers) -> Option<Step> {
@@ -216,7 +218,8 @@ impl Engine {
                 Some(n) => self.element_scroll(page, n).map_or((0.0, 0.0), |s| s.0),
                 None => page.page_scroll,
             };
-            page.scroll_animations.push(ScrollAnimation { target, from, to, start: now, duration: SMOOTH_MS, ease: Ease::OutCubic, last: None });
+            let serial = page.next_scroll_serial();
+            page.scroll_animations.push(ScrollAnimation { target, from, to, start: now, duration: SMOOTH_MS, ease: Ease::OutCubic, last: None, serial });
             return self.advance_scroll_animations(page);
         }
         let mut out = self.set_scroll_position(page, target, to);
@@ -290,8 +293,11 @@ impl Engine {
         let smooth = self.script_scroll_is_smooth(page, None);
         let to = if smooth { snap_to_layout_units(to) } else { to };
         // A smooth scroll to where the running one is heading goes on.
-        if smooth && page.scroll_animations.iter().chain(page.scroll_in_flight.iter()).any(|a| a.target.node().is_none() && a.to == to) {
-            return true;
+        if smooth {
+            if let Some(a) = page.scroll_animations.iter().chain(page.scroll_in_flight.iter()).find(|a| a.target.node().is_none() && a.to == to) {
+                page.scroll_joined.push(a.serial);
+                return true;
+            }
         }
         self.cancel_scroll_animation(page, None);
         if !smooth {
@@ -330,7 +336,8 @@ impl Engine {
             axes.to_physical(to)
         };
         // A smooth scroll to where the running one is heading goes on.
-        if page.scroll_animations.iter().chain(page.scroll_in_flight.iter()).any(|a| a.target.node() == Some(node) && a.to == physical_to) {
+        if let Some(a) = page.scroll_animations.iter().chain(page.scroll_in_flight.iter()).find(|a| a.target.node() == Some(node) && a.to == physical_to) {
+            page.scroll_joined.push(a.serial);
             return true;
         }
         self.cancel_scroll_animation(page, Some(node));
@@ -354,6 +361,7 @@ impl Engine {
             duration: script_scroll_ms(distance),
             ease: Ease::InOutCubic,
             last: Some(from),
+            serial: page.next_scroll_serial(),
         };
         if page.scroll_preview.is_some() {
             self.place_scroll(page, target, to);
@@ -419,6 +427,12 @@ impl Engine {
             let pos = if t >= 1.0 { a.to } else { pos };
             page.scroll_cancelled.clear();
             out.merge(self.set_scroll_position(page, a.target, pos));
+            if t >= 1.0 {
+                if page.scroll_done.len() > 64 {
+                    page.scroll_done.remove(0);
+                }
+                page.scroll_done.push(a.serial);
+            }
             // A listener started another scroll of this box meanwhile: it
             // replaces this one.
             if page.scroll_cancelled.contains(&a.target.node()) || page.scroll_animations.iter().any(|n| n.target.node() == a.target.node()) {
@@ -444,6 +458,31 @@ impl Engine {
 }
 
 impl Page {
+    fn next_scroll_serial(&mut self) -> u64 {
+        self.scroll_serial += 1;
+        self.scroll_serial
+    }
+
+    /// Start collecting the smooth scrolls of one scroll method call.
+    pub(crate) fn mark_scrolls(&mut self) -> u64 {
+        self.scroll_joined.clear();
+        self.scroll_serial
+    }
+
+    /// The smooth scrolls started (or joined) since [`Page::mark_scrolls`].
+    pub(crate) fn scrolls_since(&self, mark: u64) -> Vec<u64> {
+        let started = self.scroll_animations.iter().filter(|a| a.serial > mark).map(|a| a.serial);
+        started.chain(self.scroll_joined.iter().copied()).collect()
+    }
+
+    /// `None` while the smooth scroll `serial` runs; then whether another
+    /// scroll interrupted it (CSSOM View "perform a scroll").
+    pub(crate) fn scroll_outcome(&self, serial: u64) -> Option<bool> {
+        let running = self.scroll_animations.iter().chain(self.scroll_in_flight.iter()).chain(self.scroll_preview.iter().flatten()).any(|a| a.serial == serial);
+        let done = self.scroll_done.contains(&serial);
+        (done || !running).then_some(!done)
+    }
+
     /// Would keyboard scrolling start in an inner scroll container (the
     /// last pressed element is inside one)? Embedders that scroll the
     /// viewport themselves for speed must then let the page handle keys.

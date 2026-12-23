@@ -574,6 +574,33 @@ fn idl_function(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     Ok(Value::Object(realm.new_idl_function(t, brand, required, length, &name, &iface)))
 }
 
+/// `scrollPromise()`: a mark before a scroll method. `scrollPromise(mark)`:
+/// the smooth scrolls it started, or `null`. `scrollPromise(undefined, ids)`:
+/// `null` while one of them runs, else whether one was interrupted.
+fn scroll_promise_op(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(ids) = arg(args, 1).as_object() {
+        let len = realm.get_str(Value::Object(ids), "length")?;
+        let len = realm.to_number(len)? as u32;
+        let mut interrupted = false;
+        for i in 0..len {
+            let id = realm.get_str(Value::Object(ids), &i.to_string())?;
+            let id = realm.to_number(id)? as u64;
+            match with_env(|env| env.scroll_outcome(id)) {
+                None => return Ok(Value::Null),
+                Some(cut) => interrupted |= cut,
+            }
+        }
+        return Ok(Value::Bool(interrupted));
+    }
+    let mark = arg(args, 0);
+    if mark.is_undefined() {
+        return Ok(Value::Number(with_env(|env| env.scroll_mark()) as f64));
+    }
+    let mark = realm.to_number(mark)? as u64;
+    let ids: Vec<Value> = with_env(|env| env.scrolls_since(mark)).into_iter().map(|id| Value::Number(id as f64)).collect();
+    Ok(if ids.is_empty() { Value::Null } else { Value::Object(realm.new_array(ids)) })
+}
+
 /// `markHTMLDDA(object)`: give it [[IsHTMLDDA]] (`document.all`).
 fn mark_htmldda(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     if let Some(o) = arg(args, 0).as_object() {
@@ -1080,6 +1107,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "markHTMLDDA", 1, mark_htmldda);
     realm.define_method(o, "registerProto", 2, register_proto);
     realm.define_method(o, "idl", 6, idl_function);
+    realm.define_method(o, "scrollPromise", 2, scroll_promise_op);
     realm.define_method(o, "setRenderHook", 1, set_render_hook);
     realm.define_method(o, "setResourceTimingHook", 1, set_resource_timing_hook);
     realm.define_method(o, "setResourceTimingWanted", 1, set_resource_timing_wanted);
