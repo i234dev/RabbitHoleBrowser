@@ -447,8 +447,10 @@
     const lock = options == null || options.keyboardLock === undefined ? 'none' : String(options.keyboardLock);
     let error = !fsReady(el);
     // A request consumes the user activation it needs.
+    // (A document without activation has none to spend: a refused request
+    // leaves that of other documents alone.)
     if (!N.hasTransientActivation()) error = true;
-    if (N.consumeUserActivation) N.consumeUserActivation();
+    else N.consumeUserActivation();
     return new Promise((resolve, reject) => {
       queueMicrotask(() => {
         if (error || !fsActive(doc) || !fsReady(el)) {

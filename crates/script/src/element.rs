@@ -5241,12 +5241,18 @@ pub(crate) fn bars_visible(_realm: &mut Realm, _: Value, _: &[Value]) -> JsResul
 pub(crate) fn set_user_activation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let ms = realm.to_number(arg(args, 0))?;
     let ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
-    let until = if ms > 0.0 { with_env(|env| env.now_ms()) + ms } else { 0.0 };
-    if let Some(table) = crate::agent::table_mut(realm) {
-        table.activation_until = until;
-    }
     if ms > 0.0 {
-        state().borrow_mut().has_been_active = true;
+        let until = with_env(|env| env.now_ms()) + ms;
+        let state = state();
+        let mut st = state.borrow_mut();
+        st.activation_until = until;
+        st.has_been_active = true;
+    } else {
+        // Spending it takes it from every document.
+        state().borrow_mut().activation_until = 0.0;
+        for entry in crate::agent::table(realm).iter().flat_map(|table| table.entries.iter().flatten()) {
+            entry.state.borrow_mut().activation_until = 0.0;
+        }
     }
     with_env(|env| env.set_user_activation(ms));
     Ok(Value::Undefined)
@@ -5255,8 +5261,31 @@ pub(crate) fn set_user_activation(realm: &mut Realm, _: Value, args: &[Value]) -
 /// `N.hasTransientActivation()`, from what was recorded here: the objects
 /// the page sees are not consulted.
 pub(crate) fn has_transient_activation(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
-    let until = crate::agent::table(realm).map_or(0.0, |table| table.activation_until);
-    Ok(Value::Bool(until > with_env(|env| env.now_ms())))
+    let now = with_env(|env| env.now_ms());
+    if state().borrow().activation_until > now {
+        return Ok(Value::Bool(true));
+    }
+    // A gesture also activates the ancestors of its document and its
+    // same-origin descendants (the agent's documents), not its siblings.
+    let activated: Vec<(u64, bool)> = crate::agent::table(realm).iter().flat_map(|table| table.entries.iter().flatten())
+        .filter(|entry| entry.state.borrow().activation_until > now)
+        .map(|entry| (entry.frame, entry.attached))
+        .collect();
+    let active = with_env(|env| {
+        let own = env.frame_id();
+        let below = |mut frame: u64, ancestor: u64| {
+            while let Some(parent) = env.frame_parent(frame) {
+                if parent == ancestor {
+                    return true;
+                }
+                frame = parent;
+            }
+            false
+        };
+        // (A document its frame has left no longer passes it downwards.)
+        activated.iter().any(|&(frame, attached)| below(frame, own) || attached && below(own, frame))
+    });
+    Ok(Value::Bool(active))
 }
 
 /// `N.hasStickyActivation()`: the document has had a user activation.

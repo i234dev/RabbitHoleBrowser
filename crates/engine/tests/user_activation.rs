@@ -175,3 +175,23 @@ fn a_frame_navigation_leaves_the_parents_activation() {
     settle(&engine, &mut page);
     assert_eq!(allowed(&engine, &mut page, false), (true, true));
 }
+
+#[test]
+fn a_click_does_not_activate_a_sibling_frame() {
+    let mut engine = engine();
+    let frame = format!("<iframe srcdoc='{BUTTON}' style=\"display:block;border:0;width:300px;height:200px\"></iframe>");
+    let mut page = load(&mut engine, &format!("<!doctype html>{BUTTON}{frame}{frame}"));
+    click(&engine, &mut page, IN_FRAME);
+    let sibling = "String(navigator.userActivation.isActive)";
+    let second = page.frames.children[1].page.as_mut().expect("frame loaded");
+    assert_eq!(eval(&engine, second, sibling), "false");
+    eval(&engine, second, FULLSCREEN);
+    settle(&engine, &mut page);
+    let second = page.frames.children[1].page.as_mut().expect("frame loaded");
+    assert_eq!(eval(&engine, second, "full"), "TypeError");
+    // The clicked frame and its parent still have it, until one of them
+    // spends it.
+    assert_eq!(eval(&engine, child(&mut page), sibling), "true");
+    assert_eq!(allowed(&engine, &mut page, false), (false, true));
+    assert_eq!(eval(&engine, child(&mut page), sibling), "false");
+}
