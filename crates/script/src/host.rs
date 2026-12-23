@@ -273,8 +273,9 @@ pub struct HostState {
     pub report_buffer: std::collections::VecDeque<String>,
     /// A ReportingObserver is observing: new reports go to the JS module.
     pub reporting_observed: bool,
-    /// `URL.createObjectURL` store: blob URL → (bytes, MIME type).
-    pub blob_urls: HashMap<String, (Vec<u8>, String)>,
+    /// `URL.createObjectURL` store: blob URL → (bytes, MIME type, the
+    /// creator's [`crate::HostEnv::origin_identity`]).
+    pub blob_urls: HashMap<String, (Vec<u8>, String, String)>,
     /// WebSocket / EventSource connections.
     pub sockets: crate::sockets::Sockets,
     /// Media players and MediaSources.

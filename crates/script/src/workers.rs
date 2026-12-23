@@ -78,6 +78,8 @@ struct WorkerStart {
     inbox: Vec<String>,
     /// The creator's CSP list (inherited by data: and blob: workers).
     creator_csp: Vec<rabbithole_net::csp::Policy>,
+    /// The creator's origin ([`HostEnv::origin_identity`]).
+    creator_origin: String,
 }
 
 /// A controlled client's startup must wait for the service worker between tasks.
@@ -574,6 +576,7 @@ impl ScriptHost {
         // The creator's origin: an about:srcdoc or about:blank document's
         // is inherited, not its URL's.
         let origin = env.security_origin();
+        let creator_origin = env.origin_identity();
         if !inline && u.origin() != origin {
             fail(self, env, format!("Script at '{url}' cannot be accessed from origin '{origin}'"));
             return;
@@ -589,7 +592,7 @@ impl ScriptHost {
             fail(self, env, format!("Refused to load the worker script '{url}' because it violates the Content Security Policy"));
             return;
         }
-        let start = WorkerStart { id, shared, aliases: Vec::new(), url: u, name: name.into(), module, inbox: Vec::new(), creator_csp };
+        let start = WorkerStart { id, shared, aliases: Vec::new(), url: u, name: name.into(), module, inbox: Vec::new(), creator_csp, creator_origin };
         let response = if inline {
             self.enter(env, |_| crate::fetch::do_fetch(url, "GET", &[], &[]))
         } else {
@@ -656,7 +659,7 @@ impl ScriptHost {
     }
 
     fn finish_worker(&mut self, env: &mut dyn HostEnv, start: WorkerStart, response: Result<Response, String>) {
-        let WorkerStart { id, shared, aliases, url, name, module, inbox, creator_csp } = start;
+        let WorkerStart { id, shared, aliases, url, name, module, inbox, creator_csp, creator_origin } = start;
         let source_url = url.to_string();
         let response = match response {
             // An HTTP(S) worker script must have a JavaScript MIME type (blob:
@@ -696,6 +699,7 @@ impl ScriptHost {
         } else {
             rabbithole_net::ReferrerPolicy::from_headers(&response.headers).unwrap_or_default()
         };
+        let source_url_scheme = url.scheme.clone();
         let errors = Rc::new(RefCell::new(Vec::new()));
         let mut doc = Document::new();
         let loaded;
@@ -715,10 +719,14 @@ impl ScriptHost {
             // The worker's realm can fetch the blob URLs its creator has made so
             // far (script-sized ones; a later revocation is not seen).
             {
+                // A data: worker's origin is opaque: it gets none of them.
+                let inherited = (source_url_scheme != "data").then(|| (creator_origin, wenv.origin_identity()));
                 let creator = self.state.borrow();
                 let mut own = host.state.borrow_mut();
-                for (url, (bytes, ty)) in creator.blob_urls.iter().filter(|(_, (bytes, _))| bytes.len() <= (1 << 20)) {
-                    own.blob_urls.entry(url.clone()).or_insert_with(|| (bytes.clone(), ty.clone()));
+                if let Some((creator_origin, worker_origin)) = inherited {
+                    for (url, (bytes, ty, _)) in creator.blob_urls.iter().filter(|(_, entry)| entry.0.len() <= (1 << 20) && entry.2 == creator_origin) {
+                        own.blob_urls.entry(url.clone()).or_insert_with(|| (bytes.clone(), ty.clone(), worker_origin.clone()));
+                    }
                 }
             }
             loaded = host.run_worker_entry(&mut wenv, &source, &source_url, module);

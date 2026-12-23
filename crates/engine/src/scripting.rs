@@ -775,6 +775,7 @@ impl HostEnv for EngineEnv<'_> {
     fn security_origin(&self) -> String { crate::frames::serialize_origin(&crate::frames::page_origin(self.page)) }
     fn opaque_origin(&self) -> bool { self.page.frame_origin_sandboxed }
     fn storage_denied(&self) -> bool { crate::frames::storage_origin(self.page).is_none() }
+    fn origin_identity(&self) -> String { crate::frames::page_origin(self.page) }
     fn sandbox_flags(&self) -> u32 { self.page.frame_sandbox_flags }
     fn frame_cross_origin(&mut self, id: u64) -> bool {
         id != self.page.frame_id && self.scriptable_frame_page_exists(id) && self.scriptable_frame_page(id).is_none()

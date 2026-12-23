@@ -1030,9 +1030,9 @@ impl ScriptHost {
 
     /// The response for a `blob:` URL created by this realm
     /// (`URL.createObjectURL`), e.g. to navigate a frame to it.
-    pub fn blob_url_response(&self, url: &str) -> Option<rabbithole_net::Response> {
+    pub fn blob_url_response(&self, url: &str, requester: &str) -> Option<rabbithole_net::Response> {
         let _s = StateGuard::enter(self.state.clone());
-        fetch::blob_url_response(url)
+        fetch::blob_entry(url, requester)
     }
 
     pub fn mark_script_ran(&mut self, node: NodeId) {

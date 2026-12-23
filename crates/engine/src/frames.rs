@@ -1711,6 +1711,7 @@ impl Engine {
                 c.requested_policy = policy;
                 let local = match &c.source { FrameSource::Url(url) if url.scheme == "file" => Some(url.clone()), _ => None };
                 let allowed = allowed && !local.is_some_and(|url| page.refuses_local(&url));
+                let requester = origin_of(page);
                 let c = &mut page.frames.children[i];
                 if !allowed {
                     c.block_navigation(self);
@@ -1745,12 +1746,14 @@ impl Engine {
                         // Object URLs live in the creating realm's blob URL
                         // store (this page's or an ancestor's).
                         let key = url.to_string();
-                        let mut resp = page.script.host.as_ref().and_then(|h| h.blob_url_response(&key));
+                        // Only for a container of the creator's origin, which
+                        // the new document then has, opaque or not.
+                        let mut resp = page.script.host.as_ref().and_then(|h| h.blob_url_response(&key, &requester));
                         if resp.is_none() {
                             for a in crate::frames::ancestors() {
                                 // SAFETY: ancestor pages outlive this call (see AncestorGuard).
                                 let a = unsafe { &*a };
-                                resp = a.script.host.as_ref().and_then(|h| h.blob_url_response(&key));
+                                resp = a.script.host.as_ref().and_then(|h| h.blob_url_response(&key, &requester));
                                 if resp.is_some() {
                                     break;
                                 }
@@ -2512,14 +2515,17 @@ impl Engine {
             // Downloads show an empty frame.
             _ => self.loader.for_files_of(page).load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
         };
-        let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
+        let about_or_javascript = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
+        // A blob: document also takes the creator's origin, which was
+        // matched with its container's above.
+        let takes_creator_origin = about_or_javascript || loaded.url.scheme == "blob";
         let name = if popup { self.frames.borrow().name(id) } else { page.doc.attr(node, "name").map(|s| s.to_string()) };
         let scripts_disabled = sandbox.scripts_disabled || frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let escapes = popup_escapes_sandbox(page, popup);
         let origin_sandboxed = !escapes && (sandbox.opaque || page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin"));
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, inherit_origin, origin_sandboxed), file_origin: inherit_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);

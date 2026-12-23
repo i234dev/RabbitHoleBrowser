@@ -1,5 +1,5 @@
-//! The URL a document may take without navigating, and the storage
-//! area of each origin. Loopback servers only.
+//! The URL a document may take without navigating, the storage area of each
+//! origin, and the origin of object URLs. Loopback servers only.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -287,6 +287,113 @@ fn a_stored_null_area_is_neither_read_nor_written_back() {
 }
 
 #[test]
+fn object_urls_name_the_origin_of_their_creator() {
+    let mut engine = engine();
+    let body = r#"<iframe id=blank></iframe><script>window.got = null; onmessage = e => got = e.data;</script>
+        <iframe sandbox=allow-scripts srcdoc="<script>parent.postMessage(URL.createObjectURL(new Blob(['x'])), '*')</script>"></iframe>"#;
+    let mut a = page(&mut engine, "http://a.example.test/", body);
+    wait(&engine, &mut a, "got !== null");
+    assert_eq!(eval(&engine, &mut a, "got.startsWith('blob:null/')"), "true");
+    assert_eq!(eval(&engine, &mut a, "URL.createObjectURL(new Blob(['x'])).startsWith('blob:http://a.example.test/')"), "true");
+    assert_eq!(eval(&engine, &mut a, "document.getElementById('blank').contentWindow.URL.createObjectURL(new Blob(['x'])).startsWith('blob:http://a.example.test/')"), "true");
+}
+
+/// A document that stores what it can see of its embedder's storage.
+const BLOB_DOCUMENT: &str = r#"window.blobDocument = () => URL.createObjectURL(new Blob([
+  "<script>let seen; try { seen = localStorage.getItem('mine'); } catch (e) { seen = e.name; } top.postMessage(seen + ' ' + origin, '*')<\/script>"
+], { type: 'text/html' }));"#;
+
+#[test]
+fn an_object_url_document_has_its_creators_origin_and_its_frames_sandbox() {
+    let mut engine = engine();
+    let body = format!("<script>{BLOB_DOCUMENT} window.got = []; onmessage = e => got.push(e.data); localStorage.setItem('mine', 'secret');</script><iframe id=child></iframe>");
+    let mut a = page(&mut engine, "http://a.example.test/", &body);
+    eval(&engine, &mut a, "const u = blobDocument(); const f = document.createElement('iframe'); f.src = u; document.body.append(f)");
+    wait(&engine, &mut a, "got.length === 1");
+    // A same-origin child of the creator may use it too.
+    eval(&engine, &mut a, "window.made = blobDocument(); document.getElementById('child').srcdoc = '<script>const g = document.createElement(\\'iframe\\'); g.src = parent.made; document.documentElement.append(g)</scr' + 'ipt>'");
+    wait(&engine, &mut a, "got.length === 2");
+    eval(&engine, &mut a, "const s = document.createElement('iframe'); s.sandbox = 'allow-scripts'; s.src = blobDocument(); document.body.append(s)");
+    wait(&engine, &mut a, "got.length === 3");
+    assert_eq!(eval(&engine, &mut a, "got.join()"), "secret http://a.example.test,secret http://a.example.test,SecurityError null");
+    assert_eq!(eval(&engine, &mut a, "window.read = null; fetch(blobDocument()).then(r => r.text()).then(t => read = t.length > 0); 1"), "1");
+    wait(&engine, &mut a, "read === true");
+}
+
+#[test]
+fn another_origin_cannot_frame_or_read_an_object_url() {
+    let (other, _) = serve(|_| ("text/html", r#"<!doctype html><body><script>
+        onmessage = e => {
+          const url = e.data;
+          fetch(url).then(() => 'read', () => 'refused').then(fetched => {
+            const frame = document.createElement('iframe');
+            frame.onload = () => parent.postMessage('done ' + fetched, '*');
+            frame.src = url; document.body.append(frame);
+          });
+        };
+        parent.postMessage('ready', '*');
+    </script>"#.to_string()));
+    let mut engine = engine();
+    let body = format!("<script>{BLOB_DOCUMENT} window.got = []; localStorage.setItem('mine', 'secret');
+        onmessage = e => {{ if (e.data === 'ready') e.source.postMessage(blobDocument(), '*'); else got.push(e.data); }};</script>
+        <iframe src='{other}/child'></iframe>");
+    let mut a = page(&mut engine, "http://a.example.test/", &body);
+    wait(&engine, &mut a, "got.includes('done refused')");
+    assert_eq!(eval(&engine, &mut a, "got.join()"), "done refused");
+}
+
+/// A worker script that reports its origin, the object stores of the database
+/// it finds and what it fetches.
+const WORKER: &str = r#"window.worker = () => `
+  onmessage = async e => {
+    const url = e.data;
+    let stores;
+    try {
+      const open = indexedDB.open('embedder');
+      stores = await new Promise(done => {
+        open.onsuccess = () => done(Array.from(open.result.objectStoreNames).join('+') || 'empty');
+        open.onerror = () => done('error');
+      });
+    } catch (error) { stores = error.name; }
+    let fetched;
+    try { fetched = await (await fetch(url)).text(); } catch (error) { fetched = 'refused'; }
+    postMessage(self.origin + ' ' + stores + ' ' + fetched);
+  };`;"#;
+
+#[test]
+fn workers_from_object_urls_keep_their_creators_origin() {
+    let mut engine = engine();
+    let body = format!(r#"<script>{WORKER} window.got = {{}}; onmessage = e => got[e.data[0]] = e.data[1];
+        window.made = false;
+        const open = indexedDB.open('embedder');
+        open.onupgradeneeded = () => open.result.createObjectStore('secrets');
+        open.onsuccess = () => {{ open.result.close(); made = true; }};
+        </script>"#);
+    let mut a = page(&mut engine, "http://a.example.test/", &body);
+    wait(&engine, &mut a, "made");
+    eval(&engine, &mut a, r#"
+        const note = URL.createObjectURL(new Blob(['note']));
+        const script = URL.createObjectURL(new Blob([worker()], { type: 'text/javascript' }));
+        const w = new Worker(script); w.onmessage = e => got.blob = e.data; w.postMessage(note);
+        const d = new Worker('data:text/javascript,' + encodeURIComponent(worker())); d.onmessage = e => got.data = e.data; d.postMessage(note);
+        const sandboxed = `<script>
+          onerror = m => parent.postMessage(['sandboxed', 'script ' + m], '*');
+          ${'window.worker = () => ' + JSON.stringify(worker()) + ';'}
+          const note = URL.createObjectURL(new Blob(['own']));
+          const w = new Worker(URL.createObjectURL(new Blob([worker()], { type: 'text/javascript' })));
+          w.onmessage = e => parent.postMessage(['sandboxed', e.data], '*'); w.onerror = e => parent.postMessage(['sandboxed', 'error ' + e.message], '*'); w.postMessage(note);
+        <\/script>`;
+        const f = document.createElement('iframe'); f.sandbox = 'allow-scripts'; f.srcdoc = sandboxed; document.body.append(f);
+    "#);
+    wait(&engine, &mut a, "got.blob !== undefined");
+    wait(&engine, &mut a, "got.data !== undefined");
+    wait(&engine, &mut a, "got.sandboxed !== undefined");
+    assert_eq!(eval(&engine, &mut a, "got.blob"), "http://a.example.test secrets note");
+    assert_eq!(eval(&engine, &mut a, "got.data"), "null SecurityError refused");
+    assert_eq!(eval(&engine, &mut a, "got.sandboxed"), "null SecurityError own");
+}
+
+#[test]
 fn a_sandboxed_document_has_no_storage_estimate_of_its_url() {
     let (own, _) = serve(|path| match path {
         "/app" => ("text/html", "<!doctype html><body><script>window.got = null; onmessage = e => got = e.data; localStorage.setItem('k', 'vvvv');</script><iframe sandbox=allow-scripts src=/child></iframe>".to_string()),
@@ -296,4 +403,30 @@ fn a_sandboxed_document_has_no_storage_estimate_of_its_url() {
     let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
     wait(&engine, &mut page, "window.got !== null");
     assert_eq!(eval(&engine, &mut page, "got"), "TypeError");
+}
+
+#[test]
+fn an_object_url_frame_inside_srcdoc_inherits_origin_and_policies() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let own = format!("http://{}", listener.local_addr().unwrap());
+    let body = r#"<!doctype html><body><script>localStorage.setItem('mine', 'secret'); window.got = null; onmessage = e => got = e.data;</script>
+<iframe srcdoc="<script>
+  const inner = '<script>let ran; try { eval(`1`); ran = `eval`; } catch (e) { ran = `no-eval`; }'
+    + ' top.postMessage([origin, localStorage.getItem(`mine`), ran, document.permissionsPolicy.allowsFeature(`camera`), document.permissionsPolicy.allowsFeature(`geolocation`)].join(), `*`)<\/script>';
+  const frame = document.createElement('iframe');
+  frame.src = URL.createObjectURL(new Blob([inner], { type: 'text/html' }));
+  document.body.append(frame);
+</script>"></iframe>"#;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut chunk = [0u8; 4096];
+            let _ = stream.read(&mut chunk);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: script-src 'unsafe-inline' blob:\r\nPermissions-Policy: camera=()\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "window.got !== null");
+    assert_eq!(eval(&engine, &mut page, "got"), format!("{own},secret,no-eval,false,true"));
 }
