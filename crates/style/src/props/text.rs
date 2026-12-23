@@ -277,8 +277,16 @@ fn emphasis_style(comps: &[&[Token]]) -> Option<EmphasisStyle> {
 }
 
 pub(crate) fn combine_digits(c: &[Token]) -> Option<u8> {
+    // A calculation must be of integers and come out at 2, 3 or 4.
+    if let [Token::Function(_), ..] = c {
+        if c.iter().any(|t| matches!(t, Token::Number(_, rabbithole_css::NumberType::Number))) {
+            return None;
+        }
+        let n = values::number(c)?;
+        return (n == 2.0 || n == 3.0 || n == 4.0).then(|| n as u8);
+    }
     let n = values::integer_at_least(c, 2.0)?;
-    (n <= 4.0 || matches!(c, [Token::Function(_), ..])).then(|| n.min(4.0) as u8)
+    (n <= 4.0).then(|| n as u8)
 }
 
 /// The shorthand accepts one of each component in either order. Retain
@@ -481,7 +489,12 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             } else if let Some(l) = super::len_no_auto(c0, ctx) {
                 style.text_decoration_thickness = Some(l.resolve_or_zero(style.font_size));
                 style.text_decoration_thickness_from_font = false;
-                style.text_decoration_thickness_pct = None;
+                // (A calculation of percentages only stays a percentage.)
+                style.text_decoration_thickness_pct = match l {
+                    Length::Percent(p) => Some(p),
+                    Length::Calc(v, p) if v == 0.0 => Some(p),
+                    _ => None,
+                };
             }
         }
         "text-underline-offset" => {
@@ -880,10 +893,12 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         },
         "line-break" | "-webkit-line-break" => {
             style.line_break = match values::ident(c0).as_deref() {
-                Some("auto" | "normal") => 0,
+                Some("auto") => 0,
                 Some("loose") => 1,
                 Some("strict") => 2,
                 Some("anywhere") => 3,
+                // (Breaks like `auto`; only the computed value differs.)
+                Some("normal") => 4,
                 _ => return true,
             }
         }

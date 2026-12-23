@@ -1911,6 +1911,13 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if matches!(name, "overlay" | "table-layout" | "border-collapse" | "border-spacing" | "caption-side" | "empty-cells")
         && rabbithole_style::cascade::supports_declaration(name, tokens) == Some(false) { return None; }
+    // Keyword properties of writing modes; the SVG and prefixed legacy
+    // keywords stay valid.
+    if matches!(name, "direction" | "unicode-bidi" | "writing-mode" | "text-orientation" | "text-combine-upright")
+        && rabbithole_style::cascade::supports_declaration(name, tokens) == Some(false)
+        && !rabbithole_style::values::ident(tokens).is_some_and(|k| k.starts_with("-webkit-") || matches!(k.as_str(), "lr" | "lr-tb" | "rl" | "rl-tb" | "tb" | "tb-rl" | "tb-lr")) {
+        return None;
+    }
     if border_image::handles(name) { return border_image::specified(name, tokens); }
     if let Some(v) = background::specified(name, tokens) { return v; }
     if let Some(v) = border_specified(name, tokens) { return v; }
@@ -4461,7 +4468,14 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "max-width" => if s.max_width.is_auto() { "none".into() } else { min_max_css(&s.max_width, cb.w) },
         "min-height" => min_max_css(&s.min_height, cb.h),
         "max-height" => if s.max_height.is_auto() { "none".into() } else { min_max_css(&s.max_height, cb.h) },
-        "letter-spacing" => if s.letter_spacing == 0.0 { "normal".into() } else { px(s.letter_spacing) },
+        "letter-spacing" => match s.spacing_pct.map(|p| p[0]) {
+            // (An animated value no longer matches its percentage.)
+            Some((v, p)) if p != 0.0 && (v + p * s.font_size / 100.0 - s.letter_spacing).abs() < 1e-3 => {
+                if v == 0.0 { format!("{}%", effects::num(p)) } else { position_css(&Length::Calc(v, p)) }
+            }
+            _ if s.letter_spacing == 0.0 => "normal".into(),
+            _ => px(s.letter_spacing),
+        },
         "text-indent" => {
             // (A mix of a percentage and no length is the percentage.)
             let mut v = match s.text_indent {

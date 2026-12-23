@@ -2808,3 +2808,13 @@ fn a_zero_oblique_face_is_upright() {
     let tree = style_tree(&doc, &[sheet], &env());
     assert!(!tree.font_faces[0].italic);
 }
+
+#[test]
+fn combine_digits_calculations_and_percentage_thickness() {
+    assert_eq!(one("text-combine-upright: digits calc(1 + 2)").text_combine_upright, 4);
+    for v in ["digits calc(2 + 3)", "digits calc(4 - 3)", "digits calc(3 * 1.0)"] {
+        assert_eq!(one(&format!("text-combine-upright: {v}")).text_combine_upright, 0, "{v}");
+    }
+    assert_eq!(one("text-decoration-thickness: calc(200% - 50%)").text_decoration_thickness_pct, Some(150.0));
+    assert_eq!(one("line-break: normal").line_break, 4);
+}

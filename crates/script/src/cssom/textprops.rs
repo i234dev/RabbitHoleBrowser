@@ -153,6 +153,10 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
         }
         "tab-size" => {
             if has_function {
+                // (No percentages, inside a calculation either.)
+                if !rabbithole_style::specified_math::pending_substitution(tokens) && tokens.iter().any(|t| matches!(t, Token::Percentage(_))) {
+                    return Some(None);
+                }
                 return None;
             }
             match parts.as_slice() {

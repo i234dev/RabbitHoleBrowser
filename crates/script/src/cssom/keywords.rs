@@ -228,7 +228,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         }
         "hyphenate-character" => s.hyphenate_character.as_deref().map_or_else(|| "auto".into(), |c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))),
         "text-decoration-skip-ink" => ["auto", "none", "all"].get(usize::from(s.text_decoration_skip_ink)).copied().unwrap_or("auto").into(),
-        "line-break" => ["auto", "loose", "strict", "anywhere"].get(usize::from(s.line_break)).copied().unwrap_or("auto").into(),
+        "line-break" => ["auto", "loose", "strict", "anywhere", "normal"].get(usize::from(s.line_break)).copied().unwrap_or("auto").into(),
         "text-wrap-style" => ["auto", "balance", "stable", "pretty"].get(usize::from(s.text_wrap_style)).copied().unwrap_or("auto").into(),
         "text-wrap-mode" => if s.ws_nowrap { "nowrap" } else { "wrap" }.into(),
         "text-wrap" => {
