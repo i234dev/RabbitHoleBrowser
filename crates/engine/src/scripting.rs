@@ -2839,7 +2839,7 @@ impl Engine {
             if queue.is_empty() {
                 return;
             }
-            std::mem::take(&mut *queue)
+            std::mem::take(&mut **queue)
         };
         let Some(mut host) = page.script.host.take() else { return };
         let origin = crate::frames::serialize_origin(&crate::frames::page_origin(page));

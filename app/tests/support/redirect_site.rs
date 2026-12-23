@@ -32,6 +32,20 @@ onload = () => {
 };
 </script>"#;
 
+/// Requests the engine's loader makes for markup. The result lists what
+/// violations named, then the events of the elements.
+const ELEMENTS: &str = r#"<!doctype html><script>
+window.result = 'pending';
+const blocked = [], events = [];
+const own = u => String(u).replace(location.origin, '');
+document.addEventListener('securitypolicyviolation', e => blocked.push(own(e.blockedURI)));
+for (const type of ['load', 'error']) document.addEventListener(type, e => {
+  if (e.target.localName) events.push(e.target.localName + ':' + type + ':' + (e.message || ''));
+}, true);
+onload = () => setTimeout(() => window.result = [blocked.sort(), events.sort(), Array.from(document.styleSheets, s => own(s.href))].join('|'));
+</script><link rel=stylesheet href="/r/link"><link rel=preload as=style href="/r/preload"><style>@import '/r/import';
+@font-face { font-family: f; src: url(/r/font) } body { font-family: f }</style><body>x<img src="/r/img"><iframe src="/r/frame"></iframe><script src="/r/markup"></script>"#;
+
 /// Failures that have nothing to do with a policy; `OTHER` is the other origin.
 const ERRORS: &str = r#"<!doctype html><script>
 window.result = 'pending';
@@ -87,6 +101,7 @@ pub fn start(target_host: &str) -> Site {
                     let (mut status, mut kind, mut extra, mut body) = ("200 OK", "text/plain", String::new(), String::new());
                     match path.as_str() {
                         "/violations" => (kind, extra, body) = ("text/html", format!("Content-Security-Policy: {POLICY}\r\n"), VIOLATIONS.to_string()),
+                        "/elements" => (kind, extra, body) = ("text/html", format!("Content-Security-Policy: {POLICY}\r\n"), ELEMENTS.to_string()),
                         "/errors" => (kind, body) = ("text/html", ERRORS.replace("OTHER", &other)),
                         "/worker.js" => (kind, body) = ("text/javascript", "import '/r/dep';".to_string()),
                         "/report" => reports.lock().unwrap().push(String::from_utf8_lossy(&sent).into_owned()),
