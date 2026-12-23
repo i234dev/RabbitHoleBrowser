@@ -1344,7 +1344,6 @@
   // One value of `property` as a typed value.
   function reifyOne(property, text, source) {
     text = text.trim();
-    if (property.startsWith('--')) return reifyCustom(property, text);
     if (hasVariable(text)) return unparsedFrom(text);
     if (WIDE.has(text.toLowerCase())) return new CSSKeywordValue(text.toLowerCase());
     if (source?.computed && COMPUTED_OPAQUE.has(property)) return opaque(text, property);
@@ -1381,35 +1380,62 @@
     }
     return opaque(text, property);
   }
-  // A custom property's value: typed as its registered syntax when that
-  // is a single type, else unparsed.
-  function reifyCustom(property, text) {
-    const syntax = N.cssomRegisteredSyntax(property);
-    if (!syntax || hasVariable(text)) return unparsedFrom(text);
+  // A registered custom property's computed value is typed by the first
+  // component of its syntax that the value matches (CSS Properties and
+  // Values API §6); specified values are always unparsed.
+  function reifyComponent(property, name, text) {
     const tokens = tokenize(text).filter((t) => t.type !== 'ws');
-    switch (syntax) {
-      case '<length>': case '<number>': case '<percentage>': case '<length-percentage>': case '<angle>':
-      case '<time>': case '<resolution>': case '<integer>':
-        return parseNumeric(tokens) || unparsedFrom(text);
-      case '<custom-ident>':
-        return tokens.length === 1 && tokens[0].type === 'ident' ? new CSSKeywordValue(tokens[0].name) : unparsedFrom(text);
-      case '<transform-function>': case '<transform-list>':
-        return transformFrom(text) || unparsedFrom(text);
-      case '<image>': case '<url>':
-        if (/^url\(/i.test(text)) {
-          const v = new CSSImageValue(INTERNAL);
-          v[S] = { text, property };
-          return v;
-        }
-        return opaque(text, property);
-      case '<color>': case '<string>':
-        return opaque(text, property);
-      default:
-        return unparsedFrom(text);
+    if (name[0] !== '<') {
+      return tokens.length === 1 && tokens[0].type === 'ident' && tokens[0].name === name ? new CSSKeywordValue(name) : null;
     }
+    const type = name.slice(1, -1);
+    switch (type) {
+      case 'length': case 'number': case 'percentage': case 'length-percentage': case 'angle':
+      case 'time': case 'resolution': case 'integer': {
+        const v = parseNumeric(tokens);
+        if (!v) return null;
+        const t = v[S].type;
+        const only = (k) => BASE.every((b) => t[b] === (b === k ? 1 : 0));
+        const fits = type === 'number' || type === 'integer' ? only(null)
+          : type === 'percentage' ? only('percent')
+          : type === 'length-percentage' ? BASE.every((b) => b === 'length' || b === 'percent' || !t[b]) && (t.length || t.percent)
+          : only(type);
+        return fits ? v : null;
+      }
+      case 'custom-ident':
+        return tokens.length === 1 && tokens[0].type === 'ident' ? new CSSKeywordValue(tokens[0].name) : null;
+      case 'transform-function': case 'transform-list':
+        return transformFrom(text);
+      case 'image': case 'url': case 'string': case 'color': {
+        const url = /^url\(/i.test(text);
+        const fits = type === 'url' ? url : type === 'string' ? /^["']/.test(text)
+          : type === 'color' ? g.CSS.supports('color', text) : url || /^[a-z-]+\(/i.test(text);
+        if (!fits) return null;
+        if (type !== 'image' || !url) return opaque(text, property);
+        const v = new CSSImageValue(INTERNAL);
+        v[S] = { text, property };
+        return v;
+      }
+      default:
+        return null;
+    }
+  }
+  function reifyCustom(property, text, source) {
+    const syntax = source?.computed && N.cssomRegisteredSyntax(property);
+    if (!syntax || syntax === '*' || hasVariable(text)) return [unparsedFrom(text)];
+    for (const component of syntax.split('|').map((c) => c.trim())) {
+      const repeat = /[+#]$/.exec(component)?.[0];
+      const name = repeat ? component.slice(0, -1) : component;
+      const items = repeat === '#' ? splitTopLevel(text, ',')
+        : repeat === '+' ? splitTopLevel(text, ' ').filter(Boolean) : [text];
+      const values = items.map((item) => reifyComponent(property, name, item));
+      if (values.every(Boolean)) return values;
+    }
+    return [unparsedFrom(text)];
   }
 
   function reify(property, text, source) {
+    if (property.startsWith('--')) return reifyCustom(property, text.trim(), source);
     if (LIST_VALUED.has(property) && !hasVariable(text)) {
       const items = splitTopLevel(text, ',');
       if (items.length > 1 && WHOLE_LIST.has(property)) return [opaque(text, property)];

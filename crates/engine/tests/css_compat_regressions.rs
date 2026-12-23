@@ -3745,3 +3745,10 @@ fn typed_om_serialization_and_transform_edges() {
     let js = "let thrown = 'no'; try { CSSStyleValue.parse('--foo', ''); } catch (x) { thrown = x.name; } const p = new CSSPerspective(CSS.px(0)); p.length = 'none'; [String(new CSSUnparsedValue(['a', 'b'])), String(new CSSMathProduct(new CSSMathInvert(CSS.number(1)), 2)), String(new CSSPerspective(CSS.px(-1))), String(p), new CSSPerspective(CSS.px(0.5)).toMatrix().m34, thrown, 'attributeStyleMap' in HTMLElement.prototype, Object.hasOwn(Element.prototype, 'attributeStyleMap')].join('|')";
     assert_eq!(eval(&e, &mut page, js), "a/**/b|calc((1 / 1) * 2)|perspective(calc(-1px))|perspective(none)|-1|TypeError|true|false");
 }
+
+#[test]
+fn registered_custom_properties_are_typed_only_when_computed() {
+    let (e, mut page) = load("<!doctype html><style>@property --l { syntax: 'none | <length>+'; inherits: false; initial-value: 1px 2px; } @property --u { syntax: '<url>'; inherits: false; initial-value: url(a); }</style><div id=d></div>");
+    let js = "const c = d.computedStyleMap(), kind = v => v.constructor.name; const out = [c.getAll('--l').map(String).join(), kind(c.get('--u'))]; d.style.setProperty('--l', 'none'); out.push(kind(c.get('--l')), kind(d.attributeStyleMap.get('--l'))); out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "1px,2px|CSSStyleValue|CSSKeywordValue|CSSUnparsedValue");
+}
