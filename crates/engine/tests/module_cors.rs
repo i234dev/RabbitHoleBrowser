@@ -249,3 +249,24 @@ fn a_cached_response_without_cors_headers_is_requested_again() {
         assert_eq!(eval(&engine, &mut page, "failed"), "0", "{vary:?}");
     }
 }
+
+/// A data: worker's origin is opaque: its imports and fetches are not its
+/// creator's requests.
+#[test]
+fn a_data_worker_asks_as_an_opaque_origin() {
+    let page_server = own("<!doctype html><body><script>window.got = []; \
+        for (const [name, type, code] of [['module', 'module', `import { v } from '${location.origin}/m.js?import'; postMessage('read')`], \
+            ['fetch', 'classic', `fetch('${location.origin}/data').then(() => postMessage('read'), () => postMessage('refused'))`]]) { \
+            const w = new Worker('data:text/javascript,' + encodeURIComponent(code), { type }); \
+            w.onmessage = e => got.push(name + ' ' + e.data); w.onerror = () => got.push(name + ' refused'); }</script>".to_string());
+    let mut engine = engine();
+    let mut login = engine.load(&format!("{}/login", page_server.origin), VIEWPORT).unwrap();
+    engine.tick(&mut login);
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got.length === 2");
+    assert_eq!(eval(&engine, &mut page, "got.sort().join()"), "fetch refused,module refused");
+    for path in ["/m.js?import", "/data"] {
+        let head = head_of(&page_server, path);
+        assert!(head.contains("origin: null") && !head.contains("cookie:"), "{head}");
+    }
+}
