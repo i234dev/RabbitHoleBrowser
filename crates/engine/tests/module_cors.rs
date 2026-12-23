@@ -250,6 +250,61 @@ fn a_cached_response_without_cors_headers_is_requested_again() {
     }
 }
 
+/// A module fetched for one origin is not another's: each document and worker
+/// asks for its own.
+#[test]
+fn a_module_one_origin_read_is_not_given_to_another() {
+    // Allows the one origin the query names.
+    let far = serve(|path, _| {
+        let allowed = path.split_once("?for=").map_or(String::new(), |(_, origin)| origin.to_string());
+        ("text/javascript", format!("Cache-Control: max-age=600\r\nAccess-Control-Allow-Origin: {allowed}\r\n"), "export const v = 'read';".into())
+    });
+    let far_origin = far.origin.clone();
+    let framed = own(format!("<!doctype html><body><script>const url = location.hash.slice(1); \
+        import(url).then(() => parent.postMessage('frame read', '*'), () => parent.postMessage('frame refused', '*'));</script>"));
+    let framed_origin = framed.origin.clone();
+    let page_server = own(format!("<!doctype html><body><script>window.got = []; onmessage = e => got.push(e.data); \
+        const url = '{far_origin}/m.js?for=' + location.origin; \
+        import(url).then(() => {{ got.push('page read'); \
+            const f = document.createElement('iframe'); f.src = '{framed_origin}/#' + url; document.body.append(f); \
+            const code = `import(\'${{url}}\').then(() => postMessage('worker read'), () => postMessage('worker refused'))`; \
+            new Worker('data:text/javascript,' + encodeURIComponent(code)).onmessage = e => got.push(e.data); \
+        }}, () => got.push('page refused'));</script>"));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got.length === 3");
+    assert_eq!(eval(&engine, &mut page, "got.sort().join()"), "frame refused,page read,worker refused");
+}
+
+/// An opaque response a service worker hands to a module worker's script
+/// request is a network error. (Module imports and script elements do not go
+/// through service workers here.)
+#[test]
+fn a_service_workers_opaque_response_is_not_a_module() {
+    let far = other();
+    let far_origin = far.origin.clone();
+    let worker = format!("oninstall = () => skipWaiting(); onactivate = e => e.waitUntil(clients.claim()); \
+        onfetch = e => {{ const q = new URL(e.request.url).search; \
+            if (q === '?fetched') e.respondWith(fetch('{far_origin}/m.js?none', {{ mode: 'no-cors' }})); \
+            if (q === '?stored') e.respondWith(caches.open('c').then(async c => {{ \
+                await c.put('/kept', await fetch('{far_origin}/m.js?none2', {{ mode: 'no-cors' }})); return c.match('/kept'); }})); \
+            if (q === '?made') e.respondWith(new Response(\"postMessage('read')\", {{ headers: {{ 'content-type': 'text/javascript' }} }})); }};");
+    let body = "<!doctype html><body><script>window.got = []; \
+        navigator.serviceWorker.register('/sw.js'); navigator.serviceWorker.oncontrollerchange = () => { \
+            for (const q of ['fetched', 'stored', 'made']) { \
+                const w = new Worker('/w.js?' + q, { type: 'module' }); \
+                w.onmessage = e => got.push(q + ' ' + e.data); w.onerror = () => got.push(q + ' refused'); } };</script>";
+    let page_server = serve(move |path, _| match path {
+        "/sw.js" => ("text/javascript", String::new(), worker.clone()),
+        p if p.starts_with("/w.js") => ("text/javascript", String::new(), "postMessage('from the network')".into()),
+        _ => ("text/html", String::new(), body.into()),
+    });
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got.length === 3");
+    assert_eq!(eval(&engine, &mut page, "got.sort().join()"), "fetched refused,made read,stored refused");
+}
+
 /// A data: worker's origin is opaque: its imports and fetches are not its
 /// creator's requests.
 #[test]
