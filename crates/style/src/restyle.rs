@@ -1451,7 +1451,7 @@ impl StyleEngine {
         scope: Option<NodeId>,
         declarations: &'a [rabbithole_css::Declaration],
     ) -> std::borrow::Cow<'a, [rabbithole_css::Declaration]> {
-        if !declarations.iter().any(|decl| rabbithole_css::value_uses_custom_function(&decl.value)) {
+        if !declarations.iter().any(|decl| rabbithole_css::value_uses_custom_function(&decl.value) || crate::cascade::uses_tree_counting(&decl.value)) {
             return std::borrow::Cow::Borrowed(declarations);
         }
         let empty = Vars::empty();

@@ -3521,3 +3521,12 @@ fn if_style_queries_take_wide_keywords_and_failed_values_are_false() {
     let js = "const c = getComputedStyle(document.getElementById('t')); ['a', 'b', 'c', 'd', 'e'].map(n => c.getPropertyValue('--' + n).trim()).join(' ')";
     assert_eq!(eval(&e, &mut page, js), "yes yes yes yes yes");
 }
+
+#[test]
+fn keyframes_count_the_siblings_of_the_animated_element() {
+    let (e, mut page) = load(
+        "<!doctype html><style>@keyframes a { from { font-weight: calc(100 * sibling-index()) } to { font-weight: 600 } } \
+         #t { animation: a 1000s step-end; }</style><div><div></div><div></div><div id=t></div></div>",
+    );
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('t')).fontWeight"), "300");
+}

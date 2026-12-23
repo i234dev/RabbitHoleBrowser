@@ -2606,6 +2606,12 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
     }
 }
 
+/// `sibling-index()` or `sibling-count()`, which a keyframe computes
+/// against the animated element like a custom function.
+pub(crate) fn uses_tree_counting(value: &[Token]) -> bool {
+    value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")))
+}
+
 pub(crate) fn resolve_keyframe_functions(
     doc: &Document,
     node: NodeId,
@@ -2623,7 +2629,9 @@ pub(crate) fn resolve_keyframe_functions(
     let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
     declarations.iter().filter_map(|decl| {
         let mut decl = decl.clone();
-        if has_call(&decl.value) {
+        // (A custom property's count is computed with its registration,
+        // and again when the siblings change.)
+        if has_call(&decl.value) || !decl.name.starts_with("--") && uses_tree_counting(&decl.value) {
             let property = evaluation.for_property(&decl.name);
             let tokens = substitute_property(&decl.value, vars, Some(property))?;
             decl.value = if !decl.name.starts_with("--") || crate::registered::lookup(&decl.name).is_some_and(|r| !r.syntax.is_universal()) {
