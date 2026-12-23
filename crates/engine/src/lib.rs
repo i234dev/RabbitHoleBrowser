@@ -11,6 +11,7 @@ pub mod animations;
 pub mod census;
 pub mod memreport;
 pub mod consent;
+mod carousel;
 mod content_visibility;
 mod cosmetic;
 pub mod diff;
@@ -2863,6 +2864,7 @@ pub struct Page {
     /// The behavior of the scrolls the running script makes.
     pub(crate) script_scroll_behavior: rabbithole_script::ScrollBehavior,
     pub(crate) snap_sigs: Vec<snap::SnapSignature>,
+    pub(crate) carousel: carousel::CarouselPage,
     /// Smooth keyboard scrolls in progress and when the next step is due.
     pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
     pub(crate) scroll_animation_due: f64,
@@ -3413,6 +3415,7 @@ impl Engine {
             scroll_cancelled: Vec::new(),
             script_scroll_behavior: rabbithole_script::ScrollBehavior::Instant,
             snap_sigs: Vec::new(),
+            carousel: Default::default(),
             scroll_animations: Vec::new(),
             scroll_animation_due: 0.0,
             scroll_anchor: None,

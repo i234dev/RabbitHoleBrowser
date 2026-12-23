@@ -13,7 +13,7 @@ use std::rc::Rc;
 const REPLACED: &[&str] = &["img", "svg", "video", "canvas", "iframe", "frame", "embed", "object", "audio"];
 
 pub(crate) struct Builder<'a> {
-    ctx: &'a LayoutContext<'a>,
+    pub(crate) ctx: &'a LayoutContext<'a>,
     counters: RefCell<Counters>,
     quotes: RefCell<Quotes>,
     /// Boxes of the previous tree that may be reused.
@@ -254,14 +254,20 @@ impl<'a> Builder<'a> {
             self.used_counters.set(true);
             self.ops.set(self.ops.get() + 1);
         }
+        self.build_generated(node, which, style, &items, Vec::new())
+    }
+
+    /// The box of a pseudo-element of `node` with the content `items`, then
+    /// the boxes `inside` it.
+    pub(crate) fn build_generated(&self, node: NodeId, which: PseudoElement, style: Rc<ComputedStyle>, items: &[ContentItem], inside: Vec<LayoutBox>) -> Option<LayoutBox> {
         self.counters.borrow_mut().enter();
         self.apply_counters(Some(node), Some(which), &style);
-        let built = self.build_pseudo_box(node, which, in_table_row, style, items);
+        let built = self.build_pseudo_box(node, which, style, items, inside);
         self.leave_element();
         built
     }
 
-    fn build_pseudo_box(&self, node: NodeId, which: PseudoElement, in_table_row: bool, style: Rc<ComputedStyle>, items: Vec<ContentItem>) -> Option<LayoutBox> {
+    fn build_pseudo_box(&self, node: NodeId, which: PseudoElement, style: Rc<ComputedStyle>, items: &[ContentItem], inside: Vec<LayoutBox>) -> Option<LayoutBox> {
         let doc = self.doc();
         let mut children: Vec<LayoutBox> = Vec::new();
         let mut text = String::new();
@@ -273,7 +279,7 @@ impl<'a> Builder<'a> {
                 text.clear();
             }
         };
-        for item in &items {
+        for item in items {
             match item {
                 ContentItem::String(s) => text.push_str(s),
                 ContentItem::Attr(name) => {
@@ -321,6 +327,7 @@ impl<'a> Builder<'a> {
             }
         }
         flush_text(&mut text, &mut children);
+        children.extend(inside);
         let out_of_flow = matches!(style.position, Position::Absolute | Position::Fixed);
         let floated = !out_of_flow && style.float != Float::None;
         let kind = if style.content.generated_image().is_some() {
@@ -357,7 +364,6 @@ impl<'a> Builder<'a> {
         };
         b.bfc_root = kind != BoxKind::Inline;
         b.clips = style.overflow_x.clips() || style.overflow_y.clips();
-        let _ = in_table_row;
         if kind == BoxKind::Image {
             return Some(b);
         }
@@ -376,7 +382,13 @@ impl<'a> Builder<'a> {
             if kind == BoxKind::TableCell {
                 b.bfc_root = true;
             }
-            self.finish_container(&mut b, children, false);
+            // (Only the carousel pseudo-elements have boxes of their own to
+            // lay out as flex or grid items.)
+            match style.display {
+                Display::Flex | Display::InlineFlex if matches!(which, PseudoElement::Carousel(_)) => self.finish_flex(&mut b, children),
+                Display::Grid | Display::InlineGrid if matches!(which, PseudoElement::Carousel(_)) => self.finish_grid(&mut b, children),
+                _ => self.finish_container(&mut b, children, false),
+            }
         }
         Some(b)
     }
@@ -423,6 +435,9 @@ impl<'a> Builder<'a> {
                     children.insert(0, bf);
                 }
                 children.extend(after);
+                if self.has_carousel_boxes(h) {
+                    self.add_carousel_boxes(h, &mut children, 0);
+                }
                 children
             }
             None => Vec::new(),
@@ -577,7 +592,8 @@ impl<'a> Builder<'a> {
             self.build_table_column(node, &style, out);
             return;
         }
-        if self.reuse.is_some() && self.reuse_element(node, &style, out) {
+        let carousel = self.has_carousel_boxes(node);
+        if self.reuse.is_some() && !carousel && self.reuse_element(node, &style, out) {
             return;
         }
         let ops0 = self.ops.get();
@@ -598,6 +614,9 @@ impl<'a> Builder<'a> {
                 b.counter_touch = true;
                 b.counter_io = io.clone();
             }
+        }
+        if carousel {
+            self.add_carousel_boxes(node, out, len0);
         }
     }
 

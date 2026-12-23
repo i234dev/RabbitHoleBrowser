@@ -4,6 +4,7 @@
 //! pseudo-element), plus `@font-face` and `@keyframes` collection.
 
 pub mod cascade;
+pub mod carousel;
 pub mod highlight;
 pub mod computed;
 pub mod props;
@@ -203,6 +204,12 @@ pub struct StyledTree {
     /// `::first-letter` / `::first-line` style.
     pub any_first_letter: bool,
     pub any_first_line: bool,
+    /// Carousel pseudo-element styles (filled by
+    /// [`StyleEngine::carousel_styles`], empty on other pages).
+    pub carousel: HashMap<NodeId, carousel::CarouselStyles>,
+    /// For elements with `::column::scroll-marker`: how many columns the
+    /// last layout gave them, and the current one.
+    pub carousel_columns: HashMap<NodeId, (u32, u32)>,
     pub any_position_area: bool,
     /// The last successful `position-try` option of each anchor-positioned
     /// box (CSS Anchor Positioning 1 §5): written by each layout, read by the
@@ -324,6 +331,8 @@ impl StyledTree {
             first_letter: Vec::new(),
             first_line: Vec::new(),
             any_first_letter: false,
+            carousel: HashMap::new(),
+            carousel_columns: HashMap::new(),
             any_first_line: false,
             any_position_area: false,
             position_memory: Default::default(),

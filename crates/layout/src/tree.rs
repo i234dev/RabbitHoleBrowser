@@ -575,6 +575,9 @@ pub struct LayoutBox {
     /// Break data for the enclosing column flow (column rows, grid
     /// lanes or breaks propagated from flex lines).
     pub(crate) column_groups: Option<Box<crate::multicol::ColumnGroups>>,
+    /// The columns a multi-column container filled and the distance between
+    /// their starts (its `::column`s).
+    pub columns: (u32, f32),
 }
 
 /// Orientation of a writing-mode wrapper's contents relative to the space
@@ -678,6 +681,7 @@ impl LayoutBox {
             wm_background: None,
             col_pieces: None,
             column_groups: None,
+            columns: (0, 0.0),
             col_rules: None,
         }
     }

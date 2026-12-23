@@ -1625,6 +1625,15 @@ impl HostEnv for EngineEnv<'_> {
         }
         let styles = &self.page.styles;
         match pseudo {
+            Carousel(c) => {
+                // (States come from the last layout.)
+                self.engine.flush_layout(self.page);
+                let page = &*self.page;
+                let se = page.incr.style_engine()?;
+                let base = page.base_url.to_string();
+                let opts = rabbithole_style::StyleOptions { state: &page.state, resolve_url: &crate::resolve_url, document_base: &base };
+                se.carousel_computed(&page.doc, &opts, &page.styles, node, c.part, &page.carousel.states)
+            }
             Placeholder | SliderThumb | ProgressValue | FileSelectorButton => styles.marker.get(node)?.clone(),
             Backdrop if self.page.doc.top_layer.contains(&node) => styles.marker.get(node)?.clone(),
             Selection | TargetText | SearchText | SpellingError | GrammarError | Highlight(_) => {

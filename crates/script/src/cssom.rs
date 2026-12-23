@@ -5665,6 +5665,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
         "::search-text" => Some(PseudoElement::SearchText),
         "::spelling-error" => Some(PseudoElement::SpellingError),
         "::grammar-error" => Some(PseudoElement::GrammarError),
+        name if name.starts_with("::scroll-") || name.starts_with("::column") => PseudoElement::parse_carousel(&written),
         name if name.starts_with("::view-transition") => {
             // (As written: an escaped `*` is a name, not the wildcard.)
             rabbithole_css::selector::parse_view_transition_pseudo(&written)
@@ -5676,7 +5677,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     // Ill-formed text has no style at all, unlike a well-formed pseudo-element
     // this engine does not style, which reads as the element itself. An
     // invalid `::highlight()` name is ill-formed as well.
-    let empty = pseudo_invalid && (ill_formed_pseudo(&lower) || lower.starts_with("::highlight("));
+    let empty = pseudo_invalid && (ill_formed_pseudo(&lower) || lower.starts_with("::highlight(") || lower.starts_with("::scroll-button("));
     realm.set_host_data(target, Box::new(HeldComputedReference { node: HeldNode::new(n), pseudo, invalid: pseudo_invalid, empty }));
     // Every computed style shares one handler object.
     let cache = crate::agent::shared_private_symbol(realm, "getComputedStyle.handler");

@@ -1721,6 +1721,10 @@ impl Engine {
         if out.navigation.is_some() {
             return (ClickAction::None, out);
         }
+        if at.is_some() && self.activate_carousel(page, target, x, y) {
+            out.relayout = true;
+            return (ClickAction::None, out);
+        }
         let Some(a) = act else { return (ClickAction::None, out) };
         if !page.doc.is_connected(a) {
             return (ClickAction::None, out);

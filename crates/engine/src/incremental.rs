@@ -1094,6 +1094,9 @@ impl Engine {
         let mut clamped = false;
         for _ in 0..4 {
             clamped |= self.flush_layout_once(page);
+            if self.sync_carousel_states(page) {
+                continue;
+            }
             if !page.incr.has_containers {
                 break;
             }
@@ -1122,6 +1125,7 @@ impl Engine {
 
     fn flush_layout_once(&self, page: &mut Page) -> bool {
         self.flush_style(page);
+        self.update_carousel_styles(page, false);
         self.restore_reattached_images(page);
         page.incr.has_containers |= rabbithole_style::take_containers_seen();
         page.incr.has_content_auto |= rabbithole_style::take_content_auto_seen();

@@ -19,9 +19,10 @@
 //! selectors whose required ancestors cannot be present.
 
 use crate::cascade::{compute_element, DeclCache, ElementOut, IndexedRule, MatchCtx, Matched, ScopeIndex, ShareCache, Vars};
+use crate::carousel::{self, CarouselStates, CarouselStyles, Origin};
 use crate::computed::*;
 use crate::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
-use rabbithole_css::selector::{Combinator, Compound, Pseudo, Selector, SelectorMatcher};
+use rabbithole_css::selector::{carousel_state as state, CarouselPart, Combinator, Compound, Pseudo, Selector, SelectorMatcher};
 use rabbithole_css::MatchState;
 use rabbithole_dom::{Document, Mutation, MutationLog, NodeId};
 use std::collections::{HashMap, HashSet};
@@ -2797,6 +2798,78 @@ impl StyleEngine {
             out.push(crate::VtGroupStyles { group, pair, old, new, children });
         }
         Some(crate::VtStyles { root: top, groups: out })
+    }
+
+    /// Whether any rule styles a carousel pseudo-element.
+    pub fn has_carousel(&self) -> bool {
+        self.index.has_carousel
+    }
+
+    /// The styles of the carousel pseudo-elements of every rendered element
+    /// (CSS Overflow 5 §3), in the given states.
+    pub fn carousel_styles(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, states: &CarouselStates) -> HashMap<NodeId, CarouselStyles> {
+        let mut out = HashMap::new();
+        if !self.index.has_carousel {
+            return out;
+        }
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        for (node, style) in tree.styles.iter().enumerate() {
+            let Some(style) = style.as_ref().filter(|s| !s.display.is_none()) else { continue };
+            if doc.element(node).is_none() || !doc.is_connected(node) {
+                continue;
+            }
+            let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
+            let origin = Origin { doc, node, style, vars: &vars, root_font_size: tree.root_font_size };
+            let states_of = |part| states.get(&(node, part)).copied().unwrap_or(0);
+            let generated = |part, states| {
+                let s = carousel::pseudo_style(&origin, &cx, part, states);
+                (matches!(s.content, Content::Items(_)) && !s.display.is_none()).then(|| Rc::new(s))
+            };
+            let mut found = CarouselStyles::default();
+            if crate::props::keyword_props::declared(style, "scroll-marker-group").is_some() {
+                let s = carousel::pseudo_style(&origin, &cx, CarouselPart::Group, states_of(CarouselPart::Group));
+                found.group = (!s.display.is_none()).then(|| Rc::new(s));
+            }
+            found.marker = generated(CarouselPart::Marker, states_of(CarouselPart::Marker));
+            for direction in carousel::button_directions(style) {
+                let part = CarouselPart::Button(direction);
+                let mut states = states_of(part);
+                if states & state::DISABLED == 0 {
+                    states |= state::ENABLED;
+                }
+                if let Some(s) = generated(part, states) {
+                    found.buttons.push((direction, s));
+                }
+            }
+            let column = states_of(CarouselPart::ColumnMarker) & !state::TARGET_CURRENT;
+            if let Some(normal) = generated(CarouselPart::ColumnMarker, column) {
+                let current = generated(CarouselPart::ColumnMarker, column | state::TARGET_CURRENT).unwrap_or_else(|| normal.clone());
+                found.column_marker = Some((normal, current));
+            }
+            if found != CarouselStyles::default() {
+                out.insert(node, found);
+            }
+        }
+        out
+    }
+
+    /// `getComputedStyle(node, "::scroll-marker")` and the like.
+    pub fn carousel_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId, part: CarouselPart, states: &CarouselStates) -> Option<Rc<ComputedStyle>> {
+        let style = tree.get(node)?;
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
+        let origin = Origin { doc, node, style, vars: &vars, root_font_size: tree.root_font_size };
+        let part = match part {
+            CarouselPart::Button(d) => CarouselPart::Button(carousel::physical_direction(style, d)?),
+            p => p,
+        };
+        Some(Rc::new(carousel::pseudo_style(&origin, &cx, part, states.get(&(node, part)).copied().unwrap_or(0))))
     }
 
     /// `getComputedStyle(root, "::view-transition-group(name)")` and the

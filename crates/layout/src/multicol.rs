@@ -2787,6 +2787,7 @@ impl Layouter<'_> {
         let row_gap = if first_row.is_some() || style.row_gap_normal { 0.0 } else { style.row_gap.resolve_or_zero(cb.height.unwrap_or(0.0)).max(0.0) };
         let params = FlowParams { y0: content_y, total, n, fill_auto: style.column_fill_auto, avail: avail_h, step, trim: style.margin_trim, column_height, wrap, row_gap, first_row, definite: cb.height.is_some() };
         let (rows, end, misplaced, violated_first) = fragment_flow(b, deltas, params);
+        b.columns = (rows.iter().map(|r| r.used as u32).sum(), step as f32);
         let mut rules = Vec::new();
         if crate::gap_rules::has_rules(&style) && !rows.is_empty() {
             // Rows that wrapped one into the next form a grid of columns;
