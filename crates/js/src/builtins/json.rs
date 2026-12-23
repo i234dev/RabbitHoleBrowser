@@ -682,8 +682,11 @@ fn stringify(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
 pub struct SecretBytes {
     pub bytes: Vec<u8>,
     pub extractable: bool,
-    /// Whether `extractable` has been decided (it is decided once).
+    /// Whether the bytes belong to a key: `extractable`, `algorithm` and
+    /// `usages` are then decided, once.
     pub sealed: bool,
+    pub algorithm: String,
+    pub usages: Vec<String>,
 }
 
 /// The JSON text of a record the engine's own script built: own data
