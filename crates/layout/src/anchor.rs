@@ -134,8 +134,10 @@ fn shares_column_flow(ctx: &LayoutContext, anchor: NodeId, cb: NodeId) -> bool {
 fn container(ctx: &LayoutContext, tree: &LayoutTree, parent: Option<NodeId>) -> (Rect,Writing) {
     // A containing block broken across columns is the box as if it were
     // not, at its first fragment.
+    // (An inline containing block has no box: the bounds of its fragments.)
     let border_of = |id| tree.box_and_coordinates(ctx.doc,id).map(|(b,coordinates)|
-        crate::tree::physical_rect(coordinates,b.unfragmented_rect().unwrap_or(b.rect)));
+        crate::tree::physical_rect(coordinates,b.unfragmented_rect().unwrap_or(b.rect)))
+        .or_else(|| tree.anchor_rect(ctx.doc,(id,None)));
     if let Some((s, border)) = parent.and_then(|id| Some((ctx.styles.get(id)?,border_of(id)?))) {
         let bounds = Rect::new(border.x+s.border_width.left,border.y+s.border_width.top,
             (border.w-s.border_width.left-s.border_width.right).max(0.),
@@ -179,6 +181,17 @@ fn acceptable(ctx: &LayoutContext, mut anchor: AnchorKey, target: AnchorKey, cb:
         if parent == cb {
             return !matches!(style.position,Position::Absolute | Position::Fixed) ||
                 orders.get(&anchor).is_some_and(|i| *i < order);
+        }
+        // An inline box can be a containing block (CSS 2.1 §10.1): an in-flow
+        // anchor inside it does not reach it through block containers.
+        if !matches!(style.position,Position::Absolute | Position::Fixed) {
+            if let Some(cb) = cb.filter(|&c| ctx.styles.get(c).is_some_and(|s| s.display == rabbithole_style::Display::Inline)) {
+                let mut up = ctx.doc.flat_parent(anchor.0);
+                while up.is_some() && up != parent {
+                    if up == Some(cb) { return true; }
+                    up = up.and_then(|n| ctx.doc.flat_parent(n));
+                }
+            }
         }
         let Some(next) = parent else { return false; };
         anchor = (next,None);

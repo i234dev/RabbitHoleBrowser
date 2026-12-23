@@ -1619,6 +1619,12 @@ impl LayoutTree {
     /// own), in document coordinates. None when it has no fragment (not
     /// rendered, or it generates a box: see [`LayoutTree::box_of`]).
     pub fn inline_rect(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<Rect> {
+        self.inline_rect_in(doc, node, false)
+    }
+
+    /// [`LayoutTree::inline_rect`]; with `physical`, mapped out of the
+    /// writing mode wrappers around the line boxes.
+    fn inline_rect_in(&self, doc: &rabbithole_dom::Document, node: NodeId, physical: bool) -> Option<Rect> {
         // The nearest ancestor with a box holds the line boxes (possibly in
         // anonymous block boxes below it).
         let mut cur = doc.flat_parent(node);
@@ -1630,6 +1636,15 @@ impl LayoutTree {
             cur = doc.flat_parent(c);
         };
         let stop = container.node;
+        let mut coordinates = None;
+        if physical {
+            let (mut b, mut m) = self.box_and_coordinates(doc, stop?)?;
+            while b.wm_wrapper {
+                m = b.child_coordinates(m);
+                b = b.children.first()?;
+            }
+            coordinates = m;
+        }
         let inside = |n: NodeId| {
             let mut c = Some(n);
             while let Some(x) = c {
@@ -1643,7 +1658,9 @@ impl LayoutTree {
             }
             false
         };
-        fn walk(b: &LayoutBox, inside: &dyn Fn(NodeId) -> bool, acc: &mut Option<Rect>) {
+        fn walk(b: &LayoutBox, inside: &dyn Fn(NodeId) -> bool, coordinates: Option<Matrix>, physical: bool, acc: &mut Option<Rect>) {
+            // (Lines and children share the box's inner space.)
+            let inner = if physical { b.child_coordinates(coordinates) } else { None };
             for line in &b.lines {
                 for f in &line.fragments {
                     let hit = match &f.kind {
@@ -1651,9 +1668,10 @@ impl LayoutTree {
                         _ => f.node.map(inside).unwrap_or(false),
                     };
                     if hit && (f.rect.w > 0.0 || f.rect.h > 0.0) {
+                        let rect = physical_rect(inner, f.rect);
                         *acc = Some(match acc {
-                            Some(r) => r.union(&f.rect),
-                            None => f.rect,
+                            Some(r) => r.union(&rect),
+                            None => rect,
                         });
                     }
                 }
@@ -1662,12 +1680,12 @@ impl LayoutTree {
                 // Descend into anonymous boxes and boxes of the element's
                 // own descendants (inline-blocks inside it).
                 if c.node.is_none() || c.node.map(inside).unwrap_or(false) {
-                    walk(c, inside, acc);
+                    walk(c, inside, inner, physical, acc);
                 }
             }
         }
         let mut acc = None;
-        walk(container, &inside, &mut acc);
+        walk(container, &inside, coordinates, physical, &mut acc);
         acc
     }
 
@@ -2256,7 +2274,7 @@ impl LayoutTree {
     pub(crate) fn anchor_rect(&self, doc: &rabbithole_dom::Document, key: crate::AnchorKey) -> Option<Rect> {
         self.anchor_box_and_coordinates(doc, key)
             .map(|(b, coordinates)| physical_rect(coordinates, b.rect))
-            .or_else(|| key.1.is_none().then(|| self.inline_rect(doc, key.0)).flatten())
+            .or_else(|| key.1.is_none().then(|| self.inline_rect_in(doc, key.0, true)).flatten())
     }
 
     pub fn box_of_mut(&mut self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&mut LayoutBox> {

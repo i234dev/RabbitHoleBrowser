@@ -3615,3 +3615,31 @@ fn anchor_center_sizes_an_orthogonal_box_between_its_insets_and_drops_auto_margi
     </style><div class=c><div id=a></div><div id=t></div><div id=m></div></div>"#);
     assert_eq!(eval(&e, &mut page, "[t.offsetTop, t.offsetHeight, m.offsetLeft].join()"), "20,80,53");
 }
+
+#[test]
+fn inline_boxes_anchor_at_their_fragments_and_inside_inline_containing_blocks() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      body { font: 10px/1 monospace; margin: 0 }
+      .rel { position: relative }
+      .t { position: absolute; width: anchor-size(--a width); height: 10px }
+      .a { anchor-name: --a }
+      #v { writing-mode: vertical-rl; width: 200px; height: 100px; position: relative; font: 20px/1 monospace }
+      #vt { position: absolute; position-anchor: --b; left: anchor(right); top: anchor(top); width: 10px; height: 10px }
+    </style>
+    <div class=rel><span class=rel><span class=rel><span id=t class=t></span><span id=a class=a>12</span></span></span></div>
+    <div id=v><div style="width:50px"></div><span style="anchor-name: --b">A</span><div id=vt></div></div>"#);
+    assert_eq!(eval(&e, &mut page, "String(t.offsetWidth > 0 && t.offsetWidth === a.offsetWidth)"), "true");
+    assert_eq!(eval(&e, &mut page, "vt.offsetLeft"), "150");
+}
+
+#[test]
+fn anchors_resolve_inside_an_inline_containing_block() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      body { font: 20px/1 monospace; margin: 0 }
+      #box { position: relative; border: 10px solid; padding: 5px }
+      #a { anchor-name: --a; display: inline-block; width: 10px; height: 10px }
+      #t { position: absolute; position-anchor: --a; left: anchor(right); top: anchor(bottom); width: 5px; height: 5px }
+    </style><div style="position:relative">XX <span id=box>XX<i id=a></i>XX<i id=t></i></span></div>"#);
+    let at = "const r = x => x.getBoundingClientRect(); [r(t).left - r(a).right, r(t).top - r(a).bottom].map(Math.round).join()";
+    assert_eq!(eval(&e, &mut page, at), "0,0");
+}
