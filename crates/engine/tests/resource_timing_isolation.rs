@@ -409,3 +409,22 @@ fn host_requests_without_a_client_are_refused() {
     let mine = Request::get(url).with_referer(env.document_url());
     assert_eq!(env.fetch(mine).unwrap().body, b"data");
 }
+
+#[test]
+fn stylesheets_imports_fonts_and_preloads_have_entries() {
+    let a = Server::start();
+    a.route("/sheet.css", reply("text/css", "@import '/imported.css'; @font-face { font-family: f; src: url(/font.woff) } body { font-family: f }"));
+    a.route("/imported.css", reply("text/css", "p { color: red }"));
+    a.route("/added.css", reply("text/css", "p { color: blue }"));
+    a.route("/font.woff", reply("font/woff", "not a font"));
+    a.route("/preloaded.png", png());
+    a.page("/", r#"<!doctype html><link rel="stylesheet" href="/sheet.css"><link rel="preload" as="image" href="/preloaded.png">
+        <body><p>text</p><script>
+        const link = document.createElement('link'); link.rel = 'stylesheet'; link.href = '/added.css'; document.body.appendChild(link);
+        function rules() { return [...document.styleSheets].map(s => s.cssRules.length).join(); }
+        </script></body>"#);
+    let (engine, mut page) = open(&a.origin);
+    run_until(&engine, &mut page, "performance.getEntriesByType('resource').length === 5 && rules() === '3,1'");
+    assert_eq!(eval(&engine, &mut page, "performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).sort().join()"),
+        "/added.css,/font.woff,/imported.css,/preloaded.png,/sheet.css");
+}

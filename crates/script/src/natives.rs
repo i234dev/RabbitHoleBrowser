@@ -249,7 +249,10 @@ fn set_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
 fn fetch_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let url = arg_str(realm, args, 0)?;
     let Some(u) = resolve_url(&url) else { return Ok(Value::Null) };
-    let r = with_env(|env| env.fetch(rabbithole_net::Request::get(u)));
+    let r = with_env(|env| {
+        let request = rabbithole_net::Request::get(u).with_referer(env.document_url());
+        env.fetch(request)
+    });
     match r {
         Ok(resp) if resp.status < 400 => Ok(Value::str(&rabbithole_net::decode_text(&resp.body, resp.charset.as_deref()))),
         _ => Ok(Value::Null),
