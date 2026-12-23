@@ -397,7 +397,8 @@ fn workers_from_object_urls_keep_their_creators_origin() {
 fn a_sandboxed_document_has_no_storage_estimate_of_its_url() {
     let (own, _) = serve(|path| match path {
         "/app" => ("text/html", "<!doctype html><body><script>window.got = null; onmessage = e => got = e.data; localStorage.setItem('k', 'vvvv');</script><iframe sandbox=allow-scripts src=/child></iframe>".to_string()),
-        _ => ("text/html", "<script>navigator.storage.estimate().then(e => 'usage ' + (e.usage > 0), e => e.name).then(r => parent.postMessage(r, '*'))</script>".to_string()),
+        // The page's own `origin` property does not decide this.
+        _ => ("text/html", "<script>origin = 'https://other.test'; navigator.storage.estimate().then(e => 'usage ' + (e.usage > 0), e => e.name).then(r => parent.postMessage(r, '*'))</script>".to_string()),
     });
     let mut engine = engine();
     let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
