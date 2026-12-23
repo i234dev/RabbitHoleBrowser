@@ -57,7 +57,7 @@ fn sizes_that_cannot_be_allocated_are_refused() {
     let end = Instant::now() + Duration::from_secs(60);
     while engine.eval_in_page(&mut page, "done") != "true" {
         for line in page.take_console() {
-            eprintln!("{line}");
+            eprintln!("{}", line.1);
         }
         assert!(Instant::now() < end, "did not finish: {}", engine.eval_in_page(&mut page, "out.join(' ')"));
         engine.tick(&mut page);
@@ -68,6 +68,6 @@ fn sizes_that_cannot_be_allocated_are_refused() {
         getImageData:RangeError getImageDataExtreme:RangeError createImageData:RangeError imageData:RangeError \
         bitmapOfCanvas:InvalidStateError bitmapOfCanvasCropped:InvalidStateError bitmapCrop:InvalidStateError bitmapResized:InvalidStateError \
         offscreen:0 offscreenBlob:IndexSizeError offscreenBitmap:InvalidStateError offscreenTransfer:InvalidStateError offscreenResized:100000000 \
-        webgl:true webglSource:true usual:255";
+        webgl:none webglSource:true usual:255";
     assert_eq!(got.trim_matches('\'').split(' ').collect::<Vec<_>>(), want.split_whitespace().collect::<Vec<_>>());
 }
