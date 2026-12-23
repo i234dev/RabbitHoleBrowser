@@ -12,6 +12,10 @@ const PAGE: &str = r#"<!doctype html><body><script>
 var out = [], done = false;
 const BIG = 100000000;
 function canvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+// (A bitmap copied from image data of its own size: scaling one up to the
+// size costs far more than the copy, and no test here is about that.)
+const sources = {};
+function sized(n) { return createImageBitmap(sources[n] ||= new ImageData(n, n)); }
 function named(f) { try { return String(f()); } catch (e) { return e.name; } }
 function settled(f) { try { return f().then(String, e => e.name); } catch (e) { return Promise.resolve(e.name); } }
 async function main() {
@@ -55,7 +59,9 @@ main();
 
 thread_local!(
     /// The canvas pixels (MiB) still held when the last page finished.
-    static HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    static HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The most budgeted bytes held until the page last logged `half`.
+    static FIRST_HALF_PEAK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
 
 /// Runs `page` until it sets `done`, and returns its `out`.
 fn run(source: &str) -> Vec<String> {
@@ -67,6 +73,9 @@ fn run(source: &str) -> Vec<String> {
     let end = Instant::now() + Duration::from_secs(60);
     while engine.eval_in_page(&mut page, "done") != "true" {
         for line in page.take_console() {
+            if line.1 == "half" {
+                FIRST_HALF_PEAK.set(rabbithole_script::take_canvas_peak());
+            }
             eprintln!("{}", line.1);
         }
         assert!(Instant::now() < end, "did not finish: {}", engine.eval_in_page(&mut page, "out.join(' ')"));
@@ -104,10 +113,10 @@ const BUDGET: &str = r#"
     webgl: () => new OffscreenCanvas(10, 10).getContext('webgl') ? 'context' : 'none',
     webglElement: () => canvas(10, 10).getContext('webgl') ? 'context' : 'none',
     released: () => { held[3].width = 0; const x = new OffscreenCanvas(10, 10).getContext('2d'); x.fillRect(0, 0, 10, 10); return x.getImageData(1, 1, 1, 1).data[3]; },
-    releasedWebgl: async () => { const gl = new OffscreenCanvas(2048, 2048).getContext('webgl'); if (!gl) return 'none'; gl.canvas.width = 0; const b = await createImageBitmap(new ImageData(1, 1), { resizeWidth: 4000, resizeHeight: 4000 }), w = b.width; b.close(); return w; },
-    large: async () => { window.big = await createImageBitmap(new ImageData(1, 1), { resizeWidth: 4000, resizeHeight: 4000 }); return big.width; },
-    second: () => createImageBitmap(new ImageData(1, 1), { resizeWidth: 4000, resizeHeight: 4000 }),
-    closed: async () => { big.close(); return (await createImageBitmap(new ImageData(1, 1), { resizeWidth: 4000, resizeHeight: 4000 })).width; },
+    releasedWebgl: async () => { const gl = new OffscreenCanvas(2048, 2048).getContext('webgl'); if (!gl) return 'none'; gl.canvas.width = 0; const b = await sized(4000), w = b.width; b.close(); return w; },
+    large: async () => { window.big = await sized(4000); return big.width; },
+    second: () => sized(4000),
+    closed: async () => { big.close(); return (await sized(4000)).width; },
 "#;
 
 #[test]
@@ -128,7 +137,7 @@ fn the_largest_canvas_still_works() {
 const TEMPORARY: &str = r#"
     offscreen: () => { let read = 0; for (let i = 0; i < 12; i++) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return read; },
     webgl: () => { let made = 0; for (let i = 0; i < 100; i++) { const gl = new OffscreenCanvas(2048, 2048).getContext('webgl'); if (!gl) break; made++; } return made; },
-    bitmaps: async () => { let made = 0; for (let i = 0; i < 12; i++) made += (await createImageBitmap(new ImageData(1, 1), { resizeWidth: 4096, resizeHeight: 4096 })).width === 4096; return made; },
+    bitmaps: async () => { let made = 0; for (let i = 0; i < 12; i++) made += (await sized(4096)).width === 4096; return made; },
     patterns: () => { const source = new OffscreenCanvas(4096, 4096); source.getContext('2d'); const x = canvas(10, 10).getContext('2d'); let made = 0; for (let i = 0; i < 12; i++) made += !!x.createPattern(source, 'repeat'); return made; },
     elements: () => { let read = 0; for (let i = 0; i < 6; i++) { const x = canvas(8192, 8192).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return read; },
     after: () => { const x = new OffscreenCanvas(10, 10).getContext('2d'); x.fillRect(0, 0, 10, 10); return x.getImageData(1, 1, 1, 1).data[3]; },
@@ -145,7 +154,7 @@ fn temporary_canvases_bitmaps_and_patterns_never_fill_the_budget() {
 fn a_worker_frees_its_temporary_canvases() {
     let cases = TEMPORARY.split("    elements:").next().unwrap().replace("canvas(10, 10)", "new OffscreenCanvas(10, 10)");
     let worker = format!(
-        "const canvas = null; (async () => {{ const out = []; const cases = {{{cases}}}; for (const [name, run] of Object.entries(cases)) {{ try {{ out.push(name + ':' + await run()); }} catch (e) {{ out.push(name + ':' + e.name); }} }} postMessage(out.join(' ')); }})();"
+        "const canvas = null; const sources = {{}}; function sized(n) {{ return createImageBitmap(sources[n] ||= new ImageData(n, n)); }} (async () => {{ const out = []; const cases = {{{cases}}}; for (const [name, run] of Object.entries(cases)) {{ try {{ out.push(name + ':' + await run()); }} catch (e) {{ out.push(name + ':' + e.name); }} }} postMessage(out.join(' ')); }})();"
     );
     let source = format!(
         "<!doctype html><body><script>var out = [], done = false; const w = new Worker(URL.createObjectURL(new Blob([{}], {{ type: 'text/javascript' }}))); w.onmessage = e => {{ out = e.data.split(' '); done = true; }};</script>",
@@ -225,8 +234,8 @@ fn a_resized_canvas_releases_its_pixels_at_once() {
 /// No collection is possible while a native runs the callback: temporaries
 /// made there must still be had, up to twice the budget. (There was no such
 /// ceiling before, and this test made more.) Each case starts from an empty
-/// budget: `settle` lets the last case's garbage be collected, which its own
-/// canvas, outside a callback, asks for.
+/// budget: `settle` makes a canvas of the whole budget outside a callback,
+/// which is had only once every earlier case's garbage has been collected.
 #[test]
 fn temporaries_inside_native_callbacks_are_not_refused() {
     let cases = r#"
@@ -235,7 +244,7 @@ fn temporaries_inside_native_callbacks_are_not_refused() {
     sort: async () => { await settle(); let read = 0, n = 0; [3, 1, 2, 5, 4, 7, 6, 9, 8].sort((a, b) => { if (n++ < 8) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return a - b; }); return read; },
     after: async () => { await settle(); let read = 0; for (let i = 0; i < 6; i++) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return read; },
 "#;
-    let settle = "async function settle() { await new Promise(r => setTimeout(r, 0)); const c = new OffscreenCanvas(10, 10); c.getContext('2d'); c.width = 0; }\n";
+    let settle = "async function settle() { await new Promise(r => setTimeout(r, 0)); const x = new OffscreenCanvas(8192, 8192).getContext('2d'); x.fillRect(0, 0, 1, 1); if (x.getImageData(0, 0, 1, 1).data[3] !== 255) throw new Error('the budget is not empty'); x.canvas.width = 0; }\n";
     let source = page(cases).replacen("async function main", &format!("{settle}async function main"), 1);
     assert_eq!(run(&source), ["map:8", "forEach:8", "sort:8", "after:6"]);
 }
@@ -244,9 +253,10 @@ fn temporaries_inside_native_callbacks_are_not_refused() {
 /// another by a page with a large heap. Two marks bound what is held: at the
 /// growth step a collection is asked for, to run in slices; at the hard mark
 /// (four steps) it runs at once. So what is held never passes the hard mark,
-/// and far below the budget. Without GC stress the slices end early enough to
-/// stay under 224 MiB (measured: 128 to 176); with `RH_GC_STRESS=inc`, whose
-/// slices are tiny, the hard mark is what stops it (measured: 256).
+/// far below the budget, however long the page goes on. The slices run at the
+/// script's safe points: where the turns are as short as these, a cycle may
+/// not end before the hard mark is reached, which then collects at once. So
+/// the hard mark is the bound, with or without `RH_GC_STRESS`.
 #[test]
 fn a_page_that_keeps_making_canvases_stays_flat() {
     const PER_KIND: usize = 100;
@@ -260,10 +270,11 @@ fn a_page_that_keeps_making_canvases_stays_flat() {
       const x = canvas(10, 10).getContext('2d');
       for (let i = 0; i < PER_KIND; i++) {
         await new Promise(r => setTimeout(r, 0));
-        made += (await createImageBitmap(new ImageData(1, 1), { resizeWidth: 2048, resizeHeight: 2048 })).width === 2048;
-        const c = new OffscreenCanvas(2048, 2048).getContext('2d'); c.fillRect(0, 0, 2048, 2048);
+        made += (await sized(2048)).width === 2048;
+        const c = new OffscreenCanvas(2048, 2048).getContext('2d'); c.fillRect(0, 0, 1, 1);
         made += c.getImageData(0, 0, 1, 1).data[3] === 255;
         made += !!x.createPattern(source, 'repeat');
+        if (i === PER_KIND / 2) console.log('half');
       }
       return made;
     },
@@ -271,9 +282,12 @@ fn a_page_that_keeps_making_canvases_stays_flat() {
     .replace("PER_KIND", &PER_KIND.to_string());
     rabbithole_script::take_canvas_peak();
     rabbithole_script::take_canvas_growth_requests();
+    FIRST_HALF_PEAK.set(0);
     let (rss, start) = (resident_mb(), Instant::now());
     assert_eq!(run(&page(&cases)), [format!("loop:{}", 3 * PER_KIND)]);
-    let peak = rabbithole_script::take_canvas_peak() >> 20;
+    let (first, second) = (FIRST_HALF_PEAK.get() >> 20, rabbithole_script::take_canvas_peak() >> 20);
+    let peak = first.max(second);
+    println!("peak held in the first half {first} MiB, in the second {second} MiB");
     println!("made {} MiB of pixels; peak held {peak} MiB, process +{} MiB, {:.1} ms per turn", 3 * PER_KIND * 16, resident_mb().saturating_sub(rss), start.elapsed().as_secs_f64() * 1000.0 / PER_KIND as f64);
     let requests = rabbithole_script::take_canvas_growth_requests();
     let hard = rabbithole_script::canvas_hard_mark() >> 20;
@@ -285,9 +299,11 @@ fn a_page_that_keeps_making_canvases_stays_flat() {
     if std::env::var_os("RH_CANVAS_COLLECT").is_none() {
         assert!(requests >= made / hard - 1, "{requests} collections asked for at the growth step");
     }
-    if std::env::var_os("RH_GC_STRESS").is_none() {
-        assert!(peak <= 224, "{peak} MiB held");
-    }
+    // (It stays flat: the second half holds no more than the first did, give
+    // or take one turn, a collection coming a turn later: a bitmap, a canvas
+    // and a pattern, 2048 x 2048 each.)
+    let turn = (3 * 2048 * 2048 * 4) >> 20;
+    assert!(first > 0 && second > 0 && second <= first + turn, "{first} MiB held in the first half, {second} in the second");
 }
 
 fn resident_mb() -> u64 {

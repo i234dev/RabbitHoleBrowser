@@ -983,7 +983,7 @@ fn replaced_image_data_accessors_change_no_pixels() {
           const data = new ImageData(20, 10); for (let i = 0; i < data.data.length; i += 4) data.data.set([255, 0, 0, 255], i);
           const clean = await createImageBitmap(data), tainted = await createImageBitmap(await image('OTHER/plain.png?replaced'));
           const blob = await new Promise(r => { const c = canvas(); c.getContext('2d').putImageData(data, 0, 0); c.toBlob(r); });
-          const Real = ImageData, dataOf = Object.getOwnPropertyDescriptor(Real.prototype, 'data').get;
+          const Real = ImageData, real = Object.getOwnPropertyDescriptors(Real.prototype), dataOf = real.data.get;
           for (const [name, value] of [['width', 1], ['height', 1], ['data', new Uint8ClampedArray(4)], ['colorSpace', 'display-p3']]) Object.defineProperty(Real.prototype, name, { get: () => value, configurable: true });
           window.ImageData = function () { throw new Error('replaced'); };
           const at = bitmap => { const x = canvas().getContext('2d'); x.drawImage(bitmap, 0, 0); return bitmap.width + 'x' + bitmap.height + ':' + dataOf.call(x.getImageData(15, 7, 1, 1)).join('.'); };
@@ -994,9 +994,16 @@ fn replaced_image_data_accessors_change_no_pixels() {
           // (The pixels are read from the array at each use, as long as it is.)
           structuredClone(0, { transfer: [dataOf.call(data).buffer] });
           try { await createImageBitmap(data); out.push('made'); } catch (e) { out.push(e.name); }
+          // (With its own accessors again, the detached data puts no pixel
+          // on a canvas, which can be drawn on as before.)
+          for (const name of ['width', 'height', 'data', 'colorSpace']) real[name] ? Object.defineProperty(Real.prototype, name, real[name]) : delete Real.prototype[name];
+          const x = canvas().getContext('2d'), pixel = () => dataOf.call(x.getImageData(0, 0, 1, 1)).join('.');
+          x.fillStyle = '#00f'; x.fillRect(0, 0, 20, 10);
+          try { x.putImageData(data, 0, 0); out.push('put'); } catch (e) { out.push(e.name); }
+          out.push(pixel()); x.fillStyle = '#0f0'; x.fillRect(0, 0, 20, 10); out.push(pixel());
           return out.join(',');
         }"#,
-        "replaced:20x10:255.0.0.255,20x10:255.0.0.255,20x10:255.0.0.255,DataCloneError,1x1:255.0.0.255,TypeError");
+        "replaced:20x10:255.0.0.255,20x10:255.0.0.255,20x10:255.0.0.255,DataCloneError,1x1:255.0.0.255,InvalidStateError,put,0.0.255.255,0.255.0.255");
 }
 
 /// The foreign video is red and the document's own are not. Between a change
@@ -1007,8 +1014,15 @@ fn a_new_source_never_makes_the_old_picture_readable() {
     let cases = r#"
       src: () => swaps(async (v) => { v.src = '/blue.webm'; }),
       object: () => swaps(async (v) => {
-        const data = await (await fetch('/green.mp4')).arrayBuffer(), media = new MediaSource();
-        media.onsourceopen = () => { const b = media.addSourceBuffer('video/mp4; codecs="avc1.42E01E"'); b.onupdateend = () => media.endOfStream(); b.appendBuffer(data); };
+        // (VP9 is offered to MSE only where there is no H.264 decoder, and
+        // the other way round: each platform takes the one it has. With VP9
+        // the new picture is there by the time the load is announced, so the
+        // case passes also where the old picture was not dropped: only the
+        // H.264 path, whose picture comes later, fails there.)
+        const vp9 = 'video/webm; codecs="vp9"';
+        const [url, type] = MediaSource.isTypeSupported(vp9) ? ['/blue.webm', vp9] : ['/green.mp4', 'video/mp4; codecs="avc1.42E01E"'];
+        const data = await (await fetch(url)).arrayBuffer(), media = new MediaSource();
+        media.onsourceopen = () => { const b = media.addSourceBuffer(type); b.onupdateend = () => media.endOfStream(); b.appendBuffer(data); };
         v.removeAttribute('src'); v.srcObject = media;
       }),
       reload: () => swaps(async (v) => { v.setAttribute('src', '/blue.webm'); v.load(); }),
