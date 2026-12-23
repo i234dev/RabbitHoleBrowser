@@ -32,6 +32,18 @@ for (const q of ['none', 'star']) {
     document.body.append(s);
   }
 }
+// A data: worker is an opaque origin: the page's own is another to it.
+const code = `import('$B/m.js?star&data').then(() => postMessage(['dataimport', 'read']), () => postMessage(['dataimport', 'refused']));
+  const events = new EventSource('${location.origin}/events');
+  events.onopen = () => postMessage(['datasocket', 'read']); events.onerror = () => { events.close(); postMessage(['datasocket', 'refused']); };`;
+new Worker('data:text/javascript,' + encodeURIComponent(code), { type: 'module' }).onmessage = e => note(...e.data);
+// A srcdoc frame asks as this page does.
+onmessage = e => note(...e.data);
+for (const q of ['none', 'star']) {
+  const frame = document.createElement('iframe');
+  frame.srcdoc = `<script type=module src="$B/f.js?${q}" onerror="parent.postMessage(['frame${q}', 'refused'], '*')"><\/script>`;
+  document.body.append(frame);
+}
 window.report = () => Object.keys(got).sort().map(k => k + '=' + got[k]).join(',');
 </script>"#;
 
@@ -59,6 +71,8 @@ fn serve() -> u16 {
                     "/s.css" => ("text/css", ".read{color:red}".to_string()),
                     "/t.txt" => ("text/plain", "read".to_string()),
                     "/r.js" => ("text/javascript", "ran.push(1);".to_string()),
+                    "/f.js" => ("text/javascript", format!("parent.postMessage(['frame{}', 'read'], '*');", query)),
+                    "/events" => ("text/event-stream", "data: 1\n\n".to_string()),
                     _ => ("text/html", PAGE.replace("$B", &format!("http://localhost:{port}"))),
                 };
                 let allow = if query.starts_with("star") { "Access-Control-Allow-Origin: *\r\n" } else { "" };
@@ -78,7 +92,7 @@ fn cross_origin_scripts(multiprocess: &str) {
         expected.push(format!("{name}none=refused"));
         expected.push(format!("{name}star=read"));
     }
-    expected.extend(["plainnone=read".to_string(), "plainstar=read".to_string()]);
+    expected.extend(["plainnone=read", "plainstar=read", "dataimport=read", "datasocket=refused", "framenone=refused", "framestar=read"].map(String::from));
     expected.sort_by(|a, b| a.split('=').next().cmp(&b.split('=').next()));
     fs::write(&file, format!("open http://127.0.0.1:{port}/app\nwait-load 20\n\
 wait-eval Object.keys(got).length<{n} false\nexpect-eval report() {want}\n", n = expected.len(), want = expected.join(","))).unwrap();

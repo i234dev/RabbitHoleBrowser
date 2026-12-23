@@ -45,7 +45,8 @@ fn serve(route: impl Fn(&str, &str) -> Answer + Send + Sync + 'static) -> Server
                 if !headers.contains("Cache-Control") {
                     headers.push_str("Cache-Control: no-store\r\n");
                 }
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}", body.len());
+                let status = if headers.contains("Location: ") { "302 Found" } else { "200 OK" };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}", body.len());
             });
         }
     });
@@ -137,7 +138,7 @@ fn imports_of_another_origin_need_cors() {
         let ty = attr.strip_prefix("with ").map_or(String::new(), |a| format!(", {{ with: {a} }}"));
         for (answer, outcome) in [("none", "refused"), ("star", "read")] {
             script.push_str(&format!("import('{base}{path}?{answer}&d'{ty}).then(m => got.d{i}{answer} = {read}, () => got.d{i}{answer} = 'refused').finally(() => done++);"));
-            statics.push_str(&format!("<script type=module onerror=\"got.s{i}{answer} = 'refused'; done++\">import * as m from '{base}{path}?{answer}&s' {attr}; got.s{i}{answer} = {read}; done++;</script>"));
+            statics.push_str(&format!("<script type=module>import * as m from '{base}{path}?{answer}&s' {attr}; got.s{i}{answer} = {read}; done++;</script>"));
             expected.push((format!("d{i}{answer}"), outcome));
             expected.push((format!("s{i}{answer}"), outcome));
         }
@@ -145,14 +146,15 @@ fn imports_of_another_origin_need_cors() {
     let page_server = own(format!("{script}</script>{statics}"));
     let mut engine = engine();
     let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
-    // (A graph that fails to fetch leaves its inline script unrun.)
+    // (A graph that fails to fetch leaves its inline script unrun, so the four
+    // refused static ones never set their result.)
     wait(&engine, &mut page, "done >= 12");
     for _ in 0..100 {
         engine.tick(&mut page);
     }
     for (key, outcome) in expected {
         let got = eval(&engine, &mut page, &format!("String(got.{key})"));
-        let want = if outcome == "read" { "read" } else if got == "undefined" { "undefined" } else { "refused" };
+        let want = if outcome == "read" { "read" } else if key.starts_with('s') { "undefined" } else { "refused" };
         assert_eq!(got, want, "{key}");
     }
     let head = head_of(&far, "/m.js?star&d");
@@ -317,6 +319,66 @@ fn a_service_workers_opaque_response_is_not_a_module() {
     let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
     wait(&engine, &mut page, "got.length === 3");
     assert_eq!(eval(&engine, &mut page, "got.sort().join()"), "fetched refused,made read,stored refused");
+}
+
+/// Every hop of a redirect has to allow the importer, also a hop on its own
+/// origin that leads elsewhere.
+#[test]
+fn every_hop_of_a_redirect_has_to_allow_the_importer() {
+    let far = serve(|path, _| {
+        let (name, query) = path.split_once('?').unwrap_or((path, ""));
+        let (hop, last) = query.split_once('.').unwrap_or((query, ""));
+        let allow = if hop == "star" { "Access-Control-Allow-Origin: *\r\n" } else { "" };
+        match name {
+            "/go-module" => ("text/plain", format!("{allow}Location: /m.js?{last}\r\n"), String::new()),
+            "/go-script" => ("text/plain", format!("{allow}Location: /r.js?{last}\r\n"), String::new()),
+            "/m.js" => ("text/javascript", allow.into(), "export const v = 'read';".into()),
+            _ => ("text/javascript", allow.into(), "window.ran++;".into()),
+        }
+    });
+    let base = far.origin.clone();
+    let target = far.origin.clone();
+    let body = format!("<!doctype html><body><script>window.got = []; window.ran = 0; \
+        for (const q of ['star.star', 'none.star', 'star.none']) {{ \
+            import('{base}/go-module?' + q).then(() => got.push('import ' + q + ' read'), () => got.push('import ' + q + ' refused')); \
+            const s = document.createElement('script'); s.crossOrigin = ''; s.src = '{base}/go-script?' + q; \
+            s.onload = () => got.push('script ' + q + ' read'); s.onerror = () => got.push('script ' + q + ' refused'); document.body.append(s); }} \
+        for (const q of ['star', 'none']) \
+            import('/away?' + q).then(() => got.push('away ' + q + ' read'), () => got.push('away ' + q + ' refused'));</script>");
+    let page_server = serve(move |path, _| match path.split_once('?') {
+        Some(("/away", q)) => ("text/plain", format!("Location: {target}/m.js?{q}\r\n"), String::new()),
+        _ => ("text/html", String::new(), body.clone()),
+    });
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got.length === 8");
+    let expected = "away none refused,away star read,import none.star refused,import star.none refused,import star.star read,\
+        script none.star refused,script star.none refused,script star.star read";
+    assert_eq!(eval(&engine, &mut page, "got.sort().join()"), expected);
+    assert_eq!(eval(&engine, &mut page, "ran"), "1");
+}
+
+/// An `about:srcdoc` document asks as its parent's origin, a sandboxed one as
+/// an opaque origin.
+#[test]
+fn srcdoc_and_sandboxed_documents_ask_with_their_own_origin() {
+    let far = other();
+    let base = far.origin.clone();
+    let frame = |name: &str, sandbox: &str| {
+        let script = format!("for (const q of ['none', 'exact']) import('{base}/m.js?' + q + '&{name}')\
+            .then(() => parent.postMessage('{name} ' + q + ' read', '*'), () => parent.postMessage('{name} ' + q + ' refused', '*'));");
+        format!("<iframe {sandbox} srcdoc=\"<script>{script}</script>\"></iframe>")
+    };
+    let page_server = own(format!("<!doctype html><body><script>window.got = []; onmessage = e => got.push(e.data);</script>{}{}",
+        frame("srcdoc", ""), frame("sandboxed", "sandbox='allow-scripts'")));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got.length === 4");
+    assert_eq!(eval(&engine, &mut page, "got.sort().join()"), "sandboxed exact read,sandboxed none refused,srcdoc exact read,srcdoc none refused");
+    for (name, origin) in [("srcdoc", page_server.origin.as_str()), ("sandboxed", "null")] {
+        let head = head_of(&far, &format!("/m.js?exact&{name}"));
+        assert!(head.contains(&format!("origin: {origin}\r\n")) && !head.contains("cookie:"), "{head}");
+    }
 }
 
 /// A data: worker's origin is opaque: its imports and fetches are not its
