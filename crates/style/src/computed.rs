@@ -136,6 +136,11 @@ fn eval_size_calc(c: &crate::color_calc::Calc, base: f32, size: f32) -> f32 {
 /// depends on an unknown intrinsic size.
 pub fn calc_size_value(node: &(CalcSizeBasis, crate::color_calc::Calc), base: Option<f32>, intrinsic: Option<f32>) -> Option<f32> {
     let (basis, expr) = node;
+    // (With an indefinite base, a percentage basis makes the whole value
+    // behave as `auto`: CSS Values 5 §calc-size().)
+    if base.is_none() && matches!(basis, CalcSizeBasis::Length(c) if c.has_percentage() || matches!(c, crate::color_calc::Calc::Key(k) if k == "%")) {
+        return intrinsic;
+    }
     let size = match basis {
         CalcSizeBasis::Any => 0.0,
         CalcSizeBasis::Keyword("stretch") => base.or(intrinsic)?,

@@ -3540,3 +3540,11 @@ fn animation_longhands_declared_before_the_names_apply_to_every_name() {
     let js = "const c = getComputedStyle(document.getElementById('t')); c.width + ' ' + c.height";
     assert_eq!(eval(&e, &mut page, js), "40px 30px");
 }
+
+#[test]
+fn an_interpolated_percentage_calc_size_of_an_indefinite_height_is_auto() {
+    let (e, mut page) = load("<!doctype html><style>#t::before { content: ''; display: block; height: 100px; }</style><div><div id=t></div></div>");
+    let js = "const t = document.getElementById('t'); \
+        const a = t.animate({height: ['calc-size(20%, size)', 'calc-size(60%, size)']}, {duration: 100, fill: 'both'}); a.pause(); a.currentTime = 50; getComputedStyle(t).height";
+    assert_eq!(eval(&e, &mut page, js), "100px");
+}
