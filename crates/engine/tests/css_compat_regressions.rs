@@ -3474,3 +3474,14 @@ fn a_vertical_align_transition_moves_the_box_by_the_percentage() {
         const out = []; for (const time of [500, 1000]) { a.currentTime = time; out.push(lift()); } out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "10|20");
 }
+
+#[test]
+fn a_failed_env_is_invalid_at_computed_value_time() {
+    let (e, mut page) = load(
+        "<!doctype html><style>div { background-color: rgb(0, 128, 0); } #a { background-color: env(test); } \
+         #b { background-color: ENV( --test ); } #c { background-color: env(test, 10px); } #d { background-color: env(test, blue); }</style>\
+         <div id=a></div><div id=b></div><div id=c></div><div id=d></div>",
+    );
+    let js = "['a', 'b', 'c', 'd'].map(id => getComputedStyle(document.getElementById(id)).backgroundColor).join('|')";
+    assert_eq!(eval(&e, &mut page, js), "rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)|rgb(0, 0, 255)");
+}

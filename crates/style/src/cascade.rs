@@ -2121,7 +2121,8 @@ fn apply_declarations(
             // time: it computes as `unset`, it does not fall back to an
             // earlier declaration (CSS Variables 1 §3.1).
             let unset = || vec![Token::Ident("unset".into())];
-            let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
+            // (`env()` fails the same way: CSS Environment Variables 1 §3.)
+            let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")));
             let value = match substitute_property(&m.decl.value, vars, None) {
                 Some(v) if uses_var && wide_keyword(rabbithole_css::function::trim(&v)).is_none() && supports_declaration(&m.decl.name, rabbithole_css::function::trim(&v)) == Some(false) => unset(),
                 Some(v) => v,

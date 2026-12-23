@@ -122,10 +122,12 @@ pub fn valid_calls(value: &[Token]) -> bool {
             let arg = trim(inner);
             return split_at_first(arg, &Token::Comma).is_none() && valid_argument(arg);
         }
-        if name.eq_ignore_ascii_case("var") {
-            // var( <name> [, <declaration-value>?]? ): the name is not empty and
-            // is not followed by a block of its own.
-            let Some((inner, _)) = function_contents(&value[index + 1..]) else { return true };
+        if name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("env") {
+            // var( <name> [, <declaration-value>?]? ) and env() alike: the name
+            // is not empty and is not mixed with a {} block.
+            // (A function the end of input closes is fine; a stray closer
+            // inside a block is not.)
+            let Some((inner, _)) = function_contents(&value[index + 1..]) else { return crate::supports::well_formed(&value[index..]) };
             let inner = trim(inner);
             let mut top = Nesting::default();
             let mut cut = inner.len();
@@ -390,6 +392,13 @@ mod tests {
     #[test]
     fn calls_reject_empty_arguments_and_unwrapped_names_or_braces() {
         let valid = |source| valid_calls(&crate::Tokenizer::tokenize(source));
+        // env() (CSS Environment Variables 1 §3).
+        for source in ["env()", "env(, 10px)", "env({})", "env({--x} --y)", "env(test {0})"] {
+            assert!(!valid(source), "{source}");
+        }
+        for source in ["env(test)", "env(test,)", "env(test 0 1, green)", "env(a (),)"] {
+            assert!(valid(source), "{source}");
+        }
         assert!(valid("--value()"));
         assert!(valid("--value({--name:}, var(--x, 5px))"));
         assert!(!valid("--value(--name:)"));

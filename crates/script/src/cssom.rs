@@ -1788,6 +1788,8 @@ fn specified_counters(name: &str, parts: &[&[Token]]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    // An `env()` with a malformed name argument is a syntax error.
+    if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("env"))) && !rabbithole_css::function::valid_calls(tokens) { return None; }
     if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random"))) {
         if !rabbithole_css::function::valid_calls(tokens) { return None; }
         return Some(tokens_to_css(&rabbithole_style::cascade::specified_random(name, tokens)?));
