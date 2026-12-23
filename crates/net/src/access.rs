@@ -408,7 +408,7 @@ mod tests {
             let refused = |e: String| assert!(e.contains("network or device"), "{bad}: {e}");
             refused(policy.check_url(&url(bad)).unwrap_err());
             refused(fetcher.fetch(&url(bad)).unwrap_err().to_string());
-            refused(fetcher.request(&crate::Request::get(url(bad))).unwrap_err().to_string());
+            refused(fetcher.request(&crate::Request::get(url(bad)).from_client(Initiator::Browser)).unwrap_err().to_string());
         }
         for device in ["C:/dir/CON", "tmp/nul.txt", "C:/Aux%20/x", "tmp/com1", "C:/LPT9.log", "tmp/conin$"] {
             let device = url(&format!("file:///{device}"));
