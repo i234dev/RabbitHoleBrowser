@@ -121,7 +121,7 @@ fn embedded_untouched_frame_delivers_every_video_picture_under_the_animation_cap
     let (sink, rx) = sink();
     let mut cfg = config(ViewSize::new(800, 600, 1.0));
     cfg.embedding = Some(crate::gui::ipc::embedding::Embedding {
-        name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()], scripts_disabled: false, forms_disabled: false, frame_policy: vec![], delegation: Default::default(),
+        name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()], scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: vec![], delegation: Default::default(),
     });
     let h = ContentHandle::spawn(1, 1, cfg, sink.clone());
     h.send(ToContent::SetActive(true));

@@ -1247,7 +1247,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         let dir = std::env::temp_dir().join(format!("rh-reader-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let text = "FILEWORDS of a local article, with commas, and enough words to be one. ".repeat(8);
-        std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><p>{text}</p></article>")).unwrap();
+        std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><iframe src='b.html'></iframe><p>{text}</p></article>")).unwrap();
         let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
         let (port, seen) = reader_server(file.clone());
         let mut s = Session::new(None, false).unwrap();
@@ -1522,7 +1522,9 @@ mod initiator_tests {
 #[cfg(test)]
 mod frame_link_tests {
     use super::*;
-    use crate::gui::content::KeyInput;
+    use crate::gui::content::{KeyInput, TouchPhase};
+    use crate::gui::ipc::host::tests::TestHost;
+    use crate::gui::ipc::host::ProcessModel;
     use std::io::{Read, Write};
 
     type Seen = Arc<Mutex<Vec<String>>>;
@@ -1552,6 +1554,17 @@ mod frame_link_tests {
                         "/set" => (String::new(), "Set-Cookie: s=1; SameSite=Strict; Path=/\r\nSet-Cookie: l=1; SameSite=Lax; Path=/\r\n"),
                         "/top" => (frame("", &format!("http://localhost:{port}/child")), ""),
                         "/sandboxed" => (frame("sandbox='allow-scripts allow-same-origin'", &format!("http://localhost:{port}/child")), ""),
+                        "/popups" => (frame("sandbox='allow-scripts allow-same-origin allow-popups'", &format!("http://localhost:{port}/child")), ""),
+                        "/escape" => (frame("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", &format!("http://localhost:{port}/child")), ""),
+                        "/nested" => (frame("sandbox='allow-scripts allow-same-origin allow-popups'", &format!("http://localhost:{port}/mid")), ""),
+                        "/nested-escape" => (frame("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", &format!("http://localhost:{port}/mid")), ""),
+                        "/mid" => (frame("", &format!("http://127.0.0.1:{port}/child")), ""),
+                        "/listens" => (frame("", &format!("http://localhost:{port}/listener")), ""),
+                        "/plain" => (frame("", &format!("http://localhost:{port}/link")), ""),
+                        "/link" => (tap_link(port), ""),
+                        "/listener" => (listening(port), ""),
+                        "/twice" => (frame("", &format!("http://localhost:{port}/two")), ""),
+                        "/two" => (two(port), ""),
                         "/child" => (child(port), ""),
                         "/onload" => (frame("", &format!("http://localhost:{port}/opens")), ""),
                         "/opens" => (format!("<script>setTimeout(function(){{window.open('http://127.0.0.1:{port}/timer','_blank')}},100)</script>"), ""),
@@ -1566,6 +1579,20 @@ mod frame_link_tests {
             }
         });
         (port, seen)
+    }
+
+    fn tap_link(port: u16) -> String {
+        format!("<body style='margin:0'><a target=_blank href='http://127.0.0.1:{port}/tapped' style='display:block;height:30px'>x</a>")
+    }
+
+    /// The link, and a window asked for from every touch event.
+    fn listening(port: u16) -> String {
+        tap_link(port) + &format!("<script>for (const type of ['touchstart','touchmove','touchend']) addEventListener(type, () => {{ fetch('/saw-' + type); window.open('http://127.0.0.1:{port}/from-' + type, '_blank'); }});</script>")
+    }
+
+    /// One click, two windows.
+    fn two(port: u16) -> String {
+        format!("<body style='margin:0'><button style='display:block;height:30px' onclick=\"const a = window.open('http://127.0.0.1:{port}/one'), b = window.open('http://127.0.0.1:{port}/other'); fetch('/went-on?' + (a === null) + '&' + (b === null))\">open</button>")
     }
 
     fn frame(attrs: &str, src: &str) -> String {
@@ -1660,17 +1687,17 @@ mod frame_link_tests {
         got
     }
 
-    fn compare() {
+    fn compare(processes: bool) {
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/set\nwait-load 20")), 0);
         let mut differ = Vec::new();
         for &case in CASES {
             // Enter does not follow a link in a same-process frame yet.
-            if case.ends_with("enter") { continue; }
+            if !processes && case.ends_with("enter") { continue; }
             let top = outcome(&mut s, &seen, port, &format!("localhost:{port}/child"), case);
             let framed = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/top"), case);
-            eprintln!("LINK top    {top}\nLINK framed {framed}");
+            eprintln!("LINK processes={processes} top    {top}\nLINK processes={processes} framed {framed}");
             // A frame's own navigation is not a top-level one. `window.open` in
             // the top page goes through the window host (the new tab is shown
             // and has an opener); a frame has none, so only the load counts.
@@ -1685,10 +1712,93 @@ mod frame_link_tests {
 
     #[test]
     fn a_frames_link_opens_what_the_same_link_opens_in_the_page() {
-        compare();
+        compare(false);
     }
 
-    /// A web frame of a local file is still the web.
+    #[test]
+    fn a_link_in_another_processs_frame_opens_what_the_same_link_opens_in_the_page() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        compare(true);
+    }
+
+    /// A tab needs input to the frame, and a sandbox that forbids popups or
+    /// would have to pass to the tab keeps it shut, also for a frame inside.
+    #[test]
+    fn a_frame_in_another_process_opens_no_tab_by_itself_or_against_its_sandbox() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/onload\nwait-load 20\nwait 3\nexpect-tabs 1")), 0);
+        for case in ["blank", "ctrl", "window-open"] {
+            for (page, tabs) in [("sandboxed", 1), ("popups", 1), ("nested", 1), ("escape", 2), ("nested-escape", 2)] {
+                let got = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/{page}"), case);
+                assert!(got.contains(&format!("tabs={tabs}")), "{page} {got}");
+            }
+        }
+        s.finish();
+    }
+
+    #[test]
+    fn a_scroll_over_a_frame_in_another_process_opens_no_tab() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/listens\nwait-load 20\nwait 2")), 0);
+        let mods = Modifiers::default();
+        let touch = |s: &mut Session, seq, phase, y| s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y, mods, cancelable: true });
+        touch(&mut s, 1, TouchPhase::Start, 200.0);
+        for (seq, y) in [(2, 160.0), (3, 120.0), (4, 80.0)] {
+            touch(&mut s, seq, TouchPhase::Move, y);
+        }
+        touch(&mut s, 5, TouchPhase::End, 80.0);
+        s.run_script("wait 2");
+        let got = seen.lock().unwrap().join("\n");
+        for type_ in ["touchstart", "touchmove", "touchend"] {
+            assert!(got.contains(&format!("/saw-{type_}")), "the frame did not hear {type_}: {got}");
+        }
+        assert_eq!(s.app.tabs.len(), 1, "a scroll: {got}");
+        // The touch events of a tap ask too: still one tab for its press.
+        tap(&mut s);
+        assert_eq!(s.app.tabs.len(), 2, "a tap: {:?}", seen.lock().unwrap());
+        s.finish();
+    }
+
+    /// A tap as Android sends it, on the first row.
+    fn tap(s: &mut Session) {
+        for (seq, phase) in [(6, TouchPhase::Start), (7, TouchPhase::End)] {
+            s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y: 12.0, mods: Modifiers::default(), cancelable: true });
+        }
+        click(s, 0, 0, Modifiers::default());
+        s.run_script("wait 2");
+    }
+
+    #[test]
+    fn a_tap_on_a_link_in_a_frame_in_another_process_opens_it() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/plain\nwait-load 20\nwait 2")), 0);
+        tap(&mut s);
+        assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
+        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/tapped ")), "{:?}", seen.lock().unwrap());
+        s.finish();
+    }
+
+    #[test]
+    fn one_click_in_a_frame_in_another_process_opens_one_tab() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/twice\nwait-load 20\nwait 2")), 0);
+        click(&mut s, 0, 0, Modifiers::default());
+        s.run_script("wait 2");
+        assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
+        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/went-on?true&true ")), "{:?}", seen.lock().unwrap());
+        s.finish();
+    }
+
+    /// In thread mode: with renderer processes a local file does not load a
+    /// web frame.
     #[test]
     fn a_web_frame_of_a_local_file_opens_no_local_file() {
         let (port, seen) = serve();
@@ -1711,6 +1821,42 @@ mod frame_link_tests {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod internal_page_link_tests {
+    use super::Session;
+    use crate::gui::ipc::host::{tests::TestHost, ProcessModel};
+
+    /// The links between the browser's pages, and those of an error page at a
+    /// web address.
+    fn links() {
+        let mut s = Session::new(None, false).unwrap();
+        let mut broken = Vec::new();
+        let mut follow = |from: &str, text: &str, to: &str| {
+            let script = format!("open {from}\nwait-load 20\nwait 1\nclick-text {text}\nwait 1.5\nexpect-url {to}");
+            if s.run_script(&script) != 0 { broken.push(format!("{from} -> {to}")); }
+        };
+        for page in ["settings", "history", "bookmarks", "downloads", "crashes", "media", "home"] {
+            follow("about:version", &format!("about:{page}"), &format!("about:{page}"));
+        }
+        follow("about:settings", "per-site rules", "about:autocookies");
+        // Nothing listens on port 1.
+        follow("http://127.0.0.1:1/", "Home", "about:home");
+        assert!(broken.is_empty(), "{broken:?}");
+        s.finish();
+    }
+
+    #[test]
+    fn the_browsers_pages_link_to_each_other() {
+        links();
+    }
+
+    #[test]
+    fn the_browsers_pages_link_to_each_other_with_renderer_processes() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        links();
+    }
+}
+
 #[cfg(test)]
 mod reader_original_tests {
     use super::*;
@@ -1724,7 +1870,8 @@ mod reader_original_tests {
         let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
         let reader = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&file).unwrap());
         let mut s = Session::new(None, false).unwrap();
-        let click = "expect-url about:reader\nclick-text View original\nwait 3\nexpect-url a.html";
+        // No frame gets into the view, to borrow what it may open.
+        let click = "expect-url about:reader\nexpect-eval document.querySelectorAll('iframe,frame').length 0\nclick-text View original\nwait 3\nexpect-url a.html";
         let shows_file = |s: &Session| s.app.tabs[s.app.active].current_url.as_ref().is_some_and(|u| u.scheme == "file");
         // The reader button on the open file.
         assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 1")), 0);
@@ -1741,6 +1888,32 @@ mod reader_original_tests {
         assert!(!s.app.accepts_page_link(idx, &other, false), "another file");
         s.finish();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Such a view has no client of its own: the tab's address decides.
+    #[test]
+    fn only_the_reader_view_of_a_file_may_open_that_file() {
+        use rabbithole_engine::net::{Initiator, Url};
+        let url = |u: &str| Url::parse_absolute(u).unwrap();
+        let view = |of: &str| crate::gui::reader_page::address(&url(of));
+        let file = "file:///tmp/a.html";
+        let mut s = Session::new(None, false).unwrap();
+        let idx = s.app.active;
+        let mut may = |page: &str, client: &Initiator, to: &str| {
+            s.app.tabs[idx].current_url = Some(url(page));
+            s.app.page_may_open(idx, &url(to), client, false)
+        };
+        let none = Initiator::default();
+        assert!(may(&view(file), &none, file));
+        assert!(may(&view(file), &none, "file:///tmp/a.html#part"));
+        assert!(!may(&view(file), &none, "file:///tmp/b.html"));
+        assert!(!may(&view(file), &none, "rabbithole://history/clear"));
+        for page in [view("https://a.test/"), "https://a.test/reader?url=file%3A%2F%2F%2Ftmp%2Fa.html".into(), "data:text/html,x".into(), "about:blank".into()] {
+            assert!(!may(&page, &none, file), "{page}");
+        }
+        // A client with an address of its own is judged by it.
+        assert!(!may(&view(file), &Initiator::page("https://a.test").unwrap(), file));
+        s.finish();
     }
 
     #[test]

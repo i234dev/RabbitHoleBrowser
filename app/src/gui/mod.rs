@@ -455,6 +455,18 @@ pub struct App {
     pub(crate) evict_on_full: bool,
 }
 
+/// May a document whose requests are `client`'s send the browser to `url`?
+/// The tab it is in does not count: a web frame of a local file or of one of
+/// the browser's pages is still the web.
+pub(crate) fn client_may_open(client: &Initiator, url: &Url) -> bool {
+    let local = *client == Initiator::Browser
+        || client.creator().is_some_and(|from| from.scheme == "file" || Initiator::is_browser_page(from));
+    local || match url.scheme.as_str() {
+        "file" | "rabbithole" => false,
+        _ => true,
+    }
+}
+
 /// Is `page` the reader view of the local file `url`? Only the user gets one.
 fn reader_of(page: &Url, url: &Url) -> bool {
     page.scheme == "about" && page.path == "reader"
@@ -2339,6 +2351,16 @@ impl App {
         self.set_status("Stopped");
     }
 
+    /// May the document of tab `idx` send the browser to `url`? Not for a
+    /// frame in another process: see `embedded`.
+    pub(crate) fn page_may_open(&self, idx: usize, url: &Url, client: &Initiator, new_tab: bool) -> bool {
+        // The reader view of a local file has no client of its own, so the
+        // browser's record of the tab's address says what it is.
+        let original = client.creator().is_none()
+            && self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref()).is_some_and(|page| reader_of(page, url));
+        (original || client_may_open(client, url)) && self.accepts_page_link(idx, url, new_tab)
+    }
+
     /// Only browser input can select a local object. A renderer-provided
     /// link can reuse the current selection in this tab, never create one.
     fn accepts_page_link(&self, idx: usize, url: &Url, new_tab: bool) -> bool {
@@ -2613,12 +2635,12 @@ impl App {
             if !sites::same_document_url(self.tabs[idx].current_url.as_ref(), url) { return; }
         }
         let link = match &msg {
-            FromContent::Navigate { request, .. } => Some((&request.url, false)),
-            FromContent::OpenTab(request) => Some((&request.url, true)),
+            FromContent::Navigate { request, .. } => Some((&request.url, request.client(), false)),
+            FromContent::OpenTab(request) => Some((&request.url, request.client(), true)),
             _ => None,
         };
-        if let Some((url, new_tab)) = link {
-            if !self.accepts_page_link(idx, url, new_tab) {
+        if let Some((url, client, new_tab)) = link {
+            if !self.page_may_open(idx, url, client, new_tab) {
                 if url.scheme == "rabbithole" {
                     self.set_status(BLOCKED_ACTION);
                 }

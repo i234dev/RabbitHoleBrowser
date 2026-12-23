@@ -1060,7 +1060,7 @@ mod tests {
             window: None, site: Some("https://child.test".into()),
             embedding: Some(Embedding {
                 name: "child".into(), partition: 3, ancestors: vec!["https://parent.test".into()],
-                scripts_disabled: true, forms_disabled: false, frame_policy: vec!["frame-src 'self'".into()], delegation: Default::default(),
+                scripts_disabled: true, forms_disabled: false, popups_disabled: true, frame_policy: vec!["frame-src 'self'".into()], delegation: Default::default(),
             }),
         };
         let ToRenderer::StartTab { tab: 4, epoch: 9, window: None, site, embedding: Some(embedding), .. } =
@@ -1068,7 +1068,7 @@ mod tests {
         assert_eq!(site.as_deref(), Some("https://child.test"));
         assert_eq!(embedding.partition, 3);
         assert_eq!(embedding.ancestors, ["https://parent.test"]);
-        assert!(embedding.scripts_disabled && !embedding.forms_disabled);
+        assert!(embedding.scripts_disabled && !embedding.forms_disabled && embedding.popups_disabled);
         assert!(embedding.frame_policy.is_empty());
     }
 
@@ -1296,7 +1296,7 @@ mod tests {
             ancestors: vec!["https://parent.test:8443".into()],
             scripts_disabled: false,
             forms_disabled: false,
-            origin_sandboxed: false,
+            origin_sandboxed: false, popups_disabled: false,
             frame_policy: Vec::new(),
             containers: Vec::new(),
             fullscreen: false,

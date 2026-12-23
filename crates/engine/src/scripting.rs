@@ -1884,11 +1884,9 @@ impl HostEnv for EngineEnv<'_> {
         fill_random(buf)
     }
     fn open_window(&mut self, url: Url, noreferrer: bool) {
-        if !self.engine.has_remote_parent() {
-            let policy = if noreferrer { ReferrerPolicy::NoReferrer } else { self.page.referrer_policy };
-            let request = Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(policy);
-            self.page.script.new_windows.push(request);
-        }
+        let policy = if noreferrer { ReferrerPolicy::NoReferrer } else { self.page.referrer_policy };
+        let request = Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(policy);
+        self.page.script.new_windows.push(request);
     }
     fn image_src_changed(&mut self, node: NodeId) -> bool {
         self.page.image_state.script_changed(node);
