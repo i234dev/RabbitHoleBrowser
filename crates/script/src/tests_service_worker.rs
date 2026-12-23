@@ -799,3 +799,75 @@ fn service_worker_posts_ports_to_itself_through_its_registration() {
     advance(&mut env, &mut host, 40);
     assert!(logs(&env).iter().any(|s| s == "got pong-from-self"), "{:?}", logs(&env));
 }
+
+// Response metadata is the engine's own record, never a page property.
+
+#[test]
+fn service_worker_ignores_page_properties_shadowing_response_metadata() {
+    let (mut env, mut host) = controlled_worker(r#"
+        onfetch = event => {
+            const response = new Response('body', { status: 201, statusText: 'Made', headers: { 'x-real': '1' } });
+            for (const [name, value] of Object.entries({ url: 'https://other.test/x', status: 404, statusText: 'No', type: 'cors', redirected: true, headers: new Headers({ 'x-real': '2' }) }))
+                Object.defineProperty(response, name, { value });
+            event.respondWith(event.request.url.endsWith('cloned') ? response.clone() : response);
+        };
+    "#);
+    run(&mut env, &mut host, r#"
+        var seen = [];
+        for (const path of ['direct', 'cloned']) fetch(path).then(async r => seen.push([r.url, r.status, r.statusText, r.type, r.redirected, r.headers.get('x-real'), await r.text()].join(' ')), e => seen.push(e.name));
+    "#);
+    drive_fetch(&mut env, &mut host, 10);
+    assert_eq!(run(&mut env, &mut host, "console.log(seen.sort().join('|'));"),
+        ["https://example.test/dir/cloned 201 Made basic false 1 body|https://example.test/dir/direct 201 Made basic false 1 body"]);
+}
+
+#[test]
+fn service_worker_worker_script_origin_is_not_taken_from_page_data() {
+    let (mut env, mut host) = controlled_worker(r#"
+        const script = "postMessage(self.location.href)";
+        const make = () => {
+            const response = new Response(script, { headers: { 'content-type': 'text/javascript' } });
+            Object.defineProperty(response, 'url', { value: 'https://other.test/dir/w.js' });
+            return response;
+        };
+        onfetch = event => {
+            const path = new URL(event.request.url).pathname;
+            if (path.endsWith('direct.js')) event.respondWith(make());
+            else if (path.endsWith('cloned.js')) event.respondWith(make().clone());
+            else if (path.endsWith('cached.js')) event.respondWith(caches.open('w').then(async cache => {
+                await cache.put(event.request, make());
+                return cache.match(event.request);
+            }));
+            else if (path.endsWith('redirected.js')) event.respondWith(Response.redirect('https://other.test/dir/w.js'));
+        };
+    "#);
+    env.fetches.insert("https://other.test/dir/w.js".into(), (200, "text/javascript".into(), "postMessage(self.location.href)".into()));
+    run(&mut env, &mut host, r#"
+        var replies = [];
+        for (const name of ['direct', 'cloned', 'cached', 'redirected']) {
+            const worker = new Worker(name + '.js');
+            worker.onmessage = e => replies.push(name + ' ' + e.data);
+            worker.onerror = () => replies.push(name + ' error');
+        }
+    "#);
+    drive_fetch(&mut env, &mut host, 30);
+    assert_eq!(run(&mut env, &mut host, "console.log(replies.sort().join('|'));"),
+        ["cached https://example.test/dir/cached.js|cloned https://example.test/dir/cloned.js|direct https://example.test/dir/direct.js|redirected error"]);
+}
+
+#[test]
+fn service_worker_cached_responses_keep_their_recorded_metadata() {
+    let (mut env, mut host) = setup("<body></body>");
+    env.fetches.insert("https://example.test/dir/data.txt".into(), (203, "text/plain".into(), "data".into()));
+    let out = run(&mut env, &mut host, r#"
+        (async () => {
+            const cache = await caches.open('meta');
+            await cache.put('data.txt', await fetch('data.txt'));
+            const r = await cache.match('data.txt');
+            console.log(r.url, r.status, r.ok, r.type, r.redirected, r.headers.get('x-test'), Object.keys(r).length);
+            const copy = r.clone();
+            console.log(copy.url, copy.type, await copy.text(), await r.text());
+        })().catch(e => console.log('error', e.name, e.message));
+    "#);
+    assert_eq!(out, ["https://example.test/dir/data.txt 203 true basic false yes 0", "https://example.test/dir/data.txt basic data data"]);
+}

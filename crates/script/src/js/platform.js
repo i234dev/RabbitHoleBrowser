@@ -1166,7 +1166,7 @@
   const cacheEntries = (id, request, opts = {}, bodies = false) => {
     const url = request ? cacheURL(request) : '';
     const snapshot = N.cacheQuery(id, url, !!opts.ignoreSearch, bodies);
-    return { revision: snapshot.revision, entries: snapshot.entries.map(e => ({ key: e.key, record: JSON.parse(e.meta), body: e.body })) };
+    return { revision: snapshot.revision, entries: snapshot.entries.map(e => ({ key: e.key, record: JSON.parse(e.meta), response: e.response })) };
   };
   const cacheMatches = (record, request, opts) => {
     if (!request) return true;
@@ -1183,32 +1183,29 @@
     }
     return true;
   };
-  const cacheDecode = (entry) => {
-    const data = entry.record.response;
-    // Constructing from bytes gives each reader its own unconsumed body.
-    const response = new g.Response(entry.body, { headers: data.headers });
-    for (const name of ['status', 'statusText', 'url', 'type', 'redirected']) Object.defineProperty(response, name, { value: data[name], configurable: true, enumerable: true });
-    Object.defineProperty(response, 'ok', { value: data.status >= 200 && data.status < 300, configurable: true, enumerable: true });
-    return response;
-  };
+  // Each query builds its own Response, with an unconsumed body.
+  const cacheDecode = (entry) => entry.response;
   const cacheEncode = (input, response) => {
     const request = cacheRequest(input);
     const url = new URL(request.url);
     if (!['http:', 'https:'].includes(url.protocol) || request.method !== 'GET') throw new TypeError('Cache requests must use HTTP(S) and GET.');
-    if (!(response instanceof g.Response) && N.fetchClass(response) !== 'Response') throw new TypeError('Cache.put requires a Response.');
-    if (response.status === 206) throw new TypeError('Partial responses cannot be cached.');
-    if ((response.headers.get('vary') || '').split(',').some(n => n.trim() === '*')) throw new TypeError('Responses with Vary: * cannot be cached.');
+    if (N.fetchClass(response) !== 'Response') throw new TypeError('Cache.put requires a Response.');
+    if (N.fetchBodyUnusable(response)) throw new TypeError('Response body is already used or locked');
+    // The native capture takes the response's metadata and body from the
+    // object itself; the headers here only serve Vary matching in this batch.
     const record = {
       request: { url: cacheURL(request), headers: Array.from(request.headers.entries()) },
-      response: { status: response.status, statusText: response.statusText, headers: Array.from(response.headers.entries()), url: response.url, type: response.type, redirected: response.redirected },
+      response: { headers: Array.from(response.headers.entries()) },
     };
-    return response.arrayBuffer().then(body => ({ request, record, body }));
+    // Only a body over the script's own stream has to be read here.
+    const own = N.hasFetchBody(response) ? undefined : response.arrayBuffer();
+    return Promise.resolve(own).then(fallback => N.cacheCapture(response, fallback)).then(capture => ({ request, record, capture }));
   };
   const cacheStoreBatch = (id, entries) => {
     const keys = entries.map(entry => JSON.stringify(entry.record.request));
     const urls = entries.map(entry => entry.record.request.url);
     const metas = entries.map(entry => JSON.stringify(entry.record));
-    const bodies = entries.map(entry => entry.body);
+    const captures = entries.map(entry => entry.capture);
     // A renderer may update the cache between the match and commit. Retry
     // using one revision for every match in this batch.
     retry: for (;;) {
@@ -1221,7 +1218,7 @@
         for (const previous of snapshot.entries) if (cacheMatches(previous.record, entry.request, {})) removals.add(previous.key);
       }
       if (revision === null) revision = cacheEntries(id, null).revision;
-      if (N.cacheBatchOperation(id, Array.from(removals), keys, urls, metas, bodies, revision)) return;
+      if (N.cacheBatchOperation(id, Array.from(removals), keys, urls, metas, captures, revision)) return;
     }
   };
   class Cache {
