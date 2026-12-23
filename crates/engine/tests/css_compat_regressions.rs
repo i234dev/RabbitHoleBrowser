@@ -3717,3 +3717,10 @@ fn text_values_compute_as_specified() {
     let js = "const c = getComputedStyle(d); [c.letterSpacing, c.lineBreak, c.textEmphasisColor].join('|')";
     assert_eq!(eval(&e, &mut page, js), "110%|normal|rgb(2, 3, 4)");
 }
+
+#[test]
+fn computed_style_map_keeps_widths_numbers_and_times() {
+    let (e, mut page) = load("<!doctype html><div id=d style='border-top-width: thick; line-height: 2; transition-delay: -3.14ms'></div>");
+    let js = "const m = d.computedStyleMap(); [m.get('border-top-width'), m.get('line-height').unit, m.get('transition-delay'), getComputedStyle(d).borderTopWidth].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "5px number -0.00314s 0px");
+}

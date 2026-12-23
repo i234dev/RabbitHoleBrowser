@@ -591,6 +591,12 @@ pub enum WhiteSpace {
 }
 
 impl ComputedStyle {
+    /// The computed border widths: unlike `border_width`, not zeroed for a
+    /// side whose style is `none` or `hidden` (CSS Backgrounds 4).
+    pub fn computed_border_widths(&self) -> Edges<f32> {
+        self.computed_border_width
+    }
+
     /// Are the contents skipped (CSS Contain 2 §4): hidden, or `auto` and
     /// not relevant now? It does not apply to boxless and inline boxes.
     pub fn skips_contents(&self) -> bool {

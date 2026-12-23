@@ -3667,6 +3667,12 @@ fn computed_box_value(s: &ComputedStyle, prop: &str) -> Option<String> {
     use rabbithole_style::Length;
     let length = match prop {
         "transform" => return Some(transforms::computed(s, None)),
+        "border-top-width" => return Some(px(s.computed_border_widths().top)),
+        "border-right-width" => return Some(px(s.computed_border_widths().right)),
+        "border-bottom-width" => return Some(px(s.computed_border_widths().bottom)),
+        "border-left-width" => return Some(px(s.computed_border_widths().left)),
+        // A number inherits and computes as the number.
+        "line-height" => return s.line_height_number.map(|n| n.to_string()),
         "width" => &s.width,
         "height" => &s.height,
         "min-width" => &s.min_width,
@@ -4724,7 +4730,8 @@ fn animation_name_css(name: &str) -> String {
 
 /// Computed `transition-*` / `animation-*` longhands for `getComputedStyle`.
 fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
-    let secs = |v: f32| format!("{}s", (v * 1000.0).round() / 1000.0);
+    // (Microseconds: `-3.14ms` is `-0.00314s`.)
+    let secs = |v: f32| format!("{}s", (f64::from(v) * 1e6).round() / 1e6);
     let list = |items: Vec<String>, empty: &str| if items.is_empty() { empty.to_string() } else { items.join(", ") };
     let timed = &s.animations[..if s.animation_timing_shared { s.animations.len().min(1) } else { s.animations.len() }];
     Some(match prop {
