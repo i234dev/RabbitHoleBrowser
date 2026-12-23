@@ -52,7 +52,9 @@ fn the_root_container_knows_where_the_viewport_can_scroll() {
 fn containers_without_scroll_state_are_not_laid_out_early() {
     let (e, mut page) = load("<!doctype html><style>#c { container-type: inline-size }</style><div id=c><p id=t>x</p></div>");
     let layouts = |page: &Page| page.incr.stats.layout_full + page.incr.stats.layout_incremental;
-    e.eval_in_page(&mut page, "t.style.width = '10px'");
+    // (A script would lay the page out; change the document behind it.)
+    let t = page.doc.element_by_id("t").unwrap();
+    page.doc.set_attr(t, "style", Some("width: 10px"));
     let before = layouts(&page);
     e.update_rendering(&mut page);
     assert_eq!(layouts(&page), before);
