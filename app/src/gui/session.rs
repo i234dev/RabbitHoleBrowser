@@ -1151,7 +1151,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
                     let body = match path.as_str() {
                         "/set" => String::new(),
                         "/linker" => format!(
-                            "<title>Linker</title><body><a href='{}'>same</a><br><a target=_blank href='{}'>tab</a><br><a href='{}'>local</a></body>",
+                            "<title>Linker</title><body><a href='{}'>same</a><br><a target=_blank href='{}' style='position:fixed;left:0;top:150px;width:200px;height:100px'>tab</a><br><a href='{}'>local</a></body>",
                             reader(format!("http://localhost:{port}/same")), reader(format!("http://localhost:{port}/tab")), reader(secret.clone())
                         ),
                         "/own" => article(format!("<a href='{}'>read me</a>", reader(format!("http://localhost:{port}/own")))),
@@ -1173,7 +1173,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
     /// every load of it; the user's own request stays the user's.
     #[test]
     fn a_pages_link_to_the_reader_view_is_the_pages_request() {
-        let (port, seen) = reader_server(String::new());
+        let (port, seen) = reader_server("file:///none".to_string());
         let mut s = Session::new(None, false).unwrap();
         let typed = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&format!("http://localhost:{port}/typed")).unwrap());
         assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen {typed}\nwait-load 20\nwait 1")), 0);
@@ -1190,7 +1190,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         linked("/same", 2);
         assert_eq!(s.run_script(&format!("open http://localhost:{port}/other\nwait-load 20\nback\nwait 2")), 0);
         linked("/same", 3);
-        assert_eq!(s.run_script(&format!("{linker}\nclick-text tab\nwait 3\nexpect-tabs 2")), 0);
+        assert_eq!(s.run_script(&format!("{linker}\nclick 20 180\nwait 3\nexpect-tabs 2")), 0);
         linked("/tab", 1);
         s.finish();
     }
@@ -1216,6 +1216,12 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.run_script(&format!("wait 2\n{reading}\nreload\nwait 2\n{reading}")), 0);
         assert_eq!(s.run_script(&format!("open http://localhost:{port}/own\nwait-load 20\nclick-text read me\nwait 2\n{reading}\nreload\nwait 2\n{reading}")), 0);
         assert_eq!(requests_of(&seen, "/own").len(), 2, "the view is made from the page shown");
+        // A theme change draws the open view again.
+        assert!(s.app.change_setting("theme", "dark"));
+        assert_eq!(s.run_script(&format!("wait 2\n{reading}")), 0);
+        assert_eq!(s.run_script(&format!("open {typed}\nwait-load 20\nwait 1")), 0);
+        assert!(s.app.change_setting("theme", "light"));
+        assert_eq!(s.run_script(&format!("wait 2\n{shown} true")), 0);
         let _ = std::fs::remove_dir_all(&dir);
         s.finish();
     }

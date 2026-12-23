@@ -1849,7 +1849,7 @@ impl App {
         if url.path == "reader" {
             // Shown again: for whoever asked the first time.
             let shown = self.tabs.get(idx).filter(|tab| tab.current_url.as_ref() == Some(url)).map(|tab| tab.source_at(tab.index).client);
-            self.show_reader_view(idx, url, push_history, shown.unwrap_or(Initiator::Browser));
+            self.show_reader_view(idx, url, push_history, shown.unwrap_or_default());
             return;
         }
         if url.path == "text" {
