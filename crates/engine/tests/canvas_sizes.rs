@@ -4,6 +4,10 @@
 use rabbithole_engine::{Engine, Viewport};
 use std::time::{Duration, Instant};
 
+/// The budget these tests run under, so that they do not depend on the
+/// platform's: four 4096 x 4096 bitmaps.
+const BUDGET_BYTES: u64 = 4 * 4096 * 4096 * 4;
+
 const PAGE: &str = r#"<!doctype html><body><script>
 var out = [], done = false;
 const BIG = 100000000;
@@ -51,6 +55,7 @@ main();
 
 /// Runs `page` until it sets `done`, and returns its `out`.
 fn run(source: &str) -> Vec<String> {
+    rabbithole_script::override_canvas_budget(BUDGET_BYTES);
     let mut engine = Engine::new_bundled_fonts_only();
     engine.scripting = true;
     let base = rabbithole_net::Url::parse("https://canvas.test/").unwrap();
@@ -86,24 +91,24 @@ fn page(cases: &str) -> String {
 }
 
 const BUDGET: &str = r#"
-    held: () => { window.held = [0, 1, 2, 3].map(() => { const c = new OffscreenCanvas(8192, 8192); c.getContext('2d').fillRect(0, 0, 1, 1); return c; }); return held.map(c => c.getContext('2d').getImageData(0, 0, 1, 1).data[3]).join('/'); },
+    held: () => { window.held = [0, 1, 2, 3].map(() => { const c = new OffscreenCanvas(4096, 4096); c.getContext('2d').fillRect(0, 0, 1, 1); return c; }); return held.map(c => c.getContext('2d').getImageData(0, 0, 1, 1).data[3]).join('/'); },
     offscreen: () => { window.more = new OffscreenCanvas(10, 10); const x = more.getContext('2d'); x.fillRect(0, 0, 10, 10); return x.getImageData(1, 1, 1, 1).data[3]; },
-    element: () => { const x = canvas(8192, 8192).getContext('2d'); x.fillRect(0, 0, 10, 10); return x.getImageData(1, 1, 1, 1).data[3]; },
+    element: () => { const x = canvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 10, 10); return x.getImageData(1, 1, 1, 1).data[3]; },
     bitmap: () => createImageBitmap(new ImageData(10, 10)),
     pattern: () => canvas(10, 10).getContext('2d').createPattern(new ImageData(10, 10), 'repeat'),
     webgl: () => new OffscreenCanvas(10, 10).getContext('webgl') ? 'context' : 'none',
     webglElement: () => canvas(10, 10).getContext('webgl') ? 'context' : 'none',
     released: () => { held[3].width = 0; const x = new OffscreenCanvas(10, 10).getContext('2d'); x.fillRect(0, 0, 10, 10); return x.getImageData(1, 1, 1, 1).data[3]; },
-    releasedWebgl: async () => { const gl = new OffscreenCanvas(2048, 2048).getContext('webgl'); if (!gl) return 'none'; gl.canvas.width = 0; const b = await createImageBitmap(new ImageData(1, 1), { resizeWidth: 8000, resizeHeight: 8000 }), w = b.width; b.close(); return w; },
-    large: async () => { window.big = await createImageBitmap(new ImageData(1, 1), { resizeWidth: 8000, resizeHeight: 8000 }); return big.width; },
-    second: () => createImageBitmap(new ImageData(1, 1), { resizeWidth: 8000, resizeHeight: 8000 }),
-    closed: async () => { big.close(); return (await createImageBitmap(new ImageData(1, 1), { resizeWidth: 8000, resizeHeight: 8000 })).width; },
+    releasedWebgl: async () => { const gl = new OffscreenCanvas(2048, 2048).getContext('webgl'); if (!gl) return 'none'; gl.canvas.width = 0; const b = await createImageBitmap(new ImageData(1, 1), { resizeWidth: 4000, resizeHeight: 4000 }), w = b.width; b.close(); return w; },
+    large: async () => { window.big = await createImageBitmap(new ImageData(1, 1), { resizeWidth: 4000, resizeHeight: 4000 }); return big.width; },
+    second: () => createImageBitmap(new ImageData(1, 1), { resizeWidth: 4000, resizeHeight: 4000 }),
+    closed: async () => { big.close(); return (await createImageBitmap(new ImageData(1, 1), { resizeWidth: 4000, resizeHeight: 4000 })).width; },
 "#;
 
 #[test]
 fn a_realm_holds_only_so_many_pixels() {
     let want = "held:255/255/255/255 offscreen:0 element:255 bitmap:InvalidStateError pattern:null webgl:none webglElement:context released:255 \
-        releasedWebgl:8000 large:8000 second:InvalidStateError closed:8000";
+        releasedWebgl:4000 large:4000 second:InvalidStateError closed:4000";
     assert_eq!(run(&page(BUDGET)), want.split_whitespace().collect::<Vec<_>>());
 }
 
@@ -116,10 +121,10 @@ fn the_largest_canvas_still_works() {
 // Far more than the budget in all, each dropped before the next; no waiting
 // and no collection asked for from outside.
 const TEMPORARY: &str = r#"
-    offscreen: () => { let read = 0; for (let i = 0; i < 12; i++) { const x = new OffscreenCanvas(8192, 8192).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return read; },
+    offscreen: () => { let read = 0; for (let i = 0; i < 12; i++) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return read; },
     webgl: () => { let made = 0; for (let i = 0; i < 100; i++) { const gl = new OffscreenCanvas(2048, 2048).getContext('webgl'); if (!gl) break; made++; } return made; },
-    bitmaps: async () => { let made = 0; for (let i = 0; i < 12; i++) made += (await createImageBitmap(new ImageData(1, 1), { resizeWidth: 8192, resizeHeight: 8192 })).width === 8192; return made; },
-    patterns: () => { const source = new OffscreenCanvas(8192, 8192); source.getContext('2d'); const x = canvas(10, 10).getContext('2d'); let made = 0; for (let i = 0; i < 12; i++) made += !!x.createPattern(source, 'repeat'); return made; },
+    bitmaps: async () => { let made = 0; for (let i = 0; i < 12; i++) made += (await createImageBitmap(new ImageData(1, 1), { resizeWidth: 4096, resizeHeight: 4096 })).width === 4096; return made; },
+    patterns: () => { const source = new OffscreenCanvas(4096, 4096); source.getContext('2d'); const x = canvas(10, 10).getContext('2d'); let made = 0; for (let i = 0; i < 12; i++) made += !!x.createPattern(source, 'repeat'); return made; },
     elements: () => { let read = 0; for (let i = 0; i < 6; i++) { const x = canvas(8192, 8192).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return read; },
     after: () => { const x = new OffscreenCanvas(10, 10).getContext('2d'); x.fillRect(0, 0, 10, 10); return x.getImageData(1, 1, 1, 1).data[3]; },
 "#;
@@ -150,6 +155,7 @@ fn js_string(text: &str) -> String {
 
 /// `case` run on `setup` with the `nth` pixel allocation failing, then `after`.
 fn with_failed_allocation(nth: u32, setup: &str, case: &str, after: &str) -> String {
+    rabbithole_script::override_canvas_budget(BUDGET_BYTES);
     let mut engine = Engine::new_bundled_fonts_only();
     engine.scripting = true;
     let base = rabbithole_net::Url::parse("https://canvas.test/").unwrap();
@@ -201,12 +207,63 @@ fn a_failed_allocation_leaves_the_page_alive() {
 #[test]
 fn a_resized_canvas_releases_its_pixels_at_once() {
     let cases = r#"
-    held: () => { window.held = [['2d', 0], ['2d', 1], ['webgl', 0], ['webgl', 1]].map(([kind]) => { const c = new OffscreenCanvas(8192, 8192); c.getContext(kind); return c; }); return held.length; },
+    held: () => { window.held = [['2d', 0], ['2d', 1], ['webgl', 0], ['webgl', 1]].map(([kind]) => { const c = new OffscreenCanvas(4096, 4096); c.getContext(kind); return c; }); return held.length; },
     full: () => createImageBitmap(new ImageData(1, 1)),
     zeroed: () => { held[0].width = 0; held[2].height = 0; return room(2); },
     shrunk: () => { held[1].width = 10; held[3].height = 10; return room(2); },
 "#;
-    let room = "function room(n) { const kept = []; for (let i = 0; i < n; i++) { const c = new OffscreenCanvas(8000, 8000); c.getContext('2d'); kept.push(c.getContext('2d').getImageData(0, 0, 1, 1) && (c.getContext('2d').fillRect(0, 0, 1, 1), c)); } const answer = kept.map(c => c.getContext('2d').getImageData(0, 0, 1, 1).data[3]).join('/'); kept.forEach(c => c.width = 0); return answer; }\n";
+    let room = "function room(n) { const kept = []; for (let i = 0; i < n; i++) { const c = new OffscreenCanvas(4000, 4000); c.getContext('2d'); kept.push(c.getContext('2d').getImageData(0, 0, 1, 1) && (c.getContext('2d').fillRect(0, 0, 1, 1), c)); } const answer = kept.map(c => c.getContext('2d').getImageData(0, 0, 1, 1).data[3]).join('/'); kept.forEach(c => c.width = 0); return answer; }\n";
     let source = page(cases).replacen("async function main", &format!("{room}async function main"), 1);
     assert_eq!(run(&source), ["held:4", "full:InvalidStateError", "zeroed:255/255", "shrunk:255/255"]);
+}
+
+/// No collection is possible while a native runs the callback: temporaries
+/// made there must still be had.
+#[test]
+fn temporaries_inside_native_callbacks_are_not_refused() {
+    let cases = r#"
+    map: () => Array.from({ length: 12 }).map(() => { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); return x.getImageData(0, 0, 1, 1).data[3] === 255; }).filter(Boolean).length,
+    forEach: () => { let read = 0; Array.from({ length: 12 }).forEach(() => { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; }); return read; },
+    sort: () => { let read = 0, n = 0; [3, 1, 2, 5, 4, 7, 6, 9, 8].sort((a, b) => { if (n++ < 12) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return a - b; }); return read; },
+    after: () => { let read = 0; for (let i = 0; i < 6; i++) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return read; },
+"#;
+    assert_eq!(run(&page(cases)), ["map:12", "forEach:12", "sort:12", "after:6"]);
+}
+
+/// Several GiB of bitmaps, canvases and patterns, made and dropped one after
+/// another by a page with a large heap: what is held stays far below the budget, so the collections come
+/// well before it, and not at every allocation.
+#[test]
+fn a_page_that_keeps_making_canvases_stays_flat() {
+    const PER_KIND: usize = 100;
+    let cases = r#"
+    loop: async () => {
+      let made = 0;
+      // A large heap, whose own collections are far apart.
+      window.ballast = Array.from({ length: 600000 }, (_, i) => ({ i, name: 'item ' + i, list: [i] }));
+      const source = new OffscreenCanvas(2048, 2048);
+      source.getContext('2d').fillRect(0, 0, 1, 1);
+      const x = canvas(10, 10).getContext('2d');
+      for (let i = 0; i < PER_KIND; i++) {
+        await new Promise(r => setTimeout(r, 0));
+        made += (await createImageBitmap(new ImageData(1, 1), { resizeWidth: 2048, resizeHeight: 2048 })).width === 2048;
+        const c = new OffscreenCanvas(2048, 2048).getContext('2d'); c.fillRect(0, 0, 2048, 2048);
+        made += c.getImageData(0, 0, 1, 1).data[3] === 255;
+        made += !!x.createPattern(source, 'repeat');
+      }
+      return made;
+    },
+"#
+    .replace("PER_KIND", &PER_KIND.to_string());
+    rabbithole_script::take_canvas_peak();
+    let (rss, start) = (resident_mb(), Instant::now());
+    assert_eq!(run(&page(&cases)), [format!("loop:{}", 3 * PER_KIND)]);
+    let peak = rabbithole_script::take_canvas_peak() >> 20;
+    println!("made {} MiB of pixels; peak held {peak} MiB, process +{} MiB, {:.1} ms per turn", 3 * PER_KIND * 16, resident_mb().saturating_sub(rss), start.elapsed().as_secs_f64() * 1000.0 / PER_KIND as f64);
+    assert!(peak <= 224, "{peak} MiB held");
+}
+
+fn resident_mb() -> u64 {
+    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output();
+    out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok()).unwrap_or(0) / 1024
 }

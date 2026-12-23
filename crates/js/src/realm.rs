@@ -1476,9 +1476,19 @@ impl Realm {
         }
     }
 
+    /// A collection is wanted: the next safe points run it in slices.
+    pub fn request_collection(&mut self) {
+        self.gc_external_due = true;
+    }
+
     /// Collect now, from within a native that is not `gc_safe`, to get back
     /// what garbage holds. `held` are the heap values its Rust frames still
     /// use. Nothing is done (false) while another native forbids it.
+    ///
+    /// The callers' values are roots already: [`Realm::gc_roots`] walks every
+    /// frame and the whole value stack, a call from script leaves `this` and
+    /// the arguments on that stack while the native runs, and compiled code
+    /// keeps its registers in the same slots.
     pub fn collect_in_native(&mut self, held: &[Value]) -> bool {
         if !self.gc_enabled || self.gc_block != 1 {
             return false;

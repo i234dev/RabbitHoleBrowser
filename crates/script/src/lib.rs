@@ -8,7 +8,7 @@ mod agent;
 pub use node::{is_js_mime, script_block_type, script_reference, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
-pub use canvas2d::fail_canvas_allocation;
+pub use canvas2d::{fail_canvas_allocation, override_canvas_budget, take_canvas_peak};
 mod aria;
 mod compression;
 mod cssom;

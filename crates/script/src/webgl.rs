@@ -137,7 +137,7 @@ fn byte_source(realm: &mut Realm, value: &Value) -> JsResult<Vec<u8>> {
     if length > MAX_UPLOAD_BYTES {
         return Err(realm.throw_range_error("WebGL upload exceeds the renderer's memory limit"));
     }
-    Ok(crate::fetch::body_bytes_from_value(realm, value)?.0)
+    canvas2d::pixel_bytes(realm, value)
 }
 
 fn limits(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {

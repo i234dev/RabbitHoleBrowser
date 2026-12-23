@@ -9,7 +9,7 @@
 //! conversion of its arguments, so no page code runs in between. Pixels
 //! that are not origin-clean never become script values.
 
-use super::{arg_str, bytes, copied, dict_value, floats, num, read_matrix, read_params, store, with_surface, Charge, Op, Releases, Surface};
+use super::{arg_str, copied, pixel_bytes, dict_value, floats, num, read_matrix, read_params, store, with_surface, Charge, Op, Releases, Surface};
 use crate::env::with_env;
 use crate::host::*;
 use rabbithole_dom::{Namespace, NodeId};
@@ -171,11 +171,41 @@ fn attribute_size(n: NodeRef) -> (u32, u32) {
 /// Before `bytes` are refused for want of budget (`except` being the surface
 /// they replace), collect what garbage holds. `held` are the values still in
 /// use.
+/// Where no collection is possible (a native such as `Array.prototype.map`
+/// is running the caller) the budget gives way until the operation is
+/// accounted for: a later safe point collects, and allocation stays fallible.
 pub(crate) fn make_room(realm: &mut Realm, bytes: u64, except: Option<u32>, held: &[Value]) {
     let owner = serial();
-    if store(|st| bytes > st.room(owner, except)) {
-        realm.collect_in_native(held);
+    // (What a `<canvas>` holds is not freed by collecting.)
+    if except.is_some_and(|id| !store(|st| st.is_budgeted(id))) {
+        return;
     }
+    let collections = realm.gc_pacing_report()[3];
+    let (short, pressure) = store(|st| {
+        st.set_lenient(false);
+        (bytes > st.room(owner, except), st.pressure(owner, bytes, collections))
+    });
+    if short || pressure > 1 || collect_always() {
+        let collected = realm.collect_in_native(held);
+        store(|st| st.set_lenient(short && !collected));
+    } else if pressure > 0 {
+        // (Done in slices at the script's next safe points.)
+        realm.request_collection();
+    }
+}
+
+/// Test switch (`RH_CANVAS_COLLECT=1`): collect at every [`make_room`], to
+/// find values it is not told about. Only built with the feature
+/// `canvas-collect-switch`, which no release enables.
+#[cfg(not(feature = "canvas-collect-switch"))]
+fn collect_always() -> bool {
+    false
+}
+
+#[cfg(feature = "canvas-collect-switch")]
+fn collect_always() -> bool {
+    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALWAYS.get_or_init(|| std::env::var_os("RH_CANVAS_COLLECT").is_some_and(|v| v == "1"))
 }
 
 /// The budgeted bytes of the realm, for [`account`].
@@ -188,6 +218,10 @@ pub(crate) fn charged() -> u64 {
 /// freed by collecting.
 pub(crate) fn account(realm: &mut Realm, before: u64) {
     let now = charged();
+    store(|st| {
+        st.set_lenient(false);
+        st.grew(before, now);
+    });
     if now > before {
         realm.note_external_bytes((now - before) as isize);
     } else {
@@ -198,7 +232,7 @@ pub(crate) fn account(realm: &mut Realm, before: u64) {
 fn new_canvas(realm: &mut Realm, obj: ObjectId, w: u32, h: u32) -> u32 {
     let owner = serial();
     let budgeted = canvas_element(realm, &Value::Object(obj)).is_none();
-    if budgeted {
+    if budgeted || collect_always() {
         make_room(realm, super::byte_len(w, h), None, &[Value::Object(obj)]);
     }
     let before = charged();
@@ -339,7 +373,7 @@ fn resolve(realm: &mut Realm, v: &Value, drawing: bool, pixels: bool) -> JsResul
     let height = realm.to_number(height)? as u32;
     let space = dict_value(realm, v, "colorSpace")?;
     let space = if space.is_nullish() { Space::default() } else { Space::parse(&realm.to_string(space)?.to_rust_string()) };
-    let rgba = bytes(realm, &data)?;
+    let rgba = pixel_bytes(realm, &data)?;
     if width == 0 || height == 0 || Some(rgba.len()) != (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)) {
         return Ok(Source::Unavailable);
     }
