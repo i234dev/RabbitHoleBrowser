@@ -135,7 +135,7 @@ mod tests_webgl_facing;
 #[cfg(test)]
 mod tests_webgl_color_types;
 
-pub use env::{AuxWindowOpen, ScrollBehavior, FormSubmissionValue, HostEnv, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
+pub use env::{LinkedSheet, AuxWindowOpen, ScrollBehavior, FormSubmissionValue, HostEnv, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
 pub use windows::PopupGeometry;
 pub use host::{NodeRef, SessionChange, TargetKey};
 pub use rabbithole_js::exclude_from_watchdog;

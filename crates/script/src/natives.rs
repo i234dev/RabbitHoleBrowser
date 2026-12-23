@@ -244,15 +244,27 @@ fn set_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     Ok(Value::Undefined)
 }
 
-/// `fetchText(url)`: synchronous GET through the page's fetcher (cached
-/// stylesheets). Returns the body text or null.
-fn fetch_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let url = arg_str(realm, args, 0)?;
-    let Some(u) = resolve_url(&url) else { return Ok(Value::Null) };
-    let r = with_env(|env| env.fetch(rabbithole_net::Request::get(u)));
-    match r {
-        Ok(resp) if resp.status < 400 => Ok(Value::str(&rabbithole_net::decode_text(&resp.body, resp.charset.as_deref()))),
-        _ => Ok(Value::Null),
+/// The sheet of the `<link>` element `v`, as its document may see it.
+fn linked_sheet(realm: &mut Realm, v: &Value) -> JsResult<crate::env::LinkedSheet> {
+    let n = target_node(realm, v)?;
+    let frame = frame_id_of(n.doc);
+    Ok(if n.doc == 0 || frame.is_some() { with_env(|env| env.linked_sheet(frame, n.node)) } else { crate::env::LinkedSheet::NotLoaded })
+}
+
+/// `linkedSheetLoaded(linkElement)`: whether the element has a sheet.
+fn linked_sheet_loaded(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(!matches!(linked_sheet(realm, &arg(args, 0))?, crate::env::LinkedSheet::NotLoaded)))
+}
+
+/// `linkedSheetText(linkElement, wantText)`: throws a SecurityError unless
+/// the element's document may read the sheet's rules; else its text if
+/// `wantText`, and `true` if not. Null while there is no sheet.
+fn linked_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    use crate::env::LinkedSheet;
+    match linked_sheet(realm, &arg(args, 0))? {
+        LinkedSheet::Text(text) => Ok(if realm.to_boolean(&arg(args, 1)) { Value::str(&text) } else { Value::Bool(true) }),
+        LinkedSheet::NotReadable => Err(crate::misc::dom_exception(realm, "SecurityError", "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules")),
+        LinkedSheet::NotLoaded => Ok(Value::Null),
     }
 }
 
@@ -1168,7 +1180,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomCount", 1, cssom_count);
     realm.define_method(o, "setSheetText", 2, set_sheet_text);
     realm.define_method(o, "sheetRefused", 1, sheet_refused);
-    realm.define_method(o, "fetchText", 1, fetch_text);
+    realm.define_method(o, "linkedSheetLoaded", 1, linked_sheet_loaded);
+    realm.define_method(o, "linkedSheetText", 2, linked_sheet_text);
     realm.define_method(o, "isShadowRoot", 1, is_shadow_root);
     realm.define_method(o, "internalsShadowRoot", 1, crate::shadow::internals_shadow_root);
     realm.define_method(o, "nodeKey", 1, node_key);

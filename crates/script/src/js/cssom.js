@@ -1706,15 +1706,15 @@
       return self;
     }
     get ownerRule() { return null; }
-    get cssRules() { originClean(this); ensureLoaded(this); return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].rules)); }
+    get cssRules() { ensureLoaded(this); return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].rules)); }
     get rules() { return this.cssRules; }
     insertRule(text, index = 0) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
-      originClean(this); ensureLoaded(this); return insertInto(this, this[S].rules, text, index);
+      ensureLoaded(this); return insertInto(this, this[S].rules, text, index);
     }
     deleteRule(index) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
-      originClean(this); ensureLoaded(this); deleteFrom(this, this[S].rules, index);
+      ensureLoaded(this); deleteFrom(this, this[S].rules, index);
     }
     addRule(selector = 'undefined', style = '', index) {
       ensureLoaded(this);
@@ -1764,28 +1764,22 @@
     } finally { rawText = outer; }
   };
 
-  // A linked sheet from another origin (loaded without CORS) hides its
-  // rules from script.
-  function originClean(sheet) {
-    const st = sheet[S];
-    const owner = st.owner;
-    if (st.constructed || !owner || owner.localName !== 'link' || !st.href || owner.hasAttribute('crossorigin')) return;
-    let cross = false;
-    try {
-      const u = new g.URL(st.href, g.document.baseURI);
-      cross = u.protocol !== 'data:' && u.protocol !== 'blob:' && u.origin !== g.location.origin;
-    } catch (e) { return; }
-    if (cross) throw domError("Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules", 'SecurityError');
-  }
+  // The `<link>` element of each linked sheet, out of the page's reach.
+  const linkOwners = new WeakMap();
+  const linkOwner = Function.call.bind(WeakMap.prototype.get);
+  const setLinkOwner = Function.call.bind(WeakMap.prototype.set);
 
+  // Parses a sheet's rules on first use. A linked sheet's rules exist here
+  // only if the host, asked on every access, says its document may read
+  // them; it throws the SecurityError otherwise.
   function ensureLoaded(sheet) {
     const st = sheet[S];
+    const link = linkOwner(linkOwners, sheet);
+    let text = link === undefined ? null : N.linkedSheetText(link, !st.loaded);
     if (st.loaded) return;
+    if (link === undefined) text = st.source || '';
+    else if (text === null) return; // No sheet now: nothing to read yet.
     st.loaded = true;
-    let text = st.source || '';
-    if (st.owner && st.owner.localName === 'link') {
-      text = st.href ? (N.fetchText(st.href) || '') : '';
-    }
     st.rules = parseList(text, sheet, null);
     if (st.constructed) st.rules = st.rules.filter((r) => !(r instanceof CSSImportRule));
     st.source = null;
@@ -1872,26 +1866,31 @@
       const t = el.getAttribute('type');
       if (t !== '' && t.toLowerCase() !== 'text/css') return null;
     }
-    const source = isLink ? el.href : el.textContent;
+    // A link's sheet is another one when what it requests changes.
+    const source = isLink ? `${el.href} ${el.getAttribute('crossorigin')}` : el.textContent;
     const children = isLink ? null : el.childNodes;
     let rec = ownerSheets.get(el);
     if (rec && rec.source === source && (isLink ||
         (rec.children.length === children.length && rec.children.every((node, i) => node === children[i])))) {
       return rec.sheet;
     }
-    const sheet = Object.create(CSSStyleSheet.prototype);
-    hidden(sheet, S, {
-      rules: [], owner: el, href: isLink ? el.href : null, constructed: false, disabled: false,
-      media: el.getAttribute('media') || '', adopters: new Set(), loaded: false,
-    });
-    if (!isLink) sheet[S].source = source;
     if (rec) {
       // Replacing a style's text nodes creates a new sheet even when the
       // text is identical. Pending CSSOM edits still belong to the old one.
       pendingSheets.delete(rec.sheet);
       if (rec.sheet[S].dirty) N.setSheetText(el, null);
       rec.sheet[S].owner = null;
+      ownerSheets.delete(el);
     }
+    // A link has no sheet before it has loaded (HTML, "link type stylesheet").
+    if (isLink && !N.linkedSheetLoaded(el)) return null;
+    const sheet = Object.create(CSSStyleSheet.prototype);
+    hidden(sheet, S, {
+      rules: [], owner: el, href: isLink ? el.href : null, constructed: false, disabled: false,
+      media: el.getAttribute('media') || '', adopters: new Set(), loaded: false,
+    });
+    if (isLink) setLinkOwner(linkOwners, sheet, el);
+    else sheet[S].source = source;
     ownerSheets.set(el, { source, sheet, children: children && Array.from(children) });
     return sheet;
   }

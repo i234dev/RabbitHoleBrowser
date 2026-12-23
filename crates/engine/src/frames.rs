@@ -1704,6 +1704,7 @@ impl Engine {
                 }
                 let vp = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
                 let mut loader = base_loader.clone();
+                loader.opaque_document = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
                 // A sandboxed iframe without allow-scripts runs no scripts.
                 if frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node) {
                     loader.load_scripts = false;
@@ -2633,6 +2634,7 @@ impl Engine {
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let sandbox = self.frame_sandbox(page, node);
         let mut loader = self.loader.for_files_of(page);
+        loader.opaque_document = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
         let Some(frame) = page.frame_mut(node) else { return };
         let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
         frame.sandbox = sandbox;
@@ -2938,6 +2940,7 @@ impl Engine {
             return;
         }
         let mut loader = self.loader.for_files_of(page);
+        loader.opaque_document = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
         let Some(frame) = page.frame_mut(node) else { return };
         if !allowed || sandbox.forms_disabled && req.method != "GET"
             || self.requires_remote_frame(&req.url) && !remote::allowed_remote_payload(&req) {

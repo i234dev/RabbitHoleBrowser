@@ -89,6 +89,9 @@ pub struct ScriptState {
     /// `<link>` elements whose `load`/`error` event was queued, with the
     /// resource URL it was for (a new `href` fires again).
     pub link_loads: HashMap<NodeId, String>,
+    /// The fetched sheet of each loaded stylesheet link, by cache key: held
+    /// for CSSOM while the shared cache is trimmed.
+    linked_sheets: HashMap<NodeId, (String, std::sync::Arc<crate::CssSheet>)>,
     /// `load`/`error` events for `<link>` elements, fired on the next tick.
     pub link_events: Vec<(NodeId, &'static str)>,
     /// A script-created parser of this (frame) document finished and its
@@ -769,6 +772,50 @@ impl HostEnv for EngineEnv<'_> {
     fn document_is_complete(&self) -> bool { self.page.script.load_complete }
     fn document_is_interactive(&self) -> bool { self.page.script.waiting_for_load }
     fn security_origin(&self) -> String { crate::frames::serialize_origin(&crate::frames::page_origin(self.page)) }
+    fn linked_sheet(&mut self, frame: Option<u64>, node: NodeId) -> rabbithole_script::LinkedSheet {
+        use rabbithole_script::LinkedSheet;
+        let loader = &self.engine.loader;
+        let (load_stylesheets, caches) = (loader.load_stylesheets, loader.caches.clone());
+        let page = match frame {
+            None => &*self.page,
+            Some(id) => match self.scriptable_frame_page(id) {
+                Some(page) => &*page,
+                None => return LinkedSheet::NotLoaded,
+            },
+        };
+        let doc = &page.doc;
+        if !doc.is_element(node, "link") || doc.blocked_sheets.contains(&node) || !doc.attr(node, "rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet"))) {
+            return LinkedSheet::NotLoaded;
+        }
+        let Some(url) = doc.attr(node, "href").and_then(|href| page.base_url.join(href)) else { return LinkedSheet::NotLoaded };
+        if !load_stylesheets {
+            return LinkedSheet::Text("".into());
+        }
+        if url.scheme == "file" && !page.local_files {
+            return LinkedSheet::NotLoaded;
+        }
+        let origin = crate::frames::serialize_origin(&crate::frames::page_origin(page));
+        let cors = crate::link_cors(&url, doc.attr(node, "crossorigin"));
+        let key = crate::css_key(&url, cors, &origin);
+        let held = || page.script.linked_sheets.get(&node).filter(|(k, _)| *k == key).map(|(_, sheet)| sheet.clone());
+        let Some(sheet) = caches.lock().unwrap().css.get(&key).cloned().or_else(held) else { return LinkedSheet::NotLoaded };
+        // A failed load leaves a sheet without rules, opaque unless the link
+        // names the document's own origin.
+        if sheet.failed {
+            return if url.scheme == "data" || url.origin() == origin { LinkedSheet::Text("".into()) } else { LinkedSheet::NotReadable };
+        }
+        let readable = sheet.readable_by(&url, cors, &origin, page.local_files);
+        // A sheet refused by its integrity metadata is not used at all.
+        if let Some(meta) = doc.attr(node, "integrity").filter(|m| !m.trim().is_empty()) {
+            if sheet.integrity(meta, readable) != Some(true) {
+                return LinkedSheet::NotLoaded;
+            }
+        }
+        if !readable {
+            return LinkedSheet::NotReadable;
+        }
+        LinkedSheet::Text(sheet.applicable(doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks, &origin).unwrap_or_else(|| "".into()))
+    }
     fn opaque_origin(&self) -> bool { self.page.frame_origin_sandboxed }
     fn sandbox_flags(&self) -> u32 { self.page.frame_sandbox_flags }
     fn frame_cross_origin(&mut self, id: u64) -> bool {
@@ -3007,7 +3054,8 @@ impl Engine {
                 }
                 let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
                 let Some(url) = page.base_url.join(href) else { continue };
-                let key = url.without_fragment().to_string();
+                let cors = sheet.then(|| crate::link_cors(&url, el.attr("crossorigin"))).flatten();
+                let key = crate::css_key(&url, cors, &crate::frames::serialize_origin(&crate::frames::page_origin(page)));
                 if page.script.link_loads.get(&n) == Some(&key) {
                     continue;
                 }
@@ -3038,13 +3086,15 @@ impl Engine {
                 } else if !page.local_files && key.starts_with("file:") {
                     // Never fetched: see `Loader::may_use`.
                     "error"
-                } else if !caches.css.contains_key(&key) {
+                } else if let Some(entry) = caches.css.get(&key) {
+                    page.script.linked_sheets.insert(n, (key.clone(), entry.clone()));
+                    // The element has its sheet (or none) from now on:
+                    // forget what `link.sheet` answered before.
+                    page.doc.bump_sheet_gen();
+                    if entry.failed { "error" } else { "load" }
+                } else {
                     // Not fetched (yet): the next flush that collects it fires.
                     continue;
-                } else if caches.css_failed.contains(&key) {
-                    "error"
-                } else {
-                    "load"
                 }
             } else {
                 "load"
