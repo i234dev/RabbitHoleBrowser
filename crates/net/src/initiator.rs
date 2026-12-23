@@ -42,7 +42,9 @@ impl Initiator {
     /// user's: `rabbithole:` and `about:`, except the blank and srcdoc
     /// documents that web pages create.
     pub fn is_browser_page(url: &Url) -> bool {
-        url.scheme == "rabbithole" || (url.scheme == "about" && !matches!(url.path.as_str(), "blank" | "srcdoc"))
+        url.scheme == "rabbithole"
+            || (url.scheme == "about"
+                && matches!(url.path.as_str(), "home" | "newtab" | "about" | "version" | "history" | "bookmarks" | "downloads" | "settings" | "preferences" | "autocookies" | "crashes" | "media" | "text"))
     }
 
     /// A document whose serialized origin is `origin` (`null`: opaque).
@@ -99,6 +101,22 @@ mod tests {
 
     fn url(value: &str) -> Url {
         Url::parse_absolute(value).unwrap()
+    }
+
+    /// What script host requests rely on: one that names nobody is an opaque
+    /// document's, never the browser's or the user's.
+    #[test]
+    fn a_request_without_a_client_is_an_opaque_documents() {
+        let target = url("https://target.test/");
+        let request = Request::get(target.clone());
+        for client in [request.client(), &Initiator::default()] {
+            assert_eq!(*client, Initiator::Opaque(None));
+            assert_ne!(*client, Initiator::Browser);
+            assert_eq!(client.origin().as_deref(), Some("null"));
+            assert_eq!(crate::fetch::fetch_site(client, &target), "cross-site");
+            assert!(!client.is_secure() && !crate::may_load_file(client));
+        }
+        assert_eq!(crate::fetch::fetch_site(&Initiator::Browser, &target), "none");
     }
 
     #[test]

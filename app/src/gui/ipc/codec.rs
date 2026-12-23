@@ -434,6 +434,7 @@ impl Encode for WindowInfo {
         self.base_url.encode(w);
         self.origin.encode(w);
         self.origin_key.encode(w);
+        self.file_origin.encode(w);
         self.opener.encode(w);
         self.closed.encode(w);
         self.name.encode(w);
@@ -446,6 +447,7 @@ impl Decode for WindowInfo {
             base_url: Url::decode(r)?,
             origin: String::decode(r)?,
             origin_key: String::decode(r)?,
+            file_origin: bool::decode(r)?,
             opener: Option::<u64>::decode(r)?,
             closed: bool::decode(r)?,
             name: String::decode(r)?,
@@ -473,11 +475,11 @@ impl Decode for CookieContext {
 }
 
 impl Encode for BlankOrigin {
-    fn encode(&self, w: &mut Writer) { self.origin.encode(w); self.key.encode(w); self.base_url.encode(w); }
+    fn encode(&self, w: &mut Writer) { self.origin.encode(w); self.key.encode(w); self.file_origin.encode(w); self.base_url.encode(w); }
 }
 impl Decode for BlankOrigin {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        Ok(BlankOrigin { origin: String::decode(r)?, key: String::decode(r)?, base_url: Url::decode(r)? })
+        Ok(BlankOrigin { origin: String::decode(r)?, key: String::decode(r)?, file_origin: bool::decode(r)?, base_url: Url::decode(r)? })
     }
 }
 
@@ -1464,7 +1466,7 @@ impl Encode for ToContent {
             ToContent::JavascriptUrl(url) => { w.tag(26); url.encode(w); }
             ToContent::ShowText => w.tag(27),
             ToContent::ShortcutLinks => w.tag(28),
-            ToContent::ShowReader { source, push_history } => { w.tag(29); source.encode(w); push_history.encode(w); }
+            ToContent::ShowReader { source, push_history, client } => { w.tag(29); source.encode(w); push_history.encode(w); client.encode(w); }
             ToContent::Settings(settings) => { w.tag(30); settings.encode(w); }
             ToContent::PrintPdf(path) => { w.tag(31); path.encode(w); }
             ToContent::InspectTree => w.tag(32),
@@ -1512,6 +1514,8 @@ impl Encode for ToContent {
             ToContent::TestTouchCompat => w.tag(253),
             #[cfg(test)]
             ToContent::TestVideoFrame { .. } => w.tag(254),
+            #[cfg(test)]
+            ToContent::TestIdle { .. } => w.tag(252),
         }
     }
 }
@@ -1575,7 +1579,7 @@ impl Decode for ToContent {
             26 => ToContent::JavascriptUrl(Url::decode(r)?),
             27 => ToContent::ShowText,
             28 => ToContent::ShortcutLinks,
-            29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)? },
+            29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)?, client: Decode::decode(r)? },
             30 => ToContent::Settings(ContentSettings::decode(r)?),
             31 => ToContent::PrintPdf(std::path::PathBuf::decode(r)?),
             32 => ToContent::InspectTree,
@@ -1638,7 +1642,7 @@ impl Encode for FromContent {
         match self {
             FromContent::Frame(frame) => { w.tag(0); encode_frame(frame, w, true); }
             FromContent::VideoReady => w.tag(1),
-            FromContent::Committed { url, title, push_history } => { w.tag(2); url.encode(w); title.encode(w); push_history.encode(w); }
+            FromContent::Committed { url, title, push_history, source } => { w.tag(2); url.encode(w); title.encode(w); push_history.encode(w); source.client.encode(w); source.referrer.encode(w); }
             FromContent::Loading(phase) => { w.tag(3); phase.map(str::to_string).encode(w); }
             FromContent::Title(title) => { w.tag(4); title.encode(w); }
             FromContent::UrlChanged { url, push_history } => { w.tag(5); url.encode(w); push_history.encode(w); }
@@ -1651,7 +1655,7 @@ impl Encode for FromContent {
             FromContent::EvalResult(text) => { w.tag(12); text.encode(w); }
             FromContent::Navigate { request, push_history } => { w.tag(13); request.encode(w); push_history.encode(w); }
             FromContent::ContextHandoff { .. } => unreachable!("browser-only context handoff"),
-            FromContent::OpenTab(url) => { w.tag(14); url.encode(w); }
+            FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
             FromContent::OpenContext(id) => { w.tag(15); id.encode(w); }
             FromContent::FocusContext(id) => { w.tag(16); id.encode(w); }
             FromContent::CloseContext(id) => { w.tag(17); id.encode(w); }
@@ -1684,6 +1688,7 @@ impl Encode for FromContent {
                 }
             }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
+            FromContent::ReloadEntry(url) => { w.tag(40); url.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1705,7 +1710,7 @@ impl FromContent {
             0 if !allow_inline_frame => return Err(WireError::Invalid("frame requires an image credit")),
             0 => FromContent::Frame(decode_frame(r, None)?),
             1 => FromContent::VideoReady,
-            2 => FromContent::Committed { url: Url::decode(r)?, title: String::decode(r)?, push_history: bool::decode(r)? },
+            2 => FromContent::Committed { url: Url::decode(r)?, title: String::decode(r)?, push_history: bool::decode(r)?, source: crate::profile::EntrySource { client: Initiator::decode(r)?, referrer: Option::<Url>::decode(r)? } },
             3 => FromContent::Loading(Option::<String>::decode(r)?.map(|s| known(&PHASES, &s))),
             4 => FromContent::Title(String::decode(r)?),
             5 => FromContent::UrlChanged { url: Url::decode(r)?, push_history: bool::decode(r)? },
@@ -1717,7 +1722,7 @@ impl FromContent {
             11 => FromContent::Console(Vec::decode(r)?),
             12 => FromContent::EvalResult(String::decode(r)?),
             13 => FromContent::Navigate { request: Request::decode(r)?, push_history: bool::decode(r)? },
-            14 => FromContent::OpenTab(Url::decode(r)?),
+            14 => FromContent::OpenTab(Request::decode(r)?),
             15 => FromContent::OpenContext(u64::decode(r)?),
             16 => FromContent::FocusContext(u64::decode(r)?),
             17 => FromContent::CloseContext(u64::decode(r)?),
@@ -1755,6 +1760,7 @@ impl FromContent {
                 FromContent::LayerProps { seq, props }
             }
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
+            40 => FromContent::ReloadEntry(Url::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1826,6 +1832,7 @@ mod tests {
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestTouchCompat => 253,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
+            #[cfg(test)] T::TestIdle { .. } => 252,
         }
     }
     const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 49 } else { 43 };
@@ -1842,7 +1849,7 @@ mod tests {
             F::ContextMenu { .. } => 22, F::SelectDropdown { .. } => 23, F::Clipboard(_) => 24, F::Status(_) => 25,
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
-            F::ShortcutLinks(_) => 34,
+            F::ShortcutLinks(_) => 34, F::ReloadEntry(_) => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
@@ -1850,7 +1857,7 @@ mod tests {
             F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 40 } else { 38 };
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 41 } else { 39 };
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
@@ -1863,7 +1870,7 @@ mod tests {
             T::Navigate { request: request(), push_history: true },
             T::ContextNavigate {
                 id: 7, ticket: 9, request: request(), replace: true,
-                blank: Some(BlankOrigin { origin: "https://example.test".into(), key: "k".into(), base_url: url("https://example.test/base") }),
+                blank: Some(BlankOrigin { origin: "https://example.test".into(), key: "k".into(), file_origin: false, base_url: url("https://example.test/base") }),
                 javascript_origin: Some("https://example.test".into()),
             },
             T::ContextMessage { id: 1, ticket: 2, message: WindowMessage { source: 3, data: "{\"a\":1}".into(), origin: "https://example.test".into(), target_origin_key: Some("key".into()) } },
@@ -1890,7 +1897,7 @@ mod tests {
             T::Eval("1+1".into()),
             T::JavascriptUrl(url("javascript:void(0)")),
             T::ShowText, T::ShortcutLinks,
-            T::ShowReader { source: url("https://example.test/article"), push_history: true },
+            T::ShowReader { source: url("https://example.test/article"), push_history: true, client: rabbithole_engine::net::Initiator::Browser },
             T::Settings(settings()),
             T::PrintPdf("/tmp/out.pdf".into()),
             T::InspectTree, T::CopyElements,
@@ -1984,7 +1991,7 @@ mod tests {
         vec![
             F::Frame(frame()),
             F::VideoReady,
-            F::Committed { url: url("https://example.test/"), title: "T".into(), push_history: true },
+            F::Committed { url: url("https://example.test/"), title: "T".into(), push_history: true, source: Default::default() },
             F::Loading(Some("Loading images")),
             F::Title("título".into()),
             F::UrlChanged { url: url("https://example.test/#a"), push_history: false },
@@ -2003,7 +2010,7 @@ mod tests {
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
             F::Navigate { request: request(), push_history: true },
-            F::OpenTab(url("https://example.test/new")),
+            F::OpenTab(Request::get(url("https://example.test/new")).from_client(Default::default())),
             F::OpenContext(4), F::FocusContext(5), F::CloseContext(6),
             F::Dialog("alert".into()),
             F::ScrollTo { x: 1.0, y: 2.0 },
@@ -2038,6 +2045,7 @@ mod tests {
             F::PressRejected,
             F::TouchAck { seq: 7, prevented: true, touch_action: 5 },
             F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
+            F::ReloadEntry(url("https://a.test/entry")),
         ]
     }
 
@@ -2220,6 +2228,8 @@ mod tests {
         for value in [Initiator::Browser, origin, Initiator::default(), Initiator::Opaque(Some(url("file:///a.html")))] {
             assert_eq!(from_bytes::<Initiator>(&to_bytes(&value)).unwrap(), value);
         }
+        let unset = Request::get(url("https://a.test/"));
+        assert_eq!(from_bytes::<Request>(&to_bytes(&unset)).unwrap().client(), unset.client());
         assert_eq!(from_bytes::<Initiator>(&[3]).unwrap_err(), WireError::Invalid("initiator tag"));
         assert_eq!(from_bytes::<Initiator>(&to_bytes(&Initiator::Page(url("data:text/html,x")))).unwrap_err(), WireError::Invalid("initiator origin"));
     }

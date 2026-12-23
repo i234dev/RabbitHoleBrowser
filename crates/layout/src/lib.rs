@@ -10,6 +10,10 @@ pub mod tree;
 pub mod selection;
 
 mod anchor;
+
+/// What precedes the URL in the key of a CSS mask image in the map of CSS
+/// images: it is asked for with CORS, unlike a background of the same URL.
+pub const MASK_IMAGE_KEY_PREFIX: &str = " ";
 mod background;
 mod border_image;
 mod block;

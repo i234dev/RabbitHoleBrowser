@@ -433,7 +433,7 @@ impl HostEnv for DetachedEnv<'_> {
     fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         self.outer.random_bytes(buf)
     }
-    fn open_window(&mut self, _url: Url) {}
+    fn open_window(&mut self, _url: Url, _: bool) {}
     fn focus_node(&mut self, _node: Option<NodeId>) {}
     fn submit_form(&mut self, _form: NodeId, _submitter: Option<NodeId>) {}
 }

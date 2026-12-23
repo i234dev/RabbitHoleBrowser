@@ -135,6 +135,50 @@ fn is_frame(m: &FromContent) -> bool {
     matches!(m, FromContent::Frame(_))
 }
 
+/// How long a test waits for a content thread to become idle.
+const IDLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// The frames `tab` sends until its content thread is idle: everything sent to
+/// it before has been handled, no paint is pending and no tiles are left to
+/// raster or to send (see `ToContent::TestIdle`). A page whose timers or
+/// animations never end is never idle: pass `timers` false to wait for the
+/// rest only, between two of their steps.
+fn frames_until(h: &ContentHandle, rx: &Received, tab: u64, timers: bool) -> Vec<Frame> {
+    let (reply, idle) = std::sync::mpsc::channel();
+    h.send(ToContent::TestIdle { reply, timers });
+    let deadline = Instant::now() + IDLE_LIMIT;
+    let mut left = "no answer yet";
+    let mut frames = Vec::new();
+    loop {
+        let done = match idle.recv_timeout(Duration::from_millis(10)) {
+            Ok(Ok(())) => true,
+            Ok(Err(what)) => {
+                left = what;
+                false
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => panic!("tab {tab}: the content thread ended while a test waited for it ({left})"),
+        };
+        // (A frame is sent before the answer that follows it.)
+        while let Ok((_, id, msg)) = rx.try_recv() {
+            if let FromContent::Frame(f) = msg {
+                if id == tab {
+                    frames.push(f);
+                }
+            }
+        }
+        if done {
+            return frames;
+        }
+        assert!(Instant::now() < deadline, "tab {tab}: not idle after {IDLE_LIMIT:?}, still waiting for {left}");
+    }
+}
+
+/// The last frame `tab` sends until it is idle, if it sends any (see [`frames_until`]).
+fn settle(h: &ContentHandle, rx: &Received, tab: u64) -> Option<Frame> {
+    frames_until(h, rx, tab, true).pop()
+}
+
 const TALL: &str = "<html><body style='margin:0'><div style='height:5000px;background:linear-gradient(red,blue)'>tall</div></body></html>";
 
 /// A Rust panic on a content thread is reported as `Crashed` (instead of
@@ -181,7 +225,7 @@ fn first_frame_and_commit_for_html() {
     load(&h, "<html><head><title>Hi</title></head><body><p>hello</p></body></html>");
     let (_, c) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { .. })).expect("commit");
     match c {
-        FromContent::Committed { url, title, push_history } => {
+        FromContent::Committed { url, title, push_history, .. } => {
             assert_eq!(url.host, "example.test");
             assert_eq!(title, "Hi");
             assert!(push_history);

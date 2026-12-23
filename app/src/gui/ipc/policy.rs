@@ -289,7 +289,7 @@ mod tests {
 
     fn req(url: &str, dest: Destination, initiator: Option<&str>) -> Request {
         let mut r = Request::get(u(url)).with_dest(dest);
-        r.set_client(initiator.map_or_else(Default::default, |i| net::Initiator::of(&u(i))));
+        if let Some(initiator) = initiator { r.set_client(net::Initiator::of(&u(initiator))); }
         r
     }
 
@@ -363,15 +363,6 @@ mod tests {
         assert_eq!(plan.request.client().creator().unwrap().host, "a.test");
         // Subresources of that page still need an own initiator.
         assert!(!plan_net(req("https://b.test/x.css", Destination::Style, Some("https://a.test/")), &s).unwrap().credentials);
-    }
-
-    #[test]
-    #[ignore = "needs the browser to replace a renderer's navigation with the one it issued"]
-    fn a_renderer_cannot_claim_a_navigation_is_the_browsers() {
-        let s = scope(&["https://b.test"]);
-        let mut r = req("https://b.test/p", Destination::Document, None);
-        r.set_client(net::Initiator::Browser);
-        assert_ne!(*plan_net(r, &s).unwrap().request.client(), net::Initiator::Browser);
     }
 
     #[test]

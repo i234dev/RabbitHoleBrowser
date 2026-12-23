@@ -1044,6 +1044,7 @@ impl Engine {
         let id = page.frames.children.get(i)?.id;
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
         child.pointer.touch_compat = page.pointer.touch_compat;
+        child.pointer.automatic = page.pointer.automatic;
         let r = {
             let _g = AncestorGuard::push(page);
             let _detached = DetachedFrameGuard::push(&mut child);
@@ -1757,6 +1758,7 @@ impl Engine {
                     && (self.frame_isolation.is_none() || loader.load_scripts);
                 match c.source.clone() {
                     FrameSource::Blank => {
+                        refuse_files_if_opaque(&mut loader);
                         let url = Url::parse("about:blank").expect("about:blank");
                         let fallback_base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
                         c.start_load(self, move |_| {
@@ -1765,6 +1767,7 @@ impl Engine {
                         });
                     }
                     FrameSource::Srcdoc(html) => {
+                        refuse_files_if_opaque(&mut loader);
                         let url = Url::parse("about:srcdoc").unwrap_or_else(|| page.url.clone());
                         let base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
                         c.start_load(self, move |_| {
@@ -1797,7 +1800,7 @@ impl Engine {
                     }
                     FrameSource::Url(url) => {
                         let policy = c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy);
-                        let req = loader.claim(Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy).with_user_activation(activation));
+                        let req = base_loader.claim(Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy).with_user_activation(activation));
                         c.start_load(self, move |engine| engine.fetch_frame_request(req, loader, vp, worker_allowed));
                     }
                 }
@@ -2436,15 +2439,22 @@ impl Engine {
     /// background: to the `Reporting-Endpoints` endpoint a `report-to`
     /// directive names (`application/reports+json`), else to the
     /// `report-uri` endpoints of the policy (`application/csp-report`).
-    fn send_frame_ancestors_report(&self, url: &Url, violation: &rabbithole_net::csp::Violation, endpoints: &[String], group: Option<&str>, named: &[(String, String)]) {
+    /// `referrer_policy` is the response's.
+    fn send_frame_ancestors_report(&self, url: &Url, referrer_policy: rabbithole_net::ReferrerPolicy, violation: &rabbithole_net::csp::Violation, endpoints: &[String], group: Option<&str>, named: &[(String, String)]) {
+        // CSP3 "strip URL for use in reports".
+        let mut url = url.without_fragment();
+        url.username.clear();
+        url.password.clear();
         let status = if url.is_http() { 200 } else { 0 };
         let mut requests = Vec::new();
         if let Some(group) = group {
-            let Some(target) = named.iter().find(|(name, _)| name == group).and_then(|(_, u)| Url::parse_absolute(u)) else { return };
+            let Some(target) = named.iter().find(|(name, _)| name == group).and_then(|(_, u)| Url::parse_absolute(u)).filter(Url::is_http) else { return };
             let payload = rabbithole_net::reporting::csp_violation_report_json(violation, &url.to_string(), &url.to_string(), "", status, &self.loader.fetcher.user_agent);
-            let request = rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
+            let mut request = rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
                 .with_referer(url.clone())
+                .with_referrer_policy(referrer_policy)
                 .with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+            request.redirect = rabbithole_net::RedirectMode::Error;
             requests.push(request);
         } else {
             let body = rabbithole_net::csp::csp_report_body(violation, &url.to_string(), &url.to_string(), "", status);
@@ -2453,14 +2463,17 @@ impl Engine {
                 requests.push(
                     rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
                         .with_referer(url.clone())
-                        .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin),
+                        .with_referrer_policy(referrer_policy)
+                        .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin)
+                        .refusing_redirects(),
                 );
             }
         }
         for mut request in requests {
-            request.redirect = rabbithole_net::RedirectMode::Error;
             request.dest = rabbithole_net::Destination::Empty;
-            let fetcher = self.loader.fetcher.clone();
+            let mut fetcher = self.loader.fetcher.clone();
+            // A report never writes to or reads from the filesystem.
+            fetcher.local_files = rabbithole_net::LocalFiles::Refused;
             std::thread::spawn(move || {
                 let _ = fetcher.request(&request);
             });
@@ -2536,7 +2549,7 @@ impl Engine {
                 let ancestors = ancestor_origins_of(page);
                 let (blocked, reports) = frame_response_blocked(&p.csp_headers, p.x_frame_options.as_deref(), &p.url, &ancestors);
                 for (violation, endpoints, group) in &reports {
-                    self.send_frame_ancestors_report(&p.url, violation, endpoints, group.as_deref(), &p.reporting_endpoints);
+                    self.send_frame_ancestors_report(&p.url, p.referrer_policy.unwrap_or_default(), violation, endpoints, group.as_deref(), &p.reporting_endpoints);
                 }
                 if blocked {
                     // An empty document with an opaque origin: the parent
@@ -2567,7 +2580,7 @@ impl Engine {
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
-        if child.url.scheme == "about" && child.url.path == "blank"
+        if child.url.is_blank_document()
             && child.base_url == child.url && child.doc.fallback_base.is_none() {
             child.inherit_about_base(frame_document_base(page));
         }
@@ -2676,7 +2689,7 @@ impl Engine {
 
     fn navigate_frame_action(&self, page: &mut Page, node: NodeId, navigation: FrameNavigation) {
         match navigation {
-            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url),
+            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url, None),
             FrameNavigation::ReloadSrcdoc(url) => self.reload_frame_srcdoc(page, node, url),
             FrameNavigation::Load(request) => self.navigate_frame_request(page, node, *request),
             FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator, user_activation } => {
@@ -2693,6 +2706,7 @@ impl Engine {
         let sandbox = self.frame_sandbox(page, node);
         let mut loader = self.loader.for_files_of(page);
         loader.sandbox = loading_sandbox(page, node, false);
+        refuse_files_if_opaque(&mut loader);
         let Some(frame) = page.frame_mut(node) else { return };
         let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
         frame.sandbox = sandbox;
@@ -2753,10 +2767,10 @@ impl Engine {
     }
 
     /// Load `url` in the frame hosted by `node`.
-    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url) {
+    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url, policy: Option<rabbithole_net::ReferrerPolicy>) {
         let mut request = Request::get(url).with_user_activation(false);
         if let Some(child) = page.frames.get(node).and_then(|frame| frame.page.as_ref()) {
-            request = request.with_referer(child.url.clone()).from_client(child.client());
+            request = request.with_referer(child.url.clone()).from_client(child.client()).with_referrer_policy(policy.unwrap_or(child.referrer_policy));
         }
         self.navigate_frame_request(page, node, request);
     }
@@ -2959,8 +2973,8 @@ impl Engine {
         };
         page.frames.children[index].dirty = true;
         let action = match up.action {
-            crate::ClickAction::Navigate { url, new_tab: false } => {
-                self.navigate_frame_node(page, node, url);
+            crate::ClickAction::Navigate { url, new_tab: false, referrer_policy } => {
+                self.navigate_frame_node(page, node, url, referrer_policy);
                 crate::ClickAction::Changed
             }
             crate::ClickAction::Submit { form, submitter } => {
@@ -2970,7 +2984,14 @@ impl Engine {
                 }
                 crate::ClickAction::Changed
             }
-            a @ crate::ClickAction::Navigate { .. } => a,
+            // A new tab is asked for by the document that has the link.
+            crate::ClickAction::Navigate { url, referrer_policy, .. } => {
+                if let Some(child) = page.frames.children[index].page.as_ref().filter(|_| !page.pointer.automatic) {
+                    out.new_windows.push(Request::get(url).with_referer(child.navigation_source_url()).from_client(child.client())
+                        .with_referrer_policy(referrer_policy.unwrap_or(child.referrer_policy)));
+                }
+                crate::ClickAction::Changed
+            }
             _ => crate::ClickAction::Changed,
         };
         self.frame_side_effects(page, node, o, &mut out);
@@ -3002,6 +3023,9 @@ impl Engine {
         let mut loader = self.loader.for_files_of(page);
         loader.sandbox = loading_sandbox(page, node, popup);
         loader.fetcher.timing = None;
+        if req.url.scheme == "about" {
+            refuse_files_if_opaque(&mut loader);
+        }
         let Some(frame) = page.frame_mut(node) else { return };
         if !allowed || sandbox.forms_disabled && req.method != "GET"
             || self.requires_remote_frame(&req.url) && !remote::allowed_remote_payload(&req) {
@@ -3388,6 +3412,14 @@ fn loading_sandbox(page: &Page, node: NodeId, popup: bool) -> DocumentSandbox {
 /// the framing iframe carried allow-popups-to-escape-sandbox.
 fn popup_escapes_sandbox(page: &Page, popup: bool) -> bool {
     popup && !page.frames.isolated_opaque && page.frame_sandbox_flags & rabbithole_script::SANDBOX_KEEP_IN_POPUPS == 0
+}
+
+/// An inline or blank frame document that sandboxing gives an opaque origin
+/// has no use of its creator's files.
+fn refuse_files_if_opaque(loader: &mut crate::Loader) {
+    if loader.sandbox.opaque_origin {
+        loader.fetcher.local_files = rabbithole_net::LocalFiles::Refused;
+    }
 }
 
 fn lacks_frame_sandbox_permission(doc: &Document, node: NodeId, permission: &str) -> bool {

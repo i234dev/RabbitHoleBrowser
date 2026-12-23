@@ -35,6 +35,10 @@
   const resolveURL = (v) => { try { return new URL(v, document.baseURI).href; } catch (e) { return null; } };
   const debug = (m) => N.mediaDebug(m);
   const ME = g.HTMLMediaElement;
+  // What the polls ask of an element is asked the engine's own way, bound
+  // now: no page code runs in the middle of one.
+  const hasAttr = Function.prototype.call.bind(g.Element.prototype.hasAttribute);
+  const localName = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(g.Element.prototype, 'localName').get);
   const NETWORK_EMPTY = 0, NETWORK_IDLE = 1, NETWORK_LOADING = 2, NETWORK_NO_SOURCE = 3;
   const HAVE_NOTHING = 0, HAVE_METADATA = 1, HAVE_CURRENT_DATA = 2, HAVE_FUTURE_DATA = 3, HAVE_ENOUGH_DATA = 4;
 
@@ -77,13 +81,13 @@
         error: null, currentSrc: '', time: 0, duration: NaN, defaultStart: 0, rate: 1, defaultRate: 1, volume: 1, muted: null,
         pending: [], autoplaying: true, seekSerial: 0, seekTarget: 0, lastTimeupdate: 0, lastProgress: 0, waiting: false,
         loadeddata: false, played: [], playStart: null, sources: null, srcIdx: 0, deferred: false, width: 0, height: 0, status: null,
-        lastTime: 0, buffered: [], seekable: [], idleSent: false, preloadNone: false, pictures: false, waits: 0,
+        lastTime: 0, buffered: [], seekable: [], idleSent: false, preloadNone: false, pictures: false, heldAt: null, waits: 0,
       };
       states.set(el, s);
     }
     return s;
   }
-  const isMuted = (el, s) => (s.muted === null ? el.hasAttribute('muted') : s.muted);
+  const isMuted = (el, s) => (s.muted === null ? hasAttr(el, 'muted') : s.muted);
 
   // Media element tasks: run in order, dropped when the element reloads.
   const tasks = [];
@@ -131,7 +135,16 @@
   // when it arrives, however late), for at most 20 s of polls.
   const PICTURE_POLLS = 400;
   function waitsForPicture(el, s) {
-    return el.localName === 'video' && !s.pictures && s.waits < PICTURE_POLLS && s.status && s.status.hasVideo && !s.status.error;
+    return localName(el) === 'video' && !s.pictures && s.waits < PICTURE_POLLS && s.status && s.status.hasVideo && !s.status.error;
+  }
+  // A video has a current frame once the page has taken its first picture:
+  // until then nothing could draw it, so readyState waits for it. A track
+  // that gives none holds it back for PICTURE_HOLD_MS, no longer.
+  const PICTURE_HOLD_MS = 3000;
+  function awaitsFirstPicture(el, s, stt) {
+    if (localName(el) !== 'video' || !stt.hasVideo || s.pictures || stt.ready < HAVE_CURRENT_DATA) return false;
+    if (s.heldAt === null) s.heldAt = performance.now();
+    return performance.now() - s.heldAt < PICTURE_HOLD_MS;
   }
   function needsPolling(el, s) {
     return s.id && (!s.paused || waitsForPicture(el, s) || s.seeking || s.networkState === NETWORK_LOADING || s.readyState < HAVE_ENOUGH_DATA || !s.idleSent);
@@ -147,7 +160,7 @@
     const per = [];
     for (const el of active) {
       const s = st(el);
-      if (!s.id || el.localName !== 'video') continue;
+      if (!s.id || localName(el) !== 'video') continue;
       const v = N.mediaVideoStats(s.id);
       const prev = stat.shown.get(s.id) || 0;
       stat.shown.set(s.id, v[0]);
@@ -165,7 +178,7 @@
   // one fed by a MediaSource are never parked.
   const PARK_AFTER_MS = 500;
   function parkable(el, s) {
-    return !s.paused && !s.ms && s.id && el.localName === 'video' && (isMuted(el, s) || !(s.status && s.status.hasAudio));
+    return !s.paused && !s.ms && s.id && localName(el) === 'video' && (isMuted(el, s) || !(s.status && s.status.hasAudio));
   }
   function unpark(s) {
     s.parked = false;
@@ -194,10 +207,17 @@
         syncUi(el, s);
         const c = STATS ? performance.now() : 0;
         if (STATS) { stat.updMs += b - a; stat.uiMs += c - b; }
-        if (el.localName === 'video' && s.status && s.status.hasVideo) {
+        if (localName(el) === 'video' && s.status && s.status.hasVideo) {
           const r = N.mediaFrame(s.id, el);
           if (STATS) { stat.frames++; stat.frameMs += performance.now() - c; if (r === true) stat.hits++; }
-          if (r === 2) { off = true; s.waits = PICTURE_POLLS; } else if (r) { s.frames = (s.frames || 0) + 1; s.pictures = true; } else if (!s.pictures) s.waits++;
+          if (r === 2) { off = true; s.waits = PICTURE_POLLS; } else if (r) {
+            s.frames = (s.frames || 0) + 1;
+            const first = !s.pictures;
+            s.pictures = true;
+            // (What waited for the first picture does not wait for the next
+            // poll too. A seek is left to the polls.)
+            if (first && !s.seeking) update(el, s);
+          } else if (!s.pictures) s.waits++;
           if (hidden) off = true;
           if (off && s.readyState >= HAVE_FUTURE_DATA && parkable(el, s)) {
             const now = performance.now();
@@ -215,7 +235,7 @@
       } catch (e) { console.error(e); }
       if (needsPolling(el, s)) again = true;
       if (!s.parked) live = true;
-      if (el.localName === 'video' && s.status && s.status.hasVideo && !s.paused && !off) fast = true;
+      if (localName(el) === 'video' && s.status && s.status.hasVideo && !s.paused && !off) fast = true;
     }
     if (STATS) { stat.polls++; stat.pollMs += performance.now() - t0; }
     if (again) pollTimer = setTimeout(poll, fast ? 16 : hidden ? 250 : live ? 50 : 100);
@@ -229,7 +249,7 @@
       if (s.status) { s.width = s.status.width; s.height = s.status.height; }
       queue(el, () => {
         fire(el, 'durationchange');
-        if (el.localName === 'video' && (s.width || s.height)) fire(el, 'resize');
+        if (localName(el) === 'video' && (s.width || s.height)) fire(el, 'resize');
         fire(el, 'loadedmetadata');
       });
       if (s.defaultStart > 0) { const t = s.defaultStart; s.defaultStart = 0; seek(el, s, t); }
@@ -247,7 +267,9 @@
       if (old < HAVE_FUTURE_DATA) { /* canplay queued above */ }
       fireQueued(el, 'canplaythrough');
       // Autoplay.
-      if (s.autoplaying && s.paused && el.hasAttribute('autoplay') && autoplayPermitted(el, s) && allowedToPlay(el, s)) {
+      // (Asking about user activation can run page code, which may load anew.)
+      const gen = s.gen;
+      if (s.autoplaying && s.paused && hasAttr(el, 'autoplay') && autoplayPermitted(el, s) && allowedToPlay(el, s) && s.gen === gen) {
         s.paused = false;
         s.autoplaying = false;
         s.autoStarted = true;
@@ -282,7 +304,7 @@
       s.duration = dur;
       if (had) fireQueued(el, 'durationchange');
     }
-    if (el.localName === 'video' && s.readyState >= HAVE_METADATA && (stt.width !== s.width || stt.height !== s.height)) {
+    if (localName(el) === 'video' && s.readyState >= HAVE_METADATA && (stt.width !== s.width || stt.height !== s.height)) {
       s.width = stt.width; s.height = stt.height;
       fireQueued(el, 'resize');
     }
@@ -294,7 +316,8 @@
       queue(el, () => { fire(el, 'timeupdate'); fire(el, 'seeked'); });
     }
     if (!s.seeking) s.time = stt.time;
-    setReady(el, s, s.seeking ? Math.min(stt.ready, HAVE_METADATA) || HAVE_METADATA : stt.ready);
+    const hold = s.seeking || awaitsFirstPicture(el, s, stt);
+    setReady(el, s, hold ? Math.min(stt.ready, HAVE_METADATA) || HAVE_METADATA : stt.ready);
     // Network state.
     const now = performance.now();
     if (s.networkState === NETWORK_LOADING) {
@@ -303,12 +326,14 @@
     } else if (stt.idle) s.idleSent = true;
     if (!s.paused && !s.seeking) {
       if (now - s.lastTimeupdate >= 250) { s.lastTimeupdate = now; fireQueued(el, 'timeupdate'); }
-      if (stt.ended) reachedEnd(el, s);
+      // (The end is not reached while the first picture is still awaited:
+      // a pending play() is settled by the data first.)
+      if (stt.ended && !hold) reachedEnd(el, s);
     }
   }
 
   function reachedEnd(el, s) {
-    if (el.hasAttribute('loop')) {
+    if (hasAttr(el, 'loop')) {
       seek(el, s, 0);
       N.mediaPlay(s.id);
       return;
@@ -358,6 +383,7 @@
     if (s.id) { N.mediaDestroy(s.id); s.id = 0; }
     if (s.ms) { detachSource(s.ms); s.ms = null; }
     active.delete(el);
+    N.mediaForgetPicture(el);
   }
 
   const DETACHED_RELEASE_MS = 10000;
@@ -404,6 +430,7 @@
     s.seekable = [];
     s.idleSent = false;
     s.pictures = false;
+    s.heldAt = null;
     s.waits = 0;
     s.status = null;
     s.width = s.height = 0;
@@ -420,7 +447,7 @@
       s.selecting = false;
       let mode = null;
       if (s.srcObject) mode = 'object';
-      else if (el.hasAttribute('src')) mode = 'attribute';
+      else if (hasAttr(el, 'src')) mode = 'attribute';
       else if (Array.from(el.children).some((c) => c.localName === 'source')) mode = 'children';
       if (!mode) { s.networkState = NETWORK_EMPTY; return; }
       s.networkState = NETWORK_LOADING;
@@ -498,8 +525,8 @@
       // any, is all it shows. A video that does not ask loads as `preload`
       // says, so pages and tests that watch its load and error events (or
       // its metadata) still see them.
-      const blocked = el.localName === 'video' && !autoplayPermitted(el, s) && el.hasAttribute('autoplay');
-      if (!s.forceLoad && (blocked || (preload === 'none' && !el.hasAttribute('autoplay')))) {
+      const blocked = localName(el) === 'video' && !autoplayPermitted(el, s) && hasAttr(el, 'autoplay');
+      if (!s.forceLoad && (blocked || (preload === 'none' && !hasAttr(el, 'autoplay')))) {
         if (blocked) { s.blockedPlay = true; blockedVideos.add(el); syncUi(el, s); }
         s.preloadNone = true;
         s.networkState = NETWORK_IDLE;
@@ -507,7 +534,7 @@
         return;
       }
       s.preloadNone = false;
-      const id = N.mediaCreate(url, null, el.localName, el.getAttribute('crossorigin'));
+      const id = N.mediaCreate(url, null, localName(el), el.getAttribute('crossorigin'));
       if (typeof id === 'string') return sourceFailed(el, s, MEDIA_ERR_SRC_NOT_SUPPORTED, id);
       s.id = id;
     }
@@ -560,17 +587,15 @@
   // page's transient activation around the call) play() is refused and the
   // `autoplay` attribute is ignored, unless the site is allowed to autoplay.
   function mayStartVideo(el, s) {
-    if (el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed()) return true;
-    const ua = g.navigator && g.navigator.userActivation;
-    return !!(ua && ua.isActive);
+    if (localName(el) !== 'video' || s.userGranted || N.mediaAutoplayAllowed()) return true;
+    return N.hasTransientActivation();
   }
-  const autoplayPermitted = (el, s) => el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed();
+  const autoplayPermitted = (el, s) => localName(el) !== 'video' || s.userGranted || N.mediaAutoplayAllowed();
   function allowedToPlay(el, s) {
-    if (!mayStartVideo(el, s)) { s.blockedPlay = true; if (el.localName === 'video') blockedVideos.add(el); syncUi(el, s); return false; }
+    if (!mayStartVideo(el, s)) { s.blockedPlay = true; if (localName(el) === 'video') blockedVideos.add(el); syncUi(el, s); return false; }
     if (isMuted(el, s) || s.volume === 0) return true;
     if (N.mediaAutoplayEnv()) return true;
-    const ua = g.navigator && g.navigator.userActivation;
-    return !!(ua && ua.hasBeenActive);
+    return N.hasStickyActivation();
   }
 
   // ------------------------------------------------------------ properties
@@ -578,7 +603,7 @@
   acc(ME, 'networkState', function () { return st(this).networkState; });
   acc(ME, 'readyState', function () { return st(this).readyState; });
   acc(ME, 'paused', function () { return st(this).paused; });
-  acc(ME, 'ended', function () { const s = st(this); return s.ended && !this.hasAttribute('loop'); });
+  acc(ME, 'ended', function () { const s = st(this); return s.ended && !hasAttr(this, 'loop'); });
   acc(ME, 'seeking', function () { return st(this).seeking; });
   acc(ME, 'error', function () { return st(this).error; });
   acc(ME, 'currentSrc', function () { return st(this).currentSrc; });
@@ -609,7 +634,7 @@
     fireQueued(this, 'volumechange');
     wake();
   });
-  acc(ME, 'defaultMuted', function () { return this.hasAttribute('muted'); }, function (v) { this.toggleAttribute('muted', !!v); });
+  acc(ME, 'defaultMuted', function () { return hasAttr(this, 'muted'); }, function (v) { this.toggleAttribute('muted', !!v); });
   acc(ME, 'playbackRate', function () { return st(this).rate; }, function (v) {
     v = +v;
     if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'playbackRate' property on 'HTMLMediaElement': The provided double value is non-finite.");
@@ -677,7 +702,7 @@
     else if (s.preloadNone && !s.id) { s.forceLoad = true; const url = s.currentSrc; s.networkState = NETWORK_LOADING; startFetch(el, s, url, null); }
     if (s.ended && s.playbackRate !== -1) { seek(el, s, 0); }
     s.autoplaying = false;
-    { const ua = g.navigator && g.navigator.userActivation; s.autoStarted = !(ua && ua.isActive); }
+    s.autoStarted = !N.hasTransientActivation();
     if (s.paused) {
       s.paused = false;
       s.ended = false;
@@ -739,7 +764,7 @@
     }
     const s = st(el);
     if (what === 'src') {
-      if (el.hasAttribute('src') || s.networkState !== NETWORK_EMPTY) loadAlgorithm(el);
+      if (hasAttr(el, 'src') || s.networkState !== NETWORK_EMPTY) loadAlgorithm(el);
     } else if (what === 'source') {
       if (s.networkState === NETWORK_EMPTY) loadAlgorithm(el);
       // Children inserted before the selection microtask runs are already
@@ -753,7 +778,7 @@
     } else if (what === 'inserted') {
       if (s.released && el.isConnected) {
         reloadReleased(el, s);
-      } else if (s.networkState === NETWORK_EMPTY && (el.hasAttribute('src') || el.querySelector('source'))) loadAlgorithm(el);
+      } else if (s.networkState === NETWORK_EMPTY && (hasAttr(el, 'src') || el.querySelector('source'))) loadAlgorithm(el);
     } else if (what === 'removed') {
       queueMicrotask(() => {
         if (el.isConnected) return;
@@ -771,7 +796,7 @@
     }
   });
   // Elements created by the parser.
-  const scan = () => { for (const el of document.querySelectorAll('audio, video')) { const s = st(el); if (s.networkState === NETWORK_EMPTY && (el.hasAttribute('src') || el.querySelector('source'))) loadAlgorithm(el); } };
+  const scan = () => { for (const el of document.querySelectorAll('audio, video')) { const s = st(el); if (s.networkState === NETWORK_EMPTY && (hasAttr(el, 'src') || el.querySelector('source'))) loadAlgorithm(el); } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan); else queueMicrotask(scan);
 
   // ============================================================ MSE
@@ -1129,7 +1154,7 @@
   // ------------------------------------------------------- native controls
   // The painted controls (layout's paint_media_controls) show this state.
   function syncUi(el, s) {
-    const controls = el.hasAttribute('controls') || el.localName === 'audio';
+    const controls = hasAttr(el, 'controls') || localName(el) === 'audio';
     const paused = s.paused || s.ended;
     const t = s.time || 0;
     const d = s.ms ? s.ms[MSS].duration : s.duration;
@@ -1140,8 +1165,8 @@
     // first picture shows (or it fails, pauses, or 60 s pass): the button
     // stays and the app shows that the tap was received.
     if (s.starting && (s.pictures || s.error || s.paused || performance.now() - s.startingAt > START_LIMIT_MS)) s.starting = false;
-    const starting = el.localName === 'video' && !!s.starting;
-    const blocked = el.localName === 'video' && (starting || (!!s.blockedPlay && s.paused && !s.userGranted));
+    const starting = localName(el) === 'video' && !!s.starting;
+    const blocked = localName(el) === 'video' && (starting || (!!s.blockedPlay && s.paused && !s.userGranted));
     const key = controls ? `${paused}|${Math.floor(t)}|${d}|${muted}|${vol}|${Math.floor(bend)}|${blocked}|${starting}` : `${paused}|${blocked}|${starting}`;
     if (key === s.uiKey) return;
     s.uiKey = key;
@@ -1182,9 +1207,9 @@
       }
     }
     const el = e.target;
-    if (!(el instanceof ME) || el.localName !== 'video') return;
+    if (!(el instanceof ME) || localName(el) !== 'video') return;
     const s = st(el);
-    if (!s.blockedPlay || el.hasAttribute('controls') || !s.paused || el.closest('a[href]')) return;
+    if (!s.blockedPlay || hasAttr(el, 'controls') || !s.paused || el.closest('a[href]')) return;
     s.userGranted = true;
     s.blockedPlay = false;
     blockedVideos.delete(el);
@@ -1193,10 +1218,10 @@
   // Clicks on the painted controls.
   g.addEventListener('click', (e) => {
     const el = e.target;
-    if (!e.isTrusted || !(el instanceof ME) || !el.hasAttribute('controls')) return;
+    if (!e.isTrusted || !(el instanceof ME) || !hasAttr(el, 'controls')) return;
     const r = el.getBoundingClientRect();
     const x = e.clientX - r.left, y = e.clientY - r.top;
-    const audio = el.localName === 'audio';
+    const audio = localName(el) === 'audio';
     const h = audio ? Math.min(r.height, 54) : Math.min(40, r.height);
     const toggle = () => { if (el.paused || el.ended) el.play().catch(() => {}); else el.pause(); };
     if (y < r.height - h) { if (!audio) toggle(); return; }

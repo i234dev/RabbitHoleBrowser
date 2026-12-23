@@ -87,7 +87,7 @@ struct BenchPage {
 impl BenchPage {
     fn new(config: ContentConfig, sink: Sink) -> Result<Self, String> {
         let profile = crate::profile::PrivateProfile::new().map_err(|e| format!("benchmark profile: {:?}", e.kind()))?;
-        let options = super::GuiOptions { private: true, new_window: true };
+        let options = super::GuiOptions { private: true, new_window: true, from_page: None };
         let mut app = super::App::new(Vec::new(), options, profile.profile(), sink);
         app.tabs.push(super::Tab::new(1));
         app.next_tab_id = 2;

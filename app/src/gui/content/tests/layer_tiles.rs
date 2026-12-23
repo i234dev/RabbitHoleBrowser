@@ -3,7 +3,7 @@
 //! `PageLayer` bands, as tiles composited into a canvas and as tiles on the
 //! wire; a change inside a whole-page fixed wrapper rasters only the tiles it
 //! touches; a stuck sticky box is not rastered again as the page scrolls.
-use super::tiled_base::{diff, present, settle, stats, Dev, Step, DEV1, DEV2, SWITCH};
+use super::tiled_base::{diff, present, stats, Dev, Step, DEV1, DEV2, SWITCH};
 use super::*;
 use crate::gui::content::tiles::TileLayerKind;
 use rabbithole_engine::gfx::{Canvas, Rect};
@@ -42,7 +42,7 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
     h.send(ToContent::SetActive(true));
     load(&h, html);
     let first = wait_for(&rx, tab, Duration::from_secs(60), is_frame).and_then(|(_, f)| if let FromContent::Frame(f) = f { Some(f) } else { None }).expect("first frame");
-    let mut frame = settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(400)).unwrap_or(first);
+    let mut frame = settle(&h, &rx, tab).unwrap_or(first);
     let mut at = (0.0f32, 0.0f32);
     let mut before = super::super::worker::PaintStats::default();
     let mut shot = |frame: &Frame, at: (f32, f32)| {
@@ -69,7 +69,7 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
             Step::Eval(src) => h.send(ToContent::Eval(src.into())),
             Step::Burst(_) => unreachable!("not used here"),
         }
-        if let Some(f) = settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(350)) {
+        if let Some(f) = settle(&h, &rx, tab) {
             frame = f;
         }
         shots.push(shot(&frame, at));

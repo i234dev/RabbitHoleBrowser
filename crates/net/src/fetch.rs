@@ -399,6 +399,8 @@ pub struct Request {
     /// Who the request is made for; `None` while nothing has said (see
     /// [`Request::client`]).
     client: Option<Initiator>,
+    /// Whether the client was named, not derived from a referrer.
+    client_named: bool,
     /// Prior manual navigation hops; None preserves legacy fetch behavior.
     pub navigation_redirect: Option<NavigationRedirectContext>,
     /// Follow redirects (default true). `false` returns 3xx responses as
@@ -450,6 +452,7 @@ impl Request {
             headers: Vec::new(),
             referer: None,
             client: None,
+            client_named: false,
             navigation_redirect: None,
             follow_redirects: true,
             dest: Destination::Document,
@@ -518,6 +521,13 @@ impl Request {
     /// Say who the request is for. A referrer set later does not change it.
     pub fn set_client(&mut self, client: Initiator) {
         self.client = Some(client);
+        self.client_named = true;
+    }
+
+    /// Whether [`Request::set_client`] named the client: a referrer only
+    /// suggests one.
+    pub fn has_named_client(&self) -> bool {
+        self.client_named
     }
     pub fn get(url: Url) -> Request {
         Request::new("GET", url)
@@ -561,26 +571,17 @@ impl Request {
         self
     }
 
-    /// Make this element's request (an image, a video) a CORS request of
-    /// `origin`, the requesting document's own, serialized: every response,
-    /// redirects included, has to allow it. `credentials`: the element's
-    /// `crossorigin` is `use-credentials`. No effect on a non-HTTP URL.
-    pub fn cors_from(&mut self, origin: &str, credentials: bool) {
+    /// Make this element's request (an image, a video) a CORS request of its
+    /// client (see [`Request::set_client`]): every response, redirects
+    /// included, has to allow that client's origin. `credentials`: the
+    /// element's `crossorigin` is `use-credentials`. No effect on a non-HTTP
+    /// URL.
+    pub fn cors_from(&mut self, credentials: bool) {
         if !self.url.is_http() {
             return;
         }
         self.mode = Some(RequestMode::Cors);
         self.credentials = if credentials { CredentialsMode::Include } else { CredentialsMode::SameOrigin };
-        // An opaque origin: `Origin: null`, no cookies unless asked.
-        let client = Initiator::page(origin).unwrap_or_else(|| Initiator::Opaque(self.client().creator().cloned()));
-        self.set_client(client);
-    }
-
-    /// The same element's request without CORS, for a resource that refused
-    /// it: the response is opaque to scripts.
-    pub fn without_cors(mut self) -> Request {
-        self.mode = None;
-        self
     }
 
     /// Script (Fetch API) semantics with this mode and credentials.
@@ -591,6 +592,14 @@ impl Request {
     }
     pub fn with_redirect(mut self, r: RedirectMode) -> Request {
         self.redirect = r;
+        self
+    }
+    /// Fail at the first redirect. Unlike [`RedirectMode::Error`], which a
+    /// script's no-CORS request to another origin may not combine, this also
+    /// serves the browser's own reports.
+    pub fn refusing_redirects(mut self) -> Request {
+        self.redirect = RedirectMode::Follow;
+        self.redirect_check = Some(RedirectCheck(std::sync::Arc::new(|_| true)));
         self
     }
     pub fn with_redirect_check(mut self, check: Option<RedirectCheck>) -> Request {
@@ -1109,9 +1118,9 @@ pub struct Fetcher {
     pub observer: Option<NetObserver>,
     /// Receives a [`TimingEvent`] per HTTP request (Resource Timing).
     pub timing: Option<TimingObserver>,
-    /// Whether `file:` URLs may be read at all. Cleared for the fetches of
-    /// documents that are not local (see [`crate::may_load_file`]).
-    pub local_files: bool,
+    /// Which `file:` URLs may be read. The engine marks the fetchers of its
+    /// documents (see [`crate::may_load_file`]).
+    pub local_files: crate::LocalFiles,
 }
 
 /// One finished HTTP request, for a network log.
@@ -1315,7 +1324,7 @@ impl Default for Fetcher {
             log: None,
             observer: None,
             timing: None,
-            local_files: true,
+            local_files: crate::LocalFiles::default(),
         }
     }
 }
@@ -1622,6 +1631,12 @@ fn worse_site(a: &'static str, b: &'static str) -> &'static str {
     }
 }
 
+/// Whether CORS requests are checked at all: not under `RH_NO_CORS`, and then
+/// an answer grants nothing to what reads pixels.
+pub fn cors_enforced() -> bool {
+    !cors_disabled()
+}
+
 fn cors_disabled() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| std::env::var("RH_NO_CORS").map(|v| v != "0").unwrap_or(false))
@@ -1746,11 +1761,13 @@ impl Fetcher {
         match url.scheme.as_str() {
             "http" | "https" => self.request(&Request::get(url.clone()).from_client(Initiator::Browser)),
             "file" => {
-                if !self.local_files {
+                if self.local_files == crate::LocalFiles::Refused {
                     return Err(FetchError::Other(crate::access::local_refusal(url)));
                 }
                 if let Some(access) = self.net.access() {
                     access.check_file_from(&Initiator::Browser).map_err(FetchError::Other)?;
+                    // Before anything touches the filesystem.
+                    access.check_url(url).map_err(FetchError::Other)?;
                 }
                 match &self.network_broker {
                     Some(broker) => broker.read_file(url),
@@ -1759,7 +1776,7 @@ impl Fetcher {
             }
             "data" => fetch_data(url),
             "about" => {
-                if url.path == "blank" || url.path.is_empty() {
+                if url.is_blank_document() {
                     Ok(Response {
                         url: url.clone(),
                         status: 200,
@@ -1785,7 +1802,8 @@ impl Fetcher {
             if let Some(access) = self.net.access() {
                 access.check_file_from(req.client()).map_err(FetchError::Other)?;
             }
-            if !crate::access::may_load_file(req.client()) {
+            let unmarked = req.client().creator().is_some_and(|u| u.scheme == "about") && self.local_files != crate::LocalFiles::Document;
+            if unmarked || !crate::access::may_load_file(req.client()) {
                 return Err(FetchError::Other(crate::access::local_refusal(&req.url)));
             }
         }
@@ -2528,8 +2546,8 @@ impl Fetcher {
     /// The same URL listed several times (a font shared by several
     /// `@font-face` rules, an image used twice…) is fetched once.
     pub fn fetch_many_for(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>) -> Vec<Result<Response, FetchError>> {
-        // Without a referrer the caller is the operator, not a page.
-        let client = initiator.map_or(Initiator::Browser, Initiator::of);
+        // Without a referrer nobody is named: never the user's own request.
+        let client = initiator.map_or_else(Initiator::default, Initiator::of);
         self.fetch_many_with_policy(urls, parallelism, dest, initiator, &client, &|_| ReferrerPolicy::default())
     }
 

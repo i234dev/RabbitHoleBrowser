@@ -9,7 +9,7 @@ use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_media::mse::{MseHandle, SourceBufferState};
 use rabbithole_media::player::{Player, PlayerSource, Status};
 use rabbithole_media::source::{ByteFetcher, FetchStream};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -29,8 +29,9 @@ pub struct MediaState {
     /// Players whose resource is not CORS-same-origin: their errors all
     /// read the same.
     opaque_errors: HashMap<u32, Arc<AtomicBool>>,
-    /// Videos whose last picture came from such a player.
-    unreadable_videos: HashSet<NodeId>,
+    /// The player of each video's last picture: its flag as it is now, for
+    /// pictures of the same player are also shown without `mediaFrame`.
+    picture_flags: HashMap<NodeId, Arc<AtomicBool>>,
     /// Last video frame serial painted per player.
     frame_serials: HashMap<u32, u64>,
     /// What the page asked of each player (audibility).
@@ -137,9 +138,36 @@ fn media_set_ui(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     Ok(Value::Undefined)
 }
 
-/// Whether the video element's picture may be read back.
-pub(crate) fn video_readable(node: NodeId) -> bool {
-    with_media(|m| !m.unreadable_videos.contains(&node))
+impl MediaState {
+    /// The video element at `node` now shows the player `id`'s pictures.
+    fn note_picture(&mut self, node: NodeId, id: u32) {
+        // (Without a flag nothing is known about the player: unreadable.)
+        let flag = self.unreadable.get(&id).cloned().unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+        self.picture_flags.insert(node, flag);
+    }
+
+    /// Whether the player whose picture `node` shows may be read; None when
+    /// no player gave it a picture.
+    fn picture_mark(&self, node: NodeId) -> Option<bool> {
+        self.picture_flags.get(&node).map(|u| !u.load(Ordering::Relaxed))
+    }
+}
+
+/// What the player of the video element's picture says about reading it.
+pub(crate) fn video_mark(node: NodeId) -> Option<bool> {
+    with_media(|m| m.picture_mark(node))
+}
+
+/// `mediaForgetPicture(el)`: the element's load starts over, so its picture
+/// goes, and with it what was known about whether that picture may be read.
+fn media_forget_picture(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(n) = node_of(realm, &arg(args, 0)) {
+        if n.doc == 0 {
+            with_env(|env| env.reset_video_picture(n.node));
+            with_media(|m| m.picture_flags.remove(&n.node));
+        }
+    }
+    Ok(Value::Undefined)
 }
 
 /// `mediaFrame(id, el)`: paint the player's current video picture into
@@ -164,13 +192,7 @@ fn media_frame(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     });
     // (Follows the picture: it is set as each one is taken.)
     if f.is_some() && n.doc == 0 {
-        with_media(|m| {
-            if m.unreadable.get(&id).is_none_or(|u| u.load(Ordering::Relaxed)) {
-                m.unreadable_videos.insert(n.node);
-            } else {
-                m.unreadable_videos.remove(&n.node);
-            }
-        });
+        with_media(|m| m.note_picture(n.node, id));
     }
     let Some((reader, frame)) = f else { return Ok(Value::Bool(false)) };
     use rabbithole_media::perf::{add, Counter};
@@ -308,7 +330,7 @@ impl ByteFetcher for NetFetcher {
             req = req.with_header("Range", &format!("bytes={start}-")).with_header("Accept", "*/*");
         }
         if let Some(credentials) = self.credentials {
-            req.cors_from(&self.origin, credentials);
+            req.cors_from(credentials);
         }
         let origin = self.origin.clone();
         let is_cross = move |u: &rabbithole_net::Url| !matches!(u.scheme.as_str(), "data" | "blob") && (origin == "null" || u.origin() != origin);
@@ -323,25 +345,20 @@ impl ByteFetcher for NetFetcher {
                 false
             }
         })));
-        let (resp, urls) = match self.fetcher.request_stream_with_url_list(&req) {
-            // It plays all the same, and is never read back.
-            Err(rabbithole_net::FetchError::Cors(_)) => {
-                self.unreadable.store(true, Ordering::Relaxed);
-                self.opaque_error.store(true, Ordering::Relaxed);
-                self.fetcher.request_stream_with_url_list(&req.clone().without_cors())
-            }
-            answer => answer,
-        }.map_err(|e| {
+        // (A refused CORS request is a network error.)
+        let (resp, urls) = self.fetcher.request_stream_with_url_list(&req).map_err(|e| {
             if is_cross(&req.url) || redirected_cross.load(Ordering::Relaxed) {
                 self.opaque_error.store(true, Ordering::Relaxed);
             }
-            e.to_string()
+            // The page reads this text; the reason goes to the log.
+            eprintln!("[media] {}: {e}", req.url);
+            "Failed to load media".to_string()
         })?;
         // HTML "origin-clean": one response of another origin without CORS
         // approval, and the pictures cannot be read back.
         let cross_origin = urls.iter().chain([&resp.url]).any(&is_cross);
         // (The fetcher checked a CORS request; status 0 is an opaque answer.)
-        if cross_origin && !(self.credentials.is_some() && req.url.is_http() && resp.status != 0) {
+        if cross_origin && !(self.credentials.is_some() && req.url.is_http() && resp.status != 0 && rabbithole_net::cors_enforced()) {
             self.unreadable.store(true, Ordering::Relaxed);
             self.opaque_error.store(true, Ordering::Relaxed);
         }
@@ -389,7 +406,7 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
             Some(h) => PlayerSource::Mse(h),
             None => return Ok(Value::str("MediaSource not found")),
         }
-    } else if rabbithole_net::Url::parse_absolute(&url).is_some_and(|u| crate::csp::has_policies() && crate::csp::blocks(realm, "media-src", &u, false, None)) {
+    } else if rabbithole_net::Url::parse_absolute(&url).is_some_and(|u| crate::csp::has_policies() && crate::csp::blocks(realm, "media-src", &u, None, None)) {
         // Content Security Policy (media-src).
         return Ok(Value::str("Refused to load media: Content Security Policy media-src"));
     } else if url.starts_with("blob:") {
@@ -907,6 +924,7 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "mediaStatus", 1, media_status);
     realm.define_method(o, "mediaTime", 1, media_time);
     realm.define_method(o, "mediaFrame", 2, media_frame);
+    realm.define_method(o, "mediaForgetPicture", 1, media_forget_picture);
     realm.define_method(o, "mediaVideoStats", 1, media_video_stats);
     realm.define_method(o, "mediaSetUi", 9, media_set_ui);
     realm.define_method(o, "mediaSetMutationHook", 1, media_set_mutation_hook);
@@ -980,5 +998,29 @@ impl HostState {
     /// Live media players (the event loop polls them).
     pub fn media_active(&self) -> bool {
         !self.media.players.is_empty() || !self.media.voices.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A later response of the same player (a range request redirected to
+    /// another origin) can bring pictures that are shown without another
+    /// `mediaFrame` (`resync_videos`): the element answers for its player
+    /// as it is now.
+    #[test]
+    fn a_response_after_the_last_picture_makes_the_video_unreadable() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let node: NodeId = 7;
+        let mut m = MediaState::default();
+        m.unreadable.insert(1, flag.clone());
+        m.note_picture(node, 1);
+        assert_eq!(m.picture_mark(node), Some(true));
+        flag.store(true, Ordering::Relaxed);
+        assert_eq!(m.picture_mark(node), Some(false));
+        // (The player is destroyed; its picture stays on the element.)
+        m.unreadable.remove(&1);
+        assert_eq!(m.picture_mark(node), Some(false));
     }
 }

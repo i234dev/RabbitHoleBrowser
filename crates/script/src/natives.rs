@@ -1196,6 +1196,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "permissionsPolicyFeatures", 0, crate::navapi::permissions_policy_features);
     realm.define_method(o, "documentFullyActive", 0, crate::navapi::document_fully_active);
     realm.define_method(o, "setUserActivation", 1, crate::element::set_user_activation);
+    realm.define_method(o, "hasTransientActivation", 0, crate::element::has_transient_activation);
+    realm.define_method(o, "hasStickyActivation", 0, crate::element::has_sticky_activation);
     realm.define_method(o, "barsVisible", 0, crate::element::bars_visible);
     realm.define_method(o, "viewportWidth", 0, crate::window::viewport_width);
     realm.define_method(o, "viewportHeight", 0, crate::window::viewport_height);

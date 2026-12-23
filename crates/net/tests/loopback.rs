@@ -1592,3 +1592,32 @@ fn cancelling_a_request_waiting_for_its_head_returns_promptly() {
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     canceller.join().unwrap();
 }
+
+#[test]
+fn a_batch_without_a_page_is_not_the_users_own_navigation() {
+    let srv = serve(Arc::new(|_: &Req| (200, hv(&[("cache-control", "no-store")]), b"x".to_vec())));
+    let f = fetcher();
+    let url = srv.url("/x");
+    f.cookies.as_ref().unwrap().lock().unwrap().store_from_headers(&url, &["s=1; SameSite=Strict; Path=/".into()]);
+    f.fetch_many_for(std::slice::from_ref(&url), 1, Destination::Image, None).pop().unwrap().unwrap();
+    assert_eq!(srv.requests()[0].header("cookie"), None);
+}
+
+#[test]
+fn a_url_list_request_checks_the_client_before_a_local_file() {
+    let path = std::env::temp_dir().join(format!("rh-url-list-{}.txt", std::process::id()));
+    std::fs::write(&path, "local").unwrap();
+    let url = Url::parse_absolute(&format!("file:///{}", path.to_string_lossy().replace('\\', "/").trim_start_matches('/'))).unwrap();
+    let got = fetcher().request_with_url_list(&Request::get(url));
+    let _ = std::fs::remove_file(&path);
+    assert!(got.is_err(), "a client nobody named read a file");
+}
+
+#[test]
+fn mixed_content_is_blocked_for_an_opaque_client_with_a_secure_creator() {
+    let creator = Url::parse_absolute("https://a.test/").unwrap();
+    let req = Request::get(Url::parse_absolute("http://b.invalid/s.js").unwrap()).with_dest(Destination::Script)
+        .from_client(rabbithole_net::Initiator::Opaque(Some(creator)));
+    let error = fetcher().request(&req).unwrap_err().to_string();
+    assert!(error.contains("Mixed Content"), "{error}");
+}

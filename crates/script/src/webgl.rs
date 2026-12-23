@@ -11,6 +11,7 @@ use rabbithole_webgl::Context;
 use std::collections::HashMap;
 
 const INVALID_OPERATION: u32 = 0x0502;
+const OUT_OF_MEMORY: u32 = 0x0505;
 // Limit a single upload before copying JS-owned bytes. The backend also
 // enforces its own aggregate resource budget across all buffer objects.
 const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -27,12 +28,21 @@ pub(crate) struct DrawingContext {
 }
 
 impl DrawingContext {
-    fn sync(&self, surface: &mut Surface) {
+    /// False when the surface's copy of the buffer could not be allocated.
+    fn sync(&self, surface: &mut Surface) -> bool {
         let (w, h) = self.ctx.dimensions();
         surface.width = w;
         surface.height = h;
         surface.rgba.clear();
-        surface.rgba.extend_from_slice(self.ctx.framebuffer_rgba());
+        let pixels = self.ctx.framebuffer_rgba();
+        if !canvas2d::may_allocate() || surface.rgba.try_reserve_exact(pixels.len()).is_err() {
+            (surface.width, surface.height) = (0, 0);
+            surface.rgba = Vec::new();
+            surface.recharge();
+            return false;
+        }
+        surface.rgba.extend_from_slice(pixels);
+        surface.recharge();
         for pixel in surface.rgba.chunks_exact_mut(4) {
             if !self.alpha {
                 pixel[3] = 255;
@@ -49,6 +59,7 @@ impl DrawingContext {
                 }
             }
         }
+        true
     }
 }
 
@@ -126,7 +137,7 @@ fn byte_source(realm: &mut Realm, value: &Value) -> JsResult<Vec<u8>> {
     if length > MAX_UPLOAD_BYTES {
         return Err(realm.throw_range_error("WebGL upload exceeds the renderer's memory limit"));
     }
-    Ok(crate::fetch::body_bytes_from_value(realm, value)?.0)
+    canvas2d::pixel_bytes(realm, value)
 }
 
 fn limits(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
@@ -163,6 +174,8 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let version = number(realm, args, 5)? as u32;
     let depth = realm.to_boolean(&arg(args, 6));
     let stencil = realm.to_boolean(&arg(args, 7));
+    let _room = canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
+    let before = canvas2d::charged();
     let result = match version {
         1 => Context::new(w, h),
         2 => Context::new_webgl2(w, h),
@@ -177,27 +190,37 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             if !store.surfaces.contains_key(&id) || store.webgl.contexts.contains_key(&id) {
                 return Err(INVALID_OPERATION);
             }
+            if !store.has_room(id, w, h) {
+                return Err(OUT_OF_MEMORY);
+            }
             let context = DrawingContext {
                 ctx,
                 alpha,
                 premultiplied,
             };
-            context.sync(store.surfaces.get_mut(&id).expect("checked canvas"));
+            if !context.sync(store.surfaces.get_mut(&id).expect("checked canvas")) {
+                return Err(OUT_OF_MEMORY);
+            }
             store.webgl.contexts.insert(id, context);
             Ok(Reply::Void)
         })
     });
+    canvas2d::account(realm, before);
     Ok(response(realm, result))
 }
 
 pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
     canvas2d::store(|store| {
+        if !store.has_room(id, w.max(1), h.max(1)) {
+            return Err(OUT_OF_MEMORY);
+        }
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
         record
             .ctx
             .resize(w.max(1), h.max(1))
             .map_err(|e| e.code())?;
         if let Some(surface) = store.surfaces.get_mut(&id) {
+            surface.attr = (w, h);
             record.sync(surface);
         }
         Ok(())
@@ -208,10 +231,11 @@ fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let w = number(realm, args, 1)? as u32;
     let h = number(realm, args, 2)? as u32;
-    Ok(response(
-        realm,
-        resize_surface(id, w, h).map(|_| Reply::Void),
-    ))
+    let _room = canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
+    let before = canvas2d::charged();
+    let result = resize_surface(id, w, h).map(|_| Reply::Void);
+    canvas2d::account(realm, before);
+    Ok(response(realm, result))
 }
 
 fn lose(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {

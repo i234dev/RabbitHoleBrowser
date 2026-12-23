@@ -70,6 +70,10 @@ fn serve(route: impl Fn(&str) -> (&'static str, String) + Send + Sync + 'static)
                 let path = head.split(' ').nth(1).unwrap_or("").to_string();
                 log.lock().unwrap().push((path.clone(), head.to_ascii_lowercase()));
                 let (kind, body) = route(&path);
+                if kind == "redirect" {
+                    let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: {body}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}", body.len());
             });
         }
@@ -397,7 +401,8 @@ fn workers_from_object_urls_keep_their_creators_origin() {
 fn a_sandboxed_document_has_no_storage_estimate_of_its_url() {
     let (own, _) = serve(|path| match path {
         "/app" => ("text/html", "<!doctype html><body><script>window.got = null; onmessage = e => got = e.data; localStorage.setItem('k', 'vvvv');</script><iframe sandbox=allow-scripts src=/child></iframe>".to_string()),
-        _ => ("text/html", "<script>navigator.storage.estimate().then(e => 'usage ' + (e.usage > 0), e => e.name).then(r => parent.postMessage(r, '*'))</script>".to_string()),
+        // The page's own `origin` property does not decide this.
+        _ => ("text/html", "<script>origin = 'https://other.test'; navigator.storage.estimate().then(e => 'usage ' + (e.usage > 0), e => e.name).then(r => parent.postMessage(r, '*'))</script>".to_string()),
     });
     let mut engine = engine();
     let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
@@ -429,4 +434,231 @@ fn an_object_url_frame_inside_srcdoc_inherits_origin_and_policies() {
     let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
     wait(&engine, &mut page, "window.got !== null");
     assert_eq!(eval(&engine, &mut page, "got"), format!("{own},secret,no-eval,false,true"));
+}
+
+#[test]
+fn document_open_from_an_inherited_frame_keeps_the_origins() {
+    let (own, _) = serve(|path| match path {
+        "/blank" => ("text/html", "<!doctype html><body><iframe></iframe>".to_string()),
+        _ => ("text/html", "<!doctype html><body><iframe srcdoc=\"<body>\"></iframe>".to_string()),
+    });
+    let report = "(async () => { window.got = [origin, localStorage.getItem('k'), sessionStorage.getItem('k'), \
+        await (await fetch(window.made)).text(), URL.createObjectURL(new Blob([])).startsWith('blob:' + origin)].join(); })()";
+    for path in ["/blank", "/srcdoc"] {
+        let mut engine = engine();
+        let mut a = engine.load(&format!("{own}{path}"), VIEWPORT).unwrap();
+        wait(&engine, &mut a, "document.querySelector('iframe').contentDocument.body !== null");
+        eval(&engine, &mut a, "localStorage.setItem('k', 'l'); sessionStorage.setItem('k', 's'); window.made = URL.createObjectURL(new Blob(['b'])); \
+            const d = document.querySelector('iframe').contentDocument; const s = d.createElement('script'); \
+            s.textContent = 'parent.document.open()'; d.body.append(s)");
+        wait(&engine, &mut a, "document.querySelector('iframe') === null");
+        assert_ne!(eval(&engine, &mut a, "document.URL"), format!("{own}{path}"), "the frame is the caller");
+        eval(&engine, &mut a, "document.write('<body><p>written</p>'); document.close()");
+        eval(&engine, &mut a, report);
+        wait(&engine, &mut a, "window.got !== undefined");
+        assert_eq!(eval(&engine, &mut a, "got"), format!("{own},l,s,b,true"), "{path}");
+        assert_eq!(eval(&engine, &mut a, "document.body.textContent"), "written", "{path}");
+    }
+}
+
+/// The reverse direction: a frame's document keeps its creator's origin when
+/// the creator opens it.
+#[test]
+fn document_open_of_an_inherited_frame_by_its_creator_keeps_the_origin() {
+    let (own, _) = serve(|_| ("text/html", "<!doctype html><body><iframe></iframe><iframe srcdoc=\"<body>\"></iframe>".to_string()));
+    let mut engine = engine();
+    let mut a = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut a, "frames[1].document.body !== null && frames[1].document.URL === 'about:srcdoc'");
+    eval(&engine, &mut a, "localStorage.setItem('k', 'l'); for (const f of document.querySelectorAll('iframe')) { \
+        const d = f.contentDocument; d.open(); d.write('<script>parent.document.title += [origin, localStorage.getItem(\"k\")].join() + \";\"</scr' + 'ipt>'); d.close(); }");
+    wait(&engine, &mut a, "document.title.split(';').length === 3");
+    assert_eq!(eval(&engine, &mut a, "document.title"), format!("{own},l;{own},l;"));
+}
+
+/// A service worker's script and import requests are made for the client that
+/// registered it: whichever document runs the job, they carry that client's
+/// origin and are listed in no document's resource timing.
+#[test]
+fn service_worker_job_requests_belong_to_the_registering_client() {
+    let (other, seen) = serve(|path| match path {
+        "/frame" => ("text/html", "<!doctype html><body><script>(async () => { \
+            await navigator.serviceWorker.register('/module.js', {type: 'module', scope: '/module/'}); \
+            await navigator.serviceWorker.register('/sw.js'); await navigator.serviceWorker.ready; \
+            parent.postMessage(performance.getEntriesByType('resource').map(e => e.name).join(), '*'); })();</script>".to_string()),
+        "/sw.js" => ("text/javascript", "importScripts('/first.js'); oninstall = () => importScripts('/installed.js');".to_string()),
+        "/module.js" => ("text/javascript", "import './static.js';".to_string()),
+        _ => ("text/javascript", String::new()),
+    });
+    let frame = format!("{other}/frame");
+    let (own, _) = serve(move |_| ("text/html", format!("<!doctype html><body><script>window.got = null; onmessage = e => got = e.data;</script><iframe src=\"{frame}\"></iframe>")));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got !== null");
+    let entries = eval(&engine, &mut page, "got + ',' + performance.getEntriesByType('resource').map(e => e.name).join()");
+    assert!(!entries.contains(".js"), "{entries}");
+    let seen = seen.lock().unwrap();
+    for script in ["/sw.js", "/first.js", "/installed.js", "/module.js", "/static.js"] {
+        let (_, head) = seen.iter().find(|(path, _)| path == script).unwrap_or_else(|| panic!("{script} was not requested"));
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("sec-fetch-site: same-origin"), "{script}: {head}");
+        assert!(!head.contains(&own.to_ascii_lowercase()), "{script}: {head}");
+    }
+}
+
+/// Wait until the server has been asked for `path`; its header block.
+fn requested(engine: &Engine, page: &mut Page, seen: &Seen, path: &str) -> String {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some((_, head)) = seen.lock().unwrap().iter().find(|(p, _)| p == path) {
+            return head.clone();
+        }
+        assert!(Instant::now() < end, "{path} was not requested; console={:?}", page.take_console());
+        engine.tick(page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// What a service worker requests while it handles events is its own, when a
+/// document of another origin is the one running it.
+#[test]
+fn service_worker_event_requests_belong_to_the_worker() {
+    let (other, seen) = serve(|path| match path {
+        "/frame" => ("text/html", "<!doctype html><body><script>navigator.serviceWorker.register('/sw.js').then(() => parent.postMessage('registered', '*'));</script>".to_string()),
+        "/sw.js" => ("text/javascript", "oninstall = e => e.waitUntil(new Promise(done => setTimeout(done, 500)).then(() => { \
+            new WebSocket(location.origin.replace('http', 'ws') + '/socket'); new EventSource('/events'); return fetch('/own-data'); }));".to_string()),
+        _ => ("text/plain", String::new()),
+    });
+    let frame = format!("{other}/frame");
+    let (own, _) = serve(move |_| ("text/html", format!("<!doctype html><body><script>onmessage = () => document.querySelector('iframe').remove();</script><iframe src=\"{frame}\"></iframe>")));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "document.querySelector('iframe') === null");
+    let socket = requested(&engine, &mut page, &seen, "/socket");
+    assert!(socket.contains(&format!("origin: {other}")), "{socket}");
+    for path in ["/events", "/own-data"] {
+        let data = requested(&engine, &mut page, &seen, path);
+        assert!(data.contains("sec-fetch-site: same-origin"), "{path}: {data}");
+    }
+}
+
+/// A module worker's imports are requested for the worker, whatever URL the
+/// importing module has: one it was redirected to, or a data: URL.
+#[test]
+fn service_worker_imports_keep_the_workers_origin() {
+    let (far, far_seen) = serve(|path| match path {
+        "/far.js" => ("text/javascript", "import './deeper.js';".to_string()),
+        _ => ("text/javascript", String::new()),
+    });
+    let (hop, via, deeper) = (format!("{far}/far.js"), format!("{far}/through-data.js"), format!("{far}/deeper.js"));
+    let (own, _) = serve(move |path| match path {
+        "/app" => ("text/html", "<!doctype html><body><script>window.got = null; \
+            navigator.serviceWorker.register('/module.js', {type: 'module'}).then(() => got = 'ok', e => got = String(e));</script>".to_string()),
+        "/module.js" => ("text/javascript", format!("import './hop.js'; import 'data:text/javascript,import \"{via}\"';")),
+        "/hop.js" => ("redirect", hop.clone()),
+        // (A relative import of the redirected module is asked of this server.)
+        "/deeper.js" => ("text/javascript", format!("import '{deeper}';")),
+        _ => ("text/plain", String::new()),
+    });
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got !== null");
+    assert_eq!(eval(&engine, &mut page, "got"), "ok");
+    for path in ["/far.js", "/deeper.js", "/through-data.js"] {
+        let head = requested(&engine, &mut page, &far_seen, path);
+        // Another origin to the worker: asked for the importing module's own
+        // origin, it would read `same-origin`.
+        assert!(head.contains("sec-fetch-site: same-site"), "{path}: {head}");
+    }
+}
+
+/// What a service worker lets through stays the request of the document that
+/// made it, whichever document runs the worker: its origin, its referrer and its
+/// resource timing.
+fn pass_through(parent_runs_scripts: bool) {
+    let (other, seen) = serve(|path| match path {
+        // Asks as soon as it is controlled, while the worker is still activating:
+        // the event is dispatched by whichever document runs the worker then.
+        "/frame" => ("text/html", "<!doctype html><body><script>navigator.serviceWorker.oncontrollerchange = () => { \
+            const worker = new Worker('/worker.js'); \
+            Promise.all([fetch('/data'), new Promise(done => worker.onmessage = done)]).then(() => setTimeout(() => \
+                fetch('/report?' + performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).join()), 50)); \
+          }; navigator.serviceWorker.register('/sw.js');</script>".to_string()),
+        "/sw.js" => ("text/javascript", "onactivate = e => e.waitUntil(clients.claim().then(() => new Promise(done => setTimeout(done, 300)))); onfetch = () => {};".to_string()),
+        "/worker.js" => ("text/javascript", "postMessage('up');".to_string()),
+        _ => ("text/plain", String::new()),
+    });
+    let frame = format!("{other}/frame");
+    // The sandboxed sibling says so if it is ever listed one of those requests.
+    let sibling = format!("<script>setInterval(() => {{ if (performance.getEntriesByType('resource').some(e => /data|worker/.test(e.name))) new Image().src = '{other}/listed-by-sibling'; }}, 5);</script>");
+    let script = if parent_runs_scripts { "<script>setInterval(() => {}, 5);</script>" } else { "" };
+    let (own, _) = serve(move |_| ("text/html", format!("<!doctype html><body>{script}<iframe sandbox='allow-scripts' srcdoc=\"{sibling}\"></iframe><iframe src=\"{frame}\"></iframe>")));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    let report = loop {
+        let found = seen.lock().unwrap().iter().find(|(p, _)| p.starts_with("/report?")).map(|(p, _)| p.clone());
+        if let Some(found) = found { break found; }
+        assert!(Instant::now() < end, "no report: {:#?}; console={:?}", seen.lock().unwrap(), page.take_console());
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    for path in ["/data", "/worker.js"] {
+        assert!(report.contains(path), "{report}");
+        let head = requested(&engine, &mut page, &seen, path);
+        assert!(head.contains("sec-fetch-site: same-origin"), "{path}: {head}");
+        assert!(head.contains(&format!("referer: {other}/frame")), "{path}: {head}");
+        assert!(!head.contains("origin: null"), "{path}: {head}");
+    }
+    for _ in 0..100 {
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let top = eval(&engine, &mut page, "performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).join()");
+    assert!(!top.contains("/data") && !top.contains("/worker.js"), "{top}");
+    assert!(!seen.lock().unwrap().iter().any(|(p, _)| p == "/listed-by-sibling"));
+}
+
+#[test]
+fn service_worker_pass_through_requests_stay_their_documents() {
+    pass_through(true);
+}
+
+#[test]
+fn service_worker_pass_through_requests_stay_their_documents_beside_a_sandbox() {
+    pass_through(false);
+}
+
+/// A data: worker asks as an opaque origin, also when the page it runs in is
+/// controlled by a service worker that lets the request through, and when that
+/// page is sandboxed.
+#[test]
+fn data_workers_stay_opaque_under_a_controlled_and_a_sandboxed_page() {
+    let worker = |server: &str, name: &str| format!("new Worker('data:text/javascript,' + encodeURIComponent(\"fetch('{server}/{name}').then(() => postMessage(1), () => postMessage(0))\"))");
+    let server: Arc<Mutex<String>> = Default::default();
+    let this = server.clone();
+    let (own, seen) = serve(move |path| {
+        let this = this.lock().unwrap().clone();
+        match path {
+            "/controlled" => ("text/html", format!("<!doctype html><body><script>window.got = null; \
+                navigator.serviceWorker.oncontrollerchange = async () => {{ await fetch('/page-data'); {}.onmessage = e => got = e.data; }}; \
+                navigator.serviceWorker.register('/sw.js');</script>", worker(&this, "controlled-asks"))),
+            "/sw.js" => ("text/javascript", "onactivate = e => e.waitUntil(clients.claim()); onfetch = () => {};".to_string()),
+            "/sandboxing" => ("text/html", "<!doctype html><body><iframe sandbox='allow-scripts' src='/sandboxed'></iframe>".to_string()),
+            "/sandboxed" => ("text/html", format!("<!doctype html><body><script>{};</script>", worker(&this, "sandboxed-asks"))),
+            _ => ("text/plain", String::new()),
+        }
+    });
+    *server.lock().unwrap() = own.clone();
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/controlled"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got !== null");
+    // (The control: the page's own request, let through by the same worker.)
+    let data = requested(&engine, &mut page, &seen, "/page-data");
+    assert!(data.contains("sec-fetch-site: same-origin") && !data.contains("origin: null"), "{data}");
+    let mut sandboxing = engine.load(&format!("{own}/sandboxing"), VIEWPORT).unwrap();
+    requested(&engine, &mut sandboxing, &seen, "/sandboxed-asks");
+    for path in ["/controlled-asks", "/sandboxed-asks"] {
+        let head = requested(&engine, &mut page, &seen, path);
+        assert!(head.contains("origin: null") && head.contains("sec-fetch-site: cross-site"), "{path}: {head}");
+    }
 }

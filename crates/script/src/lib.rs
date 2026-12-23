@@ -8,6 +8,7 @@ mod agent;
 pub use node::{is_js_mime, script_block_type, script_reference, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
+pub use canvas2d::{fail_canvas_allocation, canvas_pixel_bytes, override_canvas_budget, take_canvas_peak, take_canvas_growth_requests, canvas_hard_mark};
 mod aria;
 mod compression;
 mod cssom;
@@ -47,6 +48,9 @@ pub use host::{AuxiliaryDocument, FrameDocument};
 pub use frames::FrameProxyDocument;
 mod media;
 pub use media::{set_autoplay_allowed, set_page_hidden};
+/// Test hook: a slow video decoder.
+#[doc(hidden)]
+pub use rabbithole_media::player::delay_pictures as delay_video_pictures;
 #[cfg(target_os = "android")]
 pub use rabbithole_media::disable_avc_in_isolated_renderer;
 /// H.264 decoded by the browser for the isolated Android renderer.
@@ -108,6 +112,8 @@ mod tests_worker_nested_ports;
 mod tests_workers_loading;
 #[cfg(test)]
 mod tests_url_lifetime;
+#[cfg(test)]
+mod tests_canvas_lifetime;
 #[cfg(test)]
 mod tests_canvas_fonts;
 #[cfg(test)]
@@ -642,6 +648,8 @@ impl ScriptHost {
             realm.new_private_symbol(rabbithole_js::JsStr::new("URLSearchParams.url")),
         );
         let state = Rc::new(RefCell::new(HostState {
+            has_been_active: false,
+            activation_until: 0.0,
             indexed_db: None,
             wrappers: HashMap::default(),
             frame_retirement_epoch: 0,
@@ -747,7 +755,6 @@ impl ScriptHost {
             blob_urls: HashMap::default(),
             sockets: Default::default(),
             media: Default::default(),
-            canvases: Default::default(),
             workers: Default::default(),
             worker_info: worker.clone(),
             worker_csp: None,
@@ -1870,7 +1877,7 @@ impl ScriptHost {
     pub fn csp_blocks_script(&mut self, env: &mut dyn HostEnv, node: NodeId, url: Option<&Url>, source: &str) -> bool {
         let n = NodeRef { doc: 0, node };
         self.enter(env, |realm| match url {
-            Some(url) => crate::csp::blocks_script_element(realm, n, url, true, false),
+            Some(url) => crate::csp::blocks_script_element(realm, n, url, true, None),
             None => crate::csp::blocks_inline_script(realm, n, source, true),
         })
     }
@@ -1888,7 +1895,7 @@ impl ScriptHost {
     /// e.g. `img-src`) at the element; returns whether a policy blocks it.
     pub fn csp_report_url(&mut self, env: &mut dyn HostEnv, effective: &str, node: NodeId, url: &Url) -> bool {
         let n = NodeRef { doc: 0, node };
-        self.enter(env, |realm| crate::csp::blocks(realm, effective, url, false, Some(n)))
+        self.enter(env, |realm| crate::csp::blocks(realm, effective, url, None, Some(n)))
     }
 
     /// Report the Content Security Policy violations of a stylesheet:
@@ -1968,12 +1975,14 @@ impl ScriptHost {
     /// Force a garbage collection.
     pub fn gc(&mut self) {
         self.agent.realm_mut().gc();
+        canvas2d::reap();
     }
 
     /// Garbage collector work in idle time (no script running) until
     /// `deadline`; returns whether collector work remains (see
     /// `Realm::gc_idle`).
     pub fn gc_idle(&mut self, deadline: std::time::Instant) -> bool {
+        canvas2d::reap();
         self.agent.realm_mut().gc_idle(deadline)
     }
 
@@ -2034,7 +2043,10 @@ impl Drop for ScriptHost {
         if let Some(e) = agent::table_mut(self.agent.realm_mut()).and_then(|t| t.entries.get_mut(self.index as usize)).and_then(Option::as_mut) {
             e.attached = false;
         }
-        if self.shares_agent() {
+        let alone = !self.shares_agent();
+        let nodes: Vec<_> = self.state.borrow().wrappers.values().copied().collect();
+        canvas2d::document_gone(self.agent.realm_mut(), self.serial, &nodes, alone);
+        if !alone {
             agent::release_document(&self.state);
             agent::make_weak(self.agent.realm_mut(), self.index, &self.state);
         }

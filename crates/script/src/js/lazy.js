@@ -14,6 +14,7 @@
     cloneCodec: g.__rhClone, stringify: JSON.stringify, parse: JSON.parse,
     uniformLength: getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), 'length').get,
     truncateOffset: Math.trunc, finiteOffset: Number.isFinite,
+    create, PixelView: Uint8ClampedArray, ByteView: Uint8Array,
   };
   function register(module, globals, hooks = '') {
     const names = globals.split(' ');
