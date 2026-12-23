@@ -27,6 +27,13 @@ pub(super) struct DocumentState {
     tab_input: Option<Instant>,
 }
 
+/// Keys that are no user activation: Escape and the bare modifier and lock
+/// keys, by the names the window system's keys are given.
+fn is_passive_key(key: &str) -> bool {
+    matches!(key, "Escape" | "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "Super" | "Hyper"
+        | "CapsLock" | "NumLock" | "ScrollLock" | "Fn" | "FnLock" | "Symbol" | "SymbolLock")
+}
+
 fn same_target(a: &Url, b: &Url) -> bool {
     a.without_fragment().to_string() == b.without_fragment().to_string()
 }
@@ -58,7 +65,7 @@ impl DocumentState {
                 self.tab_input = self.input;
                 return;
             }
-            ToContent::Key(KeyInput { pressed: true, key, .. }) if key != "Escape" => {
+            ToContent::Key(KeyInput { pressed: true, key, .. }) if !is_passive_key(key) => {
                 self.input = Some(Instant::now());
                 self.tab_input = self.input;
                 return;

@@ -6108,7 +6108,10 @@ pub(crate) mod tests {
         assert_eq!(opens(scroll), 0, "a scroll");
         assert_eq!(opens(vec![touch(TouchPhase::Start), touch(TouchPhase::Cancel)]), 0, "a cancelled touch");
         assert_eq!(opens(vec![down(2), up(2)]), 0, "the right button");
-        assert_eq!(opens(vec![key("Escape")]), 0, "Escape");
+        for bare in ["Escape", "Control", "Shift", "Alt", "AltGraph", "Meta", "Super", "Hyper", "CapsLock", "NumLock", "ScrollLock", "Fn", "FnLock", "Symbol", "SymbolLock"] {
+            assert_eq!(opens(vec![key(bare)]), 0, "{bare}");
+        }
+        assert_eq!(opens(vec![key("Control"), down(0), up(0)]), 1, "Ctrl and a press");
         assert_eq!(opens(vec![touch(TouchPhase::Start), touch(TouchPhase::End), down(0), up(0)]), 1, "a tap");
         assert_eq!(opens(vec![down(1), up(1)]), 1, "the middle button");
         assert_eq!(opens(vec![key("Enter")]), 1, "Enter");
