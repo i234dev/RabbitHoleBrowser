@@ -716,10 +716,9 @@ fn scroll_snapshots(page: &Page) -> HashMap<NodeId, ScrollSnapshot> {
         }
         s.snapped = [targets.iter().any(|t| t.0 == Some(n)), targets.iter().any(|t| t.1 == Some(n))];
         if Some(n) == html {
-            let vp = page.viewport;
-            let max = ((page.content_width() - vp.width).max(0.0), (page.content_height() - vp.height).max(0.0));
-            let (x, y) = page.page_scroll;
-            s.root_scrollable = Some([y > 0.5, x < max.0 - 0.5, y < max.1 - 0.5, x > 0.5]);
+            // (The horizontal end is negative when the page extends to the left.)
+            let (end, (x, y)) = (page.viewport_scroll_end(), page.page_scroll);
+            s.root_scrollable = Some([y > 0.5, x < end.0.max(0.0) - 0.5, y < end.1 - 0.5, x > end.0.min(0.0) + 0.5]);
         }
         out.insert(n, s);
     }
@@ -748,8 +747,7 @@ fn initial_position(page: &Page, html: NodeId, node: Option<NodeId>, d: NodeId, 
     let (port, origin, offset, max, axes) = match node {
         None => {
             let vp = page.viewport;
-            let max = ((page.content_width() - vp.width).max(0.0), (page.content_height() - vp.height).max(0.0));
-            ((vp.width, vp.height), (0.0, 0.0), (0.0, 0.0), max, rabbithole_layout::tree::ScrollAxes::default())
+            ((vp.width, vp.height), (0.0, 0.0), (0.0, 0.0), page.viewport_scroll_end(), rabbithole_layout::tree::ScrollAxes::default())
         }
         Some(n) => {
             let (b, p, axes) = page.layout.scrollport(&page.doc, n)?;

@@ -57,3 +57,25 @@ fn containers_without_scroll_state_are_not_laid_out_early() {
     e.update_rendering(&mut page);
     assert_eq!(layouts(&page), before);
 }
+
+#[test]
+fn a_vertical_root_knows_that_the_viewport_scrolls_leftwards() {
+    let (e, mut page) = load("<!doctype html><style>:root { container-type: scroll-state; writing-mode: vertical-rl } body { margin: 0; width: 2000px } @container scroll-state(scrollable: left) { #t { --l: left } } @container scroll-state(scrollable: right) { #t { --r: right } }</style><div id=t></div>");
+    let sides = "getComputedStyle(t).getPropertyValue('--l') + '|' + getComputedStyle(t).getPropertyValue('--r')";
+    let get = |e: &Engine, page: &mut Page| e.eval_in_page(page, sides).trim_matches(|c| c == '\'' || c == '"').to_string();
+    assert_eq!(get(&e, &mut page), "left|");
+    e.eval_in_page(&mut page, "scrollTo(-500, 0)");
+    frame(&e, &mut page);
+    assert_eq!(get(&e, &mut page), "left|right");
+    e.eval_in_page(&mut page, "scrollTo(-5000, 0)");
+    frame(&e, &mut page);
+    assert_eq!(get(&e, &mut page), "|right");
+}
+
+#[test]
+fn an_initial_scroll_target_to_the_left_is_shown() {
+    let (e, mut page) = load("<!doctype html><style>:root { writing-mode: vertical-rl } body { margin: 0; width: 3000px } #t { position: absolute; left: -1500px; top: 0; width: 100px; height: 100px; scroll-initial-target: nearest }</style><div id=t></div>");
+    let x: f32 = e.eval_in_page(&mut page, "String(scrollX)").trim_matches(|c| c == '\'' || c == '"').parse().unwrap();
+    let left: f32 = e.eval_in_page(&mut page, "String(t.getBoundingClientRect().left)").trim_matches(|c| c == '\'' || c == '"').parse().unwrap();
+    assert!(x < 0.0 && (0.0..=700.0).contains(&left), "{x} {left}");
+}

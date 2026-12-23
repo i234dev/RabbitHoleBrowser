@@ -63,3 +63,12 @@ fn horizontal_root_keeps_its_origin_at_the_top_left() {
     assert_eq!(scroll_to(&e, &mut page, 5000, 5000), "1200,1400");
     assert_eq!(eval(&e, &mut page, "document.documentElement.scrollLeft = -40; scrollX"), "0");
 }
+
+#[test]
+fn an_abspos_escaping_a_clipping_box_leftwards_can_be_scrolled_to() {
+    let html = "<!doctype html><style>html { writing-mode: vertical-rl } body { margin: 0 }</style><div style='overflow: hidden; width: 100px; height: 100px'><div style='position: absolute; left: -2000px; top: 0; width: 50px; height: 50px'></div></div>";
+    let mut e = Engine::new_bundled_fonts_only();
+    e.scripting = true;
+    let mut page = e.load_html(html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    assert_eq!(scroll_to(&e, &mut page, -100000, 0), "-2000,0");
+}

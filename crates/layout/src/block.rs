@@ -4525,6 +4525,13 @@ fn document_extent(b: &LayoutBox) -> Option<[f32; 4]> {
     }
     let mut out = of_rect(b.rect);
     let (clip_x, clip_y) = b.overflow_clip_axes();
+    // Absolutely positioned descendants whose containing block is above a
+    // clipping box are neither clipped nor scrolled by it.
+    if (clip_x || clip_y) && !b.no_abs_below && !b.style.establishes_abs_containing_block() {
+        if let Some(e) = escaping_extent(b) {
+            add(&mut out, e);
+        }
+    }
     if clip_x && clip_y {
         return out;
     }
@@ -4535,17 +4542,39 @@ fn document_extent(b: &LayoutBox) -> Option<[f32; 4]> {
     for e in b.children.iter().filter_map(document_extent) {
         add(&mut inner, e);
     }
-    if let Some(mut e) = inner {
-        // (A wrapper's children are in its transposed space.)
-        if let Some(m) = b.wm_transform {
-            let r = rabbithole_gfx::path::transform_rect_bounds(&m, Rect::new(e[0], e[1], e[2] - e[0], e[3] - e[1]));
-            e = [r.x, r.y, r.right(), r.bottom()];
-        }
+    if let Some(e) = inner {
+        let mut e = out_of_wrapper(b, e);
         if clip_x { (e[0], e[2]) = (e[0].max(b.rect.x), e[2].min(b.rect.right())); }
         if clip_y { (e[1], e[3]) = (e[1].max(b.rect.y), e[3].min(b.rect.bottom())); }
         add(&mut out, e);
     }
     out
+}
+
+/// Extent `e` of the contents of `b` in the coordinates `b` lives in (a
+/// writing mode wrapper's children are in its transposed space).
+fn out_of_wrapper(b: &LayoutBox, e: [f32; 4]) -> [f32; 4] {
+    let Some(m) = b.wm_transform else { return e };
+    let r = rabbithole_gfx::path::transform_rect_bounds(&m, Rect::new(e[0], e[1], e[2] - e[0], e[3] - e[1]));
+    [r.x, r.y, r.right(), r.bottom()]
+}
+
+/// The [`document_extent`] of the absolutely positioned boxes under `b` that
+/// its boxes do not contain, in the coordinates `b` lives in.
+fn escaping_extent(b: &LayoutBox) -> Option<[f32; 4]> {
+    b.children
+        .iter()
+        .filter_map(|c| {
+            if c.flow == Flow::Absolute {
+                (c.style.position != Position::Fixed).then(|| document_extent(c)).flatten()
+            } else if c.no_abs_below || c.style.establishes_abs_containing_block() {
+                None
+            } else {
+                escaping_extent(c)
+            }
+        })
+        .reduce(|a, e| [a[0].min(e[0]), a[1].min(e[1]), a[2].max(e[2]), a[3].max(e[3])])
+        .map(|e| out_of_wrapper(b, e))
 }
 
 /// The [`bounds`] of the absolutely positioned boxes under `b` that its
