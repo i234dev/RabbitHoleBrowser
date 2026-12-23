@@ -3,6 +3,7 @@
 use super::*;
 use crate::value::V;
 use crate::realm::SYM_TO_STRING_TAG;
+use super::typed_array::typed_array_length;
 
 pub fn register(realm: &mut Realm) {
     let j = realm.new_object();
@@ -43,7 +44,7 @@ fn raw_json(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     if matches!(u[0], 0x7b | 0x5b) {
         return Err(realm.new_error("SyntaxError", "JSON.rawJSON cannot create objects or arrays"));
     }
-    let mut p = Parser { s: u, pos: 0 };
+    let mut p = Parser { s: u, pos: 0, bare: false };
     p.value(realm, 0)?;
     p.ws();
     if p.pos < p.s.len() {
@@ -84,6 +85,8 @@ impl ParseRecord {
 struct Parser<'a> {
     s: &'a [u16],
     pos: usize,
+    /// Objects are created without a prototype (engine-internal records).
+    bare: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -117,7 +120,7 @@ impl<'a> Parser<'a> {
             None => self.err(realm, "Unexpected end of JSON input"),
             Some(c) if c == b'{' as u16 => {
                 self.pos += 1;
-                let obj = realm.new_object();
+                let obj = if self.bare { realm.new_object_with_proto(None) } else { realm.new_object() };
                 self.ws();
                 if self.peek() == Some(b'}' as u16) {
                     self.pos += 1;
@@ -374,7 +377,7 @@ impl<'a> Parser<'a> {
 fn parse(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = realm.to_string(arg(args, 0))?;
     let reviver = arg(args, 1);
-    let mut p = Parser { s: text.as_units(), pos: 0 };
+    let mut p = Parser { s: text.as_units(), pos: 0, bare: false };
     if !realm.is_callable(&reviver) {
         let v = p.value(realm, 0)?;
         p.ws();
@@ -666,4 +669,136 @@ fn stringify(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
     } else {
         Ok(Value::Undefined)
     }
+}
+
+// ---- Engine-internal records (structured clone and message envelopes)
+//
+// The same text as JSON, produced and read without running or looking up
+// anything a script can change.
+
+/// Secret bytes a script holds only as an opaque object (a CryptoKey's key
+/// material). `encode_record` writes them out; nothing else in a script's
+/// reach reads them unless `extractable`.
+pub struct SecretBytes {
+    pub bytes: Vec<u8>,
+    pub extractable: bool,
+    /// Whether `extractable` has been decided (it is decided once).
+    pub sealed: bool,
+}
+
+/// The JSON text of a record the engine's own script built: own data
+/// properties only, with no `toJSON`, getter or prototype lookup. Arrays are
+/// read by their own elements and typed arrays are written as arrays of
+/// numbers.
+pub fn encode_record(realm: &mut Realm, value: &Value) -> JsResult<JsStr> {
+    let mut out = String::new();
+    if !encode(realm, value, &mut out)? {
+        out.push_str("null");
+    }
+    Ok(JsStr::new(&out))
+}
+
+/// The record in `text`: its objects have no prototype.
+pub fn decode_record(realm: &mut Realm, text: &JsStr) -> JsResult<Value> {
+    let mut p = Parser { s: text.as_units(), pos: 0, bare: true };
+    let value = p.value(realm, 0)?;
+    p.ws();
+    if p.pos < p.s.len() {
+        return p.err(realm, "Unexpected non-whitespace character after JSON");
+    }
+    Ok(value)
+}
+
+fn encode_number(n: f64, out: &mut String) {
+    if n.is_finite() {
+        out.push_str(&number_to_string(n));
+    } else {
+        out.push_str("null");
+    }
+}
+
+/// The value of an own data property.
+fn own_data(realm: &Realm, id: ObjectId, key: &PropertyKey) -> Value {
+    realm.get_own_property(id, key).filter(|p| !p.is_accessor()).map_or(Value::Undefined, |p| p.value)
+}
+
+/// Returns false for a value that has no text (undefined, functions, symbols).
+fn encode(realm: &mut Realm, value: &Value, out: &mut String) -> JsResult<bool> {
+    if crate::stack::exhausted() {
+        return realm.range_error("Maximum call stack size exceeded");
+    }
+    match value.v() {
+        V::Null => out.push_str("null"),
+        V::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        V::String(s) => quote(&s, out),
+        V::Number(n) => encode_number(n, out),
+        V::BigInt(_) => return realm.type_error("Do not know how to serialize a BigInt"),
+        V::Object(_) if realm.is_callable(value) => return Ok(false),
+        V::Object(id) => {
+            if let Some(secret) = realm.host_data::<SecretBytes>(id) {
+                out.push('[');
+                for (i, byte) in secret.bytes.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&byte.to_string());
+                }
+                out.push(']');
+                return Ok(true);
+            }
+            let (array, view) = match &realm.obj(id).kind {
+                ObjectKind::Array { length, .. } => (Some(*length), None),
+                ObjectKind::TypedArray(view) => (None, Some((**view).clone())),
+                _ => (None, None),
+            };
+            if let Some(length) = array {
+                out.push('[');
+                for i in 0..length {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let item = own_data(realm, id, &PropertyKey::index(i));
+                    if !encode(realm, &item, out)? {
+                        out.push_str("null");
+                    }
+                }
+                out.push(']');
+            } else if let Some(view) = view {
+                out.push('[');
+                for i in 0..typed_array_length(realm, &view) {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    match typed_array_get(realm, &view, i).as_ref().map(Value::v) {
+                        Some(V::Number(n)) => encode_number(n, out),
+                        _ => out.push_str("null"),
+                    }
+                }
+                out.push(']');
+            } else {
+                let members: Vec<(PropertyKey, Value)> = realm.obj(id).props.iter()
+                    .filter(|(k, p)| k.as_str().is_some() && p.flags & ENUMERABLE != 0 && !p.is_accessor())
+                    .map(|(k, p)| (k.clone(), p.value.clone()))
+                    .collect();
+                out.push('{');
+                let mut any = false;
+                for (key, item) in members {
+                    let mark = out.len();
+                    if any {
+                        out.push(',');
+                    }
+                    quote(key.as_str().unwrap(), out);
+                    out.push(':');
+                    if encode(realm, &item, out)? {
+                        any = true;
+                    } else {
+                        out.truncate(mark);
+                    }
+                }
+                out.push('}');
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
