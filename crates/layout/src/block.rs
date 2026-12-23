@@ -1646,7 +1646,10 @@ impl<'a> Layouter<'a> {
         if let Some(fill) = quirk_fill {
             h = h.max(fill);
         }
-        h = self.clamp_height(&hstyle, h, cb.height, pb_v);
+        // (`min-height` and `max-height` do not apply to table cells.)
+        if b.kind != BoxKind::TableCell {
+            h = self.clamp_height(&hstyle, h, cb.height, pb_v);
+        }
         if b.formatting == Formatting::Table && !b.table_tracks_collapsed {
             // `max-height` cannot shrink a table under its contents
             // (CSS Tables 3 §3.9.2).

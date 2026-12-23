@@ -160,6 +160,15 @@ fn a_zero_width_or_height_is_a_natural_dimension_of_an_svg_image() {
 }
 
 #[test]
+fn table_cells_inherit_the_vertical_alignment_of_their_row() {
+    let html = "<!doctype html><style>body { margin: 0 } table { border-spacing: 0 } td { padding: 0 } \
+        span { display: block; height: 10px }</style>\
+        <table><tr style='vertical-align: bottom'><td style='height: 50px'><span id=a></span></td></tr></table>\
+        <table><tr><td style='height: 50px'><span id=b></span></td></tr></table>";
+    assert_eq!(offsets(html, "#a, #b", "Top"), "40 20");
+}
+
+#[test]
 fn an_orthogonal_control_with_a_percentage_height_is_compressible() {
     let html = "<!doctype html><div style='display: flex; flex-direction: column; height: 300px; width: 40px'>\
         <div style='flex: 0 0 200px'></div>\
@@ -180,4 +189,12 @@ fn a_scroll_container_keeps_its_central_baseline_inside_its_border_box() {
 fn a_column_has_the_baseline_of_its_first_box_not_of_a_box_pulled_above_it() {
     let multicol = "<div style='columns: 1; width: 40px'><div style='padding-top: 30px'><s></s></div><div style='margin-top: -50px'><s></s></div></div>";
     assert_eq!(offsets(&baseline_row("first baseline", multicol), ".probe", "Top"), "30");
+}
+
+#[test]
+fn table_cells_ignore_min_and_max_height() {
+    let html = "<!doctype html><style>body { margin: 0 } table { border-spacing: 0 } td { padding: 0; line-height: 20px }</style>\
+        <table><tr><td class=c style='min-height: 80px'>x</td></tr></table>\
+        <table><tr><td class=c style='max-height: 5px'>x</td></tr></table>";
+    assert_eq!(offsets(html, ".c", "Height"), "20 20");
 }
