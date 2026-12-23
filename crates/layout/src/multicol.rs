@@ -718,6 +718,9 @@ struct Collector {
     deltas: std::collections::VecDeque<f32>,
     /// Boxes with cloned decorations, in tree order.
     clones: Vec<Cloned>,
+    /// The events of the blocks only margins separate from their
+    /// previous sibling, in order.
+    margins: Vec<usize>,
 }
 
 impl Collector {
@@ -762,7 +765,9 @@ impl Collector {
             forced,
             avoid_before,
             avoid_inside: mc::avoids_column_break(s.break_inside),
-            keep: 0.0,
+            // (There is no breakpoint inside the start border; there is
+            // inside the padding, as in browsers.)
+            keep: s.border_width.top,
             prev,
             mt: c.margin.top,
             solid: false,
@@ -856,6 +861,8 @@ impl Collector {
         let mut rows = b.flex_rows().iter();
         let mut current = None;
         let mut started = false;
+        // The border box end and bottom margin of the previous block.
+        let mut above: Option<(f32, f32)> = None;
         for FlexMember { item: i, first: new_line, reserve, stretch } in b.break_order() {
             let later_column = new_line && b.flex_rows().is_empty() && started;
             if new_line {
@@ -935,6 +942,13 @@ impl Collector {
                     let forced = before == BreakBetween::Force;
                     let avoid_before = before == BreakBetween::Avoid;
                     let here = self.evs.len() as u32;
+                    if b.formatting == Formatting::Block {
+                        let gap = above.map_or(0.0, |(bottom, _)| c.rect.y - bottom);
+                        if gap > EPS && above.is_some_and(|(_, margin)| gap <= margin.max(c.margin.top) + EPS) {
+                            self.margins.push(here as usize);
+                        }
+                        above = Some((c.rect.bottom(), c.margin.bottom));
+                    }
                     if fragmentable(c) {
                         let fixed = fixed_flex_box(b.formatting, b.style.flex_direction, c) || overflows_height(c);
                         self.container(c, forced, avoid_before, prev, fixed);
@@ -990,6 +1004,8 @@ struct Marks {
     clipped: Vec<bool>,
     /// Empty when nothing in the flow clones its decorations.
     insets: Vec<Inset>,
+    /// See [`Collector::margins`].
+    margins: Vec<usize>,
     /// (top, bottom) of the positioned boxes whose containing block is
     /// inside the flow: balanced columns are tall enough for them.
     positioned: Vec<(f32, f32)>,
@@ -1243,6 +1259,29 @@ fn paginate(evs: &[Ev], marks: &Marks, a: usize, b: usize, g: &Geometry, off0: f
         };
         (off - space).max(pos[at])
     };
+    // The margin between a box and its previous sibling that a column
+    // ends in is truncated (CSS Fragmentation 3 §5.2): how far the box
+    // at flow position `t` moves back to the start of the next column.
+    let truncated = |i: usize, prev: u32, t: f32, off: f32| -> Option<f32> {
+        if prev == NONE || !marks.insets.is_empty() || marks.margins.binary_search(&i).is_err() {
+            return None;
+        }
+        let prev = prev as usize;
+        let bottom = match evs[prev] {
+            Ev::Leaf { bottom, .. } => bottom,
+            Ev::Start { .. } => match evs.get(ends[prev]) {
+                Some(&Ev::End { bottom, .. }) => bottom,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let bottom = bottom + off;
+        if bottom <= g.y0 + EPS {
+            return None;
+        }
+        let edge = g.end(g.end_column(bottom));
+        (bottom <= edge + EPS && t > edge + EPS).then_some(edge - t)
+    };
     while i < b {
         if budget == 0 {
             break;
@@ -1399,6 +1438,11 @@ fn paginate(evs: &[Ev], marks: &Marks, a: usize, b: usize, g: &Geometry, off0: f
             }
             Ev::End { .. } => {}
             Ev::Start { top, h, edge, forced, avoid_before, avoid_inside, keep, prev, mt, solid } => {
+                if let Some(back) = truncated(i, prev, top + off, off).filter(|_| !forced && force_at != i) {
+                    struts[i] += back;
+                    pushes.push((i, i, back));
+                    off += back;
+                }
                 let t = top + off;
                 let k = g.col(t).max(floor);
                 let avoid_inside = avoid_inside || solid;
@@ -1465,6 +1509,11 @@ fn paginate(evs: &[Ev], marks: &Marks, a: usize, b: usize, g: &Geometry, off0: f
                 }
             }
             Ev::Leaf { top, bottom, forced, avoid_before, prev, mt, line } => {
+                if let Some(back) = truncated(i, prev, top + off, off).filter(|_| !forced && force_at != i) {
+                    struts[i] += back;
+                    pushes.push((i, i, back));
+                    off += back;
+                }
                 let t = top + off;
                 let bt = bottom + off;
                 let k = g.col(t).max(floor);
@@ -1931,9 +1980,9 @@ impl Mover<'_> {
         if parallel {
             // Its contents are a parallel flow: they break by the same
             // rules as the content of the columns.
-            let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: u32::from(c.overflow_clip_axes().1), deltas: Default::default(), nested: 1, clones: Vec::new() };
+            let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: u32::from(c.overflow_clip_axes().1), deltas: Default::default(), nested: 1, clones: Vec::new(), margins: Vec::new() };
             collector.contents(c);
-            let marks = Marks { insets: clone_insets(&collector.evs, &collector.clones), clipped: std::mem::take(&mut collector.clipped), positioned: Vec::new() };
+            let marks = Marks { insets: clone_insets(&collector.evs, &collector.clones), clipped: std::mem::take(&mut collector.clipped), positioned: Vec::new(), margins: std::mem::take(&mut collector.margins) };
             let plan = paginate(&collector.evs, &marks, 0, collector.evs.len(), &self.g, off);
             let sets = [Set { first: 0, end: collector.evs.len(), g: self.g, flow_end: f32::INFINITY }];
             let mut sub = Mover { evs: &collector.evs, insets: &marks.insets, minimum, struts: &plan.struts, sets: &sets, spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), fixed_owner: if c.style.establishes_fixed_containing_block() { Some(Positioned::new(c, off, None, minimum)) } else { self.fixed_owner }, first: None, locked: &plan.locked, lock: None, nested: 1, changed: false, misplaced: Vec::new() };
@@ -2866,12 +2915,12 @@ fn overflows(b: &LayoutBox, end: f32) -> bool {
 }
 
 fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, p: FlowParams) -> (Vec<RowOut>, f32, Vec<(rabbithole_dom::NodeId, f32)>, bool) {
-    let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: 0, deltas, nested: 0, clones: Vec::new() };
+    let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: 0, deltas, nested: 0, clones: Vec::new(), margins: Vec::new() };
     collector.contents(root);
     let evs = collector.evs;
     let mut positioned = Vec::new();
     positioned_extents(root, false, &mut positioned);
-    let marks = Marks { insets: clone_insets(&evs, &collector.clones), clipped: collector.clipped, positioned };
+    let marks = Marks { insets: clone_insets(&evs, &collector.clones), clipped: collector.clipped, margins: collector.margins, positioned };
     let n = p.n.max(1) as usize;
     let floor = |h: f32| h.max(1.0);
     let mut struts = vec![0.0f32; evs.len()];
@@ -3215,7 +3264,7 @@ mod tests {
     }
 
     fn plain() -> Marks {
-        Marks { clipped: Vec::new(), insets: Vec::new(), positioned: Vec::new() }
+        Marks { clipped: Vec::new(), insets: Vec::new(), margins: Vec::new(), positioned: Vec::new() }
     }
 
     fn leaf(top: f32, bottom: f32) -> Ev {

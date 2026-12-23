@@ -1599,3 +1599,21 @@ fn positioned_boxes_of_nested_columns_follow_the_outer_columns() {
     let union = a.pieces.iter().fold(a.pieces[0].rect, |u, p| u.union(&p.rect));
     assert!(close(union.x, o.x) && close(union.w, 100.0) && close(union.h, 100.0), "{:?}", a.pieces);
 }
+
+#[test]
+fn a_margin_a_column_ends_in_is_truncated() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:100px; height:100px; column-fill:auto">
+        <div style="height:100px; margin-bottom:50px"></div><div id=b style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    let (mc, b) = (fx.rect(&tree, "mc"), fx.rect(&tree, "b"));
+    assert!(close(b.y, mc.y) && close(b.x, mc.x + 50.0), "{b:?}");
+}
+
+#[test]
+fn a_start_border_that_does_not_fit_moves_the_box_to_the_next_column() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:100px; height:100px; column-fill:auto">
+        <div style="height:95px"></div><div id=b style="height:40px; border-top:10px solid"></div></div>"#);
+    let tree = fx.layout();
+    let (mc, b) = (fx.rect(&tree, "mc"), fx.rect(&tree, "b"));
+    assert!(close(b.y, mc.y) && close(b.x, mc.x + 50.0) && close(b.h, 50.0), "{b:?}");
+}
