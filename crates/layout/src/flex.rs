@@ -1096,12 +1096,17 @@ impl<'a> Layouter<'a> {
         }
         .max(0.0);
 
+        // A compressible replaced element with a percentage preferred or
+        // maximum size contributes that size with the percentage as zero
+        // (CSS Sizing 3 §5.2.2), not its content's.
+        let compressed = [size_prop, max_prop].into_iter().filter(|l| l.has_percent()).filter_map(|l| resolve_size(l, Some(0.0), bb, pb_main)).reduce(f32::min)
+            .filter(|_| self.compressible(&b.children[idx]));
         // §4.5 automatic minimum size.
         let auto_min = || -> f32 {
             if is_scroll_container(&child_style) {
                 return 0.0;
             }
-            let mut content_based = content_min;
+            let mut content_based = compressed.unwrap_or(content_min);
             // Definite min/max cross sizes limit it through the ratio.
             if ratio.is_some() {
                 if let Some(hi) = transfer(cross_max).filter(|v| v.is_finite()) {
@@ -1194,7 +1199,10 @@ impl<'a> Layouter<'a> {
                 return c;
             }
         }
-        let original = if unconstrain {
+        // (A column's orthogonal item with a percentage height is measured
+        // without it: its content is not that percentage.)
+        let free_wrapper = child.wm_wrapper && axis == Axis::Column && size.has_percent();
+        let original = if unconstrain || free_wrapper {
             let original = (child.style.clone(), child.intrinsic_cache.take());
             let mut style = (*child.style).clone();
             match axis {
@@ -1208,7 +1216,15 @@ impl<'a> Layouter<'a> {
         // box's own logical block size (its physical width) either.
         // (A column measures the wrapped box laid out at its own inline
         // size: an intrinsic keyword there is the content measure.)
-        let inner_original = if child.wm_wrapper && axis == Axis::Row {
+        let inner_original = if free_wrapper {
+            child.children.first_mut().map(|r| {
+                let original = (r.style.clone(), r.intrinsic_cache.take(), r.layout_cache.take());
+                let mut style = (*r.style).clone();
+                style.width = Length::Auto;
+                r.style = std::rc::Rc::new(style);
+                (original, child.intrinsic_cache.take())
+            })
+        } else if child.wm_wrapper && axis == Axis::Row {
             child.children.first_mut().filter(|r| matches!(r.style.height, Length::Px(_)) || r.style.min_height != Length::Auto || r.style.max_height != Length::Auto).map(|r| {
                 let original = (r.style.clone(), r.intrinsic_cache.take(), r.layout_cache.take());
                 let mut style = (*r.style).clone();
@@ -1423,6 +1439,22 @@ impl<'a> Layouter<'a> {
         it.ascent = child.first_baseline().unwrap_or(synthesized) - margin_top;
         if it.last_baseline {
             it.below = margin_bottom - child.last_baseline().unwrap_or(synthesized);
+        }
+    }
+
+    /// Whether `b` is a compressible form control (CSS Sizing 3 §5.2.1):
+    /// one with a value of its own, not a button or a toggle. (Images keep
+    /// their content size suggestion, §4.5 taking the smaller of it and
+    /// the resolved size.)
+    fn compressible(&self, b: &LayoutBox) -> bool {
+        // (An orthogonal control is inside its writing-mode wrapper.)
+        let b = if b.wm_wrapper { b.children.first().unwrap_or(b) } else { b };
+        // (Sliders are widgets, known by their node only.)
+        let Some(node) = b.abs_node() else { return false };
+        match self.ctx.doc.tag(node) {
+            Some("textarea" | "select") => true,
+            Some("input") => !matches!(crate::build::input_type(self.ctx.doc, node).as_str(), "button" | "submit" | "reset" | "checkbox" | "radio"),
+            _ => false,
         }
     }
 

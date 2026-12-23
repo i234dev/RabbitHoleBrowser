@@ -124,6 +124,23 @@ fn keyword_height_limits_bound_a_definite_height_of_flex_and_grid_containers() {
 }
 
 #[test]
+fn a_control_with_a_percentage_size_is_compressible_as_a_flex_item() {
+    let html = "<!doctype html><style>body { margin: 0 } .f { display: flex; width: 300px } .s { flex: 0 0 200px } \
+        input { min-inline-size: auto; appearance: none; border: 0; padding: 0; margin: 0 }</style>\
+        <div class=f><div class=s></div><input class=t style='width: 100%'></div>\
+        <div class=f><div class=s></div><input class=t type=number style='width: calc(140px + 100%)'></div>";
+    assert_eq!(offsets(html, ".t", "Width"), "100 140");
+}
+
+#[test]
+fn an_orthogonal_control_with_a_percentage_height_is_compressible() {
+    let html = "<!doctype html><div style='display: flex; flex-direction: column; height: 300px; width: 40px'>\
+        <div style='flex: 0 0 200px'></div>\
+        <input id=a style='writing-mode: vertical-lr; height: 100%; appearance: none; border: 0; padding: 0; margin: 0'></div>";
+    assert_eq!(offsets(html, "#a", "Height"), "100");
+}
+
+#[test]
 fn a_scroll_container_keeps_its_central_baseline_inside_its_border_box() {
     let html = "<!doctype html><style>body { margin: 0 } .t { display: flex; position: relative; writing-mode: vertical-rl; \
         line-height: 0; font-size: 20px; inline-size: 100px; align-items: last baseline } span { display: inline-block; width: 1em; height: 1em }</style>\
