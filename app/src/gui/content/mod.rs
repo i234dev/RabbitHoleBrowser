@@ -473,6 +473,9 @@ pub enum FromContent {
     Crashed(String),
     /// Answer to `ToContent::ShortcutLinks`.
     ShortcutLinks(crate::gui::shortcut::PageLinks),
+    /// The history entry the UI is on is another document after all: load
+    /// it as the UI recorded it.
+    ReloadEntry(Url),
 }
 
 /// Callback receiving a tab's messages: (tab id, epoch, message). Called

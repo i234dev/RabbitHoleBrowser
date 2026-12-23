@@ -84,8 +84,9 @@ impl DocumentState {
             request.cache = source.cache;
         }
         request.referrer_policy = source.referrer_policy;
+        // Only a browser page in a process without web sites acts for the user.
         let own = self.committed.as_ref().map_or_else(Initiator::default, |url| {
-            if Initiator::is_browser_page(url) { Initiator::Browser } else { Initiator::of(url) }
+            if Initiator::is_browser_page(url) && scope.primary_url().is_none() { Initiator::Browser } else { Initiator::of(url) }
         });
         request.set_client(match source.client() {
             Initiator::Page(url) if self.believes(url, scope) => source.client().clone(),
@@ -187,5 +188,23 @@ impl DocumentState {
             self.committed = Some(url.clone());
         }
         allowed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_browser_page_in_a_web_process_does_not_act_for_the_user() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let target = Request::get(url("https://a.test/next")).from_client(Initiator::Browser);
+        for (keys, page, browser) in [("internal:", "about:bookmarks", true), ("https://a.test", "about:reader?x", false)] {
+            let scope = Scope::new(vec![keys.into()], true);
+            let mut state = DocumentState::default();
+            state.sent(&ToContent::LoadHtml { url: url(page), html: String::new(), push_history: true });
+            assert!(state.commit(&url(page), &scope).is_some(), "{page}");
+            assert_eq!(*state.rebuild(&target, &scope).client() == Initiator::Browser, browser, "{page}");
+        }
     }
 }

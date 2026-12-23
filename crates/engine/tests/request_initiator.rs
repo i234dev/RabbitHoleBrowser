@@ -278,3 +278,29 @@ fn an_identity_provider_on_another_site_returns_to_its_session() {
     let seen = server.saw("/linked");
     assert_eq!((seen.cookie.as_str(), seen.site.as_str(), seen.origin), ("l=1; n=1", "cross-site", None));
 }
+
+#[test]
+fn a_window_a_subframe_opens_carries_the_frame() {
+    let server = Server::start(|path, port| match path {
+        "/sandboxed" => "<iframe sandbox='allow-scripts allow-popups' srcdoc=\"<script>window.open('/opened')</script>\"></iframe>".into(),
+        "/cross" => format!("<iframe src='http://localhost:{port}/inner'></iframe>"),
+        "/inner" => format!("<script>window.open('http://127.0.0.1:{port}/opened')</script>"),
+        _ => String::new(),
+    });
+    for page in ["/sandboxed", "/cross"] {
+        let mut engine = server.engine();
+        let mut page = engine.load(&server.url(page), VIEW).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut asked = std::mem::take(&mut page.script.new_windows);
+        while asked.is_empty() && Instant::now() < deadline {
+            asked = engine.tick(&mut page).new_windows;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let request = asked.pop().expect("window.open");
+        assert_ne!(*request.client(), Initiator::Browser);
+        server.seen.lock().unwrap().clear();
+        engine.loader.fetcher.request(&request).expect("the new window's load");
+        let seen = server.saw("/opened");
+        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("l=1; n=1", "cross-site"), "{}", page.url);
+    }
+}

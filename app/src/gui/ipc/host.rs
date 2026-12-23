@@ -6065,6 +6065,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_download_asked_by_a_renderer_is_not_the_users() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let port = serve_conn(move |head, mut stream| {
+            lock(&log).push(head);
+            respond(&mut stream, "application/octet-stream", "", b"file");
+        });
+        let own = format!("http://127.0.0.1:{port}/");
+        let (mut cfg, jar) = cfg_with_jar();
+        let dir = std::env::temp_dir().join(format!("rh-ipc-download-{}", std::process::id()));
+        cfg.settings.download_dir = dir.clone();
+        jar.lock().unwrap().store_from_headers(&u(&own), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into()]);
+        // A process with no web site of its own.
+        let (process, end) = rig(&[], true, &cfg);
+        let (_entry, _rx) = rig_tab(&process, 1, 1, &cfg, &own);
+        let raw = Raw::new(end);
+        let request = Request::get(u(&own)).from_client(Initiator::Browser);
+        raw.send(&ToBrowser::Download { tab: 1, epoch: 1, request });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&seen).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let head = lock(&seen).first().cloned().expect("requested").to_ascii_lowercase();
+        assert!(!head.contains("s=1") && !head.contains("sec-fetch-site: none"), "{head}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_navigation_the_browser_did_not_issue_never_looks_typed() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();

@@ -4022,7 +4022,7 @@ impl Worker {
                 self.apply_outcome(out);
             }
             // Not this document after all: load the entry.
-            None => self.send(FromContent::Navigate { request: Request::get(url).from_client(Initiator::Browser), push_history: false }),
+            None => self.send(FromContent::ReloadEntry(url)),
         }
     }
 

@@ -163,7 +163,7 @@ pub enum UserEvent {
 }
 
 /// How this window was started.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GuiOptions {
     /// Private window: throwaway profile, nothing persisted.
     pub private: bool,
@@ -2631,7 +2631,7 @@ impl App {
                 if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
                     self.clear_button_press();
                 }
-                if self.commit_needs_swap(idx, &url, push_history) {
+                if self.commit_needs_swap(idx, &url, push_history, &source) {
                     return;
                 }
                 self.on_committed(idx, url, title, push_history, source)
@@ -2736,6 +2736,13 @@ impl App {
                 tab.console.push("result", r);
                 tab.console_scroll = 0;
                 self.request_redraw();
+            }
+            FromContent::ReloadEntry(url) => {
+                let tab = &self.tabs[idx];
+                if tab.history.get(tab.index) == Some(&url) {
+                    let request = tab.source_at(tab.index).request(url);
+                    self.navigate_request(idx, request, false);
+                }
             }
             FromContent::Navigate { request, push_history } => {
                 // This link is only an invitation to show a native prompt.

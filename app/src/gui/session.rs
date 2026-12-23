@@ -853,6 +853,42 @@ mod process_tests {
     }
 
     #[test]
+    fn the_load_repeated_in_the_right_process_keeps_who_asked() {
+        let _host = TestHost::new(ProcessModel::Site, 4);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let cookie = head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    log.lock().unwrap().push((path, cookie));
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nSet-Cookie: s=1; SameSite=Strict\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen http://127.0.0.1:{port}/a\nwait-load 20")), 0);
+        let idx = s.app.active;
+        let typed = crate::profile::EntrySource::default();
+        let url = rabbithole_engine::net::Url::parse_absolute(&format!("http://localhost:{port}/typed")).unwrap();
+        assert!(s.app.commit_needs_swap(idx, &url, true, &typed));
+        assert!(s.pump_until(Duration::from_secs(20), |_| seen.lock().unwrap().iter().any(|r| r.0 == "/typed")));
+        let cookie = seen.lock().unwrap().iter().find(|r| r.0 == "/typed").unwrap().1.clone();
+        assert_eq!(cookie, "s=1");
+    }
+
+    #[test]
     fn full_site_pool_preserves_forms_and_does_not_fetch_blocked_sites() {
         let _host = TestHost::new(ProcessModel::Site, 1);
         let server = Server::start();
