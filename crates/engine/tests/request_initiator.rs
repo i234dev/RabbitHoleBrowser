@@ -199,17 +199,20 @@ fn a_popup_of_a_sandboxed_opener_is_cross_site() {
 }
 
 #[test]
-#[ignore = "needs Loader::sandbox: un-ignore in the merge of rel081-int b553591ae"]
 fn parsed_subresources_of_a_sandboxed_frame_are_cross_site() {
     let server = Server::start(|path, _| match path {
         "/parent" => "<iframe sandbox=allow-scripts src=/child></iframe>".into(),
-        "/child" => "<img src=/parsed>".into(),
+        "/child" => "<link rel=stylesheet href=/css><script src=/js></script><img src=/parsed>".into(),
         _ => String::new(),
     });
     let mut engine = server.engine();
     let mut page = engine.load(&server.url("/parent"), VIEW).unwrap();
-    let seen = server.wait(&mut engine, &mut page, "/parsed");
-    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"));
+    for path in ["/css", "/js", "/parsed"] {
+        let seen = server.wait(&mut engine, &mut page, path);
+        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"), "{path}");
+    }
+    let child = server.saw("/child");
+    assert_eq!((child.cookie.as_str(), child.site.as_str()), ("s=1; l=1", "same-origin"));
 }
 
 #[test]
