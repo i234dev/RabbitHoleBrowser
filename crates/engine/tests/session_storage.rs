@@ -2,6 +2,7 @@
 //! is still there when the context shows another page of the same origin.
 
 use rabbithole_engine::{net::Url, Engine, Page, Viewport};
+use std::time::{Duration, Instant};
 
 fn engine() -> Engine {
     let mut engine = Engine::new_bundled_fonts_only();
@@ -64,4 +65,47 @@ fn another_engine_is_another_session() {
     let mut two = engine();
     let mut b = page(&mut two, "http://a.example.test/", "<p>a");
     assert_eq!(eval(&two, &mut b, "String(sessionStorage.getItem('k'))"), "null");
+}
+
+/// A page that can open windows, holding `k` = `v`.
+fn opener() -> (Engine, Page) {
+    let mut engine = engine();
+    engine.aux_windows = true;
+    let mut a = page(&mut engine, "http://a.example.test/", "<p>a");
+    eval(&engine, &mut a, "sessionStorage.setItem('k', 'v'); localStorage.setItem('k', 'l')");
+    (engine, a)
+}
+
+#[test]
+fn a_window_with_an_opener_starts_with_a_copy() {
+    let (engine, mut a) = opener();
+    let js = "window.w = window.open(''); \
+        const first = w.sessionStorage.getItem('k'); \
+        sessionStorage.setItem('k', 'opener'); sessionStorage.setItem('later', 'x'); \
+        w.sessionStorage.setItem('k', 'popup'); \
+        [first, w.sessionStorage.getItem('k'), w.sessionStorage.getItem('later'), sessionStorage.getItem('k')].join()";
+    assert_eq!(eval(&engine, &mut a, js), "v,popup,,opener");
+}
+
+#[test]
+fn reopening_a_named_window_copies_nothing() {
+    let (engine, mut a) = opener();
+    let js = "window.w = window.open('', 'n'); w.sessionStorage.setItem('k', 'own'); \
+        sessionStorage.setItem('k', 'changed'); \
+        window.open('', 'n').sessionStorage.getItem('k')";
+    assert_eq!(eval(&engine, &mut a, js), "own");
+}
+
+#[test]
+fn session_storage_events_stay_in_their_tab() {
+    let (engine, mut a) = opener();
+    eval(&engine, &mut a, "window.got = []; addEventListener('storage', e => got.push((e.storageArea === localStorage ? 'local:' : 'session:') + e.newValue)); \
+        window.w = window.open(''); w.sessionStorage.setItem('k', 's'); w.localStorage.setItem('k', 'm')");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // The localStorage event, queued after the other, marks the end.
+    while !eval(&engine, &mut a, "got.join()").contains("local:m") {
+        assert!(Instant::now() < deadline, "no localStorage event: {}", eval(&engine, &mut a, "got.join()"));
+        engine.tick(&mut a);
+    }
+    assert_eq!(eval(&engine, &mut a, "got.join()"), "local:m");
 }

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc::Sender};
 use rabbithole_engine::net::{Initiator, Request, Url};
 use rabbithole_engine::script::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
+use rabbithole_engine::LocalStorage;
 use super::content::{FromContent, Inbox, Sink, ToContent};
 
 const MAX_CONTEXTS: usize = 256;
@@ -16,6 +17,10 @@ const MAX_CONTEXT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_GLOBAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GLOBAL_COMMANDS: usize = 4096;
 const MAX_URL_BYTES: usize = 64 * 1024;
+
+/// A tab's `sessionStorage`. It lasts as long as the tab, whatever happens to
+/// the tab's content thread or renderer, and is never written to disk.
+pub type Session = Arc<Mutex<LocalStorage>>;
 
 #[derive(Clone, Debug)]
 pub struct BlankOrigin {
@@ -102,7 +107,7 @@ struct Record {
 }
 struct Pending { bytes:usize, owner:Option<(u64,u64)> }
 #[derive(Default)]
-struct State { next:u64, opaque:u64, ticket:u64, pending_bytes:usize, pending_commands:usize, creations:usize, records:BTreeMap<u64,Record> }
+struct State { next:u64, opaque:u64, ticket:u64, pending_bytes:usize, pending_commands:usize, creations:usize, records:BTreeMap<u64,Record>, sessions:BTreeMap<u64,Session>, seeds:BTreeMap<u64,LocalStorage> }
 pub struct BrowsingContexts { state: Mutex<State>, sink: Sink, nonce: u64 }
 impl BrowsingContexts {
     pub fn new(sink: Sink) -> Arc<Self> {
@@ -127,8 +132,14 @@ impl BrowsingContexts {
         let mut s=self.state.lock().unwrap();let r=s.records.get_mut(&id)?;
         if r.info.closed || !r.script_opened || r.owner.is_some() { return None; }
         r.owner=Some((tab,epoch));
+        if let Some(seed)=s.seeds.remove(&id){s.sessions.insert(tab,Arc::new(Mutex::new(seed)));}
         Some(WindowBinding {backend:Backend::Local(self.clone()),id,initial_blank:true,tab,epoch})
     }
+    /// The `sessionStorage` of `tab`, created empty when it has none.
+    pub fn session(&self,tab:u64)->Session{self.state.lock().unwrap().sessions.entry(tab).or_default().clone()}
+    pub fn sessions(&self)->Vec<Session>{self.state.lock().unwrap().sessions.values().cloned().collect()}
+    /// The tab closed.
+    pub fn end_session(&self,tab:u64){self.state.lock().unwrap().sessions.remove(&tab);}
     pub(crate) fn attach(&self,id:u64,tab:u64,epoch:u64,tx:Sender<Inbox>,site_routing:bool) {
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return};
         if !r.info.closed&&r.owner==Some((tab,epoch)){r.route=Some(tx);r.site_routing=site_routing;Self::dispatch(r);}
@@ -304,7 +315,7 @@ impl WindowHost for RendererWindowHost {
         if !self.valid(&s,request.source){return None;}
         let source=s.records.get(&request.source)?;
         if source.info.closed||source.info.origin!=request.source_origin||request.name.len()>MAX_NAME_BYTES||BrowsingContexts::url_bytes(&request.source_base_url)>MAX_URL_BYTES||request.url.as_ref().is_some_and(|url|!BrowsingContexts::allowed_url(url)){return None;}
-        let group=source.group;let owner=source.owner?;let source_info=source.info.clone();
+        let group=source.group;let owner=source.owner?;let source_info=source.info.clone();let source_origin=source_info.origin.clone();
         let special=request.name.to_ascii_lowercase();
         let existing=if matches!(special.as_str(),"_self"|"_top"|"_parent"){Some(request.source)}else if !request.noopener&&special!="_blank"&&!request.name.is_empty(){s.records.iter().find(|(_,r)|!r.info.closed&&r.group==group&&r.info.name==request.name).map(|(&id,_)|id)}else{None};
         if let Some(id)=existing{
@@ -323,6 +334,14 @@ impl WindowHost for RendererWindowHost {
             if !success{s.records.remove(&id);return None;}
         }
         s.creations+=1;
+        // With an opener the new tab starts with a copy of this tab's area for
+        // the opener's origin, taken now: later writes stay apart.
+        if !request.noopener{
+            let origin=if source_info.file_origin{"file://"}else{source_origin.as_str()};
+            if let Some(area)=s.sessions.get(&owner.0).filter(|_|origin!="null"){
+                let copy=area.lock().unwrap().copy_origin(origin);s.seeds.insert(id,copy);
+            }
+        }
         drop(s);(self.registry.sink)(owner.0,owner.1,FromContent::OpenContext(id));Some(id)
     }
     fn info(&self,id:u64)->Option<WindowInfo>{let s=self.registry.state.lock().unwrap();if !self.valid(&s,self.id){return None;}s.records.get(&id).map(|r|r.info.clone())}
@@ -333,7 +352,7 @@ impl WindowHost for RendererWindowHost {
     }
     fn close(&self,source:u64,target:u64)->bool{
         let owner={let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source)||!BrowsingContexts::related(&s,source,target)||!s.records[&target].script_opened{return false;}
-            BrowsingContexts::clear_unsent(&mut s,target);
+            BrowsingContexts::clear_unsent(&mut s,target);s.seeds.remove(&target);
             let r=s.records.get_mut(&target).unwrap();r.info.closed=true;if let Some(tx)=&r.route{let _=tx.send(Inbox::Ui(ToContent::Shutdown));}r.owner};
         if let Some((tab,epoch))=owner{(self.registry.sink)(tab,epoch,FromContent::CloseContext(target));}true
     }
@@ -482,5 +501,29 @@ mod tests {
         let child=host.open(make(false)).unwrap();assert_eq!(host.open(make(false)),Some(child));assert_eq!(registry.info(child).unwrap().origin_key,source_info.origin_key);
         let isolated=host.open(make(true)).unwrap();assert_ne!(child,isolated);assert_eq!(registry.info(isolated).unwrap().opener,None);assert!(!host.navigate(source.id,isolated,url("https://one.example.test/"),false));
         assert!(!host.close(source.id,source.id),"normal user tabs are not script-closable");
+    }
+    #[test]
+    fn a_new_tab_copies_the_openers_area_for_its_origin_only_with_an_opener(){
+        let registry=registry();let parent=parent(&registry);let host=parent.context().host;
+        let (own,other)=("https://one.example.test","https://two.example.test");
+        let area=registry.session(1);
+        area.lock().unwrap().set(own,"k",Some("v"));area.lock().unwrap().set(other,"k",Some("elsewhere"));
+        let read=|tab:u64,origin:&str|registry.session(tab).lock().unwrap().get(origin,"k");
+        let child=host.open(request(parent.id,own,"named")).unwrap();
+        area.lock().unwrap().set(own,"k",Some("later"));
+        registry.popup_binding(child,2,1).unwrap();
+        assert_eq!(read(2,own).as_deref(),Some("v"),"the copy is taken when the window is opened");
+        assert_eq!(read(2,other),None,"only the opener's origin");
+        registry.session(2).lock().unwrap().set(own,"k",Some("own"));
+        assert_eq!(host.open(request(parent.id,own,"named")),Some(child));
+        assert_eq!(read(2,own).as_deref(),Some("own"),"reopening a named window copies nothing");
+        assert_eq!(read(1,own).as_deref(),Some("later"));
+        let alone=host.open(WindowOpenRequest{noopener:true,..request(parent.id,own,"")}).unwrap();
+        registry.popup_binding(alone,3,1).unwrap();
+        assert_eq!(read(3,own),None);
+        // A renderer cannot have another origin's area copied by claiming it.
+        assert_eq!(host.open(request(parent.id,other,"claimed")),None);
+        registry.end_session(1);
+        assert_eq!(read(1,own),None,"a closed tab's area is gone");
     }
 }

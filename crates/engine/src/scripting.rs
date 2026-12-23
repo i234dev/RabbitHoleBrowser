@@ -366,6 +366,19 @@ pub struct LocalStorage {
 }
 
 impl LocalStorage {
+    /// An unshared in-memory area holding what `origin`'s holds now: what a
+    /// window opened with an opener starts its `sessionStorage` with.
+    pub fn copy_origin(&mut self, origin: &str) -> LocalStorage {
+        self.ensure(origin);
+        let data = self.data.get_key_value(origin).map(|(o, area)| (o.clone(), area.clone())).into_iter().collect();
+        LocalStorage { data, ..Default::default() }
+    }
+
+    /// An unshared in-memory copy of every area held here (a duplicated tab).
+    pub fn copy_all(&self) -> LocalStorage {
+        LocalStorage { data: self.data.clone(), ..Default::default() }
+    }
+
     /// Storage with no file access: data comes from and goes to `broker`,
     /// per origin. [`LocalStorage::save`] does nothing in this mode.
     pub fn with_broker(broker: std::sync::Arc<dyn rabbithole_script::StorageBroker>) -> LocalStorage {
@@ -2350,7 +2363,7 @@ impl HostEnv for EngineEnv<'_> {
 impl EngineEnv<'_> {
     /// The `localStorage` or `sessionStorage` areas, per origin.
     fn storage_area(&self, local: bool) -> std::sync::Arc<std::sync::Mutex<LocalStorage>> {
-        if local { self.engine.local_storage.clone() } else { self.engine.session_storage.clone() }
+        if local { self.engine.local_storage.clone() } else { self.engine.session_storage_of(self.page.frame_id) }
     }
 
     /// Queue `storage` events for the other same-origin documents of this

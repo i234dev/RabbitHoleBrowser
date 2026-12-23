@@ -424,9 +424,6 @@ pub struct App {
     /// A full site-process pool discards the least recently used background
     /// tab instead of refusing the visible navigation (Android's fixed pool).
     pub(crate) evict_on_full: bool,
-    /// Each tab's `sessionStorage`, by tab id: it lasts as long as the tab,
-    /// whatever happens to the tab's content thread or renderer.
-    session_storage: std::collections::HashMap<u64, Arc<Mutex<rabbithole_engine::LocalStorage>>>,
 }
 
 impl App {
@@ -588,7 +585,6 @@ impl App {
             perf_frames: Default::default(),
             real_redraw: std::cell::Cell::new(false),
             evict_on_full: cfg!(target_os = "android"),
-            session_storage: Default::default(),
         };
         app.apply_engine_settings();
         app.apply_theme();
@@ -618,7 +614,7 @@ impl App {
             local.clear_all();
         }
         let local_saved = local.save();
-        for area in self.session_storage.values() {
+        for area in self.browsing_contexts.sessions() {
             let Ok(mut area) = area.lock() else { continue };
             match host {
                 Some(_) => for origin in area.origins() {
@@ -970,7 +966,7 @@ impl App {
             loader: self.engine.loader.clone(),
             settings: self.content_settings(),
             local_storage: self.engine.local_storage.clone(),
-            session_storage: self.session_storage.entry(tab_id).or_default().clone(),
+            session_storage: self.browsing_contexts.session(tab_id),
             indexed_db: self.engine.indexed_db.clone(),
             cache_storage: self.engine.service_workers.cache_storage(),
             next_download_id: self.next_download_id.clone(),
@@ -1423,7 +1419,7 @@ impl App {
         self.scrollbar_drag = None;
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
-        self.session_storage.remove(&tab.id);
+        self.browsing_contexts.end_session(tab.id);
         self.closed.push(ClosedTab { history: tab.history_strings(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
         self.session_dirty = true;
         if self.tabs.is_empty() {
@@ -1562,7 +1558,14 @@ impl App {
         let st = SessionTab { history: t.history_strings(), index: t.index, pinned: false, title: t.title.clone() };
         let at = (idx + 1).max(self.first_unpinned());
         let hint = t.history.get(t.index).cloned();
+        let source = self.browsing_contexts.session(t.id);
         let new = self.insert_tab_for(at, hint.as_ref());
+        // A duplicate starts with a copy of the session it was made from,
+        // before its document runs.
+        let copy = source.lock().map(|area| area.copy_all()).unwrap_or_default();
+        if let Ok(mut area) = self.browsing_contexts.session(self.tabs[new].id).lock() {
+            *area = copy;
+        }
         self.restore_tab_state(new, &st);
         self.activate_tab(new);
     }

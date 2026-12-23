@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -58,8 +59,11 @@ sessionStorage.setItem('k', 'other'); setTimeout(() => location.href = 'http://1
 }
 
 fn session(multiprocess: &str, script: &str) {
-    let scratch = scratch_dir("session-storage");
-    let dir = &scratch.0;
+    session_in(&scratch_dir("session-storage").0, multiprocess, script);
+}
+
+/// A session with the profile under `dir`.
+fn session_in(dir: &Path, multiprocess: &str, script: &str) {
     let (file, out) = (dir.join("script"), dir.join("out"));
     fs::write(&file, script).unwrap();
     let log = File::create(&out).unwrap();
@@ -150,4 +154,68 @@ fn another_tab_has_its_own_session_storage() {
 #[test]
 fn another_tab_has_its_own_session_storage_in_renderers() {
     not_shared_between_tabs("1");
+}
+
+/// A window the page opens with an opener starts with a copy of its area; one
+/// without starts empty.
+fn copied_to_windows_with_an_opener(multiprocess: &str) {
+    let port = serve();
+    let set = "expect-eval (sessionStorage.setItem('k','v'),sessionStorage.getItem('k')) v\n";
+    // The copy is taken when `open` returns: the opener's next write stays.
+    let mut script = format!("open http://127.0.0.1:{port}/p?start\nwait-load 20\n{set}\
+eval setTimeout(()=>{{window.open('/p?popup','named');sessionStorage.setItem('k','after')}},0)\nwait-tabs 2\ntab 1\n{}", arrived("popup"));
+    script.push_str(&format!("expect-eval (sessionStorage.setItem('k','own'),sessionStorage.getItem('k')) own\n\
+tab 0\nexpect-eval sessionStorage.getItem('k') after\n\
+eval setTimeout(()=>{{window.open('/p?again','named')}},0)\nwait-eval location.search ?start\ntab 1\n\
+wait-eval location.search ?again\nwait-load 20\nexpect-eval sessionStorage.getItem('k') own\n"));
+    // noopener, and a `_blank` link without rel=opener. The new tab is the one shown.
+    script.push_str("tab 0\neval setTimeout(()=>{window.open('/p?alone','_blank','noopener')},0)\n\
+wait-tabs 3\nwait-eval location.search ?alone\nwait-load 20\nexpect-eval String(window.atLoad) null\n");
+    // A real click: the new tab goes next to this one, behind it.
+    script.push_str("tab 0\neval document.body.insertAdjacentHTML('afterbegin','<a href=\"/p?blank\" target=_blank style=\"position:fixed;left:0;top:0;width:300px;height:200px\">b</a>')\n\
+wait-eval document.elementFromPoint(50,50).target _blank\nclick 50 50\nwait-tabs 4\ntab 1\nwait-eval location.search ?blank\nwait-load 20\nexpect-eval String(window.atLoad) null\n");
+    session(multiprocess, &script);
+}
+
+#[test]
+fn a_popup_copies_the_openers_session_storage() {
+    copied_to_windows_with_an_opener("0");
+}
+
+#[test]
+fn a_popup_copies_the_openers_session_storage_in_renderers() {
+    copied_to_windows_with_an_opener("1");
+}
+
+/// A duplicate starts with a copy; a closed tab's area is gone, so reopening
+/// it starts empty. Nothing of an area is written under the profile.
+fn duplicated_closed_and_reopened(multiprocess: &str) {
+    let port = serve();
+    let scratch = scratch_dir("session-storage-tabs");
+    session_in(&scratch.0, multiprocess, &format!("open http://127.0.0.1:{port}/p?start\nwait-load 20\n\
+expect-eval (sessionStorage.setItem('k','v'),sessionStorage.setItem('secret','only-in-memory-7f3a'),sessionStorage.getItem('k')) v\n\
+duplicate-tab\nexpect-tabs 2\nwait-eval location.search ?start\nwait-load 20\n\
+expect-eval String(window.atLoad) v\n\
+expect-eval (sessionStorage.setItem('k','copy'),sessionStorage.getItem('k')) copy\n\
+tab 0\nexpect-eval sessionStorage.getItem('k') v\n\
+tab 1\nclose-tab\nreopen-tab\nexpect-tabs 2\nwait-eval location.search ?start\nwait-load 20\n\
+expect-eval String(window.atLoad) null\n"));
+    let mut left = vec![scratch.0.join("profile")];
+    while let Some(path) = left.pop() {
+        if path.is_dir() {
+            left.extend(fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+        } else if let Ok(bytes) = fs::read(&path) {
+            assert!(!bytes.windows(19).any(|w| w == b"only-in-memory-7f3a"), "{} holds session storage", path.display());
+        }
+    }
+}
+
+#[test]
+fn a_duplicate_copies_and_a_reopened_tab_starts_empty() {
+    duplicated_closed_and_reopened("0");
+}
+
+#[test]
+fn a_duplicate_copies_and_a_reopened_tab_starts_empty_in_renderers() {
+    duplicated_closed_and_reopened("1");
 }

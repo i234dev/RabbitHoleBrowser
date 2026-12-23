@@ -19,6 +19,7 @@
 //! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
 //! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
 //! wait-eval JS EXPECTED    (poll a read-only expression for up to 20 seconds)
+//! wait-tabs N              (wait up to 20 seconds for N open tabs)
 //! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
@@ -324,6 +325,16 @@ impl Session {
                 self.pump(Duration::from_millis(300));
                 Ok(String::new())
             }
+            "duplicate-tab" => {
+                self.app.duplicate_tab(self.app.active);
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
+            "reopen-tab" => {
+                self.app.reopen_closed_tab();
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
             "tab" => {
                 let n: usize = arg.parse().map_err(|_| "tab needs an index".to_string())?;
                 if n >= self.app.tabs.len() {
@@ -468,8 +479,11 @@ impl Session {
                     Err(format!("url is {url}"))
                 }
             }
-            "expect-tabs" => {
-                let n: usize = arg.parse().map_err(|_| "expect-tabs needs a number".to_string())?;
+            "expect-tabs" | "wait-tabs" => {
+                let n: usize = arg.parse().map_err(|_| format!("{cmd} needs a number"))?;
+                if cmd == "wait-tabs" {
+                    self.pump_until(Duration::from_secs(20), |s| s.app.tabs.len() == n);
+                }
                 if self.app.tabs.len() == n {
                     Ok(String::new())
                 } else {
