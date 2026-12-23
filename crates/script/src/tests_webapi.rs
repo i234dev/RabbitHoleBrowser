@@ -2728,6 +2728,7 @@ fn platform_apis() {
 /// order, no Firefox-only members, speechSynthesis, native-looking functions.
 #[test]
 fn chromium_family_surface() {
+    let _turn = crate::tests::permission_turn();
     let out = logs_of(
         "<html><body></body></html>",
         r#"
