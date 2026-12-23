@@ -277,7 +277,7 @@ fn bodies_that_are_not_stylesheets_never_reach_script() {
 
 #[test]
 fn quirks_mode_takes_a_wrong_type_from_its_own_origin_only() {
-    for (href, padding, read) in [("/plain.css", "3px", "#t { padding-left: 3px; } .plain { --x: TOKEN_PLAIN; }"), ("{b}/plain.css", "0px", "SecurityError"), ("/to?{b}/plain.css?hop", "0px", "SecurityError"), ("{b}/to?{a}/plain.css?back", "3px", "SecurityError")] {
+    for (href, padding, read) in [("/plain.css", "3px", "#t { padding-left: 3px; } .plain { --x: TOKEN_PLAIN; }"), ("{b}/plain.css", "0px", "SecurityError"), ("/to?{b}/plain.css?hop", "0px", "SecurityError"), ("{b}/to?{a}/plain.css?back", "0px", "SecurityError")] {
         let s = serve(Box::leak(format!("{HELPERS}<link rel=stylesheet id=l href='{href}'><div id=t>x</div>").into_boxed_str()));
         let (e, mut page) = load(&format!("{}/page", s.a));
         until(&e, &mut page, "document.readyState === 'complete'");
