@@ -24,6 +24,10 @@ window.kid = () => document.querySelector('iframe').contentWindow;
 /// Moves its own URL while it is still being parsed.
 const HEAD: &str = r#"<!doctype html><head><title>head</title><script>history.pushState(null, '', '/head-moved')</script></head><body>"#;
 
+/// Registers a service worker and reports what its own timing lists.
+const WORKER_FRAME: &str = r#"<!doctype html><body><script>navigator.serviceWorker.register('/sw.js');
+navigator.serviceWorker.ready.then(() => parent.postMessage(performance.getEntriesByType('resource').map(e => e.name).join(), '*'));</script>"#;
+
 fn serve() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -45,8 +49,20 @@ fn serve() -> u16 {
                     let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: /head\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     return;
                 }
-                let body = if path.starts_with("/head") { HEAD.to_string() } else { APP.replace("$B", &format!("http://localhost:{port}")) };
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let mut kind = "text/html";
+                let body = if path.starts_with("/head") {
+                    HEAD.to_string()
+                } else if path.ends_with(".js") {
+                    kind = "text/javascript";
+                    if path == "/sw.js" { "importScripts('/first.js'); oninstall = () => importScripts('/installed.js');".to_string() } else { String::new() }
+                } else if path == "/worker-frame" {
+                    WORKER_FRAME.to_string()
+                } else if let Some(other) = path.strip_prefix("/outer/") {
+                    format!("<!doctype html><body><script>window.got = 'waiting'; onmessage = e => got = e.data || 'none';</script><iframe src=\"http://127.0.0.1:{other}/worker-frame\"></iframe>")
+                } else {
+                    APP.replace("$B", &format!("http://localhost:{port}"))
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             });
         }
     });
@@ -239,4 +255,24 @@ fn single_process_popups_of_file_documents_share_their_storage() {
 #[test]
 fn renderer_process_popups_of_file_documents_share_their_storage() {
     file_popup("1");
+}
+
+/// A service worker's requests are in no document's resource timing.
+fn worker_requests(multiprocess: &str) {
+    let port = serve();
+    let other = serve();
+    session(multiprocess, &format!("open http://127.0.0.1:{port}/outer/{other}\n\
+wait-load 20\n\
+wait-eval got==='waiting' false\n\
+expect-eval (got+performance.getEntriesByType('resource').map(e=>e.name).join()).includes('.js') false\n"));
+}
+
+#[test]
+fn single_process_service_worker_requests_are_in_no_timing() {
+    worker_requests("0");
+}
+
+#[test]
+fn renderer_process_service_worker_requests_are_in_no_timing() {
+    worker_requests("1");
 }

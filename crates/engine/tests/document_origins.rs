@@ -470,3 +470,33 @@ fn document_open_of_an_inherited_frame_by_its_creator_keeps_the_origin() {
     wait(&engine, &mut a, "document.title.split(';').length === 3");
     assert_eq!(eval(&engine, &mut a, "document.title"), format!("{own},l;{own},l;"));
 }
+
+/// A service worker's script and import requests are made for the client that
+/// registered it: whichever document runs the job, they carry that client's
+/// origin and are listed in no document's resource timing.
+#[test]
+fn service_worker_job_requests_belong_to_the_registering_client() {
+    let (other, seen) = serve(|path| match path {
+        "/frame" => ("text/html", "<!doctype html><body><script>(async () => { \
+            await navigator.serviceWorker.register('/module.js', {type: 'module', scope: '/module/'}); \
+            await navigator.serviceWorker.register('/sw.js'); await navigator.serviceWorker.ready; \
+            parent.postMessage(performance.getEntriesByType('resource').map(e => e.name).join(), '*'); })();</script>".to_string()),
+        "/sw.js" => ("text/javascript", "importScripts('/first.js'); oninstall = () => importScripts('/installed.js');".to_string()),
+        "/module.js" => ("text/javascript", "import './static.js';".to_string()),
+        _ => ("text/javascript", String::new()),
+    });
+    let frame = format!("{other}/frame");
+    let (own, _) = serve(move |_| ("text/html", format!("<!doctype html><body><script>window.got = null; onmessage = e => got = e.data;</script><iframe src=\"{frame}\"></iframe>")));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got !== null");
+    let entries = eval(&engine, &mut page, "got + ',' + performance.getEntriesByType('resource').map(e => e.name).join()");
+    assert!(!entries.contains(".js"), "{entries}");
+    let seen = seen.lock().unwrap();
+    for script in ["/sw.js", "/first.js", "/installed.js", "/module.js", "/static.js"] {
+        let (_, head) = seen.iter().find(|(path, _)| path == script).unwrap_or_else(|| panic!("{script} was not requested"));
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("sec-fetch-site: same-origin"), "{script}: {head}");
+        assert!(!head.contains(&own.to_ascii_lowercase()), "{script}: {head}");
+    }
+}

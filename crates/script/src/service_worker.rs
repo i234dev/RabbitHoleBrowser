@@ -997,7 +997,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     req = req.with_referer(client);
     req.headers.push(("Service-Worker".into(), "script".into()));
     if job.cache != "all" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
-    let response = match env.fetch(req) {
+    let response = match env.fetch_for_worker(req) {
         Ok(r) if (200..300).contains(&r.status) && r.url.without_fragment() == job.script => r,
         _ => { reject_job(&mut registry.0.borrow_mut(), &job, "TypeError", "Service worker script could not be fetched (redirects are not allowed)"); return; }
     };
@@ -1028,7 +1028,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
                 let mut req = Request::get(url).with_referer(job.script.clone());
                 req.dest = rabbithole_net::Destination::Script;
                 if job.cache == "none" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
-                matches!(env.fetch(req), Ok(r) if (200..300).contains(&r.status) && rabbithole_net::decode_text(&r.body, r.charset.as_deref()) != *old)
+                matches!(env.fetch_for_worker(req), Ok(r) if (200..300).contains(&r.status) && rabbithole_net::decode_text(&r.body, r.charset.as_deref()) != *old)
             });
             let mut s = registry.0.borrow_mut();
             if same_main && !imports_changed {

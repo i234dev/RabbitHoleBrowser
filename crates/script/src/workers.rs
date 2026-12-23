@@ -103,6 +103,11 @@ impl Drop for WorkerScriptFetch {
     }
 }
 
+/// Whether `req` loads a worker's script, classic or module.
+fn is_script_load(req: &Request) -> bool {
+    req.dest == Destination::Script || req.metadata_mode.is_some()
+}
+
 /// The environment of a worker realm: no document of its own (an empty
 /// one), the script URL as base, everything else from the owner.
 pub(crate) struct WorkerEnv<'a> {
@@ -145,10 +150,23 @@ impl HostEnv for WorkerEnv<'_> {
         (0.0, 0.0)
     }
     fn set_scroll(&mut self, _x: f32, _y: f32) {}
-    fn fetch(&mut self, req: Request) -> Result<Response, String> {
+    fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
+        // A service worker's scripts and imports are its own requests,
+        // whichever document is running it.
+        if self.service_worker.is_some() && is_script_load(&req) {
+            req.set_client(rabbithole_net::Initiator::of(&self.url));
+            return self.outer.fetch_for_worker(req);
+        }
         self.outer.fetch(req)
     }
+    fn fetch_for_worker(&mut self, req: Request) -> Result<Response, String> {
+        self.outer.fetch_for_worker(req)
+    }
     fn fetch_background(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+        // (Loaded by `fetch` when the module graph gets there.)
+        if self.service_worker.is_some() && is_script_load(&req) {
+            return None;
+        }
         self.outer.fetch_background(req)
     }
     fn fetch_background_xhr(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
