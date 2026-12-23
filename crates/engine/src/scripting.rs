@@ -745,6 +745,15 @@ fn resource_timing_record(e: rabbithole_net::TimingEvent, origin: &str, clock: s
     }
 }
 
+/// A script host request must say whose it is (an initiator or referrer)
+/// or how it is made (a mode): one with neither would pass for one the
+/// browser itself started.
+pub(crate) fn lacks_client(req: &Request) -> bool {
+    req.initiator.is_none() && req.referer.is_none() && req.mode.is_none()
+}
+
+pub(crate) const NO_CLIENT: &str = "request without a client refused";
+
 impl EngineEnv<'_> {
     /// The fetcher for this document's requests.
     fn document_fetcher(&self) -> rabbithole_net::Fetcher {
@@ -1363,6 +1372,9 @@ impl HostEnv for EngineEnv<'_> {
         self.page.requested_scroll = Some((x, y));
     }
     fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
+        if lacks_client(&req) {
+            return Err(NO_CLIENT.into());
+        }
         req.opaque_client = self.page.frame_origin_sandboxed;
         if self.page.refuses_local(&req.url) {
             return Err(rabbithole_net::local_refusal(&req.url));
@@ -1378,7 +1390,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         req.opaque_client = self.page.frame_origin_sandboxed;
-        if !req.url.is_http() {
+        if !req.url.is_http() || lacks_client(&req) {
             return None;
         }
         let fetcher = self.document_fetcher();
@@ -1390,7 +1402,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn fetch_background_xhr(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
         req.opaque_client = self.page.frame_origin_sandboxed;
-        if !req.url.is_http() {
+        if !req.url.is_http() || lacks_client(&req) {
             return None;
         }
         let fetcher = self.document_fetcher();
@@ -1403,7 +1415,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn fetch_background_stream(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         req.opaque_client = self.page.frame_origin_sandboxed;
-        req.url.is_http().then(|| self.document_fetcher().fetch_api_stream_async(req))
+        (req.url.is_http() && !lacks_client(&req)).then(|| self.document_fetcher().fetch_api_stream_async(req))
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         let mut fetcher = self.document_fetcher();

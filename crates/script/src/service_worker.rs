@@ -992,7 +992,8 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     let mut req = Request::get(job.script.clone());
     req.follow_redirects = false;
     req.dest = rabbithole_net::Destination::Script;
-    req.referer = registry.0.borrow().clients.get(&job.client).map(|c| c.url.clone());
+    // The registering client's request (the script's own URL once it is gone).
+    req.referer = Some(registry.0.borrow().clients.get(&job.client).map_or_else(|| job.script.clone(), |c| c.url.clone()));
     req.headers.push(("Service-Worker".into(), "script".into()));
     if job.cache != "all" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
     let response = match env.fetch(req) {
@@ -1022,7 +1023,8 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
             // An update is also due when an imported script changed (failed or missing imports count as unchanged).
             let imports_changed = same_main && imports.iter().any(|(url, old)| {
                 let Some(url) = Url::parse_absolute(url) else { return false };
-                let mut req = Request::get(url);
+                // Requested by the worker, as `importScripts` does.
+                let mut req = Request::get(url).with_referer(job.script.clone());
                 req.dest = rabbithole_net::Destination::Script;
                 if job.cache == "none" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
                 matches!(env.fetch(req), Ok(r) if (200..300).contains(&r.status) && rabbithole_net::decode_text(&r.body, r.charset.as_deref()) != *old)
