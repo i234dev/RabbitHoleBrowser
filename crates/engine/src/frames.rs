@@ -849,6 +849,19 @@ pub(crate) fn page_origin(page: &Page) -> String {
     origin_of(page)
 }
 
+/// The web address standing for a blank or `srcdoc` document where only its
+/// origin's will do (cookies, a policy's `'self'`): its URL says nothing of
+/// that origin. None for other documents and for opaque origins.
+pub(crate) fn inherited_url(page: &Page) -> Option<Url> {
+    if !page.url.is_inherited_document() {
+        return None;
+    }
+    let origin = serialize_origin(&page_origin(page));
+    let root = Url::parse(&format!("{origin}/")).filter(Url::is_http)?;
+    let descends_from = page.srcdoc.as_ref().map(|s| s.fallback_base.clone()).or_else(|| page.doc.fallback_base.as_deref().and_then(Url::parse_absolute));
+    Some(descends_from.into_iter().chain([page.base_url.clone()]).find(|url| url.origin() == origin).unwrap_or(root))
+}
+
 /// The origin a permissions policy compares: an opaque one that has no
 /// identity of its own yet gets the document's.
 pub(crate) fn policy_origin(page: &Page) -> String {

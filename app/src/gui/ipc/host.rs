@@ -2393,6 +2393,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             content_length: response.content_length,
             kind: response.kind,
             url_list: response.url_list,
+            opaque: response.opaque,
         }),
     });
     // Element loads use Basic responses and need their bytes after ORB.

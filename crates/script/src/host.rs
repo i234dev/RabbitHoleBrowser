@@ -1794,6 +1794,38 @@ pub(crate) fn report_error(realm: &mut Realm, e: &Value, context: &str) {
     log("error", &text);
 }
 
+/// "Muted errors": a classic script of another origin, loaded without CORS,
+/// shows the page only that it failed. The console gets the exception.
+pub(crate) fn report_muted_error(realm: &mut Realm, e: &Value) {
+    let _error_root = realm.root(e.clone());
+    let report = state().borrow().factories.get("reportMutedError").cloned();
+    let unhandled = report.is_none_or(|report| match realm.call(report, Value::Undefined, &[]) {
+        Ok(result) => realm.to_boolean(&result),
+        Err(_) => true,
+    });
+    if unhandled {
+        let text = quiet_error_text(realm, e);
+        log("error", &format!("Uncaught {text}"));
+    }
+}
+
+/// An exception as text, running none of the page's code (which must not get
+/// to see the object): its own string `stack` or `message`, or the value
+/// itself when it is a primitive.
+fn quiet_error_text(realm: &mut Realm, e: &Value) -> String {
+    let Some(object) = e.as_object() else {
+        return realm.to_rust_string(e.clone()).unwrap_or_else(|_| "exception".into());
+    };
+    for key in ["stack", "message"] {
+        if let Some(property) = realm.get_own_property(object, &PropertyKey::str(key)) {
+            if let V::String(text) = property.value.v() {
+                return text.to_rust_string();
+            }
+        }
+    }
+    "exception".into()
+}
+
 /// Report an exception to the realm of the function that was invoked.
 pub(crate) fn report_callback_exception(realm: &mut Realm, function: ObjectId, error: Value, context: &str) {
     let _error_root = realm.root(error.clone());

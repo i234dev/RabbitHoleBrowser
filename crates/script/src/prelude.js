@@ -477,43 +477,67 @@
   // Structured clone (postMessage, structuredClone, IndexedDB): the
   // serialization steps read the internal slots, never the attributes.
   if (codec && codec.platform) {
-    const enc = (x) => (Object.is(x, -0) ? '-0' : String(x));
-    const dec = (x) => Number(x);
+    // Bound before any page script: these run over decoded records.
+    const uncurry = Function.prototype.bind.bind(Function.prototype.call);
+    const has = uncurry(WeakMap.prototype.has), get = uncurry(WeakMap.prototype.get), set = uncurry(WeakMap.prototype.set);
+    const inherits = uncurry(Object.prototype.isPrototypeOf);
+    const create = Object.create, defineSlot = Object.defineProperty, same = Object.is, text = String, number = Number;
+    const MatrixP = DOMMatrix.prototype, MatrixRO = DOMMatrixReadOnly.prototype, PointP = DOMPoint.prototype,
+      PointRO = DOMPointReadOnly.prototype, RectP = DOMRect.prototype, RectRO = DOMRectReadOnly.prototype,
+      QuadP = DOMQuad.prototype, RectListP = DOMRectList.prototype;
+    const DOMExceptionC = DOMException;
+    const enc = (x) => (same(x, -0) ? '-0' : text(x));
+    const map = (list, f) => {
+      const out = [];
+      for (let i = 0; i < list.length; i++) defineSlot(out, i, { __proto__: null, value: f(list[i]), writable: true, enumerable: true, configurable: true });
+      return out;
+    };
+    const object = (prototype, store, state) => { const o = create(prototype); set(store, o, state); return o; };
+    const point = (prototype, r) => object(prototype, PS, [number(r[0]), number(r[1]), number(r[2]), number(r[3])]);
     const kinds = [
-      ['DOMPoint', PS, (v) => v instanceof DOMPoint, (a) => makePoint(DOMPoint, ...a)],
-      ['DOMPointReadOnly', PS, () => true, (a) => makePoint(DOMPointReadOnly, ...a)],
-      ['DOMRect', RS, (v) => v instanceof DOMRect, (a) => makeRect(DOMRect, ...a)],
-      ['DOMRectReadOnly', RS, () => true, (a) => makeRect(DOMRectReadOnly, ...a)],
+      ['DOMPoint', PS, PointP, PointP],
+      ['DOMPointReadOnly', PS, PointRO, null],
+      ['DOMRect', RS, RectP, RectP],
+      ['DOMRectReadOnly', RS, RectRO, null],
     ];
-    for (const [kind, store, test, build] of kinds) {
-      codec.platform.push({ kind, encode: (v) => (store.has(v) && test(v) ? store.get(v).map(enc) : null), decode: (r) => build(r.map(dec)) });
+    for (let i = 0; i < kinds.length; i++) {
+      const kind = kinds[i][0], store = kinds[i][1], prototype = kinds[i][2], only = kinds[i][3];
+      codec.platform.push({
+        kind,
+        encode: (v) => (has(store, v) && (only === null || inherits(only, v)) ? map(get(store, v), enc) : null),
+        // (Points and rectangles are both four numbers in their own store.)
+        decode: (r) => object(prototype, store, [number(r[0]), number(r[1]), number(r[2]), number(r[3])]),
+      });
     }
     codec.platform.push({
       kind: 'DOMMatrix',
       encode(v) {
-        const s = MS.get(v);
+        const s = get(MS, v);
         if (!s) return null;
-        return { w: v instanceof DOMMatrix, d: s.d, m: (s.d ? [s.m[0], s.m[1], s.m[4], s.m[5], s.m[12], s.m[13]] : s.m).map(enc) };
+        const m = s.m;
+        return { w: inherits(MatrixP, v), d: s.d, m: map(s.d ? [m[0], m[1], m[4], m[5], m[12], m[13]] : m, enc) };
       },
       decode(r) {
-        const m = r.m.map(dec);
-        const st = fromSequence(m);
-        return make(r.w ? DOMMatrix : DOMMatrixReadOnly, st.m, st.d);
+        const m = map(r.m, number);
+        const state = m.length === 6
+          ? { m: [m[0], m[1], 0, 0, m[2], m[3], 0, 0, 0, 0, 1, 0, m[4], m[5], 0, 1], d: true }
+          : { m, d: false };
+        return object(r.w ? MatrixP : MatrixRO, MS, state);
       },
     });
     // (A DOMRectList is a platform object that is not serializable.)
     codec.platform.push({
       kind: 'DOMRectList',
       encode(v) {
-        if (v instanceof DOMRectList) throw new DOMException('DOMRectList could not be cloned.', 'DataCloneError');
+        if (inherits(RectListP, v)) throw new DOMExceptionC('DOMRectList could not be cloned.', 'DataCloneError');
         return null;
       },
       decode() { return undefined; },
     });
     codec.platform.push({
       kind: 'DOMQuad',
-      encode(v) { const q = QS.get(v); return q ? q.map((p) => PS.get(p).map(enc)) : null; },
-      decode(r) { return new DOMQuad(...r.map((a) => ({ x: dec(a[0]), y: dec(a[1]), z: dec(a[2]), w: dec(a[3]) }))); },
+      encode(v) { const q = get(QS, v); return q ? map(q, (p) => map(get(PS, p), enc)) : null; },
+      decode(r) { return object(QuadP, QS, map(r, (a) => point(PointP, a))); },
     });
   }
 })();
