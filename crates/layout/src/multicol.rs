@@ -219,7 +219,9 @@ pub(crate) fn record_cell_flows(row: &mut LayoutBox, in_columns: bool) {
 /// left to break as stacked boxes, if they are stacked.
 pub(crate) fn record_grid_rows(grid: &mut LayoutBox, rows: &[(f32, f32)], mut items: Vec<(usize, usize)>, row_gap: f32) {
     items.sort_unstable_by_key(|&(i, r)| (r, i));
-    if !items.windows(2).any(|p| p[0].1 == p[1].1)
+    // (A decorated grid records its rows even with one item each: its
+    // rules follow them.)
+    if !(items.windows(2).any(|p| p[0].1 == p[1].1) || crate::gap_rules::has_rules(&grid.style))
         || items.len() != grid.children.iter().filter(|c| c.flow != Flow::Absolute).count()
         || !items.iter().all(|&(i, r)| {
             let (item, origin) = (&grid.children[i], grid.content_rect.y);
@@ -2038,6 +2040,10 @@ impl Mover<'_> {
         let flex = b.formatting == Formatting::Flex && !b.clips && b.flex_order().is_none();
         let start = self.off;
         let mut gutters = Vec::new();
+        // Where the rows of a decorated flex or grid box moved to, for
+        // its rules: (start in the unfragmented box, offset).
+        let decorated = b.col_rules.is_some() && !b.style.multicol && matches!(b.formatting, Formatting::Flex | Formatting::Grid);
+        let mut moved: Vec<(f32, f32)> = Vec::new();
         let anchor = self.positioned.is_some() && b.formatting != Formatting::Grid && crate::block::contains_positioned(&b.style);
         let mut aligned = Vec::new();
         let rows = !b.flex_rows().is_empty();
@@ -2063,6 +2069,9 @@ impl Mover<'_> {
             if new_line && rows {
                 self.next(); // Row start.
                 in_row = true;
+                if decorated {
+                    moved.push((b.children[i].rect.y, self.off));
+                }
             }
             if in_row {
                 self.next(); // Resume the item at the row's origin.
@@ -2152,19 +2161,31 @@ impl Mover<'_> {
         // Rules are painted in the unfragmented box, then clipped to
         // each piece. Move them by the intervening struts, suppressing
         // row rules between items in different columns.
-        if let Some(rules) = b.col_rules.as_mut().filter(|_| b.formatting == Formatting::Flex) {
+        if let Some(rules) = b.col_rules.as_mut().filter(|_| decorated) {
             gutters.sort_by(|a, b| a.0.total_cmp(&b.0));
+            moved.extend(gutters.iter().map(|g| (g.1, g.2)));
+            moved.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let end_off = self.off;
+            let offset = |y: f32| moved[..moved.partition_point(|m| m.0 <= y + EPS)].last().map_or(start, |m| m.1);
+            let content_end = b.content_rect.bottom();
             rules.retain_mut(|rule| {
+                // A rule along the block axis stretches with what it
+                // runs past.
+                if rule.edge != 2 {
+                    let (top, bottom) = (rule.rect.y, rule.rect.bottom());
+                    let (from, to) = (offset(top), if bottom >= content_end - EPS { end_off } else { offset(bottom - 2.0 * EPS) });
+                    rule.rect.y = top + from;
+                    rule.rect.h = (bottom + to - rule.rect.y).max(0.0);
+                    return true;
+                }
                 let y = rule.rect.y + 0.5 * rule.rect.h;
                 let count = gutters.partition_point(|g| g.0 <= y + EPS);
-                let mut off = start;
-                if let Some(&(_, end, after, split)) = gutters[..count].last() {
-                    if rule.edge == 2 && y <= end + EPS && split {
+                if let Some(&(_, end, _, split)) = gutters[..count].last() {
+                    if y <= end + EPS && split {
                         return false;
                     }
-                    off = after;
                 }
-                rule.rect.y += off;
+                rule.rect.y += offset(y);
                 true
             });
         }
@@ -2365,7 +2386,7 @@ impl Mover<'_> {
             let (dx, dy) = (g.dx(k), g.dy(k));
             c.rect = border.translate(dx, dy);
             c.content_rect = content.translate(dx, dy);
-            if let Some(rules) = c.col_rules.as_mut().filter(|_| c.formatting == Formatting::Flex) {
+            if let Some(rules) = c.col_rules.as_mut().filter(|_| !c.style.multicol && matches!(c.formatting, Formatting::Flex | Formatting::Grid)) {
                 for rule in rules.iter_mut() {
                     *rule = rule.translate(dx, dy);
                 }

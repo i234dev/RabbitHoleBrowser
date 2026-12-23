@@ -498,7 +498,7 @@ impl<'a> Layouter<'a> {
         let mut line_cross: Vec<(f32, f32)> = Vec::new();
         let in_columns = self.in_column_flow && b.flow == Flow::InFlow;
         let mut gaps = Vec::new();
-        let parallel_flow = in_columns && !gap_rules
+        let parallel_flow = in_columns
             && b.children.iter().all(|i| i.flow == Flow::Absolute || (i.flow == Flow::InFlow && !i.clamped && !i.style.visibility_collapse && !i.style.multicol));
         let parallel = parallel_flow && axis == Axis::Column && n_lines > 1 && !style.height.is_auto();
         let parallel_rows = parallel_flow && axis == Axis::Row && n_lines < items.len();

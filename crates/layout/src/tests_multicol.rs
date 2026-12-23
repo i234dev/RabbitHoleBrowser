@@ -1525,3 +1525,15 @@ fn wrapped_rows_of_columns_carry_both_gap_decorations() {
     let rules: Vec<_> = fx.find(&tree, "mc").col_rules.as_deref().unwrap().iter().map(|r| r.rect).collect();
     assert_eq!(rules, [Rect::new(104.0, 0.0, 2.0, 40.0), Rect::new(104.0, 50.0, 2.0, 40.0), Rect::new(0.0, 44.0, 210.0, 2.0)]);
 }
+
+#[test]
+fn gap_decorations_follow_a_grid_across_columns() {
+    // The row gap falls at the column end: it is truncated with its rule,
+    // and the column rule stretches to the pushed second row.
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:70px; column-fill:auto">
+        <div id=g style="display:grid; grid-template-columns:40px 40px; grid-template-rows:60px 60px; row-gap:20px; row-rule:10px solid; column-rule:2px solid">
+            <div></div><div></div><div></div><div></div></div></div>"#);
+    let tree = fx.layout();
+    let rules: Vec<_> = fx.find(&tree, "g").col_rules.as_deref().unwrap().iter().map(|r| r.rect).collect();
+    assert_eq!(rules, [Rect::new(39.0, 0.0, 2.0, 130.0)]);
+}
