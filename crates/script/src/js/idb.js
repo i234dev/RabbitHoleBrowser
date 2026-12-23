@@ -934,9 +934,9 @@
     }
     get(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('get', query, (s, r) => { const rec = recordsIn(s.records, r)[0]; return rec ? deepCopy(rec.value) : undefined; }, true); }
     getKey(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('getKey', query, (s, r) => { const rec = recordsIn(s.records, r)[0]; return rec ? rec.key : undefined; }, true); }
-    getAll(query, count) { const a = getAllArgs(query, count); return this._read('getAll', a.query, (s, r) => limit(ordered(recordsIn(s.records, r), a.direction), a.count).map((x) => deepCopy(x.value))); }
-    getAllKeys(query, count) { const a = getAllArgs(query, count); return this._read('getAllKeys', a.query, (s, r) => limit(ordered(recordsIn(s.records, r), a.direction), a.count).map((x) => x.key)); }
-    getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, r) => limit(ordered(recordsIn(s.records, r), a.direction), a.count).map((x) => make(IDBRecord, { key: x.key, primaryKey: x.key, value: deepCopy(x.value) }))); }
+    getAll(query, count) { const a = getAllArgs(query, count); return this._read('getAll', a.query, (s, r) => mapList(limit(ordered(recordsIn(s.records, r), a.direction), a.count), (x) => deepCopy(x.value))); }
+    getAllKeys(query, count) { const a = getAllArgs(query, count); return this._read('getAllKeys', a.query, (s, r) => mapList(limit(ordered(recordsIn(s.records, r), a.direction), a.count), (x) => x.key)); }
+    getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, r) => mapList(limit(ordered(recordsIn(s.records, r), a.direction), a.count), (x) => make(IDBRecord, { key: x.key, primaryKey: x.key, value: deepCopy(x.value) }))); }
     count(query) { return this._read('count', query, (s, r) => recordsIn(s.records, r).length); }
     _read(what, query, fn, needKey) {
       storeMetadata(this);
@@ -1006,6 +1006,12 @@
     }
   }
   tag(IDBObjectStore, 'IDBObjectStore');
+  // Stored records never pass through a page's array methods.
+  const mapList = (list, convert) => {
+    const out = [];
+    for (let i = 0; i < list.length; i++) out[i] = convert(list[i]);
+    return out;
+  };
   const limit = (l, count) => (count === undefined || count === 0 ? l : l.slice(0, count >>> 0));
 
   class IDBIndex {
@@ -1033,9 +1039,9 @@
     get unique() { return this[S].record.unique; }
     get(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('get', query, (s, idx, r) => { const e = recordsIn(idx.records, r)[0]; if (!e) return undefined; const rec = s.records[lowerBoundIdx(s.records, e.primaryKey)]; return deepCopy(rec.value); }, true); }
     getKey(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('getKey', query, (s, idx, r) => { const e = recordsIn(idx.records, r)[0]; return e ? e.primaryKey : undefined; }, true); }
-    getAll(query, count) { const a = getAllArgs(query, count); return this._read('getAll', a.query, (s, idx, r) => limit(ordered(recordsIn(idx.records, r), a.direction), a.count).map((e) => deepCopy(s.records[lowerBoundIdx(s.records, e.primaryKey)].value))); }
-    getAllKeys(query, count) { const a = getAllArgs(query, count); return this._read('getAllKeys', a.query, (s, idx, r) => limit(ordered(recordsIn(idx.records, r), a.direction), a.count).map((e) => e.primaryKey)); }
-    getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, idx, r) => limit(ordered(recordsIn(idx.records, r), a.direction), a.count).map((e) => make(IDBRecord, { key: e.key, primaryKey: e.primaryKey, value: deepCopy(s.records[lowerBoundIdx(s.records, e.primaryKey)].value) }))); }
+    getAll(query, count) { const a = getAllArgs(query, count); return this._read('getAll', a.query, (s, idx, r) => mapList(limit(ordered(recordsIn(idx.records, r), a.direction), a.count), (e) => deepCopy(s.records[lowerBoundIdx(s.records, e.primaryKey)].value))); }
+    getAllKeys(query, count) { const a = getAllArgs(query, count); return this._read('getAllKeys', a.query, (s, idx, r) => mapList(limit(ordered(recordsIn(idx.records, r), a.direction), a.count), (e) => e.primaryKey)); }
+    getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, idx, r) => mapList(limit(ordered(recordsIn(idx.records, r), a.direction), a.count), (e) => make(IDBRecord, { key: e.key, primaryKey: e.primaryKey, value: deepCopy(s.records[lowerBoundIdx(s.records, e.primaryKey)].value) }))); }
     count(query) { return this._read('count', query, (s, idx, r) => recordsIn(idx.records, r).length); }
     _read(what, query, fn, needKey) {
       const store = this[S].store, tx = store[S].tx;

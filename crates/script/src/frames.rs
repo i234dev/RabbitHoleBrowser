@@ -660,6 +660,8 @@ fn brand_of(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         id = *target;
         proxied = true;
     }
+    // FileList is serializable and keeps its indexed values in host data.
+    let file_list = realm.obj(id).class_name() == Some("FileList");
     let name = match &realm.obj(id).kind {
         K::Array { .. } => "Array",
         _ if proxied => "Object",
@@ -675,6 +677,11 @@ fn brand_of(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         K::ArrayBuffer(buffer) if buffer.block.is_none() => "ArrayBuffer",
         K::DataView(_) => "DataView",
         K::TypedArray(view) => return Ok(Value::str(view.kind.name())),
+        // Internal slots and platform objects that are not serializable.
+        K::WeakMap(_) | K::WeakSet(_) | K::Promise(_) | K::Generator(_) | K::Symbol(_) | K::ArrayIterator { .. }
+        | K::MapIterator { .. } | K::StringIterator { .. } | K::RegExpStringIterator { .. } | K::ForInIterator(_)
+        | K::Slots(_) | K::ModuleNamespace(_) => "Unclonable",
+        K::Host(_) if !file_list => "Unclonable",
         _ => "Object",
     };
     Ok(Value::str(name))

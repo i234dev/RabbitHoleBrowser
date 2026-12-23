@@ -1346,6 +1346,12 @@ fn run_fetch_read_jobs_once(realm: &mut Realm, mut patience: std::time::Duration
         // A read for Cache.put collects the whole body here.
         if let Some(mut capture) = pending.capture.take() {
             let settled = match outcome {
+                Ok(bytes) if !bytes.is_empty() && capture.body.len() + bytes.len() > crate::CacheStorageLimits::default().max_origin_bytes => {
+                    if let Some(reader) = take_network_body_reader(realm, pending.owner) {
+                        reader.cancel();
+                    }
+                    Err("Cache entry exceeds the storage quota".to_string())
+                }
                 Ok(bytes) if !bytes.is_empty() => {
                     capture.body.extend_from_slice(&bytes);
                     let next = realm.host_data::<BodyData>(pending.owner).and_then(|body| body.network.as_ref())

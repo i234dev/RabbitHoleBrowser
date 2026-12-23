@@ -236,7 +236,7 @@
           const buffer = dataViewBuffer(v);
           return { __proto__: null, t: 'ta', id, k: tag, b: enc(buffer), o: dataViewOffset(v), l: dataViewLength(v) };
         }
-        case 'Object': break;
+        case 'Object': case 'Unclonable': break;
         default: {
           // A typed array.
           const buffer = viewBuffer(v);
@@ -254,6 +254,7 @@
         return { __proto__: null, t: 'port', id, i: mapGet(ports, v) };
       }
       if (transferableFor(v)) throw cloneError(tagName(v));
+      if (tag === 'Unclonable') throw cloneError(tagName(v));
       for (let i = 0; i < unclonable.length; i++) if (inherits(unclonable[i], v)) throw cloneError(tagName(v));
       const props = [];
       const keys = keysOf(v);
@@ -783,11 +784,17 @@
       else if (codec.offscreen.has(item)) codec.checkCanvasTransfer(item);
       else if (codec.isPort(item) ? codec.portDetached(item) : bufferDetached(item)) throw cloneError('Detached transferable');
     }
+    // A record that cannot be encoded fails here, before a stream is taken:
+    // the second encoding only adds the streams' identifiers.
+    const encoded = () => {
+      try { return encodeRecord(record); } catch (_) { throw cloneError('Value'); }
+    };
+    let d = encoded();
     for (let i = 0; i < streams.length; i++) {
       const id = streams[i].transferable.take(streams[i].item);
       if (streams[i].record) streams[i].record.v = id;
     }
-    const d = encodeRecord(record);
+    if (streams.length) d = encoded();
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
       if (transferred && mapHas(transferred, item)) continue;

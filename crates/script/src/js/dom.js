@@ -64,15 +64,32 @@
   if (!Object.prototype.hasOwnProperty.call(DE.prototype, 'code')) {
     Object.defineProperty(DE.prototype, 'code', { get() { return CODES[this.name] || 0; }, configurable: true, enumerable: true });
   }
+  // quota and requested are internal slots, which structured cloning keeps.
+  const quotaSlots = new WeakMap();
+  const quotaGet = WeakMap.prototype.get.bind(quotaSlots), quotaSet = WeakMap.prototype.set.bind(quotaSlots);
   class QuotaExceededError extends DE {
     constructor(message = '', options = {}) {
       super(message, 'QuotaExceededError');
       const q = options.quota, r = options.requested;
       if ((q !== undefined && q < 0) || (r !== undefined && r < 0)) throw new RangeError('quota and requested must be non-negative');
-      hidden(this, S, { quota: q ?? null, requested: r ?? null });
+      quotaSet(this, { __proto__: null, quota: q ?? null, requested: r ?? null });
     }
-    get quota() { return this[S] ? this[S].quota : null; }
-    get requested() { return this[S] ? this[S].requested : null; }
+    get quota() { const s = quotaGet(this); return s ? s.quota : null; }
+    get requested() { const s = quotaGet(this); return s ? s.requested : null; }
+  }
+  const codec = g.__rhClone;
+  if (codec) {
+    codec.platform.push({
+      __proto__: null,
+      kind: 'quota',
+      encode: (v) => {
+        const s = quotaGet(v);
+        return s ? { __proto__: null, message: `${v.message}`, quota: s.quota, requested: s.requested } : null;
+      },
+      decode: (d) => new QuotaExceededError(d.message, {
+        __proto__: null, quota: d.quota === null ? undefined : d.quota, requested: d.requested === null ? undefined : d.requested,
+      }),
+    });
   }
   tag(QuotaExceededError, 'QuotaExceededError');
   define('QuotaExceededError', QuotaExceededError);
