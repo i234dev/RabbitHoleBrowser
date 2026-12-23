@@ -1369,3 +1369,35 @@ fn a_fixed_box_of_a_transformed_box_in_columns_breaks_with_it() {
     let tree = fx.layout();
     assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 50.0, 100.0), Rect::new(50.0, 0.0, 50.0, 100.0)]);
 }
+
+#[test]
+fn a_spanner_shares_the_column_height_row_with_the_columns_around_it() {
+    // CSS Multicol 2 §7: the columns before the spanner are balanced, and
+    // those after it take what is left of the row.
+    let fx = Fx::new(r#"<div style="columns:3; width:200px; column-gap:10px; row-gap:10px; column-height:60px; column-wrap:wrap; column-fill:auto">
+        <div style="height:60px"></div><div style="height:60px"></div>
+        <div id=s style="column-span:all; height:18px"></div>
+        <div id=c style="height:90px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "s"), Rect::new(0.0, 40.0, 200.0, 18.0));
+    // Two pixels of the first row, then columns of the next one.
+    assert_eq!(fx.pieces(&tree, "c")[..3], [Rect::new(0.0, 58.0, 60.0, 2.0), Rect::new(70.0, 58.0, 60.0, 2.0), Rect::new(140.0, 58.0, 60.0, 2.0)]);
+    assert_eq!(fx.pieces(&tree, "c")[3], Rect::new(0.0, 70.0, 60.0, 60.0));
+}
+
+#[test]
+fn the_last_row_of_wrapped_columns_is_balanced_even_inside_one_box() {
+    let fx = Fx::new(r#"<div style="columns:2; width:100px; height:50px; column-gap:0; row-gap:10px; column-wrap:wrap">
+        <div id=c style="height:180px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "c"), [Rect::new(0.0, 0.0, 50.0, 50.0), Rect::new(50.0, 0.0, 50.0, 50.0), Rect::new(0.0, 60.0, 50.0, 40.0), Rect::new(50.0, 60.0, 50.0, 40.0)]);
+}
+
+#[test]
+fn rows_of_column_height_keep_it_after_forced_breaks() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; width:100px; column-height:25px; column-wrap:wrap; gap:0">
+        <div style="height:1px; break-after:column"></div><div style="height:1px; break-after:column"></div>
+        <div style="height:1px; break-after:column"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "mc").h, 50.0);
+}

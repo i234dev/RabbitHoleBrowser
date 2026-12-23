@@ -2558,6 +2558,12 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
     let mut pending_mb = 0.0f32;
     let mut strip_start = p.y0;
     let mut violated_first = false;
+    // Rows of `column-height` columns are shared with the spanners: how
+    // much of the current row is used, and where that was last measured
+    // (CSS Multicol 2 §7).
+    let row_height = p.column_height.filter(|h| p.wrap && p.first_row.is_none() && *h > 0.0);
+    let mut row_used = 0.0f32;
+    let mut measured = p.y0;
     let mut a = 0;
     loop {
         let b = (a..evs.len()).find(|&i| matches!(evs[i], Ev::Span { .. })).unwrap_or(evs.len());
@@ -2570,8 +2576,17 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
         let y0 = strip_start + off;
         let total = (strip_end - strip_start).max(0.0);
         let has_content = evs[a..b].iter().any(|e| !matches!(e, Ev::End { .. }));
+        let rows_before = rows.len();
         if has_content {
             phys += std::mem::take(&mut pending_mb);
+            // A spanner that used up the row ends it.
+            let rest = row_height.and_then(|h| {
+                row_used += phys - measured;
+                if row_used >= h - EPS {
+                    row_used = 0.0;
+                }
+                (row_used > EPS).then(|| h - row_used)
+            });
             // The height left for the last row of a container with a
             // height limit.
             let room = p.avail.map(|h| (p.y0 + h - phys).max(0.0));
@@ -2581,8 +2596,17 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
             let cap = if last { room } else { None };
             // (Only the first set of a broken multicol starts in the space
             // left in the enclosing fragmentainer.)
-            let first = p.first_row.filter(|_| a == 0 && p.wrap);
-            let (colh, plan) = match first {
+            let first = p.first_row.filter(|_| a == 0 && p.wrap).or(rest);
+            // Columns before a spanner are balanced, in what is left of
+            // the row when they fit.
+            let balanced = row_height.filter(|_| !last).and_then(|h| {
+                let (h, plan) = choose_height(&evs, &clipped, a, b, y0, phys, total, n, None, Some(rest.unwrap_or(h)), off, None);
+                (plan.used <= n && !plan.violated).then_some((h, plan))
+            });
+            let before_spanner = row_height.is_some() && !last;
+            let fits_row = balanced.is_some();
+            let first = first.filter(|_| !fits_row);
+            let (colh, plan) = balanced.unwrap_or_else(|| match first {
                 // Balanced, and all in the first row: balance in it.
                 Some(h0) if !p.fill_auto => {
                     let (h, plan) = choose_height(&evs, &clipped, a, b, y0, phys, total, n, None, Some(h0), off, None);
@@ -2595,19 +2619,19 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
                     if plan.used <= n && tallest <= h0 + EPS { (h, plan) } else { choose_height(&evs, &clipped, a, b, y0, phys, total, n, fixed, cap, off, first) }
                 }
                 _ => choose_height(&evs, &clipped, a, b, y0, phys, total, n, fixed, cap, off, first),
-            };
-            let first = first.filter(|_| p.fill_auto || plan.used > n);
+            });
+            let first = first.filter(|_| p.fill_auto || before_spanner || plan.used > n);
             // (Breaking against `avoid`, orphans or widows in a shorter first
             // row: better start at the next enclosing fragmentainer.)
             violated_first |= first.is_some() && (plan.violated || plan.orphaned);
-            let colh = if fixed.is_some() { floor(colh) } else { colh };
+            let colh = if fixed.is_some() && !fits_row { floor(colh) } else { colh };
             let per_row = if p.wrap { n } else { usize::MAX };
             let g = Geometry { first, y0, colh: floor(colh), lift: y0 - phys, step: p.step, per_row, row_gap: p.row_gap };
             let used = plan.used.max(1);
             let count = if p.wrap { used.div_ceil(n) } else { 1 };
             // With wrapping rows and `column-fill: balance`, the last row
             // is balanced (Multicol 2 §7).
-            let split = (count > 1 && !p.fill_auto).then(|| {
+            let split = (count > 1 && (!p.fill_auto || before_spanner)).then(|| {
                 let k = (count - 1) * n;
                 let mut o = off;
                 let j = (a..b).find(|&i| {
@@ -2639,7 +2663,31 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
                     let g2 = Geometry { first: None, y0: f, colh: floor(h2), lift: f - phys, step: p.step, per_row, row_gap: p.row_gap };
                     off = plan2.off;
                     sets.push(Set { first: j, end: b, g: g2, flow_end: if last { f32::INFINITY } else { strip_end + off } });
-                    rows.push(RowOut { top: phys, height: h2, used: plan2.used.clamp(1, n) });
+                    // (A row of `column-height` columns keeps that height
+                    // unless a spanner cuts it short.)
+                    let height = row_height.filter(|_| !before_spanner).unwrap_or(h2);
+                    rows.push(RowOut { top: phys, height, used: plan2.used.clamp(1, n) });
+                    phys += height;
+                }
+                // The last row holds only what is left of boxes that
+                // started before it: balance that.
+                Some((None, k)) if p.column_height.is_none() && strip_end + plan.off > g.start(k) + EPS => {
+                    for i in a..b {
+                        struts[i] += plan.struts[i];
+                        locked[i] |= plan.locked[i];
+                    }
+                    off = plan.off;
+                    let (f, end) = (g.start(k), strip_end + off);
+                    sets.push(Set { first: a, end: b, g, flow_end: f });
+                    for r in 0..count - 1 {
+                        let h = g.height(r * n);
+                        rows.push(RowOut { top: phys, height: h, used: n });
+                        phys += h + p.row_gap;
+                    }
+                    let h2 = floor(((end - f) / n as f32).min(colh));
+                    let g2 = Geometry { first: None, y0: f, colh: h2, lift: f - phys, step: p.step, per_row, row_gap: p.row_gap };
+                    sets.push(Set { first: b, end: b, g: g2, flow_end: if last { f32::INFINITY } else { end } });
+                    rows.push(RowOut { top: phys, height: h2, used: (((end - f) / h2 - 1e-4).ceil() as usize).clamp(1, n) });
                     phys += h2;
                 }
                 _ => {
@@ -2662,6 +2710,13 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
                     }
                 }
             }
+        }
+        if let Some(row) = rows.last().filter(|_| row_height.is_some() && rows.len() > rows_before) {
+            if rows.len() - rows_before > 1 {
+                row_used = 0.0;
+            }
+            row_used += row.height;
+            measured = phys;
         }
         let Some(Ev::Span { top, h, mut mt, mut mb, delta }) = evs.get(b).copied() else { break };
         // `margin-trim` on the container trims a spanner's margins at its
