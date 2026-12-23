@@ -3850,3 +3850,12 @@ fn a_shape_image_leaves_a_float_its_box_in_a_vertical_mode() {
     let js = "const r = id => { const e = document.getElementById(id), q = e.getBoundingClientRect(), p = e.parentNode.getBoundingClientRect(); return [q.x - p.x, q.y - p.y].join(); }; r('a') === r('b')";
     assert_eq!(eval(&e, &mut page, js), "true");
 }
+
+#[test]
+fn image_colors_and_image_resolution_serialize_canonically() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); [['backgroundImage', 'image(rgb(0 128 255))'], ['backgroundImage', 'linear-gradient(hsl(240 100% 50%), red)'], ['image-resolution', 'snap 7.5dpi'], ['image-resolution', '3dpi snap from-image'], ['image-resolution', 'auto']].map(([p, v]) => { t.style[p] = ''; t.style[p] = v; return t.style[p]; }).join('|')";
+    assert_eq!(eval(&e, &mut page, js), "image(rgb(0, 128, 255))|linear-gradient(rgb(0, 0, 255), red)|7.5dpi snap||");
+    let js = "const u = document.getElementById('t'); u.style.backgroundImage = 'image(red)'; getComputedStyle(u).backgroundImage";
+    assert_eq!(eval(&e, &mut page, js), "image(rgb(255, 0, 0))");
+}

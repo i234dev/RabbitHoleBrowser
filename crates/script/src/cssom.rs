@@ -2417,7 +2417,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let [c] = parts.as_slice() else { return (!parts.is_empty() && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))).then(|| tokens_to_css(tokens)) };
         return rabbithole_style::values::ident(c).filter(|k| css_wide(k) || rabbithole_style::props::misc::appearance_keyword(k)).or_else(|| matches!(c.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("var")).then(|| tokens_to_css(c)));
     }
-    if ((name == "background-image" && tokens.iter().any(|t| matches!(t, Token::Function(f) if (f.len() > 8 && f.as_bytes()[f.len() - 8..].eq_ignore_ascii_case(b"gradient")) || f.eq_ignore_ascii_case("cross-fade"))))
+    if ((name == "background-image" && tokens.iter().any(|t| matches!(t, Token::Function(f) if (f.len() > 8 && f.as_bytes()[f.len() - 8..].eq_ignore_ascii_case(b"gradient")) || f.eq_ignore_ascii_case("cross-fade") || f.eq_ignore_ascii_case("image"))))
         || (matches!(name, "background-image" | "border-image-source" | "mask-image" | "list-style-image") && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.len() >= 9 && f.as_bytes()[f.len() - 9..].eq_ignore_ascii_case(b"image-set")))))
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
         return images::specified_value(name, tokens);
@@ -3129,7 +3129,7 @@ fn style_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
 
 /// A `background-image` with gradients (canonicalized as specified).
 fn gradient_value(prop: &str, value: &str) -> bool {
-    (prop == "background-image" && value.contains("gradient("))
+    (prop == "background-image" && (value.contains("gradient(") || value.contains("image(")))
         || (matches!(prop, "background-image" | "border-image-source" | "content" | "mask-image" | "list-style-image") && value.contains("image-set("))
 }
 

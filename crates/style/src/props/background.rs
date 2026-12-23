@@ -431,13 +431,15 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
                 } else if let [Token::String(s)] = t {
                     list.push(BackgroundImage::Url(ctx.url(s)));
                 } else if let Some(col) = color(t, current).filter(|_| k + 1 == args.len()) {
-                    list.push(solid_image(col));
+                    list.push(BackgroundImage::Solid(col, None));
                 } else {
                     return None;
                 }
             }
             return match list.len() {
                 0 => None,
+                // (A color stays an `image()` in the computed value.)
+                1 if matches!(list[0], BackgroundImage::Solid(..)) => Some(BackgroundImage::Fallback(list)),
                 1 => list.pop(),
                 _ => Some(BackgroundImage::Fallback(list)),
             };
@@ -501,12 +503,6 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
         }
     }
     None
-}
-
-/// A solid color image (no natural size).
-fn solid_image(col: Color) -> BackgroundImage {
-    let stop = GradientStop { color: col, position: None, hint: false, angular: false, wide: None, components: None };
-    BackgroundImage::LinearGradient { direction: GradientDirection::Corner(0, 1), stops: vec![stop.clone(), stop], repeating: false, interp: crate::ColorInterp::default() }
 }
 
 /// Chooses among `image-set()` candidates like browsers do: the smallest

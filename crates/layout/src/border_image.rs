@@ -20,7 +20,13 @@ enum Source<'a> {
 /// draw (no source, or it is not loaded): the border styles paint instead.
 pub(crate) fn paint_border_image(list: &mut DisplayList, geom: &BoxGeometry, bi: &BorderImage, images: &HashMap<String, Arc<Image>>, style: &rabbithole_style::ComputedStyle) -> bool {
     let pixelated = style.image_rendering_pixelated;
-    let source = match bi.source.used() {
+    let mut source = bi.source.used();
+    if let BackgroundImage::Fallback(list) = source {
+        if let [color @ BackgroundImage::Solid(..)] = list.as_slice() {
+            source = color;
+        }
+    }
+    let source = match source {
         BackgroundImage::None => return false,
         BackgroundImage::Url(u) | BackgroundImage::ScaledUrl(u, _) => match images.get(u) {
             Some(img) if !img.broken => Source::Raster(crate::background::oriented(img, style)),

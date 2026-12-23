@@ -172,6 +172,18 @@ pub(super) fn specified_images(tokens: &[Token]) -> Option<String> {
                 }
                 out.push_str(&specified_image_set(c)?)
             }
+            // `image(<color>)`, its color in canonical form.
+            [Token::Function(f), ..] if f.eq_ignore_ascii_case("image") && matches!(c.last(), Some(Token::CloseParen)) => {
+                let args = rabbithole_style::values::components(&c[1..c.len() - 1]);
+                if let [color] = args.as_slice() {
+                    if !out.is_empty() && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                    out.push_str(&format!("image({})", legacy_color(color)));
+                } else {
+                    out.push_str(&tokens_to_css(c));
+                }
+            }
             [Token::Function(f), ..] if f.eq_ignore_ascii_case("cross-fade") => {
                 if !out.is_empty() && !out.ends_with(' ') {
                     out.push(' ');
@@ -187,6 +199,24 @@ pub(super) fn specified_images(tokens: &[Token]) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// A color written as `#hex`, `rgb()`, `hsl()` or `hwb()` serializes as
+/// `rgb()` / `rgba()` (CSS Color 4 §15); anything else as written, as do
+/// relative colors and missing (`none`) components.
+fn legacy_color(p: &[Token]) -> String {
+    let legacy = match p.first() {
+        Some(Token::Hash(_) | Token::HashUnrestricted(_)) => p.len() == 1,
+        Some(Token::Function(f)) => ["rgb", "rgba", "hsl", "hsla", "hwb"].iter().any(|n| f.eq_ignore_ascii_case(n))
+            && !p.iter().any(|t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("none") || w.eq_ignore_ascii_case("from"))),
+        _ => false,
+    };
+    if legacy {
+        if let Some(rabbithole_style::values::ColorValue::Color(c)) = rabbithole_style::values::parse_color_component(p) {
+            return color_css(c);
+        }
+    }
+    tokens_to_css(p)
 }
 
 const SPACES: [&str; 15] = ["srgb", "srgb-linear", "display-p3", "a98-rgb", "prophoto-rgb", "rec2020", "lab", "oklab", "xyz", "xyz-d50", "xyz-d65", "hsl", "hwb", "lch", "oklch"];
@@ -263,15 +293,7 @@ fn specified_gradient(c: &[Token]) -> Option<String> {
         head.push_str("in ");
         head.push_str(&m);
     }
-    let stop_component = |p: &&[Token]| {
-        if matches!(*p, [Token::Hash(_) | Token::HashUnrestricted(_)]) {
-            if let Some(rabbithole_style::values::ColorValue::Color(c)) = rabbithole_style::values::parse_color_component(p) {
-                return color_css(c);
-            }
-        }
-        tokens_to_css(p)
-    };
-    let stops: Vec<String> = stops.iter().map(|s| s.iter().map(stop_component).collect::<Vec<_>>().join(" ")).collect();
+    let stops: Vec<String> = stops.iter().map(|s| s.iter().map(|p| legacy_color(p)).collect::<Vec<_>>().join(" ")).collect();
     let mut all = Vec::new();
     if !head.is_empty() {
         all.push(head);

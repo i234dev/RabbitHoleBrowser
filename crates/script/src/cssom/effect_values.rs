@@ -10,7 +10,7 @@ use rabbithole_style::values::{components, ident, parse_length, split_commas, Le
 pub(super) fn handles(name: &str) -> bool {
     matches!(name, "filter" | "-webkit-filter" | "backdrop-filter" | "-webkit-backdrop-filter" | "mix-blend-mode" | "background-blend-mode"
         | "isolation" | "object-fit" | "image-rendering" | "image-orientation" | "color-interpolation-filters"
-        | "color-interpolation" | "flood-color" | "lighting-color" | "object-view-box")
+        | "color-interpolation" | "flood-color" | "lighting-color" | "object-view-box" | "image-resolution")
 }
 
 const BLEND_MODES: [&str; 18] = [
@@ -64,6 +64,7 @@ fn value(name: &str, parts: &[&[Token]]) -> Option<String> {
             _ => None,
         },
         "object-view-box" => object_view_box(parts),
+        "image-resolution" => image_resolution(parts),
         _ => None,
     }
 }
@@ -79,6 +80,31 @@ fn object_fit(parts: &[&[Token]]) -> Option<String> {
         ["cover", "scale-down"] | ["scale-down", "cover"] => Some("cover scale-down".into()),
         _ => None,
     }
+}
+
+/// `[ from-image || <resolution> ] && snap?`, in that order.
+fn image_resolution(parts: &[&[Token]]) -> Option<String> {
+    let (mut from_image, mut resolution, mut snap) = (false, None, None);
+    for (i, c) in parts.iter().enumerate() {
+        match ident(c).as_deref() {
+            Some("from-image") if !from_image => from_image = true,
+            Some("snap") if snap.is_none() => snap = Some(i),
+            Some(_) => return None,
+            None => {
+                let unit = |u: &str| ["dpi", "dpcm", "dppx", "x"].iter().any(|k| u.eq_ignore_ascii_case(k));
+                if resolution.is_some() || !(matches!(c, [Token::Dimension(_, u)] if unit(u)) || is_math(c)) {
+                    return None;
+                }
+                resolution = Some(math("image-resolution", c));
+            }
+        }
+    }
+    // (`snap` does not split the other two.)
+    if (!from_image && resolution.is_none()) || snap.is_some_and(|i| i != 0 && i + 1 != parts.len()) {
+        return None;
+    }
+    let words = [from_image.then(|| "from-image".to_string()), resolution, snap.map(|_| "snap".to_string())];
+    Some(words.into_iter().flatten().collect::<Vec<_>>().join(" "))
 }
 
 /// `none | <basic-shape-rect> || <geometry-box>`: only `inset()`, `rect()`
