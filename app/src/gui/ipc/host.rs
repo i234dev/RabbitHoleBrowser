@@ -1463,12 +1463,14 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     rebuilt.dest = rabbithole_engine::net::Destination::Document;
                     *request = rebuilt;
                 }
-                FromContent::Committed { url, source, .. } => {
+                FromContent::Committed { url, source, opaque, .. } => {
                     let mut document = lock(&entry.document);
                     if entry.embedded.is_some() {
-                        document.committed_embedded(url);
-                    } else if let Some(known) = document.commit(url, &scope) {
+                        document.committed_embedded(url, *opaque);
+                        *opaque = document.opaque;
+                    } else if let Some(known) = document.commit(url, *opaque, &scope) {
                         *source = known;
+                        *opaque = document.opaque;
                     } else {
                         process.refuse("commit", "an address the tab was not given");
                         return true;
@@ -2377,6 +2379,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             content_length: response.content_length,
             kind: response.kind,
             url_list: response.url_list,
+            opaque: response.opaque,
         }),
     });
     // Element loads use Basic responses and need their bytes after ORB.
@@ -6043,7 +6046,7 @@ pub(crate) mod tests {
 
     fn committed(url: &str, client: Initiator) -> FromContent {
         let source = crate::profile::EntrySource { client, referrer: None };
-        FromContent::Committed { url: u(url), title: String::new(), push_history: true, source }
+        FromContent::Committed { url: u(url), title: String::new(), push_history: true, source, opaque: false }
     }
 
     #[test]
@@ -6085,7 +6088,7 @@ pub(crate) mod tests {
         };
         let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
         let raw = Raw::new(end);
-        lock(&entry.document).committed_embedded(&u("http://127.0.0.1:1/frame"));
+        lock(&entry.document).committed_embedded(&u("http://127.0.0.1:1/frame"), false);
         let touch = |phase| ToContent::Touch { seq: 1, phase, id: 1, x: 1.0, y: 1.0, mods: Default::default(), cancelable: true };
         let down = |button| ToContent::PointerDown { x: 1.0, y: 1.0, button, mods: Default::default(), click_count: 1 };
         let up = |button| ToContent::PointerUp { x: 1.0, y: 1.0, button, mods: Default::default(), inside: true };
@@ -6128,7 +6131,7 @@ pub(crate) mod tests {
         };
         let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
         let raw = Raw::new(end);
-        lock(&entry.document).committed_embedded(&u("http://127.0.0.1:1/frame"));
+        lock(&entry.document).committed_embedded(&u("http://127.0.0.1:1/frame"), false);
         let forged = || {
             let mut request = Request::get(u("http://127.0.0.1:1/next"));
             request.set_client(Initiator::Browser);

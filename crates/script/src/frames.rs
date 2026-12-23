@@ -11,6 +11,7 @@ use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Root, Value, V};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The last committed document of an observed browsing context. The
 /// observing WindowProxy owns this binding; the frame tree only updates it.
@@ -318,10 +319,12 @@ pub(crate) fn install(realm: &mut Realm) {
     let decode_record = realm.new_native_function("decodeRecord", 1, decode_record);
     let brand = realm.new_native_function("brandOf", 1, brand_of);
     let decode_byte_list = realm.new_native_function("deserializeByteList", 1, deserialize_byte_list);
+    let encode_wasm = realm.new_native_function("serializeModule", 1, serialize_module);
+    let decode_wasm = realm.new_native_function("deserializeModule", 1, deserialize_module);
     let args = [
         Value::Object(post), Value::Object(info), Value::str(&namespace), Value::Object(encode_blob), Value::Object(decode_blob),
         Value::Object(encode_bytes), Value::Object(decode_bytes), Value::Object(encode_record), Value::Object(decode_record),
-        Value::Object(brand), Value::Object(decode_byte_list),
+        Value::Object(brand), Value::Object(decode_byte_list), Value::Object(encode_wasm), Value::Object(decode_wasm),
     ];
     match realm.call(factory, Value::Undefined, &args) {
         Ok(api) if api.is_object() => {
@@ -675,16 +678,53 @@ fn brand_of(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         K::Set(_) => "Set",
         K::Error => "Error",
         K::ArrayBuffer(buffer) if buffer.block.is_none() => "ArrayBuffer",
+        K::ArrayBuffer(_) => "SharedArrayBuffer",
         K::DataView(_) => "DataView",
         K::TypedArray(view) => return Ok(Value::str(view.kind.name())),
         // Internal slots and platform objects that are not serializable.
         K::WeakMap(_) | K::WeakSet(_) | K::Promise(_) | K::Generator(_) | K::Symbol(_) | K::ArrayIterator { .. }
         | K::MapIterator { .. } | K::StringIterator { .. } | K::RegExpStringIterator { .. } | K::ForInIterator(_)
         | K::Slots(_) | K::ModuleNamespace(_) => "Unclonable",
+        // A compiled module is the one serializable WebAssembly object.
+        K::Host(_) if rabbithole_wasm_js::module_binary(realm, &Value::Object(id)).is_some() => "WebAssembly.Module",
         K::Host(_) if !file_list => "Unclonable",
         _ => "Object",
     };
     Ok(Value::str(name))
+}
+
+/// The handle under which this realm's agent cluster keeps the Module `value`.
+fn serialize_module(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(bytes) = rabbithole_wasm_js::module_binary(realm, &arg(args, 0)) else {
+        return Err(realm.throw_type_error("Not a WebAssembly.Module"));
+    };
+    let cluster = state().borrow().agent_cluster.clone();
+    if let Some(handle) = cluster.handle_of(&bytes) {
+        return Ok(Value::str(&handle));
+    }
+    // Unguessable by the random part; never given twice by the number,
+    // whatever the source of randomness does.
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    let mut random = [0u8; 16];
+    crate::webcrypto::fill_random(realm, &mut random)?;
+    let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let handle = format!("{random}-{:x}", KEPT.fetch_add(1, Ordering::Relaxed));
+    let Some(handle) = cluster.keep(&bytes, handle) else {
+        let message = "Failed to execute 'postMessage': WebAssembly.Module could not be cloned: too many bytes of modules are kept for messages.";
+        return Err(crate::misc::dom_exception(realm, "DataCloneError", message));
+    };
+    Ok(Value::str(&handle))
+}
+
+/// The Module behind a handle of this realm's agent cluster; any other handle
+/// throws (the receiver gets `messageerror`).
+fn deserialize_module(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(V::String(handle)) = args.first().map(Value::v) else { return Err(realm.throw_type_error("Invalid serialized WebAssembly.Module")); };
+    let cluster = state().borrow().agent_cluster.clone();
+    let Some(bytes) = cluster.module(&handle.to_rust_string()) else {
+        return Err(realm.throw_type_error("WebAssembly.Module from another agent cluster"));
+    };
+    rabbithole_wasm_js::module_from_clone(realm, &bytes)
 }
 
 /// An ArrayBuffer from a decoded list of bytes.

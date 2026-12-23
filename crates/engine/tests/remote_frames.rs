@@ -28,11 +28,15 @@ impl NetworkBroker for Broker {
             return Err(FetchError::Other(format!("{REMOTE_FRAME_REDIRECT}{CHILD}/after")));
         }
         let url = if req.url.path == "/foreign-head" { url(CHILD) } else { req.url.clone() };
+        let mut headers = vec![("content-type".to_string(), "text/html".to_string())];
+        if req.url.path == "/header" {
+            headers.push(("content-security-policy".into(), req.url.query.clone().unwrap_or_default().replace('+', " ")));
+        }
         Ok(BrokeredResponse {
             url: url.clone(), status: 200, reason: None,
-            headers: vec![("content-type".into(), "text/html".into())],
+            headers,
             content_length: None, kind: ResponseType::Basic, url_list: vec![url],
-            raw_head: None, abort: None,
+            opaque: false, raw_head: None, abort: None,
             body: Box::new(std::io::Cursor::new(if req.url.path == "/script-frame" {
                 b"<script>top.postMessage('U4','*')</script>".to_vec()
             } else { b"<body>local".to_vec() })),
@@ -523,6 +527,30 @@ fn remote_frames_forbid_sandbox_forms_popups_and_ancestor_navigation() {
         assert!(outcome.navigation.is_none() && outcome.new_windows.is_empty());
         let tick = child.tick(&mut page);
         assert!(tick.navigation.is_none() && tick.new_windows.is_empty());
+    }
+}
+
+/// The sandbox of the frame's own response adds to that of its iframe: a
+/// popup has to be allowed by both, and to leave both.
+#[test]
+fn a_remote_frames_response_can_only_take_popups_away() {
+    const KEEPS: &str = "sandbox+allow-scripts+allow-same-origin+allow-popups";
+    const LEAVES: &str = "sandbox+allow-scripts+allow-same-origin+allow-popups+allow-popups-to-escape-sandbox";
+    for (allowed, header, asks) in [
+        (true, "default-src+*", true),
+        (true, LEAVES, true),
+        (true, KEEPS, false),
+        (true, "sandbox+allow-scripts+allow-same-origin", false),
+        (false, LEAVES, false),
+        (false, "default-src+*", false),
+    ] {
+        let (mut child, _) = isolated(CHILD);
+        child.set_remote_parent(vec![OWNER.into()], false, false);
+        if allowed { child.allow_remote_popups(); }
+        let mut page = child.load(&format!("{CHILD}/header?{header}"), VIEW).unwrap();
+        let (value, outcome) = child.eval_with_outcome(&mut page, "window.open('/popup','_blank')===null");
+        assert_eq!(value, "true", "{allowed} {header}");
+        assert_eq!(outcome.new_windows.len(), usize::from(asks), "{allowed} {header}");
     }
 }
 

@@ -587,7 +587,7 @@ fn crash_page_paint_allows_recovery_from_a_later_failure() {
     app.on_content(None, id, epoch, FromContent::Committed {
         url,
         title: "This tab crashed".into(),
-        push_history: false, source: Default::default(),
+        push_history: false, source: Default::default(), opaque: false,
     });
     let frame = frame_from(&mut Canvas::new(1, 1), 1.0);
     app.on_content(None, id, epoch, FromContent::Frame(frame));

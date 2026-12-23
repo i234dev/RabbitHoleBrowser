@@ -5,6 +5,8 @@
 //! run scripts, dispatch events, run timers and jobs.
 
 mod agent;
+mod agent_cluster;
+pub use agent_cluster::{message_module_bytes, override_message_module_cap};
 pub use node::{is_js_mime, script_block_type, script_reference, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
@@ -649,9 +651,17 @@ impl ScriptHost {
             realm.new_private_symbol(rabbithole_js::JsStr::new("URL.queryList")),
             realm.new_private_symbol(rabbithole_js::JsStr::new("URLSearchParams.url")),
         );
+        // Windows of one site share a cluster; a document with an opaque
+        // origin and a worker start in one of their own (a dedicated worker
+        // then takes its owner's, see `finish_worker`).
+        let agent_cluster = match rabbithole_net::Url::parse_absolute(&env.security_origin()) {
+            Some(url) if !is_worker && !env.opaque_origin() && url.is_http() => agent_cluster::AgentCluster::for_site(&rabbithole_net::site_key(&url)),
+            _ => agent_cluster::AgentCluster::alone(),
+        };
         let state = Rc::new(RefCell::new(HostState {
             has_been_active: false,
             activation_until: 0.0,
+            agent_cluster,
             indexed_db: None,
             wrappers: HashMap::default(),
             frame_retirement_epoch: 0,
@@ -933,6 +943,12 @@ impl ScriptHost {
         realm
     }
 
+    /// The module script at `url` was requested with
+    /// `crossorigin=use-credentials`: so are its imports.
+    pub fn include_module_credentials(&mut self, url: &str) {
+        self.state.borrow_mut().modules.include_credentials.insert(url.to_string());
+    }
+
     /// Evaluate a fetched module after the caller has checked the script's
     /// policy. Imports in this realm share the entry's record.
     pub fn run_external_module(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
@@ -947,16 +963,31 @@ impl ScriptHost {
     /// resolved through the document's import maps) and evaluated; pending
     /// jobs are drained afterwards.
     pub fn run_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, is_module: bool) -> Result<(), String> {
-        self.own_realm().begin_task_with(script_budget(source.len()));
         if is_module {
+            self.own_realm().begin_task_with(script_budget(source.len()));
             return self.enter(env, |realm| modules::run_module_script(realm, source, url, false));
         }
+        self.run_classic_script(env, source, url, false)
+    }
+
+    /// [`ScriptHost::run_script`] for a classic script whose errors are muted
+    /// (see [`mutes_errors`]).
+    pub fn run_muted_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
+        self.run_classic_script(env, source, url, true)
+    }
+
+    fn run_classic_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, muted: bool) -> Result<(), String> {
+        self.own_realm().begin_task_with(script_budget(source.len()));
         self.enter(env, |realm| {
             let r = realm.exec(source, url);
             shadow::flush(realm);
             match r {
                 Ok(_) => Ok(()),
                 Err(e) => {
+                    if muted {
+                        host::report_muted_error(realm, &e);
+                        return Err("Script error.".into());
+                    }
                     let msg = realm.error_to_string(&e);
                     host::report_error(realm, &e, url);
                     Err(msg)

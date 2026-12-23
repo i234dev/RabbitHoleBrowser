@@ -835,6 +835,19 @@ pub(crate) fn page_origin(page: &Page) -> String {
     origin_of(page)
 }
 
+/// The web address standing for a blank or `srcdoc` document where only its
+/// origin's will do (cookies, a policy's `'self'`): its URL says nothing of
+/// that origin. None for other documents and for opaque origins.
+pub(crate) fn inherited_url(page: &Page) -> Option<Url> {
+    if !page.url.is_inherited_document() {
+        return None;
+    }
+    let origin = serialize_origin(&page_origin(page));
+    let root = Url::parse(&format!("{origin}/")).filter(Url::is_http)?;
+    let descends_from = page.srcdoc.as_ref().map(|s| s.fallback_base.clone()).or_else(|| page.doc.fallback_base.as_deref().and_then(Url::parse_absolute));
+    Some(descends_from.into_iter().chain([page.base_url.clone()]).find(|url| url.origin() == origin).unwrap_or(root))
+}
+
 /// The origin a permissions policy compares: an opaque one that has no
 /// identity of its own yet gets the document's.
 pub(crate) fn policy_origin(page: &Page) -> String {
@@ -873,7 +886,7 @@ pub(crate) fn storage_origin(page: &Page) -> Option<String> {
 /// The opaque origin of a sandboxed document. It is only equal to itself
 /// (and to the documents that inherit it), never to a tuple origin or to
 /// another opaque one; `serialize_origin` turns it into `"null"`.
-fn opaque_origin_of(frame: u64) -> String {
+pub(crate) fn opaque_origin_of(frame: u64) -> String {
     format!("null#{frame}")
 }
 
@@ -2511,6 +2524,7 @@ impl Engine {
         let mut result = result;
         if let Ok(Loaded::Page(p)) = &result {
             sandbox.opaque |= !self.frame_target_supported(page, &p.url);
+            sandbox.opaque |= self.frame_isolation.is_some() && p.sandbox.opaque_origin;
             if self.frame_isolation.is_some() && p.url.is_http()
                 && !allows_frame_target(&page.frames.children[i].requested_policy, &origin_of(page), &p.url, true) {
                 result = Err("Blocked by Content Security Policy".into());
@@ -3361,6 +3375,23 @@ pub(crate) fn parse_sandbox(tokens: &str) -> DocumentSandbox {
     // The by-user-activation variant is accepted as allowing navigation.
     if lacks("allow-top-navigation") && lacks("allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
     DocumentSandbox { opaque_origin: lacks("allow-same-origin"), scripts_disabled: lacks("allow-scripts"), forms_disabled: lacks("allow-forms"), flags }
+}
+
+/// Whether a response from `url` gives its own document an opaque origin,
+/// by the `sandbox` directive of a policy in its `headers`.
+pub fn response_is_opaque(headers: &[(String, String)], url: &Url) -> bool {
+    response_sandbox(headers, url).opaque_origin
+}
+
+/// The restrictions a response places on its own document: those of the
+/// `sandbox` directive of every enforced `Content-Security-Policy` header
+/// policy (CSP 3 §6.3.2). `<meta>` and report-only policies have none.
+pub(crate) fn response_sandbox(headers: &[(String, String)], url: &Url) -> DocumentSandbox {
+    embedding_headers(headers).0.iter()
+        .filter(|(_, report_only)| !report_only)
+        .flat_map(|(value, _)| rabbithole_net::csp::parse_header(value, url, false))
+        .filter_map(|policy| policy.directive("sandbox").map(|tokens| parse_sandbox(&tokens.join(" "))))
+        .fold(DocumentSandbox::default(), DocumentSandbox::restrict)
 }
 
 impl DocumentSandbox {

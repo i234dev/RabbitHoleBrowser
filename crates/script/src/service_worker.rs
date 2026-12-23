@@ -265,6 +265,10 @@ pub(crate) fn new_context(env: &mut dyn HostEnv, worker: Option<bool>) -> (Conte
         return (Context { registry: scope.registry, client: None, worker: Some(scope.worker) }, None);
     }
     let registry = env.service_worker_registry().unwrap_or_default();
+    // A document with an opaque origin is no service worker client.
+    if env.opaque_origin() {
+        return (Context { registry: Rc::downgrade(&registry.0), client: None, worker: None }, Some(registry));
+    }
     let url = env.document_url();
     if let Some(client) = env.service_worker_client() {
         if client.0.registry.upgrade().is_some_and(|s| Rc::ptr_eq(&s, &registry.0)) {
@@ -341,6 +345,9 @@ fn register(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let cache = arg_str(realm, args, 2)?;
     let module = realm.to_boolean(&arg(args, 4));
     let update = realm.to_boolean(&arg(args, 3));
+    if with_env(|env| env.opaque_origin()) {
+        return Err(exception(realm, "SecurityError", "Service workers require a non-opaque origin"));
+    }
     let c = context();
     let client = c.client.ok_or_else(|| exception(realm, "InvalidStateError", "Only clients can register service workers"))?;
     let store = registry(realm)?;
@@ -682,7 +689,7 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     let (body, reply_body) = crate::fetch::take_body_for_reply(realm, &Value::Object(o), !matches!(ty.as_str(), "opaque" | "opaqueredirect"))?;
     let content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_,v)| v.clone()).unwrap_or_default();
     let (content_type, charset) = rabbithole_net::parse_content_type(&content_type);
-    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, body: reply_body };
+    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, opaque: ty == "opaque", status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, body: reply_body };
     if let Some(f) = store.borrow_mut().fetches.get_mut(&id) { f.result = Some(Ok(reply)); }
     Ok(Value::Undefined)
 }
@@ -1351,7 +1358,7 @@ fn start_preload(env: &mut dyn HostEnv, request: Request) -> Option<std::sync::m
         let result = fetcher.request_stream(&request).map_err(|e| e.to_string()).map(|mut s| {
             let mut body = Vec::new();
             let _ = std::io::Read::read_to_end(&mut s.reader, &mut body);
-            rabbithole_net::Response { url: s.url, status: s.status, content_type: s.content_type, charset: s.charset, body, headers: s.headers, status_text: s.status_text }
+            rabbithole_net::Response { url: s.url, opaque: false, status: s.status, content_type: s.content_type, charset: s.charset, body, headers: s.headers, status_text: s.status_text }
         });
         let _ = tx.send(result);
     });

@@ -682,6 +682,9 @@ impl EngineEnv<'_> {
         // `rel=opener`, `_blank` forms open with no opener.
         let blank = target.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("_blank"));
         let fresh = blank || target.as_deref().is_some_and(|name| !name.starts_with('_'));
+        if fresh && self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_POPUPS != 0 {
+            return;
+        }
         if fresh && self.engine.aux_windows && !self.engine.has_remote_parent() {
             let has = |token: &str| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token));
             let noopener = has("noopener") || has("noreferrer") || (blank && !has("opener"));
@@ -869,6 +872,7 @@ impl HostEnv for EngineEnv<'_> {
         LinkedSheet::Text(sheet.applicable(doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks, &origin).unwrap_or_else(|| "".into()))
     }
     fn opaque_origin(&self) -> bool { self.page.frame_origin_sandboxed }
+    fn author_scripts_disabled(&self) -> bool { self.page.frame_scripts_disabled }
     fn storage_denied(&self) -> bool { crate::frames::storage_origin(self.page).is_none() }
     fn origin_identity(&self) -> String { crate::frames::page_origin(self.page) }
     fn sandbox_flags(&self) -> u32 { self.page.frame_sandbox_flags }
@@ -1479,12 +1483,12 @@ impl HostEnv for EngineEnv<'_> {
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         Some(self.page_fetcher())
     }
+    fn client(&mut self) -> Initiator {
+        self.page.client()
+    }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
         let client = self.page.client();
         self.open_websocket_for(url, protocols, &client)
-    }
-    fn client(&mut self) -> Initiator {
-        self.page.client()
     }
     fn open_websocket_for(&mut self, url: Url, protocols: Vec<String>, client: &Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
         Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, client, None))
@@ -1659,10 +1663,12 @@ impl HostEnv for EngineEnv<'_> {
         self.navigate_form_request(form, submitter, request);
     }
     fn cookies(&mut self) -> String {
-        self.engine.loader.fetcher.script_cookies(&self.page.url)
+        let url = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.script_cookies(url.as_ref().unwrap_or(&self.page.url))
     }
     fn set_cookie(&mut self, value: &str) {
-        self.engine.loader.fetcher.store_script_cookie(&self.page.url, value);
+        let url = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.store_script_cookie(url.as_ref().unwrap_or(&self.page.url), value);
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
         let origin = crate::frames::storage_origin(self.page)?;
@@ -2670,7 +2676,12 @@ impl Engine {
                 }
             }
             if script.is_module && script.url.is_some() {
+                if script.cors == Some(true) {
+                    host.include_module_credentials(&name);
+                }
                 let _ = host.run_external_module(env, &script.source, &name);
+            } else if !script.is_module && script.opaque {
+                let _ = host.run_muted_script(env, &script.source, &name);
             } else {
                 let _ = host.run_script(env, &script.source, &name, script.is_module);
             }
@@ -3932,6 +3943,28 @@ impl EngineEnv<'_> {
         };
         if matches!(own, Initiator::Opaque(_)) || !kept {
             req.set_client(own);
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_client_tests {
+    use super::*;
+
+    /// A request that names no client goes out as the document's own.
+    #[test]
+    fn a_request_without_a_client_is_the_documents() {
+        let engine = Engine::new_bundled_fonts_only();
+        let url = Url::parse("https://example.test/").unwrap();
+        let mut page = engine.build_page_unscripted(engine.loader.load_html("", url.clone(), Viewport { width: 10.0, height: 10.0 }), Viewport { width: 10.0, height: 10.0 });
+        for sandboxed in [false, true] {
+            page.frame_origin_sandboxed = sandboxed;
+            page.frame_origin = sandboxed.then(|| "null".to_string());
+            let own = page.client();
+            assert_eq!(matches!(own, Initiator::Opaque(_)), sandboxed, "{own:?}");
+            let mut request = Request::get(url.clone());
+            EngineEnv { engine: &engine, page: &mut page }.stamp_client(&mut request);
+            assert_eq!(request.client(), &own);
         }
     }
 }

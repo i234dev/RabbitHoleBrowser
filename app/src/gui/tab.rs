@@ -95,6 +95,8 @@ pub struct Tab {
     pub title: String,
     /// URL being shown (for the address bar).
     pub current_url: Option<Url>,
+    /// The origin of the document shown is opaque, whatever its address.
+    pub opaque: bool,
     pub history: Vec<Url>,
     /// Who asked for each entry of `history`.
     pub sources: Vec<EntrySource>,
@@ -168,6 +170,7 @@ impl Tab {
             compositor_sent: false,
             title: String::from("New tab"),
             current_url: None,
+            opaque: false,
             history: Vec::new(),
             index: 0,
             history_docs: Vec::new(),
