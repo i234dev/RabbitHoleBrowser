@@ -184,12 +184,18 @@ fn run_headless(args: Vec<String>) -> ExitCode {
     std::process::exit(code)
 }
 
+/// A further window; `--from-page` says its URLs are a page's links.
+fn run_window(rest: &[String], private: bool) -> Result<(), String> {
+    let from_page = rest.first().is_some_and(|arg| arg == "--from-page");
+    gui::run(rest[usize::from(from_page)..].to_vec(), gui::GuiOptions { private, new_window: true, from_page })
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let first = args.first().map(String::as_str);
     match first {
         None => gui::run(Vec::new(), gui::GuiOptions::default()),
-        Some("--private") | Some("--incognito") => gui::run(args[1..].to_vec(), gui::GuiOptions { private: true, new_window: true }),
-        Some("--new-window") => gui::run(args[1..].to_vec(), gui::GuiOptions { private: false, new_window: true }),
+        Some("--private") | Some("--incognito") => run_window(&args[1..], true),
+        Some("--new-window") => run_window(&args[1..], false),
         Some("-h") | Some("--help") | Some("help") => {
             print!("{HELP}");
             Ok(())

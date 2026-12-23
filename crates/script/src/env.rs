@@ -439,7 +439,7 @@ pub trait HostEnv {
     /// contents on error, since the source may have written a partial result.
     fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()>;
     /// `window.open` / `target=_blank`.
-    fn open_window(&mut self, url: Url);
+    fn open_window(&mut self, url: Url, noreferrer: bool);
     /// Interaction state visible to DOM selector queries in an active document.
     fn selector_state(&mut self, _frame: Option<u64>) -> rabbithole_css::MatchState {
         rabbithole_css::MatchState::default()

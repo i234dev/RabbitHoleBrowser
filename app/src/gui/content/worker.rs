@@ -1,6 +1,8 @@
 //! The content thread of a tab: owns the engine and the page, runs loads,
 //! scripts, timers and input handling, and paints frames.
 
+use crate::profile::EntrySource;
+use rabbithole_engine::net::ReferrerPolicy;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
@@ -474,6 +476,8 @@ struct Worker {
     service_worker_navigation: Option<rabbithole_engine::PendingServiceWorkerNavigation>,
     /// Who started the navigation a service worker is answering.
     navigation_initiator: Initiator,
+    /// Who asked for the document being loaded, for its history entry.
+    committing: EntrySource,
     navigation_client: Option<(u64, rabbithole_engine::script::ServiceWorkerClient)>,
     /// The committed page waits for its script sources.
     awaiting_scripts: bool,
@@ -649,6 +653,7 @@ impl Worker {
             pending: None,
             service_worker_navigation: None,
             navigation_initiator: Initiator::default(),
+            committing: EntrySource::default(),
             navigation_client: None,
             awaiting_scripts: false,
             running_scripts: None,
@@ -1318,6 +1323,7 @@ impl Worker {
                 self.service_worker_navigation = None;
                 self.navigation_client = None;
                 self.pending = None;
+                self.committing = EntrySource::default();
                 self.show_html(&html, url, push_history);
             }
             ToContent::TraverseSameDocument(url) => self.traverse_same_document(url),
@@ -1700,6 +1706,7 @@ impl Worker {
         self.service_worker_navigation = None;
         self.navigation_client = None;
         self.pending = Some((request.url.clone(), push_history));
+        self.committing = EntrySource::of(&request);
         self.awaiting_scripts = false;
         self.running_scripts = None;
         self.load_phase = None;
@@ -2025,7 +2032,7 @@ impl Worker {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.remote.reset();
-        self.send(FromContent::Committed { url: page.url.clone(), title, push_history });
+        self.send(FromContent::Committed { url: page.url.clone(), title, push_history, source: self.committing.clone() });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
         self.consent = self.consent_choice(&page).map(|c| ConsentDriver::new(c, Instant::now()));
@@ -2102,7 +2109,7 @@ impl Worker {
                 }
                 self.apply_outcome(outcome);
                 match action {
-                    ClickAction::Navigate { url, new_tab: false } => self.follow_link(url, false),
+                    ClickAction::Navigate { url, new_tab: false, referrer_policy } => self.follow_link(url, false, referrer_policy),
                     ClickAction::Submit { form, submitter } => self.submit_form(submitter.unwrap_or(form), submitter),
                     _ => {}
                 }
@@ -2139,6 +2146,7 @@ impl Worker {
         self.service_worker_navigation = None;
         self.navigation_client = None;
         self.pending = None;
+        self.committing = EntrySource::default();
         self.show_html(&html, address, push_history);
     }
 
@@ -3676,8 +3684,8 @@ impl Worker {
             }
             self.update_title();
         }
-        for u in out.new_windows {
-            self.send(FromContent::OpenTab(u));
+        for request in out.new_windows {
+            self.send(FromContent::OpenTab(request));
         }
         for d in out.dialogs {
             let note = match d.kind {
@@ -3940,7 +3948,7 @@ impl Worker {
             return;
         };
         match up.action {
-            ClickAction::Navigate { url, new_tab } => self.follow_link(url, new_tab),
+            ClickAction::Navigate { url, new_tab, referrer_policy } => self.follow_link(url, new_tab, referrer_policy),
             ClickAction::Submit { form, submitter } => self.submit_form(submitter.unwrap_or(form), submitter),
             ClickAction::FocusControl(c) => match self.page.as_ref().map(|p| p.control_kind(c)) {
                 Some(ControlKind::Select) => self.open_select_dropdown(c),
@@ -3952,15 +3960,16 @@ impl Worker {
         }
     }
 
-    fn follow_link(&mut self, link: Url, new_tab: bool) {
+    fn follow_link(&mut self, link: Url, new_tab: bool, referrer_policy: Option<ReferrerPolicy>) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if new_tab && self.config.embedding.is_some() { return; }
+        let Some(page) = self.page.as_ref() else { return };
+        // The link's `rel=noreferrer` or `referrerpolicy` over the document's.
+        let request = Request::get(link).with_referer(page.url.clone()).from_client(page.client()).with_referrer_policy(referrer_policy.unwrap_or(page.referrer_policy));
         if new_tab {
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-            if self.config.embedding.is_some() { return; }
-            self.send(FromContent::OpenTab(link));
+            self.send(FromContent::OpenTab(request));
             return;
         }
-        let Some(page) = self.page.as_ref() else { return };
-        let request = Request::get(link).with_referer(page.url.clone()).from_client(page.client()).with_referrer_policy(page.referrer_policy);
         if self.navigate_to_fragment(&request, true, true) {
             return;
         }
@@ -4469,9 +4478,9 @@ impl Worker {
                     self.apply_outcome(out);
                     return;
                 }
-                let link = self.page.as_ref().and_then(|p| p.link_of(n));
-                if let Some(l) = link {
-                    self.follow_link(l, ctrl);
+                let link = self.page.as_ref().and_then(|p| Some((p.link_of(n)?, p.link_referrer_policy_of(n))));
+                if let Some((l, policy)) = link {
+                    self.follow_link(l, ctrl, policy);
                 } else if let Some(kind) = self.page.as_ref().map(|p| p.control_kind(n)) {
                     match kind {
                         ControlKind::Checkbox | ControlKind::Radio => self.toggle_control_with_events(n),

@@ -15,7 +15,7 @@ fn denied() -> FetchError {
 /// Only NavWatch can report an HTTP redirect, directly to the browser
 /// event sink. An ordinary renderer navigation starts a new chain.
 pub(super) fn renderer_event_allowed(msg: &super::FromContent) -> bool {
-    !matches!(msg, super::FromContent::Navigate { request, .. } if request.navigation_redirect.is_some())
+    !matches!(msg, super::FromContent::Navigate { request, .. } | super::FromContent::OpenTab(request) if request.navigation_redirect.is_some())
 }
 
 /// Downloads are handled by the browser. The browser also owns the full

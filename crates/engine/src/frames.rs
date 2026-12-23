@@ -2621,7 +2621,7 @@ impl Engine {
 
     fn navigate_frame_action(&self, page: &mut Page, node: NodeId, navigation: FrameNavigation) {
         match navigation {
-            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url),
+            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url, None),
             FrameNavigation::ReloadSrcdoc(url) => self.reload_frame_srcdoc(page, node, url),
             FrameNavigation::Load(request) => self.navigate_frame_request(page, node, *request),
             FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator, user_activation } => {
@@ -2697,10 +2697,10 @@ impl Engine {
     }
 
     /// Load `url` in the frame hosted by `node`.
-    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url) {
+    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url, policy: Option<rabbithole_net::ReferrerPolicy>) {
         let mut request = Request::get(url).with_user_activation(false);
         if let Some(child) = page.frames.get(node).and_then(|frame| frame.page.as_ref()) {
-            request = request.with_referer(child.url.clone()).from_client(child.client());
+            request = request.with_referer(child.url.clone()).from_client(child.client()).with_referrer_policy(policy.unwrap_or(child.referrer_policy));
         }
         self.navigate_frame_request(page, node, request);
     }
@@ -2903,8 +2903,8 @@ impl Engine {
         };
         page.frames.children[index].dirty = true;
         let action = match up.action {
-            crate::ClickAction::Navigate { url, new_tab: false } => {
-                self.navigate_frame_node(page, node, url);
+            crate::ClickAction::Navigate { url, new_tab: false, referrer_policy } => {
+                self.navigate_frame_node(page, node, url, referrer_policy);
                 crate::ClickAction::Changed
             }
             crate::ClickAction::Submit { form, submitter } => {

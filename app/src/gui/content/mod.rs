@@ -54,6 +54,7 @@ use rabbithole_engine::gfx::{Image, Rect};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::{LocalStorage, Loader, Modifiers, Viewport};
 use super::browsing_context::{BlankOrigin, WindowBinding};
+use crate::profile::EntrySource;
 
 use crate::gui::loader::{DownloadEvent, LoadResult};
 
@@ -408,7 +409,7 @@ pub enum FromContent {
     /// bits at the touch point (see `touch::TOUCH_ACTION_*`).
     TouchAck { seq: u32, prevented: bool, touch_action: u8 },
     /// A new document replaced the old one (first paint follows).
-    Committed { url: Url, title: String, push_history: bool },
+    Committed { url: Url, title: String, push_history: bool, source: EntrySource },
     /// Load progress after the commit (None = finished).
     Loading(Option<&'static str>),
     Title(String),
@@ -431,7 +432,7 @@ pub enum FromContent {
     Navigate { request: Request, push_history: bool },
     /// The browser's forwarder stopped a context navigation before IPC.
     ContextHandoff { site: String, command: ToContent },
-    OpenTab(Url),
+    OpenTab(Request),
     OpenContext(u64),
     FocusContext(u64),
     CloseContext(u64),

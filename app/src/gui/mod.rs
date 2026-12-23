@@ -77,7 +77,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::bookmarks::Bookmarks;
 use crate::history::History;
-use crate::profile::{clamp_zoom, AdblockSites, Profile, Session, SessionTab, ZoomLevels};
+use crate::profile::{clamp_zoom, AdblockSites, EntrySource, Profile, Session, SessionTab, ZoomLevels};
 use crate::settings::{Settings, ThemeChoice};
 use chrome::{Menu, ToolButton};
 use crate::autocookies::{AutoCookies, ConsentEvent, ConsentPolicy, SiteRule};
@@ -169,6 +169,8 @@ pub struct GuiOptions {
     pub private: bool,
     /// An additional window (does not restore or save the session).
     pub new_window: bool,
+    /// The start URLs are links a page offered, not something typed.
+    pub from_page: bool,
 }
 
 /// A busy content thread shows the "not responding" bar after this long.
@@ -1106,6 +1108,16 @@ impl App {
         insert_at
     }
 
+    /// Open what a page asked for in a background tab, keeping who asked.
+    fn open_link_tab(&mut self, request: Request) {
+        let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
+        let insert_at = self.insert_tab_for(at.max(self.first_unpinned()), Some(&request.url));
+        if self.tabs.len() == 1 {
+            self.activate_tab(insert_at);
+        }
+        self.navigate_request(insert_at, request, true);
+    }
+
     pub(crate) fn activate_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
@@ -1404,7 +1416,7 @@ impl App {
         self.scrollbar_drag = None;
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
-        self.closed.push(ClosedTab { history: tab.history_strings(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
+        self.closed.push(ClosedTab { history: tab.history_strings(), sources: tab.sources.clone(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
         self.session_dirty = true;
         if self.tabs.is_empty() {
             return true;
@@ -1425,7 +1437,7 @@ impl App {
         let pos = if c.pinned { c.position.min(self.first_unpinned()) } else { c.position.max(self.first_unpinned()) };
         let hint = c.history.get(c.index.min(c.history.len().saturating_sub(1))).and_then(|u| Url::parse(u));
         let idx = self.insert_tab_for(pos, hint.as_ref());
-        self.restore_tab_state(idx, &SessionTab { history: c.history, index: c.index, pinned: c.pinned, title: c.title });
+        self.restore_tab_state(idx, &SessionTab { history: c.history, sources: c.sources, index: c.index, pinned: c.pinned, title: c.title });
         self.activate_tab(idx);
     }
 
@@ -1437,7 +1449,9 @@ impl App {
     /// `load` false: keep the tab discarded (no content thread, nothing
     /// loads) until it is activated.
     fn restore_tab_state_opt(&mut self, idx: usize, st: &SessionTab, load: bool) {
-        let history: Vec<Url> = st.history.iter().filter_map(|u| Url::parse(u)).collect();
+        let (history, sources): (Vec<Url>, Vec<EntrySource>) = st.history.iter().enumerate()
+            .filter_map(|(i, u)| Some((Url::parse(u)?, st.sources.get(i).cloned().unwrap_or_default())))
+            .unzip();
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         tab.pinned = st.pinned;
         if !st.title.is_empty() {
@@ -1446,6 +1460,7 @@ impl App {
         let index = st.index.min(history.len().saturating_sub(1));
         let url = history.get(index).map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
         tab.history = history;
+        tab.sources = sources;
         tab.index = index;
         if !load {
             tab.discarded = true;
@@ -1453,7 +1468,7 @@ impl App {
             self.session_dirty = true;
             return;
         }
-        self.navigate_tab(idx, &url, false);
+        self.navigate_entry(idx, &url, false);
     }
 
     /// A discarded tab for restoring a session: no content thread.
@@ -1497,7 +1512,7 @@ impl App {
         if load {
             let url = hint.map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
             let restore = tab.restore_scroll.take();
-            self.navigate_tab(idx, &url, false);
+            self.navigate_entry(idx, &url, false);
             self.tabs[idx].restore_scroll = restore;
         }
     }
@@ -1539,7 +1554,7 @@ impl App {
 
     pub(crate) fn duplicate_tab(&mut self, idx: usize) {
         let Some(t) = self.tabs.get(idx) else { return };
-        let st = SessionTab { history: t.history_strings(), index: t.index, pinned: false, title: t.title.clone() };
+        let st = SessionTab { history: t.history_strings(), sources: t.sources.clone(), index: t.index, pinned: false, title: t.title.clone() };
         let at = (idx + 1).max(self.first_unpinned());
         let hint = t.history.get(t.index).cloned();
         let new = self.insert_tab_for(at, hint.as_ref());
@@ -1573,13 +1588,16 @@ impl App {
 
     /// Open a new browser window (a separate process sharing the profile)
     /// or a private window (a throwaway profile).
-    pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool) {
+    pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool, from_page: bool) {
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => return self.set_status(format!("Could not open a window: {e}")),
         };
         let mut cmd = std::process::Command::new(exe);
         cmd.arg(if private { "--private" } else { "--new-window" });
+        if from_page {
+            cmd.arg("--from-page");
+        }
         if let Some(u) = url {
             cmd.arg(u);
         }
@@ -2065,7 +2083,7 @@ impl App {
     }
 
     /// A new document was committed on a tab's content thread.
-    fn on_committed(&mut self, idx: usize, url: Url, title: String, push_history: bool) {
+    fn on_committed(&mut self, idx: usize, url: Url, title: String, push_history: bool, source: EntrySource) {
         if idx == self.active { self.scrollbar_drag = None; }
         let host = url.host.clone();
         let url_str = url.to_string();
@@ -2097,6 +2115,7 @@ impl App {
                 // Redirects: keep the final URL in the history entry.
                 tab.replace_history(url.clone());
             }
+            tab.set_source(source);
             tab.zoom = zoom;
         }
         if idx == self.active {
@@ -2162,7 +2181,20 @@ impl App {
             }
             return;
         }
-        self.navigate_tab(idx, &url.to_string(), false);
+        self.navigate_entry(idx, &url.to_string(), false);
+    }
+
+    /// Load the current history entry of a tab again, as whoever asked for
+    /// it; any other address is the browser's own load.
+    fn navigate_entry(&mut self, idx: usize, url: &str, push_history: bool) {
+        let entry = self.tabs.get(idx).and_then(|tab| {
+            let current = tab.history.get(tab.index).filter(|u| u.to_string() == url)?;
+            Some((current.clone(), tab.source_at(tab.index)))
+        });
+        match entry {
+            Some((url, source)) if source != EntrySource::default() => self.navigate_request(idx, source.request(url), push_history),
+            _ => self.navigate_tab(idx, url, push_history),
+        }
     }
 
     pub(crate) fn reload(&mut self, bypass_cache: bool) {
@@ -2179,7 +2211,7 @@ impl App {
         if let Some(url) = tab.current_url.as_ref().or(recovering_url) {
             let url = url.to_string();
             let push = tab.isolation_notice.is_some() && tab.retry_push;
-            self.navigate_tab(idx, &url, push);
+            self.navigate_entry(idx, &url, push);
         }
     }
 
@@ -2226,11 +2258,6 @@ impl App {
             self.set_status("This link requires an explicit selection.");
             return;
         }
-        if new_tab {
-            self.new_tab(Some(&link.to_string()), true);
-            self.toast_new_tab();
-            return;
-        }
         // A link of the current page: the page is the initiator.
         let idx = self.active;
         let mut req = Request::get(link);
@@ -2239,6 +2266,11 @@ impl App {
             // The browser's own pages (bookmarks, the home page) act for the user.
             Some(r) if !Initiator::is_browser_page(&r) => req.set_client(Initiator::of(&r)),
             _ => req.set_client(Initiator::Browser),
+        }
+        if new_tab {
+            self.open_link_tab(req);
+            self.toast_new_tab();
+            return;
         }
         self.navigate_request(idx, req, true);
     }
@@ -2464,7 +2496,7 @@ impl App {
                     if !sites::same_document_url(tab.current_url.as_ref(), url) { return; }
                 }
                 FromContent::Navigate { request, .. } if !self.accepts_page_link(idx, &request.url, false) => return,
-                FromContent::OpenTab(url) if !self.accepts_page_link(idx, url, true) => return,
+                FromContent::OpenTab(request) if !self.accepts_page_link(idx, &request.url, true) => return,
                 _ => {}
             }
         }
@@ -2556,14 +2588,14 @@ impl App {
                     self.apply_restore_scroll(idx, false);
                 }
             }
-            FromContent::Committed { url, title, push_history } => {
+            FromContent::Committed { url, title, push_history, source } => {
                 if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
                     self.clear_button_press();
                 }
                 if self.commit_needs_swap(idx, &url, push_history) {
                     return;
                 }
-                self.on_committed(idx, url, title, push_history)
+                self.on_committed(idx, url, title, push_history, source)
             }
             FromContent::Loading(phase) => {
                 let tab = &mut self.tabs[idx];
@@ -2689,8 +2721,8 @@ impl App {
                 }
                 self.navigate_request(idx, request, push_history);
             }
-            FromContent::OpenTab(url) => {
-                self.new_tab(Some(&url.to_string()), true);
+            FromContent::OpenTab(request) => {
+                self.open_link_tab(request);
                 self.toast_new_tab();
             }
             FromContent::Dialog(note) => self.push_toast(note),
@@ -3403,7 +3435,7 @@ impl App {
             .tabs
             .iter()
             .filter(|t| !t.history.is_empty())
-            .map(|t| SessionTab { history: t.history_strings(), index: t.index, pinned: t.pinned, title: t.title.clone() })
+            .map(|t| SessionTab { history: t.history_strings(), sources: t.sources.clone(), index: t.index, pinned: t.pinned, title: t.title.clone() })
             .collect();
         let active_id = self.tab().map(|t| t.id);
         let active = self.tabs.iter().filter(|t| !t.history.is_empty()).position(|t| Some(t.id) == active_id).unwrap_or(0);
@@ -3470,7 +3502,10 @@ impl App {
         let explicit: Vec<String> = std::mem::take(&mut self.start_urls).into_iter().map(|u| self.resolve_input(&u)).collect();
         if !explicit.is_empty() {
             for (i, u) in explicit.iter().enumerate() {
-                self.new_tab(Some(u), i > 0);
+                match Url::parse(u).filter(|_| self.options.from_page) {
+                    Some(url) => self.open_link_tab(Request::get(url).from_client(Initiator::default())),
+                    None => { self.new_tab(Some(u), i > 0); }
+                }
             }
         } else if self.is_main_window() && (self.settings.restore_session || self.recovered_crash || self.restore_after_background) {
             let session = Session::load(&self.profile.session_path());

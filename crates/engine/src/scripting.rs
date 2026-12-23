@@ -70,7 +70,7 @@ pub struct ScriptState {
     pub(crate) user_activation_until: Option<std::time::Instant>,
     pub(crate) meta_refresh_dirty: bool,
     pub(crate) declarative_refresh_document: Option<rabbithole_dom::DocumentWeak>,
-    pub new_windows: Vec<Url>,
+    pub new_windows: Vec<Request>,
     pub console: Vec<(String, String)>,
     pub dialogs: Vec<Dialog>,
     pub scripts_ran: bool,
@@ -1625,8 +1625,12 @@ impl HostEnv for EngineEnv<'_> {
     fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         fill_random(buf)
     }
-    fn open_window(&mut self, url: Url) {
-        if !self.engine.has_remote_parent() { self.page.script.new_windows.push(url); }
+    fn open_window(&mut self, url: Url, noreferrer: bool) {
+        if !self.engine.has_remote_parent() {
+            let policy = if noreferrer { ReferrerPolicy::NoReferrer } else { self.page.referrer_policy };
+            let request = Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(policy);
+            self.page.script.new_windows.push(request);
+        }
     }
     fn image_src_changed(&mut self, node: NodeId) -> bool {
         self.page.image_state.script_changed(node);
@@ -2316,7 +2320,7 @@ pub struct ScriptOutcome {
     /// A navigation requested by scripts.
     pub navigation: Option<PendingNavigation>,
     /// `window.open` requests.
-    pub new_windows: Vec<Url>,
+    pub new_windows: Vec<Request>,
     /// Dialogs requested by scripts.
     pub dialogs: Vec<Dialog>,
     /// Scroll position requested by scripts.

@@ -155,7 +155,8 @@ enum ClickTarget {
 pub enum ClickAction {
     None,
     /// Follow a link. `new_tab` for modifier clicks and `target=_blank`.
-    Navigate { url: Url, new_tab: bool },
+    /// `referrer_policy` is the link's own, over the document's.
+    Navigate { url: Url, new_tab: bool, referrer_policy: Option<rabbithole_net::ReferrerPolicy> },
     /// Submit a form (the embedder dispatches `submit` and navigates).
     Submit { form: NodeId, submitter: Option<NodeId> },
     /// Focus / start editing a text control or open a `<select>` (e.g. a
@@ -164,6 +165,14 @@ pub enum ClickAction {
     /// The page changed in place (checkbox toggled, details opened, form
     /// reset): repaint.
     Changed,
+}
+
+/// A link's `rel=noreferrer`, else its `referrerpolicy`.
+pub(crate) fn link_referrer_policy(doc: &rabbithole_dom::Document, a: NodeId) -> Option<rabbithole_net::ReferrerPolicy> {
+    if doc.attr(a, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("noreferrer"))) {
+        return Some(rabbithole_net::ReferrerPolicy::NoReferrer);
+    }
+    doc.attr(a, "referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse)
 }
 
 /// Result of a button press.
@@ -1481,7 +1490,8 @@ impl Engine {
                 let prevented = self.dispatch_into(page, &mut out, c, "auxclick", counted_mouse(x, y, button, m, count));
                 if !prevented && out.navigation.is_none() {
                     if let Some(url) = page.link_of(c).filter(|url| !page.refuses_local(url)) {
-                        action = ClickAction::Navigate { url, new_tab: true };
+                        let link = page.doc.ancestor_or_self(c, |n| page.doc.element(n).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area") && e.attr("href").is_some()));
+                        action = ClickAction::Navigate { url, new_tab: true, referrer_policy: link.and_then(|a| link_referrer_policy(&page.doc, a)) };
                     }
                 }
             }
@@ -1750,7 +1760,7 @@ impl Engine {
             "a" | "area" => match page.link_of(a).filter(|url| !page.refuses_local(url)) {
                 Some(url) => {
                     let blank = page.doc.attr(a, "target").map(|t| t.eq_ignore_ascii_case("_blank")).unwrap_or(false);
-                    ClickAction::Navigate { url, new_tab: m.ctrl || m.meta || blank }
+                    ClickAction::Navigate { url, new_tab: m.ctrl || m.meta || blank, referrer_policy: link_referrer_policy(&page.doc, a) }
                 }
                 None => ClickAction::None,
             },

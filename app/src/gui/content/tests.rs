@@ -181,7 +181,7 @@ fn first_frame_and_commit_for_html() {
     load(&h, "<html><head><title>Hi</title></head><body><p>hello</p></body></html>");
     let (_, c) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { .. })).expect("commit");
     match c {
-        FromContent::Committed { url, title, push_history } => {
+        FromContent::Committed { url, title, push_history, .. } => {
             assert_eq!(url.host, "example.test");
             assert_eq!(title, "Hi");
             assert!(push_history);

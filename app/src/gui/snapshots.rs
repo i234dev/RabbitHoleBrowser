@@ -44,7 +44,7 @@ pub(super) fn headless_app(tag: &str) -> App {
     let _ = std::fs::remove_dir_all(&dir);
     let profile = Profile::at(&dir);
     let sink: super::content::Sink = Arc::new(|_, _, _| {});
-    App::new(Vec::new(), GuiOptions { private: false, new_window: true }, profile, sink)
+    App::new(Vec::new(), GuiOptions { private: false, new_window: true, from_page: false }, profile, sink)
 }
 
 /// Render HTML with our engine into a canvas.
@@ -444,11 +444,11 @@ fn session_restore_loads_only_the_active_tab() {
     let profile = Profile::at(&dir);
     let tabs: Vec<crate::profile::SessionTab> = ["a", "b", "c"]
         .iter()
-        .map(|n| crate::profile::SessionTab { history: vec![format!("https://{n}.example.test/")], index: 0, pinned: false, title: format!("Tab {n}") })
+        .map(|n| crate::profile::SessionTab { history: vec![format!("https://{n}.example.test/")], index: 0, pinned: false, title: format!("Tab {n}"), ..Default::default() })
         .collect();
     crate::profile::Session { tabs, active: 1 }.save(&profile.session_path());
     let sink: super::content::Sink = Arc::new(|_, _, _| {});
-    let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: false }, profile, sink);
+    let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: false, from_page: false }, profile, sink);
     app.settings.restore_session = true;
     app.open_initial_tabs();
     assert_eq!(app.tabs.len(), 3);
@@ -587,7 +587,7 @@ fn crash_page_paint_allows_recovery_from_a_later_failure() {
     app.on_content(None, id, epoch, FromContent::Committed {
         url,
         title: "This tab crashed".into(),
-        push_history: false,
+        push_history: false, source: Default::default(),
     });
     let frame = frame_from(&mut Canvas::new(1, 1), 1.0);
     app.on_content(None, id, epoch, FromContent::Frame(frame));

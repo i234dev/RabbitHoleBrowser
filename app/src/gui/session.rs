@@ -158,7 +158,7 @@ impl Session {
                 let _ = tx.send((tab, epoch, msg));
             }
         });
-        let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true }, profile, sink);
+        let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true, from_page: false }, profile, sink);
         app.lists_dir = dir;
         app.new_tab(None, false);
         let mut s = Session { app, rx, shots, owner, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
@@ -972,5 +972,70 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.active_pid().unwrap(), opener_pid, "an about:blank popup stays in its opener's process");
         assert_eq!(s.stats.crashes, 0);
         s.finish();
+    }
+}
+
+#[cfg(test)]
+mod initiator_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Who a page's link was followed for is kept by back, reload and the
+    /// tabs it opens.
+    #[test]
+    fn history_and_new_tabs_keep_who_asked() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String, String, String)>>> = Default::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (body, set) = match path.as_str() {
+                        "/set" => (String::new(), "Set-Cookie: s=1; SameSite=Strict\r\nSet-Cookie: l=1; SameSite=Lax\r\n"),
+                        "/start" => (format!("<a href='http://127.0.0.1:{port}/target'>go</a> <a target=_blank href='http://127.0.0.1:{port}/linked' style='position:fixed;left:0;top:100px;width:200px;height:100px'>tab</a> <a href='#' onclick=\"window.open('http://127.0.0.1:{port}/opened','_blank','noreferrer');return false\">open</a>"), ""),
+                        _ => ("<p>page</p>".to_string(), ""),
+                    };
+                    log.lock().unwrap().push((path, get("cookie"), get("sec-fetch-site"), get("referer")));
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        let (app, other) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+        let failed = s.run_script(&format!(
+            "open {app}/set\nwait-load\nopen {other}/start\nwait-load\nclick-text go\nwait-load\nexpect-url /target\nopen {app}/other\nwait-load\nback\nwait-load\nexpect-url /target\nreload\nwait-load\n\
+             open {other}/start\nwait-load\nclick 50 150\nwait 2\nclick-text open\nwait 2\nexpect-tabs 3"
+        ));
+        // A further window started with a page's link.
+        s.app.options.from_page = true;
+        s.app.start_urls = vec![format!("{app}/window")];
+        s.app.open_initial_tabs();
+        let failed = failed + s.run_script("wait 2\nexpect-tabs 4");
+        s.finish();
+        assert_eq!(failed, 0);
+        let seen = seen.lock().unwrap().clone();
+        let of = |path: &str| seen.iter().filter(|r| r.0 == path).map(|r| (r.1.as_str(), r.2.as_str(), r.3.as_str())).collect::<Vec<_>>();
+        let from = format!("{other}/");
+        // The link, back and reload.
+        assert_eq!(of("/target"), [("l=1", "cross-site", from.as_str()); 3]);
+        assert_eq!(of("/linked"), [("l=1", "cross-site", from.as_str())]);
+        assert_eq!(of("/opened"), [("l=1", "cross-site", "")]);
+        assert_eq!(of("/window"), [("l=1", "cross-site", "")]);
+        // A typed address stays the user's.
+        assert_eq!(of("/other"), [("s=1; l=1", "none", "")]);
     }
 }

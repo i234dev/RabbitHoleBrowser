@@ -4577,6 +4577,12 @@ impl Page {
         self.resolve(href)
     }
 
+    /// The referrer policy the link of a node asks for itself.
+    pub fn link_referrer_policy_of(&self, node: NodeId) -> Option<rabbithole_net::ReferrerPolicy> {
+        let a = self.doc.ancestor_or_self(node, |n| self.doc.element(n).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area") && e.attr("href").is_some()))?;
+        pointer::link_referrer_policy(&self.doc, a)
+    }
+
     /// Resolve a reference against the page's base URL ("encoding-parse a
     /// URL": the query is encoded with the document's encoding).
     pub fn resolve(&self, href: &str) -> Option<Url> {

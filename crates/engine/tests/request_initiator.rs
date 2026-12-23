@@ -48,7 +48,12 @@ impl Server {
                     let _ = stream.read_exact(&mut vec![0; length]);
                     log.lock().unwrap().push(Seen { path: path.clone(), cookie: get("cookie").unwrap_or_default(), site: get("sec-fetch-site").unwrap_or_default(), origin: get("origin") });
                     let body = pages(&path, port);
-                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    // `->URL` is a redirect.
+                    let (status, location) = match body.strip_prefix("->") {
+                        Some(to) => ("302 Found", format!("Location: {to}\r\n")),
+                        None => ("200 OK", String::new()),
+                    };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\n{location}Content-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
                 });
             }
         });
@@ -59,11 +64,11 @@ impl Server {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
 
-    /// An engine holding a Strict and a Lax cookie of the server.
+    /// An engine holding a Strict, a Lax and a None cookie of the server.
     fn engine(&self) -> Engine {
         let mut engine = Engine::new_bundled_fonts_only();
         let jar = Arc::new(Mutex::new(CookieJar::new()));
-        jar.lock().unwrap().store_from_headers(&Url::parse(&self.url("/")).unwrap(), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into()]);
+        jar.lock().unwrap().store_from_headers(&Url::parse(&self.url("/")).unwrap(), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into(), "n=1; SameSite=None; Secure; Path=/".into()]);
         engine.loader.fetcher.cookies = Some(jar);
         engine
     }
@@ -112,12 +117,12 @@ fn navigations_from_a_data_document_are_cross_site() {
         let mut page = data_page(&mut engine, &html);
         server.follow(&mut engine, &mut page);
         let seen = server.saw(path);
-        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("l=1", "cross-site"), "{path}");
+        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("l=1; n=1", "cross-site"), "{path}");
     }
     let mut page = data_page(&mut engine, &format!("<form method=post action='{}'><input name=a></form><script>document.forms[0].submit()</script>", server.url("/post")));
     server.follow(&mut engine, &mut page);
     let seen = server.saw("/post");
-    assert_eq!((seen.cookie.as_str(), seen.site.as_str(), seen.origin.as_deref()), ("", "cross-site", Some("null")));
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str(), seen.origin.as_deref()), ("n=1", "cross-site", Some("null")));
 }
 
 #[test]
@@ -126,7 +131,7 @@ fn requests_of_a_data_document_are_cross_site() {
     let mut engine = server.engine();
     let mut page = data_page(&mut engine, &format!("<script>fetch('{}',{{mode:'no-cors',credentials:'include'}})</script>", server.url("/fetch")));
     let seen = server.wait(&mut engine, &mut page, "/fetch");
-    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"));
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("n=1", "cross-site"));
 }
 
 #[test]
@@ -139,7 +144,7 @@ fn a_sandboxed_frame_moving_the_top_page_is_cross_site() {
     let mut page = engine.load(&server.url("/parent"), VIEW).unwrap();
     server.follow(&mut engine, &mut page);
     let seen = server.saw("/top");
-    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("l=1", "cross-site"));
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("l=1; n=1", "cross-site"));
 }
 
 #[test]
@@ -152,7 +157,7 @@ fn a_sandboxed_frame_moving_itself_is_cross_site() {
     let mut engine = server.engine();
     let mut page = engine.load(&server.url("/parent"), VIEW).unwrap();
     let seen = server.wait(&mut engine, &mut page, "/next");
-    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"));
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("n=1", "cross-site"));
 }
 
 #[test]
@@ -164,7 +169,7 @@ fn an_about_blank_frame_asks_for_its_creator() {
     let mut engine = server.engine();
     let mut page = engine.load(&format!("http://localhost:{}/blank", server.port), VIEW).unwrap();
     let seen = server.wait(&mut engine, &mut page, "/img");
-    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"));
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("n=1", "cross-site"));
 }
 
 #[test]
@@ -191,7 +196,7 @@ fn a_popup_of_a_sandboxed_opener_is_cross_site() {
     });
     let mut engine = server.engine();
     engine.aux_windows = true;
-    for (page, image, want) in [("/plain", "/own", ("s=1; l=1", "same-origin")), ("/sandboxed", "/opaque", ("", "cross-site"))] {
+    for (page, image, want) in [("/plain", "/own", ("s=1; l=1; n=1", "same-origin")), ("/sandboxed", "/opaque", ("n=1", "cross-site"))] {
         let mut page = engine.load(&server.url(page), VIEW).unwrap();
         let seen = server.wait(&mut engine, &mut page, image);
         assert_eq!((seen.cookie.as_str(), seen.site.as_str()), want, "{image}");
@@ -223,17 +228,53 @@ fn typed_and_same_site_loads_keep_strict_cookies() {
     let mut engine = server.engine();
     let mut page = engine.load(&server.url("/page"), VIEW).unwrap();
     let typed = server.saw("/page");
-    assert_eq!((typed.cookie.as_str(), typed.site.as_str()), ("s=1; l=1", "none"));
+    assert_eq!((typed.cookie.as_str(), typed.site.as_str()), ("s=1; l=1; n=1", "none"));
     for path in ["/css", "/img", "/js", "/api", "/late", "/lateimg"] {
         let seen = server.wait(&mut engine, &mut page, path);
-        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("s=1; l=1", "same-origin"), "{path}");
+        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("s=1; l=1; n=1", "same-origin"), "{path}");
     }
     let mut page = engine.load(&server.url("/go"), VIEW).unwrap();
     server.follow(&mut engine, &mut page);
     let same = server.saw("/same");
-    assert_eq!((same.cookie.as_str(), same.site.as_str()), ("s=1; l=1", "same-origin"));
+    assert_eq!((same.cookie.as_str(), same.site.as_str()), ("s=1; l=1; n=1", "same-origin"));
     let mut page = engine.load(&server.url("/frames"), VIEW).unwrap();
     server.follow(&mut engine, &mut page);
     let top = server.saw("/fromframe");
-    assert_eq!((top.cookie.as_str(), top.site.as_str()), ("s=1; l=1", "same-origin"));
+    assert_eq!((top.cookie.as_str(), top.site.as_str()), ("s=1; l=1; n=1", "same-origin"));
+}
+
+/// Signing in at an identity provider on another site and coming back.
+#[test]
+fn an_identity_provider_on_another_site_returns_to_its_session() {
+    let server = Server::start(|path, port| match path {
+        "/app" => "<script>location.href='/login'</script>".into(),
+        "/login" => format!("->http://localhost:{port}/auth"),
+        "/auth" => format!("->http://127.0.0.1:{port}/back"),
+        "/form" => format!("<script>location.href='http://localhost:{port}/post'</script>"),
+        "/post" => format!("<form method=post action='http://127.0.0.1:{port}/callback'><input name=code value=1></form><script>document.forms[0].submit()</script>"),
+        "/link" => format!("<script>location.href='http://127.0.0.1:{port}/linked'</script>"),
+        _ => String::new(),
+    });
+    let mut engine = server.engine();
+    // By GET: Lax comes along, Strict does not.
+    let mut page = engine.load(&server.url("/app"), VIEW).unwrap();
+    server.follow(&mut engine, &mut page);
+    let seen = server.saw("/back");
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("l=1; n=1", "cross-site"));
+    // Typed, the same chain stays the user's own.
+    server.seen.lock().unwrap().clear();
+    engine.load(&server.url("/login"), VIEW).unwrap();
+    let seen = server.saw("/back");
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("s=1; l=1; n=1", "none"));
+    // By form POST: only None.
+    let mut page = engine.load(&format!("http://localhost:{}/post", server.port), VIEW).unwrap();
+    server.follow(&mut engine, &mut page);
+    let seen = server.saw("/callback");
+    let idp = format!("http://localhost:{}", server.port);
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str(), seen.origin.as_deref()), ("n=1", "cross-site", Some(idp.as_str())));
+    // A link from another site.
+    let mut page = engine.load(&format!("http://localhost:{}/link", server.port), VIEW).unwrap();
+    server.follow(&mut engine, &mut page);
+    let seen = server.saw("/linked");
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str(), seen.origin), ("l=1; n=1", "cross-site", None));
 }

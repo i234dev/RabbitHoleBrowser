@@ -442,7 +442,7 @@ impl App {
                             let items = vec![
                                 MenuItem::new("Open", Action::OpenBookmark(url.clone(), false)),
                                 MenuItem::new("Open in new tab", Action::OpenBookmark(url.clone(), true)),
-                                MenuItem::new("Open in new window", Action::OpenInNewWindow(Url::parse(&url).unwrap_or_else(super::about_url))),
+                                MenuItem::new("Open in new window", Action::OpenBookmarkWindow(Url::parse(&url).unwrap_or_else(super::about_url))),
                                 MenuItem::new("Remove", Action::RemoveBookmark(url.clone())).sep(),
                                 MenuItem::new("Manage bookmarks…", Action::Bookmarks).key("Ctrl+Shift+O").sep(),
                                 MenuItem::new("Hide bookmarks bar", Action::ToggleBookmarksBar).key("Ctrl+Shift+B"),
@@ -1036,8 +1036,8 @@ impl App {
             Action::NewTab => {
                 self.new_tab(None, false);
             }
-            Action::NewWindow => self.open_window(None, false),
-            Action::NewPrivateWindow => self.open_window(None, true),
+            Action::NewWindow => self.open_window(None, false, false),
+            Action::NewPrivateWindow => self.open_window(None, true, false),
             Action::CloseTabAt(i) => self.close_tab(i, event_loop),
             Action::SelectTab(i) => {
                 if i < self.tabs.len() {
@@ -1065,8 +1065,9 @@ impl App {
             Action::PrintPdf => self.print_pdf(),
             Action::Quit => self.shutdown(event_loop),
             Action::OpenInNewTab(u) => self.follow_link(u, true),
-            Action::OpenInNewWindow(u) => self.open_window(Some(&u.to_string()), false),
-            Action::OpenInPrivateWindow(u) => self.open_window(Some(&u.to_string()), true),
+            Action::OpenInNewWindow(u) => self.open_window(Some(&u.to_string()), false, true),
+            Action::OpenBookmarkWindow(u) => self.open_window(Some(&u.to_string()), false, false),
+            Action::OpenInPrivateWindow(u) => self.open_window(Some(&u.to_string()), true, true),
             Action::CopyLink(u) => self.clipboard_set(&u.to_string()),
             Action::SaveUrl(u) => self.send_active(ToContent::SaveUrl(u)),
             Action::CopySelection => self.send_active(ToContent::CopySelection),
@@ -1277,7 +1278,7 @@ impl App {
                         self.new_tab(None, false);
                         return;
                     }
-                    "n" => return self.open_window(None, shift),
+                    "n" => return self.open_window(None, shift, false),
                     "l" if self.ui_focus != UiFocus::Console => return self.focus_url_field(),
                     "k" | "e" if !shift => {
                         // Focus the address bar for a search.
@@ -1966,7 +1967,7 @@ mod scrollbar_tests {
         assert_eq!(app.tabs[1].scroll.1, 0.0, "a captured drag must not scroll the new tab");
         assert_eq!(app.tabs[0].scroll.1, 500.0);
         grab_thumb(&mut app);
-        app.on_committed(1, super::super::about_url(), "replacement".into(), true);
+        app.on_committed(1, super::super::about_url(), "replacement".into(), true, Default::default());
         assert!(app.scrollbar_drag.is_none(), "committing a document cancels capture");
         app.activate_tab(0);
         grab_thumb(&mut app);

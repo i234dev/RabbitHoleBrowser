@@ -266,6 +266,7 @@ pub enum Action {
     Quit,
     OpenInNewTab(Url),
     OpenInNewWindow(Url),
+    OpenBookmarkWindow(Url),
     OpenInPrivateWindow(Url),
     CopyLink(Url),
     SaveUrl(Url),

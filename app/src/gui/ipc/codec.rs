@@ -1626,7 +1626,7 @@ impl Encode for FromContent {
         match self {
             FromContent::Frame(frame) => { w.tag(0); encode_frame(frame, w, true); }
             FromContent::VideoReady => w.tag(1),
-            FromContent::Committed { url, title, push_history } => { w.tag(2); url.encode(w); title.encode(w); push_history.encode(w); }
+            FromContent::Committed { url, title, push_history, source } => { w.tag(2); url.encode(w); title.encode(w); push_history.encode(w); source.client.encode(w); source.referrer.encode(w); }
             FromContent::Loading(phase) => { w.tag(3); phase.map(str::to_string).encode(w); }
             FromContent::Title(title) => { w.tag(4); title.encode(w); }
             FromContent::UrlChanged { url, push_history } => { w.tag(5); url.encode(w); push_history.encode(w); }
@@ -1639,7 +1639,7 @@ impl Encode for FromContent {
             FromContent::EvalResult(text) => { w.tag(12); text.encode(w); }
             FromContent::Navigate { request, push_history } => { w.tag(13); request.encode(w); push_history.encode(w); }
             FromContent::ContextHandoff { .. } => unreachable!("browser-only context handoff"),
-            FromContent::OpenTab(url) => { w.tag(14); url.encode(w); }
+            FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
             FromContent::OpenContext(id) => { w.tag(15); id.encode(w); }
             FromContent::FocusContext(id) => { w.tag(16); id.encode(w); }
             FromContent::CloseContext(id) => { w.tag(17); id.encode(w); }
@@ -1693,7 +1693,7 @@ impl FromContent {
             0 if !allow_inline_frame => return Err(WireError::Invalid("frame requires an image credit")),
             0 => FromContent::Frame(decode_frame(r, None)?),
             1 => FromContent::VideoReady,
-            2 => FromContent::Committed { url: Url::decode(r)?, title: String::decode(r)?, push_history: bool::decode(r)? },
+            2 => FromContent::Committed { url: Url::decode(r)?, title: String::decode(r)?, push_history: bool::decode(r)?, source: crate::profile::EntrySource { client: Initiator::decode(r)?, referrer: Option::<Url>::decode(r)? } },
             3 => FromContent::Loading(Option::<String>::decode(r)?.map(|s| known(&PHASES, &s))),
             4 => FromContent::Title(String::decode(r)?),
             5 => FromContent::UrlChanged { url: Url::decode(r)?, push_history: bool::decode(r)? },
@@ -1705,7 +1705,7 @@ impl FromContent {
             11 => FromContent::Console(Vec::decode(r)?),
             12 => FromContent::EvalResult(String::decode(r)?),
             13 => FromContent::Navigate { request: Request::decode(r)?, push_history: bool::decode(r)? },
-            14 => FromContent::OpenTab(Url::decode(r)?),
+            14 => FromContent::OpenTab(Request::decode(r)?),
             15 => FromContent::OpenContext(u64::decode(r)?),
             16 => FromContent::FocusContext(u64::decode(r)?),
             17 => FromContent::CloseContext(u64::decode(r)?),
@@ -1966,7 +1966,7 @@ mod tests {
         vec![
             F::Frame(frame()),
             F::VideoReady,
-            F::Committed { url: url("https://example.test/"), title: "T".into(), push_history: true },
+            F::Committed { url: url("https://example.test/"), title: "T".into(), push_history: true, source: Default::default() },
             F::Loading(Some("Loading images")),
             F::Title("título".into()),
             F::UrlChanged { url: url("https://example.test/#a"), push_history: false },
@@ -1985,7 +1985,7 @@ mod tests {
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
             F::Navigate { request: request(), push_history: true },
-            F::OpenTab(url("https://example.test/new")),
+            F::OpenTab(Request::get(url("https://example.test/new")).from_client(Default::default())),
             F::OpenContext(4), F::FocusContext(5), F::CloseContext(6),
             F::Dialog("alert".into()),
             F::ScrollTo { x: 1.0, y: 2.0 },
