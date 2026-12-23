@@ -586,6 +586,7 @@ impl FontContext {
                 family: slot.family.clone(),
                 family_lower: slot.family_lower.clone(),
                 weight: slot.weight,
+                weight_hi: slot.weight_hi,
                 italic: slot.italic,
                 stretch: slot.stretch,
                 generic: slot.generic,

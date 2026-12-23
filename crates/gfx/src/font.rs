@@ -173,6 +173,9 @@ pub(crate) struct FaceSlot {
     pub family: String,
     pub family_lower: String,
     pub weight: u16,
+    /// Upper end of the `font-weight` range of a web font that is not
+    /// variable (`weight` is the lower one); equal to it otherwise.
+    pub weight_hi: u16,
     pub italic: bool,
     /// `font-stretch` range in percent (min, max); 100 for host faces.
     pub stretch: (u16, u16),
@@ -697,6 +700,7 @@ impl FontContext {
                 family: family.to_string(),
                 family_lower: family.to_ascii_lowercase(),
                 weight,
+                weight_hi: weight,
                 italic,
                 stretch: (100, 100),
                 generic,
@@ -1479,8 +1483,9 @@ impl FontContext {
 /// width at or below 100%, wider ones above), then style, then weight.
 pub(crate) fn match_score(s: &FaceSlot, weight: u16, italic: bool, stretch: u16) -> i32 {
     let style_penalty = if s.italic == italic { 0 } else { 10_000 };
-    let w = s.weight as i32;
     let d = weight as i32;
+    // A range matches as its value nearest to the desired one.
+    let w = d.clamp(s.weight as i32, s.weight_hi as i32);
     let weight_penalty = if (400..=500).contains(&d) {
         // Weights from the desired one up to 500 first, then lighter ones
         // (closest first), then heavier than 500.
@@ -1538,6 +1543,35 @@ pub(crate) fn shift_coverage(b: &GlyphBitmap, frac: f32) -> GlyphBitmap {
 }
 
 #[cfg(test)]
+mod weight_range_tests {
+    use super::*;
+
+    /// CSS Fonts 4 §5.2: of two ranges below 400, the one reaching closer.
+    #[test]
+    fn a_weight_range_matches_by_its_nearest_value() {
+        let slot = |lo: u16, hi: u16| FaceSlot {
+            name: String::new(),
+            family: "R".into(),
+            family_lower: "r".into(),
+            weight: lo,
+            weight_hi: hi,
+            italic: false,
+            stretch: (100, 100),
+            generic: None,
+            unicode_range: None,
+            metric_overrides: Default::default(),
+            source: FaceSource::Static(&[]),
+            font: RefCell::new(None),
+            failed: Cell::new(false),
+        };
+        let score = |lo, hi, want| match_score(&slot(lo, hi), want, false, 100);
+        assert!(score(350, 399, 400) < score(351, 398, 400));
+        assert!(score(420, 440, 430) < score(450, 460, 430));
+        assert_eq!(score(100, 900, 430), 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1551,6 +1585,7 @@ mod tests {
             family: "Trim Test".into(),
             family_lower: "trim test".into(),
             weight: 400,
+            weight_hi: 400,
             italic: false,
             stretch: (100, 100),
             generic: None,
