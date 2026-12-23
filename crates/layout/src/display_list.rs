@@ -2887,7 +2887,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let skip_bg = skip_bg || (self.propagated_body != 0 && self.propagated_body == b as *const LayoutBox as usize);
         let visible = pieced || self.visible(&rect);
         let hit = !pieced && style.pointer_events != PointerEvents::None && b.node.is_some();
-        if style.visibility == Visibility::Hidden || rect.is_empty() || (!visible && !hit) {
+        // (An empty box still casts the shadows its spread and blur size.)
+        let empty = rect.is_empty() && style.box_shadow.iter().all(|s| s.inset || (s.spread <= 0.0 && s.blur <= 0.0));
+        if style.visibility == Visibility::Hidden || empty || (!visible && !hit) {
             return;
         }
         let mut shaped_radii = box_radii(b);

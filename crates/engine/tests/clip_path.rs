@@ -258,3 +258,17 @@ fn border_shape_paints_the_border_along_one_shape_or_between_two() {
     let js = "const d = document.getElementById('b'); d.style.borderShape = 'circle() border-box circle() padding-box'; getComputedStyle(d).borderShape";
     assert_eq!(e.eval_in_page(&mut p, js).trim_matches('\''), "circle() circle()");
 }
+
+#[test]
+fn box_shadows_of_sharp_holes_and_empty_boxes() {
+    let mut e = engine(false);
+    let p = load(
+        &mut e,
+        r#"<!doctype html><style>body { margin: 0 } #a { width: 100px; height: 100px; background: green; box-shadow: inset 30px 30px 0 -10px black }
+        #b { width: 0; height: 0; margin-top: 50px; box-shadow: 50px 50px 0 50px green }</style><div id=a></div><div id=b></div>"#,
+    );
+    // The hole of a negative spread keeps the box's sharp corners.
+    assert_eq!(rgb(&e, &p, 5, 50), BLACK);
+    assert_eq!(rgb(&e, &p, 21, 21), GREEN);
+    assert_eq!(rgb(&e, &p, 50, 200), GREEN);
+}

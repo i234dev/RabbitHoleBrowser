@@ -620,7 +620,13 @@ impl Canvas {
             // the blur has room, then clipped to the box.
             let padded = Rect::new(region.x - pad, region.y - pad, region.w + 2.0 * pad, region.h + 2.0 * pad);
             let irect = Rect::new(dr.x + off.0 + spread, dr.y + off.1 + spread, (dr.w - 2.0 * spread).max(0.0), (dr.h - 2.0 * spread).max(0.0));
-            let iradii = radii.map(|(h, v)| ((h - spread).max(0.0), (v - spread).max(0.0)));
+            // A negative spread grows the hole: its corners follow the
+            // outset rule, so sharp ones stay sharp.
+            let iradii = if spread < 0.0 {
+                crate::path::outset_radii(dr, radii, -spread)
+            } else {
+                radii.map(|(h, v)| ((h - spread).max(0.0), (v - spread).max(0.0)))
+            };
             let inner_shape = if irect.is_empty() { None } else { Some(RoundedBox::new(irect, iradii)) };
             let mut mask = match &inner_shape {
                 Some(s) => shape_mask(s, padded),
