@@ -2220,6 +2220,8 @@ mod tests {
         for value in [Initiator::Browser, origin, Initiator::default(), Initiator::Opaque(Some(url("file:///a.html")))] {
             assert_eq!(from_bytes::<Initiator>(&to_bytes(&value)).unwrap(), value);
         }
+        let unset = Request::get(url("https://a.test/"));
+        assert_eq!(from_bytes::<Request>(&to_bytes(&unset)).unwrap().client(), unset.client());
         assert_eq!(from_bytes::<Initiator>(&[3]).unwrap_err(), WireError::Invalid("initiator tag"));
         assert_eq!(from_bytes::<Initiator>(&to_bytes(&Initiator::Page(url("data:text/html,x")))).unwrap_err(), WireError::Invalid("initiator origin"));
     }

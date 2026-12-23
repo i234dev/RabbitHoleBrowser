@@ -69,7 +69,8 @@ impl Server {
     }
 
     fn saw(&self, path: &str) -> Seen {
-        self.seen.lock().unwrap().iter().find(|s| s.path == path).cloned().unwrap_or_else(|| panic!("{path} not requested: {:?}", self.seen.lock().unwrap()))
+        let seen = self.seen.lock().unwrap().clone();
+        seen.iter().find(|s| s.path == path).cloned().unwrap_or_else(|| panic!("{path} not requested: {seen:?}"))
     }
 
     /// Tick the page until `path` was requested.
@@ -176,11 +177,15 @@ fn only_the_browsers_own_pages_act_for_the_user() {
 
 #[test]
 fn a_popup_of_a_sandboxed_opener_is_cross_site() {
+    // A sandboxed opener cannot script its popup, so the popup loads a page
+    // whose own request shows who the popup's document asks as.
     let server = Server::start(|path, _| {
-        let popup = |name: &str| format!("<script>var w=window.open();w.document.body.innerHTML='<img src=/{name}>'</script>");
+        let open = |name: &str| format!("<script>window.open('/popup-{name}')</script>");
         match path {
-            "/sandboxed" => format!("<iframe sandbox='allow-scripts allow-popups' srcdoc=\"{}\"></iframe>", popup("opaque").replace('"', "&quot;")),
-            "/plain" => popup("own"),
+            "/sandboxed" => format!("<iframe sandbox='allow-scripts allow-popups' srcdoc=\"{}\"></iframe>", open("opaque")),
+            "/plain" => open("own"),
+            "/popup-opaque" => "<script>new Image().src='/opaque'</script>".into(),
+            "/popup-own" => "<script>new Image().src='/own'</script>".into(),
             _ => String::new(),
         }
     });
@@ -191,6 +196,20 @@ fn a_popup_of_a_sandboxed_opener_is_cross_site() {
         let seen = server.wait(&mut engine, &mut page, image);
         assert_eq!((seen.cookie.as_str(), seen.site.as_str()), want, "{image}");
     }
+}
+
+#[test]
+#[ignore = "needs Loader::sandbox: un-ignore in the merge of rel081-int b553591ae"]
+fn parsed_subresources_of_a_sandboxed_frame_are_cross_site() {
+    let server = Server::start(|path, _| match path {
+        "/parent" => "<iframe sandbox=allow-scripts src=/child></iframe>".into(),
+        "/child" => "<img src=/parsed>".into(),
+        _ => String::new(),
+    });
+    let mut engine = server.engine();
+    let mut page = engine.load(&server.url("/parent"), VIEW).unwrap();
+    let seen = server.wait(&mut engine, &mut page, "/parsed");
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"));
 }
 
 #[test]
