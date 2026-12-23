@@ -507,7 +507,7 @@
         return;
       }
       s.preloadNone = false;
-      const id = N.mediaCreate(url, null, el.localName);
+      const id = N.mediaCreate(url, null, el.localName, el.getAttribute('crossorigin'));
       if (typeof id === 'string') return sourceFailed(el, s, MEDIA_ERR_SRC_NOT_SUPPORTED, id);
       s.id = id;
     }

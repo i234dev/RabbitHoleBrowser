@@ -1624,18 +1624,34 @@ impl Fetcher {
             return self.fetch(&req.url);
         }
         self.check_robots(req)?;
+        self.request_logged(req).map(|(response, _)| response)
+    }
+
+    /// [`Fetcher::request`] with the URLs the response came through: the
+    /// request's, each redirect target, and last the response's own. A
+    /// caller that decides what script may read of a response needs them.
+    pub fn request_with_url_list(&self, req: &Request) -> Result<(Response, Vec<Url>), FetchError> {
+        if !req.url.is_http() {
+            return self.fetch(&req.url).map(|response| (response, vec![req.url.clone()]));
+        }
+        self.check_robots(req)?;
+        self.request_logged(req)
+    }
+
+    fn request_logged(&self, req: &Request) -> Result<(Response, Vec<Url>), FetchError> {
         let Some(log) = self.log.clone() else { return self.request_inner(req) };
         let id = log.begin(req);
         let r = self.request_inner(req);
         match &r {
-            Ok(resp) => log.finish(id, resp.status, &resp.content_type, Some(resp.body.len() as u64), Some(&resp.body)),
+            Ok((resp, _)) => log.finish(id, resp.status, &resp.content_type, Some(resp.body.len() as u64), Some(&resp.body)),
             Err(e) => log.fail(id, &e.to_string()),
         }
         r
     }
 
-    fn request_inner(&self, req: &Request) -> Result<Response, FetchError> {
-        let out = self.run_observed(req)?;
+    fn request_inner(&self, req: &Request) -> Result<(Response, Vec<Url>), FetchError> {
+        let mut out = self.run_observed(req)?;
+        let url_list = std::mem::take(&mut out.url_list);
         if req.mode.is_none() && req.dest == Destination::Image && orb_blocks_image(req, &out.url, &out.headers) {
             return Err(FetchError::Other("Blocked by Opaque Response Blocking".into()));
         }
@@ -1656,7 +1672,7 @@ impl Fetcher {
         } else {
             native_response_headers(out.headers)
         };
-        Ok(Response { url: out.url, status: out.status, content_type, charset, body, headers, status_text: out.reason })
+        Ok((Response { url: out.url, status: out.status, content_type, charset, body, headers, status_text: out.reason }, url_list))
     }
 
     /// Fetch-API request (`fetch()` / `XMLHttpRequest`): `req.mode`
@@ -1705,10 +1721,16 @@ impl Fetcher {
     /// body reader (for downloads of arbitrary size). Redirects, cookies
     /// and the cache are handled like `request`.
     pub fn request_stream(&self, req: &Request) -> Result<StreamedResponse, FetchError> {
+        self.request_stream_with_url_list(req).map(|(response, _)| response)
+    }
+
+    /// [`Fetcher::request_stream`] with the response's URL list
+    /// (see [`Fetcher::request_with_url_list`]).
+    pub fn request_stream_with_url_list(&self, req: &Request) -> Result<(StreamedResponse, Vec<Url>), FetchError> {
         if !req.url.is_http() {
             let r = self.fetch(&req.url)?;
             let len = r.body.len() as u64;
-            return Ok(StreamedResponse {
+            return Ok((StreamedResponse {
                 url: r.url,
                 status: r.status,
                 content_type: r.content_type,
@@ -1717,11 +1739,11 @@ impl Fetcher {
                 content_length: Some(len),
                 reader: Box::new(std::io::Cursor::new(r.body)),
                 status_text: r.status_text,
-            });
+            }, vec![req.url.clone()]));
         }
         self.check_robots(req)?;
         let id = self.log.as_ref().map(|l| l.begin(req));
-        let out = match self.run_observed(req) {
+        let mut out = match self.run_observed(req) {
             Ok(o) => o,
             Err(e) => {
                 if let (Some(l), Some(id)) = (&self.log, id) {
@@ -1734,7 +1756,8 @@ impl Fetcher {
         if let (Some(l), Some(id)) = (&self.log, id) {
             l.finish(id, out.status, &content_type, out.content_length, None);
         }
-        Ok(StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason })
+        let url_list = std::mem::take(&mut out.url_list);
+        Ok((StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason }, url_list))
     }
 
     /// Stream a URL to a file, reporting progress as (bytes so far, total
@@ -2360,13 +2383,23 @@ impl Fetcher {
     /// multiplexing are handled by the connection pool, so `parallelism`
     /// is only a lower bound on the number of workers.
     pub fn request_many(&self, reqs: &[Request], parallelism: usize) -> Vec<Result<Response, FetchError>> {
+        self.many(reqs, parallelism, Self::request)
+    }
+
+    /// [`Fetcher::request_many`] with each response's URL list
+    /// (see [`Fetcher::request_with_url_list`]).
+    pub fn request_many_with_url_lists(&self, reqs: &[Request], parallelism: usize) -> Vec<Result<(Response, Vec<Url>), FetchError>> {
+        self.many(reqs, parallelism, Self::request_with_url_list)
+    }
+
+    fn many<T: Send>(&self, reqs: &[Request], parallelism: usize, one: fn(&Self, &Request) -> Result<T, FetchError>) -> Vec<Result<T, FetchError>> {
         if reqs.is_empty() {
             return Vec::new();
         }
         let mut order: Vec<usize> = (0..reqs.len()).collect();
         order.sort_by_key(|&i| (std::cmp::Reverse(reqs[i].effective_priority()), reqs[i].dest.rank()));
         let workers = parallelism.max(1).max(reqs.len().min(24)).min(reqs.len());
-        let results: Mutex<Vec<Option<Result<Response, FetchError>>>> = Mutex::new((0..reqs.len()).map(|_| None).collect());
+        let results: Mutex<Vec<Option<Result<T, FetchError>>>> = Mutex::new((0..reqs.len()).map(|_| None).collect());
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -2376,7 +2409,7 @@ impl Fetcher {
                         break;
                     }
                     let i = order[k];
-                    let r = self.request(&reqs[i]);
+                    let r = one(self, &reqs[i]);
                     results.lock().unwrap()[i] = Some(r);
                 });
             }

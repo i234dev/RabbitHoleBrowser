@@ -94,7 +94,7 @@
   // HTMLCanvasElement members, createImageBitmap and the clone codec
   // entries are installed now and load the module when used.
   const canvas = register('canvas', 'CanvasRenderingContext2D OffscreenCanvasRenderingContext2D OffscreenCanvas CanvasGradient CanvasPattern Path2D ImageData ImageBitmap ImageBitmapRenderingContext TextMetrics',
-    'svgPathPolys measureText canvasMarkDirty canvasSurface canvasSourcePixels');
+    'svgPathPolys measureText canvasMarkDirty canvasSurface canvasSourcePixels canvasSourceClean');
   const canvasHooks = () => canvas().__hooks;
   const invoke = Reflect.apply;
   const CE = g.HTMLCanvasElement;
@@ -113,7 +113,8 @@
     }
     hidden(CE.prototype, 'toDataURL', function toDataURL(type, quality) { return invoke(canvasHooks().toDataURL, this, arguments); });
     hidden(CE.prototype, 'toBlob', function toBlob(cb, type, quality) { return invoke(canvasHooks().toBlob, this, arguments); });
-    hidden(CE.prototype, 'captureStream', function () { return null; });
+    // (No streams yet, but a canvas that may not be read gives none either.)
+    hidden(CE.prototype, 'captureStream', function () { if (canvas.loaded()) canvasHooks().checkCapture(this); return null; });
   }
   hidden(g, 'createImageBitmap', function createImageBitmap(source, ...rest) { return invoke(canvasHooks().createImageBitmap, this, arguments); });
   const codec = bindings.cloneCodec;
