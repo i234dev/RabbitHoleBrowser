@@ -309,8 +309,9 @@ impl AsyncScriptLoads {
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => Err(FetchError::Other("async script download interrupted".to_owned())),
             };
+            let origin = self.loader.document_origin(&self.initiator);
             for mut script in fetch.scripts.drain(..) {
-                script.finish_fetch(&result);
+                script.finish_fetch(&result, &origin);
                 ready.push_back(script);
             }
             false

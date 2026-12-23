@@ -529,6 +529,9 @@ pub struct ScriptSource {
     /// An external script whose fetch failed (network error or HTTP
     /// error status): it does not run and gets an `error` event.
     pub failed: bool,
+    /// An external script's `integrity` attribute, as the element had it
+    /// when the script was planned.
+    pub integrity: Option<String>,
 }
 
 impl ScriptSource {
@@ -539,10 +542,19 @@ impl ScriptSource {
         }
     }
 
-    fn finish_fetch(&mut self, result: &Result<Response, FetchError>) {
+    /// Take the fetched script of a document of origin `origin`.
+    fn finish_fetch(&mut self, result: &Result<Response, FetchError>, origin: &str) {
         self.fetched = true;
+        let refused = match (&self.integrity, result) {
+            (Some(metadata), Ok(resp)) => resp.status < 400 && !rabbithole_script::script_integrity_allows(metadata, self.cors.is_some(), origin, resp),
+            _ => false,
+        };
         self.opaque = result.as_ref().is_ok_and(|resp| resp.opaque);
         match result {
+            _ if refused => {
+                self.source.clear();
+                self.failed = true;
+            }
             Ok(resp) if resp.status < 400 && !self.is_module => {
                 self.source = rabbithole_net::decode_script(&resp.body, resp.charset.as_deref(), self.script_encoding);
             }
@@ -790,11 +802,7 @@ pub(crate) fn page_files(local: bool) -> LocalFiles {
 /// with a known hash needs a response the document may read (same origin, or
 /// one that passed CORS) whose body matches.
 fn sri_allows(metadata: &str, readable: bool, body: &[u8]) -> bool {
-    let known = metadata.split_ascii_whitespace().any(|item| {
-        let alg = item.split('-').next().unwrap_or("");
-        ["sha256", "sha384", "sha512"].iter().any(|a| alg.eq_ignore_ascii_case(a))
-    });
-    !known || readable && rabbithole_script::integrity_matches(metadata, body)
+    !rabbithole_script::integrity_has_hash(metadata) || readable && rabbithole_script::integrity_matches(metadata, body)
 }
 
 #[derive(Clone)]
@@ -2527,9 +2535,18 @@ impl Loader {
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = MAX_SCRIPT_BYTES;
         let results = fetcher.request_many(&requests, 6);
+        let origin = self.document_origin(page_url);
         for (idx, index) in external {
-            scripts[idx].finish_fetch(&results[index]);
+            scripts[idx].finish_fetch(&results[index], &origin);
         }
+    }
+
+    /// The serialized origin of the document at `url` this loader loads for.
+    fn document_origin(&self, url: &Url) -> String {
+        if self.sandbox.opaque_origin {
+            return "null".into();
+        }
+        self.client.as_ref().and_then(Initiator::origin).unwrap_or_else(|| url.origin())
     }
 
     fn script_request(&self, url: Url, initiator: &Url, script: &ScriptSource) -> Request {
@@ -2590,11 +2607,13 @@ impl Loader {
                 opaque: false,
                 fetched: false,
                 failed: false,
+                integrity: None,
             });
             match rabbithole_script::script_reference(el).map(str::trim).filter(|s| !s.is_empty()) {
                 Some(src) => match document_base.as_ref().unwrap_or(fallback_base).join(src) {
                     Some(u) => {
                         out[idx].url = Some(u);
+                        out[idx].integrity = el.attr("integrity").filter(|v| !v.trim().is_empty()).map(str::to_owned);
                         if !is_module && el.ns == rabbithole_dom::Namespace::Html {
                             out[idx].script_encoding = el.attr("charset").and_then(rabbithole_net::script_encoding);
                         }

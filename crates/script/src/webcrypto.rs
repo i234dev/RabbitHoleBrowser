@@ -389,9 +389,27 @@ pub(crate) fn install(realm: &mut Realm, internals: ObjectId) {
     realm.define_method(internals, "pbkdfStep", 1, pbkdf_step);
 }
 
+/// The hashes `metadata` asks for, as (strength, digest). As Chrome does, an
+/// item is ignored when its algorithm is not one of these in lower case, or
+/// its digest is not base64 or base64url.
+fn integrity_hashes(metadata: &str) -> Vec<(usize, &str)> {
+    metadata.split_ascii_whitespace().filter_map(|item| {
+        let (alg, value) = item.split('?').next().unwrap_or(item).split_once('-')?;
+        let rank = match alg { "sha256" => 1, "sha384" => 2, "sha512" => 3, _ => return None };
+        let digits = value.trim_end_matches('=');
+        let base64 = !digits.is_empty() && value.len() - digits.len() <= 2
+            && digits.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/-_".contains(&b));
+        base64.then_some((rank, digits))
+    }).collect()
+}
+
+/// Does `metadata` ask for any hash at all? Without one it restricts nothing.
+pub fn integrity_has_hash(metadata: &str) -> bool {
+    !integrity_hashes(metadata).is_empty()
+}
+
 /// Subresource Integrity (SRI §3.3.5): whether `data` matches the strongest
-/// hashes of `metadata` ("sha256-…" items). Unknown algorithms are ignored;
-/// metadata without a known hash matches.
+/// hashes of `metadata` ("sha256-…" items); metadata without a hash matches.
 pub fn integrity_matches(metadata: &str, data: &[u8]) -> bool {
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let encode = |bytes: &[u8]| -> String {
@@ -408,23 +426,33 @@ pub fn integrity_matches(metadata: &str, data: &[u8]) -> bool {
         }
         out
     };
-    let items: Vec<(usize, &str)> = metadata.split_whitespace().filter_map(|item| {
-        let item = item.split('?').next().unwrap_or(item);
-        let (alg, value) = item.split_once('-')?;
-        let rank = match alg.to_ascii_lowercase().as_str() { "sha256" => 1, "sha384" => 2, "sha512" => 3, _ => return None };
-        Some((rank, value))
-    }).collect();
     // base64url digests are accepted as well as base64.
-    let items: Vec<(usize, String)> = items.into_iter().map(|(rank, value)| (rank, value.replace('-', "+").replace('_', "/"))).collect();
+    let items: Vec<(usize, String)> = integrity_hashes(metadata).into_iter().map(|(rank, value)| (rank, value.replace('-', "+").replace('_', "/"))).collect();
     let Some(best) = items.iter().map(|(r, _)| *r).max() else { return true };
     let alg = match best { 1 => &digest::SHA256, 2 => &digest::SHA384, _ => &digest::SHA512 };
     let actual = encode(digest::digest(alg, data).as_ref());
-    items.iter().filter(|(r, _)| *r == best).any(|(_, v)| v.trim_end_matches('=') == actual.trim_end_matches('='))
+    items.iter().filter(|(r, _)| *r == best).any(|(_, v)| *v == actual.trim_end_matches('='))
 }
 
 #[cfg(test)]
 mod integrity_tests {
-    use super::integrity_matches;
+    use super::{integrity_has_hash, integrity_matches};
+
+    #[test]
+    fn malformed_values_ask_for_nothing() {
+        let wrong = "sha256-l92mPivTKhSfG/oivl96azmw7USbTKcipqy3mzkj1H8=";
+        let upper = wrong.replace("sha256", "SHA256");
+        for metadata in ["", "   ", "foo", "md5-abc", "sha1-AAAA", "sha256", "sha256-", "sha256-!!!!", "sha256-===", &upper] {
+            assert!(!integrity_has_hash(metadata) && integrity_matches(metadata, b"hello"), "{metadata:?}");
+        }
+        let good = "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=";
+        for metadata in [format!("{good}?x"), format!("{good} sha1024-AAAA"), format!("{good} sha512-!!!! sha384-")] {
+            assert!(integrity_has_hash(&metadata) && integrity_matches(&metadata, b"hello"), "{metadata:?}");
+        }
+        for metadata in [wrong.to_string(), format!("md5-abc {wrong}"), format!("{wrong} sha512-!!!!"), "sha256-AAAA".to_string()] {
+            assert!(!integrity_matches(&metadata, b"hello"), "{metadata:?}");
+        }
+    }
 
     #[test]
     fn base64url_digests_and_the_strongest_algorithm() {

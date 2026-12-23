@@ -7,7 +7,7 @@
 mod agent;
 mod agent_cluster;
 pub use agent_cluster::{message_module_bytes, override_message_module_cap};
-pub use node::{is_js_mime, script_block_type, script_reference, ScriptBlockType};
+pub use node::{is_js_mime, script_block_type, script_integrity_allows, script_reference, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
 pub use canvas2d::{fail_canvas_allocation, canvas_pixel_bytes, override_canvas_budget, take_canvas_peak, take_canvas_growth_requests, canvas_hard_mark};
@@ -71,7 +71,7 @@ mod inner_text;
 mod input_value;
 mod canvas2d;
 mod webcrypto;
-pub use webcrypto::integrity_matches;
+pub use webcrypto::{integrity_has_hash, integrity_matches};
 pub use csp::digest_base64;
 mod webgl;
 mod natives;
