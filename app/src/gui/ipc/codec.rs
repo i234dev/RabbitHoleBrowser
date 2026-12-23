@@ -1500,6 +1500,8 @@ impl Encode for ToContent {
             ToContent::TestTouchCompat => w.tag(253),
             #[cfg(test)]
             ToContent::TestVideoFrame { .. } => w.tag(254),
+            #[cfg(test)]
+            ToContent::TestIdle { .. } => w.tag(252),
         }
     }
 }
@@ -1814,6 +1816,7 @@ mod tests {
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestTouchCompat => 253,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
+            #[cfg(test)] T::TestIdle { .. } => 252,
         }
     }
     const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 49 } else { 43 };

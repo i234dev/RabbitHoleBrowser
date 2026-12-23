@@ -41,17 +41,6 @@ pub(super) fn stats(tab: u64) -> super::super::worker::PaintStats {
     super::super::worker::TEST_PAINT_STATS.lock().unwrap().iter().find(|e| e.0 == tab).map(|e| e.1).unwrap_or_default()
 }
 
-/// The last frame received, once nothing else arrives for `quiet`.
-pub(super) fn settle(rx: &Received, tab: u64, first: Duration, quiet: Duration) -> Option<Frame> {
-    let mut last = None;
-    let mut wait = first;
-    while let Some((_, FromContent::Frame(f))) = wait_for(rx, tab, wait, is_frame) {
-        last = Some(f);
-        wait = quiet;
-    }
-    last
-}
-
 pub(super) fn present(f: &Frame, scroll: (f32, f32), dev: Dev) -> Vec<u32> {
     let mut dst = Canvas::new(dev.0, dev.1);
     f.present(&mut dst, rabbithole_engine::gfx::Rect::new(0.0, 0.0, dev.0 as f32, dev.1 as f32), scroll, dev.2);
@@ -73,7 +62,7 @@ fn run(tab: u64, html: &str, dev: Dev, on: bool, steps: &[Step]) -> Vec<Shot> {
     h.send(ToContent::SetActive(true));
     load(&h, html);
     let first = wait_for(&rx, tab, Duration::from_secs(60), is_frame).and_then(|(_, f)| if let FromContent::Frame(f) = f { Some(f) } else { None }).expect("first frame");
-    let mut frame = settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(400)).or(Some(first));
+    let mut frame = settle(&h, &rx, tab).or(Some(first));
     let mut before = super::super::worker::PaintStats::default();
     let mut at = (0.0f32, 0.0f32);
     let mut shots = Vec::new();
@@ -107,20 +96,14 @@ fn run(tab: u64, html: &str, dev: Dev, on: bool, steps: &[Step]) -> Vec<Shot> {
     }
     for step in steps {
         send(&h, step, &mut at);
-        if let Some(f) = settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(350)) {
+        if let Some(f) = settle(&h, &rx, tab) {
             frame = Some(f);
         }
-        // A quiet queue may mean the worker is still rastering. An
-        // existing frame can service a scroll within its overscan, but a
-        // jump beyond it needs a frame that actually reaches the new view.
+        // An existing frame can service a scroll within its overscan; a jump
+        // beyond it must have brought a frame that reaches the new view.
         let area = rabbithole_engine::gfx::Rect::new(0.0, 0.0, dev.0 as f32, dev.1 as f32);
-        let covers = |f: &Frame| f.covers_area(dev.0, dev.1, area, at, dev.2);
-        if matches!(step, Step::Scroll(_)) && !frame.as_ref().is_some_and(covers) {
-            let msg = wait_for(&rx, tab, Duration::from_secs(30), |msg| {
-                matches!(msg, FromContent::Frame(f) if f.scroll == at || covers(f))
-            });
-            let Some((_, FromContent::Frame(f))) = msg else { panic!("no frame for scroll {at:?}") };
-            frame = Some(f);
+        if matches!(step, Step::Scroll(_)) {
+            assert!(frame.as_ref().is_some_and(|f| f.covers_area(dev.0, dev.1, area, at, dev.2)), "no frame for scroll {at:?}");
         }
         shots.push(take(&frame, at, &mut before));
     }
@@ -213,11 +196,12 @@ fn an_animated_picture_rasters_only_its_own_tiles() {
     h.send(ToContent::SetActive(true));
     load(&h, &html);
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-    // (The picture keeps frames coming: watch for fixed spans, not for quiet.)
-    let until = |ms: u64| { let end = Instant::now() + Duration::from_millis(ms); while wait_for(&rx, tab, end.saturating_duration_since(Instant::now()), is_frame).is_some() {} };
-    until(1200);
+    // (The picture keeps frames coming: wait for the background's tiles, then for a few steps.)
+    frames_until(&h, &rx, tab, false);
     let before = stats(tab);
-    until(2500);
+    for step in 0..3 {
+        wait_for(&rx, tab, IDLE_LIMIT, is_frame).unwrap_or_else(|| panic!("the picture stopped after {step} steps"));
+    }
     let after = stats(tab);
     rabbithole_engine::tiles::set_test_override(None);
     let paints = after.partial - before.partial;
@@ -284,6 +268,8 @@ fn a_change_of_the_page_while_the_background_rasters_never_shows_old_pixels() {
         Step::Eval("for (const d of document.querySelectorAll('p')) d.textContent='again'"),
     ];
     for (tab, dev) in [(1190, DEV1), (1200, DEV2)] {
-        both(tab, "change during prepaint", &text_page(), dev, &[Step::Burst(BURST), Step::Scroll(1500.0), Step::Burst(BURST), Step::Scroll(0.0)]);
+        // (Not 1500: that is half a device pixel at 2.625, where the row shown depends on where the canvas
+        // starts, and the two modes rest with different margins.)
+        both(tab, "change during prepaint", &text_page(), dev, &[Step::Burst(BURST), Step::Scroll(1500.1), Step::Burst(BURST), Step::Scroll(0.0)]);
     }
 }

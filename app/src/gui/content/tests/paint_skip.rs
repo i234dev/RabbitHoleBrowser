@@ -196,14 +196,13 @@ fn a_fixed_bar_that_changes_while_scrolled_is_sent() {
     load(&h, &page(&format!("setTimeout(function(){{{change}}},1500)")));
     let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
     h.send(ToContent::Scroll { x: 0.0, y: 900.0 });
-    let last = frames_for(&rx, tab, Duration::from_millis(2600)).pop().unwrap_or(first);
+    let last = settle(&h, &rx, tab).unwrap_or(first);
     let (sink2, rx2) = self::sink();
     let r = spawn(tab + 1000, &sink2);
     load(&r, &page(change));
     let Some((_, FromContent::Frame(mut want))) = wait_for(&rx2, tab + 1000, Duration::from_secs(30), is_frame) else { panic!("reference frame") };
-    if let Some(f) = frames_for(&rx2, tab + 1000, Duration::from_millis(500)).pop() { want = f; }
     r.send(ToContent::Scroll { x: 0.0, y: 900.0 });
-    if let Some(f) = frames_for(&rx2, tab + 1000, Duration::from_millis(1500)).pop() { want = f; }
+    if let Some(f) = settle(&r, &rx2, tab + 1000) { want = f; }
     let shown_at = |f: &Frame| {
         let mut dst = Canvas::new(VIEW.0, VIEW.1);
         f.present(&mut dst, rabbithole_engine::gfx::Rect::new(0.0, 0.0, VIEW.0 as f32, VIEW.1 as f32), (0.0, 900.0), 1.0);
