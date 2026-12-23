@@ -159,7 +159,7 @@ impl Session {
                 let _ = tx.send((tab, epoch, msg));
             }
         });
-        let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true }, profile, sink);
+        let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true, from_page: None }, profile, sink);
         app.lists_dir = dir;
         app.new_tab(None, false);
         let mut s = Session { app, rx, shots, owner, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
@@ -867,6 +867,42 @@ mod process_tests {
     }
 
     #[test]
+    fn the_load_repeated_in_the_right_process_keeps_who_asked() {
+        let _host = TestHost::new(ProcessModel::Site, 4);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let cookie = head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    log.lock().unwrap().push((path, cookie));
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nSet-Cookie: s=1; SameSite=Strict\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen http://127.0.0.1:{port}/a\nwait-load 20")), 0);
+        let idx = s.app.active;
+        let typed = crate::profile::EntrySource::default();
+        let url = rabbithole_engine::net::Url::parse_absolute(&format!("http://localhost:{port}/typed")).unwrap();
+        assert!(s.app.commit_needs_swap(idx, &url, true, &typed));
+        assert!(s.pump_until(Duration::from_secs(20), |_| seen.lock().unwrap().iter().any(|r| r.0 == "/typed")));
+        let cookie = seen.lock().unwrap().iter().find(|r| r.0 == "/typed").unwrap().1.clone();
+        assert_eq!(cookie, "s=1");
+    }
+
+    #[test]
     fn full_site_pool_preserves_forms_and_does_not_fetch_blocked_sites() {
         let _host = TestHost::new(ProcessModel::Site, 1);
         let server = Server::start();
@@ -936,6 +972,307 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.stats.crashes, 0);
     }
 
+    /// `about:` with no path loads as a blank document. A web page that
+    /// opens one and fills it from outside is still the one asking.
+    #[test]
+    fn a_blank_about_document_a_web_page_fills_is_not_the_users() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut conn) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 4096];
+                    let n = conn.read(&mut head).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let cookie = head.contains("cookie: s=1");
+                    let site = head.lines().find_map(|l| l.strip_prefix("sec-fetch-site: ")).unwrap_or("-").trim().to_string();
+                    log.lock().unwrap().push(format!("{path} cookie={cookie} site={site}"));
+                    let body = match path.as_str() {
+                        "/set" => String::new(),
+                        "/opener" => format!(
+                            "<title>O</title><body><iframe id=f src='about:'></iframe><script>
+                            window.report = [];
+                            var t = 'http://localhost:{port}/';
+                            var w = window.open('about:');
+                            function fill(win, tag) {{
+                              try {{
+                                var d = win.document;
+                                d.body.innerHTML = '<img src=\"' + t + tag + '-image\"><form action=\"' + t + tag + '-form\"><input name=a></form>';
+                                setTimeout(function() {{ try {{ d.forms[0].submit(); }} catch (e) {{ report.push(tag + ' submit ' + e.name); }} }}, 300);
+                                report.push(tag + ' filled ' + win.location.href);
+                              }} catch (e) {{ report.push(tag + ' ' + e.name); }}
+                            }}
+                            setTimeout(function() {{ fill(w, 'popup'); fill(document.getElementById('f').contentWindow, 'frame'); }}, 1500);
+                            </script>"
+                        ),
+                        _ => String::new(),
+                    };
+                    let extra = if path == "/set" { "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n" } else { "" };
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen http://127.0.0.1:{port}/opener\nwait-load 20\nwait 5")), 0);
+        s.app.activate_tab(0);
+        let report = s.run_script("eval report.join(';')\nexpect-eval report.length>0 true");
+        let seen = seen.lock().unwrap().clone();
+        eprintln!("report status {report}; tabs {}; seen {seen:?}", s.app.tabs.len());
+        for line in seen.iter().filter(|line| line.contains("-image") || line.contains("-form")) {
+            assert!(line.contains("cookie=false") && !line.ends_with("site=none"), "{seen:?}");
+        }
+        s.finish();
+    }
+
+    /// Every way a page may name an address, all with an internal action that
+    /// would clear the history. `DONE` tells the server the attempt was made; a
+    /// route through `AWAY` is seen there.
+    const ROUTES: &[&str] = &[
+        "<script>try{location.href=T}finally{DONE}</script>",
+        "<script>try{location.replace(T)}finally{DONE}</script>",
+        "<script>location.assign('AWAY')</script>",
+        "<script>try{window.open(T)}finally{DONE}</script>",
+        "<script>try{window.open(T,'_self')}finally{DONE}</script>",
+        "<script>try{var w=window.open('about:blank');if(w)w.location=T}finally{DONE}</script>",
+        "<meta http-equiv=refresh content='0;url=rabbithole://history/clear'><script>onload=function(){setTimeout(function(){DONE},100)}</script>",
+        "<form action='rabbithole://history/clear'><input name=a value=1></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
+        "<form method=post action='rabbithole://history/clear'><input name=a></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
+        "<form target=_blank action='rabbithole://history/clear'><input name=a></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
+        "<form action='AWAY'><input name=a></form><script>document.forms[0].submit()</script>",
+        "<iframe src='rabbithole://history/clear'></iframe><iframe src='AWAY'></iframe>",
+        "<iframe srcdoc=\"<script>try{top.location='rabbithole://history/clear'}finally{DONE}</script>\"></iframe>",
+        "<a href='rabbithole://history/clear' onclick=\"DONE\">go</a>",
+        "<a href='rabbithole://history/clear' target=_blank onclick=\"DONE\">go</a>",
+        "<a href='rabbithole://history/clear' download=x onclick=\"DONE\">go</a>",
+        "<a href='AWAY'>go</a>",
+        "<a href='AWAY' target=_blank>go</a>",
+    ];
+
+    fn no_route_reaches_an_internal_action() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if conn.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                    let route = path.strip_prefix("/route").and_then(|n| n.parse::<usize>().ok()).and_then(|n| ROUTES.get(n));
+                    let done = path.starts_with("/done");
+                    log.lock().unwrap().push(path);
+                    let _ = match route {
+                        Some(route) => {
+                            let n = ROUTES.iter().position(|r| r == route).unwrap();
+                            let route = route.replace("DONE", &format!("new Image().src='http://127.0.0.1:{port}/done{n}'")).replace("AWAY", &format!("/away{n}"));
+                            let body = format!("<!doctype html><title>page</title><script>T='rabbithole://history/clear'</script>{route}");
+                            write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        }
+                        None if done => write!(conn, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
+                        None => write!(conn, "HTTP/1.1 302 Found\r\nLocation: rabbithole://history/clear\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    };
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        s.app.history.add("https://kept.example/", "kept");
+        let history = rabbithole_engine::net::Url::parse("about:history").unwrap();
+        let kept = |s: &mut Session| s.app.about_html(&history, None).contains("https://kept.example/");
+        // Each step waits for the server to be asked, not for time.
+        let reached = |s: &mut Session, path: String| {
+            let end = Instant::now() + Duration::from_secs(30);
+            while !asked.lock().unwrap().contains(&path) {
+                if Instant::now() > end { return false; }
+                s.pump(Duration::from_millis(20));
+            }
+            true
+        };
+        for (n, route) in ROUTES.iter().enumerate() {
+            let url = format!("http://127.0.0.1:{port}/route{n}");
+            assert_eq!(s.run_script(&format!("newtab {url}\nwait-load 30")), 0, "{route}");
+            assert!(reached(&mut s, format!("/route{n}")), "{route}: not loaded");
+            if route.starts_with("<a") {
+                assert_eq!(s.run_script("wait 0.2\nclick-text go"), 0, "{route}");
+            }
+            // A link that goes away may carry its query: the path starts alike.
+            let signal = if route.contains("AWAY") { format!("/away{n}") } else { format!("/done{n}") };
+            let form_query = format!("{signal}?a=");
+            let end = Instant::now() + Duration::from_secs(30);
+            while !asked.lock().unwrap().iter().any(|p| *p == signal || *p == form_query) {
+                assert!(Instant::now() < end, "{route}: the attempt was not made: {:?}", asked.lock().unwrap());
+                s.pump(Duration::from_millis(20));
+            }
+            s.pump(Duration::from_millis(500));
+            assert!(kept(&mut s), "{route}");
+            while s.app.tabs.len() > 1 {
+                s.run_script("close-tab");
+            }
+        }
+
+        // Typed, restored, reopened and started with: an address like any other.
+        let action = "rabbithole://history/clear";
+        s.run_script(&format!("open {action}\nnewtab {action}"));
+        let tab = crate::profile::SessionTab { history: vec![action.into()], index: 0, pinned: false, title: String::new(), ..Default::default() };
+        let idx = s.app.active;
+        s.app.restore_tab_state(idx, &tab);
+        s.app.start_urls = vec![action.into()];
+        s.app.open_initial_tabs();
+        s.pump(Duration::from_millis(500));
+        assert!(kept(&mut s));
+
+        // The browser's pages still open, typed, from a bookmark and restored,
+        // and their own links and forms still work.
+        for page in ["settings", "history", "bookmarks", "downloads", "version", "home"] {
+            let url = format!("about:{page}");
+            assert_eq!(s.run_script(&format!("open {url}\nwait 0.3\nexpect-url {url}\nnewtab {url}\nwait 0.3\nexpect-url {url}")), 0);
+            let tab = crate::profile::SessionTab { history: vec!["about:version".into(), url.clone()], index: 1, pinned: false, title: String::new(), ..Default::default() };
+            let idx = s.app.active;
+            s.app.restore_tab_state(idx, &tab);
+            assert_eq!(s.run_script(&format!("wait 0.3\nexpect-url {url}")), 0);
+        }
+        let bar = s.app.settings.show_bookmarks_bar;
+        assert_eq!(s.run_script("open about:bookmarks\nwait 0.5\nclick-text bookmarks bar\nwait 0.5\nexpect-url about:bookmarks"), 0);
+        assert_ne!(s.app.settings.show_bookmarks_bar, bar, "a link of the bookmarks page");
+        assert_eq!(s.run_script("open about:history\nwait 0.5\nclick-text clear all browsing\nwait 0.5"), 0);
+        assert!(!kept(&mut s), "a link of the history page");
+        assert_eq!(s.stats.crashes, 0);
+        s.finish();
+    }
+
+    #[test]
+    fn no_route_reaches_an_internal_action_from_a_thread() {
+        no_route_reaches_an_internal_action();
+    }
+
+    #[test]
+    fn no_route_reaches_an_internal_action_from_a_process() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        no_route_reaches_an_internal_action();
+    }
+
+    /// A server that notes, per path, whether the Strict cookie came and what
+    /// `Sec-Fetch-Site` said. `localhost` is the other site of `127.0.0.1`.
+    fn reader_server(secret: String) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut conn) = stream else { continue };
+                let (log, secret) = (log.clone(), secret.clone());
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 4096];
+                    let n = conn.read(&mut head).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let cookie = head.contains("cookie: s=1");
+                    let site = head.lines().find_map(|l| l.strip_prefix("sec-fetch-site: ")).unwrap_or("-").trim().to_string();
+                    log.lock().unwrap().push(format!("{path} cookie={cookie} site={site}"));
+                    let reader = |url: String| crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&url).unwrap());
+                    let text = "A long enough paragraph of the article, with words, commas, and more words to read. ".repeat(8);
+                    let article = |link: String| format!("<title>Story</title><body><article><h1>Story</h1><p>{text}</p><p>{text}</p></article>{link}</body>");
+                    let body = match path.as_str() {
+                        "/set" => String::new(),
+                        "/linker" => format!(
+                            "<title>Linker</title><body><a href='{}'>same</a><br><a target=_blank href='{}' style='position:fixed;left:0;top:150px;width:200px;height:100px'>tab</a><br><a href='{}'>local</a></body>",
+                            reader(format!("http://localhost:{port}/same")), reader(format!("http://localhost:{port}/tab")), reader(secret.clone())
+                        ),
+                        "/own" => article(format!("<a href='{}'>read me</a>", reader(format!("http://localhost:{port}/own")))),
+                        _ => article(String::new()),
+                    };
+                    let extra = if path == "/set" { "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n" } else { "" };
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn requests_of(seen: &std::sync::Mutex<Vec<String>>, path: &str) -> Vec<String> {
+        seen.lock().unwrap().iter().filter(|line| line.split(' ').next() == Some(path)).cloned().collect()
+    }
+
+    /// A page's link to the reader view asks for the source as the page, on
+    /// every load of it; the user's own request stays the user's.
+    #[test]
+    fn a_pages_link_to_the_reader_view_is_the_pages_request() {
+        reader_address_requests();
+    }
+
+    #[test]
+    fn a_reader_address_keeps_who_asked_with_renderer_processes() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        reader_address_requests();
+    }
+
+    /// The article of a reader address is fetched for whoever asked for it.
+    fn reader_address_requests() {
+        let (port, seen) = reader_server("file:///none".to_string());
+        let mut s = Session::new(None, false).unwrap();
+        let typed = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&format!("http://localhost:{port}/typed")).unwrap());
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen {typed}\nwait-load 20\nwait 1")), 0);
+        assert_eq!(requests_of(&seen, "/typed"), ["/typed cookie=true site=none"]);
+        let linked = |path: &str, count: usize| {
+            let got = requests_of(&seen, path);
+            assert_eq!(got.len(), count, "{:?}", seen.lock().unwrap());
+            assert!(got.iter().all(|line| line.ends_with("cookie=false site=cross-site")), "{got:?}");
+        };
+        let linker = format!("open http://127.0.0.1:{port}/linker\nwait-load 20");
+        assert_eq!(s.run_script(&format!("{linker}\nclick-text same\nwait 2")), 0);
+        linked("/same", 1);
+        assert_eq!(s.run_script("reload\nwait 2"), 0);
+        linked("/same", 2);
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/other\nwait-load 20\nback\nwait 2")), 0);
+        linked("/same", 3);
+        assert_eq!(s.run_script(&format!("{linker}\nclick 20 180\nwait 3\nexpect-tabs 2")), 0);
+        linked("/tab", 1);
+        s.finish();
+    }
+
+    #[test]
+    fn the_reader_view_still_works_and_only_the_user_reads_files_in_it() {
+        let dir = std::env::temp_dir().join(format!("rh-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "FILEWORDS of a local article, with commas, and enough words to be one. ".repeat(8);
+        std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><p>{text}</p></article>")).unwrap();
+        let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+        let (port, seen) = reader_server(file.clone());
+        let mut s = Session::new(None, false).unwrap();
+        let shown = "expect-eval (document.body.textContent.indexOf('FILEWORDS')>=0)";
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/linker\nwait-load 20\nclick-text local\nwait 2\n{shown} false")), 0);
+        let typed = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&file).unwrap());
+        assert_eq!(s.run_script(&format!("open {typed}\nwait-load 20\nwait 1\n{shown} true")), 0);
+        // The reader button, and a page's link to its own reader view.
+        let reading = "expect-url about:reader\nexpect-eval document.title Story";
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/own\nwait-load 20")), 0);
+        let idx = s.app.active;
+        s.app.open_reader(idx);
+        assert_eq!(s.run_script(&format!("wait 2\n{reading}\nreload\nwait 2\n{reading}")), 0);
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/own\nwait-load 20\nclick-text read me\nwait 2\n{reading}\nreload\nwait 2\n{reading}")), 0);
+        assert_eq!(requests_of(&seen, "/own").len(), 2, "the view is made from the page shown");
+        // A theme change draws the open view again.
+        assert!(s.app.change_setting("theme", "dark"));
+        assert_eq!(s.run_script(&format!("wait 2\n{reading}")), 0);
+        assert_eq!(s.run_script(&format!("open {typed}\nwait-load 20\nwait 1")), 0);
+        assert!(s.app.change_setting("theme", "light"));
+        assert_eq!(s.run_script(&format!("wait 2\n{shown} true")), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        s.finish();
+    }
+
     /// The real `App` with renderer processes (sandboxed unless the
     /// environment says otherwise) driven through navigation, swaps, a form
     /// redirect and popups.
@@ -1000,7 +1337,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         for private in [false, true] {
             let mut s = Session::new(None, false).unwrap();
             // The window that restores at the next start, or a private one.
-            s.app.options = GuiOptions { private, new_window: private };
+            s.app.options = GuiOptions { private, new_window: private, from_page: None };
             assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\n\
 expect-eval (sessionStorage.setItem('k','{SECRET}'),sessionStorage.getItem('k')) {SECRET}\n\
 open http://127.0.0.1:{p}/b\nwait-load 20\nexpect-eval sessionStorage.getItem('k') {SECRET}")), 0);
@@ -1047,5 +1384,329 @@ expect-eval (sessionStorage.setItem('k','v'),localStorage.setItem('k','l'),sessi
         s.app.clear_profile_storage(None).unwrap();
         assert_eq!(s.run_script("wait-eval String(sessionStorage.getItem('k')) null\nwait-eval String(localStorage.getItem('k')) null"), 0);
         s.finish();
+    }
+}
+
+#[cfg(test)]
+mod initiator_tests {
+    use super::*;
+    use rabbithole_engine::net::{Initiator, Url};
+    use std::io::{Read, Write};
+
+    /// Who a page's link was followed for is kept by back, reload and the
+    /// tabs it opens.
+    #[test]
+    fn history_and_new_tabs_keep_who_asked() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String, String, String)>>> = Default::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (body, set) = match path.as_str() {
+                        "/set" => (String::new(), "Set-Cookie: s=1; SameSite=Strict\r\nSet-Cookie: l=1; SameSite=Lax\r\n"),
+                        "/start" => (format!("<a href='http://127.0.0.1:{port}/target'>go</a> <a target=_blank href='http://127.0.0.1:{port}/linked' style='position:fixed;left:0;top:100px;width:200px;height:100px'>tab</a> <a href='#' onclick=\"window.open('http://127.0.0.1:{port}/opened','_blank','noreferrer');return false\">open</a>"), ""),
+                        _ => ("<p>page</p>".to_string(), ""),
+                    };
+                    log.lock().unwrap().push((path, get("cookie"), get("sec-fetch-site"), get("referer")));
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        let (app, other) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+        let failed = s.run_script(&format!(
+            "open {app}/set\nwait-load\nopen {other}/start\nwait-load\nclick-text go\nwait-load\nexpect-url /target\nopen {app}/other\nwait-load\nback\nwait-load\nexpect-url /target\nreload\nwait-load\n\
+             open {other}/start\nwait-load\nclick 50 150\nwait 2\nclick-text open\nwait 2\nexpect-tabs 3"
+        ));
+        // The link menu's "open in new tab".
+        let failed = failed + s.run_script(&format!("open {other}/start\nwait-load"));
+        s.app.follow_link(Url::parse_absolute(&format!("{app}/menu")).unwrap(), true);
+        let failed = failed + s.run_script("wait 2\nexpect-tabs 4");
+        // A further window started with a page's link.
+        s.app.options.from_page = crate::gui::from_page_arg("--from-page", false);
+        s.app.start_urls = vec![format!("{app}/window")];
+        s.app.open_initial_tabs();
+        let failed = failed + s.run_script("wait 2\nexpect-tabs 5");
+        // And with a link of the site itself, which its window knows.
+        s.app.options.from_page = crate::gui::from_page_arg(&format!("--from-page={app}"), false);
+        s.app.start_urls = vec![format!("{app}/own")];
+        s.app.open_initial_tabs();
+        let failed = failed + s.run_script("wait 2\nexpect-tabs 6");
+        s.finish();
+        assert_eq!(failed, 0);
+        let seen = seen.lock().unwrap().clone();
+        let of = |path: &str| seen.iter().filter(|r| r.0 == path).map(|r| (r.1.as_str(), r.2.as_str(), r.3.as_str())).collect::<Vec<_>>();
+        let from = format!("{other}/");
+        // The link, back and reload.
+        assert_eq!(of("/target"), [("l=1", "cross-site", from.as_str()); 3]);
+        assert_eq!(of("/linked"), [("l=1", "cross-site", from.as_str())]);
+        assert_eq!(of("/opened"), [("l=1", "cross-site", "")]);
+        assert_eq!(of("/menu"), [("l=1", "cross-site", from.as_str())]);
+        assert_eq!(of("/window"), [("l=1", "cross-site", "")]);
+        assert_eq!(of("/own"), [("s=1; l=1", "same-origin", "")]);
+        // A typed address stays the user's.
+        assert_eq!(of("/other"), [("s=1; l=1", "none", "")]);
+    }
+
+    #[test]
+    fn the_reader_view_is_not_a_browser_page_for_its_links() {
+        if crate::gui::ipc::sites::active() { return; }
+        let mut s = Session::new(None, false).unwrap();
+        s.app.new_tab(None, false);
+        let idx = s.app.active;
+        s.app.tabs[idx].current_url = Url::parse_absolute("about:reader?url=https://a.test/");
+        let file = Url::parse_absolute("file:///etc/hosts").unwrap();
+        assert!(!s.app.accepts_page_link(idx, &file, true));
+    }
+
+    #[test]
+    fn the_page_shown_after_a_crash_keeps_who_asked_for_the_address() {
+        use crate::profile::EntrySource;
+        let mut s = Session::new(None, false).unwrap();
+        s.app.new_tab(None, false);
+        let idx = s.app.active;
+        let url = Url::parse_absolute("https://a.test/act?x=1").unwrap();
+        let source = EntrySource { client: Initiator::of(&Url::parse_absolute("https://b.test/").unwrap()), referrer: None };
+        s.app.tabs[idx].push_history(url.clone());
+        s.app.tabs[idx].set_source(source.clone());
+        s.app.tabs[idx].current_url = Some(url.clone());
+        s.app.restart_content(idx, "test");
+        s.app.on_committed(idx, url, String::new(), false, EntrySource::default());
+        assert_eq!(s.app.tabs[idx].source_at(s.app.tabs[idx].index), source);
+    }
+
+    #[test]
+    fn a_shortcut_is_only_the_one_asked_for_and_of_the_tabs_page() {
+        let mut s = Session::new(None, false).unwrap();
+        s.app.new_tab(None, false);
+        let idx = s.app.active;
+        s.app.tabs[idx].current_url = Url::parse("https://a.test/page");
+        let claimed = || crate::gui::shortcut::PageLinks { page: Url::parse("file:///etc/hosts").unwrap(), title: "t".into(), manifest: None, icons: Vec::new() };
+        assert!(s.app.asked_shortcut(idx, claimed()).is_none(), "nothing asked");
+        s.app.tabs[idx].shortcut_asked = true;
+        assert_eq!(s.app.asked_shortcut(idx, claimed()).expect("asked").page, Url::parse("https://a.test/page").unwrap());
+        assert!(s.app.asked_shortcut(idx, claimed()).is_none(), "answered once");
+    }
+
+    #[test]
+    fn a_further_window_takes_only_an_exact_web_origin_for_its_page() {
+        use crate::gui::from_page_arg;
+        let opaque = Some(Initiator::default());
+        let page = Url::parse_absolute("https://a.test:8443").unwrap();
+        assert_eq!(from_page_arg("--from-page=https://a.test:8443", false), Some(Initiator::of(&page)));
+        assert_eq!(from_page_arg("--from-page=https://a.test:8443", true), opaque);
+        for arg in ["--from-page", "--from-page=", "--from-page=null", "--from-page=https://a.test/path", "--from-page=https://u@a.test", "--from-page=file:///etc", "--from-page=rabbithole://settings", "--from-page=data:,x"] {
+            assert_eq!(from_page_arg(arg, false), opaque, "{arg}");
+        }
+        assert_eq!(from_page_arg("--from-pages", false), None);
+        assert_eq!(from_page_arg("https://a.test", false), None);
+    }
+}
+
+/// A link in a frame against the same link in the top page.
+#[cfg(test)]
+mod frame_link_tests {
+    use super::*;
+    use crate::gui::content::KeyInput;
+    use std::io::{Read, Write};
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// `/child` has one control per 30 px row; `/top` shows it in a frame of
+    /// another site (`localhost` inside `127.0.0.1`).
+    fn serve() -> (u16, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = Default::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (body, set) = match path.as_str() {
+                        "/set" => (String::new(), "Set-Cookie: s=1; SameSite=Strict; Path=/\r\nSet-Cookie: l=1; SameSite=Lax; Path=/\r\n"),
+                        "/top" => (frame("", &format!("http://localhost:{port}/child")), ""),
+                        "/sandboxed" => (frame("sandbox='allow-scripts allow-same-origin'", &format!("http://localhost:{port}/child")), ""),
+                        "/child" => (child(port), ""),
+                        "/onload" => (frame("", &format!("http://localhost:{port}/opens")), ""),
+                        "/opens" => (format!("<script>setTimeout(function(){{window.open('http://127.0.0.1:{port}/timer','_blank')}},100)</script>"), ""),
+                        "/web" => (local_links(), ""),
+                        _ => ("<p>page</p>".to_string(), ""),
+                    };
+                    if path != "/favicon.ico" {
+                        log.lock().unwrap().push(format!("{path} referer={} cookie={} site={}", get("referer"), get("cookie"), get("sec-fetch-site")));
+                    }
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn frame(attrs: &str, src: &str) -> String {
+        format!("<body style='margin:0'><iframe {attrs} style='position:absolute;left:0;top:0;width:400px;height:520px;border:0' src='{src}'></iframe>")
+    }
+
+    fn row(i: usize) -> String {
+        format!("style='position:absolute;left:0;top:{}px;width:200px;height:24px;margin:0;display:block'", i * 30)
+    }
+
+    const CASES: &[&str] = &["blank", "ctrl", "middle", "noreferrer", "noopener", "about-blank", "about-history", "data", "blob", "javascript", "file", "window-open", "ctrl-enter", "enter"];
+
+    fn child(port: u16) -> String {
+        let t = |x: &str| format!("http://127.0.0.1:{port}/{x}");
+        let links = [
+            format!("target=_blank href='{}'", t("blank")),
+            format!("href='{}'", t("ctrl")),
+            format!("href='{}'", t("middle")),
+            format!("target=_blank rel=noreferrer href='{}'", t("noreferrer")),
+            format!("target=_blank rel=noopener href='{}'", t("noopener")),
+            "target=_blank href='about:blank'".into(),
+            "target=_blank href='about:history'".into(),
+            "target=_blank href='data:text/html,data'".into(),
+            "target=_blank id=blob".into(),
+            "target=_blank href='javascript:void(0)'".into(),
+            "target=_blank href='file:///etc/hosts'".into(),
+        ];
+        let mut body = String::from("<body style='margin:0'>");
+        for (i, link) in links.iter().enumerate() {
+            body += &format!("<a {link} {}>x</a>", row(i));
+        }
+        body += &format!("<button {} onclick=\"window.open('{}','_blank')\">open</button>", row(11), t("window-open"));
+        body += &format!("<input {}><a target=_self href='{}' {}>k</a>", row(12), t("key"), row(13));
+        body + "<script>blob.href=URL.createObjectURL(new Blob(['b'],{type:'text/html'}))</script>"
+    }
+
+    fn local_links() -> String {
+        let secret = "file:///etc/hosts";
+        format!("<body style='margin:0'><a target=_blank href='{secret}' {}>a</a><a href='{secret}' {}>b</a><button {} onclick=\"window.open('{secret}')\">c</button><a target=_blank href='about:history' {}>d</a><a target=_blank href='/ok' {}>e</a>", row(0), row(1), row(2), row(3), row(4))
+    }
+
+    fn click(s: &mut Session, row: usize, button: u8, mods: Modifiers) {
+        let (x, y) = (20.0, row as f32 * 30.0 + 12.0);
+        s.app.send_active(ToContent::PointerMove { x, y, mods });
+        s.app.send_active(ToContent::PointerDown { x, y, button, mods, click_count: 1 });
+        s.app.send_active(ToContent::PointerUp { x, y, button, mods, inside: true });
+        s.run_script("wait 1.5");
+    }
+
+    fn key(s: &mut Session, key: &str, mods: Modifiers) {
+        for pressed in [true, false] {
+            s.app.send_active(ToContent::Key(KeyInput { key: key.into(), code: key.into(), text: None, mods, repeat: false, pressed, clipboard: None }));
+        }
+        s.run_script("wait 0.5");
+    }
+
+    /// Load `page`, do `case` and say everything that came of it.
+    fn outcome(s: &mut Session, seen: &Seen, port: u16, page: &str, case: &str) -> String {
+        assert_eq!(s.run_script(&format!("open http://{page}\nwait-load 20\nwait 1.5")), 0);
+        seen.lock().unwrap().clear();
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        let none = Modifiers::default();
+        let row = CASES.iter().position(|c| *c == case).unwrap_or(0);
+        match case {
+            "ctrl" => click(s, row, 0, ctrl),
+            "middle" => click(s, row, 1, none),
+            "ctrl-enter" | "enter" => {
+                // A click beside the links, then Tab to the first one.
+                for msg in [ToContent::PointerDown { x: 300.0, y: 5.0, button: 0, mods: none, click_count: 1 }, ToContent::PointerUp { x: 300.0, y: 5.0, button: 0, mods: none, inside: true }] {
+                    s.app.send_active(msg);
+                }
+                s.run_script("wait 0.5");
+                key(s, "Tab", none);
+                key(s, "Enter", if case == "enter" { none } else { ctrl });
+            }
+            _ => click(s, row, 0, none),
+        }
+        s.run_script("wait 0.5");
+        let mut requests = seen.lock().unwrap().clone();
+        requests.sort();
+        let (tabs, active) = (s.app.tabs.len(), s.app.active);
+        let mut got = format!("{case}: tabs={tabs} active={active} {requests:?}");
+        while s.app.tabs.len() > 1 {
+            let last = s.app.tabs.len() - 1;
+            s.app.activate_tab(last);
+            s.run_script("wait-load 20\nwait 0.5");
+            let url = s.app.tabs[last].current_url.as_ref().map(|u| if u.scheme == "blob" { "blob:".into() } else { u.to_string() });
+            let opener = s.eval("String(window.opener)").unwrap_or_default();
+            got += &format!(" new={url:?} opener={opener}");
+            s.run_script("close-tab");
+        }
+        got
+    }
+
+    fn compare() {
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/set\nwait-load 20")), 0);
+        let mut differ = Vec::new();
+        for &case in CASES {
+            // Enter does not follow a link in a same-process frame yet.
+            if case.ends_with("enter") { continue; }
+            let top = outcome(&mut s, &seen, port, &format!("localhost:{port}/child"), case);
+            let framed = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/top"), case);
+            eprintln!("LINK top    {top}\nLINK framed {framed}");
+            // A frame's own navigation is not a top-level one. `window.open` in
+            // the top page goes through the window host (the new tab is shown
+            // and has an opener); a frame has none, so only the load counts.
+            let same = |line: &str| if case == "window-open" { line.split(" new=").next().unwrap_or_default().replace("active=1", "active=0") } else { line.to_string() };
+            if same(&top) != same(&framed) && case != "enter" { differ.push(format!("top {top}\nframe {framed}")); }
+            let opens = !matches!(case, "javascript" | "file" | "enter");
+            assert_eq!(framed.contains("tabs=2"), opens, "{framed}");
+        }
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
+        s.finish();
+    }
+
+    #[test]
+    fn a_frames_link_opens_what_the_same_link_opens_in_the_page() {
+        compare();
+    }
+
+    /// A web frame of a local file is still the web.
+    #[test]
+    fn a_web_frame_of_a_local_file_opens_no_local_file() {
+        let (port, seen) = serve();
+        let dir = std::env::temp_dir().join(format!("rh-frame-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.html"), frame("", &format!("http://127.0.0.1:{port}/web"))).unwrap();
+        let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+        let mut s = Session::new(None, false).unwrap();
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 2")), 0);
+        for (row, mods) in [(0, Modifiers::default()), (1, ctrl), (2, Modifiers::default())] {
+            click(&mut s, row, 0, mods);
+            assert_eq!(s.app.tabs.len(), 1, "row {row}: {:?}", s.app.tabs.last().and_then(|t| t.current_url.as_ref()));
+        }
+        // The frame's clicks do arrive: a web link of it opens.
+        click(&mut s, 4, 0, Modifiers::default());
+        assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
+        s.finish();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

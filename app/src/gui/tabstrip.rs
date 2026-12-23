@@ -124,6 +124,7 @@ impl TabDrag {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosedTab {
     pub history: Vec<String>,
+    pub sources: Vec<crate::profile::EntrySource>,
     pub index: usize,
     pub pinned: bool,
     pub title: String,
@@ -225,9 +226,9 @@ mod tests {
     fn closed_stack() {
         let mut c = ClosedTabs::default();
         for i in 0..30 {
-            c.push(ClosedTab { history: vec![format!("https://{i}/")], index: 0, pinned: false, title: String::new(), position: 0 });
+            c.push(ClosedTab { history: vec![format!("https://{i}/")], index: 0, pinned: false, title: String::new(), position: 0, sources: Vec::new() });
         }
-        c.push(ClosedTab { history: vec![], index: 0, pinned: false, title: String::new(), position: 0 });
+        c.push(ClosedTab { history: vec![], index: 0, pinned: false, title: String::new(), position: 0, sources: Vec::new() });
         assert_eq!(c.len(), MAX_CLOSED);
         assert_eq!(c.pop().unwrap().history[0], "https://29/");
     }

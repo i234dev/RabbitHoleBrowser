@@ -25,7 +25,7 @@ fn policies_before(before: Option<rabbithole_dom::NodeId>) -> Vec<Policy> {
     let (url, headers) = with_env(|env| (env.document_url(), env.csp_headers()));
     // An about:srcdoc document's 'self' is its creator's (its fallback
     // base URL).
-    let url = if url.scheme == "about" && matches!(url.path.as_str(), "srcdoc" | "blank") { Some(with_env(|env| env.base_url())).filter(|b| b.is_http()).unwrap_or(url) } else { url };
+    let url = if url.is_inherited_document() { Some(with_env(|env| env.base_url())).filter(|b| b.is_http()).unwrap_or(url) } else { url };
     let mut out: Vec<Policy> = headers.iter().flat_map(|(value, report_only)| csp::parse_header(value, &url, *report_only)).collect();
     // <meta http-equiv> policies count only as children of <head>.
     let metas: Vec<String> = with_doc(0, |doc| {

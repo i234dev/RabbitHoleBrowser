@@ -363,7 +363,7 @@ mod image_preload {
 
     #[derive(Default)]
     struct Broker {
-        requests: Mutex<Vec<(String, Destination, Option<Url>)>>,
+        requests: Mutex<Vec<(String, Destination, Option<Url>, rabbithole_engine::net::Initiator)>>,
         blocked: Mutex<Vec<String>>,
         gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         burst: Option<(mpsc::Sender<()>, Mutex<bool>, Condvar)>,
@@ -375,7 +375,7 @@ mod image_preload {
                 return Err(FetchError::Http(404));
             }
             let initiator = req.referer.as_ref();
-            self.requests.lock().unwrap().push((req.url.to_string(), req.dest, initiator.cloned()));
+            self.requests.lock().unwrap().push((req.url.to_string(), req.dest, initiator.cloned(), req.client().clone()));
             if let Some((started, open, signal)) = &self.burst {
                 started.send(()).unwrap();
                 let (_guard, wait) = signal.wait_timeout_while(open.lock().unwrap(), Duration::from_secs(10), |open| !*open).unwrap();
@@ -459,7 +459,7 @@ mod image_preload {
         assert_eq!(engine.eval_in_page(&mut page, "loaded"), "19");
         let records = broker.requests.lock().unwrap();
         assert_eq!(records.len(), 18);
-        assert!(records.iter().all(|(_, _, from)| from.as_ref() == Some(&owner)));
+        assert!(records.iter().all(|(_, _, from, client)| from.as_ref() == Some(&owner) && client.origin() == Some(owner.origin())));
     }
 
     #[test]
@@ -505,7 +505,7 @@ mod image_preload {
         "#);
         settle(&engine, &mut page);
         assert_eq!(engine.eval_in_page(&mut page, "events.join(',')"), "'img,other,warm,late'");
-        assert_eq!(*broker.requests.lock().unwrap(), [("https://images.test/hold.png".to_string(), Destination::Image, Some(owner))]);
+        assert_eq!(*broker.requests.lock().unwrap(), [("https://images.test/hold.png".to_string(), Destination::Image, Some(owner.clone()), rabbithole_engine::net::Initiator::of(&owner))]);
     }
 
     // Let the worker publish the decode, but don't let the page consume

@@ -54,6 +54,7 @@ use rabbithole_engine::gfx::{Image, Rect};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::{LocalStorage, Loader, Modifiers, Viewport};
 use super::browsing_context::{BlankOrigin, WindowBinding};
+use crate::profile::EntrySource;
 
 use crate::gui::loader::{DownloadEvent, LoadResult};
 
@@ -273,7 +274,8 @@ pub enum ToContent {
     /// Read the manifest and icon links ("Add to home screen").
     ShortcutLinks,
     /// Show the reader view (about:reader?url=source) of the page at `source`.
-    ShowReader { source: Url, push_history: bool },
+    /// `client`: who asked, the user only when the browser's own UI did.
+    ShowReader { source: Url, push_history: bool, client: rabbithole_engine::net::Initiator },
     Settings(ContentSettings),
     /// Render the page to a PDF file.
     PrintPdf(PathBuf),
@@ -424,7 +426,7 @@ pub enum FromContent {
     /// bits at the touch point (see `touch::TOUCH_ACTION_*`).
     TouchAck { seq: u32, prevented: bool, touch_action: u8 },
     /// A new document replaced the old one (first paint follows).
-    Committed { url: Url, title: String, push_history: bool },
+    Committed { url: Url, title: String, push_history: bool, source: EntrySource },
     /// Load progress after the commit (None = finished).
     Loading(Option<&'static str>),
     Title(String),
@@ -447,7 +449,7 @@ pub enum FromContent {
     Navigate { request: Request, push_history: bool },
     /// The browser's forwarder stopped a context navigation before IPC.
     ContextHandoff { site: String, command: ToContent },
-    OpenTab(Url),
+    OpenTab(Request),
     OpenContext(u64),
     FocusContext(u64),
     CloseContext(u64),
@@ -480,6 +482,9 @@ pub enum FromContent {
     Crashed(String),
     /// Answer to `ToContent::ShortcutLinks`.
     ShortcutLinks(crate::gui::shortcut::PageLinks),
+    /// The history entry the UI is on is another document after all: load
+    /// it as the UI recorded it.
+    ReloadEntry(Url),
 }
 
 /// Callback receiving a tab's messages: (tab id, epoch, message). Called

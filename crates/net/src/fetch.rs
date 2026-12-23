@@ -399,6 +399,8 @@ pub struct Request {
     /// Who the request is made for; `None` while nothing has said (see
     /// [`Request::client`]).
     client: Option<Initiator>,
+    /// Whether the client was named, not derived from a referrer.
+    client_named: bool,
     /// Prior manual navigation hops; None preserves legacy fetch behavior.
     pub navigation_redirect: Option<NavigationRedirectContext>,
     /// Follow redirects (default true). `false` returns 3xx responses as
@@ -450,6 +452,7 @@ impl Request {
             headers: Vec::new(),
             referer: None,
             client: None,
+            client_named: false,
             navigation_redirect: None,
             follow_redirects: true,
             dest: Destination::Document,
@@ -518,6 +521,13 @@ impl Request {
     /// Say who the request is for. A referrer set later does not change it.
     pub fn set_client(&mut self, client: Initiator) {
         self.client = Some(client);
+        self.client_named = true;
+    }
+
+    /// Whether [`Request::set_client`] named the client: a referrer only
+    /// suggests one.
+    pub fn has_named_client(&self) -> bool {
+        self.client_named
     }
     pub fn get(url: Url) -> Request {
         Request::new("GET", url)
@@ -1766,7 +1776,7 @@ impl Fetcher {
             }
             "data" => fetch_data(url),
             "about" => {
-                if url.path == "blank" || url.path.is_empty() {
+                if url.is_blank_document() {
                     Ok(Response {
                         url: url.clone(),
                         status: 200,
@@ -2536,8 +2546,8 @@ impl Fetcher {
     /// The same URL listed several times (a font shared by several
     /// `@font-face` rules, an image used twice…) is fetched once.
     pub fn fetch_many_for(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>) -> Vec<Result<Response, FetchError>> {
-        // Without a referrer the caller is the operator, not a page.
-        let client = initiator.map_or(Initiator::Browser, Initiator::of);
+        // Without a referrer nobody is named: never the user's own request.
+        let client = initiator.map_or_else(Initiator::default, Initiator::of);
         self.fetch_many_with_policy(urls, parallelism, dest, initiator, &client, &|_| ReferrerPolicy::default())
     }
 

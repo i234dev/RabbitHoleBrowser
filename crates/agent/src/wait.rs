@@ -3,6 +3,7 @@
 //! excluded), no timer due soon, and the DOM not changing — with a cap.
 //! When the cap is hit, say what was still pending.
 
+use rabbithole_engine::net::Request;
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::net::{Destination, NetLog, Url};
@@ -18,7 +19,7 @@ pub const QUIET_MS: u64 = 400;
 #[derive(Debug, Default)]
 pub struct Settled {
     pub navigation: Option<PendingNavigation>,
-    pub new_windows: Vec<Url>,
+    pub new_windows: Vec<Request>,
     pub dialogs: Vec<Dialog>,
     /// The DOM changed (restyle happened) at least once.
     pub changed: bool,
