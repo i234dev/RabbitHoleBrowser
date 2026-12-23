@@ -230,3 +230,22 @@ fn imports_of_a_module_with_credentials_send_them_too() {
     wait(&engine, &mut page, "ran.length === 1");
     assert!(head_of(&far, "/m.js?exact&child").contains("cookie:"));
 }
+
+/// A CORS load after a no-CORS load of the same cacheable URL gets an answer
+/// that allows it, from a server that only says so when asked with an Origin.
+#[test]
+fn a_cached_response_without_cors_headers_is_requested_again() {
+    for vary in ["", "Vary: Origin\r\n"] {
+        let far = serve(move |_, head| {
+            let allow = if head.contains("\norigin: ") { "Access-Control-Allow-Origin: *\r\n" } else { "" };
+            ("text/javascript", format!("Cache-Control: max-age=600\r\n{vary}{allow}"), "(window.ran = window.ran || []).push(1);".into())
+        });
+        let base = far.origin.clone();
+        let page_server = own(format!("<!doctype html><body><script>window.failed = 0;</script><script src='{base}/lib.js'></script>\
+            <script>{{ const s = document.createElement('script'); s.crossOrigin = ''; s.src = '{base}/lib.js'; s.onerror = () => failed++; document.body.append(s); }}</script>"));
+        let mut engine = engine();
+        let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+        wait(&engine, &mut page, "ran.length + failed === 2");
+        assert_eq!(eval(&engine, &mut page, "failed"), "0", "{vary:?}");
+    }
+}
