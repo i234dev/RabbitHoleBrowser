@@ -922,6 +922,117 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.stats.crashes, 0);
     }
 
+    /// Every way a page may name an address, all with an internal action that
+    /// would clear the history.
+    const ROUTES: &[&str] = &[
+        "<script>location.href=T</script>",
+        "<script>location.replace(T)</script>",
+        "<script>location.assign('/away')</script>",
+        "<script>window.open(T)</script>",
+        "<script>window.open(T,'_self')</script>",
+        "<script>var w=window.open('about:blank');if(w)w.location=T</script>",
+        "<meta http-equiv=refresh content='0;url=rabbithole://history/clear'>",
+        "<form action='rabbithole://history/clear'><input name=a value=1></form><script>document.forms[0].submit()</script>",
+        "<form method=post action='rabbithole://history/clear'><input name=a></form><script>document.forms[0].submit()</script>",
+        "<form target=_blank action='rabbithole://history/clear'><input name=a></form><script>document.forms[0].submit()</script>",
+        "<form action='/away'><input name=a></form><script>document.forms[0].submit()</script>",
+        "<iframe src='rabbithole://history/clear'></iframe><iframe src='/away'></iframe>",
+        "<iframe srcdoc=\"<script>top.location='rabbithole://history/clear'</script>\"></iframe>",
+        "<a href='rabbithole://history/clear'>go</a>",
+        "<a href='rabbithole://history/clear' target=_blank>go</a>",
+        "<a href='rabbithole://history/clear' download=x>go</a>",
+        "<a href='/away'>go</a>",
+        "<a href='/away' target=_blank>go</a>",
+    ];
+
+    fn no_route_reaches_an_internal_action() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if conn.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                    let route = path.strip_prefix("/route").and_then(|n| n.parse::<usize>().ok()).and_then(|n| ROUTES.get(n));
+                    log.lock().unwrap().push(path);
+                    let _ = match route {
+                        Some(route) => {
+                            let body = format!("<!doctype html><title>page</title><script>T='rabbithole://history/clear'</script>{route}");
+                            write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        }
+                        None => write!(conn, "HTTP/1.1 302 Found\r\nLocation: rabbithole://history/clear\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    };
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        s.app.history.add("https://kept.example/", "kept");
+        let history = rabbithole_engine::net::Url::parse("about:history").unwrap();
+        let kept = |s: &mut Session| s.app.about_html(&history, None).contains("https://kept.example/");
+        for (n, route) in ROUTES.iter().enumerate() {
+            let url = format!("http://127.0.0.1:{port}/route{n}");
+            assert_eq!(s.run_script(&format!("newtab {url}\nwait 1")), 0, "{route}");
+            if route.starts_with("<a") {
+                assert_eq!(s.run_script("click-text go\nwait 0.5"), 0, "{route}");
+            }
+            assert!(asked.lock().unwrap().iter().any(|p| *p == format!("/route{n}")), "{route}: not loaded");
+            assert!(kept(&mut s), "{route}");
+            while s.app.tabs.len() > 1 {
+                s.run_script("close-tab");
+            }
+        }
+        assert!(asked.lock().unwrap().iter().filter(|p| p.starts_with("/away")).count() >= 5, "{:?}", asked.lock().unwrap());
+
+        // Typed, restored, reopened and started with: an address like any other.
+        let action = "rabbithole://history/clear";
+        s.run_script(&format!("open {action}\nnewtab {action}"));
+        let tab = crate::profile::SessionTab { history: vec![action.into()], index: 0, pinned: false, title: String::new() };
+        let idx = s.app.active;
+        s.app.restore_tab_state(idx, &tab);
+        s.app.start_urls = vec![action.into()];
+        s.app.open_initial_tabs();
+        s.pump(Duration::from_millis(500));
+        assert!(kept(&mut s));
+
+        // The browser's pages still open, typed, from a bookmark and restored,
+        // and their own links and forms still work.
+        for page in ["settings", "history", "bookmarks", "downloads", "version", "home"] {
+            let url = format!("about:{page}");
+            assert_eq!(s.run_script(&format!("open {url}\nwait 0.3\nexpect-url {url}\nnewtab {url}\nwait 0.3\nexpect-url {url}")), 0);
+            let tab = crate::profile::SessionTab { history: vec!["about:version".into(), url.clone()], index: 1, pinned: false, title: String::new() };
+            let idx = s.app.active;
+            s.app.restore_tab_state(idx, &tab);
+            assert_eq!(s.run_script(&format!("wait 0.3\nexpect-url {url}")), 0);
+        }
+        let bar = s.app.settings.show_bookmarks_bar;
+        assert_eq!(s.run_script("open about:bookmarks\nwait 0.5\nclick-text bookmarks bar\nwait 0.5\nexpect-url about:bookmarks"), 0);
+        assert_ne!(s.app.settings.show_bookmarks_bar, bar, "a link of the bookmarks page");
+        assert_eq!(s.run_script("open about:history\nwait 0.5\nclick-text clear all browsing\nwait 0.5"), 0);
+        assert!(!kept(&mut s), "a link of the history page");
+        assert_eq!(s.stats.crashes, 0);
+        s.finish();
+    }
+
+    #[test]
+    fn no_route_reaches_an_internal_action_from_a_thread() {
+        no_route_reaches_an_internal_action();
+    }
+
+    #[test]
+    fn no_route_reaches_an_internal_action_from_a_process() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        no_route_reaches_an_internal_action();
+    }
+
     /// The real `App` with renderer processes (sandboxed unless the
     /// environment says otherwise) driven through navigation, swaps, a form
     /// redirect and popups.
