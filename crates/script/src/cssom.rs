@@ -2526,6 +2526,11 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             }
         }
     }
+    if page_break_longhand(name).is_some() && !rabbithole_style::specified_math::pending_substitution(tokens)
+        && page_break_value(name, &tokens_to_css(tokens)).is_none()
+    {
+        return None;
+    }
     // (Invalid values, such as unitless lengths, which only some properties
     // accept in quirks mode, are dropped.)
     if fragmentation_property(name) && !rabbithole_style::specified_math::pending_substitution(tokens) {
