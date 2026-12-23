@@ -131,6 +131,9 @@ pub struct MouseDown {
     pub on_page: bool,
 }
 
+/// Shown when anything but a page of the browser asks for an internal action.
+const BLOCKED_ACTION: &str = "Blocked an internal action from a web page";
+
 /// "Save download as" prompt.
 pub struct SavePrompt {
     pub url: String,
@@ -1664,7 +1667,10 @@ impl App {
         self.wake_tab(idx, false);
         let url = req.url.clone();
         if url.scheme == "rabbithole" {
-            self.handle_internal_action(idx, &url);
+            // Only a page of the browser gives these (`FromContent::Navigate`),
+            // never an address: history, sessions and links may hold what a
+            // web page chose.
+            self.set_status(BLOCKED_ACTION);
             return;
         }
         if url.scheme == "about" && url.path == "newtab" {
@@ -1788,7 +1794,8 @@ impl App {
         self.show_internal(idx, &html, &url.to_string(), push_history);
     }
 
-    /// `rabbithole://...` links and forms of the internal pages.
+    /// `rabbithole://...` links and forms of the internal pages. The caller has
+    /// checked that one of them, and not a web page, asked.
     fn handle_internal_action(&mut self, idx: usize, url: &Url) {
         let path = url.path.trim_start_matches('/').to_string();
         let q = url.query.clone();
@@ -2046,6 +2053,11 @@ impl App {
 
     /// Download a URL directly (save link / image as, retry).
     pub(crate) fn start_download(&mut self, url: Url) {
+        // The list may hold what a page asked for.
+        if !matches!(url.scheme.as_str(), "http" | "https" | "data") {
+            self.set_status("This download cannot be repeated.");
+            return;
+        }
         let sink = self.sink.clone();
         loader::spawn_download(self.engine.loader.clone(), Request::get(url).from_client(Initiator::Browser), self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
     }
@@ -2206,10 +2218,14 @@ impl App {
     /// link can reuse the current selection in this tab, never create one.
     fn accepts_page_link(&self, idx: usize, url: &Url, new_tab: bool) -> bool {
         if !sites::active() {
-            // Only local documents and the browser's own pages link to files.
-            return url.scheme != "file" || self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref()).is_some_and(|source| {
-                matches!(source.scheme.as_str(), "file" | "rabbithole") || source.scheme == "about" && !matches!(source.path.as_str(), "blank" | "srcdoc")
-            });
+            let source = self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref());
+            let own = source.is_some_and(|s| s.scheme == "rabbithole" || s.scheme == "about" && !matches!(s.path.as_str(), "blank" | "srcdoc"));
+            return match url.scheme.as_str() {
+                // Only local documents and the browser's own pages link to files.
+                "file" => own || source.is_some_and(|s| s.scheme == "file"),
+                "rabbithole" => !new_tab && own,
+                _ => true,
+            };
         }
         if Url::parse_absolute(&url.to_string()).as_ref() != Some(url) { return false; }
         let source = self.tabs.get(idx).and_then(|tab| tab.content.as_ref());
@@ -2218,6 +2234,16 @@ impl App {
             "rabbithole" => !new_tab && source.and_then(ContentHandle::site) == Some(sites::INTERNAL),
             _ => true,
         }
+    }
+
+    /// Open a link of the page in a new window (context menu).
+    pub(crate) fn open_link_window(&mut self, link: Url, private: bool) {
+        // The new process cannot tell the link from a typed address.
+        if link.scheme == "rabbithole" || !self.accepts_page_link(self.active, &link, false) {
+            self.set_status("This link requires an explicit selection.");
+            return;
+        }
+        self.open_window(Some(&link.to_string()), private);
     }
 
     /// Follow a link from the UI (context menu).
@@ -2463,9 +2489,20 @@ impl App {
                 FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
                     if !sites::same_document_url(tab.current_url.as_ref(), url) { return; }
                 }
-                FromContent::Navigate { request, .. } if !self.accepts_page_link(idx, &request.url, false) => return,
-                FromContent::OpenTab(url) if !self.accepts_page_link(idx, url, true) => return,
                 _ => {}
+            }
+        }
+        let link = match &msg {
+            FromContent::Navigate { request, .. } => Some((&request.url, false)),
+            FromContent::OpenTab(url) => Some((url, true)),
+            _ => None,
+        };
+        if let Some((url, new_tab)) = link {
+            if !self.accepts_page_link(idx, url, new_tab) {
+                if url.scheme == "rabbithole" {
+                    self.set_status(BLOCKED_ACTION);
+                }
+                return;
             }
         }
         let active = idx == self.active;
@@ -2678,14 +2715,13 @@ impl App {
                     }
                     return;
                 }
-                // Internal actions are for internal pages only: a web page
-                // linking to or scripting `rabbithole://` does nothing.
-                if request.url.scheme == "rabbithole" && !self.tabs[idx].current_url.as_ref().is_some_and(|u| u.scheme == "about") {
-                    self.set_status("Blocked an internal action from a web page".to_string());
-                    return;
-                }
                 if active && self.tabs[idx].state.editing {
                     self.ui_focus = UiFocus::Page;
+                }
+                if request.url.scheme == "rabbithole" && *request.client() == Initiator::Browser {
+                    self.wake_tab(idx, false);
+                    self.handle_internal_action(idx, &request.url);
+                    return;
                 }
                 self.navigate_request(idx, request, push_history);
             }

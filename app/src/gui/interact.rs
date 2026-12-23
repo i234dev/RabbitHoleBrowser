@@ -1066,7 +1066,7 @@ impl App {
             Action::Quit => self.shutdown(event_loop),
             Action::OpenInNewTab(u) => self.follow_link(u, true),
             Action::OpenInNewWindow(u) => self.open_window(Some(&u.to_string()), false),
-            Action::OpenInPrivateWindow(u) => self.open_window(Some(&u.to_string()), true),
+            Action::OpenLinkInWindow(u, private) => self.open_link_window(u, private),
             Action::CopyLink(u) => self.clipboard_set(&u.to_string()),
             Action::SaveUrl(u) => self.send_active(ToContent::SaveUrl(u)),
             Action::CopySelection => self.send_active(ToContent::CopySelection),
@@ -1985,8 +1985,8 @@ pub(crate) fn link_menu_items(l: &Url, android: bool) -> Vec<MenuItem> {
     let mut items = vec![
         MenuItem::new("Open link in default browser", Action::OpenLinkInDefaultBrowser(l.clone())).prominent().disabled(external::external_url(&l.to_string()).is_none()),
         MenuItem::new("Open link in new tab", Action::OpenInNewTab(l.clone())).sep(),
-        MenuItem::new("Open link in new window", Action::OpenInNewWindow(l.clone())),
-        MenuItem::new("Open link in private window", Action::OpenInPrivateWindow(l.clone())),
+        MenuItem::new("Open link in new window", Action::OpenLinkInWindow(l.clone(), false)),
+        MenuItem::new("Open link in private window", Action::OpenLinkInWindow(l.clone(), true)),
         MenuItem::new("Save link as…", Action::SaveUrl(l.clone())),
         MenuItem::new("Copy link address", Action::CopyLink(l.clone())),
     ];
@@ -2013,6 +2013,51 @@ mod link_menu_tests {
             assert_eq!(items.iter().any(|i| i.label == "Share link…"), android);
             assert_eq!(items.iter().filter(|i| i.prominent).count(), 1);
         }
+    }
+
+    #[test]
+    fn a_web_page_reaches_no_internal_action_or_local_file() {
+        use crate::gui::content::FromContent;
+        let _guard = crate::gui::snapshots::lock();
+        let mut app = crate::gui::snapshots::headless_app("page-links");
+        let idx = app.new_tab(Some("data:text/html,x"), false);
+        app.active = idx;
+        let u = |s: &str| Url::parse_absolute(s).unwrap();
+        let clear = "rabbithole://history/clear";
+        use rabbithole_engine::net::{Initiator, Request};
+        let navigate_as = |client: Initiator, url: &str| FromContent::Navigate { request: Request::get(u(url)).from_client(client), push_history: true };
+        let navigate = |url: &str| navigate_as(Initiator::Browser, url);
+        let from = |app: &mut App, source: &str, msg: FromContent| {
+            app.tabs[idx].current_url = Some(u(source));
+            app.history.add("https://example.test/kept", "kept");
+            let (id, epoch, tabs) = (app.tabs[idx].id, app.tabs[idx].content.as_ref().unwrap().epoch, app.tabs.len());
+            app.on_content(None, id, epoch, msg);
+            let kept = app.about_html(&u("about:history"), None).contains("https://example.test/kept");
+            (kept, app.tabs.len() - tabs)
+        };
+        for source in ["https://example.test/", "about:blank", "data:text/html,x"] {
+            assert_eq!(from(&mut app, source, FromContent::OpenTab(u(clear))), (true, 0), "{source}");
+            assert_eq!(from(&mut app, source, navigate(clear)), (true, 0), "{source}");
+            assert_eq!(from(&mut app, source, FromContent::OpenTab(u("file:///etc/hosts"))), (true, 0), "{source}");
+            // The menu's window entries would start a process: refused before that.
+            app.open_link_window(u(clear), false);
+            app.open_link_window(u("file:///etc/hosts"), true);
+            assert_eq!(app.status.as_ref().unwrap().0, "This link requires an explicit selection.");
+        }
+        assert_eq!(from(&mut app, "https://example.test/", FromContent::OpenTab(u("about:blank"))).1, 1);
+        if !crate::gui::ipc::sites::active() {
+            assert_eq!(from(&mut app, "about:history", navigate(clear)), (false, 0), "the browser's own page");
+        }
+        // The browser's page shown, but somebody else asking.
+        assert_eq!(from(&mut app, "about:history", navigate_as(Initiator::default(), clear)), (true, 0));
+        // An address a page left in the history is only an address.
+        app.history.add("https://example.test/kept", "kept");
+        app.tabs[idx].current_url = Some(u(clear));
+        app.reload_tab(idx);
+        app.new_tab(Some(clear), true);
+        assert!(app.about_html(&u("about:history"), None).contains("https://example.test/kept"));
+        app.start_download(u("file:///etc/hosts"));
+        assert_eq!(app.status.as_ref().unwrap().0, "This download cannot be repeated.");
     }
 
     #[test]
