@@ -663,6 +663,14 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             <a target=_blank href="http://localhost:{port}/ref-tab-1" style="display:block;height:30px">no policy</a>
             <a target=_blank href="http://localhost:{port}/ref-tab-2" rel=noreferrer style="display:block;height:30px">noreferrer</a>
             <script>history.pushState(null, '', '/ref-tabframe-pushed')</script>"#),
+        p if p.starts_with("/ref-top?") => {
+            let kind = &p[9..];
+            let rel = if kind.ends_with("noref") { "rel=noreferrer" } else { "" };
+            format!(r#"<!doctype html><body style="margin:0"><a href="/ref-top-hit-{kind}" {rel} style="display:block;height:30px">go</a>
+                <form action="/ref-top-hit-{kind}" method=post {rel} style="margin:0"><button style="display:block;height:30px;width:200px">send</button></form>
+                <script>history.pushState(null, '', '/ref-top-pushed?{kind}')</script>"#)
+        }
+        p if p.starts_with("/ref-top-hit-") => "<!doctype html><p>hit".into(),
         "/ref-blank" => "<!doctype html><p>blank".into(),
         p if p.starts_with("/ref-self?") => format!(r#"<!doctype html><a id=a href="http://127.0.0.1:{port}/ref-hit-{n}" {attr}>x</a>
             <script>history.pushState(null, '', '/ref-self-pushed?{n}'); a.click()</script>"#,
@@ -1781,7 +1789,7 @@ const REFERRER_OWNER: &str = r#"<!doctype html>
 <iframe id=s7></iframe><iframe id=s8></iframe>
 <a id=a1 target=f1 href="$B/ref-hit-1">1</a>
 <a id=a2 target=f2 href="$B/ref-hit-2" referrerpolicy=unsafe-url>2</a>
-<a id=a3 target=f3 href="$B/ref-hit-3" rel=noreferrer>3</a>
+<a id=a3 target=f3 href="$B/ref-hit-3" referrerpolicy=no-referrer>3</a>
 <a id=a4 target=f4 href="/ref-hit-4" referrerpolicy=origin>4</a>
 <a id=a5 target=f5 href="/ref-hit-5">5</a>
 <script>
@@ -1805,15 +1813,51 @@ fn check_frame_referrers(multiprocess: &str) {
     assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
     let (a, b) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
     let current = format!("{a}/ref-pushed?t=1");
+    // For a frame of another process the browser fills in the origin only:
+    // less than `unsafe-url` allows.
+    let isolated = multiprocess == "1";
+    let unsafe_url = |full: String, origin: &str| if isolated { format!("{origin}/") } else { full };
     let expected = [
-        Some(format!("{a}/")), Some(current.clone()), None, Some(format!("{a}/")), Some(current.clone()), Some(current),
-        Some(format!("{b}/ref-self-pushed?7")), None,
+        Some(format!("{a}/")), Some(unsafe_url(current.clone(), &a)), None, Some(format!("{a}/")), Some(current.clone()), Some(current.clone()),
+        Some(unsafe_url(format!("{b}/ref-self-pushed?7"), &b)), None,
     ];
     let sent: Vec<_> = (1..=8).map(|n| {
         let path = format!("/ref-hit-{n}");
         requests.iter().find(|r| r.path == path).and_then(|r| r.referer.clone())
     }).collect();
     assert_eq!(sent, expected, "{report}");
+}
+
+// The top page's own link, `location` and form after `pushState`.
+fn check_top_page_referrers(multiprocess: &str) {
+    const KINDS: [(&str, &str); 5] = [
+        ("link", "click 20 15"),
+        ("link-noref", "click 20 15"),
+        ("location", "eval location = '/ref-top-hit-location'; true"),
+        ("form", "click 20 45"),
+        ("form-noref", "click 20 45"),
+    ];
+    let (report, port, requests) = loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+        let script = dir.join("script");
+        let steps: String = KINDS.iter().map(|(kind, act)| format!("open $A/ref-top?{kind}\nwait-load 20\nwait 1\n{act}\nwait 2\nexpect-url /ref-top-hit-{kind}\n")).collect();
+        fs::write(&script, sites(&steps, port)).unwrap();
+        cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+    }, |_| {}));
+    for (kind, _) in KINDS {
+        let sent = requests.iter().find(|r| r.path == format!("/ref-top-hit-{kind}")).map(|r| r.referer.clone());
+        let expected = (!kind.ends_with("noref")).then(|| format!("http://127.0.0.1:{port}/ref-top-pushed?{kind}"));
+        assert_eq!(sent, Some(expected), "{kind}\n{report}");
+    }
+}
+
+#[test]
+fn desktop_isolated_page_navigations_keep_the_referrer_of_the_pushed_address() {
+    check_top_page_referrers("1");
+}
+
+#[test]
+fn desktop_local_page_navigations_keep_the_referrer_of_the_pushed_address() {
+    check_top_page_referrers("0");
 }
 
 // A tab a frame's link opens after the frame's `pushState`, with and without
