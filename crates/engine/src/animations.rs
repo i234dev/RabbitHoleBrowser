@@ -2281,11 +2281,16 @@ fn lerp_control(a: &ControlPoint, b: &ControlPoint, t: f32) -> Option<ControlPoi
 /// [`lerp_lp`], with the ends exactly as given (`0%` stays a percentage
 /// where mixed units would make it `0px`).
 fn lerp_end(a: &Length, b: &Length, t: f32) -> Option<Length> {
+    // (Likewise a `0px` end of a percentage is `0%`.)
+    let given = |end: &Length, other: &Length| match (end, other) {
+        (Length::Px(v), Length::Percent(_)) if *v == 0.0 => Length::Percent(0.0),
+        _ => *end,
+    };
     if t == 0.0 && len_parts(b).is_some() {
-        return Some(*a);
+        return Some(given(a, b));
     }
     if t == 1.0 && len_parts(a).is_some() {
-        return Some(*b);
+        return Some(given(b, a));
     }
     lerp_lp(a, b, t)
 }
@@ -2390,19 +2395,10 @@ fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
             let source = asrc.as_deref().and_then(|written| path_data_with_letters(written, &path)).map(Into::into);
             Path { evenodd: *ae, path, source }
         }
+        // (Commands must agree as written: `by` against `to`, or `hline`
+        // against `line`, is discrete, as in Chrome.)
         (Shape { evenodd: ae, from: af, cmds: ac }, Shape { evenodd: be, from: bf, cmds: bc }) if ae == be && ac.len() == bc.len() => {
-            let direct: Option<Vec<ShapeCommand>> = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect();
-            let cmds = match direct {
-                Some(c) => c,
-                None => {
-                    // CSS Shapes 2 §4.2.1: mismatched `by` / `to` (and
-                    // `hline` / `vline` against `line`) interpolate in
-                    // absolute form.
-                    let (x, y) = (absolute_commands(*af, ac)?, absolute_commands(*bf, bc)?);
-                    let (x, y) = unify_lines(x, *af, y, *bf)?;
-                    x.iter().zip(&y).map(|(p, q)| lerp_command(p, q, t)).collect::<Option<Vec<_>>>()?
-                }
-            };
+            let cmds = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect::<Option<Vec<_>>>()?;
             Shape { evenodd: *ae, from: lerp_pair(af, bf, t)?, cmds }
         }
         // `path()` interpolates with `shape()` as its equivalent shape.
@@ -2427,89 +2423,6 @@ fn add_lp(a: Length, b: Length) -> Option<Length> {
 
 fn add_pair(a: &(Length, Length), b: &(Length, Length)) -> Option<(Length, Length)> {
     Some((add_lp(a.0, b.0)?, add_lp(a.1, b.1)?))
-}
-
-/// `shape()` commands with every end point made absolute (`to`).
-fn absolute_commands(from: (Length, Length), cmds: &[ShapeCommand]) -> Option<Vec<ShapeCommand>> {
-    use ShapeCommand::*;
-    let (mut cx, mut cy) = from;
-    let (mut sx, mut sy) = from;
-    let mut out = Vec::with_capacity(cmds.len());
-    for c in cmds {
-        let end = |by: bool, x: Length, y: Length| -> Option<(Length, Length)> { if by { Some((add_lp(cx, x)?, add_lp(cy, y)?)) } else { Some((x, y)) } };
-        let cmd = match c {
-            Move { by, x, y } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                (sx, sy) = (cx, cy);
-                Move { by: false, x: cx, y: cy }
-            }
-            Line { by, x, y } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                Line { by: false, x: cx, y: cy }
-            }
-            HLine { by, x } => {
-                cx = if *by { add_lp(cx, *x)? } else { *x };
-                HLine { by: false, x: cx }
-            }
-            VLine { by, y } => {
-                cy = if *by { add_lp(cy, *y)? } else { *y };
-                VLine { by: false, y: cy }
-            }
-            Arc { by, x, y, rx, ry, cw, large, rotation } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                Arc { by: false, x: cx, y: cy, rx: *rx, ry: *ry, cw: *cw, large: *large, rotation: *rotation }
-            }
-            Close => {
-                (cx, cy) = (sx, sy);
-                Close
-            }
-            // Control points relative to the start of a `by` segment do
-            // not survive the conversion: keep curves as they are.
-            Curve { by: false, .. } | Smooth { by: false, .. } => c.clone(),
-            _ => return None,
-        };
-        out.push(cmd);
-    }
-    Some(out)
-}
-
-/// Make `hline` / `vline` paired with `line` (absolute commands) a `line`.
-fn unify_lines(mut a: Vec<ShapeCommand>, af: (Length, Length), mut b: Vec<ShapeCommand>, bf: (Length, Length)) -> Option<(Vec<ShapeCommand>, Vec<ShapeCommand>)> {
-    use ShapeCommand::*;
-    fn as_lines(cmds: &[ShapeCommand], from: (Length, Length)) -> Vec<Option<ShapeCommand>> {
-        // The current point before each command.
-        let mut cur: Option<(Length, Length)> = Some(from);
-        let mut start = cur;
-        let mut out = Vec::with_capacity(cmds.len());
-        for c in cmds {
-            let line = match (c, cur) {
-                (HLine { x, .. }, Some((_, y))) => Some(Line { by: false, x: *x, y }),
-                (VLine { y, .. }, Some((x, _))) => Some(Line { by: false, x, y: *y }),
-                (Line { .. }, _) => Some(c.clone()),
-                _ => None,
-            };
-            cur = match c {
-                Move { x, y, .. } => {
-                    start = Some((*x, *y));
-                    start
-                }
-                Line { x, y, .. } | Arc { x, y, .. } | Curve { x, y, .. } | Smooth { x, y, .. } => Some((*x, *y)),
-                HLine { x, .. } => cur.map(|(_, y)| (*x, y)),
-                VLine { y, .. } => cur.map(|(x, _)| (x, *y)),
-                Close => start,
-            };
-            out.push(line);
-        }
-        out
-    }
-    let (la, lb) = (as_lines(&a, af), as_lines(&b, bf));
-    for i in 0..a.len() {
-        if std::mem::discriminant(&a[i]) != std::mem::discriminant(&b[i]) {
-            a[i] = la[i].clone()?;
-            b[i] = lb[i].clone()?;
-        }
-    }
-    Some((a, b))
 }
 
 /// The `shape()` equivalent of a `path()` (absolute px commands).
