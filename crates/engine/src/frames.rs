@@ -2343,6 +2343,9 @@ impl Engine {
                     *response = match result {
                         Ok(controlled) => {
                             let rabbithole_script::ServiceWorkerNavigation { response, client } = controlled;
+                            if let Some(timing) = &loader.fetcher.timing {
+                                navigation.report_to(&response, timing);
+                            }
                             if self.frame_isolation.is_some() && !response.url.is_http() {
                                 FrameFetch::document(loaded_frame_document(Err("Unsupported frame response URL".into())))
                             } else if self.requires_remote_frame(&response.url) {

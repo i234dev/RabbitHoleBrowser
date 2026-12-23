@@ -95,16 +95,42 @@ pub struct PendingServiceWorkerNavigation {
     url: Url,
     viewport: Viewport,
     console: Vec<(String,String)>,
+    dest: rabbithole_net::Destination,
+    started: std::time::Instant,
 }
 impl PendingServiceWorkerNavigation {
     pub fn take_console(&mut self) -> Vec<(String,String)> { std::mem::take(&mut self.console) }
+
+    /// The Resource Timing record of a frame navigation a worker answered,
+    /// for the container that started it. Only the final response's headers
+    /// are known, so a redirected one fails the timing allow check.
+    pub(crate) fn report_to(&self, response: &Response, observer: &rabbithole_net::TimingObserver) {
+        let redirected = response.url != self.url;
+        let mut url_list = vec![self.url.clone()];
+        if redirected { url_list.push(response.url.clone()); }
+        let header = |name: &str| {
+            let values: Vec<&str> = response.headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect();
+            (!values.is_empty()).then(|| values.join(", "))
+        };
+        let mut hop_timing_allow = vec![None; url_list.len()];
+        hop_timing_allow[url_list.len() - 1] = header("timing-allow-origin");
+        (observer.0)(rabbithole_net::TimingEvent {
+            request_url: self.url.clone(), url: response.url.clone(), url_list, dest: self.dest,
+            beacon: false, render_blocking: false, started: self.started, response_at: std::time::Instant::now(),
+            status: response.status, response_type: "basic", redirected, content_type: response.content_type.clone(),
+            content_disposition: header("content-disposition"), content_encoding: header("content-encoding").unwrap_or_default(),
+            content_length: Some(response.body.len() as u64), hop_timing_allow,
+            cors_request: false, cors_credentials: false, cors_headers: Vec::new(),
+        });
+    }
 }
 impl Engine {
     /// Returns None for unsupported methods, inactive scopes or disabled scripting.
     pub fn begin_service_worker_navigation(&self, request: Request, viewport: Viewport) -> Result<Option<PendingServiceWorkerNavigation>, EngineError> {
         if self.frame_context.borrow().is_some() || !self.scripting { return Ok(None); }
         let url = request.url.clone();
-        self.service_workers.begin_navigation(request, self.loader.fetcher.timeout).map(|operation| operation.map(|inner| PendingServiceWorkerNavigation { inner, url, viewport, console: Vec::new() })).map_err(EngineError::Fetch)
+        let (dest, started) = (request.dest, std::time::Instant::now());
+        self.service_workers.begin_navigation(request, self.loader.fetcher.timeout).map(|operation| operation.map(|inner| PendingServiceWorkerNavigation { inner, url, viewport, console: Vec::new(), dest, started })).map_err(EngineError::Fetch)
     }
     /// Pumps existing worker realms once, without waiting for network or timers.
     pub fn poll_service_worker_navigation(&self, navigation: &mut PendingServiceWorkerNavigation) -> std::task::Poll<Result<rabbithole_script::ServiceWorkerNavigation, EngineError>> {

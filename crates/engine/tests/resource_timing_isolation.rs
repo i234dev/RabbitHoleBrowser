@@ -428,3 +428,27 @@ fn stylesheets_imports_fonts_and_preloads_have_entries() {
     assert_eq!(eval(&engine, &mut page, "performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).sort().join()"),
         "/added.css,/font.woff,/imported.css,/preloaded.png,/sheet.css");
 }
+
+#[test]
+fn a_frame_navigation_a_service_worker_answers_is_the_containers() {
+    let (a, b) = (Server::start(), Server::start());
+    for server in [&a, &b] {
+        server.route("/sw.js", reply("text/javascript", "onactivate = e => e.waitUntil(clients.claim()); \
+            onfetch = e => { if (e.request.mode === 'navigate') e.respondWith(fetch(e.request)); };"));
+        server.page("/register", "<!doctype html><script>let controlled = false; navigator.serviceWorker.register('sw.js'); \
+            navigator.serviceWorker.ready.then(r => controlled = navigator.serviceWorker.controller === r.active)</script>");
+        server.page("/framed", "<!doctype html><p>framed</p>");
+    }
+    a.page("/", &format!(r#"<!doctype html><script>{DESCRIBE} let loaded = 0;</script>
+        <iframe src="/framed" onload="loaded++"></iframe><iframe src="{}/framed" onload="loaded++"></iframe>"#, b.origin));
+    let (mut engine, mut page) = open(&format!("{}/register", b.origin));
+    run_until(&engine, &mut page, "controlled");
+    for (path, ready) in [("/register", "controlled"), ("/", "loaded === 2")] {
+        let loaded = engine.loader.load(&format!("{}{path}", a.origin), VIEWPORT).expect("page loads");
+        page = engine.build_page(loaded, VIEWPORT);
+        engine.run_page_scripts(&mut page);
+        run_until(&engine, &mut page, ready);
+    }
+    run_until(&engine, &mut page, "performance.getEntriesByType('resource').length === 2");
+    assert_eq!(eval(&engine, &mut page, "describe()"), "/framed 0  false false|/framed 200 text/html true false");
+}
