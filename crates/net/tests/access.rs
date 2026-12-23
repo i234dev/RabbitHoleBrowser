@@ -83,7 +83,7 @@ fn redirects_to_a_forbidden_address_are_refused_on_every_path() {
         let script = Request::get(public.url(&path)).with_mode(RequestMode::Cors, CredentialsMode::SameOrigin).with_referer(public.url("/page"));
         refused(fetcher.fetch_api(&script), "--allow-local");
         refused(fetcher.download(&navigation, &dir, |_, _| true), "--allow-local");
-        let events = EventSource::connect(&fetcher, &public.url(&path), false, Some(&public.url("/page")), None).unwrap();
+        let events = EventSource::connect(&fetcher, &public.url(&path), false, Some(&public.url("/page")), &rabbithole_net::Initiator::of(&public.url("/page")), None).unwrap();
         match events.next_event(WAIT) {
             Some(SseEvent::Error { .. }) => {}
             other => panic!("{other:?}"),
@@ -131,7 +131,7 @@ fn file_urls_are_for_the_operator_and_file_documents_only() {
     refused(on.request_stream(&web).map(|r| r.status), "--allow-file");
     refused(on.download(&web, &dest, |_, _| true), "--allow-file");
     let mut opaque = Request::get(file.clone());
-    opaque.opaque_client = true;
+    opaque.set_client(rabbithole_net::Initiator::default());
     refused(on.request(&opaque), "--allow-file");
     assert!(!dest.exists());
 
@@ -147,7 +147,7 @@ fn websockets_are_refused_before_connecting() {
     let forbidden = Forbidden::new();
     let fetcher = public_only(&[]);
     for target in [format!("ws://127.0.0.1:{}/", forbidden.port()), format!("wss://localhost:{}/", forbidden.port())] {
-        let socket = WebSocket::connect(&fetcher, &url(&target), &[], Some(&url("http://example.test/")), None).unwrap();
+        let socket = WebSocket::connect(&fetcher, &url(&target), &[], &rabbithole_net::Initiator::of(&url("http://example.test/")), None).unwrap();
         match socket.next_event(WAIT) {
             Some(WsEvent::Error(m)) => assert!(m.contains("--allow-local"), "{m}"),
             other => panic!("{other:?}"),
@@ -224,7 +224,7 @@ fn the_domain_allowlist_covers_redirects() {
     refused(fetcher.request(&Request::get(public.url("/302"))), "not in the domain allowlist");
     fetcher.net.access().unwrap().narrow(vec!["example.test".into()]);
     refused(fetcher.request(&Request::get(public.url("/page"))), "not in the domain allowlist");
-    let socket = WebSocket::connect(&fetcher, &url(&format!("ws://{}/", public.addr)), &[], None, None).unwrap();
+    let socket = WebSocket::connect(&fetcher, &url(&format!("ws://{}/", public.addr)), &[], &rabbithole_net::Initiator::Browser, None).unwrap();
     match socket.next_event(WAIT) {
         Some(WsEvent::Error(m)) => assert!(m.contains("not in the domain allowlist"), "{m}"),
         other => panic!("{other:?}"),

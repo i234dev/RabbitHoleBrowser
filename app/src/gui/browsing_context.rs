@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc::Sender};
-use rabbithole_engine::net::{Request, Url};
+use rabbithole_engine::net::{Initiator, Request, Url};
 use rabbithole_engine::script::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
 use super::content::{FromContent, Inbox, Sink, ToContent};
 
@@ -278,12 +278,12 @@ impl BrowsingContexts {
         let mut request=Request::get(url);
         // An inherited blank still has a real initiator even though its URL is
         // opaque. Keep that origin separate from the permitted referrer.
-        request.initiator=Url::parse_absolute(&format!("{}/",from.origin));
-        request.referer=if from.url.is_http(){Some(from.url)}else{request.initiator.clone()};
+        request.set_client(Initiator::page(&from.origin).unwrap_or_else(||Initiator::Opaque(Initiator::of(&from.url).creator().cloned())));
+        request.referer=if from.url.is_http(){Some(from.url)}else{Url::parse_absolute(&format!("{}/",from.origin))};
         if noreferrer {request.referrer_policy=rabbithole_engine::net::ReferrerPolicy::NoReferrer;}
         let bytes=Self::url_bytes(&request.url)
             .saturating_add(request.referer.as_ref().map_or(0,Self::url_bytes))
-            .saturating_add(request.initiator.as_ref().map_or(0,Self::url_bytes))
+            .saturating_add(request.client().creator().map_or(0,Self::url_bytes))
             .saturating_add(javascript_origin.as_ref().map_or(0,String::len))
             .saturating_add(blank.as_ref().map_or(0,|seed|Self::url_bytes(&seed.base_url).saturating_add(seed.origin.len()).saturating_add(seed.key.len())))
             .saturating_add(512);
@@ -419,7 +419,7 @@ mod tests {
         assert!(registry.send_handoff(id, 2, 2, command));
         let Inbox::ContextHandoff(ToContent::ContextNavigate { request, replace, .. }) = rx.try_recv().unwrap() else { panic!("replacement navigation") };
         assert_eq!(request.url, target);
-        assert_eq!(request.initiator, Some(url("https://one.example.test/")));
+        assert_eq!(*request.client(), Initiator::of(&url("https://one.example.test/")));
         assert_eq!(request.referer, Some(url("https://one.example.test/page")));
         assert!(!replace);
         assert!(!old.acknowledge(ticket));

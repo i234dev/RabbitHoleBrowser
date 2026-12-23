@@ -53,9 +53,9 @@ pub struct CookieContext {
 
 impl CookieContext {
     /// Context for a request to `url`.
-    pub fn new(initiator: Option<&Url>, url: &Url, top_level_navigation: bool, method: &str) -> CookieContext {
+    pub fn new(client: &crate::Initiator, url: &Url, top_level_navigation: bool, method: &str) -> CookieContext {
         let mut c = CookieContext {
-            initiator: initiator.filter(|i| i.is_http()).cloned(),
+            initiator: client.client_url(),
             top_level_navigation,
             safe_method: matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE"),
             same_site_chain: true,
@@ -1012,7 +1012,7 @@ mod tests {
     fn same_site_and_partitioned() {
         let site = url("https://shop.example.com/");
         let mut jar = CookieJar::new();
-        let first = CookieContext::new(None, &site, true, "GET");
+        let first = CookieContext::new(&crate::Initiator::Browser, &site, true, "GET");
         jar.store_from_response(
             &site,
             &["s=1; SameSite=Strict".into(), "l=2; SameSite=Lax".into(), "n=3; SameSite=None; Secure".into(), "d=4".into(), "bad=5; SameSite=None".into()],
@@ -1022,29 +1022,29 @@ mod tests {
         let names = |h: Option<String>| h.unwrap_or_default();
         // Same-site subresource from www.example.com: everything.
         let www = url("https://www.example.com/page");
-        let ctx = CookieContext::new(Some(&www), &site, false, "GET");
+        let ctx = CookieContext::new(&crate::Initiator::of(&www), &site, false, "GET");
         assert_eq!(names(jar.header_for_context(&site, &ctx)).matches('=').count(), 4);
         // Cross-site subresource: only SameSite=None.
         let other = url("https://news.other.org/");
-        let ctx = CookieContext::new(Some(&other), &site, false, "GET");
+        let ctx = CookieContext::new(&crate::Initiator::of(&other), &site, false, "GET");
         assert_eq!(names(jar.header_for_context(&site, &ctx)), "n=3");
         // Cross-site top-level GET navigation: Lax + unspecified + None.
-        let ctx = CookieContext::new(Some(&other), &site, true, "GET");
+        let ctx = CookieContext::new(&crate::Initiator::of(&other), &site, true, "GET");
         let h = names(jar.header_for_context(&site, &ctx));
         assert!(h.contains("l=2") && h.contains("d=4") && h.contains("n=3") && !h.contains("s=1"), "{h}");
         // Cross-site top-level POST: None + fresh unspecified (Lax+POST).
-        let ctx = CookieContext::new(Some(&other), &site, true, "POST");
+        let ctx = CookieContext::new(&crate::Initiator::of(&other), &site, true, "POST");
         let h = names(jar.header_for_context(&site, &ctx));
         assert!(h.contains("d=4") && h.contains("n=3") && !h.contains("l=2"), "{h}");
         // A cross-site subresource response cannot set Lax cookies.
-        let ctx = CookieContext::new(Some(&other), &site, false, "GET");
+        let ctx = CookieContext::new(&crate::Initiator::of(&other), &site, false, "GET");
         jar.store_from_response(&site, &["x=9".into(), "p=7; Secure; SameSite=None; Partitioned".into()], &ctx);
         assert!(!jar.cookies().iter().any(|c| c.name == "x"));
         // Partitioned cookie only under the same top-level site.
         let h = names(jar.header_for_context(&site, &ctx));
         assert!(h.contains("p=7"), "{h}");
         let third = url("https://third.net/");
-        let ctx3 = CookieContext::new(Some(&third), &site, false, "GET");
+        let ctx3 = CookieContext::new(&crate::Initiator::of(&third), &site, false, "GET");
         assert!(!names(jar.header_for_context(&site, &ctx3)).contains("p=7"));
         // Prefixes and insecure origins.
         let http = url("http://shop.example.com/");
@@ -1083,10 +1083,10 @@ mod tests {
         let mut jar = CookieJar::new();
         jar.block_third_party = true;
         let tracker = Url::parse("https://tracker.other/pixel").unwrap();
-        let sub = CookieContext::new(Some(&site), &tracker, false, "GET");
+        let sub = CookieContext::new(&crate::Initiator::of(&site), &tracker, false, "GET");
         jar.store_from_response(&tracker, &["id=1; SameSite=None; Secure".to_string()], &sub);
         assert!(jar.is_empty(), "third-party Set-Cookie ignored");
-        let top = CookieContext::new(None, &other, true, "GET");
+        let top = CookieContext::new(&crate::Initiator::Browser, &other, true, "GET");
         jar.store_from_response(&tracker, &["id=1; SameSite=None; Secure".to_string()], &top);
         assert_eq!(jar.len(), 1, "first-party visit stores it");
         assert!(jar.header_for_context(&tracker, &sub).is_none(), "not sent cross-site");
@@ -1252,7 +1252,7 @@ mod tests {
     fn persistence_keeps_same_site_partition_and_creation() {
         let u = url("https://team.example.com/");
         let mut jar = CookieJar::new();
-        let top = CookieContext::new(None, &u, true, "GET");
+        let top = CookieContext::new(&crate::Initiator::Browser, &u, true, "GET");
         jar.store_from_response(&u, &["n=1; Max-Age=999; Secure; SameSite=None; HttpOnly".into(), "s=2; Max-Age=999; SameSite=Strict".into(), "p=3; Max-Age=999; Secure; SameSite=None; Partitioned".into(), "d=4; Max-Age=999".into()], &top);
         jar.cookies[3].created -= 1000;
         let text = jar.to_netscape();
@@ -1269,7 +1269,7 @@ mod tests {
         assert_eq!(get("p").partition_key.as_deref(), Some("https://example.com"));
         // A cross-site POST still carries the SameSite=None cookie after a restart.
         let other = url("https://idp.other.org/");
-        let ctx = CookieContext::new(Some(&other), &u, true, "POST");
+        let ctx = CookieContext::new(&crate::Initiator::of(&other), &u, true, "POST");
         assert_eq!(back.header_for_context(&u, &ctx).unwrap(), "n=1; p=3");
         // Old seven-column files still load.
         let plain = CookieJar::from_netscape(".example.com\tTRUE\t/\tFALSE\t9999999999\tk\tv\twith\ttabs\n");

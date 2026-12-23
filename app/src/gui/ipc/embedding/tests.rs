@@ -266,7 +266,7 @@ fn frame_source_lists_have_independent_count_and_byte_limits() {
 fn navigation_preserves_the_form_but_replaces_renderer_authority() {
     let mut source = Request::post(Url::parse_absolute(CHILD).unwrap(), sample_post());
     source.headers = vec![("Cookie".into(), "fixture=1".into()), ("Authorization".into(), "fixture".into())];
-    source.initiator = Url::parse_absolute("https://forged.test/claim");
+    source.set_client(rabbithole_engine::net::Initiator::of(&Url::parse_absolute("https://forged.test/claim").unwrap()));
     source.referer = Url::parse_absolute("https://forged.test/private");
     source.mode = Some(RequestMode::Cors);
     source.credentials = CredentialsMode::Omit;
@@ -278,11 +278,11 @@ fn navigation_preserves_the_form_but_replaces_renderer_authority() {
     let trusted = navigation(&source, PARENT).unwrap();
     assert_eq!(trusted.url, source.url);
     assert_eq!(trusted.method, "POST");
-    let body = trusted.body.unwrap();
+    let body = trusted.body.clone().unwrap();
     assert_eq!(body.content_type, sample_post().content_type);
     assert_eq!(body.data, sample_post().data);
     assert!(trusted.headers.is_empty());
-    assert_eq!(trusted.initiator.unwrap().origin(), PARENT);
+    assert_eq!(trusted.client().creator().unwrap().origin(), PARENT);
     assert_eq!(trusted.referer.unwrap().origin(), PARENT);
     assert_eq!(trusted.dest, Destination::IFrame);
     assert_eq!(trusted.referrer_policy, ReferrerPolicy::Origin);

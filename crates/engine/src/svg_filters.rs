@@ -46,7 +46,7 @@ impl<'a> Resolver<'a> {
             .with_referer(self.page_url.clone())
             .with_referrer_policy(self.referrer_policy)
             .with_mode(RequestMode::SameOrigin, CredentialsMode::SameOrigin);
-        request.initiator = Some(Url::parse_absolute(&origin)?);
+        request.set_client(rabbithole_net::Initiator::page(&origin)?);
         let mut fetcher = self.loader.fetcher.clone();
         fetcher.max_body = 32 * 1024 * 1024;
         let response = fetcher.request(&request).ok()?;

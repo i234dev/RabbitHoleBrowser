@@ -8,7 +8,7 @@
 //! mapped buffer with the renderer. macOS sends bounded pixel chunks before
 //! the commit and keeps all image storage in the browser.
 
-use rabbithole_engine::net::{CookieContext, FetchError, Request, Response, ResponseType, Url};
+use rabbithole_engine::net::{Initiator, CookieContext, FetchError, Request, Response, ResponseType, Url};
 use rabbithole_engine::script::{
     CacheCall, CacheReply, IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest,
     IDB_SCOPE_BYTES_LIMIT, IDB_SCOPE_COUNT_LIMIT,
@@ -274,7 +274,7 @@ pub enum ToBrowser {
     NetCancel { id: u64 },
     RedirectCheckReply { id: u64, allow: bool },
     /// Open a WebSocket. The answer is `WsOpen`, then `WsData`/`WsClose` both ways.
-    WsConnect { id: u64, url: Url, protocols: Vec<String>, initiator: Option<Url> },
+    WsConnect { id: u64, url: Url, protocols: Vec<String>, initiator: Initiator },
     WsData { id: u64, bytes: Vec<u8> },
     WsClose { id: u64 },
     /// The sandbox the renderer entered, sent once before it starts any tab:
@@ -652,7 +652,7 @@ impl ToBrowser {
             6 => ToBrowser::NetAck { id: u64::decode(r)?, bytes: u32::decode(r)? },
             7 => ToBrowser::NetCancel { id: u64::decode(r)? },
             8 => ToBrowser::RedirectCheckReply { id: u64::decode(r)?, allow: bool::decode(r)? },
-            9 => ToBrowser::WsConnect { id: u64::decode(r)?, url: Url::decode(r)?, protocols: Vec::<String>::decode(r)?, initiator: Option::<Url>::decode(r)? },
+            9 => ToBrowser::WsConnect { id: u64::decode(r)?, url: Url::decode(r)?, protocols: Vec::<String>::decode(r)?, initiator: Initiator::decode(r)? },
             10 => ToBrowser::WsData { id: u64::decode(r)?, bytes: r.byte_vec()? },
             11 => ToBrowser::WsClose { id: u64::decode(r)? },
             12 => ToBrowser::Sandbox { layers: Vec::<String>::decode(r)? },
@@ -1073,7 +1073,7 @@ mod tests {
             RpcCall::WindowPostMessage { source: 1, target: 2, data: "{}".into(), target_origin_key: Some("k".into()) },
             RpcCall::WindowDocumentChanged { id: 1, url: url("about:blank"), origin: "null".into() },
             RpcCall::PrepareBlank { id: 1, seed: BlankOrigin { origin: "o".into(), key: "k".into(), base_url: url("https://a.example.test/") } },
-            RpcCall::CookieRequestHeader { url: url("https://a.example.test/"), ctx: CookieContext::new(None, &url("https://a.example.test/"), true, "GET") },
+            RpcCall::CookieRequestHeader { url: url("https://a.example.test/"), ctx: CookieContext::new(&Initiator::Browser, &url("https://a.example.test/"), true, "GET") },
             RpcCall::CookieStoreResponse { url: url("https://a.example.test/"), ctx: CookieContext::default(), values: vec!["a=b".into(), "c=d; Secure".into()] },
             RpcCall::CookieStoreScript { url: url("https://a.example.test/"), value: "x=y".into() },
         ];
@@ -1407,7 +1407,7 @@ mod tests {
             ToBrowser::NetAck { id: 1, bytes: 65536 },
             ToBrowser::NetCancel { id: 1 },
             ToBrowser::RedirectCheckReply { id: 1, allow: false },
-            ToBrowser::WsConnect { id: 2, url: url("wss://a.example.test/s"), protocols: vec!["a".into(), "b".into()], initiator: Some(url("https://a.example.test/")) },
+            ToBrowser::WsConnect { id: 2, url: url("wss://a.example.test/s"), protocols: vec!["a".into(), "b".into()], initiator: Initiator::of(&url("https://a.example.test/")) },
             ToBrowser::WsData { id: 2, bytes: vec![9; 10] },
             ToBrowser::WsClose { id: 2 },
             ToBrowser::Sandbox { layers: vec!["seccomp".into(), "landlock".into()] },

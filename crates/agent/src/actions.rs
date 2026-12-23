@@ -405,7 +405,7 @@ pub fn click_request(engine: &Engine, page: &mut Page, action: ClickAction, out:
                 out.new_windows.push(url);
                 None
             } else {
-                Some(Request::get(url).with_referer(page.url.clone()))
+                Some(Request::get(url).with_referer(page.url.clone()).from_client(page.client()))
             }
         }
         ClickAction::Submit { form, submitter } => submit_request(engine, page, form, submitter, out),

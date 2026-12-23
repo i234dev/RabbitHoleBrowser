@@ -2,6 +2,7 @@
 //! meaningful only together with the sending tab, epoch and navigation.
 //! Nothing in a renderer snapshot names a process, tab or storage partition.
 
+use rabbithole_engine::net::Initiator;
 use super::{policy, sites, wire::{Decode, Encode, Reader, WireError, Writer}};
 use rabbithole_engine::{RemoteAnchor, RemoteFrame, RemoteMessage, RemoteSibling, gfx::Rect, layout::display_list::StickyAnchor};
 use rabbithole_engine::net::{Body, Destination, ReferrerPolicy, Request, Url};
@@ -200,7 +201,7 @@ pub(crate) fn navigation(source: &Request, initiator: &str) -> Option<Request> {
     request.body = source.body.clone();
     request.dest = Destination::IFrame;
     request.referrer_policy = source.referrer_policy;
-    request.initiator = Some(origin.clone());
+    request.set_client(Initiator::of(&origin));
     if source.referer.is_some() {
         request.referer = Some(origin);
     }
@@ -369,7 +370,7 @@ impl Decode for Snapshot {
             };
             let ancestors = read_ancestors(r)?;
             let name = read_text(r, MAX_NAME)?;
-            if referrer { request.referer = origin_url(&ancestors[0]); }
+            if referrer { if let Some(origin) = origin_url(&ancestors[0]) { request = request.with_referer(origin); } }
             let scripts_disabled = bool::decode(r)?;
             let forms_disabled = bool::decode(r)?;
             let origin_sandboxed = bool::decode(r)?;

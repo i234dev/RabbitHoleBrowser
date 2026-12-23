@@ -42,7 +42,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySe
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use rabbithole_engine::net::{AbortHandle, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
+use rabbithole_engine::net::{AbortHandle, Initiator, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
 use rabbithole_engine::script::WindowHost;
 use rabbithole_engine::{FileStorageBroker, IdbChange, Loader, LocalStorage, StorageBroker};
 
@@ -2087,12 +2087,11 @@ fn orb_gate(
         Some((status, headers)) => (*status, headers.as_slice()),
         None => (response.status, response.headers.as_slice()),
     };
-    let initiator = req.initiator.as_ref().or(req.referer.as_ref());
     // A chain that is somehow empty must not switch the check off.
     let url_list = if response.url_list.is_empty() { std::slice::from_ref(&response.url) } else { response.url_list.as_slice() };
     // An untyped subresource is still subject to the opaque response check.
     let mode = req.mode.or(Some(rabbithole_engine::net::RequestMode::NoCors));
-    let meta = Meta { mode, dest: req.dest, initiator, url_list, status, headers };
+    let meta = Meta { mode, dest: req.dest, client: req.client(), url_list, status, headers };
     if !orb::applies(&meta) {
         return Ok(());
     }
@@ -2324,7 +2323,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
 }
 
 /// `WsConnect`: the handshake and the socket pump on threads of their own.
-fn start_websocket(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Option<Url>) {
+fn start_websocket(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Initiator) {
     let Some(stream) = process.open_stream(id) else {
         process.refuse("websocket", "too many streams in flight or a reused id");
         process.send(&ToRenderer::WsOpen { id, result: Err("too many connections in flight".into()) });
@@ -2351,22 +2350,22 @@ fn start_websocket(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<Str
     }
 }
 
-fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Option<Url>, stream: &Arc<NetStream>, opened: &std::cell::Cell<bool>) {
+fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Initiator, stream: &Arc<NetStream>, opened: &std::cell::Cell<bool>) {
     let fail = |why: String| process.send(&ToRenderer::WsOpen { id, result: Err(why) });
-    let (initiator, credentials) = match policy::plan_websocket(&url, &protocols, initiator.as_ref(), &process.scope()) {
+    let (initiator, credentials) = match policy::plan_websocket(&url, &protocols, &initiator, &process.scope()) {
         Ok(plan) => plan,
         Err(policy::Refusal(why)) => {
             process.refuse("websocket", why);
             return fail(format!("refused by the browser: {why}"));
         }
     };
-    if process.restrict && !frame_gate::socket_allowed(&process.scope(), &url, &protocols, initiator.as_ref()) {
+    if process.restrict && !frame_gate::socket_allowed(&process.scope(), &url, &protocols, &initiator) {
         process.refuse("websocket", "invalid handshake or origin");
         return fail("handshake refused by the browser".into());
     }
     let tab = lock(&stream.tab).clone();
     let fetcher = process.fetcher_for(tab.as_deref(), credentials);
-    let socket = match (LocalNetworkBroker { fetcher }).websocket_connect(&url, &protocols, initiator.as_ref()) {
+    let socket = match (LocalNetworkBroker { fetcher }).websocket_connect(&url, &protocols, &initiator) {
         Ok(socket) => socket,
         Err(e) => {
             if let Some(t) = &tab {
@@ -3613,7 +3612,7 @@ pub(crate) mod tests {
 
     fn image_request(url: &str, initiator: Option<&str>) -> Request {
         let mut r = Request::get(u(url)).with_dest(Destination::Image);
-        r.initiator = initiator.map(u);
+        r.set_client(initiator.map_or_else(Initiator::default, |i| Initiator::of(&u(i))));
         r
     }
 
@@ -3649,7 +3648,8 @@ pub(crate) mod tests {
         raw.fetch(1, image_request(&format!("{own}own"), Some(&own))).unwrap();
         assert_eq!(cookie_of("/own"), "sid=secret", "an own initiator gets the cookie");
         raw.fetch(2, image_request(&format!("{own}none"), None)).unwrap();
-        assert_eq!(cookie_of("/none"), "sid=secret", "no initiator counts as the process's own site");
+        // Cross-site, so no Lax cookie; `plan_net`'s tests cover that credentials stay allowed.
+        assert_eq!(cookie_of("/none"), "", "no initiator is cross-site");
         raw.fetch(3, image_request(&format!("{own}foreign"), Some(foreign))).unwrap();
         assert_eq!(cookie_of("/foreign"), "", "a spoofed foreign initiator sends no cookie");
         raw.fetch(4, image_request(&format!("{own}set-foreign"), Some(foreign))).unwrap();
@@ -3658,12 +3658,12 @@ pub(crate) mod tests {
         assert!(jar.lock().unwrap().script_cookies(&u(&own)).contains("planted=1"), "an own request stores the response's cookie");
         // A navigation to an own site keeps its cookies whatever linked to it.
         let mut nav = Request::get(u(&format!("{own}nav"))).with_dest(Destination::Document);
-        nav.initiator = Some(u(foreign));
+        nav.set_client(Initiator::of(&u(foreign)));
         raw.fetch(6, nav).unwrap();
         assert!(cookie_of("/nav").contains("sid=secret"));
         // A script request from a foreign initiator is evaluated without credentials.
         let mut script = Request::get(u(&format!("{own}script"))).with_dest(Destination::Empty).with_mode(RequestMode::Cors, CredentialsMode::Include);
-        script.initiator = Some(u(foreign));
+        script.set_client(Initiator::of(&u(foreign)));
         let _ = raw.fetch(7, script);
         assert_eq!(cookie_of("/script"), "");
     }
@@ -3683,7 +3683,7 @@ pub(crate) mod tests {
             assert!(matches!(&result, Err(FetchError::Other(m)) if m.contains("refused")), "{url}: {result:?}");
         }
         let mut huge = Request::post(u("http://127.0.0.1:9/"), rabbithole_engine::net::Body { content_type: "x".into(), data: vec![0; policy::MAX_BODY + 1] });
-        huge.initiator = Some(u("http://127.0.0.1/"));
+        huge.set_client(Initiator::of(&u("http://127.0.0.1/")));
         let big = raw.fetch(20, huge);
         assert!(big.is_err(), "{big:?}");
         // The refusals were logged once per kind and the process lives on.
@@ -3712,7 +3712,7 @@ pub(crate) mod tests {
         assert!(text(raw.call(3, RpcCall::CookieScript { url: own.clone() })).unwrap().contains("mine=1"));
         assert!(!jar.lock().unwrap().script_cookies(&u("http://localhost/")).contains("evil"));
         // The request-cookie calls are not served at all (they would hand out HttpOnly cookies).
-        let ctx = rabbithole_engine::net::CookieContext::new(None, &own, true, "GET");
+        let ctx = rabbithole_engine::net::CookieContext::new(&Initiator::Browser, &own, true, "GET");
         assert_eq!(text(raw.call(4, RpcCall::CookieRequestHeader { url: own.clone(), ctx: ctx.clone() })), None);
         raw.notify(RpcCall::CookieStoreResponse { url: own.clone(), ctx, values: vec!["sneaky=1".into()] });
         assert!(!text(raw.call(5, RpcCall::CookieScript { url: own })).unwrap().contains("sneaky"));
@@ -4104,7 +4104,7 @@ pub(crate) mod tests {
         let (renderer_fetcher, process) = bridge(&["http://127.0.0.1"], &cfg);
         let url = u(&format!("ws://127.0.0.1:{port}/chat"));
         let t = Duration::from_secs(10);
-        let ws = WebSocket::connect(&renderer_fetcher, &url, &[], Some(&page), None).unwrap();
+        let ws = WebSocket::connect(&renderer_fetcher, &url, &[], &Initiator::of(&page), None).unwrap();
         assert!(matches!(ws.next_event(t), Some(WsEvent::Open { .. })));
         let origin = format!("http://127.0.0.1:{port}");
         assert_eq!(ws.next_event(t), Some(WsEvent::Message(WsMessage::Text(format!("cookie:ws=1;origin:{origin}")))));
@@ -4120,7 +4120,7 @@ pub(crate) mod tests {
         // handshake. The valid connection above also checked the actual
         // Origin, cookie and bidirectional streaming on this same bridge.
         let foreign = u("http://localhost:1/");
-        let ws = WebSocket::connect(&renderer_fetcher, &url, &[], Some(&foreign), None).unwrap();
+        let ws = WebSocket::connect(&renderer_fetcher, &url, &[], &Initiator::of(&foreign), None).unwrap();
         assert!(matches!(ws.next_event(t), Some(WsEvent::Error(message)) if message.contains("refused")));
         assert!(matches!(ws.next_event(t), Some(WsEvent::Close { code: 1006, was_clean: false, .. })));
         drop(ws);
@@ -5661,7 +5661,7 @@ pub(crate) mod tests {
 
     fn element_request(url: &str, dest: Destination, initiator: &str, mode: Option<RequestMode>) -> Request {
         let mut r = Request::get(u(url)).with_dest(dest);
-        r.initiator = Some(u(initiator));
+        r.set_client(Initiator::of(&u(initiator)));
         r.mode = mode;
         if mode == Some(RequestMode::Cors) {
             // A wildcard `Access-Control-Allow-Origin` needs a request without credentials.
