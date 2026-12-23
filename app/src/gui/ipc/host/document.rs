@@ -66,9 +66,16 @@ impl DocumentState {
     /// May the renderer speak for `url`: the committed origin, or a site its
     /// process is for.
     fn believes(&self, url: &Url, scope: &Scope) -> bool {
-        let origin = url.origin();
-        self.committed.as_ref().is_some_and(|c| origin != "null" && c.origin() == origin)
-            || (scope.restrict && scope.hosts(url))
+        self.may_use_origin(&url.origin(), scope) || (scope.restrict && scope.hosts(url))
+    }
+
+    /// May the renderer act for `origin`: the committed document's, or one of
+    /// a site its process is for.
+    // The storage code to come calls it too.
+    pub(super) fn may_use_origin(&self, origin: &str, scope: &Scope) -> bool {
+        origin != "null"
+            && (self.committed.as_ref().is_some_and(|c| c.origin() == origin)
+                || scope.restrict && Url::parse_absolute(origin).is_some_and(|url| url.origin() == origin && scope.hosts(&url)))
     }
 
     /// The request the browser makes for what the renderer's `source` asks of
@@ -226,5 +233,28 @@ mod tests {
         state.sent(&ToContent::Navigate { request: Request::get(url("https://a.test/typed")).from_client(Initiator::Browser), push_history: true });
         state.commit(&url("https://a.test/other"), &scope).expect("own site");
         assert_eq!(state.commit(&url("https://a.test/typed"), &scope).expect("issued").client, Initiator::Browser);
+    }
+
+    #[test]
+    fn an_origin_is_the_documents_or_one_of_a_site_of_the_process() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let web = Scope::new(vec!["https://a.test".into()], true);
+        let none = Scope::new(vec!["internal:".into()], true);
+        let mut state = DocumentState::default();
+        assert!(!state.may_use_origin("https://b.test", &web), "nothing committed, foreign");
+        assert!(state.may_use_origin("https://a.test", &web), "nothing committed, own site");
+        assert!(!state.may_use_origin("https://a.test", &none));
+        state.committed_embedded(&url("https://doc.test/page"));
+        for (origin, scope, may) in [
+            ("https://doc.test", &web, true),
+            ("https://doc.test", &none, true),
+            ("null", &web, false),
+            ("https://www.a.test", &web, true),
+            ("https://a.test/path", &web, false),
+            ("https://b.test", &web, false),
+            ("https://a.test", &none, false),
+        ] {
+            assert_eq!(state.may_use_origin(origin, scope), may, "{origin}");
+        }
     }
 }
