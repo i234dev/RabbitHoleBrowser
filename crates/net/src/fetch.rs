@@ -548,6 +548,20 @@ impl Request {
         self.headers.push((name.into(), RequestHeaderValue::from_bytes(value)));
         self
     }
+
+    /// Make this element's request (an image, a video) a CORS request of its
+    /// client (see [`Request::set_client`]): every response, redirects
+    /// included, has to allow that client's origin. `credentials`: the
+    /// element's `crossorigin` is `use-credentials`. No effect on a non-HTTP
+    /// URL.
+    pub fn cors_from(&mut self, credentials: bool) {
+        if !self.url.is_http() {
+            return;
+        }
+        self.mode = Some(RequestMode::Cors);
+        self.credentials = if credentials { CredentialsMode::Include } else { CredentialsMode::SameOrigin };
+    }
+
     /// Script (Fetch API) semantics with this mode and credentials.
     pub fn with_mode(mut self, mode: RequestMode, credentials: CredentialsMode) -> Request {
         self.mode = Some(mode);
@@ -1530,6 +1544,12 @@ fn worse_site(a: &'static str, b: &'static str) -> &'static str {
     } else {
         a
     }
+}
+
+/// Whether CORS requests are checked at all: not under `RH_NO_CORS`, and then
+/// an answer grants nothing to what reads pixels.
+pub fn cors_enforced() -> bool {
+    !cors_disabled()
 }
 
 fn cors_disabled() -> bool {

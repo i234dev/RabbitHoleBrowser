@@ -300,7 +300,6 @@ pub struct HostState {
     pub script_referrer_policies: HashMap<String, rabbithole_net::ReferrerPolicy>,
     pub service_worker: crate::service_worker::Context,
     /// Canvas 2D surfaces.
-    pub canvases: crate::canvas2d::CanvasStore,
     /// Live range / iterator slots of collected handles (see `live.rs`).
     pub live_freed: crate::live::FreedSlots,
     /// Script-created parsers (`document.open()`) of this realm's

@@ -8,6 +8,7 @@ mod agent;
 pub use node::{is_js_mime, script_block_type, script_reference, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
+pub use canvas2d::{fail_canvas_allocation, canvas_pixel_bytes, override_canvas_budget, take_canvas_peak, take_canvas_growth_requests, canvas_hard_mark};
 mod aria;
 mod compression;
 mod cssom;
@@ -47,6 +48,9 @@ pub use host::{AuxiliaryDocument, FrameDocument};
 pub use frames::FrameProxyDocument;
 mod media;
 pub use media::{set_autoplay_allowed, set_page_hidden};
+/// Test hook: a slow video decoder.
+#[doc(hidden)]
+pub use rabbithole_media::player::delay_pictures as delay_video_pictures;
 #[cfg(target_os = "android")]
 pub use rabbithole_media::disable_avc_in_isolated_renderer;
 /// H.264 decoded by the browser for the isolated Android renderer.
@@ -108,6 +112,8 @@ mod tests_worker_nested_ports;
 mod tests_workers_loading;
 #[cfg(test)]
 mod tests_url_lifetime;
+#[cfg(test)]
+mod tests_canvas_lifetime;
 #[cfg(test)]
 mod tests_canvas_fonts;
 #[cfg(test)]
@@ -744,7 +750,6 @@ impl ScriptHost {
             blob_urls: HashMap::default(),
             sockets: Default::default(),
             media: Default::default(),
-            canvases: Default::default(),
             workers: Default::default(),
             worker_info: worker.clone(),
             worker_csp: None,
@@ -1964,12 +1969,14 @@ impl ScriptHost {
     /// Force a garbage collection.
     pub fn gc(&mut self) {
         self.agent.realm_mut().gc();
+        canvas2d::reap();
     }
 
     /// Garbage collector work in idle time (no script running) until
     /// `deadline`; returns whether collector work remains (see
     /// `Realm::gc_idle`).
     pub fn gc_idle(&mut self, deadline: std::time::Instant) -> bool {
+        canvas2d::reap();
         self.agent.realm_mut().gc_idle(deadline)
     }
 
@@ -2030,7 +2037,10 @@ impl Drop for ScriptHost {
         if let Some(e) = agent::table_mut(self.agent.realm_mut()).and_then(|t| t.entries.get_mut(self.index as usize)).and_then(Option::as_mut) {
             e.attached = false;
         }
-        if self.shares_agent() {
+        let alone = !self.shares_agent();
+        let nodes: Vec<_> = self.state.borrow().wrappers.values().copied().collect();
+        canvas2d::document_gone(self.agent.realm_mut(), self.serial, &nodes, alone);
+        if !alone {
             agent::release_document(&self.state);
             agent::make_weak(self.agent.realm_mut(), self.index, &self.state);
         }

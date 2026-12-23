@@ -1400,13 +1400,17 @@ impl HostEnv for EngineEnv<'_> {
         }
         Some(img)
     }
-    fn image_readable(&mut self, node: NodeId, credentials: Option<bool>) -> bool {
+    fn image_readable(&mut self, node: NodeId, credentials: Option<bool>, video: Option<bool>) -> bool {
         let origin = self.security_origin();
-        // (A dropped decode comes back first.) A video's frames answer for
-        // their player (`media::video_readable`); any other picture for the
-        // response it was decoded from, and unknown is not readable.
+        // (A dropped decode comes back first.) A video's frame answers for
+        // its player (`video`), and without that answer is not readable; any
+        // other picture answers for the response it was decoded from, and
+        // unknown is not readable either.
         let Some(image) = self.engine.full_image_for_script(self.page, node) else { return false };
-        image.video_frame || image.access.as_ref().is_some_and(|a| a.readable_by(&origin, credentials))
+        if image.video_frame {
+            return video == Some(true);
+        }
+        video != Some(false) && image.access.as_ref().is_some_and(|a| a.readable_by(&origin, credentials))
     }
     fn set_canvas_surface(&mut self, node: NodeId, surface: u32, width: u32, height: u32) -> bool {
         crate::present::canvas_surface_shown(self.page, node, surface, width, height);
@@ -1421,6 +1425,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn video_layered(&mut self, node: NodeId, width: u32, height: u32, reader: &rabbithole_script::VideoReader) -> bool {
         self.page.video_layered(node, (width, height), reader)
+    }
+    fn reset_video_picture(&mut self, node: NodeId) {
+        self.page.reset_video_picture(node);
     }
     fn video_near_viewport(&mut self, node: NodeId) -> bool {
         self.page.video_near_viewport(node)
@@ -2335,8 +2342,9 @@ impl Engine {
         page.script.scripts_ran = true;
         page.script.load_complete = false;
         let scripts = std::mem::take(&mut page.scripts);
-        let prepared = if page.script.service_worker_client.is_some() { page.script.host.take() } else { None };
-        let host = prepared.unwrap_or_else(|| self.new_script_host(page));
+        // A same-origin frame, a message or a service worker client may have
+        // asked for the realm before the scripts arrived.
+        let host = page.script.host.take().unwrap_or_else(|| self.new_script_host(page));
         page.script.host = Some(host);
         // Parser resources can finish before the realm exists. Publish
         // their timings before scripts can clear the buffer or observe it.
@@ -2373,8 +2381,11 @@ impl Engine {
         if page.script.host.is_some() || page.script.realm_serial.is_some() || page.script.scripts_ran || page.script.pending_scripts.is_some() {
             return;
         }
-        page.script.scripts_ran = true;
-        page.script.load_complete = !page.script.waiting_for_load;
+        // The scripts of a page built before they arrived are still to run.
+        if page.scripts.is_empty() {
+            page.script.scripts_ran = true;
+            page.script.load_complete = !page.script.waiting_for_load;
+        }
         page.script.resize_seen = Some((page.viewport.width, page.viewport.height));
         let host = self.new_script_host(page);
         page.script.host = Some(host);

@@ -337,7 +337,7 @@ pub trait HostEnv {
     /// HTML "origin-clean": whether the pixels [`HostEnv::image_pixels`]
     /// gives for `node` may be read back by the document. `credentials` is
     /// the element's CORS setting (`None` without `crossorigin`).
-    fn image_readable(&mut self, _node: NodeId, _credentials: Option<bool>) -> bool {
+    fn image_readable(&mut self, _node: NodeId, _credentials: Option<bool>, _video: Option<bool>) -> bool {
         false
     }
     /// The decoded source together with its intrinsic dimensions. A host
@@ -364,6 +364,9 @@ pub trait HostEnv {
         self.set_video_image(node, width, height, rgba, reader);
     }
     fn trace_video_frame(&mut self, _node: NodeId, _timing: crate::FrameTiming) {}
+    /// Drop the video frame `node` shows, if it shows one (its poster, if it
+    /// has one, shows again).
+    fn reset_video_picture(&mut self, _node: NodeId) {}
     /// The embedder composites pictures of this size for the video `node`
     /// itself: the page needs no copy of them.
     /// `reader` is the player the picture comes from: a layer built for

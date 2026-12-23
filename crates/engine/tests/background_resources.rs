@@ -409,6 +409,12 @@ fn forgetting_the_canvas_releases_the_old_display_list_and_repaints_every_pixel(
     assert!(engine.render_damage(&mut page, &mut canvas).is_empty());
 }
 
+/// The name a mask image is kept under: it is not the request a background of
+/// the same URL makes.
+fn mask_key(origin: &str, name: &str) -> String {
+    format!("{}{origin}/{name}.png", rabbithole_layout::MASK_IMAGE_KEY_PREFIX)
+}
+
 #[test]
 fn restyles_preserve_other_css_image_users_and_hover_can_reuse_the_cache() {
     let mut routes = Routes::new();
@@ -440,9 +446,10 @@ fn restyles_preserve_other_css_image_users_and_hover_can_reuse_the_cache() {
     engine.set_hover(&mut page, Some(target));
     run_until(&engine, &mut page, |p| p.images_in_flight() == 0);
     assert_eq!(pixel(&page), 0x0000ff);
-    for name in ["shared", "before", "after", "marker", "border", "mask", "far"] {
+    for name in ["shared", "before", "after", "marker", "border", "far"] {
         assert!(page.background_images.contains_key(&format!("{origin}/{name}.png")), "{name}");
     }
+    assert!(page.background_images.contains_key(&mask_key(&origin, "mask")));
     assert!(page.background_images.contains_key(&format!("{origin}/shape.svg")));
     let key = format!("{origin}/hover.png");
     let old = Arc::downgrade(&page.background_images[&key]);
@@ -468,13 +475,15 @@ fn inactive_mask_keyframes_survive_a_background_change() {
     let (origin, _) = serve(routes);
     let (engine, mut page) = css_image_page(&origin, r#"<!doctype html>
         <div style="width:40px;height:20px;mask-image:url(first.png);background-image:url(last.png)"></div>"#);
-    let last = format!("{origin}/last.png");
-    let loaded = Arc::downgrade(&page.background_images[&last]);
+    let last = mask_key(&origin, "last");
     eval(&engine, &mut page, r#"
         const t = document.querySelector('div');
         const a = t.animate([{maskImage:'url(first.png)'}, {maskImage:'url(last.png)'}], {duration:1000,fill:'both'});
-        a.pause(); a.currentTime = 0;
+        a.pause(); a.currentTime = 1000; getComputedStyle(t).maskImage;
     "#);
+    run_until(&engine, &mut page, |p| p.background_images.contains_key(&last) && p.images_in_flight() == 0);
+    let loaded = Arc::downgrade(&page.background_images[&last]);
+    eval(&engine, &mut page, "a.currentTime = 0");
     engine.tick(&mut page);
     assert!(eval(&engine, &mut page, "getComputedStyle(t).maskImage").contains("first.png"));
     eval(&engine, &mut page, "t.style.backgroundImage = 'none'");
