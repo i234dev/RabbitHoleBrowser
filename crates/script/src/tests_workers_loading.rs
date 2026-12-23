@@ -280,11 +280,14 @@ fn values_without_serialization_steps_throw_data_clone_error() {
       ];
       console.log('values', values.map((v) => kind(() => structuredClone({{ v }}))).join(','));
       // StructuredSerializeForStorage refuses what postMessage accepts.
+      // No realm is cross-origin isolated, so none may send shared memory.
+      console.log('isolated', self.crossOriginIsolated, kind(() => postMessage(new SharedArrayBuffer(1), '*')));
       console.log('storage', kind(() => history.pushState(m, '')), kind(() => history.replaceState({{ m }}, '')), kind(() => structuredClone(m)));
     "#));
     let observed = until_log(&mut env, &mut host, "storage ");
     let values = format!("values {}", ["DataCloneError"; 9].join(","));
     assert!(observed.iter().any(|l| *l == values), "{observed:?}");
+    assert!(observed.iter().any(|l| l == "isolated false DataCloneError"), "{observed:?}");
     assert!(observed.iter().any(|l| l == "storage DataCloneError DataCloneError ok"), "{observed:?}");
 }
 
@@ -438,11 +441,12 @@ fn a_module_reaches_data_url_blob_url_and_module_workers() {
 
 #[test]
 fn many_modules_posted_to_a_worker_are_counted_once_each() {
-    // A site of its own: other tests' modules are not in this table.
+    // A registrable domain of its own (a cluster is per site): no other test's
+    // modules are in this table.
     let mut env = MockEnv::new("");
-    env.url = rabbithole_net::Url::parse_absolute("https://count.modules.test/dir/page.html").unwrap();
+    env.url = rabbithole_net::Url::parse_absolute("https://count-modules.test/dir/page.html").unwrap();
     let mut host = ScriptHost::new(&mut env);
-    env.fetches.insert("https://count.modules.test/dir/count.js".into(), (200, "text/javascript".into(), r#"
+    env.fetches.insert("https://count-modules.test/dir/count.js".into(), (200, "text/javascript".into(), r#"
       let n = 0, sum = 0;
       onmessage = e => { sum += new WebAssembly.Instance(e.data).exports.f(); if (++n === 1000) postMessage(sum); };
     "#.into()));
@@ -465,11 +469,12 @@ fn many_modules_posted_to_a_worker_are_counted_once_each() {
 
 #[test]
 fn a_terminated_worker_lets_go_of_its_agent_cluster() {
+    // Also a registrable domain of its own: its holders are counted.
     let mut env = MockEnv::new("");
-    env.url = rabbithole_net::Url::parse_absolute("https://release.modules.test/dir/page.html").unwrap();
+    env.url = rabbithole_net::Url::parse_absolute("https://release-modules.test/dir/page.html").unwrap();
     let mut host = ScriptHost::new(&mut env);
     for (name, body) in [("d.js", "postMessage('up');"), ("s.js", "onconnect = c => c.ports[0].postMessage('up');")] {
-        env.fetches.insert(format!("https://release.modules.test/dir/{name}"), (200, "text/javascript".into(), body.into()));
+        env.fetches.insert(format!("https://release-modules.test/dir/{name}"), (200, "text/javascript".into(), body.into()));
     }
     let own = host.state.borrow().agent_cluster.clone();
     let before = std::sync::Arc::strong_count(&own);
