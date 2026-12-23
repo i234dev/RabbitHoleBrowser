@@ -3,7 +3,7 @@
 //! A renderer's word on who it is or where it is gets held against this.
 
 use super::*;
-use crate::gui::content::{KeyInput, TouchPhase};
+use crate::gui::content::KeyInput;
 use crate::profile::EntrySource;
 use rabbithole_engine::net::{CacheMode, Destination, Initiator};
 
@@ -51,12 +51,19 @@ impl DocumentState {
                 Some(url) => Request::get(url).from_client(client.clone()),
                 None => return,
             },
-            ToContent::PointerDown { .. } | ToContent::Touch { phase: TouchPhase::Start, .. } | ToContent::Key(KeyInput { pressed: true, .. }) => {
+            // A new tab takes a press: a finger may be scrolling (a tap sends
+            // PointerDown too), and a long press sends the right button.
+            ToContent::PointerDown { button: 0 | 1, .. } => {
                 self.input = Some(Instant::now());
                 self.tab_input = self.input;
                 return;
             }
-            ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } => {
+            ToContent::Key(KeyInput { pressed: true, key, .. }) if key != "Escape" => {
+                self.input = Some(Instant::now());
+                self.tab_input = self.input;
+                return;
+            }
+            ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } => {
                 self.input = Some(Instant::now());
                 return;
             }

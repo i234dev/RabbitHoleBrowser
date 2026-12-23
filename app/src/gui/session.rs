@@ -1447,7 +1447,7 @@ mod initiator_tests {
 #[cfg(test)]
 mod frame_link_tests {
     use super::*;
-    use crate::gui::content::KeyInput;
+    use crate::gui::content::{KeyInput, TouchPhase};
     use crate::gui::ipc::host::tests::TestHost;
     use crate::gui::ipc::host::ProcessModel;
     use std::io::{Read, Write};
@@ -1484,6 +1484,10 @@ mod frame_link_tests {
                         "/nested" => (frame("sandbox='allow-scripts allow-same-origin allow-popups'", &format!("http://localhost:{port}/mid")), ""),
                         "/nested-escape" => (frame("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", &format!("http://localhost:{port}/mid")), ""),
                         "/mid" => (frame("", &format!("http://127.0.0.1:{port}/child")), ""),
+                        "/listens" => (frame("", &format!("http://localhost:{port}/listener")), ""),
+                        "/listener" => (listener(port), ""),
+                        "/twice" => (frame("", &format!("http://localhost:{port}/two")), ""),
+                        "/two" => (two(port), ""),
                         "/child" => (child(port), ""),
                         "/onload" => (frame("", &format!("http://localhost:{port}/opens")), ""),
                         "/opens" => (format!("<script>setTimeout(function(){{window.open('http://127.0.0.1:{port}/timer','_blank')}},100)</script>"), ""),
@@ -1498,6 +1502,16 @@ mod frame_link_tests {
             }
         });
         (port, seen)
+    }
+
+    /// Asks for a window from every touch event, and has a link below.
+    fn listener(port: u16) -> String {
+        format!("<body style='margin:0'><a target=_blank href='http://127.0.0.1:{port}/tapped' style='display:block;height:30px'>x</a><script>for (const type of ['touchstart','touchmove','touchend']) addEventListener(type, () => {{ fetch('/saw-' + type); window.open('http://127.0.0.1:{port}/from-' + type, '_blank'); }});</script>")
+    }
+
+    /// One click, two windows.
+    fn two(port: u16) -> String {
+        format!("<body style='margin:0'><button style='display:block;height:30px' onclick=\"const a = window.open('http://127.0.0.1:{port}/one'), b = window.open('http://127.0.0.1:{port}/other'); fetch('/went-on?' + (a === null) + '&' + (b === null))\">open</button>")
     }
 
     fn frame(attrs: &str, src: &str) -> String {
@@ -1640,6 +1654,48 @@ mod frame_link_tests {
                 assert!(got.contains(&format!("tabs={tabs}")), "{page} {got}");
             }
         }
+        s.finish();
+    }
+
+    #[test]
+    fn a_scroll_over_a_frame_in_another_process_opens_no_tab() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/listens\nwait-load 20\nwait 2")), 0);
+        let mods = Modifiers::default();
+        let touch = |s: &mut Session, seq, phase, y| s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y, mods, cancelable: true });
+        touch(&mut s, 1, TouchPhase::Start, 200.0);
+        for (seq, y) in [(2, 160.0), (3, 120.0), (4, 80.0)] {
+            touch(&mut s, seq, TouchPhase::Move, y);
+        }
+        touch(&mut s, 5, TouchPhase::End, 80.0);
+        s.run_script("wait 2");
+        let got = seen.lock().unwrap().join("\n");
+        for type_ in ["touchstart", "touchmove", "touchend"] {
+            assert!(got.contains(&format!("/saw-{type_}")), "the frame did not hear {type_}: {got}");
+        }
+        assert_eq!(s.app.tabs.len(), 1, "a scroll: {got}");
+        // A tap as Android sends it.
+        touch(&mut s, 6, TouchPhase::Start, 12.0);
+        touch(&mut s, 7, TouchPhase::End, 12.0);
+        click(&mut s, 0, 0, mods);
+        s.run_script("wait 2");
+        assert_eq!(s.app.tabs.len(), 2, "a tap: {:?}", seen.lock().unwrap());
+        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/tapped ")));
+        s.finish();
+    }
+
+    #[test]
+    fn one_click_in_a_frame_in_another_process_opens_one_tab() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/twice\nwait-load 20\nwait 2")), 0);
+        click(&mut s, 0, 0, Modifiers::default());
+        s.run_script("wait 2");
+        assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
+        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/went-on?true&true ")), "{:?}", seen.lock().unwrap());
         s.finish();
     }
 

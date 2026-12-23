@@ -6076,6 +6076,45 @@ pub(crate) mod tests {
     /// A frame's process opens a tab only for input just sent to it, one
     /// each, as the frame's own document.
     #[test]
+    fn only_a_press_opens_a_tab_from_a_frames_process() {
+        use crate::gui::content::{KeyInput, TouchPhase};
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (sink, rx) = sink();
+        let params = crate::gui::ipc::embedding::Embedding {
+            name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+        };
+        let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
+        let raw = Raw::new(end);
+        lock(&entry.document).committed_embedded(&u("http://127.0.0.1:1/frame"));
+        let touch = |phase| ToContent::Touch { seq: 1, phase, id: 1, x: 1.0, y: 1.0, mods: Default::default(), cancelable: true };
+        let down = |button| ToContent::PointerDown { x: 1.0, y: 1.0, button, mods: Default::default(), click_count: 1 };
+        let up = |button| ToContent::PointerUp { x: 1.0, y: 1.0, button, mods: Default::default(), inside: true };
+        let key = |key: &str| ToContent::Key(KeyInput { key: key.into(), code: key.into(), text: None, mods: Default::default(), repeat: false, pressed: true, clipboard: None });
+        // The tabs that `messages` to the frame let it open, asked twice.
+        let opens = |messages: Vec<ToContent>| {
+            for message in &messages {
+                lock(&entry.document).sent(message);
+            }
+            for _ in 0..2 {
+                from_tab(&raw, FromContent::OpenTab(Request::get(u("http://127.0.0.1:1/next"))));
+            }
+            from_tab(&raw, FromContent::Dialog("seen".into()));
+            std::iter::from_fn(|| until(&rx, 10, |m| matches!(m, FromContent::OpenTab(_) | FromContent::Dialog(_))))
+                .take_while(|m| !matches!(m, FromContent::Dialog(_))).count()
+        };
+        let scroll = vec![touch(TouchPhase::Start), touch(TouchPhase::Move), touch(TouchPhase::End)];
+        assert_eq!(opens(scroll), 0, "a scroll");
+        assert_eq!(opens(vec![touch(TouchPhase::Start), touch(TouchPhase::Cancel)]), 0, "a cancelled touch");
+        assert_eq!(opens(vec![down(2), up(2)]), 0, "the right button");
+        assert_eq!(opens(vec![key("Escape")]), 0, "Escape");
+        assert_eq!(opens(vec![touch(TouchPhase::Start), touch(TouchPhase::End), down(0), up(0)]), 1, "a tap");
+        assert_eq!(opens(vec![down(1), up(1)]), 1, "the middle button");
+        assert_eq!(opens(vec![key("Enter")]), 1, "Enter");
+    }
+
+    #[test]
     fn what_a_frames_process_claims_of_a_new_tab_is_not_taken() {
         let (cfg, _jar) = cfg_with_jar();
         let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
