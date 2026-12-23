@@ -47,3 +47,13 @@ fn the_root_container_knows_where_the_viewport_can_scroll() {
     frame(&e, &mut page);
     assert_eq!(value(&e, &mut page, "t"), "above");
 }
+
+#[test]
+fn containers_without_scroll_state_are_not_laid_out_early() {
+    let (e, mut page) = load("<!doctype html><style>#c { container-type: inline-size }</style><div id=c><p id=t>x</p></div>");
+    let layouts = |page: &Page| page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+    e.eval_in_page(&mut page, "t.style.width = '10px'");
+    let before = layouts(&page);
+    e.update_rendering(&mut page);
+    assert_eq!(layouts(&page), before);
+}
