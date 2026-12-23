@@ -1564,10 +1564,9 @@ impl Worker {
                 self.inspect_node(node);
             }
             ToContent::SaveUrl(url) => {
-                let referer = self.page.as_ref().map(|p| p.url.clone());
                 let mut req = Request::get(url);
-                if let (Some(r), Some(page)) = (referer, self.page.as_ref()) {
-                    req = req.with_referer(r).from_client(page.client());
+                if let Some(page) = self.page.as_ref() {
+                    req = req.with_referer(page.navigation_source_url()).from_client(page.client()).with_referrer_policy(page.referrer_policy);
                 }
                 self.download(req);
             }
@@ -4023,7 +4022,7 @@ impl Worker {
     fn follow_link(&mut self, link: Url, new_tab: bool, referrer_policy: Option<ReferrerPolicy>) {
         let Some(page) = self.page.as_ref() else { return };
         // The link's `rel=noreferrer` or `referrerpolicy` over the document's.
-        let request = Request::get(link).with_referer(page.url.clone()).from_client(page.client()).with_referrer_policy(referrer_policy.unwrap_or(page.referrer_policy));
+        let request = Request::get(link).with_referer(page.navigation_source_url()).from_client(page.client()).with_referrer_policy(referrer_policy.unwrap_or(page.referrer_policy));
         if new_tab {
             self.send(FromContent::OpenTab(request));
             return;

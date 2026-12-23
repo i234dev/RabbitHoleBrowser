@@ -1510,9 +1510,12 @@ mod initiator_tests {
 #[cfg(test)]
 mod frame_link_tests {
     use super::*;
-    use crate::gui::content::{KeyInput, TouchPhase};
-    use crate::gui::ipc::host::tests::TestHost;
-    use crate::gui::ipc::host::ProcessModel;
+    use crate::gui::content::KeyInput;
+    // The tests with renderer processes need the harness of `host::tests`.
+    #[cfg(all(unix, not(target_os = "android")))]
+    use crate::gui::content::TouchPhase;
+    #[cfg(all(unix, not(target_os = "android")))]
+    use crate::gui::ipc::host::{tests::TestHost, ProcessModel};
     use std::io::{Read, Write};
 
     type Seen = Arc<Mutex<Vec<String>>>;
@@ -1704,6 +1707,7 @@ mod frame_link_tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn a_link_in_another_processs_frame_opens_what_the_same_link_opens_in_the_page() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         compare(true);
@@ -1712,6 +1716,7 @@ mod frame_link_tests {
     /// A tab needs input to the frame, and a sandbox that forbids popups or
     /// would have to pass to the tab keeps it shut, also for a frame inside.
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn a_frame_in_another_process_opens_no_tab_by_itself_or_against_its_sandbox() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
@@ -1727,6 +1732,7 @@ mod frame_link_tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn a_scroll_over_a_frame_in_another_process_opens_no_tab() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
@@ -1752,6 +1758,7 @@ mod frame_link_tests {
     }
 
     /// A tap as Android sends it, on the first row.
+    #[cfg(all(unix, not(target_os = "android")))]
     fn tap(s: &mut Session) {
         for (seq, phase) in [(6, TouchPhase::Start), (7, TouchPhase::End)] {
             s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y: 12.0, mods: Modifiers::default(), cancelable: true });
@@ -1761,6 +1768,7 @@ mod frame_link_tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn a_tap_on_a_link_in_a_frame_in_another_process_opens_it() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
@@ -1773,6 +1781,7 @@ mod frame_link_tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn one_click_in_a_frame_in_another_process_opens_one_tab() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
@@ -1812,6 +1821,7 @@ mod frame_link_tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod internal_page_link_tests {
     use super::Session;
+    #[cfg(all(unix, not(target_os = "android")))]
     use crate::gui::ipc::host::{tests::TestHost, ProcessModel};
 
     /// The links between the browser's pages, and those of an error page at a
@@ -1839,6 +1849,7 @@ mod internal_page_link_tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn the_browsers_pages_link_to_each_other_with_renderer_processes() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         links();
