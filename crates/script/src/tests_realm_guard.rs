@@ -400,10 +400,16 @@ fn tampered_realm_cloned_key_algorithms() {
         const ec = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
         const aes = await subtle.generateKey({ name: 'AES-GCM', length: 128 }, false, ['encrypt']);
         tamper();
+        // Accessors that would change whatever is assigned through them.
+        for (const [member, other] of [['name', 'ECDSA'], ['namedCurve', 'P-521'], ['hash', { name: 'SHA-1' }], ['length', 1]])
+          Object.defineProperty(Object.prototype, member, { configurable: true, get() { return other; }, set() {
+            Object.defineProperty(this, member, { value: other, writable: true, enumerable: true, configurable: true }); } });
         const results = [];
         for (const key of [hmac, ec.privateKey, ec.publicKey, aes]) {
           const a = clone(key).algorithm;
-          results.push([a.name, a.hash && a.hash.name, a.namedCurve, a.length].join(' '));
+          const own = (o, member) => Object.getOwnPropertyDescriptor(o, member)?.value;
+          const hash = own(a, 'hash');
+          results.push([own(a, 'name'), hash && own(hash, 'name'), own(a, 'namedCurve'), own(a, 'length')].join(' '));
         }
         console.log('case', results.join());
       })().catch((e) => console.log('case', e.name, e.message));
