@@ -19,7 +19,7 @@ fn both(name: &str) -> VtGroupSpec {
 #[test]
 fn view_transition_parts_have_the_user_agent_styles() {
     let s = styles("", &[both("root")]);
-    assert_eq!(s.root.position, rabbithole_style::Position::Fixed);
+    assert_eq!(s.root.position, rabbithole_style::Position::Absolute);
     let g = &s.groups[0];
     assert_eq!(g.group.position, rabbithole_style::Position::Absolute);
     assert_eq!((g.group.animations[0].name.as_str(), g.group.animations[0].duration, g.group.animations[0].fill_mode.as_str()), ("-ua-view-transition-group-anim-root", 0.25, "both"));
