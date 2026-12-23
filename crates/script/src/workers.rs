@@ -173,6 +173,9 @@ impl HostEnv for WorkerEnv<'_> {
         (0.0, 0.0)
     }
     fn set_scroll(&mut self, _x: f32, _y: f32) {}
+    fn request_fetcher(&mut self, req: &mut Request) -> Option<rabbithole_net::Fetcher> {
+        if self.detached { None } else { self.outer.request_fetcher(req) }
+    }
     fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         self.outer.detached_fetcher()
     }

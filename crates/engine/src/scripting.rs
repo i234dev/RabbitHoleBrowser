@@ -1433,6 +1433,10 @@ impl HostEnv for EngineEnv<'_> {
         rabbithole_script::exclude_from_watchdog(t.elapsed());
         r
     }
+    fn request_fetcher(&mut self, req: &mut Request) -> Option<rabbithole_net::Fetcher> {
+        self.stamp_client(req);
+        Some(self.page_fetcher())
+    }
     fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         // Not this page's fetcher: no local files, no timing observer.
         let mut fetcher = self.engine.loader.fetcher.clone();
