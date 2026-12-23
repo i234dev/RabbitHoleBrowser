@@ -2213,6 +2213,10 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         Ok(boundary) => boundary,
         Err(e) => return fail(e),
     };
+    if let Err(why) = response::limit_request(&mut plan.request) {
+        process.refuse("network", why);
+        return fail(FetchError::Other(format!("refused by the browser: {why}")));
+    }
     let fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
     let check = has_check.then(|| {
         let (process, stream) = (process.clone(), stream.clone());
@@ -2291,7 +2295,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             return fail(e);
         }
     }
-    response::trim_headers(&mut response);
+    response::trim_headers(&plan.request, &mut response);
     use rabbithole_engine::net::ResponseType;
     if response.kind == ResponseType::Opaque {
         // Check the entire chain above, then keep the final location private.
