@@ -2021,9 +2021,10 @@ impl Drop for ScriptHost {
         if let Some(e) = agent::table_mut(self.agent.realm_mut()).and_then(|t| t.entries.get_mut(self.index as usize)).and_then(Option::as_mut) {
             e.attached = false;
         }
-        if self.shares_agent() {
-            let nodes: Vec<_> = self.state.borrow().wrappers.values().copied().collect();
-            canvas2d::document_gone(self.agent.realm_mut(), &nodes);
+        let alone = !self.shares_agent();
+        let nodes: Vec<_> = self.state.borrow().wrappers.values().copied().collect();
+        canvas2d::document_gone(self.agent.realm_mut(), self.serial, &nodes, alone);
+        if !alone {
             agent::release_document(&self.state);
             agent::make_weak(self.agent.realm_mut(), self.index, &self.state);
         }

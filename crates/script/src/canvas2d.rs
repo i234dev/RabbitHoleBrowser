@@ -83,7 +83,8 @@ pub fn override_canvas_budget(bytes: u64) {
 /// Test hook: the pixel bytes of every canvas surface of this thread.
 #[doc(hidden)]
 pub fn canvas_pixel_bytes() -> u64 {
-    store(|st| st.surfaces.values().map(|s| s.rgba.len() as u64).sum())
+    // (Not through `store`, which frees what is due: this only looks.)
+    CANVASES.with(|st| st.borrow().surfaces.values().map(|s| s.rgba.len() as u64).sum())
 }
 
 /// Test hook: the most budgeted bytes a realm of this thread has held since
@@ -363,7 +364,12 @@ pub(crate) struct Releases {
 
 impl Drop for Releases {
     fn drop(&mut self) {
-        self.dead.borrow_mut().push(self.id);
+        // At once, so that the pixels of a page that was left do not wait for
+        // the next canvas call; noted down if the store is in use.
+        let freed = CANVASES.try_with(|st| st.try_borrow_mut().map(|mut st| st.remove(self.id)).is_ok());
+        if !matches!(freed, Ok(true)) {
+            self.dead.borrow_mut().push(self.id);
+        }
     }
 }
 
@@ -395,9 +401,13 @@ impl CanvasStore {
     fn reap(&mut self) {
         let dead = std::mem::take(&mut *self.dead.borrow_mut());
         for id in dead {
-            self.surfaces.remove(&id);
-            self.webgl.contexts.remove(&id);
+            self.remove(id);
         }
+    }
+
+    fn remove(&mut self, id: u32) {
+        self.surfaces.remove(&id);
+        self.webgl.contexts.remove(&id);
     }
 
     /// The bytes realm `owner` has charged.
@@ -501,13 +511,23 @@ pub(crate) fn store<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
     })
 }
 
-/// A frame's document, whose nodes have the wrappers `nodes`, is gone, its
-/// realm not yet (a canvas adopted elsewhere is no longer among them). Its
-/// objects stay usable, so the pixels of its `<canvas>` elements wait for
-/// the collector, which is asked for once enough of them have piled up.
-pub(crate) fn document_gone(realm: &mut Realm, nodes: &[ObjectId]) {
+/// The host of the document whose nodes have the wrappers `nodes` is gone
+/// (a canvas adopted elsewhere is no longer among them). `alone`, its realm
+/// (serial `owner`) goes with it, and so does everything it made. A frame's
+/// realm stays while something can still run it, and its objects stay usable:
+/// the pixels of its `<canvas>` elements wait for the collector, which is
+/// asked for once enough of them have piled up.
+pub(crate) fn document_gone(realm: &mut Realm, owner: u64, nodes: &[ObjectId], alone: bool) {
     let ids: Vec<u32> = nodes.iter().filter_map(|&n| sources::element_surface(realm, n)).collect();
     let due = store(|st| {
+        if alone {
+            let gone: Vec<u32> = st.surfaces.iter().filter(|(id, s)| s.owner == owner || ids.contains(id)).map(|(&id, _)| id).collect();
+            for id in gone {
+                st.remove(id);
+            }
+            st.held.remove(&owner);
+            return false;
+        }
         st.orphaned += ids.iter().filter_map(|id| st.surfaces.get(id)).map(|s| s.rgba.len() as u64).sum::<u64>();
         let due = st.orphaned >= MIN_GROWTH_BYTES;
         if due {

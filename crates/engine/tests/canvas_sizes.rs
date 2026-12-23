@@ -282,11 +282,21 @@ fn the_canvases_of_a_page_that_was_left_are_freed_at_once() {
     let base = rabbithole_net::Url::parse("https://canvas.test/").unwrap();
     let source = "<canvas width=2048 height=2048></canvas><script>document.querySelector('canvas').getContext('2d').fillRect(0, 0, 9, 9)</script>";
     let viewport = Viewport { width: 640.0, height: 480.0 };
-    for _ in 0..5 {
-        let page = engine.load_html(source, base.clone(), viewport);
-        assert_eq!(rabbithole_script::canvas_pixel_bytes() >> 20, 16);
-        drop(page);
-        assert_eq!(rabbithole_script::canvas_pixel_bytes(), 0);
+    // Without and with a frame (which shares the page's agent).
+    for extra in ["", "<iframe></iframe><script>document.querySelector('iframe').contentDocument.body.append('x')</script>"] {
+        for _ in 0..5 {
+            let mut page = engine.load_html(&format!("{source}{extra}"), base.clone(), viewport);
+            engine.tick(&mut page);
+            assert_eq!(rabbithole_script::canvas_pixel_bytes() >> 20, 16, "{extra}");
+            drop(page);
+            // (What a shared agent keeps is freed in idle time.)
+            let mut other = engine.load_html("<p>", base.clone(), viewport);
+            let end = Instant::now() + Duration::from_secs(10);
+            while !extra.is_empty() && rabbithole_script::canvas_pixel_bytes() != 0 && Instant::now() < end {
+                engine.tick(&mut other);
+            }
+            assert_eq!(rabbithole_script::canvas_pixel_bytes(), 0, "{extra}");
+        }
     }
 }
 
