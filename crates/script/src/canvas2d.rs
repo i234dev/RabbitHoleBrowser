@@ -71,6 +71,9 @@ const MAX_REALM_BYTES: u64 = if cfg!(target_os = "android") { MAX_AREA * 2 } els
 /// Collections start this long before the budget: once the budgeted pixels
 /// added since the last one pass this, or half of what was alive then.
 const MIN_GROWTH_BYTES: u64 = 64 << 20;
+/// Growth this many times the step past which a collection is asked for: it
+/// runs at once, whole.
+const COLLECT_NOW_STEPS: u64 = 4;
 
 static BUDGET_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
@@ -85,6 +88,20 @@ pub fn override_canvas_budget(bytes: u64) {
 pub fn canvas_pixel_bytes() -> u64 {
     // (Not through `store`, which frees what is due: this only looks.)
     CANVASES.with(|st| st.borrow().surfaces.values().map(|s| s.rgba.len() as u64).sum())
+}
+
+/// Test hook: the most pixels a realm with little alive holds before a
+/// collection runs at once.
+#[doc(hidden)]
+pub fn canvas_hard_mark() -> u64 {
+    MIN_GROWTH_BYTES * COLLECT_NOW_STEPS
+}
+
+/// Test hook: how many times since the last call the growth step was passed,
+/// and so a collection asked for, on this thread.
+#[doc(hidden)]
+pub fn take_canvas_growth_requests() -> u64 {
+    store(|st| std::mem::take(&mut st.requests))
 }
 
 /// Test hook: the most budgeted bytes a realm of this thread has held since
@@ -348,6 +365,10 @@ pub struct CanvasStore {
     collections: i64,
     /// The most budgeted bytes a realm has held (for tests).
     peak: u64,
+    /// The growth steps passed (for tests), and whether the one since the
+    /// last collection seen has been counted.
+    requests: u64,
+    requested: bool,
     /// Pixel bytes of `<canvas>` elements of documents that are gone, since a
     /// collection was last asked for on their account.
     orphaned: u64,
@@ -434,11 +455,15 @@ impl CanvasStore {
     /// (0: not yet; 1: ask for one; 2: collect now).
     pub(crate) fn pressure(&mut self, owner: u64, bytes: u64, collections: i64) -> u8 {
         if collections != self.collections {
-            (self.collections, self.grown) = (collections, 0);
+            (self.collections, self.grown, self.requested) = (collections, 0, false);
         }
         let due = (self.charged(owner).saturating_sub(self.grown) / 2).max(MIN_GROWTH_BYTES);
         let grown = self.grown.saturating_add(bytes);
-        u8::from(grown > due) + u8::from(grown > due.saturating_mul(4))
+        let level = u8::from(grown > due) + u8::from(grown > due.saturating_mul(COLLECT_NOW_STEPS));
+        if level == 1 && !std::mem::replace(&mut self.requested, true) {
+            self.requests += 1;
+        }
+        level
     }
 
     /// Note what an operation added to (or gave back of) the budgeted bytes.

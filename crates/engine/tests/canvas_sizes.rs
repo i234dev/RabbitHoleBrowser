@@ -236,8 +236,12 @@ fn temporaries_inside_native_callbacks_are_not_refused() {
 }
 
 /// Several GiB of bitmaps, canvases and patterns, made and dropped one after
-/// another by a page with a large heap: what is held stays far below the budget, so the collections come
-/// well before it, and not at every allocation.
+/// another by a page with a large heap. Two marks bound what is held: at the
+/// growth step a collection is asked for, to run in slices; at the hard mark
+/// (four steps) it runs at once. So what is held never passes the hard mark,
+/// and far below the budget. Without GC stress the slices end early enough to
+/// stay under 224 MiB (measured: 128 to 176); with `RH_GC_STRESS=inc`, whose
+/// slices are tiny, the hard mark is what stops it (measured: 256).
 #[test]
 fn a_page_that_keeps_making_canvases_stays_flat() {
     const PER_KIND: usize = 100;
@@ -261,11 +265,21 @@ fn a_page_that_keeps_making_canvases_stays_flat() {
 "#
     .replace("PER_KIND", &PER_KIND.to_string());
     rabbithole_script::take_canvas_peak();
+    rabbithole_script::take_canvas_growth_requests();
     let (rss, start) = (resident_mb(), Instant::now());
     assert_eq!(run(&page(&cases)), [format!("loop:{}", 3 * PER_KIND)]);
     let peak = rabbithole_script::take_canvas_peak() >> 20;
     println!("made {} MiB of pixels; peak held {peak} MiB, process +{} MiB, {:.1} ms per turn", 3 * PER_KIND * 16, resident_mb().saturating_sub(rss), start.elapsed().as_secs_f64() * 1000.0 / PER_KIND as f64);
-    assert!(peak <= 224, "{peak} MiB held");
+    let requests = rabbithole_script::take_canvas_growth_requests();
+    let hard = rabbithole_script::canvas_hard_mark() >> 20;
+    println!("{requests} collections asked for at the growth step; hard mark {hard} MiB");
+    // (Holding no more than this of what was made: the rest was given back.)
+    assert!(peak <= hard, "{peak} MiB held");
+    let made = 3 * PER_KIND as u64 * 16;
+    assert!(requests >= made / hard - 1, "{requests} collections asked for at the growth step");
+    if std::env::var_os("RH_GC_STRESS").is_none() {
+        assert!(peak <= 224, "{peak} MiB held");
+    }
 }
 
 fn resident_mb() -> u64 {
