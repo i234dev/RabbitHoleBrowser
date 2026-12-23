@@ -82,6 +82,10 @@ impl MockEnv {
 }
 
 impl HostEnv for MockEnv {
+    /// Every `<link>` of the mock document has a loaded, readable sheet.
+    fn linked_sheet(&mut self, _frame: Option<u64>, node: NodeId) -> crate::LinkedSheet {
+        if self.doc.is_element(node, "link") { crate::LinkedSheet::Text("".into()) } else { crate::LinkedSheet::NotLoaded }
+    }
     fn video_button_hit(&mut self, node: NodeId, x: f32, y: f32) -> bool {
         self.button_hits.iter().any(|(n, r)| *n == node && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
     }

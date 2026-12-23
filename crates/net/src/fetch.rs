@@ -1799,7 +1799,7 @@ impl Fetcher {
     /// caller that decides what script may read of a response needs them.
     pub fn request_with_url_list(&self, req: &Request) -> Result<(Response, Vec<Url>), FetchError> {
         if !req.url.is_http() {
-            return self.fetch(&req.url).map(|response| (response, vec![req.url.clone()]));
+            return self.fetch_local(req).map(|response| (response, vec![req.url.clone()]));
         }
         self.check_robots(req)?;
         self.request_logged(req)

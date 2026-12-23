@@ -123,25 +123,23 @@ struct Caches {
     image_seq: u64,
     /// Byte budget of the decoded-image cache (None: unlimited).
     image_budget: Option<usize>,
-    css: HashMap<String, Arc<str>>,
-    /// Stylesheet URLs served over HTTP with a Content-Type other than
-    /// `text/css`: ignored outside quirks mode (HTML §4.2.4 "link type
-    /// stylesheet", fetch and process the linked resource).
-    css_wrong_type: HashSet<String>,
-    /// Stylesheet URLs whose fetch failed (network error or HTTP error
-    /// status): their `<link>` elements get an `error` event.
-    css_failed: HashSet<String>,
-    /// Stylesheet URLs of `<link>` elements with `integrity` metadata: their
-    /// raw body and CORS headers are kept in `css_integrity`.
+    /// Stylesheet responses, by [`css_key`].
+    css: HashMap<String, Arc<CssSheet>>,
+    /// Keys of `<link>` elements with `integrity` metadata: their entries
+    /// keep the raw body.
     css_want_integrity: HashSet<String>,
-    /// Raw body, `Access-Control-Allow-Origin` and
-    /// `Access-Control-Allow-Credentials` of the `css_want_integrity` sheets.
-    css_integrity: HashMap<String, (Arc<[u8]>, Option<String>, Option<String>)>,
     /// Image-request URLs that answered with a document (HTML / XML / text)
     /// instead of an image: an `<object>` showing one is a nested browsing
     /// context, not a failed load (no fallback content).
     documents: HashSet<String>,
     fonts: HashMap<String, Option<Arc<Vec<u8>>>>,
+}
+
+/// The origin of every URL a response came through (see [`ImageAccess::origins`]).
+fn response_origins(response: &Response, urls: &[Url]) -> Vec<String> {
+    // Only `data:` and `blob:` are nobody's: a `file:` or any other URL
+    // has an opaque origin, which no document shares.
+    urls.iter().chain([&response.url]).filter(|u| !matches!(u.scheme.as_str(), "data" | "blob")).map(Url::origin).collect()
 }
 
 /// Who may read the pixels of an image `response` that came through `urls`,
@@ -151,10 +149,63 @@ struct Caches {
 fn image_access(response: &Response, urls: &[Url], cors: Option<(String, bool, bool)>) -> Arc<ImageAccess> {
     // (Status 0 is an opaque answer, which grants nothing.)
     let cors = cors.map(|(origin, credentials, granted)| (origin, credentials, granted && response.status != 0));
-    // Only `data:` and `blob:` are nobody's: a `file:` or any other URL
-    // has an opaque origin, which no document shares.
-    let origins: Vec<String> = urls.iter().chain([&response.url]).filter(|u| !matches!(u.scheme.as_str(), "data" | "blob")).map(Url::origin).collect();
+    let origins = response_origins(response, urls);
     Arc::new(ImageAccess { origins, cors })
+}
+
+/// A fetched stylesheet, with what decides how a document may use it.
+pub(crate) struct CssSheet {
+    pub(crate) text: Arc<str>,
+    /// The fetch failed (network or CORS error, HTTP error status): the
+    /// `<link>` gets an `error` event and has no sheet.
+    pub(crate) failed: bool,
+    /// Served over HTTP with a Content-Type other than `text/css`.
+    wrong_type: bool,
+    /// Who may read it: the origins of its URL chain and the CORS request
+    /// it passed.
+    access: ImageAccess,
+    /// The raw body, kept for Subresource Integrity.
+    raw: Option<Arc<[u8]>>,
+}
+
+impl CssSheet {
+    /// The text a document applies. A wrong Content-Type is ignored, except
+    /// in quirks mode for a same-origin response (HTML §4.2.4 "link type
+    /// stylesheet", fetch and process the linked resource).
+    pub(crate) fn applicable(&self, quirks: bool, origin: &str) -> Option<Arc<str>> {
+        (!self.wrong_type || quirks && self.access.readable_by(origin, None)).then(|| self.text.clone())
+    }
+
+    /// Whether a document of `origin` may read the rules of this sheet,
+    /// linked with `url` and the CORS setting `cors` (CSSOM "origin-clean").
+    /// A local document reads its `file:` sheets.
+    pub(crate) fn readable_by(&self, url: &Url, cors: Option<bool>, origin: &str, local_files: bool) -> bool {
+        local_files && url.scheme == "file" || self.access.readable_by(origin, cors)
+    }
+
+    /// Whether the `integrity` metadata lets this sheet be used; None while
+    /// the body it is checked against has not been kept.
+    pub(crate) fn integrity(&self, metadata: &str, readable: bool) -> Option<bool> {
+        self.raw.as_ref().map(|raw| sri_allows(metadata, readable, raw))
+    }
+}
+
+/// The CORS setting of a stylesheet link for `url`: None without CORS (no
+/// `crossorigin` attribute, or a URL no server answers), else whether it
+/// sends credentials to other origins.
+pub(crate) fn link_cors(url: &Url, crossorigin: Option<&str>) -> Option<bool> {
+    crossorigin.filter(|_| url.is_http()).map(|mode| mode.eq_ignore_ascii_case("use-credentials"))
+}
+
+/// The cache key of a linked or imported stylesheet: its URL without the
+/// fragment. A CORS request is a resource of its own for each client origin
+/// and credentials mode.
+pub(crate) fn css_key(url: &Url, cors: Option<bool>, origin: &str) -> String {
+    let url = url.without_fragment();
+    match cors {
+        None => url.to_string(),
+        Some(credentials) => format!("\u{1}{origin} {} {url}", credentials as u8),
+    }
 }
 
 /// Images fetched this recently are not evicted (callers are about to use them).
@@ -502,6 +553,8 @@ fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSe
     let percent = |(lo, hi): (u16, u16)| if lo == hi { format!("{lo}%") } else { format!("{lo}% {hi}%") };
     faces
         .iter()
+        // (Faces added by script are listed by `document.fonts` itself.)
+        .filter(|f| !f.from_script)
         .map(|f| rabbithole_dom::CssFontFace {
             family: f.family.clone(),
             style: if f.italic { "italic" } else { "normal" }.into(),
@@ -512,7 +565,7 @@ fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSe
                 Some(r) => r.iter().map(|&(lo, hi)| if lo == hi { format!("U+{lo:X}") } else { format!("U+{lo:X}-{hi:X}") }).collect::<Vec<_>>().join(", "),
             },
             display: f.display.clone(),
-            url: f.sources.first().map(|s| s.url.clone()).unwrap_or_default(),
+            has_url: f.sources.iter().any(|s| !s.url.is_empty()),
             status: if loaded.iter().any(|l| l.face == *f) || registered.contains(&face_key(f)) { "loaded" } else { "unloaded" },
         })
         .collect()
@@ -580,6 +633,7 @@ impl Loader {
         let mut loader = self.clone();
         report_timings_to(&mut loader.fetcher, &page.resource_timings);
         loader.fetcher.local_files = page.local_files;
+        loader.origin = Some(frames::serialize_origin(&frames::page_origin(page)));
         loader
     }
 
@@ -607,41 +661,22 @@ impl Loader {
 }
 
 /// Subresource Integrity for a stylesheet response (SRI §3.3.5): metadata
-/// with a known hash needs a CORS-same-origin response (same origin, or
-/// `crossorigin` and an allowing `Access-Control-Allow-Origin`) whose body
-/// matches. `cors`: the response's ACAO and ACAC headers.
-#[doc(hidden)]
-pub fn sri_allows(metadata: &str, crossorigin: Option<&str>, url: &Url, origin: Option<&Url>, cors: Option<(Option<&str>, Option<&str>)>, body: &[u8]) -> bool {
+/// with a known hash needs a response the document may read (same origin, or
+/// one that passed CORS) whose body matches.
+fn sri_allows(metadata: &str, readable: bool, body: &[u8]) -> bool {
     let known = metadata.split_ascii_whitespace().any(|item| {
         let alg = item.split('-').next().unwrap_or("");
         ["sha256", "sha384", "sha512"].iter().any(|a| alg.eq_ignore_ascii_case(a))
     });
-    if !known {
-        return true;
-    }
-    if let Some(origin) = origin {
-        let origin_str = origin.origin();
-        if url.scheme != "data" && url.origin() != origin_str {
-            let Some(mode) = crossorigin else { return false };
-            let credentials = mode.eq_ignore_ascii_case("use-credentials");
-            let (acao, acac) = cors.unwrap_or((None, None));
-            let allowed = match acao.map(str::trim) {
-                Some("*") => !credentials,
-                Some(o) => o == origin_str && (!credentials || acac.map(str::trim) == Some("true")),
-                None => false,
-            };
-            if !allowed {
-                return false;
-            }
-        }
-    }
-    rabbithole_script::integrity_matches(metadata, body)
+    !known || readable && rabbithole_script::integrity_matches(metadata, body)
 }
 
 #[derive(Clone)]
 pub(crate) struct CssRequest {
     url: Url,
     render_blocking: bool,
+    /// See [`link_cors`]; None for `@import`.
+    cors: Option<bool>,
 }
 
 /// One document's subresource fetches not yet reported to its Resource
@@ -1190,13 +1225,15 @@ impl Loader {
         #[derive(Clone, PartialEq, Eq, Hash)]
         enum Src {
             Inline(String, Option<String>),
-            Link(Url, Option<String>),
+            Link(Url, Option<String>, Option<bool>),
+            /// The `@font-face` rules of `document.fonts`.
+            ScriptFaces(String),
         }
         // (source, shadow root scope or None for the document, element)
         let mut sources: Vec<(Src, Option<NodeId>, Option<NodeId>)> = Vec::new();
-        // `<link>` elements with integrity metadata: (metadata, crossorigin).
-        let mut link_integrity: HashMap<NodeId, (String, Option<String>)> = HashMap::new();
-        let scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>, Option<NodeId>)>, link_integrity: &mut HashMap<NodeId, (String, Option<String>)>| {
+        // `<link>` elements with integrity metadata.
+        let mut link_integrity: HashMap<NodeId, String> = HashMap::new();
+        let scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>, Option<NodeId>)>, link_integrity: &mut HashMap<NodeId, String>| {
             for n in doc.descendants(root) {
                 let Some(el) = doc.element(n) else { continue };
                 // With scripting enabled `<noscript>` content is inert raw text
@@ -1231,9 +1268,10 @@ impl Loader {
                         let Some(url) = base.join(href) else { continue };
                         let media = el.attr("media").map(|m| m.to_string());
                         if let Some(meta) = el.attr("integrity").filter(|m| !m.trim().is_empty()) {
-                            link_integrity.insert(n, (meta.to_string(), el.attr("crossorigin").map(str::to_string)));
+                            link_integrity.insert(n, meta.to_string());
                         }
-                        sources.push((Src::Link(url, media), scope, Some(n)));
+                        let cors = link_cors(&url, el.attr("crossorigin"));
+                        sources.push((Src::Link(url, media, cors), scope, Some(n)));
                     }
                     _ => {}
                 }
@@ -1249,7 +1287,7 @@ impl Loader {
         scan(Document::ROOT, None, &mut sources, &mut link_integrity);
         if let Some(list) = doc.adopted_styles.get(&Document::SCRIPT_FONT_FACES) {
             for text in list {
-                sources.push((Src::Inline(text.clone(), None), None, None));
+                sources.push((Src::ScriptFaces(text.clone()), None, None));
             }
         }
         // (Last: script registrations take precedence over `@property`.)
@@ -1262,7 +1300,7 @@ impl Loader {
             scan(root, Some(root), &mut sources, &mut link_integrity);
         }
 
-        sources.retain(|(src, ..)| !matches!(src, Src::Link(url, _) if !self.may_use(url)));
+        sources.retain(|(src, ..)| !matches!(src, Src::Link(url, ..) if !self.may_use(url)));
 
         // Content Security Policy (`style-src-elem`): refused elements are
         // dropped before anything is fetched.
@@ -1275,7 +1313,9 @@ impl Loader {
                         let hash = |alg: &str| rabbithole_script::digest_base64(alg, text.as_bytes());
                         (rabbithole_net::csp::check_inline(csp, "style-src-elem", nonce, &hash), None, text.clone())
                     }
-                    Src::Link(url, _) => (rabbithole_net::csp::check_style_element(csp, url, nonce, false), Some(url.clone()), String::new()),
+                    // (Elements only: this source has none.)
+                    Src::ScriptFaces(_) => return true,
+                    Src::Link(url, ..) => (rabbithole_net::csp::check_style_element(csp, url, nonce, false), Some(url.clone()), String::new()),
                 };
                 if violations.is_empty() {
                     return true;
@@ -1298,21 +1338,22 @@ impl Loader {
                 && !doc.attr(n, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("alternate")))
                 && doc.attr(n, "media").is_none_or(|m| m.trim().is_empty() || parse_media_query(m).evaluate_dpr(&env, self.device_pixel_ratio))
         });
+        let css_origin = self.css_origin();
         let mut to_fetch: Vec<CssRequest> = Vec::new();
         {
             let mut caches = self.caches.lock().unwrap();
             for (s, _, elem) in &sources {
-                if let Src::Link(u, _) = s {
-                    let key = u.without_fragment().to_string();
+                if let Src::Link(u, _, cors) = s {
+                    let key = css_key(u, *cors, &css_origin);
                     // The raw body of a sheet with integrity metadata is
                     // kept: one cached without it is fetched again.
                     let mut missing = !caches.css.contains_key(&key);
                     if !link_integrity.is_empty() && elem.is_some_and(|n| link_integrity.contains_key(&n)) {
                         caches.css_want_integrity.insert(key.clone());
-                        missing |= !caches.css_integrity.contains_key(&key) && !caches.css_failed.contains(&key);
+                        missing |= caches.css.get(&key).is_some_and(|sheet| !sheet.failed && sheet.raw.is_none());
                     }
-                    if missing && !to_fetch.iter().any(|x| x.url.without_fragment().to_string() == key) {
-                        to_fetch.push(CssRequest { url: u.clone(), render_blocking: blocking(*elem) });
+                    if missing && !to_fetch.iter().any(|x| css_key(&x.url, x.cors, &css_origin) == key) {
+                        to_fetch.push(CssRequest { url: u.clone(), render_blocking: blocking(*elem), cors: *cors });
                     }
                 }
             }
@@ -1329,12 +1370,14 @@ impl Loader {
         self.fetch_css_into_cache(&to_fetch);
 
         let mut sheets: Vec<Stylesheet> = Vec::new();
-        let inline_key = format!("{}{base}", self.load_stylesheets as u8);
+        let quirks = doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks;
+        // What decides which `@import`ed sheets apply.
+        let import_key = format!("{}{} {css_origin} ", self.load_stylesheets as u8, quirks as u8);
+        let inline_key = format!("{import_key}{base}");
         let base_str = base.to_string();
         // Shadow trees of the same component share their sheets: parse each
         // (source) once and list every shadow root it is scoped to.
         let mut shadow_sheet_of: std::collections::HashMap<Src, usize> = std::collections::HashMap::new();
-        let sri_origin = origin.or(self.initiator.as_ref());
         // Identical sources (the same `<style>` text twice) get distinct
         // ids: the style engine tells sheets apart by id.
         let mut occurrences: HashMap<Src, u32> = HashMap::new();
@@ -1346,40 +1389,33 @@ impl Loader {
                 }
             }
             let parsed = match &s {
+                Src::ScriptFaces(text) => Some(parsed_sheet_cached(text, None, &inline_key, || rabbithole_css::parse_stylesheet(text))),
                 Src::Inline(text, media) => Some(parsed_sheet_cached(text, media.as_deref(), &inline_key, || {
                     let mut sheet = rabbithole_css::parse_stylesheet(text);
                     sheet.base_url = Some(base.to_string());
-                    self.resolve_imports(&mut sheet, base, 0, env, blocking(elem));
+                    self.resolve_imports(&mut sheet, base, 0, env, blocking(elem), quirks);
                     wrap_media(sheet, media.as_deref())
                 })),
-                Src::Link(url, media) => {
-                    let key = url.without_fragment().to_string();
-                    let caches = self.caches.lock().unwrap();
-                    let ignored = doc.quirks_mode != rabbithole_dom::QuirksMode::Quirks && caches.css_wrong_type.contains(&key);
-                    let mut text = if ignored { None } else { caches.css.get(&key).cloned() };
+                Src::Link(url, media, cors) => {
+                    let key = css_key(url, *cors, &css_origin);
+                    let entry = self.caches.lock().unwrap().css.get(&key).cloned();
+                    let mut text = entry.as_ref().and_then(|sheet| sheet.applicable(quirks, &css_origin));
                     // Subresource Integrity.
-                    if let (Some(t), Some((meta, crossorigin))) = (&text, elem.and_then(|n| link_integrity.get(&n))) {
-                        if !caches.css_failed.contains(&key) {
-                            let stored = caches.css_integrity.get(&key);
-                            let verdict = if stored.is_none() {
-                                None // being fetched again (see above)
-                            } else {
-                                Some(sri_allows(meta, crossorigin.as_deref(), url, sri_origin, stored.map(|(_, acao, acac)| (acao.as_deref(), acac.as_deref())), stored.map_or(t.as_bytes(), |(b, _, _)| &b[..])))
-                            };
-                            if verdict != Some(true) {
-                                if verdict == Some(false) {
-                                    refused.push(StyleRefusal { node: elem.unwrap(), blocked: true, csp: false, url: Some(url.clone()), source: String::new(), key: hash_of(&key) });
-                                }
-                                text = None;
+                    if let (Some(sheet), Some(meta)) = (entry.filter(|sheet| !sheet.failed && text.is_some()), elem.and_then(|n| link_integrity.get(&n))) {
+                        let verdict = sheet.integrity(meta, sheet.readable_by(url, *cors, &css_origin, self.fetcher.local_files));
+                        if verdict != Some(true) {
+                            // None: being fetched again (see above).
+                            if verdict == Some(false) {
+                                refused.push(StyleRefusal { node: elem.unwrap(), blocked: true, csp: false, url: Some(url.clone()), source: String::new(), key: hash_of(&key) });
                             }
+                            text = None;
                         }
                     }
-                    drop(caches);
                     text.map(|text| {
-                        parsed_sheet_cached(&text, media.as_deref(), &format!("{}{url}", self.load_stylesheets as u8), || {
+                        parsed_sheet_cached(&text, media.as_deref(), &format!("{import_key}{url}"), || {
                             let mut sheet = rabbithole_css::parse_stylesheet(&text);
                             sheet.base_url = Some(url.to_string());
-                            self.resolve_imports(&mut sheet, url, 0, env, blocking(elem));
+                            self.resolve_imports(&mut sheet, url, 0, env, blocking(elem), quirks);
                             wrap_media(sheet, media.as_deref())
                         })
                     })
@@ -1400,7 +1436,8 @@ impl Loader {
                         }
                         *seen += 1;
                     }
-                    h.finish() | 1
+                    // (An even id marks the `document.fonts` rules.)
+                    if matches!(s, Src::ScriptFaces(_)) { (h.finish() & !1) | 2 } else { h.finish() | 1 }
                 };
                 // `@scope` without a root scopes to the owner's parent
                 // (the host, when the owner is a shadow root's child).
@@ -1425,9 +1462,10 @@ impl Loader {
                 break;
             }
             self.fetch_css_into_cache(&level);
+            let origin = self.css_origin();
             let texts: Vec<_> = {
                 let caches = self.caches.lock().unwrap();
-                level.into_iter().filter_map(|r| caches.css.get(&r.url.without_fragment().to_string()).map(|t| (r, t.clone()))).collect()
+                level.into_iter().filter_map(|r| caches.css.get(&css_key(&r.url, r.cors, &origin)).map(|sheet| (r, sheet.text.clone()))).collect()
             };
             let mut next = Vec::new();
             for (parent, text) in texts {
@@ -1438,68 +1476,84 @@ impl Loader {
                     if let Rule::Import { href, query, supported, .. } = r {
                         if let Some(url) = css_import_url(&parent.url, href) {
                             let render_blocking = parent.render_blocking && *supported && query.evaluate_dpr(&env, self.device_pixel_ratio);
-                            next.push(CssRequest { url, render_blocking });
+                            next.push(CssRequest { url, render_blocking, cors: None });
                         }
                     }
                 }
             }
             let caches = self.caches.lock().unwrap();
-            next.retain(|r| !caches.css.contains_key(&r.url.without_fragment().to_string()));
+            next.retain(|r| !caches.css.contains_key(&css_key(&r.url, None, &origin)));
             drop(caches);
             next.dedup_by(|a, b| a.url == b.url);
             level = next;
         }
     }
 
+    pub(crate) fn css_request_key(&self, request: &CssRequest) -> String {
+        css_key(&request.url, request.cors, &self.css_origin())
+    }
+
+    /// The client origin of this loader's stylesheet requests.
+    fn css_origin(&self) -> String {
+        self.client_origin().unwrap_or_else(|| "null".into())
+    }
+
     fn fetch_css_into_cache(&self, urls: &[CssRequest]) {
         if urls.is_empty() {
             return;
         }
-        // Duplicate URLs share the request started by the first element.
+        let origin = self.css_origin();
+        // Duplicate requests share the one started by the first element.
         let mut seen = HashSet::new();
-        let requests: Vec<_> = urls.iter().filter(|r| seen.insert(&r.url)).map(|r| {
+        let (keys, requests): (Vec<_>, Vec<_>) = urls.iter().filter_map(|r| {
+            let key = css_key(&r.url, r.cors, &origin);
+            if !seen.insert(key.clone()) {
+                return None;
+            }
             let mut req = Request::get(r.url.clone()).with_dest(Destination::Style)
                 .with_referrer_policy(self.subresource_policy(&r.url)).with_render_blocking(r.render_blocking);
             req.referer = self.initiator.clone();
-            req
-        }).collect();
-        let results = self.fetcher.request_many(&requests, 6);
+            if let Some(credentials) = r.cors {
+                req.cors_from(&origin, credentials);
+            }
+            Some((key, (req, r.cors)))
+        }).unzip();
+        let (requests, cors): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
+        let results = self.fetcher.request_many_with_url_lists(&requests, 6);
         let mut caches = self.caches.lock().unwrap();
-        for (req, r) in requests.iter().zip(results) {
+        for (((key, req), cors), r) in keys.into_iter().zip(&requests).zip(cors).zip(results) {
             let u = &req.url;
-            let key = u.without_fragment().to_string();
-            match r {
-                Ok(resp) if resp.status < 400 => {
+            let sheet = match r {
+                // (Status 0 is an opaque answer, which no CORS request accepts.)
+                Ok((resp, urls)) if resp.status < 400 && (cors.is_none() || resp.status != 0) => {
                     let mime = resp.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-                    if u.is_http() && !mime.is_empty() && mime != "text/css" {
-                        caches.css_wrong_type.insert(key.clone());
+                    let raw = caches.css_want_integrity.contains(&key).then(|| Arc::from(resp.body.as_slice()));
+                    CssSheet {
+                        text: Arc::from(rabbithole_net::decode_css(&resp.body, resp.charset.as_deref())),
+                        failed: false,
+                        wrong_type: u.is_http() && !mime.is_empty() && mime != "text/css",
+                        // A CORS request that succeeded was allowed by every hop.
+                        access: ImageAccess { origins: response_origins(&resp, &urls), cors: cors.map(|credentials| (origin.clone(), credentials, true)) },
+                        raw,
                     }
-                    let text = rabbithole_net::decode_css(&resp.body, resp.charset.as_deref());
-                    if !caches.css_want_integrity.is_empty() && caches.css_want_integrity.contains(&key) {
-                        let acao = resp.header("access-control-allow-origin").map(str::to_string);
-                        let acac = resp.header("access-control-allow-credentials").map(str::to_string);
-                        caches.css_integrity.insert(key.clone(), (Arc::from(resp.body.as_slice()), acao, acac));
-                    }
-                    caches.css_failed.remove(&key);
-                    caches.css.insert(key, Arc::from(text));
                 }
                 other => {
                     if std::env::var_os("RH_DEBUG_FETCH").is_some() {
                         match &other {
-                            Ok(resp) => eprintln!("[fetch] css {u}: HTTP {}", resp.status),
+                            Ok((resp, _)) => eprintln!("[fetch] css {u}: HTTP {}", resp.status),
                             Err(e) => eprintln!("[fetch] css {u}: {e}"),
                         }
                     }
-                    caches.css_failed.insert(key.clone());
-                    caches.css.insert(key, Arc::from(""));
+                    CssSheet { text: Arc::from(""), failed: true, wrong_type: false, access: ImageAccess { origins: vec!["null".into()], cors: None }, raw: None }
                 }
-            }
+            };
+            caches.css.insert(key, Arc::new(sheet));
         }
     }
 
     /// Replace `@import` rules with the imported sheet's rules (wrapped in
     /// their media query), fetching as needed, up to a fixed depth.
-    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, depth: usize, env: MediaEnv, blocking: bool) {
+    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, depth: usize, env: MediaEnv, blocking: bool, quirks: bool) {
         if depth >= MAX_IMPORT_DEPTH || !self.load_stylesheets {
             Arc::make_mut(&mut sheet.rules).retain(|r| !matches!(r, Rule::Import { .. }));
             return;
@@ -1522,7 +1576,7 @@ impl Loader {
                 .iter()
                 .filter(|(_, u, _, _, supported)| *supported && !caches.css.contains_key(&u.without_fragment().to_string()))
                 .map(|(_, u, query, ..)| CssRequest {
-                    url: u.clone(), render_blocking: blocking && query.evaluate_dpr(&env, self.device_pixel_ratio),
+                    url: u.clone(), render_blocking: blocking && query.evaluate_dpr(&env, self.device_pixel_ratio), cors: None,
                 })
                 .collect()
         };
@@ -1534,12 +1588,13 @@ impl Loader {
             if let Some((idx, url, query, layer, supported)) = import_iter.peek().cloned() {
                 if idx == i {
                     import_iter.next();
-                    let text = if supported { self.caches.lock().unwrap().css.get(&url.without_fragment().to_string()).cloned() } else { None };
+                    let entry = if supported { self.caches.lock().unwrap().css.get(&css_key(&url, None, "")).cloned() } else { None };
+                    let text = entry.and_then(|sheet| sheet.applicable(quirks, &self.css_origin()));
                     if let Some(text) = text {
                         let mut imported = rabbithole_css::parse_stylesheet(&text);
                         imported.base_url = Some(url.to_string());
                         let child_blocking = blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
-                        self.resolve_imports(&mut imported, &url, depth + 1, env, child_blocking);
+                        self.resolve_imports(&mut imported, &url, depth + 1, env, child_blocking, quirks);
                         // Nested sheets keep their own base URL through a
                         // wrapper sheet: flatten rules but url() values were
                         // not rewritten, so remember the base per rule group.
@@ -2273,13 +2328,14 @@ impl Loader {
     /// One diagnostics line of what the shared caches hold.
     pub fn cache_report(&self) -> String {
         let c = self.caches.lock().unwrap();
-        let css: usize = c.css.values().map(|s| s.len()).sum();
+        let css: usize = c.css.values().map(|s| s.text.len()).sum();
         let fonts: usize = c.fonts.values().flatten().map(|f| f.len()).sum();
-        let integrity: usize = c.css_integrity.values().map(|(b, _, _)| b.len()).sum();
+        let raw: Vec<usize> = c.css.values().filter_map(|s| s.raw.as_ref().map(|b| b.len())).collect();
+        let integrity: usize = raw.iter().sum();
         let (hn, hb) = self.fetcher.net.cache.as_ref().map(|h| h.mem_stats()).unwrap_or((0, 0));
         format!(
             "css={}/{}KB fonts={}/{}KB css_integrity={}/{}KB documents={} http_mem={hn}/{}KB",
-            c.css.len(), css / 1024, c.fonts.len(), fonts / 1024, c.css_integrity.len(), integrity / 1024, c.documents.len(), hb / 1024
+            c.css.len(), css / 1024, c.fonts.len(), fonts / 1024, raw.len(), integrity / 1024, c.documents.len(), hb / 1024
         )
     }
 
@@ -2289,7 +2345,6 @@ impl Loader {
         let mut c = self.caches.lock().unwrap();
         c.css.retain(|_, v| Arc::strong_count(v) > 1);
         c.fonts.retain(|_, v| v.as_ref().is_some_and(|f| Arc::strong_count(f) > 1));
-        c.css_integrity.clear();
         c.documents.clear();
         drop(c);
         if force {
@@ -3085,7 +3140,10 @@ impl Engine {
     /// happens for a page without policy or refusals.
     fn apply_load_time_style_policy(&self, page: &mut Page, mut refusals: Vec<StyleRefusal>) {
         let (csp, header_len, first_meta) = page_csp_ordered(page);
-        if !csp.is_empty() {
+        // A sandboxed document's CORS sheets are asked for again under its
+        // own origin, which the load could not always know.
+        let opaque_cors = page.frame_origin_sandboxed && page.doc.descendants(Document::ROOT).any(|n| page.doc.is_element(n, "link") && page.doc.attr(n, "crossorigin").is_some());
+        if !csp.is_empty() || opaque_cors {
             let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
             refusals.clear();
             page.sheets = self.loader.for_files_of(page).collect_stylesheets(&page.doc, &page.base_url, page_media_env(page, self.scripting, self.device_pixel_ratio), Some(&origin), &csp, &mut refusals);
@@ -4395,6 +4453,8 @@ fn stylesheet_signature(doc: &Document) -> u64 {
                 1u8.hash(&mut h);
                 el.attr("href").hash(&mut h);
                 el.attr("media").hash(&mut h);
+                el.attr("crossorigin").hash(&mut h);
+                el.attr("integrity").hash(&mut h);
                 el.attr("disabled").is_some().hash(&mut h);
             }
             _ => {}

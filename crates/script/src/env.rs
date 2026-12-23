@@ -49,6 +49,17 @@ pub const SANDBOX_NO_DOWNLOADS: u32 = 8;
 /// Popups opened by the document keep its sandbox (no allow-popups-to-escape-sandbox).
 pub const SANDBOX_KEEP_IN_POPUPS: u32 = 16;
 
+/// What script may see of a linked stylesheet.
+#[derive(Debug, Clone)]
+pub enum LinkedSheet {
+    /// The text its CSSOM rules come from.
+    Text(std::sync::Arc<str>),
+    /// Loaded, but the document may not read its rules.
+    NotReadable,
+    /// Not fetched (yet), or refused.
+    NotLoaded,
+}
+
 pub trait HostEnv {
     fn indexed_db_registry(&self) -> Option<crate::IndexedDbRegistry> { None }
     /// Reserved client supplied when committing a service-worker navigation.
@@ -71,6 +82,9 @@ pub trait HostEnv {
     fn document_is_interactive(&self) -> bool { false }
     /// Effective origin, including inheritance by an initial about:blank.
     fn security_origin(&self) -> String { self.document_url().origin() }
+    /// The sheet of the stylesheet `<link>` element `node`, of this document
+    /// or of the scriptable frame `frame`, as script may see it.
+    fn linked_sheet(&mut self, _frame: Option<u64>, _node: NodeId) -> LinkedSheet { LinkedSheet::NotLoaded }
     /// The document has an opaque origin because a sandbox without
     /// `allow-same-origin` applies: no storage, cookies or `document.domain`.
     fn opaque_origin(&self) -> bool { false }
