@@ -564,6 +564,9 @@ pub struct LayoutBox {
     /// A fieldset's rendered legend: it sits on the border and gives the
     /// fieldset no baseline (HTML §15.3.12).
     pub(crate) rendered_legend: bool,
+    /// A table whose baselines are cell edges, none of its rows having a
+    /// baseline-aligned cell: only the table's own container uses them.
+    pub(crate) edge_baselines: bool,
     /// A box of a multi-column flow broken across columns: its fragments
     /// (`rect` is then their union; see `multicol.rs`).
     pub(crate) col_pieces: Option<Box<crate::multicol::ColPieces>>,
@@ -668,6 +671,7 @@ impl LayoutBox {
             fallback_text: false,
             ruby: 0,
             rendered_legend: false,
+            edge_baselines: false,
             wm_transform: None,
             motion_transform: std::cell::Cell::new(None),
             wm_kind: WmKind::Cw,
@@ -1288,6 +1292,11 @@ impl LayoutBox {
     }
 
     fn baseline_set(&self, last: bool) -> Option<f32> {
+        self.baseline_of(last, false)
+    }
+
+    /// `nested`: asked on behalf of an ancestor of the box's parent.
+    fn baseline_of(&self, last: bool, nested: bool) -> Option<f32> {
         // Layout containment suppresses the baselines (CSS Contain 2 §3.2):
         // one is synthesized.
         if self.wm_wrapper || self.style.contain_layout {
@@ -1300,10 +1309,10 @@ impl LayoutBox {
         match self.formatting {
             // A table's baselines are those of its first and last rows
             // (CSS 2.1 §17.5.3); its wrapper's captions have no say.
-            Formatting::Table if self.flex_baselines[set] != FLEX_BASELINE_UNSET => return Some(self.rect.y + f32::from_bits(self.flex_baselines[set])),
+            Formatting::Table if self.flex_baselines[set] != FLEX_BASELINE_UNSET && !(nested && self.edge_baselines) => return Some(self.rect.y + f32::from_bits(self.flex_baselines[set])),
             Formatting::TableWrapper => {
                 if let Some(table) = self.children.iter().find(|c| c.formatting == Formatting::Table) {
-                    return table.baseline_set(last);
+                    return table.baseline_of(last, nested);
                 }
             }
             Formatting::Flex | Formatting::Grid if self.flex_baselines[set] != FLEX_BASELINE_UNSET => {
@@ -1318,7 +1327,7 @@ impl LayoutBox {
         } else {
             let line = if last { self.lines.last() } else { self.lines.first() };
             line.map(|l| l.baseline).or_else(|| {
-                let of = |c: &LayoutBox| if c.is_in_flow() && !c.rendered_legend { c.baseline_set(last) } else { None };
+                let of = |c: &LayoutBox| if c.is_in_flow() && !c.rendered_legend { c.baseline_of(last, true) } else { None };
                 if last { self.children.iter().rev().find_map(of) } else { self.children.iter().find_map(of) }
             })
         };

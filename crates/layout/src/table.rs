@@ -1206,6 +1206,7 @@ impl<'a> Layouter<'a> {
             let cells = || g.cells.iter().filter(|c| c.row == r).map(|c| cell_ref(b, c));
             let aligned = cells().any(|c| baseline_aligned(&c.style) && !(cell_is_empty(c) && c.first_baseline().is_none()));
             let base = if aligned { Some(row_base[r]) } else { cells().map(|c| c.content_rect.bottom() - row_y[r]).reduce(f32::max) };
+            b.edge_baselines = !aligned;
             b.flex_baselines[set] = base.map_or(crate::tree::FLEX_BASELINE_UNSET, |base| (row_y[r] + base - b.rect.y).to_bits());
         }
         // Row groups span their rows.

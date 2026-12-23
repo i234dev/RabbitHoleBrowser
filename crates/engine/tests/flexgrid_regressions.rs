@@ -223,8 +223,16 @@ fn table_cells_ignore_min_and_max_height() {
 
 #[test]
 fn an_empty_cell_does_not_move_the_baseline_of_its_row() {
-    let html = "<!doctype html><style>body { margin: 0 } table { border-spacing: 0 } td { padding: 0; height: 40px; vertical-align: baseline; line-height: 20px }</style>\
-        <table><tr><td class=c><span id=a>x</span></td><td></td></tr></table>";
-    assert_eq!(offsets(html, "#a", "Height"), "20");
+    let html = "<!doctype html><style>body { margin: 0 } table { border-spacing: 0 } td { padding: 0; height: 40px; vertical-align: baseline; line-height: 0 } \
+        s { display: inline-block; width: 20px; height: 20px }</style><table><tr><td class=c><s></s></td><td></td></tr></table>";
+    assert_eq!(offsets(html, "s", "Top"), "0");
     assert_eq!(offsets(html, ".c", "Height"), "40");
+}
+
+#[test]
+fn an_inline_block_takes_no_baseline_from_the_cell_edges_of_a_table_inside_it() {
+    let html = "<!doctype html><style>body { margin: 0 } span { display: inline-block; width: 20px; height: 100px; vertical-align: baseline } \
+        table { border-spacing: 0 } td { padding: 0 } td div { height: 40px }</style>\
+        <span id=a></span><span id=b><table><tr><td><div></div></td></tr></table></span>";
+    assert_eq!(offsets(html, "#a, #b", "Top"), "0 0");
 }
