@@ -13,6 +13,17 @@ struct Key {
     signing: bool,
 }
 
+/// Fixes the extractability of an ECDH or ECDSA private key.
+pub(super) fn seal(realm: &mut Realm, id: ObjectId, extractable: bool) {
+    if let Some(key) = realm.host_data_mut::<Key>(id) { key.extractable &= extractable; }
+}
+
+/// The PKCS #8 bytes of a private key, for the message encoder only.
+pub(super) fn pkcs8(realm: &Realm, id: ObjectId) -> Option<Vec<u8>> {
+    let der: Pkcs8V1Der<'_> = realm.host_data::<Key>(id)?.private.as_der().ok()?;
+    Some(der.as_ref().to_vec())
+}
+
 fn curve(realm: &mut Realm, args: &[Value]) -> JsResult<&'static Algorithm> {
     match arg_str(realm, args, 0)?.as_str() {
         "P-256" => Ok(&agreement::ECDH_P256),
@@ -29,7 +40,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         PrivateKey::generate(algorithm)
             .map_err(|_| dom_exception(realm, "OperationError", "ECDH key generation failed"))?
     } else {
-        let bytes = buffer_source_bytes(realm, &arg(args, 2), "ECDH private key")?;
+        let bytes = super::key_bytes(realm, &arg(args, 2))?;
         match format.as_str() {
             "pkcs8" => PrivateKey::from_private_key_der(algorithm, &bytes),
             "scalar" => PrivateKey::from_private_key(algorithm, &bytes),

@@ -14,6 +14,22 @@ struct Key {
     extractable: bool,
 }
 
+/// Fixes the extractability of a private key: it can only be withdrawn.
+pub(super) fn seal(realm: &mut Realm, id: ObjectId, extractable: bool) {
+    if let Some(key) = realm.host_data_mut::<Key>(id) {
+        key.extractable &= extractable;
+    }
+}
+
+/// The PKCS #1 bytes of a key, for the message encoder only.
+pub(super) fn der(realm: &Realm, id: ObjectId, private: bool) -> Option<Vec<u8>> {
+    let key = realm.host_data::<Key>(id)?;
+    if private && !key.private {
+        return None;
+    }
+    encode(&key.rsa, private)
+}
+
 fn key_id(realm: &mut Realm, args: &[Value]) -> JsResult<ObjectId> {
     arg(args, 0)
         .as_object()
@@ -22,7 +38,7 @@ fn key_id(realm: &mut Realm, args: &[Value]) -> JsResult<ObjectId> {
 }
 
 fn import(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let der = buffer_source_bytes(realm, &arg(args, 0), "RSA key")?;
+    let der = super::key_bytes(realm, &arg(args, 0))?;
     let private = realm.to_boolean(&arg(args, 1));
     let extractable = realm.to_boolean(&arg(args, 2));
     // The PKCS #1 decoder consumes the whole input and owns its result.

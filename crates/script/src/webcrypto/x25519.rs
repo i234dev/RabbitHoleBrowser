@@ -1,5 +1,5 @@
 //! Reusable WebCrypto X25519 private keys and contribution-checked agreement.
-use crate::fetch::{buffer_source_bytes, make_array_buffer};
+use crate::fetch::make_array_buffer;
 use crate::host::arg;
 use crate::misc::dom_exception;
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
@@ -13,7 +13,7 @@ struct Key {
 }
 
 fn bytes32(realm: &mut Realm, value: &Value) -> JsResult<[u8; 32]> {
-    buffer_source_bytes(realm, value, "X25519 key")?.try_into()
+    super::key_bytes(realm, value)?.try_into()
         .map_err(|_| dom_exception(realm, "DataError", "X25519 keys must contain 32 bytes"))
 }
 

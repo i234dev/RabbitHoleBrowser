@@ -3,7 +3,7 @@
 // factory receiving the natives and the CryptoKey internal-slot accessors.
 (function (env) {
   'use strict';
-  const { N, makeKey, record, random, isSubtle } = env;
+  const { N, makeKey, record, isSubtle } = env;
   const g = globalThis;
   const err = (name, msg) => new g.DOMException(msg, name);
   const dataError = (msg) => err('DataError', msg || 'The key data is invalid');
@@ -44,7 +44,6 @@
     if ((size !== undefined && bytes.length !== size) || b64u(bytes) !== text) throw error();
     return bytes;
   }
-  const randomBytes = (n) => { const out = new Uint8Array(n); for (let i = 0; i < n; i += 65536) random(out.subarray(i, i + 65536)); return out; };
 
   // ---------------------------------------------------- Web IDL conversions
   function str(v) { return `${v}`; }
@@ -247,7 +246,9 @@
   function checkUsages(usages, allowed) {
     for (const u of usages) if (!allowed.includes(u)) throw syntaxError();
   }
-  const key = (type, algorithm, raw) => ({ type, algorithm, raw, extractable: false, usages: [] });
+  const key = (type, algorithm, raw) => ({ __proto__: null, type, algorithm, raw, extractable: false, usages: [] });
+  // The bytes of a key that may be exported (refused natively otherwise).
+  const keyBytes = (handle) => new Uint8Array(N.keyBytes(handle));
   function finish(r, extractable, usages) {
     r.extractable = !!extractable;
     r.usages = dedupe(usages);
@@ -327,141 +328,6 @@
   }
   const hmac = (hash, keyBytes, msg) => new Uint8Array(N.cryptoHmac(hash, keyBytes, msg));
 
-  // ------------------------------------------------------------------ AES
-  const SBOX = new Uint8Array(256), INV = new Uint8Array(256);
-  (() => {
-    let p = 1, q = 1;
-    do {
-      p = p ^ ((p << 1) & 0xff) ^ (p & 0x80 ? 0x1b : 0);
-      q ^= q << 1; q ^= q << 2; q ^= q << 4; q &= 0xff; if (q & 0x80) q ^= 0x09;
-      const x = q ^ ((q << 1) | (q >> 7)) & 0xff ^ ((q << 2) | (q >> 6)) & 0xff ^ ((q << 3) | (q >> 5)) & 0xff ^ ((q << 4) | (q >> 4)) & 0xff;
-      SBOX[p] = (x ^ 0x63) & 0xff;
-    } while (p !== 1);
-    SBOX[0] = 0x63;
-    for (let i = 0; i < 256; i++) INV[SBOX[i]] = i;
-  })();
-  const xt = (a) => ((a << 1) ^ (a & 0x80 ? 0x1b : 0)) & 0xff;
-  const mul = (a, b) => { let r = 0; while (b) { if (b & 1) r ^= a; a = xt(a); b >>= 1; } return r; };
-  function expandKey(k) {
-    const nk = k.length / 4, nr = nk + 6, w = new Uint8Array(16 * (nr + 1));
-    w.set(k);
-    let rcon = 1;
-    for (let i = nk; i < 4 * (nr + 1); i++) {
-      let t = w.slice((i - 1) * 4, i * 4);
-      if (i % nk === 0) { t = new Uint8Array([SBOX[t[1]] ^ rcon, SBOX[t[2]], SBOX[t[3]], SBOX[t[0]]]); rcon = xt(rcon); }
-      else if (nk > 6 && i % nk === 4) t = t.map((b) => SBOX[b]);
-      for (let j = 0; j < 4; j++) w[i * 4 + j] = w[(i - nk) * 4 + j] ^ t[j];
-    }
-    return { w, nr };
-  }
-  function encBlock(ks, input) {
-    const s = new Uint8Array(input);
-    const add = (r) => { for (let i = 0; i < 16; i++) s[i] ^= ks.w[r * 16 + i]; };
-    add(0);
-    for (let r = 1; r <= ks.nr; r++) {
-      for (let i = 0; i < 16; i++) s[i] = SBOX[s[i]];
-      const t = s.slice();
-      for (let c = 0; c < 4; c++) for (let rr = 0; rr < 4; rr++) s[c * 4 + rr] = t[((c + rr) % 4) * 4 + rr];
-      if (r !== ks.nr) {
-        for (let c = 0; c < 4; c++) {
-          const a = s.slice(c * 4, c * 4 + 4);
-          s[c * 4] = xt(a[0]) ^ xt(a[1]) ^ a[1] ^ a[2] ^ a[3];
-          s[c * 4 + 1] = a[0] ^ xt(a[1]) ^ xt(a[2]) ^ a[2] ^ a[3];
-          s[c * 4 + 2] = a[0] ^ a[1] ^ xt(a[2]) ^ xt(a[3]) ^ a[3];
-          s[c * 4 + 3] = xt(a[0]) ^ a[0] ^ a[1] ^ a[2] ^ xt(a[3]);
-        }
-      }
-      add(r);
-    }
-    return s;
-  }
-  function decBlock(ks, input) {
-    const s = new Uint8Array(input);
-    const add = (r) => { for (let i = 0; i < 16; i++) s[i] ^= ks.w[r * 16 + i]; };
-    add(ks.nr);
-    for (let r = ks.nr - 1; r >= 0; r--) {
-      const t = s.slice();
-      for (let c = 0; c < 4; c++) for (let rr = 0; rr < 4; rr++) s[((c + rr) % 4) * 4 + rr] = t[c * 4 + rr];
-      for (let i = 0; i < 16; i++) s[i] = INV[s[i]];
-      add(r);
-      if (r !== 0) {
-        for (let c = 0; c < 4; c++) {
-          const a = s.slice(c * 4, c * 4 + 4);
-          s[c * 4] = mul(a[0], 14) ^ mul(a[1], 11) ^ mul(a[2], 13) ^ mul(a[3], 9);
-          s[c * 4 + 1] = mul(a[0], 9) ^ mul(a[1], 14) ^ mul(a[2], 11) ^ mul(a[3], 13);
-          s[c * 4 + 2] = mul(a[0], 13) ^ mul(a[1], 9) ^ mul(a[2], 14) ^ mul(a[3], 11);
-          s[c * 4 + 3] = mul(a[0], 11) ^ mul(a[1], 13) ^ mul(a[2], 9) ^ mul(a[3], 14);
-        }
-      }
-    }
-    return s;
-  }
-  function cbc(k, iv, data, decrypt) {
-    if (iv.length !== 16) throw opError('The provided IV is not 16 bytes long.');
-    const ks = expandKey(k);
-    if (!decrypt) {
-      const padLen = 16 - (data.length % 16);
-      const p = new Uint8Array(data.length + padLen); p.set(data); p.fill(padLen, data.length);
-      const out = new Uint8Array(p.length);
-      let prev = iv;
-      for (let i = 0; i < p.length; i += 16) { const b = p.slice(i, i + 16); for (let j = 0; j < 16; j++) b[j] ^= prev[j]; prev = encBlock(ks, b); out.set(prev, i); }
-      return out;
-    }
-    if (data.length % 16 || !data.length) throw opError('The provided data is not a multiple of the block size.');
-    const out = new Uint8Array(data.length);
-    let prev = iv;
-    for (let i = 0; i < data.length; i += 16) { const c = data.slice(i, i + 16); const b = decBlock(ks, c); for (let j = 0; j < 16; j++) b[j] ^= prev[j]; out.set(b, i); prev = c; }
-    const n = out[out.length - 1];
-    if (n < 1 || n > 16 || out.slice(out.length - n).some((x) => x !== n)) throw opError('The decryption failed (bad padding).');
-    return out.slice(0, out.length - n);
-  }
-  function ctr(k, counter, data, length) {
-    if (counter.length !== 16) throw opError('The counter must be 16 bytes long.');
-    if (!length || length > 128) throw opError('Invalid AES-CTR counter length.');
-    if (length < 53 && Math.ceil(data.length / 16) > 2 ** length) throw opError('AES-CTR counter would repeat');
-    const ks = expandKey(k);
-    const block = new Uint8Array(counter);
-    const out = new Uint8Array(data.length);
-    for (let i = 0; i < data.length; i += 16) {
-      const ksb = encBlock(ks, block);
-      for (let j = 0; j < 16 && i + j < data.length; j++) out[i + j] = data[i + j] ^ ksb[j];
-      for (let kk = 15, bits = length; bits > 0; --kk, bits -= 8) {
-        const mask = (1 << Math.min(bits, 8)) - 1;
-        const low = (block[kk] + 1) & mask;
-        block[kk] = (block[kk] & ~mask) | low;
-        if (low) break;
-      }
-    }
-    return out;
-  }
-  function aesKw(k, data, unwrap) {
-    if (data.length % 8 || data.length < (unwrap ? 24 : 16)) throw opError('AES-KW data must be a multiple of 8 bytes.');
-    const ks = expandKey(k);
-    const IV = [0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6];
-    const xorT = (a, t) => { a[7] ^= t & 255; a[6] ^= (t >> 8) & 255; a[5] ^= (t >> 16) & 255; a[4] ^= (t >>> 24) & 255; };
-    if (!unwrap) {
-      const n = data.length / 8;
-      let a = new Uint8Array(IV);
-      const r = []; for (let i = 0; i < n; i++) r.push(data.slice(i * 8, i * 8 + 8));
-      for (let j = 0; j < 6; j++) for (let i = 0; i < n; i++) {
-        const b = encBlock(ks, concat(a, r[i]));
-        a = b.slice(0, 8); xorT(a, n * j + i + 1);
-        r[i] = b.slice(8);
-      }
-      return concat(a, ...r);
-    }
-    const n = data.length / 8 - 1;
-    let a = data.slice(0, 8);
-    const r = []; for (let i = 0; i < n; i++) r.push(data.slice(8 + i * 8, 16 + i * 8));
-    for (let j = 5; j >= 0; j--) for (let i = n - 1; i >= 0; i--) {
-      const aa = new Uint8Array(a); xorT(aa, n * j + i + 1);
-      const b = decBlock(ks, concat(aa, r[i]));
-      a = b.slice(0, 8); r[i] = b.slice(8);
-    }
-    if (a.some((x, i) => x !== IV[i])) throw opError('AES-KW integrity check failed.');
-    return concat(...r);
-  }
-
   const ALG = { __proto__: null };
   const SECRET_USAGES = ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'];
 
@@ -479,9 +345,9 @@
     return bytes;
   }
   function exportOct(format, r, rawAllowed, alg) {
-    if (format === 'raw-secret' || (format === 'raw' && rawAllowed)) return ab(r.raw);
+    if (format === 'raw-secret' || (format === 'raw' && rawAllowed)) return ab(keyBytes(r.raw));
     if (format === 'jwk') {
-      const jwk = { kty: 'oct', k: b64u(r.raw) };
+      const jwk = { kty: 'oct', k: b64u(keyBytes(r.raw)) };
       if (alg) jwk.alg = alg;
       jwk.key_ops = r.usages.slice();
       jwk.ext = r.extractable;
@@ -498,7 +364,7 @@
       generate(a, extractable, usages) {
         checkUsages(usages, allowed);
         if (![128, 192, 256].includes(a.length)) throw opError('AES key length must be 128, 192 or 256 bits.');
-        return key('secret', { name, length: a.length }, randomBytes(a.length / 8));
+        return key('secret', { name, length: a.length }, N.keyRandom(a.length / 8));
       },
       importKey(format, data, a, extractable, usages) {
         checkUsages(usages, allowed);
@@ -509,16 +375,16 @@
         if (![16, 24, 32].includes(bytes.length)) throw dataError('AES key data must be 128, 192 or 256 bits');
         return key('secret', { name, length: bytes.length * 8 }, bytes);
       },
-      exportKey: (format, r) => exportOct(format, r, level2, `A${r.raw.length * 8}${suffix}`),
+      exportKey: (format, r) => exportOct(format, r, level2, `A${N.keyLength(r.raw) * 8}${suffix}`),
       keyLength(a) {
         if (![128, 192, 256].includes(a.length)) throw opError('AES key length must be 128, 192 or 256 bits.');
         return a.length;
       },
     };
   }
-  ALG['AES-CBC'].encrypt = (a, r, data) => cbc(r.raw, a.iv, data, false);
-  ALG['AES-CBC'].decrypt = (a, r, data) => cbc(r.raw, a.iv, data, true);
-  ALG['AES-CTR'].encrypt = ALG['AES-CTR'].decrypt = (a, r, data) => ctr(r.raw, a.counter, data, a.length);
+  ALG['AES-CBC'].encrypt = (a, r, data) => new Uint8Array(N.aesCbc(r.raw, a.iv, data, false));
+  ALG['AES-CBC'].decrypt = (a, r, data) => new Uint8Array(N.aesCbc(r.raw, a.iv, data, true));
+  ALG['AES-CTR'].encrypt = ALG['AES-CTR'].decrypt = (a, r, data) => new Uint8Array(N.aesCtr(r.raw, a.counter, data, a.length));
   function gcm(a, r, data, decrypt) {
     const tag = a.tagLength === undefined ? 128 : a.tagLength;
     if (![32, 64, 96, 104, 112, 120, 128].includes(tag)) throw opError('Invalid tag length.');
@@ -536,13 +402,13 @@
   }
   ALG['AES-OCB'].encrypt = (a, r, data) => ocb(a, r, data, false);
   ALG['AES-OCB'].decrypt = (a, r, data) => ocb(a, r, data, true);
-  ALG['AES-KW'].wrap = (a, r, data) => aesKw(r.raw, data, false);
-  ALG['AES-KW'].unwrap = (a, r, data) => aesKw(r.raw, data, true);
+  ALG['AES-KW'].wrap = (a, r, data) => new Uint8Array(N.aesKw(r.raw, data, false));
+  ALG['AES-KW'].unwrap = (a, r, data) => new Uint8Array(N.aesKw(r.raw, data, true));
 
   ALG['ChaCha20-Poly1305'] = {
     generate(a, extractable, usages) {
       checkUsages(usages, SECRET_USAGES);
-      return key('secret', { name: 'ChaCha20-Poly1305' }, randomBytes(32));
+      return key('secret', { name: 'ChaCha20-Poly1305' }, N.keyRandom(32));
     },
     importKey(format, data, a, extractable, usages) {
       checkUsages(usages, SECRET_USAGES);
@@ -574,8 +440,7 @@
       if (a.length === undefined) length = HASH_INFO[hash][0] * 8;
       else if (a.length) length = a.length;
       else throw opError('HMAC key length must not be zero');
-      const bytes = randomBytes(Math.ceil(length / 8));
-      if (length % 8) bytes[bytes.length - 1] &= 0xff << (8 - length % 8);
+      const bytes = N.keyRandom(Math.ceil(length / 8), length);
       return key('secret', { name: 'HMAC', length, hash: { name: hash } }, bytes);
     },
     importKey(format, data, a, extractable, usages) {
@@ -611,7 +476,7 @@
         checkUsages(usages, ['sign', 'verify']);
         const length = a.length === undefined ? level : a.length;
         if (length % 8) throw notSupported('KMAC key lengths must be a multiple of 8 bits');
-        return key('secret', { name, length }, randomBytes(length / 8));
+        return key('secret', { name, length }, N.keyRandom(length / 8));
       },
       importKey(format, data, a, extractable, usages) {
         checkUsages(usages, ['sign', 'verify']);
@@ -890,7 +755,7 @@
     if (typeof value !== 'string' || value.length !== Math.ceil(size * 4 / 3)) throw ecError();
     return keyPart(value, size, ecError);
   };
-  const ecPrivateFromHandle = (handle) => ({ handle, point: new Uint8Array(N.ecdhExport(handle, 'public')) });
+  const ecPrivateFromHandle = (handle) => ({ __proto__: null, handle, point: new Uint8Array(N.ecdhExport(handle, 'public')) });
   for (const name of EC) {
     const signing = name === 'ECDSA';
     const privateOps = signing ? ['sign'] : ['deriveBits', 'deriveKey'];
@@ -1009,11 +874,11 @@
     const privateOps = info.sign ? ['sign'] : ['deriveBits', 'deriveKey'];
     const publicOps = info.sign ? ['verify'] : [];
     const oid = Uint8Array.of(6, 3, 0x2b, 0x65, info.oid);
-    const privateKey = (secret, pub) => key('private', { name }, { secret, pub: pub || okpPublic(name, secret) });
+    const privateKey = (secret, pub) => key('private', { name }, { __proto__: null, secret, pub: pub || okpPublic(name, secret) });
     ALG[name] = {
       generate(a, extractable, usages) {
         checkUsages(usages, [...privateOps, ...publicOps]);
-        const priv = privateKey(randomBytes(info.size));
+        const priv = privateKey(N.keyRandom(info.size));
         priv.extractable = extractable; priv.usages = usages.filter((u) => privateOps.includes(u));
         const pub = key('public', { name }, priv.raw.pub);
         pub.extractable = true; pub.usages = usages.filter((u) => publicOps.includes(u));
@@ -1057,7 +922,7 @@
         if (format === 'jwk') {
           const jwk = { kty: 'OKP', crv: name, x: b64u(pub) };
           if (info.sign) jwk.alg = name;
-          if (priv) jwk.d = b64u(r.raw.secret);
+          if (priv) jwk.d = b64u(keyBytes(r.raw.secret));
           jwk.key_ops = r.usages.slice();
           jwk.ext = r.extractable;
           return jwk;
@@ -1065,8 +930,8 @@
         if ((format === 'raw' || format === 'raw-public' || format === 'spki') && !priv) {
           return format === 'spki' ? ab(der(0x30, concat(der(0x30, oid), der(3, concat(Uint8Array.of(0), pub))))) : ab(pub);
         }
-        if (format === 'raw-seed' && priv) return ab(r.raw.secret);
-        if (format === 'pkcs8' && priv) return ab(encodePkcs8(oid, der(4, r.raw.secret)));
+        if (format === 'raw-seed' && priv) return ab(keyBytes(r.raw.secret));
+        if (format === 'pkcs8' && priv) return ab(encodePkcs8(oid, der(4, keyBytes(r.raw.secret))));
         if (['raw', 'raw-public', 'spki', 'raw-seed', 'pkcs8'].includes(format)) throw accessError('The key type cannot be exported in this format');
         throw notSupported('Unsupported key format');
       },
@@ -1121,11 +986,11 @@
     const publicOps = info.kem ? ['encapsulateKey', 'encapsulateBits'] : ['verify'];
     const oid = info.oid && Uint8Array.of(6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, info.oid >> 8, info.oid & 0xff);
     const formats = oid ? ['spki', 'pkcs8', 'raw-public', 'raw-seed', 'jwk'] : ['raw-public', 'raw-seed', 'jwk'];
-    const privateKey = (seed) => key('private', { name }, { seed, pub: new Uint8Array(N.pqPublic(name, seed)) });
+    const privateKey = (seed) => key('private', { name }, { __proto__: null, seed, pub: new Uint8Array(N.pqPublic(name, seed)) });
     ALG[name] = {
       generate(a, extractable, usages) {
         checkUsages(usages, [...privateOps, ...publicOps]);
-        const priv = privateKey(randomBytes(info.seed));
+        const priv = privateKey(N.keyRandom(info.seed));
         priv.extractable = extractable; priv.usages = usages.filter((u) => privateOps.includes(u));
         const pub = key('public', { name }, priv.raw.pub);
         pub.extractable = true; pub.usages = usages.filter((u) => publicOps.includes(u));
@@ -1182,16 +1047,16 @@
         if (!formats.includes(format)) throw notSupported('Unsupported key format');
         if (format === 'jwk') {
           const jwk = { kty: 'AKP', alg: name, pub: b64u(priv ? r.raw.pub : r.raw) };
-          if (priv) jwk.priv = b64u(r.raw.seed);
+          if (priv) jwk.priv = b64u(keyBytes(r.raw.seed));
           jwk.key_ops = r.usages.slice();
           jwk.ext = r.extractable;
           return jwk;
         }
         if ((format === 'spki' || format === 'raw-public') !== !priv) throw accessError('The key type cannot be exported in this format');
         if (format === 'raw-public') return ab(r.raw);
-        if (format === 'raw-seed') return ab(r.raw.seed);
+        if (format === 'raw-seed') return ab(keyBytes(r.raw.seed));
         if (format === 'spki') return ab(encodeSpki(oid, r.raw));
-        return ab(encodePkcs8(oid, der(0x80, r.raw.seed)));
+        return ab(encodePkcs8(oid, der(0x80, keyBytes(r.raw.seed))));
       },
       publicKey: (r) => key('public', { name }, r.raw.pub),
     };
@@ -1258,7 +1123,7 @@
   };
   function checkKeyFor(r, name, usage) {
     if (r.algorithm.name !== name) throw accessError('The requested operation is not valid for the provided key');
-    if (!r.usages.includes(usage)) throw accessError(`The key does not allow the '${usage}' operation`);
+    if (!N.keyAllows(r.state, usage)) throw accessError(`The key does not allow the '${usage}' operation`);
   }
   function emptyUsageCheck(r) {
     if ((r.type === 'secret' || r.type === 'private') && !r.usages.length) throw syntaxError('Usages cannot be empty when creating a key.');
@@ -1275,7 +1140,7 @@
   function exportOp(format, k) {
     const r = record(k);
     if (!registered('exportKey', r.algorithm.name)) throw notSupported('The key algorithm does not support export');
-    if (!r.extractable) throw accessError('key is not extractable');
+    if (!N.keyExtractable(r.state)) throw accessError('key is not extractable');
     return ALG[r.algorithm.name].exportKey(format, r);
   }
   function keyDataFor(format, keyData) {
@@ -1580,24 +1445,34 @@
   }
 
   // -------------------------------------------------------- serialization
+  const isRsa = (name) => name === 'RSA-OAEP' || name === 'RSA-PSS' || name === 'RSASSA-PKCS1-v1_5';
+  const isOkp = (name) => name === 'Ed25519' || name === 'Ed448' || name === 'X25519' || name === 'X448';
+  const isPq = (name) => name[0] === 'M' && name[1] === 'L' && name[2] === '-';
   function serialize(r) {
     let raw = r.raw, kind = 'bytes';
     const name = r.algorithm.name;
-    if (RSA.includes(name)) { raw = new Uint8Array(N.rsaExport(r.raw, r.type === 'private')); kind = 'rsa'; }
-    else if (EC.includes(name) && r.type === 'private') { raw = new Uint8Array(N.ecdhExport(r.raw.handle, 'pkcs8')); kind = 'ec'; }
-    else if (r.type === 'private' && (OKP.includes(name) || PQ[name])) { raw = r.raw.secret || r.raw.seed; kind = 'seed'; }
+    // Private material stays in opaque handles: only the message encoder
+    // writes it out, whether or not the key is extractable.
+    // Names are compared one by one: a script's replacement of a list method
+    // must not change what is stored.
+    if (isRsa(name)) { raw = N.keyCarry(r.raw, r.type === 'private'); kind = 'rsa'; }
+    else if ((name === 'ECDH' || name === 'ECDSA') && r.type === 'private') { raw = N.keyCarry(r.raw.handle, true); kind = 'ec'; }
+    else if (r.type === 'private' && name !== 'HMAC' && (isOkp(name) || isPq(name))) { raw = isOkp(name) ? r.raw.secret : r.raw.seed; kind = 'seed'; }
     const algorithm = { ...r.algorithm };
     if (algorithm.publicExponent) algorithm.publicExponent = Array.from(algorithm.publicExponent);
-    return { type: r.type, extractable: r.extractable, usages: r.usages.slice(), algorithm, kind, raw: Array.from(raw) };
+    return { type: r.type, extractable: r.extractable, usages: r.usages.slice(), algorithm, kind, raw: raw instanceof Uint8Array ? Array.from(raw) : raw };
   }
   function deserialize(d) {
     const algorithm = { ...d.algorithm };
     if (algorithm.publicExponent) algorithm.publicExponent = Uint8Array.from(algorithm.publicExponent);
-    const name = algorithm.name, bytes = Uint8Array.from(d.raw);
+    const name = algorithm.name;
+    // Anything but a public key goes into a handle without becoming a
+    // script-visible array of bytes.
+    const bytes = d.type === 'public' && d.kind !== 'rsa' ? Uint8Array.from(d.raw) : N.keySecret(d.raw);
     let raw = bytes;
     if (d.kind === 'rsa') raw = N.rsaImport(bytes, d.type === 'private', true);
     else if (d.kind === 'ec') raw = ecPrivateFromHandle(N.ecdhKey(algorithm.namedCurve, 'pkcs8', bytes, true, name === 'ECDSA'));
-    else if (d.kind === 'seed') raw = OKP.includes(name) ? { secret: bytes, pub: okpPublic(name, bytes) } : { seed: bytes, pub: new Uint8Array(N.pqPublic(name, bytes)) };
+    else if (d.kind === 'seed') raw = isOkp(name) ? { __proto__: null, secret: bytes, pub: okpPublic(name, bytes) } : { __proto__: null, seed: bytes, pub: new Uint8Array(N.pqPublic(name, bytes)) };
     return makeKey({ type: d.type, extractable: d.extractable, algorithm, usages: d.usages, raw });
   }
 

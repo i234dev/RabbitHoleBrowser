@@ -40,12 +40,34 @@
     }
     return out;
   }
+  // Secret bytes become an opaque native handle, which also holds whether they
+  // may be exported; a second native handle holds what the key may be used for.
+  const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+  const createObject = Object.create, freeze = Object.freeze;
+  const keyPrototype = CryptoKey.prototype;
+  const ByteArray = Uint8Array;
+  const isBytes = Function.prototype[Symbol.hasInstance].bind(ByteArray);
+  const hidden = (x) => (isBytes(x) ? N.keySecret(x) : x);
+  const PARTS = ['secret', 'seed', 'handle'];
   // r: { type, extractable, algorithm, usages, raw }
   function makeKey(r) {
-    const key = Object.create(CryptoKey.prototype);
-    r.algorithmObject = copyAlgorithm(r.algorithm);
-    r.usagesObject = Object.freeze(r.usages.slice());
-    remember(key, r);
+    const key = createObject(keyPrototype);
+    const extractable = !!r.extractable;
+    let raw = r.type === 'secret' ? hidden(r.raw) : r.raw;
+    if (raw !== null && typeof raw === 'object' && !isBytes(raw)) {
+      N.keySeal(raw, extractable);
+      for (let i = 0; i < PARTS.length; i++) {
+        const name = PARTS[i];
+        if (!hasOwn(raw, name)) continue;
+        raw[name] = hidden(raw[name]);
+        N.keySeal(raw[name], extractable);
+      }
+    }
+    remember(key, {
+      __proto__: null, type: r.type, extractable, algorithm: r.algorithm, usages: r.usages, raw,
+      state: N.keyState(extractable, r.usages),
+      algorithmObject: copyAlgorithm(r.algorithm), usagesObject: freeze(r.usages.slice()),
+    });
     return key;
   }
 

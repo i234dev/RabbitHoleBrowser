@@ -6,6 +6,7 @@ mod ecdh;
 mod ecdsa;
 mod gcm;
 mod keccak;
+mod keys;
 mod ocb;
 mod owned;
 mod pq;
@@ -14,6 +15,7 @@ mod x25519;
 
 use crate::fetch::{buffer_source_bytes, make_array_buffer};
 use crate::host::{arg, arg_str};
+use rabbithole_js::builtins::json::SecretBytes;
 use rabbithole_js::{JsResult, ObjectId, Realm, Value, V};
 use ring::{digest, hmac, rand::{SecureRandom, SystemRandom}, signature::{self, Ed25519KeyPair, KeyPair}};
 
@@ -60,6 +62,14 @@ fn copy_buffer(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     Ok(make_array_buffer(realm, bytes))
 }
 
+/// A key or data argument: the bytes of a key handle, or of a BufferSource.
+pub(super) fn key_bytes(realm: &mut Realm, value: &Value) -> JsResult<Vec<u8>> {
+    if let Some(data) = value.as_object().and_then(|id| realm.host_data::<SecretBytes>(id)) {
+        return Ok(data.bytes.clone());
+    }
+    buffer_source_bytes(realm, value, "WebCrypto")
+}
+
 fn hash(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let (algorithm, _) = algorithms(realm, args)?;
     let data = buffer_source_bytes(realm, &arg(args, 1), "digest")?;
@@ -68,8 +78,8 @@ fn hash(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 
 fn mac(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let (_, algorithm) = algorithms(realm, args)?;
-    let key = hmac::Key::new(algorithm, &buffer_source_bytes(realm, &arg(args, 1), "HMAC")?);
-    let data = buffer_source_bytes(realm, &arg(args, 2), "HMAC")?;
+    let key = hmac::Key::new(algorithm, &key_bytes(realm, &arg(args, 1))?);
+    let data = key_bytes(realm, &arg(args, 2))?;
     if args.len() > 3 {
         let sig = buffer_source_bytes(realm, &arg(args, 3), "HMAC")?;
         return Ok(Value::Bool(hmac::verify(&key, &data, &sig).is_ok()));
@@ -122,7 +132,7 @@ impl Pbkdf2 {
 
 fn pbkdf_start(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let (_, algorithm) = algorithms(realm, args)?;
-    let key = hmac::Key::new(algorithm, &buffer_source_bytes(realm, &arg(args, 1), "PBKDF2")?);
+    let key = hmac::Key::new(algorithm, &key_bytes(realm, &arg(args, 1))?);
     let salt = buffer_source_bytes(realm, &arg(args, 2), "PBKDF2")?;
     let iterations = realm.to_number(arg(args, 3))? as u32;
     let length = realm.to_number(arg(args, 4))? as usize;
@@ -151,7 +161,7 @@ fn ed_key(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     if arg(args, 0).is_nullish() {
         SystemRandom::new().fill(&mut seed).map_err(|_| crate::misc::dom_exception(realm, "OperationError", "Secure random generation failed"))?;
     } else {
-        seed = buffer_source_bytes(realm, &arg(args, 0), "Ed25519 seed")?.try_into()
+        seed = key_bytes(realm, &arg(args, 0))?.try_into()
             .map_err(|_| crate::misc::dom_exception(realm, "DataError", "Wrong Ed25519 seed length"))?;
     }
     let pair = if arg(args, 1).is_nullish() {
@@ -199,7 +209,7 @@ fn ed_verify(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 fn aes_gcm(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let key = buffer_source_bytes(realm, &arg(args, 0), "AES-GCM key")?;
+    let key = key_bytes(realm, &arg(args, 0))?;
     let iv = buffer_source_bytes(realm, &arg(args, 1), "AES-GCM IV")?;
     let data = buffer_source_bytes(realm, &arg(args, 2), "AES-GCM data")?;
     let aad = buffer_source_bytes(realm, &arg(args, 3), "AES-GCM additional data")?;
@@ -212,7 +222,7 @@ fn aes_gcm(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 
 fn chacha20_poly1305(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-    let key = buffer_source_bytes(realm, &arg(args, 0), "ChaCha20-Poly1305 key")?;
+    let key = key_bytes(realm, &arg(args, 0))?;
     let iv = buffer_source_bytes(realm, &arg(args, 1), "ChaCha20-Poly1305 IV")?;
     let mut data = buffer_source_bytes(realm, &arg(args, 2), "ChaCha20-Poly1305 data")?;
     let aad = buffer_source_bytes(realm, &arg(args, 3), "ChaCha20-Poly1305 additional data")?;
@@ -235,7 +245,7 @@ fn chacha20_poly1305(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Va
 fn bytes_at(realm: &mut Realm, args: &[Value], i: usize) -> JsResult<Vec<u8>> {
     let value = arg(args, i);
     if value.is_nullish() { return Ok(Vec::new()); }
-    buffer_source_bytes(realm, &value, "WebCrypto")
+    key_bytes(realm, &value)
 }
 
 fn length_at(realm: &mut Realm, args: &[Value], i: usize) -> JsResult<usize> {
@@ -341,6 +351,7 @@ fn implementation(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
 }
 
 pub(crate) fn install(realm: &mut Realm, internals: ObjectId) {
+    keys::install(realm, internals);
     ecdh::install(realm, internals);
     rsa::install(realm, internals);
     x25519::install(realm, internals);

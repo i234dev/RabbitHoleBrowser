@@ -4,7 +4,7 @@
 //! expanded by AWS-LC for each operation.
 use super::keccak;
 use super::owned::Owned;
-use crate::fetch::{buffer_source_bytes, make_array_buffer};
+use crate::fetch::make_array_buffer;
 use crate::host::{arg, arg_str};
 use crate::misc::dom_exception;
 use aws_lc_sys as lc;
@@ -260,7 +260,7 @@ fn dsa_verify(nid: i32, pk: &[u8], msg: &[u8], sig: &[u8], context: &[u8]) -> bo
 // ---------------------------------------------------------------- bindings
 
 fn bytes(realm: &mut Realm, args: &[Value], i: usize) -> JsResult<Vec<u8>> {
-    buffer_source_bytes(realm, &arg(args, i), "WebCrypto")
+    super::key_bytes(realm, &arg(args, i))
 }
 
 fn failed(realm: &mut Realm, what: &str) -> Value {
