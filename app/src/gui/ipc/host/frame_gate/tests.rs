@@ -1,4 +1,7 @@
+use rabbithole_engine::net::Initiator;
 use super::*;
+use crate::gui::ipc::embedding::Delegation;
+use rabbithole_engine::FrameContainer;
 use crate::gui::ipc::policy::plan_net;
 use rabbithole_engine::net::{orb, Body, CacheMode, CredentialsMode, RedirectNext, ReferrerPolicy};
 
@@ -19,6 +22,7 @@ fn tab() -> EmbeddedTab {
         scripts_disabled: false,
         forms_disabled: false,
         frame_policy: Vec::new(),
+        delegation: Default::default(),
     })
 }
 
@@ -40,7 +44,7 @@ fn authorize_consumes_one_navigation_and_uses_the_browser_request() {
     let tab = tab();
     assert_eq!(tab.top().unwrap().origin(), OUTER);
     let mut trusted = frame_post();
-    trusted.initiator = Some(url(OUTER));
+    trusted.set_client(Initiator::of(&url(OUTER)));
     trusted.referer = Some(url(OUTER));
     trusted.referrer_policy = ReferrerPolicy::Origin;
     trusted.cache = CacheMode::NoStore;
@@ -56,7 +60,7 @@ fn authorize_consumes_one_navigation_and_uses_the_browser_request() {
 
     candidate.dest = Destination::IFrame;
     candidate.body.as_mut().unwrap().data = b"sample=changed".to_vec();
-    candidate.initiator = Some(url(FOREIGN));
+    candidate.set_client(Initiator::of(&url(FOREIGN)));
     candidate.referer = Some(url(FOREIGN));
     candidate.headers.push(("Cookie".into(), "fixture=changed".into()));
     candidate.cache = CacheMode::Default;
@@ -64,8 +68,8 @@ fn authorize_consumes_one_navigation_and_uses_the_browser_request() {
     let used = tab.authorized(&candidate).unwrap();
     assert_eq!(used.url, trusted.url);
     assert_eq!(used.method, "POST");
-    assert_eq!(used.body.unwrap().data.as_slice(), b"sample=trusted");
-    assert_eq!(used.initiator, trusted.initiator);
+    assert_eq!(used.body.clone().unwrap().data.as_slice(), b"sample=trusted");
+    assert_eq!(used.client(), trusted.client());
     assert_eq!(used.referer, trusted.referer);
     assert_eq!(used.referrer_policy, ReferrerPolicy::Origin);
     assert_eq!(used.cache, CacheMode::NoStore);
@@ -188,7 +192,7 @@ fn local_post_redirect_and_unwatched_main_frame_cannot_request_a_handoff() {
 fn forged_initiator_and_headers_cannot_change_opaque_response_classification() {
     let mut request = Request::get(url(FOREIGN)).with_dest(Destination::Image)
         .with_mode(RequestMode::NoCors, CredentialsMode::Include);
-    request.initiator = Some(url(FOREIGN));
+    request.set_client(Initiator::of(&url(FOREIGN)));
     request.referer = Some(url(FOREIGN));
     request.headers = vec![
         ("Cookie".into(), "fixture=1".into()),
@@ -204,7 +208,7 @@ fn forged_initiator_and_headers_cannot_change_opaque_response_classification() {
     assert!(!plan.credentials);
     Boundary::install(scope(), &mut plan, false).unwrap();
     let request = plan.request;
-    assert_eq!(request.initiator.as_ref().unwrap().origin(), SITE);
+    assert_eq!(request.client().creator().unwrap().origin(), SITE);
     assert!(request.referer.is_none());
     assert_eq!(request.credentials, CredentialsMode::Omit);
     assert_eq!(request.cache, CacheMode::NoStore);
@@ -212,8 +216,8 @@ fn forged_initiator_and_headers_cannot_change_opaque_response_classification() {
     let meta = orb::Meta {
         mode: request.mode,
         dest: request.dest,
-        initiator: request.initiator.as_ref(),
-        url_list: &[request.url],
+        client: request.client(),
+        url_list: &[request.url.clone()],
         status: 200,
         headers: &[("content-type".into(), "text/html".into()), ("x-content-type-options".into(), "nosniff".into())],
     };
@@ -292,12 +296,12 @@ fn validate_browser_transport_before_sending_requests() {
 fn websocket_handshake_requires_the_authenticated_site_and_valid_protocols() {
     let own = url(CHILD);
     let endpoint = url("wss://other.test/channel");
-    assert!(socket_allowed(&scope(), &endpoint, &["json.v2".into()], Some(&own)));
-    assert!(!socket_allowed(&scope(), &endpoint, &[], None));
-    assert!(!socket_allowed(&scope(), &endpoint, &[], Some(&url(FOREIGN))));
-    assert!(!socket_allowed(&scope(), &endpoint, &["invalid token".into()], Some(&own)));
-    assert!(!socket_allowed(&scope(), &url("wss://user@other.test/"), &[], Some(&own)));
-    assert!(!socket_allowed(&scope(), &url("wss://other.test/#invalid"), &[], Some(&own)));
+    assert!(socket_allowed(&scope(), &endpoint, &["json.v2".into()], &Initiator::of(&own)));
+    assert!(!socket_allowed(&scope(), &endpoint, &[], &Initiator::default()));
+    assert!(!socket_allowed(&scope(), &endpoint, &[], &Initiator::of(&url(FOREIGN))));
+    assert!(!socket_allowed(&scope(), &endpoint, &["invalid token".into()], &Initiator::of(&own)));
+    assert!(!socket_allowed(&scope(), &url("wss://user@other.test/"), &[], &Initiator::of(&own)));
+    assert!(!socket_allowed(&scope(), &url("wss://other.test/#invalid"), &[], &Initiator::of(&own)));
 }
 
 #[test]
@@ -318,4 +322,97 @@ fn a_stopped_or_blocked_fetch_cannot_grant_a_late_commit() {
     assert!(tab.approve(&child, &[("X-Frame-Options".into(), "DENY".into())]).is_err());
     assert!(tab.approve(&child, &[]).is_err());
     assert!(!tab.take_commit(&child));
+}
+
+/// The frame at `ancestors` in an owner the browser knows as `owner`, which
+/// reports these container attributes.
+fn delegating(owner: Sender, allow: &str, allowfullscreen: bool) -> EmbeddedTab {
+    let mut tab = tab();
+    tab.params.ancestors = vec![OUTER.into()];
+    tab.params.delegation = Delegation {
+        owner,
+        containers: vec![FrameContainer {
+            allow: Some(allow.into()), allowfullscreen, declared_origin: SITE.into(), header: None,
+        }],
+    };
+    tab
+}
+
+fn owner(header: Option<&str>) -> Sender {
+    Sender { granted: ALL_FEATURES, header: header.map(str::to_string) }
+}
+
+fn has(set: FeatureSet, feature: &str) -> bool {
+    set & rabbithole_engine::feature_bit(feature).unwrap().0 != 0
+}
+
+fn respond(tab: &EmbeddedTab, to: &str, headers: &[(String, String)]) -> FeatureSet {
+    let request = frame_get(to);
+    expect(tab, &request);
+    tab.authorized(&request).unwrap();
+    tab.approve(&request.url, headers).unwrap()
+}
+
+#[test]
+fn the_browser_decides_an_embedded_documents_features_at_approval() {
+    let allow = "autoplay; camera; microphone";
+    let tab = delegating(owner(Some("microphone=()")), allow, true);
+    assert_eq!(tab.sender(), Sender::default());
+    let set = respond(&tab, CHILD, &[]);
+    assert!(has(set, "autoplay") && has(set, "camera") && has(set, "fullscreen"));
+    assert!(!has(set, "microphone") && !has(set, "geolocation"));
+    assert_eq!(tab.sender(), Sender { granted: set, header: None });
+    // Redirected or navigated to another site: a bare entry stays behind.
+    let set = respond(&delegating(owner(None), allow, true), FOREIGN, &[]);
+    assert!(!has(set, "autoplay") && !has(set, "camera") && has(set, "fullscreen"));
+    // The child's own header is what it may pass on further.
+    let tab = delegating(owner(None), allow, false);
+    respond(&tab, CHILD, &[("Permissions-Policy".into(), "camera=()".into())]);
+    assert_eq!(tab.sender().header.as_deref(), Some("camera=()"));
+    // An owner without the features, or a report that does not add up.
+    let lying = "camera *; fullscreen *";
+    assert_eq!(respond(&delegating(Sender::default(), lying, true), CHILD, &[]), 0);
+    let mut tab = delegating(owner(None), lying, true);
+    tab.params.delegation.containers.clear();
+    assert_eq!(respond(&tab, CHILD, &[]), 0);
+    let mut tab = delegating(owner(None), lying, true);
+    let extra = tab.params.delegation.containers[0].clone();
+    tab.params.delegation.containers.push(extra);
+    assert_eq!(respond(&tab, CHILD, &[]), 0);
+}
+
+#[test]
+fn the_owners_header_is_the_one_the_browser_delivered() {
+    let header = [("permissions-policy".to_string(), "camera=()".to_string())];
+    let mut record = DocumentPolicy::default();
+    assert_eq!(record.sender(), owner(None));
+    record.delivered(&url(CHILD), &header);
+    assert_eq!(record.sender(), owner(None), "not committed yet");
+    // Whatever URL the renderer says it committed.
+    record.commit(&url(FOREIGN));
+    assert_eq!(record.sender(), owner(Some("camera=()")));
+    // A document the broker did not deliver keeps it only on the same origin.
+    record.commit(&url("https://foreign.test/other"));
+    assert_eq!(record.sender(), owner(Some("camera=()")));
+    record.commit(&url(CHILD));
+    assert_eq!(record.sender(), owner(None));
+}
+
+#[test]
+fn only_a_granted_document_may_cover_the_screen() {
+    let tab = delegating(owner(None), "", true);
+    assert!(!tab.may_fullscreen(), "nothing before a response");
+    respond(&tab, CHILD, &[]);
+    assert!(tab.may_fullscreen());
+    respond(&tab, CHILD, &[("Permissions-Policy".into(), "fullscreen=()".into())]);
+    assert!(!tab.may_fullscreen());
+    let tab = delegating(owner(None), "fullscreen", false);
+    respond(&tab, CHILD, &[]);
+    assert!(tab.may_fullscreen());
+    respond(&tab, FOREIGN, &[]);
+    assert!(!tab.may_fullscreen(), "another site");
+    for refused in [delegating(owner(Some("fullscreen=()")), "fullscreen *", true), delegating(Sender::default(), "fullscreen *", true)] {
+        respond(&refused, CHILD, &[]);
+        assert!(!refused.may_fullscreen());
+    }
 }

@@ -4,11 +4,14 @@
 //! everything, as before.
 
 use crate::url::Url;
+use crate::Initiator;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::RwLock;
 
 /// Shown when local files are refused.
 const NO_FILES: &str = "Local files are blocked in agent mode; whoever starts the server can allow them with --allow-file.";
+
+const NOT_A_FILE: &str = "That file URL names a network or device path, which agent mode does not open.";
 
 fn local_address(host: &str) -> String {
     format!("{host} is a local or private network address. Agent mode only reaches public addresses; whoever starts the server can allow it with --allow-local.")
@@ -103,18 +106,57 @@ fn listed(list: &[String], host: &str) -> bool {
     })
 }
 
+/// Which `file:` URLs a fetcher may read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalFiles {
+    /// The operator or the tool itself. An `about:` initiator is not enough:
+    /// only the engine knows which document it inherits from.
+    #[default]
+    Operator,
+    /// The requests of a local document, or of one inheriting from it.
+    Document,
+    /// The requests of any other document.
+    Refused,
+}
+
 /// Whether a request made by `initiator` (none: the operator or the tool
 /// itself) may load a `file:` URL, with or without an [`AccessPolicy`]. Web,
-/// `data:`, `blob:` and opaque documents never may. `about:` and `rabbithole:`
-/// initiators pass: an `about:` document that inherits from a web page is
-/// stopped by [`crate::Fetcher::local_files`], which the engine clears.
-pub fn may_load_file(initiator: Option<&Url>) -> bool {
-    initiator.is_none_or(|u| matches!(u.scheme.as_str(), "file" | "about" | "rabbithole"))
+/// `data:`, `blob:` and opaque documents never may. An `about:` initiator passes
+/// here, but [`crate::Fetcher`] also wants [`LocalFiles::Document`] for it.
+pub fn may_load_file(client: &Initiator) -> bool {
+    match client {
+        Initiator::Browser => true,
+        Initiator::Page(_) => false,
+        Initiator::Opaque(from) => from.as_ref().is_some_and(|u| matches!(u.scheme.as_str(), "file" | "about" | "rabbithole")),
+    }
 }
 
 /// The message for a refused `file:` load, as browsers word it.
 pub fn local_refusal(url: &Url) -> String {
     format!("Not allowed to load local resource: {url}")
+}
+
+/// Whether the path of a `file:` URL can name something other than a file of
+/// this machine on Windows: a network share or device namespace (`//host`,
+/// `\\?\`, `\\.\`, also percent-encoded) or, with `devices`, a reserved device
+/// name, which elsewhere is an ordinary file such as `aux.c`.
+fn is_network_or_device_path(url: &Url, devices: bool) -> bool {
+    if !url.host.is_empty() && !url.host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let path = crate::url::percent_decode(&url.path);
+    let separator = ['/', '\\'];
+    let rest = path.strip_prefix(separator).unwrap_or(&path);
+    rest.starts_with(separator) || rest.starts_with("??") || devices && rest.split(separator).any(is_device_name)
+}
+
+fn is_device_name(component: &str) -> bool {
+    let stem = component.split(['.', ':']).next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|n| {
+            let mut chars = n.chars();
+            chars.next().is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')) && chars.next().is_none()
+        })
 }
 
 /// The restrictions of one [`crate::NetContext`].
@@ -181,7 +223,13 @@ impl AccessPolicy {
     pub fn check_url(&self, url: &Url) -> Result<(), String> {
         match url.scheme.as_str() {
             "http" | "https" | "ws" | "wss" => {}
-            "file" => return if self.allow_file { Ok(()) } else { Err(NO_FILES.into()) },
+            "file" => {
+                return match () {
+                    _ if !self.allow_file => Err(NO_FILES.into()),
+                    _ if is_network_or_device_path(url, cfg!(windows)) => Err(NOT_A_FILE.into()),
+                    _ => Ok(()),
+                }
+            }
             _ => return Ok(()),
         }
         let host = normal_host(&url.host);
@@ -200,10 +248,10 @@ impl AccessPolicy {
         }
     }
 
-    /// Whether `initiator` (none: the operator or the tool itself) may load
+    /// Whether `client` (`Browser`: the operator or the tool itself) may load
     /// a `file:` URL. A web page never can.
-    pub fn check_file_from(&self, initiator: Option<&Url>) -> Result<(), String> {
-        if self.allow_file && may_load_file(initiator) {
+    pub fn check_file_from(&self, client: &Initiator) -> Result<(), String> {
+        if self.allow_file && may_load_file(client) {
             Ok(())
         } else {
             Err(NO_FILES.into())
@@ -312,15 +360,22 @@ mod tests {
     #[test]
     fn web_documents_never_load_files_without_a_policy_either() {
         let target = url("file:///etc/hosts");
-        for ok in [None, Some(url("file:///a.html")), Some(url("about:srcdoc"))] {
-            assert!(may_load_file(ok.as_ref()), "{ok:?}");
+        for ok in [Initiator::Browser, Initiator::of(&url("file:///a.html")), Initiator::of(&url("about:srcdoc"))] {
+            assert!(may_load_file(&ok), "{ok:?}");
         }
         let fetcher = crate::Fetcher::isolated();
+        // `about:` passes only with the engine's mark.
+        let mut about = crate::Request::get(target.clone()).with_referer(url("about:srcdoc"));
+        assert!(fetcher.request(&about).unwrap_err().to_string().contains("Not allowed"));
+        let mut local = fetcher.clone();
+        local.local_files = LocalFiles::Document;
+        about.set_client(Initiator::of(&url("about:blank")));
+        assert!(!local.request(&about).map_or_else(|e| e.to_string(), |_| String::new()).contains("Not allowed"));
         for web in ["http://example.test/", "https://example.test/", "data:text/html,a", "blob:http://example.test/1"] {
-            assert!(!may_load_file(Some(&url(web))), "{web}");
+            assert!(!may_load_file(&Initiator::of(&url(web))), "{web}");
             for request in [crate::Request::get(target.clone()).with_referer(url(web)), {
                 let mut r = crate::Request::get(target.clone());
-                r.initiator = Some(url(web));
+                r.set_client(Initiator::of(&url(web)));
                 r
             }] {
                 let refused = |e: crate::fetch::FetchError| assert!(e.to_string().contains("Not allowed to load local resource"), "{web}: {e}");
@@ -331,25 +386,57 @@ mod tests {
         }
         // A sandboxed document, and a fetcher the engine bound to a web page.
         let mut sandboxed = crate::Request::get(target.clone()).with_referer(url("file:///a.html"));
-        sandboxed.opaque_client = true;
+        sandboxed.set_client(Initiator::default());
         assert!(fetcher.request(&sandboxed).unwrap_err().to_string().contains("Not allowed"));
         let mut web = fetcher.clone();
-        web.local_files = false;
+        web.local_files = LocalFiles::Refused;
         assert!(web.fetch(&target).unwrap_err().to_string().contains("Not allowed"));
-        assert!(web.request(&crate::Request::get(target)).unwrap_err().to_string().contains("Not allowed"));
+        assert!(web.request(&crate::Request::get(target).from_client(Initiator::Browser)).unwrap_err().to_string().contains("Not allowed"));
+    }
+
+    #[test]
+    fn a_policy_refuses_network_and_device_file_paths() {
+        let policy = std::sync::Arc::new(AccessPolicy::new(false, true, Vec::new()));
+        let mut fetcher = crate::Fetcher::isolated();
+        fetcher.net = crate::NetContext::restricted(policy.clone());
+        // `.invalid` never resolves, and nothing below may reach the system.
+        for bad in [
+            "file:////example.invalid/share/x", "file://example.invalid/share/x", "file:///%5Cexample.invalid/share",
+            "file:///%5C%5Cexample.invalid/share", "file:///%2Fexample.invalid/share", "file:////?/C:/x", "file:////./pipe/x",
+            "file:///%3F%3F/C:/x",
+        ] {
+            let refused = |e: String| assert!(e.contains("network or device"), "{bad}: {e}");
+            refused(policy.check_url(&url(bad)).unwrap_err());
+            refused(fetcher.fetch(&url(bad)).unwrap_err().to_string());
+            refused(fetcher.request(&crate::Request::get(url(bad)).from_client(Initiator::Browser)).unwrap_err().to_string());
+        }
+        for device in ["C:/dir/CON", "tmp/nul.txt", "C:/Aux%20/x", "tmp/com1", "C:/LPT9.log", "tmp/conin$"] {
+            let device = url(&format!("file:///{device}"));
+            assert!(is_network_or_device_path(&device, true), "{device}");
+            assert_eq!(policy.check_url(&device).is_err(), cfg!(windows), "{device}");
+        }
+        for ok in ["file:///tmp/a.txt", "file:///C:/Users/x/console.txt", "file://localhost/tmp/a", "file:///tmp//double", "file:///tmp/com10", "file:///tmp/nullable"] {
+            assert!(!is_network_or_device_path(&url(ok), true) && policy.check_url(&url(ok)).is_ok(), "{ok}");
+        }
+        // Without a policy a web page is refused all the same.
+        let plain = crate::Fetcher::isolated();
+        for bad in ["file:////example.invalid/share/x", "file:///%5C%5Cexample.invalid/share"] {
+            let e = plain.request(&crate::Request::get(url(bad)).with_referer(url("http://example.test/"))).unwrap_err().to_string();
+            assert!(e.contains("Not allowed to load local resource"), "{e}");
+        }
     }
 
     #[test]
     fn file_urls_need_the_flag_and_a_file_or_operator_initiator() {
         let off = AccessPolicy::new(true, false, Vec::new());
-        assert!(off.check_file_from(None).is_err());
+        assert!(off.check_file_from(&Initiator::Browser).is_err());
         let on = AccessPolicy::new(false, true, Vec::new());
-        on.check_file_from(None).unwrap();
-        on.check_file_from(Some(&url("file:///a.html"))).unwrap();
+        on.check_file_from(&Initiator::Browser).unwrap();
+        on.check_file_from(&Initiator::of(&url("file:///a.html"))).unwrap();
         // An about: document of a file: page; the engine stops those of web pages.
-        on.check_file_from(Some(&url("about:blank"))).unwrap();
+        on.check_file_from(&Initiator::of(&url("about:blank"))).unwrap();
         for web in ["http://example.test/", "https://example.test/", "data:text/html,a", "blob:http://example.test/1"] {
-            assert!(on.check_file_from(Some(&url(web))).is_err(), "{web}");
+            assert!(on.check_file_from(&Initiator::of(&url(web))).is_err(), "{web}");
         }
         on.check_url(&url("file:///etc/hosts")).unwrap();
     }

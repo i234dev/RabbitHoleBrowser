@@ -40,7 +40,7 @@ impl NetworkBroker for Broker {
     }
 
     fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
-    fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+    fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
         panic!("unexpected socket")
     }
 }
@@ -1835,4 +1835,35 @@ fn the_nested_stand_in_raster_cache_is_bounded_and_the_mattes_stay_equal() {
     assert_eq!(fast.len(), 1);
     assert_eq!(fast, slow);
     assert_eq!(page.nested_stand_in_stats(), (0, 0));
+}
+
+/// A document under a parent in another process has the features the browser
+/// gave it and no others; the owner only reports what its elements say.
+#[test]
+fn remote_documents_use_only_the_features_the_browser_granted() {
+    use rabbithole_engine::{delegated_features, ALL_FEATURES};
+    let (mut owner, _) = isolated(OWNER);
+    let mut parent_page = owner.load_html(
+        "<iframe allow='camera; autoplay' allowfullscreen src='https://child.test'></iframe>", url(OWNER), VIEW);
+    parent_page.permissions_policy = Some("geolocation=()".into());
+    let frame = first(&owner, &mut parent_page);
+    let container = &frame.containers[..];
+    assert_eq!(container.len(), 1);
+    assert_eq!(container[0].allow.as_deref(), Some("camera; autoplay"));
+    assert!(container[0].allowfullscreen);
+    assert_eq!(container[0].declared_origin, CHILD);
+    assert_eq!(container[0].header.as_deref(), Some("geolocation=()"));
+
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(frame.ancestors.clone(), false, false);
+    let mut page = child.load_html("<iframe></iframe>", url(CHILD), VIEW);
+    let may = "['camera','autoplay','fullscreen','microphone','clipboard-read','sync-xhr']\
+        .filter(f => document.permissionsPolicy.allowsFeature(f)).join()";
+    check(&child, &mut page, &format!("{may}===''"));
+    child.set_remote_grant(delegated_features(ALL_FEATURES, None, container, &frame.ancestors, CHILD));
+    check(&child, &mut page, &format!("{may}==='camera,autoplay,fullscreen,sync-xhr'"));
+    // A local frame of that document is bounded by the same grant.
+    check(&child, &mut page, "!frames[0].document.permissionsPolicy.allowsFeature('microphone')");
+    page.permissions_policy = Some("camera=()".into());
+    check(&child, &mut page, &format!("{may}==='autoplay,fullscreen,sync-xhr'"));
 }

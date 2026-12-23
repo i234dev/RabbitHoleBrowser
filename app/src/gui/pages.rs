@@ -642,6 +642,15 @@ pub fn text_page(url: &str, text: &str) -> String {
     shell(&format!("Text of {url}"), &format!("<pre>{}</pre>", escape(text)))
 }
 
+/// The words of the crash bar, without the browser's name; other kinds of
+/// report (tab, session) keep their own.
+fn headline(kind: &str, text: &str) -> String {
+    match kind {
+        "panic" | "native" | "exit" | "unexpected" => super::crash::report_words(kind, text)[0].trim_start_matches("RabbitHole ").to_string(),
+        _ => kind.to_string(),
+    }
+}
+
 /// `about:crashes`: saved crash reports (name, kind, text), newest first.
 /// The actions are `rabbithole://crash/...` links, handled by the UI only
 /// for internal pages.
@@ -664,7 +673,7 @@ pub fn crashes_page(reports: &[(String, &'static str, String)], private: bool) -
         body.push_str(&format!(
             "<h2>{} <span class=\"muted\">{}</span><span class=\"actions\"><a href=\"rabbithole://crash/copy?name={}\">Copy</a></span></h2><pre style=\"white-space:pre-wrap\">{}</pre>",
             escape(name),
-            escape(kind),
+            escape(&headline(kind, text)),
             escape(&percent_encode(name)),
             escape(text)
         ));
@@ -898,6 +907,9 @@ mod tests {
         assert!(page.contains("rabbithole://crash/copy?name=crash-1796652189-native.txt"));
         assert!(page.contains("kind: signal &lt;b&gt;") && page.contains("white-space:pre-wrap"));
         assert!(page.contains("rabbithole://crash/delete-all"));
+        let killed = crashes_page(&[("crash-20261207-140309-unexpected.txt".into(), "unexpected", String::new())], false);
+        assert!(killed.contains(">closed unexpectedly</span>"), "{killed}");
+        assert!(page.contains(">crashed</span>"), "{page}");
         let mixed = crashes_page(&[("crash-20261207-140309-note.txt".into(), "note", "bg <i>".into()), ("crash-20261207-140309-exit.txt".into(), "exit", "real".into())], false);
         let (real, quiet) = mixed.split_once("Background exits").unwrap();
         assert!(real.contains("real") && !real.contains("bg") && quiet.contains("(not crashes)") && quiet.contains("bg &lt;i&gt;"));

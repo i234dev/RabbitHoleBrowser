@@ -26,6 +26,17 @@ fn early_script_realm_stays_loading_until_completion_and_fires_load_once() {
 }
 
 #[test]
+fn a_realm_asked_for_before_the_scripts_arrive_still_runs_them_once() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let loaded = engine.loader.load_html("<!doctype html><title>Late</title><script>window.seen=(window.seen||[]).concat('script:'+document.readyState);addEventListener('load',()=>seen.push('load'))</script><script type=module>seen.push('module')</script>", Url::parse("https://example.test/").unwrap(), VIEW);
+    let mut page = engine.build_page_unscripted(loaded, VIEW);
+    assert_eq!(engine.eval_in_page(&mut page, "window.seen=['early'];document.readyState"), "'loading'");
+    engine.start_page_load_scripts(&mut page);
+    while !engine.continue_page_load(&mut page, Some(std::time::Duration::ZERO)) {}
+    assert_eq!(engine.eval_in_page(&mut page, "document.readyState+'|'+seen.join(',')"), "'complete|early,script:loading,module,load'");
+}
+
+#[test]
 fn document_autofocus_waits_for_parser_and_filters_candidates() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = engine.load_html(r#"<!doctype html>

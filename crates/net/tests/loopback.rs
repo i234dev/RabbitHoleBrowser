@@ -159,7 +159,7 @@ fn small_unread_fetch_bodies_release_http1_slots() {
     let deadline = Duration::from_secs(2);
     for index in 0..8 {
         let path = format!("/body/{index}");
-        let request = Request::get(server.url(&path));
+        let request = Request::get(server.url(&path)).from_client(rabbithole_net::Initiator::Browser);
         let response = fetcher.fetch_api_stream_async(request).recv_timeout(deadline).unwrap().unwrap();
         assert_eq!(response.head.response.status, 200);
         bodies.push((path, response.body.unwrap()));
@@ -198,7 +198,7 @@ fn small_unread_close_framed_fetch_bodies_release_http1_slots() {
     for index in 0..8 {
         let path = format!("/body/{index}");
         let url = Url::parse_absolute(&format!("{origin}{path}")).unwrap();
-        let response = fetcher.fetch_api_stream_async(Request::get(url))
+        let response = fetcher.fetch_api_stream_async(Request::get(url).from_client(rabbithole_net::Initiator::Browser))
             .recv_timeout(deadline).unwrap().unwrap();
         assert_eq!(response.head.response.status, 200);
         bodies.push((path, response.body.unwrap()));
@@ -239,7 +239,7 @@ fn close_framed_fetch_reads_partial_data_and_cancels_the_transport() {
             other => panic!("expected client to close the connection, got {other:?}"),
         }
     });
-    let response = fetcher().fetch_api_stream_async(Request::get(url))
+    let response = fetcher().fetch_api_stream_async(Request::get(url).from_client(rabbithole_net::Initiator::Browser))
         .recv_timeout(deadline).unwrap().unwrap();
     let body = response.body.unwrap();
     let mut prefix = Vec::new();
@@ -353,10 +353,10 @@ fn stacked_and_sloppy_content_codings() {
     }));
     let f = fetcher();
     for p in ["/stacked", "/padded", "/chunked"] {
-        let r = f.request(&Request::get(srv.url(p)).with_cache_mode(CacheMode::NoStore)).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let r = f.request(&Request::get(srv.url(p)).from_client(rabbithole_net::Initiator::Browser).with_cache_mode(CacheMode::NoStore)).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert_eq!(String::from_utf8(r.body).unwrap(), text, "{p}");
     }
-    let mut post = Request::post(srv.url("/report"), Body { content_type: "text/plain".into(), data: b"x".to_vec() });
+    let mut post = Request::post(srv.url("/report"), Body { content_type: "text/plain".into(), data: b"x".to_vec() }).from_client(rabbithole_net::Initiator::Browser);
     post.mode = Some(RequestMode::Cors);
     let r = f.fetch_api(&post).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((r.response.status, r.response.body.len()), (400, 0));
@@ -750,7 +750,7 @@ fn websocket_echo() {
     let f = fetcher();
     let url = Url::parse_absolute(&format!("ws://127.0.0.1:{port}/chat")).unwrap();
     let page = Url::parse_absolute(&format!("http://127.0.0.1:{port}/")).unwrap();
-    let ws = WebSocket::connect(&f, &url, &["chat".to_string(), "superchat".to_string()], Some(&page), None).unwrap();
+    let ws = WebSocket::connect(&f, &url, &["chat".to_string(), "superchat".to_string()], &rabbithole_net::Initiator::of(&page), None).unwrap();
     assert_eq!(ws.ready_state(), rabbithole_net::websocket::CONNECTING);
     assert!(ws.send_text("too early").is_err());
     let t = Duration::from_secs(5);
@@ -771,10 +771,10 @@ fn websocket_echo() {
     // A failed handshake: Error then Close 1006.
     let srv = serve(Arc::new(|_r: &Req| (404, vec![], vec![])));
     let bad = Url::parse_absolute(&format!("ws://127.0.0.1:{}/", srv.port)).unwrap();
-    let ws = WebSocket::connect(&f, &bad, &[], None, None).unwrap();
+    let ws = WebSocket::connect(&f, &bad, &[], &rabbithole_net::Initiator::Browser, None).unwrap();
     assert!(matches!(ws.next_event(t), Some(WsEvent::Error(_))));
     assert!(matches!(ws.next_event(t), Some(WsEvent::Close { code: 1006, was_clean: false, .. })));
-    assert!(WebSocket::connect(&f, &Url::parse_absolute("ftp://x/").unwrap(), &[], None, None).is_err());
+    assert!(WebSocket::connect(&f, &Url::parse_absolute("ftp://x/").unwrap(), &[], &rabbithole_net::Initiator::Browser, None).is_err());
 }
 
 // ---------------------------------------------------------- eventsource
@@ -790,7 +790,7 @@ fn event_source_stream_and_reconnect() {
     }));
     let f = fetcher();
     let page = srv.url("/page");
-    let es = EventSource::connect(&f, &srv.url("/events"), false, Some(&page), None).unwrap();
+    let es = EventSource::connect(&f, &srv.url("/events"), false, Some(&page), &rabbithole_net::Initiator::of(&page), None).unwrap();
     let t = Duration::from_secs(5);
     assert_eq!(es.next_event(t), Some(SseEvent::Open));
     let origin = srv.origin();
@@ -804,7 +804,7 @@ fn event_source_stream_and_reconnect() {
     let reqs = srv.requests();
     assert_eq!(reqs[0].header("accept"), Some("text/event-stream"));
     // Wrong MIME type: error without reconnection.
-    let es = EventSource::connect(&f, &srv.url("/bad"), false, Some(&page), None).unwrap();
+    let es = EventSource::connect(&f, &srv.url("/bad"), false, Some(&page), &rabbithole_net::Initiator::of(&page), None).unwrap();
     assert!(matches!(es.next_event(t), Some(SseEvent::Error { reconnecting: false, .. })));
 }
 
@@ -820,7 +820,7 @@ fn cross_origin_event_source_needs_no_preflight() {
         (200, hv(&[("content-type", "text/event-stream"), ("access-control-allow-origin", &allow), ("access-control-allow-credentials", "true")]), b"data: x\n\n".to_vec())
     }));
     let f = fetcher();
-    let es = EventSource::connect(&f, &srv.url("/events"), true, Some(&page), None).unwrap();
+    let es = EventSource::connect(&f, &srv.url("/events"), true, Some(&page), &rabbithole_net::Initiator::of(&page), None).unwrap();
     let t = Duration::from_secs(5);
     assert_eq!(es.next_event(t), Some(SseEvent::Open));
     assert!(matches!(es.next_event(t), Some(SseEvent::Message { ref data, .. }) if data == "x"));
@@ -1032,10 +1032,10 @@ fn script_destinations_refuse_media_and_csv_types() {
     }));
     let f = Fetcher::isolated();
     for (ct, blocked) in [("image/png", true), ("audio/x", true), ("VIDEO/whatever", true), ("text/csv", true), ("text/plain", false), ("text/html", false)] {
-        let script = f.request(&Request::get(srv.url(&format!("/?type={ct}"))).with_dest(Destination::Script));
+        let script = f.request(&Request::get(srv.url(&format!("/?type={ct}"))).from_client(rabbithole_net::Initiator::Browser).with_dest(Destination::Script));
         assert_eq!(script.is_err(), blocked, "{ct}");
         // Other destinations are not affected.
-        assert!(f.request(&Request::get(srv.url(&format!("/?type={ct}"))).with_dest(Destination::Image)).is_ok(), "{ct}");
+        assert!(f.request(&Request::get(srv.url(&format!("/?type={ct}"))).from_client(rabbithole_net::Initiator::Browser).with_dest(Destination::Image)).is_ok(), "{ct}");
     }
 }
 
@@ -1046,10 +1046,10 @@ fn fetch_metadata_only_reaches_trustworthy_urls() {
     f.request(&Request::get(srv.url("/a")).with_dest(Destination::Image)).unwrap();
     assert_eq!(srv.requests().pop().unwrap().header("sec-fetch-dest"), Some("image"));
     let ext = Url::parse_absolute("http://example.test/").unwrap();
-    let h = browser_headers(Destination::Image, "GET", &ext, None, "en");
+    let h = browser_headers(Destination::Image, "GET", &ext, &rabbithole_net::Initiator::Browser, "en");
     assert!(!h.iter().any(|(k, _)| k.starts_with("Sec-Fetch")), "{h:?}");
     let secure = Url::parse_absolute("https://example.test/").unwrap();
-    let h = browser_headers(Destination::Image, "GET", &secure, None, "en");
+    let h = browser_headers(Destination::Image, "GET", &secure, &rabbithole_net::Initiator::Browser, "en");
     assert!(h.iter().any(|(k, v)| k == "Sec-Fetch-Dest" && v == "image"), "{h:?}");
 }
 
@@ -1087,8 +1087,8 @@ fn responses_keep_the_reason_phrase() {
     let srv = serve(Arc::new(|_: &Req| (200, vec![("Content-Type".into(), "text/plain".into())], b"ok".to_vec())));
     let f = Fetcher::isolated();
     // The test server answers "HTTP/1.1 <status> X".
-    assert_eq!(f.request(&Request::get(srv.url("/a"))).unwrap().status_text.as_deref(), Some("X"));
-    let api = f.fetch_api(&Request::get(srv.url("/b")).with_mode(RequestMode::Cors, CredentialsMode::SameOrigin)).unwrap();
+    assert_eq!(f.request(&Request::get(srv.url("/a")).from_client(rabbithole_net::Initiator::Browser)).unwrap().status_text.as_deref(), Some("X"));
+    let api = f.fetch_api(&Request::get(srv.url("/b")).from_client(rabbithole_net::Initiator::Browser).with_mode(RequestMode::Cors, CredentialsMode::SameOrigin)).unwrap();
     assert_eq!(api.response.status_text.as_deref(), Some("X"));
     assert_eq!(fetch(&Url::parse_absolute("data:,x").unwrap()).unwrap().status_text, None);
 }
@@ -1125,7 +1125,7 @@ fn live_http2_cloudflare_and_wikipedia() {
 #[ignore]
 fn live_websocket_echo() {
     let f = Fetcher::isolated();
-    let ws = WebSocket::connect(&f, &Url::parse_absolute("wss://echo.websocket.org/").unwrap(), &[], None, None).unwrap();
+    let ws = WebSocket::connect(&f, &Url::parse_absolute("wss://echo.websocket.org/").unwrap(), &[], &rabbithole_net::Initiator::Browser, None).unwrap();
     let t = Duration::from_secs(10);
     assert!(matches!(ws.next_event(t), Some(WsEvent::Open { .. })));
     // The server greets first, then echoes.
@@ -1148,7 +1148,7 @@ fn origin_only_initiator_preserves_cors_and_samesite_without_a_referrer() {
     let f = fetcher();
     f.request(&Request::get(server.url("/set"))).unwrap();
     let mut request = Request::get(server.url("/allowed")).with_dest(Destination::Empty).with_mode(RequestMode::Cors, CredentialsMode::Include);
-    request.initiator = Some(source);
+    request.set_client(rabbithole_net::Initiator::of(&source));
     request.referrer_policy = ReferrerPolicy::NoReferrer;
     assert_eq!(f.fetch_api(&request).unwrap().kind, ResponseType::Cors);
     let sent = server.requests().pop().unwrap();
@@ -1158,7 +1158,7 @@ fn origin_only_initiator_preserves_cors_and_samesite_without_a_referrer() {
     assert_eq!(sent.header("cookie"), None, "NoReferrer must not turn cross-site into a browser-initiated same-site request");
     request.url = server.url("/closed");
     assert!(matches!(f.fetch_api(&request), Err(FetchError::Cors(_))), "missing referrer must not bypass CORS when an initiator exists");
-    f.request(&Request::get(server.url("/baseline"))).unwrap();
+    f.request(&Request::get(server.url("/baseline")).from_client(rabbithole_net::Initiator::Browser)).unwrap();
     assert_eq!(server.requests().pop().unwrap().header("cookie"), Some("strict=one"), "positive control: Strict cookie was stored and same-site requests still send it");
 }
 
@@ -1452,9 +1452,9 @@ fn broker_scenario(broker: bool) -> (Vec<(String, Option<String>)>, Vec<(String,
     } else {
         f.cookies = Some(jar.clone());
     }
-    f.request(&Request::get(server.url("/set"))).unwrap();
-    f.request(&Request::get(server.url("/r1"))).unwrap();
-    f.request(&Request::get(server.url("/final"))).unwrap();
+    f.request(&Request::get(server.url("/set")).from_client(rabbithole_net::Initiator::Browser)).unwrap();
+    f.request(&Request::get(server.url("/r1")).from_client(rabbithole_net::Initiator::Browser)).unwrap();
+    f.request(&Request::get(server.url("/final")).from_client(rabbithole_net::Initiator::Browser)).unwrap();
     // Cross-site contexts: a top-level navigation and a subresource.
     let other = Url::parse_absolute("http://other.test/").unwrap();
     f.request(&Request::get(server.url("/final")).with_referer(other.clone())).unwrap();

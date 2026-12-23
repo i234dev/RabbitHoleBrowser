@@ -8,7 +8,7 @@
 //! mapped buffer with the renderer. macOS sends bounded pixel chunks before
 //! the commit and keeps all image storage in the browser.
 
-use rabbithole_engine::net::{CookieContext, FetchError, Request, Response, ResponseType, Url};
+use rabbithole_engine::net::{Initiator, CookieContext, FetchError, Request, Response, ResponseType, Url};
 use rabbithole_engine::script::{
     CacheCall, CacheReply, IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest,
     IDB_SCOPE_BYTES_LIMIT, IDB_SCOPE_COUNT_LIMIT,
@@ -274,7 +274,7 @@ pub enum ToBrowser {
     NetCancel { id: u64 },
     RedirectCheckReply { id: u64, allow: bool },
     /// Open a WebSocket. The answer is `WsOpen`, then `WsData`/`WsClose` both ways.
-    WsConnect { id: u64, url: Url, protocols: Vec<String>, initiator: Option<Url> },
+    WsConnect { id: u64, url: Url, protocols: Vec<String>, initiator: Initiator },
     WsData { id: u64, bytes: Vec<u8> },
     WsClose { id: u64 },
     /// The sandbox the renderer entered, sent once before it starts any tab:
@@ -652,7 +652,7 @@ impl ToBrowser {
             6 => ToBrowser::NetAck { id: u64::decode(r)?, bytes: u32::decode(r)? },
             7 => ToBrowser::NetCancel { id: u64::decode(r)? },
             8 => ToBrowser::RedirectCheckReply { id: u64::decode(r)?, allow: bool::decode(r)? },
-            9 => ToBrowser::WsConnect { id: u64::decode(r)?, url: Url::decode(r)?, protocols: Vec::<String>::decode(r)?, initiator: Option::<Url>::decode(r)? },
+            9 => ToBrowser::WsConnect { id: u64::decode(r)?, url: Url::decode(r)?, protocols: Vec::<String>::decode(r)?, initiator: Initiator::decode(r)? },
             10 => ToBrowser::WsData { id: u64::decode(r)?, bytes: r.byte_vec()? },
             11 => ToBrowser::WsClose { id: u64::decode(r)? },
             12 => ToBrowser::Sandbox { layers: Vec::<String>::decode(r)? },
@@ -1043,7 +1043,7 @@ mod tests {
             window: None, site: Some("https://child.test".into()),
             embedding: Some(Embedding {
                 name: "child".into(), partition: 3, ancestors: vec!["https://parent.test".into()],
-                scripts_disabled: true, forms_disabled: false, frame_policy: vec!["frame-src 'self'".into()],
+                scripts_disabled: true, forms_disabled: false, frame_policy: vec!["frame-src 'self'".into()], delegation: Default::default(),
             }),
         };
         let ToRenderer::StartTab { tab: 4, epoch: 9, window: None, site, embedding: Some(embedding), .. } =
@@ -1073,7 +1073,7 @@ mod tests {
             RpcCall::WindowPostMessage { source: 1, target: 2, data: "{}".into(), target_origin_key: Some("k".into()) },
             RpcCall::WindowDocumentChanged { id: 1, url: url("about:blank"), origin: "null".into() },
             RpcCall::PrepareBlank { id: 1, seed: BlankOrigin { origin: "o".into(), key: "k".into(), base_url: url("https://a.example.test/") } },
-            RpcCall::CookieRequestHeader { url: url("https://a.example.test/"), ctx: CookieContext::new(None, &url("https://a.example.test/"), true, "GET") },
+            RpcCall::CookieRequestHeader { url: url("https://a.example.test/"), ctx: CookieContext::new(&Initiator::Browser, &url("https://a.example.test/"), true, "GET") },
             RpcCall::CookieStoreResponse { url: url("https://a.example.test/"), ctx: CookieContext::default(), values: vec!["a=b".into(), "c=d; Secure".into()] },
             RpcCall::CookieStoreScript { url: url("https://a.example.test/"), value: "x=y".into() },
         ];
@@ -1281,6 +1281,8 @@ mod tests {
             forms_disabled: false,
             origin_sandboxed: false,
             frame_policy: Vec::new(),
+            containers: Vec::new(),
+            fullscreen: false,
         };
         let placement = RemoteFrame {
             id: 12,
@@ -1291,7 +1293,7 @@ mod tests {
         };
         let envelope = ToBrowser::FromTab {
             tab: 4, epoch: 9,
-            msg: FromContent::RemoteFrames(Snapshot { revision: 23, frames: vec![navigation, placement] }),
+            msg: FromContent::RemoteFrames(Snapshot { revision: 23, sender: Default::default(), frames: vec![navigation, placement] }),
         };
         let ToBrowser::FromTab { tab: 4, epoch: 9, msg: FromContent::RemoteFrames(snapshot) } =
             complete_message(&envelope, decode_renderer_envelope)
@@ -1400,14 +1402,15 @@ mod tests {
         ] {
             same(&m);
         }
-        let req = Request::get(url("https://a.example.test/")).with_header("x", "y");
+        // What crosses the wire names its client; an unset one arrives as opaque.
+        let req = Request::get(url("https://a.example.test/")).with_header("x", "y").from_client(Default::default());
         for m in [
             ToBrowser::NetStart { id: 1, req, cancellable: true, has_redirect_check: true },
-            ToBrowser::NetStartNav { id: 2, tab: 3, epoch: 4, req: Request::post(url("https://a.example.test/f"), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: b"x".to_vec() }), cancellable: false, has_redirect_check: false },
+            ToBrowser::NetStartNav { id: 2, tab: 3, epoch: 4, req: Request::post(url("https://a.example.test/f"), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: b"x".to_vec() }).from_client(Default::default()), cancellable: false, has_redirect_check: false },
             ToBrowser::NetAck { id: 1, bytes: 65536 },
             ToBrowser::NetCancel { id: 1 },
             ToBrowser::RedirectCheckReply { id: 1, allow: false },
-            ToBrowser::WsConnect { id: 2, url: url("wss://a.example.test/s"), protocols: vec!["a".into(), "b".into()], initiator: Some(url("https://a.example.test/")) },
+            ToBrowser::WsConnect { id: 2, url: url("wss://a.example.test/s"), protocols: vec!["a".into(), "b".into()], initiator: Initiator::of(&url("https://a.example.test/")) },
             ToBrowser::WsData { id: 2, bytes: vec![9; 10] },
             ToBrowser::WsClose { id: 2 },
             ToBrowser::Sandbox { layers: vec!["seccomp".into(), "landlock".into()] },

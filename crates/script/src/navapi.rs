@@ -62,7 +62,7 @@ pub(crate) fn document_fully_active(realm: &mut Realm, _this: Value, _args: &[Va
 
 /// The permissions-policy features of this engine: name and whether the
 /// default allowlist is `'self'` (else `*`).
-const POLICY_FEATURES: &[(&str, bool)] = &[
+pub const POLICY_FEATURES: &[(&str, bool)] = &[
     ("accelerometer", true), ("ambient-light-sensor", true), ("autoplay", true), ("bluetooth", true), ("camera", true),
     ("clipboard-read", true), ("clipboard-write", true), ("display-capture", true), ("encrypted-media", true),
     ("fullscreen", true), ("gamepad", true), ("geolocation", true), ("gyroscope", true), ("hid", true), ("idle-detection", true),

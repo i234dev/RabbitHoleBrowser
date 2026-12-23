@@ -254,6 +254,12 @@ fn fetch_icon(f: &Fetcher, c: &IconCandidate) -> Option<IconPixels> {
 /// Fetch the manifest and the best icon (blocking: call from a worker
 /// thread). Falls back to the page's own icons, then to a letter icon.
 pub fn build(fetcher: &Fetcher, links: &PageLinks) -> Shortcut {
+    // The page chose these URLs.
+    let mut fetcher = fetcher.clone();
+    if links.page.scheme != "file" {
+        fetcher.local_files = rabbithole_engine::net::LocalFiles::Refused;
+    }
+    let fetcher = &fetcher;
     let manifest = links.manifest.as_ref().and_then(|u| fetch_text(fetcher, u).map(|t| parse_manifest(&t, u))).unwrap_or_default();
     let host = links.page.host.clone();
     let label = manifest
@@ -277,6 +283,23 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_web_page_names_no_local_manifest() {
+        let dir = std::env::temp_dir().join(format!("rh-shortcut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.json"), r#"{"name":"SECRET"}"#).unwrap();
+        let path = dir.join("m.json").to_string_lossy().replace('\\', "/");
+        let manifest = Some(u(&format!("file:///{}", path.trim_start_matches('/'))));
+        let label = |page: &str| {
+            let links = PageLinks { page: u(page), title: "Title".into(), manifest: manifest.clone(), icons: Vec::new() };
+            build(&Fetcher::isolated(), &links).label
+        };
+        let (web, local) = (label("http://example.test/"), label("file:///page.html"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(web, "Title");
+        assert_eq!(local, "SECRET");
     }
 
     #[test]

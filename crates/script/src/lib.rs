@@ -84,7 +84,7 @@ mod shadow;
 mod templates;
 mod window;
 mod navapi;
-pub use navapi::set_permission_override;
+pub use navapi::{set_permission_override, POLICY_FEATURES};
 mod csp;
 mod reporting;
 mod windows;
@@ -1128,6 +1128,17 @@ impl ScriptHost {
                 V::Bool(true) => ClipboardGesture::Handled,
                 _ => ClipboardGesture::Ignored,
             }
+        })
+    }
+
+    /// Make the frame element `node` fullscreen, or end that, on behalf of
+    /// the document in it, with the events of the fullscreen steps.
+    pub fn frame_fullscreen(&mut self, env: &mut dyn HostEnv, node: NodeId, on: bool) {
+        self.enter(env, |realm| {
+            let Some(f) = state().borrow().factories.get("frameFullscreen").cloned() else { return };
+            let element = host::wrap(realm, host::NodeRef::main(node));
+            host::call_logged(realm, &f, Value::Undefined, &[element, Value::Bool(on)], "fullscreen");
+            shadow::flush(realm);
         })
     }
 

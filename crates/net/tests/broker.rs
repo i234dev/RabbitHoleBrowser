@@ -214,10 +214,10 @@ fn cors_is_enforced_in_the_browser() {
     }));
     let origin = Url::parse_absolute(&format!("http://127.0.0.1:{}/", page.port)).unwrap();
     let mut req = Request::get(other.url("/closed")).with_mode(RequestMode::Cors, CredentialsMode::SameOrigin);
-    req.initiator = Some(origin.clone());
+    req.set_client(rabbithole_net::Initiator::of(&origin));
     assert!(matches!(renderer.fetch_api(&req), Err(FetchError::Cors(_))));
     let mut req = Request::get(other.url("/open")).with_mode(RequestMode::Cors, CredentialsMode::SameOrigin);
-    req.initiator = Some(origin);
+    req.set_client(rabbithole_net::Initiator::of(&origin));
     let r = renderer.fetch_api(&req).unwrap();
     assert_eq!((r.response.body.as_slice(), r.kind), (b"yes".as_slice(), ResponseType::Cors));
 }
@@ -226,7 +226,7 @@ fn cors_is_enforced_in_the_browser() {
 fn tracker_requests_are_blocked_by_the_browser() {
     let (browser, renderer, _) = pair();
     let mut req = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);
-    req.initiator = Some(Url::parse_absolute("https://news.example/").unwrap());
+    req.set_client(rabbithole_net::Initiator::of(&Url::parse_absolute("https://news.example/").unwrap()));
     assert!(!renderer.block_trackers);
     assert!(matches!(renderer.request(&req), Err(FetchError::Blocked(_))));
     assert_eq!(browser.blocked_requests.load(Ordering::Relaxed), 1);
@@ -285,7 +285,7 @@ fn streamed_body_is_read_in_chunks_and_can_be_cancelled() {
     // Complete stream.
     let port = slow_server(8, Arc::new(AtomicBool::new(false)));
     let url = Url::parse_absolute(&format!("http://127.0.0.1:{port}/s")).unwrap();
-    let r = renderer.fetch_api_stream_async(Request::get(url)).recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let r = renderer.fetch_api_stream_async(Request::get(url).from_client(rabbithole_net::Initiator::Browser)).recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     assert_eq!(r.head.response.status, 200);
     let body = r.body.unwrap();
     assert_eq!(read_all(&body), 8 * 16384);
@@ -293,7 +293,7 @@ fn streamed_body_is_read_in_chunks_and_can_be_cancelled() {
     let broken = Arc::new(AtomicBool::new(false));
     let port = slow_server(20_000, broken.clone());
     let url = Url::parse_absolute(&format!("http://127.0.0.1:{port}/s")).unwrap();
-    let r = renderer.fetch_api_stream_async(Request::get(url)).recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let r = renderer.fetch_api_stream_async(Request::get(url).from_client(rabbithole_net::Initiator::Browser)).recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     let body = r.body.unwrap();
     for _ in 0..3 {
         let c = body.read().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
@@ -320,7 +320,7 @@ fn request_stream_and_event_source_work_through_the_broker() {
     s.reader.read_to_end(&mut got).unwrap();
     assert_eq!(got.len(), 100_000);
     let page = srv.url("/page");
-    let es = EventSource::connect(&renderer, &srv.url("/events"), false, Some(&page), None).unwrap();
+    let es = EventSource::connect(&renderer, &srv.url("/events"), false, Some(&page), &rabbithole_net::Initiator::of(&page), None).unwrap();
     let t = Duration::from_secs(5);
     assert_eq!(es.next_event(t), Some(SseEvent::Open));
     assert!(matches!(es.next_event(t), Some(SseEvent::Message { ref data, .. }) if data == "one"));
@@ -337,7 +337,7 @@ fn file_urls_are_read_by_the_browser() {
     let r = renderer.fetch(&u).unwrap();
     assert_eq!((r.content_type.as_str(), r.body.as_slice()), ("text/html", b"<p>hi</p>".as_slice()));
     // fetch_api and request_stream reach it the same way.
-    assert_eq!(renderer.fetch_api(&Request::get(u.clone())).unwrap().response.body, b"<p>hi</p>");
+    assert_eq!(renderer.fetch_api(&Request::get(u.clone()).from_client(rabbithole_net::Initiator::Browser)).unwrap().response.body, b"<p>hi</p>");
     // data: and about: need no I/O and stay local.
     assert_eq!(renderer.fetch(&Url::parse_absolute("data:,x").unwrap()).unwrap().body, b"x");
     assert!(renderer.fetch(&Url::parse_absolute("about:blank").unwrap()).unwrap().body.is_empty());
@@ -399,7 +399,7 @@ fn websocket_echo_through_the_broker() {
     let url = Url::parse_absolute(&format!("ws://127.0.0.1:{port}/chat")).unwrap();
     // The browser's jar supplies the handshake cookie; the renderer has none.
     jar.lock().unwrap().store_from_script(&url_http(port), "ws=1; path=/");
-    let ws = WebSocket::connect(&renderer, &url, &[], Some(&url_http(port)), None).unwrap();
+    let ws = WebSocket::connect(&renderer, &url, &[], &rabbithole_net::Initiator::of(&url_http(port)), None).unwrap();
     let t = Duration::from_secs(5);
     assert_eq!(ws.next_event(t), Some(WsEvent::Open { protocol: String::new(), extensions: String::new() }));
     assert_eq!(ws.next_event(t), Some(WsEvent::Message(WsMessage::Text("cookie:ws=1".into()))));
@@ -420,6 +420,6 @@ fn websocket_without_a_broker_is_refused_after_forbid() {
     let mut f = Fetcher::isolated();
     f.timeout = Duration::from_secs(2);
     let url = Url::parse_absolute(&format!("ws://127.0.0.1:{port}/")).unwrap();
-    let ws = WebSocket::connect(&f, &url, &[], None, None).unwrap();
+    let ws = WebSocket::connect(&f, &url, &[], &rabbithole_net::Initiator::Browser, None).unwrap();
     assert!(matches!(ws.next_event(Duration::from_secs(5)), Some(WsEvent::Error(_))));
 }

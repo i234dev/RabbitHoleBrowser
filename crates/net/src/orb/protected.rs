@@ -159,7 +159,7 @@ mod tests {
         if dest == Empty { req.mode = Some(RequestMode::NoCors); }
         let headers = if mime.is_empty() { vec![] } else { vec![("content-type".into(), mime.into())] };
         let meta = Meta {
-            mode: Some(RequestMode::NoCors), dest, initiator: Some(&init),
+            mode: Some(RequestMode::NoCors), dest, client: &crate::Initiator::of(&init),
             url_list: &[url], status, headers: &headers,
         };
         MediaRanges::default().gate_protected((), &req, &meta, ResponseType::Basic, Box::new(body), validate)
@@ -217,7 +217,7 @@ mod tests {
         let mut req = Request::get(url.clone()).with_dest(Empty);
         req.mode = Some(RequestMode::NoCors);
         let mut meta = Meta {
-            mode: req.mode, dest: Empty, initiator: Some(&init),
+            mode: req.mode, dest: Empty, client: &crate::Initiator::of(&init),
             url_list: &[url], status: 200, headers: &[],
         };
         let gate = |meta: &Meta, kind| {

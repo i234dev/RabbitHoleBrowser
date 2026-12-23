@@ -41,15 +41,14 @@ pub(crate) fn referrer_source(document_url: Url) -> Url {
     moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| u.origin() == document_url.origin()).unwrap_or(document_url)
 }
 
-/// A request made by a document without a network URL (about:blank,
-/// about:srcdoc) is made on behalf of that document's origin, which it
-/// inherits from its creator. Without this the request has no client origin
-/// and would be treated as same-origin.
+/// A request of a document whose URL does not say who it is (about:blank,
+/// about:srcdoc, `data:`, a sandboxed one) is made for that document's origin.
 pub(crate) fn with_client_origin(mut req: rabbithole_net::Request) -> rabbithole_net::Request {
-    if !with_env(|env| env.document_url()).is_http() {
-        if let Some(origin) = Url::parse_absolute(&with_env(|env| env.security_origin())).filter(Url::is_http) {
-            req.initiator = Some(origin);
-        }
+    let url = with_env(|env| env.document_url());
+    if with_env(|env| env.opaque_origin()) {
+        req.set_client(rabbithole_net::Initiator::Opaque(Some(url).filter(Url::is_http)));
+    } else if !url.is_http() {
+        req.set_client(rabbithole_net::Initiator::of_document(&with_env(|env| env.security_origin()), &url));
     }
     req
 }

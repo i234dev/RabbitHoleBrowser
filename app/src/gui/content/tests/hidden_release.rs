@@ -1,7 +1,7 @@
 //! A hidden tab of the isolated Android browser keeps its document but not
 //! the pixels it rastered (the browser shows its own snapshot), and showing
 //! it again paints the page completely.
-use super::tiled_base::{diff, present, settle};
+use super::tiled_base::{diff, present};
 use super::*;
 
 const DEV: (u32, u32, f32) = (800, 600, 1.0);
@@ -23,7 +23,7 @@ fn shown(tab: u64, hide: bool) -> (Vec<u32>, usize, usize, usize, usize) {
     h.send(ToContent::SetActive(true));
     load(&h, PAGE);
     wait_for(&rx, tab, Duration::from_secs(60), is_frame).expect("first frame");
-    let first = settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(400)).expect("settled");
+    let first = settle(&h, &rx, tab).expect("settled");
     let before = present(&first, first.scroll, DEV);
     let (mut held_tiles, mut held_layers) = (0, 0);
     if hide {
@@ -39,7 +39,7 @@ fn shown(tab: u64, hide: bool) -> (Vec<u32>, usize, usize, usize, usize) {
     }
     let again = if hide {
         wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("frame after showing");
-        settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(400)).expect("settled again")
+        settle(&h, &rx, tab).expect("settled again")
     } else {
         first
     };
@@ -68,7 +68,7 @@ fn a_hidden_tab_off_android_keeps_its_pixels() {
     h.send(ToContent::SetActive(true));
     load(&h, PAGE);
     wait_for(&rx, tab, Duration::from_secs(60), is_frame).expect("first frame");
-    settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(400));
+    settle(&h, &rx, tab);
     h.send(ToContent::SetActive(false));
     h.send(ToContent::Eval("1".into()));
     wait_for(&rx, tab, Duration::from_secs(30), |m| matches!(m, FromContent::EvalResult(_))).expect("hidden");

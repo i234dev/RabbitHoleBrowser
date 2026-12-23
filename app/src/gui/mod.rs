@@ -65,6 +65,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::gfx::{Canvas, Family, FontId, Rect};
+use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{CookieJar, Request, Url};
 use rabbithole_engine::{Engine, Viewport};
 use winit::application::ApplicationHandler;
@@ -384,6 +385,8 @@ pub struct App {
     /// Transient banners for script dialogs (`alert`, ...).
     pub(crate) toasts: Vec<(String, Instant)>,
     pub(crate) save_prompt: Option<SavePrompt>,
+    /// The wording of the report in the bar, longest first.
+    crash_words: Vec<String>,
     /// Name of the report selected for the "closed unexpectedly" bar at startup.
     crash_banner: Option<String>,
     pub(crate) scroll_anim: Option<ScrollAnim>,
@@ -561,6 +564,9 @@ impl App {
             toasts: Vec::new(),
             save_prompt: None,
             crash_banner: crash::global_dir().and_then(|d| d.banner_report(crash::unix_now())),
+            crash_words: crash::global_dir()
+                .and_then(|d| d.banner_report(crash::unix_now()).map(|n| crash::report_words(crash::name_kind(&n), &d.read(&n).unwrap_or_default())))
+                .unwrap_or_else(|| crash::report_words("unexpected", "")),
             scroll_anim: None,
             session_dirty: false,
             session_saved: Instant::now(),
@@ -1650,7 +1656,7 @@ impl App {
             self.show_internal(idx, &html, url, push_history);
             return;
         };
-        self.navigate_request(idx, Request::get(parsed), push_history);
+        self.navigate_request(idx, Request::get(parsed).from_client(Initiator::Browser), push_history);
     }
 
     /// Navigate a tab with an arbitrary request (form submissions use
@@ -2046,7 +2052,7 @@ impl App {
     /// Download a URL directly (save link / image as, retry).
     pub(crate) fn start_download(&mut self, url: Url) {
         let sink = self.sink.clone();
-        loader::spawn_download(self.engine.loader.clone(), Request::get(url), self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
+        loader::spawn_download(self.engine.loader.clone(), Request::get(url).from_client(Initiator::Browser), self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
     }
 
     fn resume_download(&mut self, id: u64) {
@@ -2233,8 +2239,11 @@ impl App {
         // A link of the current page: the page is the initiator.
         let idx = self.active;
         let mut req = Request::get(link);
-        if let Some(r) = self.tabs.get(idx).and_then(|t| t.current_url.clone()).filter(|u| u.is_http()) {
-            req = req.with_referer(r);
+        match self.tabs.get(idx).and_then(|t| t.current_url.clone()) {
+            Some(r) if r.is_http() => req = req.with_referer(r),
+            // The browser's own pages (bookmarks, the home page) act for the user.
+            Some(r) if !Initiator::is_browser_page(&r) => req.set_client(Initiator::of(&r)),
+            _ => req.set_client(Initiator::Browser),
         }
         self.navigate_request(idx, req, true);
     }
@@ -3898,7 +3907,16 @@ impl App {
             }
         }
         let (on, orientation) = match self.tabs.get(active) {
-            Some(t) if t.state.fullscreen => (true, t.state.orientation),
+            Some(t) if t.state.fullscreen => {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                let orientation = match t.state.orientation {
+                    content::OrientationLock::None => t.embeds.fullscreen_orientation(),
+                    own => own,
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+                let orientation = t.state.orientation;
+                (true, orientation)
+            }
             _ => (false, content::OrientationLock::None),
         };
         if on == self.page_fullscreen && orientation == self.page_orientation {

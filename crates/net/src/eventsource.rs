@@ -4,6 +4,7 @@
 //! retry delay when the stream drops.
 
 use crate::cache::CacheMode;
+use crate::Initiator;
 use crate::cors::{CredentialsMode, RequestMode};
 use crate::fetch::{Destination, Fetcher, Request};
 use crate::url::Url;
@@ -172,7 +173,7 @@ impl EventSource {
     /// Start an EventSource for `url`. `initiator` is the document URL
     /// (origin for CORS, referrer). Returns immediately; events arrive
     /// via `poll`. `waker` is called when an event is queued.
-    pub fn connect(fetcher: &Fetcher, url: &Url, with_credentials: bool, initiator: Option<&Url>, waker: Option<Waker>) -> Result<EventSource, String> {
+    pub fn connect(fetcher: &Fetcher, url: &Url, with_credentials: bool, referrer: Option<&Url>, client: &Initiator, waker: Option<Waker>) -> Result<EventSource, String> {
         if !url.is_http() {
             return Err(format!("SyntaxError: unsupported EventSource URL scheme '{}'", url.scheme));
         }
@@ -185,10 +186,11 @@ impl EventSource {
         f.max_body = usize::MAX;
         let sh = shared.clone();
         let u = url.clone();
-        let init = initiator.cloned();
+        let init = referrer.cloned();
+        let client = client.clone();
         std::thread::Builder::new()
             .name("rh-eventsource".into())
-            .spawn(move || run(f, u, with_credentials, init, sh, tx))
+            .spawn(move || run(f, u, with_credentials, init, client, sh, tx))
             .map_err(|e| e.to_string())?;
         Ok(EventSource { shared, events, url: url.clone(), with_credentials })
     }
@@ -241,7 +243,7 @@ fn emit(sh: &Shared, tx: &Sender<SseEvent>, ev: SseEvent) {
     }
 }
 
-fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url>, sh: Arc<Shared>, tx: Sender<SseEvent>) {
+fn run(fetcher: Fetcher, url: Url, with_credentials: bool, referrer: Option<Url>, client: Initiator, sh: Arc<Shared>, tx: Sender<SseEvent>) {
     let mut parser = SseParser::new();
     let mut retry_ms: u64 = 3000;
     let mut current = url.clone();
@@ -256,7 +258,8 @@ fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url
             // `Cache-Control: no-cache` comes with the no-store cache mode; as an author
             // header it would be a non-safelisted one and force a CORS preflight.
             .with_header("Accept", "text/event-stream");
-        req.referer = initiator.clone();
+        req.set_client(client.clone());
+        req.referer = referrer.clone();
         if !parser.last_event_id.is_empty() {
             req = req.with_header("Last-Event-ID", &parser.last_event_id);
         }

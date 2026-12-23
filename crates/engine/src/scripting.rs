@@ -5,7 +5,7 @@ use crate::frames::FrameNavigation;
 use crate::{Engine, Loader, Page, ScriptSource, Viewport};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
-use rabbithole_net::{FetchError, ReferrerPolicy, Request, Response, Url};
+use rabbithole_net::{Initiator, FetchError, ReferrerPolicy, Request, Response, Url};
 use rabbithole_script::{DispatchResult, EventDetail, EventInit, HostEnv, ScriptHost};
 use rabbithole_style::ComputedStyle;
 use std::cell::{OnceCell, RefCell};
@@ -248,6 +248,9 @@ struct AsyncScriptFetch {
 
 /// Async scripts share a fetch per URL and fallback encoding.
 struct AsyncScriptLoads {
+    /// Bound to the document, like the loader of its other scripts.
+    loader: Loader,
+    initiator: Url,
     queued: VecDeque<(Url, Option<&'static str>, Vec<ScriptSource>)>,
     in_flight: Vec<AsyncScriptFetch>,
     ready: VecDeque<ScriptSource>,
@@ -255,8 +258,10 @@ struct AsyncScriptLoads {
 }
 
 impl AsyncScriptLoads {
-    fn new(scripts: Vec<ScriptSource>, loader: &Loader, initiator: &Url) -> Self {
+    fn new(scripts: Vec<ScriptSource>, loader: Loader) -> Option<Self> {
         let mut loads = Self {
+            initiator: loader.initiator.clone()?,
+            loader,
             queued: VecDeque::new(),
             in_flight: Vec::new(),
             ready: VecDeque::new(),
@@ -275,21 +280,21 @@ impl AsyncScriptLoads {
             });
             loads.queued[index].2.push(script);
         }
-        loads.start_fetches(loader, initiator);
-        loads
+        loads.start_fetches();
+        Some(loads)
     }
 
-    fn start_fetches(&mut self, loader: &Loader, initiator: &Url) {
+    fn start_fetches(&mut self) {
         const MAX_CONCURRENT_SCRIPTS: usize = 6;
         while self.in_flight.len() < MAX_CONCURRENT_SCRIPTS {
             let Some((url, encoding, scripts)) = self.queued.pop_front() else { break };
             let blocking = scripts.first().is_some_and(|s| s.render_blocking);
-            let response = loader.fetch_async_script(url, initiator, encoding, blocking);
+            let response = self.loader.fetch_async_script(url, &self.initiator, encoding, blocking);
             self.in_flight.push(AsyncScriptFetch { scripts, response });
         }
     }
 
-    fn poll(&mut self, loader: &Loader, initiator: &Url, now: f64) {
+    fn poll(&mut self, now: f64) {
         if self.in_flight.is_empty() || now < self.next_poll {
             return;
         }
@@ -307,7 +312,7 @@ impl AsyncScriptLoads {
             }
             false
         });
-        self.start_fetches(loader, initiator);
+        self.start_fetches();
     }
 
     fn is_empty(&self) -> bool {
@@ -554,6 +559,13 @@ pub struct EngineEnv<'a> {
 }
 
 impl EngineEnv<'_> {
+    /// The engine's fetcher for requests of this document.
+    fn page_fetcher(&self) -> rabbithole_net::Fetcher {
+        let mut fetcher = self.engine.loader.fetcher.clone();
+        fetcher.local_files = crate::page_files(self.page.local_files);
+        fetcher
+    }
+
     /// A frame is as large as its owner's layout makes it: bring that up to
     /// date, then take the frame's content box as the viewport.
     fn sync_frame_viewport(&mut self) {
@@ -1322,7 +1334,7 @@ impl HostEnv for EngineEnv<'_> {
         self.page.requested_scroll = Some((x, y));
     }
     fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
-        req.opaque_client = self.page.frame_origin_sandboxed;
+        self.stamp_client(&mut req);
         if self.page.refuses_local(&req.url) {
             return Err(rabbithole_net::local_refusal(&req.url));
         }
@@ -1331,16 +1343,16 @@ impl HostEnv for EngineEnv<'_> {
         }
         // Waiting for the network is not script time.
         let t = std::time::Instant::now();
-        let r = self.engine.loader.fetcher.request(&req).map_err(|e| e.to_string());
+        let r = self.page_fetcher().request(&req).map_err(|e| e.to_string());
         rabbithole_script::exclude_from_watchdog(t.elapsed());
         r
     }
     fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
-        req.opaque_client = self.page.frame_origin_sandboxed;
+        self.stamp_client(&mut req);
         if !req.url.is_http() {
             return None;
         }
-        let fetcher = self.engine.loader.fetcher.clone();
+        let fetcher = self.page_fetcher();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(fetcher.request(&req).map_err(|e| e.to_string()));
@@ -1348,11 +1360,11 @@ impl HostEnv for EngineEnv<'_> {
         Some(rx)
     }
     fn fetch_background_xhr(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
-        req.opaque_client = self.page.frame_origin_sandboxed;
+        self.stamp_client(&mut req);
         if !req.url.is_http() {
             return None;
         }
-        let fetcher = self.engine.loader.fetcher.clone();
+        let fetcher = self.page_fetcher();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = fetcher.request(&req).map_err(|error| error.to_string());
@@ -1361,19 +1373,17 @@ impl HostEnv for EngineEnv<'_> {
         Some(rx)
     }
     fn fetch_background_stream(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
-        req.opaque_client = self.page.frame_origin_sandboxed;
-        req.url.is_http().then(|| self.engine.loader.fetcher.fetch_api_stream_async(req))
+        self.stamp_client(&mut req);
+        req.url.is_http().then(|| self.page_fetcher().fetch_api_stream_async(req))
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
-        let mut fetcher = self.engine.loader.fetcher.clone();
-        fetcher.local_files = self.page.local_files;
-        Some(fetcher)
+        Some(self.page_fetcher())
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
-        Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, Some(&self.page.url), None))
+        Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, &self.page.client(), None))
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
-        Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), None))
+        Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), &self.page.client(), None))
     }
     fn image_pixels(&mut self, node: NodeId, honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
         let img = self.canvas_image(node, honor_orientation)?;
@@ -1457,7 +1467,7 @@ impl HostEnv for EngineEnv<'_> {
         }
         let active = self.page.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now());
         let request = Request::get(url).with_dest(rabbithole_net::Destination::Empty)
-            .with_referer(self.page.navigation_source_url()).with_referrer_policy(policy).with_user_activation(active);
+            .with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(policy).with_user_activation(active);
         if let Some(download) = &self.engine.link_download {
             download(request);
         } else {
@@ -1469,7 +1479,7 @@ impl HostEnv for EngineEnv<'_> {
             return;
         }
         self.page.script.pending_navigation = Some(PendingNavigation {
-            request: Request::get(url).with_referer(self.page.navigation_source_url()).with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active()),
+            request: Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active()),
             replace,
             reload_srcdoc: false,
         });
@@ -1756,7 +1766,14 @@ impl HostEnv for EngineEnv<'_> {
                 let referrer = Some(self.page.location_url());
                 self.navigate_aux(id, u, referrer, policy);
             } else {
-                self.queue_frame_navigation(id, FrameNavigation::Navigate(u));
+                let navigation = if u.scheme == "javascript" {
+                    FrameNavigation::Navigate(u)
+                } else {
+                    let request = Request::get(u).with_referer(self.page.navigation_source_url()).from_client(self.page.client())
+                        .with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active());
+                    FrameNavigation::Load(Box::new(request))
+                };
+                self.queue_frame_navigation(id, navigation);
             }
         }
     }
@@ -1966,9 +1983,11 @@ impl HostEnv for EngineEnv<'_> {
         }
     }
     fn permissions_policy_allows(&mut self, feature: &str, default_self: bool) -> bool {
-        use crate::permissions_policy::{container_allows, header_allows};
-        if self.engine.has_remote_parent() { return true; }
-        let own = crate::frames::page_origin(self.page);
+        use crate::permissions_policy::{header_allows, step_allows};
+        // Under a parent in another process the browser says what this
+        // renderer's root got; nothing until it does.
+        if self.engine.has_remote_parent() && !self.engine.remote_grant(feature) { return false; }
+        let own = crate::frames::policy_origin(self.page);
         // The document's own header, then for each container up the tree its
         // `allow` attribute and the parent's header (for the child's origin).
         let mut ok = header_allows(self.page.permissions_policy.as_deref(), feature, &own, &own, default_self);
@@ -1977,10 +1996,10 @@ impl HostEnv for EngineEnv<'_> {
             // SAFETY: live while this frame runs (see `frames::ancestor_page`).
             let (parent, page) = unsafe { (&*parent, &*child) };
             let Some(node) = parent.frames.children.iter().find(|c| c.id == page.frame_id).map(|c| c.node) else { return false };
-            let (parent_origin, child_origin) = (crate::frames::page_origin(parent), crate::frames::page_origin(page));
-            ok = ok
-                && header_allows(parent.permissions_policy.as_deref(), feature, &child_origin, &parent_origin, default_self)
-                && container_allows(parent.doc.attr(node, "allow").as_deref(), feature, &parent_origin, &child_origin, default_self);
+            let (parent_origin, child_origin) = (crate::frames::policy_origin(parent), crate::frames::policy_origin(page));
+            let declared = crate::frames::declared_frame_origin(parent, node);
+            ok = ok && step_allows(feature, default_self, parent.permissions_policy.as_deref(), &parent_origin,
+                parent.doc.attr(node, "allow").as_deref(), parent.doc.attr(node, "allowfullscreen").is_some(), &declared, &child_origin);
             if !ok { return false; }
             child = parent;
         }
@@ -2013,36 +2032,7 @@ impl HostEnv for EngineEnv<'_> {
         Some([vis.0 - org.0, vis.1 - org.1, vis.2 - org.0, vis.3 - org.1, org.0, org.1, top_w, top_h])
     }
     fn fullscreen_allowed(&mut self) -> bool {
-        if self.engine.has_remote_parent() { return false; }
-        // Each frame on the way up must be allowed by its container: the
-        // `allowfullscreen` attribute or an `allow` directive for
-        // "fullscreen" (`'none'` disables it), else the default allowlist
-        // `'self'` (same origin as the parent).
-        let mut child: *const Page = self.page;
-        for parent in crate::frames::ancestors() {
-            // SAFETY: live while this frame runs (see `frames::ancestor_page`).
-            let (parent, page) = unsafe { (&*parent, &*child) };
-            let Some(node) = parent.frames.children.iter().find(|c| c.id == page.frame_id).map(|c| c.node) else { return false };
-            let directive = parent.doc.attr(node, "allow").and_then(|allow| allow.split(';').map(str::trim)
-                .find(|d| d.split_ascii_whitespace().next().is_some_and(|name| name.eq_ignore_ascii_case("fullscreen")))
-                .map(str::to_string));
-            let same_origin = crate::frames::page_origin(parent) == crate::frames::page_origin(page);
-            let allowed = match directive {
-                Some(d) => {
-                    let values: Vec<&str> = d.split_ascii_whitespace().skip(1).collect();
-                    let child_origin = crate::frames::page_origin(page);
-                    values.is_empty() || values.iter().any(|v| {
-                        *v == "*" || v.eq_ignore_ascii_case("'src'")
-                            || v.eq_ignore_ascii_case("'self'") && same_origin
-                            || v.trim_end_matches('/').eq_ignore_ascii_case(&child_origin)
-                    })
-                }
-                None => parent.doc.attr(node, "allowfullscreen").is_some() || same_origin,
-            };
-            if !allowed { return false; }
-            child = parent;
-        }
-        true
+        self.permissions_policy_allows("fullscreen", true)
     }
     fn post_message(&mut self, target: u64, data: String, target_origin: String) {
         self.queue_message(target, data, target_origin);
@@ -2352,8 +2342,9 @@ impl Engine {
         page.script.scripts_ran = true;
         page.script.load_complete = false;
         let scripts = std::mem::take(&mut page.scripts);
-        let prepared = if page.script.service_worker_client.is_some() { page.script.host.take() } else { None };
-        let host = prepared.unwrap_or_else(|| self.new_script_host(page));
+        // A same-origin frame, a message or a service worker client may have
+        // asked for the realm before the scripts arrived.
+        let host = page.script.host.take().unwrap_or_else(|| self.new_script_host(page));
         page.script.host = Some(host);
         // Parser resources can finish before the realm exists. Publish
         // their timings before scripts can clear the buffer or observe it.
@@ -2377,7 +2368,7 @@ impl Engine {
             }
         }
         if !asyncs.is_empty() {
-            page.script.async_scripts = Some(Box::new(AsyncScriptLoads::new(asyncs, &self.loader, &page.url)));
+            page.script.async_scripts = AsyncScriptLoads::new(asyncs, self.loader.bound_to(page)).map(Box::new);
         }
         page.script.pending_scripts = Some(classic.into_iter().chain(deferred).collect());
         true
@@ -2390,8 +2381,11 @@ impl Engine {
         if page.script.host.is_some() || page.script.realm_serial.is_some() || page.script.scripts_ran || page.script.pending_scripts.is_some() {
             return;
         }
-        page.script.scripts_ran = true;
-        page.script.load_complete = !page.script.waiting_for_load;
+        // The scripts of a page built before they arrived are still to run.
+        if page.scripts.is_empty() {
+            page.script.scripts_ran = true;
+            page.script.load_complete = !page.script.waiting_for_load;
+        }
         page.script.resize_seen = Some((page.viewport.width, page.viewport.height));
         let host = self.new_script_host(page);
         page.script.host = Some(host);
@@ -2577,7 +2571,7 @@ impl Engine {
         }
         let Some(loads) = page.script.async_scripts.as_mut() else { return ScriptOutcome::default() };
         let now = self.start.elapsed().as_secs_f64() * 1000.0;
-        loads.poll(&self.loader, &page.url, now);
+        loads.poll(now);
         let Some(script) = loads.ready.pop_front() else { return ScriptOutcome::default() };
         let mut host = page.script.host.take().expect("checked above");
         Self::run_load_time_script(&mut host, &mut EngineEnv { engine: self, page }, script);
@@ -3566,6 +3560,24 @@ impl Page {
         self.script.host.is_none() || self.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now())
     }
 
+    /// Who the requests this document makes are for. Its origin is
+    /// `page_origin`'s; the browser's own pages act for the user.
+    pub fn client(&self) -> Initiator {
+        if self.frame_origin_sandboxed {
+            return Initiator::Opaque(Some(self.url.clone()).filter(Url::is_http));
+        }
+        let top = self.frame_depth == 0 && self.frame_origin.is_none();
+        if top && Initiator::is_browser_page(&self.url) {
+            return Initiator::Browser;
+        }
+        let origin = crate::frames::page_origin(self);
+        // A blank document with no origin to inherit, or a sandbox's.
+        if self.url.scheme == "about" && (top || origin.starts_with("null#")) {
+            return Initiator::default();
+        }
+        Initiator::of_document(&origin, &self.navigation_source_url())
+    }
+
     pub(crate) fn navigation_source_url(&self) -> Url {
         match &self.srcdoc {
             Some(srcdoc) if !self.url.is_http() && srcdoc.fallback_base.is_http() => srcdoc.fallback_base.clone(),
@@ -3753,3 +3765,18 @@ pub fn plain_init(cancelable: bool) -> EventInit {
 
 #[allow(dead_code)]
 fn _unused(_: &RefCell<()>) {}
+
+impl EngineEnv<'_> {
+    /// A script's request is made for this document: a referrer (a module's
+    /// URL, about:blank) does not say who that is.
+    fn stamp_client(&self, req: &mut Request) {
+        // A navigation a service worker passes on keeps who started it.
+        if req.mode == Some(rabbithole_net::RequestMode::Navigate) {
+            return;
+        }
+        let own = self.page.client();
+        if matches!(own, Initiator::Opaque(_)) || !matches!(req.client(), Initiator::Page(_)) {
+            req.set_client(own);
+        }
+    }
+}

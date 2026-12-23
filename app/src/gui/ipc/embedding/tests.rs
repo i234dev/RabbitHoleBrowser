@@ -23,11 +23,13 @@ fn frame(id: u64) -> RemoteFrame {
         forms_disabled: false,
         origin_sandboxed: false,
         frame_policy: Vec::new(),
+        containers: Vec::new(),
+        fullscreen: false,
     }
 }
 
 fn snapshot(frames: Vec<RemoteFrame>) -> Snapshot {
-    Snapshot { revision: 3, frames }
+    Snapshot { revision: 3, sender: Default::default(), frames }
 }
 
 fn sample_post() -> Body {
@@ -202,7 +204,7 @@ fn snapshot_rejects_truncation_duplicate_ids_and_excess_count() {
         assert!(from_bytes::<Snapshot>(&data[..len]).is_err(), "accepted prefix of length {len}");
     }
     assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![frame(1), frame(1)]))).is_err());
-    assert!(from_bytes::<Snapshot>(&to_bytes(&Snapshot { revision: 0, frames: vec![] })).is_err());
+    assert!(from_bytes::<Snapshot>(&to_bytes(&Snapshot { revision: 0, sender: Default::default(), frames: vec![] })).is_err());
 
     let data = to_bytes(&snapshot((1..=MAX_FRAMES as u64 + 1).map(frame).collect()));
     assert_eq!(from_bytes::<Snapshot>(&data).unwrap_err(), WireError::Length((MAX_FRAMES + 1) as u64));
@@ -266,7 +268,7 @@ fn frame_source_lists_have_independent_count_and_byte_limits() {
 fn navigation_preserves_the_form_but_replaces_renderer_authority() {
     let mut source = Request::post(Url::parse_absolute(CHILD).unwrap(), sample_post());
     source.headers = vec![("Cookie".into(), "fixture=1".into()), ("Authorization".into(), "fixture".into())];
-    source.initiator = Url::parse_absolute("https://forged.test/claim");
+    source.set_client(rabbithole_engine::net::Initiator::of(&Url::parse_absolute("https://forged.test/claim").unwrap()));
     source.referer = Url::parse_absolute("https://forged.test/private");
     source.mode = Some(RequestMode::Cors);
     source.credentials = CredentialsMode::Omit;
@@ -278,11 +280,11 @@ fn navigation_preserves_the_form_but_replaces_renderer_authority() {
     let trusted = navigation(&source, PARENT).unwrap();
     assert_eq!(trusted.url, source.url);
     assert_eq!(trusted.method, "POST");
-    let body = trusted.body.unwrap();
+    let body = trusted.body.clone().unwrap();
     assert_eq!(body.content_type, sample_post().content_type);
     assert_eq!(body.data, sample_post().data);
     assert!(trusted.headers.is_empty());
-    assert_eq!(trusted.initiator.unwrap().origin(), PARENT);
+    assert_eq!(trusted.client().creator().unwrap().origin(), PARENT);
     assert_eq!(trusted.referer.unwrap().origin(), PARENT);
     assert_eq!(trusted.dest, Destination::IFrame);
     assert_eq!(trusted.referrer_policy, ReferrerPolicy::Origin);
@@ -327,6 +329,7 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
         scripts_disabled: false,
         forms_disabled: true,
         frame_policy: Vec::new(),
+        delegation: Default::default(),
     };
     let data = to_bytes(&params);
     let decoded = from_bytes::<Embedding>(&data).unwrap();
@@ -456,5 +459,37 @@ fn sibling_lists_and_message_routes_have_independent_bounds() {
         RemoteMessage { id: 2, navigation: 1, ..plain.clone() }, RemoteMessage { desc: 1, ..plain },
     ] {
         assert!(from_bytes::<RemoteMessage>(&to_bytes(&other)).is_err());
+    }
+}
+
+#[test]
+fn frame_containers_round_trip_within_bounds_and_the_sender_is_never_on_the_wire() {
+    use rabbithole_engine::{FrameContainer, MAX_ALLOW, MAX_PERMISSIONS_HEADER};
+    let good = FrameContainer {
+        allow: Some("autoplay; fullscreen".into()), allowfullscreen: true,
+        declared_origin: TOP.into(), header: Some("camera=()".into()),
+    };
+    let with = |containers: Vec<FrameContainer>| RemoteFrame { containers, fullscreen: true, ..frame(1) };
+    let mut sent = snapshot(vec![with(vec![good.clone(), FrameContainer { declared_origin: "null".into(), ..Default::default() }])]);
+    // A renderer's idea of what it holds is not transported.
+    sent.sender = Sender { granted: u64::MAX, header: Some("camera=*".into()) };
+    let got = from_bytes::<Snapshot>(&to_bytes(&sent)).unwrap();
+    assert_eq!(got.frames[0].containers, sent.frames[0].containers);
+    assert!(got.frames[0].fullscreen);
+    assert_eq!(got.sender, Sender::default());
+    for bad in [
+        vec![good.clone(); 3],
+        vec![FrameContainer { allow: Some("x".repeat(MAX_ALLOW + 1)), ..good.clone() }],
+        vec![FrameContainer { header: Some("x".repeat(MAX_PERMISSIONS_HEADER + 1)), ..good.clone() }],
+        vec![FrameContainer { declared_origin: "https://child.test/path".into(), ..good.clone() }],
+        vec![FrameContainer { declared_origin: String::new(), ..good.clone() }],
+    ] {
+        let frame = with(bad);
+        assert_eq!(descriptor_size(&frame), None, "{:?}", frame.containers);
+        assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![frame]))).is_err());
+    }
+    let data = to_bytes(&snapshot(vec![with(vec![good])]));
+    for end in 0..data.len() {
+        assert!(from_bytes::<Snapshot>(&data[..end]).is_err(), "truncated at {end}");
     }
 }

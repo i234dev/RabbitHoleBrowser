@@ -99,11 +99,11 @@ impl HostEnv for MockEnv {
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
         let f = self.net.as_ref()?;
-        Some(rabbithole_net::WebSocket::connect(f, &url, &protocols, Some(&self.url), None))
+        Some(rabbithole_net::WebSocket::connect(f, &url, &protocols, &rabbithole_net::Initiator::of(&self.url), None))
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
         let f = self.net.as_ref()?;
-        Some(rabbithole_net::EventSource::connect(f, &url, with_credentials, Some(&self.url), None))
+        Some(rabbithole_net::EventSource::connect(f, &url, with_credentials, Some(&self.url), &rabbithole_net::Initiator::of(&self.url), None))
     }
     fn document_url(&self) -> Url {
         self.url.clone()

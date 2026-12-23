@@ -218,7 +218,7 @@ pub fn spawn_download(loader: Loader, request: Request, prefs: DownloadPrefs, ev
 pub fn spawn_resume(loader: Loader, url: Url, path: PathBuf, id: u64, control: DownloadControl, events: impl Fn(DownloadEvent) + Send + Sync + 'static) {
     let _ = std::thread::Builder::new().name("rabbithole-download".into()).spawn(move || {
         let offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let req = Request::get(url).with_header("Range", &format!("bytes={offset}-")).with_cache_mode(rabbithole_engine::net::CacheMode::NoStore);
+        let req = Request::get(url).from_client(rabbithole_engine::net::Initiator::Browser).with_header("Range", &format!("bytes={offset}-")).with_cache_mode(rabbithole_engine::net::CacheMode::NoStore);
         match loader.fetcher.request_stream(&req) {
             Ok(stream) if stream.status == 206 || stream.status == 200 => {
                 let append = stream.status == 206 && content_range_start(stream.header("content-range")) == Some(offset);

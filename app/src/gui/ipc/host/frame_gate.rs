@@ -2,9 +2,12 @@
 //! is one-use and carries no authority to open a tab or start a download.
 //! Local frame redirects stop before the first foreign hop.
 
+use rabbithole_engine::net::Initiator;
 use super::{lock, policy::{NetPlan, Scope}, FetchError, Request, ToContent, Url};
-use crate::gui::ipc::embedding::{self, Embedding};
+use crate::gui::ipc::embedding::{self, Embedding, Sender};
+use rabbithole_engine::{FeatureSet, ALL_FEATURES};
 use rabbithole_engine::net::{cors, mime::is_http_token, Destination, RedirectHandoff, RequestMode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn denied() -> FetchError {
@@ -44,11 +47,51 @@ enum Grant {
 pub(super) struct EmbeddedTab {
     params: Embedding,
     grant: Mutex<Grant>,
+    /// The permissions policy of the approved document. Nothing until then.
+    document: Mutex<Sender>,
+    fullscreen: AtomicBool,
+}
+
+/// The joined `Permissions-Policy` header, as the engine reads it.
+fn policy_header(headers: &[(String, String)]) -> Option<String> {
+    let values: Vec<&str> = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("permissions-policy")).map(|(_, v)| v.as_str()).collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// The browser's record of a top-level tab's policy header: what it delivered
+/// last, and what the committed document came with.
+#[derive(Default)]
+pub(super) struct DocumentPolicy {
+    delivered: Option<(Url, Option<String>)>,
+    committed: Option<(String, Option<String>)>,
+}
+
+impl DocumentPolicy {
+    fn delivered(&mut self, url: &Url, headers: &[(String, String)]) {
+        self.delivered = Some((url.clone(), policy_header(headers)));
+    }
+
+    /// A document delivered since the last commit is this one, whatever the
+    /// renderer calls it. Without one (service worker, generated page) a
+    /// same-origin document keeps the header, another origin has none.
+    pub(super) fn commit(&mut self, url: &Url) {
+        let origin = url.origin();
+        self.committed = match self.delivered.take() {
+            Some((_, header)) => Some((origin, header)),
+            None => self.committed.take().filter(|(known, _)| *known == origin),
+        };
+    }
+
+    /// A top-level document has no containers: all features are its to pass
+    /// on, as far as its header goes.
+    pub(super) fn sender(&self) -> Sender {
+        Sender { granted: ALL_FEATURES, header: self.committed.as_ref().and_then(|(_, header)| header.clone()) }
+    }
 }
 
 impl EmbeddedTab {
     pub(super) fn new(params: Embedding) -> Self {
-        Self { params, grant: Mutex::default() }
+        Self { params, grant: Mutex::default(), document: Mutex::default(), fullscreen: AtomicBool::new(false) }
     }
 
     pub(super) fn top(&self) -> Option<Url> {
@@ -87,7 +130,30 @@ impl EmbeddedTab {
         })));
     }
 
-    fn approve(&self, url: &Url, headers: &[(String, String)]) -> Result<(), FetchError> {
+    pub(super) fn sender(&self) -> Sender {
+        lock(&self.document).clone()
+    }
+
+    /// May the approved document cover the screen?
+    pub(super) fn may_fullscreen(&self) -> bool {
+        self.fullscreen.load(Ordering::Relaxed)
+    }
+
+    /// Decide what the frames above give the document at `url`, from the
+    /// browser's record of the owner and its report of the frame elements.
+    fn delegate(&self, url: &Url, headers: &[(String, String)]) -> FeatureSet {
+        let delegation = &self.params.delegation;
+        let granted = rabbithole_engine::delegated_features(delegation.owner.granted, delegation.owner.header.as_deref(),
+            &delegation.containers, &self.params.ancestors, &url.origin());
+        let header = policy_header(headers);
+        let own = rabbithole_engine::own_features(granted, header.as_deref(), &url.origin());
+        let fullscreen = rabbithole_engine::feature_bit("fullscreen").is_some_and(|(bit, _)| own & bit != 0);
+        self.fullscreen.store(fullscreen, Ordering::Relaxed);
+        *lock(&self.document) = Sender { granted, header };
+        granted
+    }
+
+    fn approve(&self, url: &Url, headers: &[(String, String)]) -> Result<FeatureSet, FetchError> {
         let valid = embedding::clean_url(url)
             && rabbithole_engine::allows_frame_target(&self.params.frame_policy, &self.params.ancestors[0], url, true)
             && rabbithole_engine::allows_embedded_headers(url, headers, &self.params.ancestors);
@@ -98,7 +164,7 @@ impl EmbeddedTab {
             return Err(denied());
         }
         *grant = Grant::Approved(url.clone());
-        Ok(())
+        Ok(self.delegate(url, headers))
     }
 
     pub(super) fn take_commit(&self, url: &Url) -> bool {
@@ -140,10 +206,10 @@ pub(super) fn clean_transport(plan: &mut NetPlan) -> Result<(), FetchError> {
 
 /// A WebSocket handshake has no CORS response check. Do not send an
 /// unrelated site's Origin, even on a connection without credentials.
-pub(super) fn socket_allowed(scope: &Scope, url: &Url, protocols: &[String], initiator: Option<&Url>) -> bool {
+pub(super) fn socket_allowed(scope: &Scope, url: &Url, protocols: &[String], client: &Initiator) -> bool {
     url.username.is_empty() && url.password.is_empty() && url.fragment.is_none() && !url.opaque_path
         && protocols.iter().all(|protocol| is_http_token(protocol))
-        && initiator.is_some_and(|origin| embedding::clean_url(origin) && scope.hosts(origin))
+        && client.creator().is_some_and(|origin| embedding::clean_url(origin) && scope.hosts(origin))
 }
 
 pub(super) struct Boundary {
@@ -188,8 +254,13 @@ impl Boundary {
             // A foreign, forged initiator must not turn a cross-site response
             // into a same-origin one for either CORS or ORB.
             let valid = |url: &Url| embedding::clean_url(url) && scope.hosts(url);
-            if !req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(valid) {
-                req.initiator = scope.primary_url().or_else(|| Url::parse_absolute("about:blank"));
+            // An opaque client stays opaque; only its attribution changes.
+            if !req.client().creator().is_some_and(valid) {
+                let client = match (req.client(), scope.primary_url()) {
+                    (Initiator::Page(_), Some(primary)) => Initiator::of(&primary),
+                    (_, primary) => Initiator::Opaque(primary),
+                };
+                req.set_client(client);
             }
             if req.referer.as_ref().is_some_and(|url| !valid(url)) { req.referer = None; }
         }
@@ -208,13 +279,16 @@ impl Boundary {
             .all(|url| embedding::clean_url(url) && self.scope.hosts(url))
     }
 
-    pub(super) fn approve_delivery(&self, url: &Url, headers: &[(String, String)], tab: Option<&super::TabEntryRef>) -> Result<(), FetchError> {
-        if self.main {
-            if let Some(child) = tab.and_then(|t| t.entry.embedded.as_ref()) {
-                child.approve(url, headers)?;
+    /// For the main response of an embedded document, its features.
+    pub(super) fn approve_delivery(&self, url: &Url, headers: &[(String, String)], tab: Option<&super::TabEntryRef>) -> Result<Option<FeatureSet>, FetchError> {
+        let Some(entry) = tab.filter(|_| self.main).map(|t| &t.entry) else { return Ok(None) };
+        match &entry.embedded {
+            Some(child) => child.approve(url, headers).map(Some),
+            None => {
+                lock(&entry.policy).delivered(url, headers);
+                Ok(None)
             }
         }
-        Ok(())
     }
 }
 

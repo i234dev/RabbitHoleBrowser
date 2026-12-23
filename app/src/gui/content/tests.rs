@@ -135,6 +135,50 @@ fn is_frame(m: &FromContent) -> bool {
     matches!(m, FromContent::Frame(_))
 }
 
+/// How long a test waits for a content thread to become idle.
+const IDLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// The frames `tab` sends until its content thread is idle: everything sent to
+/// it before has been handled, no paint is pending and no tiles are left to
+/// raster or to send (see `ToContent::TestIdle`). A page whose timers or
+/// animations never end is never idle: pass `timers` false to wait for the
+/// rest only, between two of their steps.
+fn frames_until(h: &ContentHandle, rx: &Received, tab: u64, timers: bool) -> Vec<Frame> {
+    let (reply, idle) = std::sync::mpsc::channel();
+    h.send(ToContent::TestIdle { reply, timers });
+    let deadline = Instant::now() + IDLE_LIMIT;
+    let mut left = "no answer yet";
+    let mut frames = Vec::new();
+    loop {
+        let done = match idle.recv_timeout(Duration::from_millis(10)) {
+            Ok(Ok(())) => true,
+            Ok(Err(what)) => {
+                left = what;
+                false
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => panic!("tab {tab}: the content thread ended while a test waited for it ({left})"),
+        };
+        // (A frame is sent before the answer that follows it.)
+        while let Ok((_, id, msg)) = rx.try_recv() {
+            if let FromContent::Frame(f) = msg {
+                if id == tab {
+                    frames.push(f);
+                }
+            }
+        }
+        if done {
+            return frames;
+        }
+        assert!(Instant::now() < deadline, "tab {tab}: not idle after {IDLE_LIMIT:?}, still waiting for {left}");
+    }
+}
+
+/// The last frame `tab` sends until it is idle, if it sends any (see [`frames_until`]).
+fn settle(h: &ContentHandle, rx: &Received, tab: u64) -> Option<Frame> {
+    frames_until(h, rx, tab, true).pop()
+}
+
 const TALL: &str = "<html><body style='margin:0'><div style='height:5000px;background:linear-gradient(red,blue)'>tall</div></body></html>";
 
 /// A Rust panic on a content thread is reported as `Crashed` (instead of
@@ -211,7 +255,7 @@ fn remote_frame_placement_precedes_each_matching_raster() {
         fn read_file(&self, _: &Url) -> Result<Response, FetchError> {
             Err(FetchError::Other("unexpected file request".into()))
         }
-        fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
             Err("unexpected WebSocket request".into())
         }
     }

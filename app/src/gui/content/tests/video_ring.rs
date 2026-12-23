@@ -3,18 +3,6 @@
 use super::*;
 
 /// The newest frame within `quiet` of the last one received.
-fn settle(rx: &Received, quiet: Duration, limit: Duration) -> Option<Frame> {
-    let end = Instant::now() + limit;
-    let mut last = None;
-    while Instant::now() < end {
-        match wait_for(rx, 1, quiet, is_frame) {
-            Some((_, FromContent::Frame(f))) => last = Some(f),
-            _ => break,
-        }
-    }
-    last
-}
-
 /// Gives the video `#v` pictures (the first sizes it, later ones replace it)
 /// and returns the frame that shows it as a layer.
 fn play(h: &ContentHandle, rx: &Received, in_frame: bool) -> Frame {
@@ -22,7 +10,8 @@ fn play(h: &ContentHandle, rx: &Received, in_frame: bool) -> Frame {
         h.send(ToContent::TestVideoFrame { id: "v".into(), in_frame, phase });
         std::thread::sleep(Duration::from_millis(150));
     }
-    match settle(rx, Duration::from_millis(600), Duration::from_secs(10)) {
+    // (The video keeps the page's timers going.)
+    match frames_until(h, rx, 1, false).pop() {
         Some(f) if !f.video.is_empty() => f,
         _ => panic!("the video never became a layer"),
     }
@@ -72,7 +61,7 @@ fn tapping_a_button_next_to_a_video_keeps_its_layer() {
     assert_eq!(first.video.len(), 1);
     tap(&h, 40.0, 200.0);
     assert!(active_id(&h, &rx).contains('b'), "the button has focus");
-    let last = settle(&rx, Duration::from_millis(700), Duration::from_secs(5)).unwrap_or(first);
+    let last = frames_until(&h, &rx, 1, false).pop().unwrap_or(first);
     assert_eq!(last.video.len(), 1, "a tapped control paints no ring, so the video keeps its layer");
 }
 
@@ -104,7 +93,7 @@ fn a_focus_outline_the_page_turned_off_paints_no_ring_and_keeps_the_layer() {
     assert_eq!(first.video.len(), 1);
     tab(&h);
     assert!(active_id(&h, &rx).contains('b'), "Tab focused the button");
-    let last = settle(&rx, Duration::from_millis(700), Duration::from_secs(5)).unwrap_or(first);
+    let last = frames_until(&h, &rx, 1, false).pop().unwrap_or(first);
     assert_eq!(last.video.len(), 1, "no ring is painted, so the video keeps its layer");
 }
 
@@ -117,11 +106,11 @@ fn a_focused_iframe_with_a_video_keeps_the_layer() {
     // A tap inside the frame focuses it; its owner gets no ring.
     tap(&h, 150.0, 90.0);
     assert!(active_id(&h, &rx).contains('f'), "the iframe has focus");
-    let last = settle(&rx, Duration::from_millis(700), Duration::from_secs(5)).unwrap_or(first);
+    let last = frames_until(&h, &rx, 1, false).pop().unwrap_or(first);
     assert_eq!(last.video.len(), 1, "the frame's own document draws its rings: the layer stays");
     // Keyboard focus on the frame owner draws no UI ring either.
     tab(&h);
-    let last = settle(&rx, Duration::from_millis(700), Duration::from_secs(5)).unwrap_or(last);
+    let last = frames_until(&h, &rx, 1, false).pop().unwrap_or(last);
     assert_eq!(last.video.len(), 1);
 }
 
@@ -132,7 +121,7 @@ fn embedded_untouched_frame_delivers_every_video_picture_under_the_animation_cap
     let (sink, rx) = sink();
     let mut cfg = config(ViewSize::new(800, 600, 1.0));
     cfg.embedding = Some(crate::gui::ipc::embedding::Embedding {
-        name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()], scripts_disabled: false, forms_disabled: false, frame_policy: vec![],
+        name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()], scripts_disabled: false, forms_disabled: false, frame_policy: vec![], delegation: Default::default(),
     });
     let h = ContentHandle::spawn(1, 1, cfg, sink.clone());
     h.send(ToContent::SetActive(true));

@@ -319,12 +319,13 @@ struct NetFetcher {
 impl ByteFetcher for NetFetcher {
     fn open(&self, url: &str, start: u64) -> Result<FetchStream, String> {
         let u = rabbithole_net::Url::parse_absolute(url).ok_or("invalid URL")?;
-        let mut req = rabbithole_net::Request::get(u).with_referer(self.referer.clone()).with_dest(self.dest);
+        let client = rabbithole_net::Initiator::of_document(&self.origin, &self.referer);
+        let mut req = rabbithole_net::Request::get(u).with_referer(self.referer.clone()).from_client(client).with_dest(self.dest);
         if req.url.is_http() {
             req = req.with_header("Range", &format!("bytes={start}-")).with_header("Accept", "*/*");
         }
         if let Some(credentials) = self.credentials {
-            req.cors_from(&self.origin, credentials);
+            req.cors_from(credentials);
         }
         // (A refused CORS request is a network error.)
         let (resp, urls) = self.fetcher.request_stream_with_url_list(&req).map_err(|e| e.to_string())?;

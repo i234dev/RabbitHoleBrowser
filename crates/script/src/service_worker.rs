@@ -992,7 +992,9 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     let mut req = Request::get(job.script.clone());
     req.follow_redirects = false;
     req.dest = rabbithole_net::Destination::Script;
-    req.referer = registry.0.borrow().clients.get(&job.client).map(|c| c.url.clone());
+    if let Some(referrer) = registry.0.borrow().clients.get(&job.client).map(|c| c.url.clone()) {
+        req = req.with_referer(referrer);
+    }
     req.headers.push(("Service-Worker".into(), "script".into()));
     if job.cache != "all" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
     let response = match env.fetch(req) {
@@ -1022,7 +1024,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
             // An update is also due when an imported script changed (failed or missing imports count as unchanged).
             let imports_changed = same_main && imports.iter().any(|(url, old)| {
                 let Some(url) = Url::parse_absolute(url) else { return false };
-                let mut req = Request::get(url);
+                let mut req = Request::get(url).from_client(rabbithole_net::Initiator::of(&job.script));
                 req.dest = rabbithole_net::Destination::Script;
                 if job.cache == "none" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
                 matches!(env.fetch(req), Ok(r) if (200..300).contains(&r.status) && rabbithole_net::decode_text(&r.body, r.charset.as_deref()) != *old)
@@ -1176,7 +1178,7 @@ impl ServiceWorkerRegistry {
 
     /// Synchronous embedding convenience using the same incremental runner.
     pub fn navigate(&self, env: &mut dyn HostEnv, url: Url, timeout: std::time::Duration) -> Result<Option<ServiceWorkerNavigation>, String> {
-        let Some(mut navigation) = self.begin_navigation(Request::get(url), timeout)? else { return Ok(None) };
+        let Some(mut navigation) = self.begin_navigation(Request::get(url).from_client(rabbithole_net::Initiator::Browser), timeout)? else { return Ok(None) };
         loop {
             match navigation.poll(env) {
                 std::task::Poll::Ready(result) => return result.map(Some),
@@ -1238,7 +1240,6 @@ impl ServiceWorkerNavigationHandle {
             // Main fetch applies referrer policy before exposing the Request
             // to a worker. Discarded path/query cannot reappear after cloning,
             // changing policy or redirecting back to the initiating origin.
-            self.request.initiator = self.request.initiator.as_ref().or(self.request.referer.as_ref()).and_then(|url| Url::parse_absolute(&format!("{}/", url.origin())));
             self.request.referer = self.request.referer.as_ref().and_then(|url| rabbithole_net::cors::referrer_for(url, &self.target, self.request.referrer_policy)).and_then(|url| Url::parse_absolute(&url));
             let mut request = self.request.clone(); request.url = self.target.without_fragment();
             if !request.dest.is_navigation() {
