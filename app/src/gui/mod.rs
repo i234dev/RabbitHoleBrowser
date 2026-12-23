@@ -65,6 +65,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::gfx::{Canvas, Family, FontId, Rect};
+use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{CookieJar, Request, Url};
 use rabbithole_engine::{Engine, Viewport};
 use winit::application::ApplicationHandler;
@@ -1650,7 +1651,7 @@ impl App {
             self.show_internal(idx, &html, url, push_history);
             return;
         };
-        self.navigate_request(idx, Request::get(parsed), push_history);
+        self.navigate_request(idx, Request::get(parsed).from_client(Initiator::Browser), push_history);
     }
 
     /// Navigate a tab with an arbitrary request (form submissions use
@@ -2046,7 +2047,7 @@ impl App {
     /// Download a URL directly (save link / image as, retry).
     pub(crate) fn start_download(&mut self, url: Url) {
         let sink = self.sink.clone();
-        loader::spawn_download(self.engine.loader.clone(), Request::get(url), self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
+        loader::spawn_download(self.engine.loader.clone(), Request::get(url).from_client(Initiator::Browser), self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
     }
 
     fn resume_download(&mut self, id: u64) {
@@ -2233,8 +2234,11 @@ impl App {
         // A link of the current page: the page is the initiator.
         let idx = self.active;
         let mut req = Request::get(link);
-        if let Some(r) = self.tabs.get(idx).and_then(|t| t.current_url.clone()).filter(|u| u.is_http()) {
-            req = req.with_referer(r);
+        match self.tabs.get(idx).and_then(|t| t.current_url.clone()) {
+            Some(r) if r.is_http() => req = req.with_referer(r),
+            // The browser's own pages (bookmarks, the home page) act for the user.
+            Some(r) if !Initiator::is_browser_page(&r) => req.set_client(Initiator::of(&r)),
+            _ => req.set_client(Initiator::Browser),
         }
         self.navigate_request(idx, req, true);
     }

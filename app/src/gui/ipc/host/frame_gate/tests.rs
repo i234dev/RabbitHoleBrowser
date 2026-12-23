@@ -1,3 +1,4 @@
+use rabbithole_engine::net::Initiator;
 use super::*;
 use crate::gui::ipc::embedding::Delegation;
 use rabbithole_engine::FrameContainer;
@@ -43,7 +44,7 @@ fn authorize_consumes_one_navigation_and_uses_the_browser_request() {
     let tab = tab();
     assert_eq!(tab.top().unwrap().origin(), OUTER);
     let mut trusted = frame_post();
-    trusted.initiator = Some(url(OUTER));
+    trusted.set_client(Initiator::of(&url(OUTER)));
     trusted.referer = Some(url(OUTER));
     trusted.referrer_policy = ReferrerPolicy::Origin;
     trusted.cache = CacheMode::NoStore;
@@ -59,7 +60,7 @@ fn authorize_consumes_one_navigation_and_uses_the_browser_request() {
 
     candidate.dest = Destination::IFrame;
     candidate.body.as_mut().unwrap().data = b"sample=changed".to_vec();
-    candidate.initiator = Some(url(FOREIGN));
+    candidate.set_client(Initiator::of(&url(FOREIGN)));
     candidate.referer = Some(url(FOREIGN));
     candidate.headers.push(("Cookie".into(), "fixture=changed".into()));
     candidate.cache = CacheMode::Default;
@@ -67,8 +68,8 @@ fn authorize_consumes_one_navigation_and_uses_the_browser_request() {
     let used = tab.authorized(&candidate).unwrap();
     assert_eq!(used.url, trusted.url);
     assert_eq!(used.method, "POST");
-    assert_eq!(used.body.unwrap().data.as_slice(), b"sample=trusted");
-    assert_eq!(used.initiator, trusted.initiator);
+    assert_eq!(used.body.clone().unwrap().data.as_slice(), b"sample=trusted");
+    assert_eq!(used.client(), trusted.client());
     assert_eq!(used.referer, trusted.referer);
     assert_eq!(used.referrer_policy, ReferrerPolicy::Origin);
     assert_eq!(used.cache, CacheMode::NoStore);
@@ -191,7 +192,7 @@ fn local_post_redirect_and_unwatched_main_frame_cannot_request_a_handoff() {
 fn forged_initiator_and_headers_cannot_change_opaque_response_classification() {
     let mut request = Request::get(url(FOREIGN)).with_dest(Destination::Image)
         .with_mode(RequestMode::NoCors, CredentialsMode::Include);
-    request.initiator = Some(url(FOREIGN));
+    request.set_client(Initiator::of(&url(FOREIGN)));
     request.referer = Some(url(FOREIGN));
     request.headers = vec![
         ("Cookie".into(), "fixture=1".into()),
@@ -207,7 +208,7 @@ fn forged_initiator_and_headers_cannot_change_opaque_response_classification() {
     assert!(!plan.credentials);
     Boundary::install(scope(), &mut plan, false).unwrap();
     let request = plan.request;
-    assert_eq!(request.initiator.as_ref().unwrap().origin(), SITE);
+    assert_eq!(request.client().creator().unwrap().origin(), SITE);
     assert!(request.referer.is_none());
     assert_eq!(request.credentials, CredentialsMode::Omit);
     assert_eq!(request.cache, CacheMode::NoStore);
@@ -215,8 +216,8 @@ fn forged_initiator_and_headers_cannot_change_opaque_response_classification() {
     let meta = orb::Meta {
         mode: request.mode,
         dest: request.dest,
-        initiator: request.initiator.as_ref(),
-        url_list: &[request.url],
+        client: request.client(),
+        url_list: &[request.url.clone()],
         status: 200,
         headers: &[("content-type".into(), "text/html".into()), ("x-content-type-options".into(), "nosniff".into())],
     };
@@ -295,12 +296,12 @@ fn validate_browser_transport_before_sending_requests() {
 fn websocket_handshake_requires_the_authenticated_site_and_valid_protocols() {
     let own = url(CHILD);
     let endpoint = url("wss://other.test/channel");
-    assert!(socket_allowed(&scope(), &endpoint, &["json.v2".into()], Some(&own)));
-    assert!(!socket_allowed(&scope(), &endpoint, &[], None));
-    assert!(!socket_allowed(&scope(), &endpoint, &[], Some(&url(FOREIGN))));
-    assert!(!socket_allowed(&scope(), &endpoint, &["invalid token".into()], Some(&own)));
-    assert!(!socket_allowed(&scope(), &url("wss://user@other.test/"), &[], Some(&own)));
-    assert!(!socket_allowed(&scope(), &url("wss://other.test/#invalid"), &[], Some(&own)));
+    assert!(socket_allowed(&scope(), &endpoint, &["json.v2".into()], &Initiator::of(&own)));
+    assert!(!socket_allowed(&scope(), &endpoint, &[], &Initiator::default()));
+    assert!(!socket_allowed(&scope(), &endpoint, &[], &Initiator::of(&url(FOREIGN))));
+    assert!(!socket_allowed(&scope(), &endpoint, &["invalid token".into()], &Initiator::of(&own)));
+    assert!(!socket_allowed(&scope(), &url("wss://user@other.test/"), &[], &Initiator::of(&own)));
+    assert!(!socket_allowed(&scope(), &url("wss://other.test/#invalid"), &[], &Initiator::of(&own)));
 }
 
 #[test]

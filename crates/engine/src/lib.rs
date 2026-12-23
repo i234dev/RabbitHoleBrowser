@@ -58,7 +58,7 @@ use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Canvas, Color, FontContext, Image, ImageAccess, Rect};
 use rabbithole_layout::{DisplayList, LayoutContext, LayoutTree, ScrollInfo};
 use rabbithole_layout::tree::clamp_scroll;
-use rabbithole_net::{decode_text, Destination, FetchError, Fetcher, Response, Url};
+use rabbithole_net::{decode_text, Destination, FetchError, Fetcher, Initiator, Response, Url};
 use rabbithole_style::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -437,6 +437,8 @@ pub struct Loader {
     /// The sandboxing of the document being loaded, known before there is a
     /// page to ask: an opaque origin makes its markup's requests as such.
     pub(crate) sandbox: frames::DocumentSandbox,
+    /// Who that page's requests are for; `None` takes it from `initiator`.
+    client: Option<Initiator>,
     /// That page's referrer policy (`None`: the default policy).
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
     /// Policies of its elements' `referrerpolicy` attributes, by URL.
@@ -628,12 +630,13 @@ impl Loader {
         url.scheme != "file" || self.fetcher.local_files
     }
 
-    /// This loader for the requests of `page`, as far as `file:` goes.
+    /// This loader for the requests of `page`: who they are for and `file:`.
     pub(crate) fn for_files_of(&self, page: &Page) -> Loader {
         let mut loader = self.clone();
         report_timings_to(&mut loader.fetcher, &page.resource_timings);
         loader.fetcher.local_files = page.local_files;
         loader.origin = Some(frames::serialize_origin(&frames::page_origin(page)));
+        loader.client = Some(page.client());
         loader
     }
 
@@ -642,7 +645,7 @@ impl Loader {
     /// new document binds its own).
     pub(crate) fn bound_to_frames_of(&self, page: &Page) -> Loader {
         let initiator = page.srcdoc.as_ref().map(|s| s.fallback_base.clone()).unwrap_or_else(|| page.location_url());
-        Loader { initiator: Some(initiator), origin: Some(frames::serialize_origin(&frames::page_origin(page))), referrer_policy: Some(page.referrer_policy), element_referrer_policies: Arc::default(), ..self.for_files_of(page) }
+        Loader { initiator: Some(initiator), origin: Some(frames::serialize_origin(&frames::page_origin(page))), client: Some(page.client()), referrer_policy: Some(page.referrer_policy), element_referrer_policies: Arc::default(), ..self.for_files_of(page) }
     }
 
     /// Bind to `page` for its subresource requests.
@@ -653,6 +656,7 @@ impl Loader {
         Loader {
             initiator: Some(initiator),
             origin: Some(frames::serialize_origin(&frames::page_origin(page))),
+            client: Some(page.client()),
             referrer_policy: Some(page.referrer_policy),
             element_referrer_policies: Arc::new(element_referrer_policies(&page.doc, &page.base_url)),
             ..self.for_files_of(page)
@@ -875,6 +879,7 @@ impl Default for Loader {
             initiator: None,
             origin: None,
             sandbox: Default::default(),
+            client: None,
             referrer_policy: None,
             element_referrer_policies: Arc::default(),
             prefetch_images: true,
@@ -953,7 +958,7 @@ impl Loader {
         let header_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
         // (A response's own restrictions, a CSP `sandbox`, would be added to
         // `self.sandbox` here, ahead of the first request of its document.)
-        let bound = Loader { initiator: Some(resp.url.clone()), origin: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), ..self.clone() };
+        let bound = Loader { initiator: Some(resp.url.clone()), origin: None, client: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), ..self.clone() };
         bound.load_response_bound(resp, viewport)
     }
 
@@ -1070,6 +1075,12 @@ impl Loader {
             fetcher,
             initiator,
             origin: None,
+            // An about: document's requests are its creator's.
+            client: match url.scheme.as_str() {
+                "about" => self.client.clone(),
+                "blob" => Some(Initiator::page(&url.origin()).unwrap_or_default()),
+                _ => None,
+            },
             referrer_policy: document_referrer_policy(&doc).or(inherited),
             element_referrer_policies: Arc::new(element_referrer_policies(&doc, &base)),
             ..self.clone()
@@ -1512,7 +1523,10 @@ impl Loader {
             }
             let mut req = Request::get(r.url.clone()).with_dest(Destination::Style)
                 .with_referrer_policy(self.subresource_policy(&r.url)).with_render_blocking(r.render_blocking);
-            req.referer = self.initiator.clone();
+            if let Some(referrer) = self.initiator.clone() {
+                req = req.with_referer(referrer);
+            }
+            let mut req = self.claim(req);
             if let Some(credentials) = r.cors {
                 req.cors_from(&origin, credentials);
             }
@@ -1673,6 +1687,21 @@ impl Loader {
     }
 
     /// The origin its CORS image requests are made for.
+    fn font_client(&self) -> Initiator {
+        self.client.clone().or_else(|| self.initiator.as_ref().map(Initiator::of)).unwrap_or_default()
+    }
+
+    /// Set who `request` is for, over what its referrer suggests.
+    pub(crate) fn claim(&self, mut request: Request) -> Request {
+        if self.sandbox.opaque_origin {
+            // There is no page to ask yet: see `Loader::sandbox`.
+            request.set_client(Initiator::Opaque(self.initiator.clone().filter(Url::is_http)));
+        } else if let Some(client) = &self.client {
+            request.set_client(client.clone());
+        }
+        request
+    }
+
     fn client_origin(&self) -> Option<String> {
         if self.sandbox.opaque_origin {
             return Some("null".into());
@@ -1769,7 +1798,10 @@ impl Loader {
         let client = self.client_origin();
         let requests: Vec<(Request, Option<(String, bool)>)> = to_fetch.iter().map(|url| {
             let mut request = Request::get(url.clone()).with_dest(Destination::Image).with_referrer_policy(self.subresource_policy(url));
-            request.referer = self.initiator.clone();
+            if let Some(referrer) = self.initiator.clone() {
+                request = request.with_referer(referrer);
+            }
+            request = self.claim(request);
             let cors = cors.get(&url.to_string()).zip(client.as_ref()).map(|(&credentials, origin)| (origin.clone(), credentials));
             if let Some((origin, credentials)) = &cors {
                 request.cors_from(origin, *credentials);
@@ -2158,7 +2190,7 @@ impl Loader {
         if !to_fetch.is_empty() {
             let mut fetcher = self.fetcher.clone();
             fetcher.max_body = 8 * 1024 * 1024;
-            let results = fetcher.fetch_many_with_policy(&to_fetch, 6, Destination::Font, self.initiator.as_ref(), &|u| self.subresource_policy(u));
+            let results = fetcher.fetch_many_with_policy(&to_fetch, 6, Destination::Font, self.initiator.as_ref(), &self.font_client(), &|u| self.subresource_policy(u));
             let mut caches = self.caches.lock().unwrap();
             // Fonts are fetched in CORS mode (CSS Fonts 4 §4.9): a
             // cross-origin font needs the server's permission.
@@ -2240,8 +2272,8 @@ impl Loader {
 
     fn script_request(&self, url: Url, initiator: &Url, script: &ScriptSource) -> Request {
         let policy = self.subresource_policy(&url);
-        let request = Request::get(url).with_dest(Destination::Script).with_script_encoding(script.script_encoding)
-            .with_render_blocking(script.render_blocking).with_referer(initiator.clone()).with_referrer_policy(policy);
+        let request = self.claim(Request::get(url).with_dest(Destination::Script).with_script_encoding(script.script_encoding)
+            .with_render_blocking(script.render_blocking).with_referer(initiator.clone()).with_referrer_policy(policy));
         match script.cors {
             Some(use_credentials) => {
                 let origin = self.client_origin().unwrap_or_else(|| initiator.origin());
@@ -2841,7 +2873,7 @@ impl Engine {
         fetcher.local_files = page.local_files;
         fetcher.max_body = 4 * 1024 * 1024;
         let policy = page.referrer_policy;
-        let results = fetcher.fetch_many_with_policy(&urls, 4, Destination::Style, Some(&page.url), &|_| policy);
+        let results = fetcher.fetch_many_with_policy(&urls, 4, Destination::Style, Some(&page.url), &page.client(), &|_| policy);
         let mut added = false;
         for (u, r) in urls.iter().zip(results) {
             let body = r.ok().filter(|resp| resp.status == 0 || (200..300).contains(&resp.status)).map(|resp| resp.body);
@@ -2898,8 +2930,7 @@ impl Engine {
             also.extend(page.resources.requested.iter().cloned());
             let registered = page.incr.registered_faces();
             // (The cache is shared with other documents: see `may_use`.)
-            let bound = if self.loader.fetcher.net.access().is_some() { self.loader.bound_to(page) } else { self.loader.for_files_of(page) };
-            let loader = &bound;
+            let loader = if self.loader.fetcher.net.access().is_some() { self.loader.bound_to(page) } else { self.loader.for_files_of(page) };
             let (mut loaded, fetch) = loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
             // `font-display: fallback` / `optional` past their swap period.
             loaded.retain(|f| !page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
@@ -4364,7 +4395,7 @@ impl Page {
         }
         Some(PendingNavigation {
             reload_srcdoc: false,
-            request: Request::get(target).with_referer(self.url.clone()).with_referrer_policy(self.referrer_policy).with_user_activation(false),
+            request: Request::get(target).with_referer(self.url.clone()).from_client(self.client()).with_referrer_policy(self.referrer_policy).with_user_activation(false),
             replace: true,
         })
     }

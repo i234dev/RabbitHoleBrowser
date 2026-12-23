@@ -40,7 +40,7 @@ impl NetworkBroker for Broker {
     }
 
     fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
-    fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+    fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
         panic!("unexpected socket")
     }
 }

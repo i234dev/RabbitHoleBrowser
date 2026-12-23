@@ -5,7 +5,7 @@ use crate::frames::FrameNavigation;
 use crate::{Engine, Loader, Page, ScriptSource, Viewport};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
-use rabbithole_net::{FetchError, ReferrerPolicy, Request, Response, Url};
+use rabbithole_net::{Initiator, FetchError, ReferrerPolicy, Request, Response, Url};
 use rabbithole_script::{DispatchResult, EventDetail, EventInit, HostEnv, ScriptHost};
 use rabbithole_style::ComputedStyle;
 use std::cell::{OnceCell, RefCell};
@@ -752,15 +752,6 @@ fn resource_timing_record(e: rabbithole_net::TimingEvent, origin: &str, clock: s
     }
 }
 
-/// A script host request must say whose it is (an initiator or referrer)
-/// or how it is made (a mode): one with neither would pass for one the
-/// browser itself started.
-pub(crate) fn lacks_client(req: &Request) -> bool {
-    req.initiator.is_none() && req.referer.is_none() && req.mode.is_none()
-}
-
-pub(crate) const NO_CLIENT: &str = "request without a client refused";
-
 impl EngineEnv<'_> {
     /// The fetcher for this document's requests.
     fn document_fetcher(&self) -> rabbithole_net::Fetcher {
@@ -1425,10 +1416,7 @@ impl HostEnv for EngineEnv<'_> {
         self.page.requested_scroll = Some((x, y));
     }
     fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
-        if lacks_client(&req) {
-            return Err(NO_CLIENT.into());
-        }
-        req.opaque_client = self.page.frame_origin_sandboxed;
+        self.stamp_client(&mut req);
         if self.page.refuses_local(&req.url) {
             return Err(rabbithole_net::local_refusal(&req.url));
         }
@@ -1442,8 +1430,8 @@ impl HostEnv for EngineEnv<'_> {
         r
     }
     fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
-        req.opaque_client = self.page.frame_origin_sandboxed;
-        if !req.url.is_http() || lacks_client(&req) {
+        self.stamp_client(&mut req);
+        if !req.url.is_http() {
             return None;
         }
         let fetcher = self.document_fetcher();
@@ -1454,8 +1442,8 @@ impl HostEnv for EngineEnv<'_> {
         Some(rx)
     }
     fn fetch_background_xhr(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
-        req.opaque_client = self.page.frame_origin_sandboxed;
-        if !req.url.is_http() || lacks_client(&req) {
+        self.stamp_client(&mut req);
+        if !req.url.is_http() {
             return None;
         }
         let fetcher = self.document_fetcher();
@@ -1467,8 +1455,8 @@ impl HostEnv for EngineEnv<'_> {
         Some(rx)
     }
     fn fetch_background_stream(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
-        req.opaque_client = self.page.frame_origin_sandboxed;
-        (req.url.is_http() && !lacks_client(&req)).then(|| self.document_fetcher().fetch_api_stream_async(req))
+        self.stamp_client(&mut req);
+        req.url.is_http().then(|| self.document_fetcher().fetch_api_stream_async(req))
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         let mut fetcher = self.document_fetcher();
@@ -1476,10 +1464,10 @@ impl HostEnv for EngineEnv<'_> {
         Some(fetcher)
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
-        Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, Some(&self.page.url), None))
+        Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, &self.page.client(), None))
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
-        Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), None))
+        Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), &self.page.client(), None))
     }
     fn image_pixels(&mut self, node: NodeId, honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
         let img = self.canvas_image(node, honor_orientation)?;
@@ -1556,7 +1544,7 @@ impl HostEnv for EngineEnv<'_> {
         }
         let active = self.page.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now());
         let request = Request::get(url).with_dest(rabbithole_net::Destination::Empty)
-            .with_referer(self.page.navigation_source_url()).with_referrer_policy(policy).with_user_activation(active);
+            .with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(policy).with_user_activation(active);
         if let Some(download) = &self.engine.link_download {
             download(request);
         } else {
@@ -1568,7 +1556,7 @@ impl HostEnv for EngineEnv<'_> {
             return;
         }
         self.page.script.pending_navigation = Some(PendingNavigation {
-            request: Request::get(url).with_referer(self.page.navigation_source_url()).with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active()),
+            request: Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active()),
             replace,
             reload_srcdoc: false,
         });
@@ -1862,7 +1850,14 @@ impl HostEnv for EngineEnv<'_> {
                 let referrer = Some(self.page.location_url());
                 self.navigate_aux(id, u, referrer, policy);
             } else {
-                self.queue_frame_navigation(id, FrameNavigation::Navigate(u));
+                let navigation = if u.scheme == "javascript" {
+                    FrameNavigation::Navigate(u)
+                } else {
+                    let request = Request::get(u).with_referer(self.page.navigation_source_url()).from_client(self.page.client())
+                        .with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active());
+                    FrameNavigation::Load(Box::new(request))
+                };
+                self.queue_frame_navigation(id, navigation);
             }
         }
     }
@@ -3637,6 +3632,24 @@ impl Page {
         self.script.host.is_none() || self.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now())
     }
 
+    /// Who the requests this document makes are for. Its origin is
+    /// `page_origin`'s; the browser's own pages act for the user.
+    pub fn client(&self) -> Initiator {
+        if self.frame_origin_sandboxed {
+            return Initiator::Opaque(Some(self.url.clone()).filter(Url::is_http));
+        }
+        let top = self.frame_depth == 0 && self.frame_origin.is_none();
+        if top && Initiator::is_browser_page(&self.url) {
+            return Initiator::Browser;
+        }
+        let origin = crate::frames::page_origin(self);
+        // A blank document with no origin to inherit, or a sandbox's.
+        if self.url.scheme == "about" && (top || origin.starts_with("null#")) {
+            return Initiator::default();
+        }
+        Initiator::of_document(&origin, &self.navigation_source_url())
+    }
+
     pub(crate) fn navigation_source_url(&self) -> Url {
         match &self.srcdoc {
             Some(srcdoc) if !self.url.is_http() && srcdoc.fallback_base.is_http() => srcdoc.fallback_base.clone(),
@@ -3826,3 +3839,18 @@ pub fn plain_init(cancelable: bool) -> EventInit {
 
 #[allow(dead_code)]
 fn _unused(_: &RefCell<()>) {}
+
+impl EngineEnv<'_> {
+    /// A script's request is made for this document: a referrer (a module's
+    /// URL, about:blank) does not say who that is.
+    fn stamp_client(&self, req: &mut Request) {
+        // A navigation a service worker passes on keeps who started it.
+        if req.mode == Some(rabbithole_net::RequestMode::Navigate) {
+            return;
+        }
+        let own = self.page.client();
+        if matches!(own, Initiator::Opaque(_)) || !matches!(req.client(), Initiator::Page(_)) {
+            req.set_client(own);
+        }
+    }
+}

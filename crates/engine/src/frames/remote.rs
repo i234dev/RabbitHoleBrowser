@@ -736,7 +736,7 @@ impl Engine {
         // Keep subframe cookie semantics on a broker-supplied redirect too.
         request.dest = frame_destination(&page.doc, node, true);
         if redirected {
-            request.initiator = Url::parse_absolute(&origin_of(page)).filter(Url::is_http);
+            request.set_client(page.client());
         }
         self.discard_frame_document(page, i);
         let frame = &mut page.frames.children[i];
@@ -912,6 +912,7 @@ impl Page {
                     placement.dest = request.dest;
                     placement.referrer_policy = request.referrer_policy;
                     placement.referer = request.referer.clone();
+                    placement.set_client(request.client().clone());
                     remote.request = Arc::new(placement);
                 }
                 remote.placement_only = true;

@@ -993,7 +993,8 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     req.follow_redirects = false;
     req.dest = rabbithole_net::Destination::Script;
     // The registering client's request (the script's own URL once it is gone).
-    req.referer = Some(registry.0.borrow().clients.get(&job.client).map_or_else(|| job.script.clone(), |c| c.url.clone()));
+    let client = registry.0.borrow().clients.get(&job.client).map_or_else(|| job.script.clone(), |c| c.url.clone());
+    req = req.with_referer(client);
     req.headers.push(("Service-Worker".into(), "script".into()));
     if job.cache != "all" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
     let response = match env.fetch(req) {
@@ -1178,7 +1179,7 @@ impl ServiceWorkerRegistry {
 
     /// Synchronous embedding convenience using the same incremental runner.
     pub fn navigate(&self, env: &mut dyn HostEnv, url: Url, timeout: std::time::Duration) -> Result<Option<ServiceWorkerNavigation>, String> {
-        let Some(mut navigation) = self.begin_navigation(Request::get(url), timeout)? else { return Ok(None) };
+        let Some(mut navigation) = self.begin_navigation(Request::get(url).from_client(rabbithole_net::Initiator::Browser), timeout)? else { return Ok(None) };
         loop {
             match navigation.poll(env) {
                 std::task::Poll::Ready(result) => return result.map(Some),
@@ -1240,7 +1241,6 @@ impl ServiceWorkerNavigationHandle {
             // Main fetch applies referrer policy before exposing the Request
             // to a worker. Discarded path/query cannot reappear after cloning,
             // changing policy or redirecting back to the initiating origin.
-            self.request.initiator = self.request.initiator.as_ref().or(self.request.referer.as_ref()).and_then(|url| Url::parse_absolute(&format!("{}/", url.origin())));
             self.request.referer = self.request.referer.as_ref().and_then(|url| rabbithole_net::cors::referrer_for(url, &self.target, self.request.referrer_policy)).and_then(|url| Url::parse_absolute(&url));
             let mut request = self.request.clone(); request.url = self.target.without_fragment();
             if !request.dest.is_navigation() {

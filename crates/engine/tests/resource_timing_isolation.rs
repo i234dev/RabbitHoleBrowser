@@ -390,22 +390,3 @@ fn media_errors_of_unreadable_resources_read_the_same() {
     assert_eq!(message("", "/missing"), "HTTP 404");
     assert_eq!(message("v.crossOrigin = 'anonymous';", &format!("{}/allowed", b.origin)), "HTTP 404");
 }
-
-#[test]
-fn host_requests_without_a_client_are_refused() {
-    use rabbithole_engine::scripting::EngineEnv;
-    use rabbithole_engine::script::HostEnv;
-    let a = Server::start();
-    a.page("/", "<!doctype html>");
-    a.route("/data", reply("text/plain", "data"));
-    let (engine, mut page) = open(&a.origin);
-    let url = Url::parse(&format!("{}/data", a.origin)).unwrap();
-    let mut env = EngineEnv { engine: &engine, page: &mut page };
-    assert!(env.fetch(Request::get(url.clone())).is_err());
-    assert!(env.fetch_background(Request::get(url.clone())).is_none());
-    assert!(env.fetch_background_xhr(Request::get(url.clone())).is_none());
-    assert!(env.fetch_background_stream(Request::get(url.clone())).is_none());
-    assert!(!a.seen.lock().unwrap().iter().any(|p| p == "/data"));
-    let mine = Request::get(url).with_referer(env.document_url());
-    assert_eq!(env.fetch(mine).unwrap().body, b"data");
-}

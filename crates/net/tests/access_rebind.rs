@@ -24,7 +24,7 @@ fn a_name_resolving_to_a_local_address_is_refused_at_connect() {
         }
         other => panic!("{other:?}"),
     }
-    let socket = WebSocket::connect(&fetcher, &target, &[], None, None).unwrap();
+    let socket = WebSocket::connect(&fetcher, &target, &[], &rabbithole_net::Initiator::Browser, None).unwrap();
     match socket.next_event(Duration::from_secs(10)) {
         Some(WsEvent::Error(m)) => assert!(m.contains("--allow-local"), "{m}"),
         other => panic!("{other:?}"),
