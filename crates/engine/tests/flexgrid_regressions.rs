@@ -114,6 +114,16 @@ fn a_stretch_height_fills_a_flex_line() {
 }
 
 #[test]
+fn keyword_height_limits_bound_a_definite_height_of_flex_and_grid_containers() {
+    let html = "<!doctype html><style>body { margin: 0 } .t > div { height: 25px }</style>\
+        <div class=t style='display: flex; height: 0; min-height: max-content'><div></div></div>\
+        <div class=t style='display: flex; height: 200px; max-height: max-content'><div></div></div>\
+        <div class=t style='display: grid; height: 200px; max-height: min-content'><div></div></div>\
+        <div class=t style='display: flex; height: 200px; min-height: max-content'><div></div></div>";
+    assert_eq!(offsets(html, ".t", "Height"), "25 25 25 200");
+}
+
+#[test]
 fn a_scroll_container_keeps_its_central_baseline_inside_its_border_box() {
     let html = "<!doctype html><style>body { margin: 0 } .t { display: flex; position: relative; writing-mode: vertical-rl; \
         line-height: 0; font-size: 20px; inline-size: 100px; align-items: last baseline } span { display: inline-block; width: 1em; height: 1em }</style>\

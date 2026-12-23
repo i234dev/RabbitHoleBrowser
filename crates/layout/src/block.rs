@@ -249,6 +249,12 @@ pub(crate) fn vertical_extras(style: &ComputedStyle) -> f32 {
     p.top + p.bottom + style.border_width.top + style.border_width.bottom
 }
 
+/// Whether a min/max size is one of the intrinsic keywords.
+#[inline]
+fn keyword_limit(l: Length) -> bool {
+    matches!(l, Length::MinContent | Length::MaxContent | Length::FitContent)
+}
+
 /// Whether a min/max size is an intrinsic keyword, `fit-content()` or
 /// `stretch` (sizes that need more than a percentage base).
 #[inline]
@@ -1308,6 +1314,13 @@ impl<'a> Layouter<'a> {
         // A definite `height` is clamped by `min-height`/`max-height` before
         // the contents resolve percentages against it.
         let mut explicit_h = forced_h.or(replaced_h).or_else(|| self.resolve_height(&hstyle, cb.height, pb_v).map(|h| self.clamp_height(&hstyle, h, cb.height, pb_v))); // grid/flex hook
+        // A flex or grid container's contents lay out in the height a
+        // keyword `min-height`/`max-height` leaves (CSS Sizing 3 §5.1).
+        if forced_h.is_none() && matches!(b.formatting, Formatting::Flex | Formatting::Grid) && (keyword_limit(style.min_height) || keyword_limit(style.max_height)) {
+            if let Some(h) = explicit_h {
+                explicit_h = Some(self.clamp_to_content_height(b, cb, content_w, h));
+            }
+        }
         // A `<textarea>` with an auto height is `rows` lines tall (2 by
         // default), whatever its value.
         if explicit_h.is_none() && b.pseudo.is_none() && self.control_kind(b) == CONTROL_TEXTAREA && !style.field_sizing_content() {
@@ -1595,14 +1608,16 @@ impl<'a> Layouter<'a> {
             }
         }
         // Intrinsic keywords of min/max-height are the automatic height
-        // (CSS Sizing 3 §5.1).
-        let kw = |l: Length| matches!(l, Length::MinContent | Length::MaxContent | Length::FitContent);
-        if forced_h.is_none() && b.kind != BoxKind::Image && (kw(style.min_height) || kw(style.max_height)) {
+        // (CSS Sizing 3 §5.1). (A flex or grid container with a definite
+        // height took them before laying out.)
+        if forced_h.is_none() && b.kind != BoxKind::Image && (keyword_limit(style.min_height) || keyword_limit(style.max_height))
+            && !(explicit_h.is_some() && matches!(b.formatting, Formatting::Flex | Formatting::Grid))
+        {
             let auto = float_extent.map_or(content_h, |fe| content_h.max(fe));
-            if kw(style.max_height) {
+            if keyword_limit(style.max_height) {
                 h = h.min(auto);
             }
-            if kw(style.min_height) {
+            if keyword_limit(style.min_height) {
                 h = h.max(auto);
             }
         }
@@ -2191,6 +2206,29 @@ impl<'a> Layouter<'a> {
             b.bottom_margins = Margins::of(mb).pair();
             (cursor + pending.resolve() - content_y).max(0.0)
         }
+    }
+
+    /// `height` clamped by the keyword limits of a flex or grid container,
+    /// whose contents are measured in an automatic height for that.
+    #[cold]
+    #[inline(never)]
+    fn clamp_to_content_height(&mut self, b: &mut LayoutBox, cb: &Cb, content_w: f32, height: f32) -> f32 {
+        let original = b.style.clone();
+        let mut style = (*original).clone();
+        (style.height, style.min_height, style.max_height) = (Length::Auto, Length::Auto, Length::Auto);
+        b.style = std::rc::Rc::new(style);
+        let rects = (b.rect, b.content_rect);
+        let auto = self.layout_block_measuring_content(b, cb, 0.0, &mut Bfc::new(), WidthMode::Fixed(content_w));
+        (b.rect, b.content_rect) = rects;
+        let mut h = height;
+        if keyword_limit(original.max_height) {
+            h = h.min(auto);
+        }
+        if keyword_limit(original.min_height) {
+            h = h.max(auto);
+        }
+        b.style = original;
+        h
     }
 
     /// CSS 2.1 §10.3 width resolution for non-replaced boxes. Returns
