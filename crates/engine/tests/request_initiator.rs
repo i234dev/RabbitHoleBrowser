@@ -1,0 +1,239 @@
+//! Who a request is made for: SameSite cookies, `Sec-Fetch-Site` and `Origin`
+//! of what documents with and without a web origin start.
+
+use rabbithole_engine::net::{CookieJar, Initiator, Url};
+use rabbithole_engine::{Engine, Page, Viewport};
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const VIEW: Viewport = Viewport { width: 800.0, height: 600.0 };
+
+#[derive(Clone, Debug, Default)]
+struct Seen {
+    path: String,
+    cookie: String,
+    site: String,
+    origin: Option<String>,
+}
+
+struct Server {
+    port: u16,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Server {
+    fn start(pages: fn(&str, u16) -> String) -> Server {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|line| line.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let length: usize = get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let _ = stream.read_exact(&mut vec![0; length]);
+                    log.lock().unwrap().push(Seen { path: path.clone(), cookie: get("cookie").unwrap_or_default(), site: get("sec-fetch-site").unwrap_or_default(), origin: get("origin") });
+                    let body = pages(&path, port);
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        Server { port, seen }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// An engine holding a Strict and a Lax cookie of the server.
+    fn engine(&self) -> Engine {
+        let mut engine = Engine::new_bundled_fonts_only();
+        let jar = Arc::new(Mutex::new(CookieJar::new()));
+        jar.lock().unwrap().store_from_headers(&Url::parse(&self.url("/")).unwrap(), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into()]);
+        engine.loader.fetcher.cookies = Some(jar);
+        engine
+    }
+
+    fn saw(&self, path: &str) -> Seen {
+        let seen = self.seen.lock().unwrap().clone();
+        seen.iter().find(|s| s.path == path).cloned().unwrap_or_else(|| panic!("{path} not requested: {seen:?}"))
+    }
+
+    /// Tick the page until `path` was requested.
+    fn wait(&self, engine: &mut Engine, page: &mut Page, path: &str) -> Seen {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.seen.lock().unwrap().iter().any(|s| s.path == path) && Instant::now() < deadline {
+            engine.tick(page);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.saw(path)
+    }
+
+    /// Send the navigation the page asked for.
+    fn follow(&self, engine: &mut Engine, page: &mut Page) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = engine.tick(page);
+            if let Some(nav) = engine.take_page_navigation(page).or(out.navigation) {
+                engine.loader.fetcher.request(&nav.request).expect("navigation");
+                return;
+            }
+            assert!(Instant::now() < deadline, "no navigation");
+        }
+    }
+}
+
+fn data_page(engine: &mut Engine, html: &str) -> Page {
+    engine.load_html(html, Url::parse("data:text/html,x").unwrap(), VIEW)
+}
+
+#[test]
+fn navigations_from_a_data_document_are_cross_site() {
+    let server = Server::start(|_, _| String::new());
+    let mut engine = server.engine();
+    for (path, html) in [
+        ("/href", format!("<script>location.href='{}'</script>", server.url("/href"))),
+        ("/refresh", format!("<meta http-equiv=refresh content='0;url={}'>", server.url("/refresh"))),
+    ] {
+        let mut page = data_page(&mut engine, &html);
+        server.follow(&mut engine, &mut page);
+        let seen = server.saw(path);
+        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("l=1", "cross-site"), "{path}");
+    }
+    let mut page = data_page(&mut engine, &format!("<form method=post action='{}'><input name=a></form><script>document.forms[0].submit()</script>", server.url("/post")));
+    server.follow(&mut engine, &mut page);
+    let seen = server.saw("/post");
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str(), seen.origin.as_deref()), ("", "cross-site", Some("null")));
+}
+
+#[test]
+fn requests_of_a_data_document_are_cross_site() {
+    let server = Server::start(|_, _| String::new());
+    let mut engine = server.engine();
+    let mut page = data_page(&mut engine, &format!("<script>fetch('{}',{{mode:'no-cors',credentials:'include'}})</script>", server.url("/fetch")));
+    let seen = server.wait(&mut engine, &mut page, "/fetch");
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"));
+}
+
+#[test]
+fn a_sandboxed_frame_moving_the_top_page_is_cross_site() {
+    let server = Server::start(|path, _| match path {
+        "/parent" => "<iframe sandbox='allow-scripts allow-top-navigation' srcdoc=\"<script>top.location.href='/top'</script>\"></iframe>".into(),
+        _ => String::new(),
+    });
+    let mut engine = server.engine();
+    let mut page = engine.load(&server.url("/parent"), VIEW).unwrap();
+    server.follow(&mut engine, &mut page);
+    let seen = server.saw("/top");
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("l=1", "cross-site"));
+}
+
+#[test]
+fn a_sandboxed_frame_moving_itself_is_cross_site() {
+    let server = Server::start(|path, _| match path {
+        "/parent" => "<iframe sandbox=allow-scripts src=/child></iframe>".into(),
+        "/child" => "<script>location.href='/next'</script>".into(),
+        _ => String::new(),
+    });
+    let mut engine = server.engine();
+    let mut page = engine.load(&server.url("/parent"), VIEW).unwrap();
+    let seen = server.wait(&mut engine, &mut page, "/next");
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"));
+}
+
+#[test]
+fn an_about_blank_frame_asks_for_its_creator() {
+    let server = Server::start(|path, port| match path {
+        "/blank" => format!("<body><script>var f=document.createElement('iframe');document.body.append(f);f.contentDocument.body.innerHTML='<img src=http://127.0.0.1:{port}/img>'</script>"),
+        _ => String::new(),
+    });
+    let mut engine = server.engine();
+    let mut page = engine.load(&format!("http://localhost:{}/blank", server.port), VIEW).unwrap();
+    let seen = server.wait(&mut engine, &mut page, "/img");
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"));
+}
+
+#[test]
+fn only_the_browsers_own_pages_act_for_the_user() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut client = |url: &str| engine.load_html("<p>x</p>", Url::parse(url).unwrap(), VIEW).client();
+    assert_eq!(client("about:newtab"), Initiator::Browser);
+    assert_eq!(client("about:blank"), Initiator::default());
+}
+
+#[test]
+fn a_popup_of_a_sandboxed_opener_is_cross_site() {
+    // A sandboxed opener cannot script its popup, so the popup loads a page
+    // whose own request shows who the popup's document asks as.
+    let server = Server::start(|path, _| {
+        let open = |name: &str| format!("<script>window.open('/popup-{name}')</script>");
+        match path {
+            "/sandboxed" => format!("<iframe sandbox='allow-scripts allow-popups' srcdoc=\"{}\"></iframe>", open("opaque")),
+            "/plain" => open("own"),
+            "/popup-opaque" => "<script>new Image().src='/opaque'</script>".into(),
+            "/popup-own" => "<script>new Image().src='/own'</script>".into(),
+            _ => String::new(),
+        }
+    });
+    let mut engine = server.engine();
+    engine.aux_windows = true;
+    for (page, image, want) in [("/plain", "/own", ("s=1; l=1", "same-origin")), ("/sandboxed", "/opaque", ("", "cross-site"))] {
+        let mut page = engine.load(&server.url(page), VIEW).unwrap();
+        let seen = server.wait(&mut engine, &mut page, image);
+        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), want, "{image}");
+    }
+}
+
+#[test]
+#[ignore = "needs Loader::sandbox: un-ignore in the merge of rel081-int b553591ae"]
+fn parsed_subresources_of_a_sandboxed_frame_are_cross_site() {
+    let server = Server::start(|path, _| match path {
+        "/parent" => "<iframe sandbox=allow-scripts src=/child></iframe>".into(),
+        "/child" => "<img src=/parsed>".into(),
+        _ => String::new(),
+    });
+    let mut engine = server.engine();
+    let mut page = engine.load(&server.url("/parent"), VIEW).unwrap();
+    let seen = server.wait(&mut engine, &mut page, "/parsed");
+    assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"));
+}
+
+#[test]
+fn typed_and_same_site_loads_keep_strict_cookies() {
+    let server = Server::start(|path, _| match path {
+        "/page" => "<link rel=stylesheet href=/css><img src=/img><script src=/js></script><script>fetch('/api',{method:'POST'});setTimeout(function(){var l=document.createElement('link');l.rel='stylesheet';l.href='/late';document.head.append(l);new Image().src='/lateimg'})</script>".into(),
+        "/go" => "<script>location.href='/same'</script>".into(),
+        "/frames" => "<iframe srcdoc=\"<script>top.location.href='/fromframe'</script>\"></iframe>".into(),
+        _ => String::new(),
+    });
+    let mut engine = server.engine();
+    let mut page = engine.load(&server.url("/page"), VIEW).unwrap();
+    let typed = server.saw("/page");
+    assert_eq!((typed.cookie.as_str(), typed.site.as_str()), ("s=1; l=1", "none"));
+    for path in ["/css", "/img", "/js", "/api", "/late", "/lateimg"] {
+        let seen = server.wait(&mut engine, &mut page, path);
+        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("s=1; l=1", "same-origin"), "{path}");
+    }
+    let mut page = engine.load(&server.url("/go"), VIEW).unwrap();
+    server.follow(&mut engine, &mut page);
+    let same = server.saw("/same");
+    assert_eq!((same.cookie.as_str(), same.site.as_str()), ("s=1; l=1", "same-origin"));
+    let mut page = engine.load(&server.url("/frames"), VIEW).unwrap();
+    server.follow(&mut engine, &mut page);
+    let top = server.saw("/fromframe");
+    assert_eq!((top.cookie.as_str(), top.site.as_str()), ("s=1; l=1", "same-origin"));
+}

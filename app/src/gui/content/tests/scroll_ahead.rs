@@ -2,7 +2,7 @@
 //! a page at rest gets the margin on both sides, and `RH_TILES_NO_AHEAD=1` restores the fixed
 //! margins (0.75 ahead and 0.25 behind a scroll, 0.5 each way at rest).
 use super::super::worker::{ahead_target_vh, max_ahead_vh};
-use super::tiled_base::{settle, stats, SWITCH};
+use super::tiled_base::{stats, SWITCH};
 use super::*;
 
 #[test]
@@ -65,7 +65,7 @@ fn run(tab: u64, no_ahead: bool, step: f32, n: usize) -> (f32, f32) {
     let html = format!("<html><body style='margin:0'><div style='height:30000px;background:repeating-linear-gradient(#eef,#eef 40px,#fed 40px,#fed 80px)'>tall</div></body></html>");
     load(&h, &html);
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-    settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(300));
+    settle(&h, &rx, tab);
     let vh = 600.0;
     let mut y = 2000.0;
     h.send(ToContent::Scroll { x: 0.0, y });
@@ -88,7 +88,7 @@ fn run(tab: u64, no_ahead: bool, step: f32, n: usize) -> (f32, f32) {
     eprintln!("scroll_ahead tab {tab} no_ahead={no_ahead} step={step}: frames {frames}, paints full {} part {}, tiles arrived {} sync {}, best margin ahead {best}", after.full - before.full, after.partial - before.partial, after.tiles_arrived - before.tiles_arrived, after.tiles_sync - before.tiles_sync);
     // The scroll has ended: after a pause the margins of a page at rest are painted.
     // (A page whose painted margin is enough paints nothing more: the last frame stays.)
-    if let Some(f) = settle(&rx, tab, Duration::from_millis(1500), Duration::from_millis(700)) {
+    if let Some(f) = settle(&h, &rx, tab) {
         last_y = f.covered().y;
     }
     (best, y - last_y)

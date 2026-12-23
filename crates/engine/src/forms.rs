@@ -312,7 +312,7 @@ pub(crate) fn submit_request_with_entries(
             Request::get(url)
         }
     };
-    let mut req = req.with_referer(page.navigation_source_url()).with_user_activation(page.user_activation_active());
+    let mut req = req.with_referer(page.navigation_source_url()).from_client(page.client()).with_user_activation(page.user_activation_active());
     // The document's referrer policy; `rel=noreferrer` on the form wins.
     let noreferrer = doc.attr(form, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("noreferrer")));
     req.referrer_policy = if noreferrer { rabbithole_net::ReferrerPolicy::NoReferrer } else { page.referrer_policy };

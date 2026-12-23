@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
+use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
@@ -455,6 +456,9 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
 mod remote;
 
 struct Worker {
+    /// Tests: who waits for the tab to be idle (see `ToContent::TestIdle`).
+    #[cfg(test)]
+    idle_waiters: Vec<(std::sync::mpsc::Sender<Result<(), &'static str>>, bool)>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     remote: remote::State,
     tab_id: u64,
@@ -471,6 +475,8 @@ struct Worker {
     pending: Option<(Url, bool)>,
     /// Local realm operation; it is never sent to a loader/network thread.
     service_worker_navigation: Option<rabbithole_engine::PendingServiceWorkerNavigation>,
+    /// Who started the navigation a service worker is answering.
+    navigation_initiator: Initiator,
     navigation_client: Option<(u64, rabbithole_engine::script::ServiceWorkerClient)>,
     /// The committed page waits for its script sources.
     awaiting_scripts: bool,
@@ -645,7 +651,10 @@ impl Worker {
             generation: 0,
             pending: None,
             service_worker_navigation: None,
+            navigation_initiator: Initiator::default(),
             navigation_client: None,
+            #[cfg(test)]
+            idle_waiters: Vec::new(),
             awaiting_scripts: false,
             running_scripts: None,
             tick_deferred: false,
@@ -789,6 +798,9 @@ impl Worker {
             }
             for m in coalesce(batch) {
                 match m {
+                    // (Not through `handle`: waiting changes nothing about the page or its frames.)
+                    #[cfg(test)]
+                    Inbox::Ui(ToContent::TestIdle { reply, timers }) => self.idle_waiters.push((reply, timers)),
                     Inbox::Ui(msg) => {
                         if is_user_input(&msg) {
                             self.interacted = true;
@@ -848,6 +860,45 @@ impl Worker {
                     ms(t3, Instant::now()),
                     ms(t0, messages_start)
                 );
+            }
+            #[cfg(test)]
+            self.answer_idle_waiters();
+        }
+    }
+
+    /// Tests: what is still to be done before the frame the UI has is the last one.
+    #[cfg(test)]
+    fn not_idle(&self, timers: bool) -> Option<&'static str> {
+        let page = self.page.as_ref();
+        let shown = self.active && page.is_some();
+        // What makes the loop come back at once (a script slice, a deferred tick, and whatever else is
+        // added to `next_wakeup`). Without `timers`, not for a timer or frame that is due.
+        let timer_due = self.tick_deferred || page.and_then(|p| p.next_script_due()).is_some_and(|due| due <= self.engine.start.elapsed().as_secs_f64() * 1000.0);
+        let due_now = self.next_wakeup() == Some(Duration::ZERO) && (timers || !timer_due);
+        [
+            (due_now, "work due at once"),
+            (self.running_scripts.is_some() || self.awaiting_scripts, "scripts"),
+            (self.pending.is_some() || self.service_worker_navigation.is_some(), "a navigation"),
+            (self.load_phase.is_some() || self.remaining_load_phase().is_some(), "loading (images still in flight)"),
+            (self.scroll_event_pending, "a scroll event"),
+            (timers && page.is_some_and(|p| p.next_script_due().is_some()), "a timer or an animation frame"),
+            (shown && self.dirty, "a paint"),
+            (shown && self.tiles_wake, "tiles to take in"),
+            (shown && self.tiles.pending() > 0, "tiles rastering in the background"),
+            (shown && self.tiles.retry_in().is_some(), "margin tiles not started"),
+            (shown && self.ahead_on && self.scroll_dir != 0, "the margins after a scroll"),
+            (shown && self.scale_anim_until.is_some(), "a scale animation"),
+        ]
+        .into_iter()
+        .find_map(|(left, what)| left.then_some(what))
+    }
+
+    #[cfg(test)]
+    fn answer_idle_waiters(&mut self) {
+        for (reply, timers) in std::mem::take(&mut self.idle_waiters) {
+            let left = self.not_idle(timers);
+            if reply.send(left.map_or(Ok(()), Err)).is_ok() && left.is_some() {
+                self.idle_waiters.push((reply, timers));
             }
         }
     }
@@ -1509,8 +1560,8 @@ impl Worker {
             ToContent::SaveUrl(url) => {
                 let referer = self.page.as_ref().map(|p| p.url.clone());
                 let mut req = Request::get(url);
-                if let Some(r) = referer {
-                    req = req.with_referer(r);
+                if let (Some(r), Some(page)) = (referer, self.page.as_ref()) {
+                    req = req.with_referer(r).from_client(page.client());
                 }
                 self.download(req);
             }
@@ -1523,6 +1574,8 @@ impl Worker {
                 self.quit = true;
             }
             ToContent::Crash => panic!("deliberate content thread crash"),
+            #[cfg(test)]
+            ToContent::TestIdle { .. } => unreachable!("taken by the loop"),
             #[cfg(test)]
             ToContent::RepaintEveryScroll => self.legacy_scroll = true,
             #[cfg(test)]
@@ -1721,7 +1774,11 @@ impl Worker {
             return;
         }
         match self.engine.begin_service_worker_navigation(request.clone(), self.view.viewport) {
-            Ok(Some(navigation)) => { self.service_worker_navigation = Some(navigation); return; }
+            Ok(Some(navigation)) => {
+                self.navigation_initiator = request.client().clone();
+                self.service_worker_navigation = Some(navigation);
+                return;
+            }
             Ok(None) => {},
             Err(error) => { self.on_load(self.generation, LoadResult::Loaded(Err(error.to_string()))); return; }
         }
@@ -1735,7 +1792,7 @@ impl Worker {
             std::task::Poll::Ready(Ok(result)) => {
                 let console = navigation.take_console();
                 if !console.is_empty() { self.send(FromContent::Console(console)); }
-                let request = Request::get(result.response.url.clone());
+                let request = Request::get(result.response.url.clone()).from_client(self.navigation_initiator.clone());
                 self.navigation_client = Some((self.generation, result.client));
                 self.spawn_navigation_loader(request, Some(result.response));
             }
@@ -2134,7 +2191,7 @@ impl Worker {
         let html = match rp::resolve(self.page.as_ref(), &source) {
             rp::Reader::Article(a) => rp::article_html(&a, &source),
             rp::Reader::Unavailable => rp::unavailable_html(&source),
-            rp::Reader::Missing => return self.navigate(Request::get(source), push_history),
+            rp::Reader::Missing => return self.navigate(Request::get(source).from_client(Initiator::Browser), push_history),
         };
         let Some(address) = Url::parse(&rp::address(&source)) else { return };
         self.generation += 1;
@@ -3962,7 +4019,7 @@ impl Worker {
             return;
         }
         let Some(page) = self.page.as_ref() else { return };
-        let request = Request::get(link).with_referer(page.url.clone()).with_referrer_policy(page.referrer_policy);
+        let request = Request::get(link).with_referer(page.url.clone()).from_client(page.client()).with_referrer_policy(page.referrer_policy);
         if self.navigate_to_fragment(&request, true, true) {
             return;
         }
@@ -4005,7 +4062,7 @@ impl Worker {
                 self.apply_outcome(out);
             }
             // Not this document after all: load the entry.
-            None => self.send(FromContent::Navigate { request: Request::get(url), push_history: false }),
+            None => self.send(FromContent::Navigate { request: Request::get(url).from_client(Initiator::Browser), push_history: false }),
         }
     }
 
@@ -5089,7 +5146,7 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
     if background.a > 0 {
         below.fill_rect(Rect::new(0.0, 0.0, w as f32, height as f32), background);
     }
-    let at = (((origin.0 - scroll.0) * s).round(), ((origin.1 - scroll.1) * s).round());
+    let at = (((origin.0 - scroll.0) * s).round(), super::frame::canvas_offset(origin.1, scroll.1, s));
     // (The canvas is as wide as the viewport and starts at its left.)
     let dy = at.1 as i64;
     let width = w as usize;
@@ -5131,7 +5188,7 @@ fn viewport_below_tiles(tf: &super::tiles::TiledFrame, background: Color, origin
     if background.a > 0 {
         below.fill_rect(Rect::new(0.0, 0.0, w as f32, height as f32), background);
     }
-    let at = (((origin.0 - scroll.0) * s).round(), ((origin.1 - scroll.1) * s).round());
+    let at = (((origin.0 - scroll.0) * s).round(), super::frame::canvas_offset(origin.1, scroll.1, s));
     // (The canvas is as wide as the viewport and starts at its left.)
     tf.blit(0, &mut below, 0, at.1 as i32, (0, 0, w as i32, tf.tree.layers[0].size_dev.1 as i32));
     let area = Rect::new(0.0, 0.0, w as f32, height as f32);

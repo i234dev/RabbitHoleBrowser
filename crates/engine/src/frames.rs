@@ -12,6 +12,7 @@
 //!   `top`, `frames[i]`, `iframe.contentWindow`) and talk across realms
 //!   with `postMessage`, which the engine routes after script activity.
 
+use rabbithole_net::Initiator;
 use crate::scripting::{EngineEnv, PendingNavigation, ScriptOutcome};
 use crate::{Engine, Loaded, Page, Viewport};
 use rabbithole_dom::{Document, NodeId};
@@ -533,15 +534,17 @@ pub(crate) enum FrameNavigation {
     /// source's URL is the referrer and its origin the initiator.
     /// A prepared request (a form submission) into an auxiliary context.
     Load(Box<Request>),
-    NavigateFrom { url: Url, referrer: Option<Url>, referrer_policy: ReferrerPolicy, initiator: Option<Url>, user_activation: bool },
+    NavigateFrom { url: Url, referrer: Option<Url>, referrer_policy: ReferrerPolicy, initiator: Initiator, user_activation: bool },
 }
 
 impl From<PendingNavigation> for FrameNavigation {
     fn from(nav: PendingNavigation) -> Self {
         if nav.reload_srcdoc {
             Self::ReloadSrcdoc(nav.request.url)
-        } else {
+        } else if nav.request.url.scheme == "javascript" {
             Self::Navigate(nav.request.url)
+        } else {
+            Self::Load(Box::new(nav.request))
         }
     }
 }
@@ -1777,7 +1780,7 @@ impl Engine {
                     }
                     FrameSource::Url(url) => {
                         let policy = c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy);
-                        let req = Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy).with_user_activation(activation);
+                        let req = loader.claim(Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy).with_user_activation(activation));
                         c.start_load(self, move |engine| engine.fetch_frame_request(req, loader, vp, worker_allowed));
                     }
                 }
@@ -2325,6 +2328,7 @@ impl Engine {
     }
 
     fn advance_frame_navigation(&self, page: &mut Page, i: usize, out: &mut ScriptOutcome) -> bool {
+        let page_client = page.client();
         let frame = &mut page.frames.children[i];
         match frame.pending.as_mut() {
             Some(PendingFrameDocument::BeforeUnload(_)) => {
@@ -2370,7 +2374,7 @@ impl Engine {
                             if self.frame_isolation.is_some() && !response.url.is_http() {
                                 FrameFetch::document(loaded_frame_document(Err("Unsupported frame response URL".into())))
                             } else if self.requires_remote_frame(&response.url) {
-                                FrameFetch::Remote(Box::new(Request::get(response.url)))
+                                FrameFetch::Remote(Box::new(Request::get(response.url).from_client(page_client.clone())))
                             } else {
                                 let loader = loader.clone();
                                 let viewport = *viewport;
@@ -2652,7 +2656,7 @@ impl Engine {
             FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator, user_activation } => {
                 let mut request = Request::get(url).with_referrer_policy(referrer_policy).with_user_activation(user_activation);
                 if let Some(referrer) = referrer { request = request.with_referer(referrer); }
-                request.initiator = initiator;
+                let request = request.from_client(initiator);
                 self.navigate_frame_request(page, node, request);
             }
         }
@@ -2726,7 +2730,7 @@ impl Engine {
     pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url) {
         let mut request = Request::get(url).with_user_activation(false);
         if let Some(child) = page.frames.get(node).and_then(|frame| frame.page.as_ref()) {
-            request = request.with_referer(child.url.clone());
+            request = request.with_referer(child.url.clone()).from_client(child.client());
         }
         self.navigate_frame_request(page, node, request);
     }
@@ -2817,8 +2821,8 @@ impl Engine {
                 // A frame that cannot script the top page still navigates it
                 // when its sandbox and the page's origin policy allow it.
                 if id == page.frame_id {
-                    if let FrameNavigation::Navigate(url) = navigation {
-                        out.navigation = Some(crate::scripting::PendingNavigation { request: Request::get(url), replace: false, reload_srcdoc: false });
+                    if let FrameNavigation::Load(request) = navigation {
+                        out.navigation = Some(crate::scripting::PendingNavigation { request: *request, replace: false, reload_srcdoc: false });
                     }
                     continue;
                 }
@@ -3307,7 +3311,9 @@ fn popup_escapes_sandbox(page: &Page, popup: bool) -> bool {
 /// opaque origin: its creator's files are not for it.
 fn sandbox_loader(parent_sandboxed: bool, doc: &Document, node: NodeId, loader: &mut crate::Loader) {
     if parent_sandboxed || lacks_frame_sandbox_permission(doc, node, "allow-same-origin") {
-        loader.opaque_client = true;
+        // Still its creator's descendant for mixed content.
+        let creator = loader.client.as_ref().and_then(Initiator::creator).cloned();
+        loader.client = Some(Initiator::Opaque(creator));
         loader.fetcher.local_files = rabbithole_net::LocalFiles::Refused;
     }
 }
@@ -3489,18 +3495,14 @@ impl EngineEnv<'_> {
 
     /// Load a prepared request in auxiliary context `id`.
     pub(crate) fn load_aux_request(&mut self, id: u64, mut request: Request) {
-        if request.initiator.is_none() {
-            let origin = origin_of(self.page);
-            request.initiator = (origin != "null").then(|| Url::parse_absolute(&format!("{origin}/"))).flatten().filter(Url::is_http);
-        }
+        request.set_client(self.page.client());
         self.queue_frame_navigation(id, FrameNavigation::Load(Box::new(request)));
     }
 
     /// Navigate auxiliary context `id` from this document: the request's
     /// initiator is this document's origin, its referrer this document's URL.
     pub(crate) fn navigate_aux(&mut self, id: u64, url: Url, referrer: Option<Url>, referrer_policy: ReferrerPolicy) {
-        let origin = origin_of(self.page);
-        let initiator = (origin != "null").then(|| Url::parse_absolute(&format!("{origin}/"))).flatten().filter(Url::is_http);
+        let initiator = self.page.client();
         let user_activation = self.page.user_activation_active();
         self.queue_frame_navigation(id, FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator, user_activation });
     }

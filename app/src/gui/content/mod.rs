@@ -293,6 +293,12 @@ pub enum ToContent {
     /// compare what the UI shows ahead of a repaint with the repaint.
     #[cfg(test)]
     RepaintEveryScroll,
+    /// Tests: answer `Ok` once everything sent before has been handled and
+    /// nothing that would change the frame is left to do; after every turn
+    /// that is not there yet, answer `Err` with what is left. With `timers`
+    /// false, pending timers and animation frames do not count.
+    #[cfg(test)]
+    TestIdle { reply: std::sync::mpsc::Sender<Result<(), &'static str>>, timers: bool },
     /// Tests: the page takes touch input as on Android (`touch_compat`).
     #[cfg(test)]
     TestTouchCompat,

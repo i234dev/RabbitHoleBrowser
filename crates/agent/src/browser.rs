@@ -2,6 +2,7 @@
 //! tabs with frames, stable refs, events (dialogs, popups, downloads),
 //! console and network logs, and the operations behind the tools.
 
+use rabbithole_engine::net::Initiator;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -377,7 +378,7 @@ impl Agent {
     fn check_navigation(&self, url: &Url, from: Option<&Url>) -> Result<(), String> {
         self.policy.check_url(url)?;
         match from {
-            Some(from) if url.scheme == "file" => self.policy.check_file_from(Some(from)),
+            Some(from) if url.scheme == "file" => self.policy.check_file_from(&Initiator::of(from)),
             _ => Ok(()),
         }
     }
@@ -637,7 +638,8 @@ impl Agent {
     pub fn ensure_loaded(&mut self, ti: usize) -> Result<(), String> {
         if let Some(u) = self.tabs[ti].pending.take() {
             let from = self.tabs[ti].pending_from.take();
-            self.navigate_request(ti, Request::get(u), true, true, false, 6, from)?;
+            let client = from.as_ref().map_or(Initiator::Browser, Initiator::of);
+            self.navigate_request(ti, Request::get(u).from_client(client), true, true, false, 6, from)?;
         }
         self.load_frames(ti);
         Ok(())
@@ -1348,7 +1350,7 @@ impl Agent {
 
     pub fn reload(&mut self, ti: usize) -> Result<String, String> {
         let tab = &self.tabs[ti];
-        let req = tab.history.get(tab.hist_pos).map(|entry| entry.request.clone()).or_else(|| tab.page().map(|p| Request::get(p.url.clone()))).ok_or("nothing to reload")?;
+        let req = tab.history.get(tab.hist_pos).map(|entry| entry.request.clone()).or_else(|| tab.page().map(|p| Request::get(p.url.clone()).from_client(Initiator::Browser))).ok_or("nothing to reload")?;
         self.navigate_request(ti, req, false, false, false, 6, None)
     }
 

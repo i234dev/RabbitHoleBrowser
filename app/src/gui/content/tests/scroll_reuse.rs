@@ -74,17 +74,6 @@ fn page(kind: &str) -> String {
     format!("{head}{before}{content}{after}</body></html>")
 }
 
-/// The last frame received, once nothing else arrives for `quiet`.
-fn settle(rx: &Received, tab: u64, first: Duration, quiet: Duration) -> Option<Frame> {
-    let mut last = None;
-    let mut wait = first;
-    while let Some((_, FromContent::Frame(f))) = wait_for(rx, tab, wait, is_frame) {
-        last = Some(f);
-        wait = quiet;
-    }
-    last
-}
-
 fn present(f: &Frame, scroll: (f32, f32)) -> Vec<u32> {
     let mut dst = Canvas::new(VIEW.0, VIEW.1);
     let area = rabbithole_engine::gfx::Rect::new(0.0, 0.0, VIEW.0 as f32, VIEW.1 as f32);
@@ -125,12 +114,12 @@ fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
     let h = spawn(tab, &sink);
     load(&h, &html);
     let mut frame = wait_for(&rx, tab, Duration::from_secs(30), is_frame).and_then(|(_, f)| if let FromContent::Frame(f) = f { Some(f) } else { None }).expect("first frame");
-    if let Some(f) = settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(300)) { frame = f; }
+    if let Some(f) = settle(&h, &rx, tab) { frame = f; }
     let (rsink, rrx) = self::sink();
     let reference = spawn(tab + 1000, &rsink);
     load(&reference, &html);
     wait_for(&rrx, tab + 1000, Duration::from_secs(30), is_frame).expect("reference frame");
-    settle(&rrx, tab + 1000, Duration::from_millis(500), Duration::from_millis(300));
+    settle(&reference, &rrx, tab + 1000);
     let doc_h = frame.content.1;
     assert!(doc_h > 6000.0, "{kind}: tall page ({doc_h})");
 
@@ -145,7 +134,7 @@ fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
         let ahead = if target >= y { bottom } else { top };
         let inside = top >= 0.0 && bottom >= 0.0 && ahead >= VIEW.1 as f32 * 0.4;
         h.send(ToContent::Scroll { x: 0.0, y: target });
-        if let Some(f) = settle(&rx, tab, Duration::from_millis(400), Duration::from_millis(200)) { frame = f; }
+        if let Some(f) = settle(&h, &rx, tab) { frame = f; }
         let after = stats(tab);
         eprintln!("{kind}: {y} -> {target}: frame origin {} h {} stats {:?}", frame.origin.1, frame.canvas.height, after);
         if n == 1 { after_warmup = Some(after); }
@@ -184,31 +173,13 @@ fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
         };
         reference_at("away", away);
         let mut fresh = reference_at("target", target);
+        // Both tabs are idle: the last frame of each shows the same state.
+        if let Some(f) = settle(&h, &rx, tab) { frame = f; }
+        if let Some(f) = settle(&reference, &rrx, tab + 1000) { fresh = f; }
         assert_eq!(fresh.scroll.1, target);
-        // Frames still arriving (a picture decoded or resized after the
-        // frame taken) would compare two different moments: take the last
-        // of each, and compare again once if they differ.
-        let mut healed = false;
-        let mut bad = 0;
-        let mut report = String::new();
-        for attempt in 0..3 {
-            let (got, want) = (present(&frame, (0.0, target)), present(&fresh, (0.0, target)));
-            bad = mismatches(&got, &want);
-            if bad == 0 {
-                healed = attempt > 0;
-                break;
-            }
-            report = diff_report(&got, &want);
-            eprintln!("{kind}: scroll {y} -> {target}: attempt {attempt}: {bad} pixels differ ({report}); waiting for pending frames");
-            let newer = settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(300));
-            let newer_ref = settle(&rrx, tab + 1000, Duration::from_millis(600), Duration::from_millis(300));
-            if let Some(f) = newer { frame = f; }
-            if let Some(f) = newer_ref.filter(|f| f.scroll.1 == target) { fresh = f; }
-        }
-        if healed {
-            eprintln!("{kind}: scroll {y} -> {target}: equal once the pending frames arrived (a race of the test: images arriving between the two pictures); first difference was {report}");
-        }
-        assert_eq!(bad, 0, "{kind}: scroll {y} -> {target}: {bad} pixels differ from a fresh paint and stay different ({report})");
+        let (got, want) = (present(&frame, (0.0, target)), present(&fresh, (0.0, target)));
+        let bad = mismatches(&got, &want);
+        assert_eq!(bad, 0, "{kind}: scroll {y} -> {target}: {bad} pixels differ from a fresh paint ({})", diff_report(&got, &want));
         y = target;
     }
     let end = stats(tab);
@@ -328,7 +299,7 @@ fn scroll_bench() {
     h.send(ToContent::SetActive(true));
     load(&h, &html);
     wait_for(&rx, tab, Duration::from_secs(120), is_frame).expect("first frame");
-    settle(&rx, tab, Duration::from_millis(1500), Duration::from_millis(500));
+    settle(&h, &rx, tab);
     // A drag of 40 px steps (2500 px/s) down, then back up, one step per 16 ms.
     let mut y = 0.0f32;
     let t0 = Instant::now();
@@ -340,7 +311,7 @@ fn scroll_bench() {
         h.send(ToContent::Scroll { x: 0.0, y });
         std::thread::sleep(Duration::from_millis(16).saturating_sub(sent.elapsed()));
     }
-    settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(500));
+    settle(&h, &rx, tab);
     let after = stats(tab);
     let (full, partial) = (after.full - before.full, after.partial - before.partial);
     let ms = (after.nanos - before.nanos) as f64 / 1e6;
@@ -363,7 +334,7 @@ fn far_away_images_are_neither_deferred_nor_dropped() {
     let html = page("images");
     load(&h, &html);
     let frame = wait_for(&rx, tab, Duration::from_secs(30), is_frame).and_then(|(_, f)| if let FromContent::Frame(f) = f { Some(f) } else { None }).expect("first frame");
-    settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(300));
+    settle(&h, &rx, tab);
     let doc_h = frame.content.1;
     assert!(doc_h > 6000.0, "tall page ({doc_h})");
     // Without scrolling: every image of the page is loading or loaded.
@@ -371,7 +342,7 @@ fn far_away_images_are_neither_deferred_nor_dropped() {
     // Far away and back, a screenful at a time.
     for target in [doc_h - VIEW.1 as f32, 0.0, doc_h / 2.0, doc_h - VIEW.1 as f32, 0.0] {
         h.send(ToContent::Scroll { x: 0.0, y: target });
-        settle(&rx, tab, Duration::from_millis(400), Duration::from_millis(200));
+        settle(&h, &rx, tab);
     }
     assert_eq!(rabbithole_engine::images::deferral_counts(), start, "nothing deferred or dropped after scrolling");
 }
