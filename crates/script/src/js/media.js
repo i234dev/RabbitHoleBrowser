@@ -77,7 +77,7 @@
         error: null, currentSrc: '', time: 0, duration: NaN, defaultStart: 0, rate: 1, defaultRate: 1, volume: 1, muted: null,
         pending: [], autoplaying: true, seekSerial: 0, seekTarget: 0, lastTimeupdate: 0, lastProgress: 0, waiting: false,
         loadeddata: false, played: [], playStart: null, sources: null, srcIdx: 0, deferred: false, width: 0, height: 0, status: null,
-        lastTime: 0, buffered: [], seekable: [], idleSent: false, preloadNone: false, pictures: false, waits: 0,
+        lastTime: 0, buffered: [], seekable: [], idleSent: false, preloadNone: false, pictures: false, heldAt: null, waits: 0,
       };
       states.set(el, s);
     }
@@ -132,6 +132,15 @@
   const PICTURE_POLLS = 400;
   function waitsForPicture(el, s) {
     return el.localName === 'video' && !s.pictures && s.waits < PICTURE_POLLS && s.status && s.status.hasVideo && !s.status.error;
+  }
+  // A video has a current frame once the page has taken its first picture:
+  // until then nothing could draw it, so readyState waits for it. A track
+  // that gives none holds it back for PICTURE_HOLD_MS, no longer.
+  const PICTURE_HOLD_MS = 3000;
+  function awaitsFirstPicture(el, s, stt) {
+    if (el.localName !== 'video' || !stt.hasVideo || s.pictures || stt.ready < HAVE_CURRENT_DATA) return false;
+    if (s.heldAt === null) s.heldAt = performance.now();
+    return performance.now() - s.heldAt < PICTURE_HOLD_MS;
   }
   function needsPolling(el, s) {
     return s.id && (!s.paused || waitsForPicture(el, s) || s.seeking || s.networkState === NETWORK_LOADING || s.readyState < HAVE_ENOUGH_DATA || !s.idleSent);
@@ -294,7 +303,8 @@
       queue(el, () => { fire(el, 'timeupdate'); fire(el, 'seeked'); });
     }
     if (!s.seeking) s.time = stt.time;
-    setReady(el, s, s.seeking ? Math.min(stt.ready, HAVE_METADATA) || HAVE_METADATA : stt.ready);
+    const hold = s.seeking || awaitsFirstPicture(el, s, stt);
+    setReady(el, s, hold ? Math.min(stt.ready, HAVE_METADATA) || HAVE_METADATA : stt.ready);
     // Network state.
     const now = performance.now();
     if (s.networkState === NETWORK_LOADING) {
@@ -303,7 +313,9 @@
     } else if (stt.idle) s.idleSent = true;
     if (!s.paused && !s.seeking) {
       if (now - s.lastTimeupdate >= 250) { s.lastTimeupdate = now; fireQueued(el, 'timeupdate'); }
-      if (stt.ended) reachedEnd(el, s);
+      // (The end is not reached while the first picture is still awaited:
+      // a pending play() is settled by the data first.)
+      if (stt.ended && !hold) reachedEnd(el, s);
     }
   }
 
@@ -358,6 +370,7 @@
     if (s.id) { N.mediaDestroy(s.id); s.id = 0; }
     if (s.ms) { detachSource(s.ms); s.ms = null; }
     active.delete(el);
+    N.mediaForgetPicture(el);
   }
 
   const DETACHED_RELEASE_MS = 10000;
@@ -404,6 +417,7 @@
     s.seekable = [];
     s.idleSent = false;
     s.pictures = false;
+    s.heldAt = null;
     s.waits = 0;
     s.status = null;
     s.width = s.height = 0;

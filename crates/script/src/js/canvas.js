@@ -521,7 +521,9 @@
         data = new Uint8ClampedArray(w * h * 4);
       }
       const o = Object.create(new.target ? new.target.prototype : ImageData.prototype);
-      hidden(o, S, { data, width: w, height: h, colorSpace: colorSpaceOf(settings, 'srgb', 'ImageDataSettings'), pixelFormat: (settings && settings.pixelFormat) || 'rgba-unorm8' });
+      const colorSpace = colorSpaceOf(settings, 'srgb', 'ImageDataSettings');
+      hidden(o, S, { data, width: w, height: h, colorSpace, pixelFormat: (settings && settings.pixelFormat) || 'rgba-unorm8' });
+      N.canvasImageData(o, data, w, h, colorSpace);
       return o;
     }
     get width() { return this[S].width; }
@@ -1178,7 +1180,7 @@
         if (r === 'tainted') throw domError('An ImageBitmap that is not origin-clean could not be cloned.', 'DataCloneError');
         return { w: r.width, h: r.height, d: Array.from(new Uint8ClampedArray(r.data)), cs: r.colorSpace };
       },
-      decode: (r) => { const bm = newBitmap(); N.canvasBitmapNew(bm, { width: r.w, height: r.h, data: new Uint8ClampedArray(r.d), colorSpace: r.cs }, null, null, null, false, true, false); return bm; },
+      decode: (r) => { const bm = newBitmap(); N.canvasBitmapNew(bm, new ImageData(new Uint8ClampedArray(r.d), r.w, r.h, { colorSpace: r.cs }), null, null, null, false, true, false); return bm; },
     }];
   tag(OffscreenCanvas, 'OffscreenCanvas');
   N.installHandlers(OffscreenCanvas.prototype, ['contextlost', 'contextrestored']);
@@ -1287,7 +1289,7 @@
           source.arrayBuffer().then((buf) => {
             const d = N.decodeImage(new Uint8Array(buf));
             if (!d) { reject(domError('The source image could not be decoded.', 'InvalidStateError')); return; }
-            try { take({ width: d.width, height: d.height, data: new Uint8ClampedArray(d.data) }); } catch (e) { reject(e); }
+            try { take(new ImageData(new Uint8ClampedArray(d.data), d.width, d.height)); } catch (e) { reject(e); }
           }, reject);
           return;
         }

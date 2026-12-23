@@ -2522,3 +2522,13 @@ fn soft_expiry_rejects_promises_and_closes_iterators_normally() {
     assert!(!realm.timed_out());
     realm.set_deadline(None);
 }
+
+#[test]
+fn an_object_is_given_a_slot_only_once() {
+    let mut realm = crate::Realm::new();
+    let obj = realm.new_object_with_proto(None);
+    let holder = realm.set_slot(obj, Box::new(1u32)).expect("first");
+    assert_eq!(realm.set_slot(obj, Box::new(2u32)), None);
+    assert_eq!(realm.slot(obj), Some(holder));
+    assert_eq!(realm.host_data::<u32>(holder), Some(&1));
+}

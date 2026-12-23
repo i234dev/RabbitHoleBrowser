@@ -1630,6 +1630,12 @@ fn worse_site(a: &'static str, b: &'static str) -> &'static str {
     }
 }
 
+/// Whether CORS requests are checked at all: not under `RH_NO_CORS`, and then
+/// an answer grants nothing to what reads pixels.
+pub fn cors_enforced() -> bool {
+    !cors_disabled()
+}
+
 fn cors_disabled() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| std::env::var("RH_NO_CORS").map(|v| v != "0").unwrap_or(false))

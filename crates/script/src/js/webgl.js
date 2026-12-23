@@ -812,7 +812,9 @@
     const sx = s.unpackSkipPixels || 0, sy = s.unpackSkipRows || 0, rows = h * depth;
     // Slice z of a 3D upload starts UNPACK_IMAGE_HEIGHT (default: h) rows after slice z-1.
     const sliceRows = (target === 0x806F || target === 0x8C1A) && s.unpackImageHeight ? s.unpackImageHeight : h;
-    let data = image.data, flipped = false;
+    // (The native side hands a buffer; the page's own ImageData has a view.)
+    let data = ArrayBuffer.isView(image.data) ? image.data : new Uint8Array(image.data), flipped = false;
+    const pixels = data;
     // (Slices of a flipped 3D upload come from the flipped whole image, so they are cut here too.)
     if (w !== image.width || rows !== image.height || sx || sy || sliceRows !== h || (flip && depth > 1)) {
       data = new Uint8Array(w * rows * 4);
@@ -822,7 +824,7 @@
         for (let c = 0; c < w; c++) {
           const ix = sx + c; if (ix >= image.width) continue;
           const from = (iy * image.width + ix) * 4, to = (r * w + c) * 4;
-          for (let k = 0; k < 4; k++) data[to + k] = image.data[from + k];
+          for (let k = 0; k < 4; k++) data[to + k] = pixels[from + k];
         }
       }
       flipped = flip;
