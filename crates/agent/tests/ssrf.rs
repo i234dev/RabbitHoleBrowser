@@ -485,7 +485,8 @@ fn parser_scripts_of_local_frames_read_no_file() {
         "/http" => page(scripts_page("/s")),
         _ => {
             let name = path.trim_start_matches("/s/").trim_end_matches(".js");
-            (200, "text/javascript", format!("parent.postMessage('{name}','*')").into_bytes(), vec![("Access-Control-Allow-Origin".into(), "*".into())])
+            // (`serve` allows every origin: a second header line would allow none.)
+            (200, "text/javascript", format!("parent.postMessage('{name}','*')").into_bytes(), Vec::new())
         }
     });
     let mut wrong = Vec::new();
