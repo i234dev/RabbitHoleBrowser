@@ -2,7 +2,7 @@
 //! A reservation stays tied to a UI creation request; closed contexts never
 //! reopen and commands queued before attachment preserve source order.
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc::Sender};
 use rabbithole_engine::net::{Initiator, Request, Url};
 use rabbithole_engine::script::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
@@ -111,7 +111,7 @@ struct Record {
 struct Prepared { ticket: u64, blank: Option<BlankOrigin>, javascript: Option<String> }
 struct Pending { bytes:usize, owner:Option<(u64,u64)>, blank:Option<BlankOrigin>, javascript:Option<String> }
 #[derive(Default)]
-struct State { next:u64, opaque:u64, ticket:u64, pending_bytes:usize, pending_commands:usize, creations:usize, records:BTreeMap<u64,Record>, sessions:BTreeMap<u64,Session>, seeds:BTreeMap<u64,LocalStorage>, session_total:Arc<AtomicUsize> }
+struct State { next:u64, opaque:u64, ticket:u64, pending_bytes:usize, pending_commands:usize, creations:usize, records:BTreeMap<u64,Record>, sessions:BTreeMap<u64,Session>, seeds:BTreeMap<u64,LocalStorage>, session_total:Arc<rabbithole_engine::SessionTotal> }
 pub struct BrowsingContexts { state: Mutex<State>, sink: Sink, nonce: u64 }
 impl BrowsingContexts {
     pub fn new(sink: Sink) -> Arc<Self> {

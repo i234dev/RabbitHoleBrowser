@@ -79,7 +79,7 @@ pub use rabbithole_script::js::heap::{defer_teardown, take_teardown_stats, teard
 pub use images::{choose_candidate, eval_sizes, media_matches, parse_srcset, select_image, ImageChoice, ImageInfo, SrcCandidate};
 pub use rabbithole_script::{IdbChange, IdbChangeReply, IdbStoreUpdate, StorageBroker};
 pub use storage_broker::FileStorageBroker;
-pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState, SESSION_TAB_QUOTA};
+pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState, SessionTotal, SessionWriter, SESSION_TAB_QUOTA};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

@@ -334,36 +334,40 @@ fn storage_units(s: &str) -> usize {
     if s.is_ascii() { s.len() } else { s.encode_utf16().count() }
 }
 
-/// Whether `area` with `key` set to `value` is larger than the quota.
-fn storage_exceeds(area: Option<&HashMap<String, String>>, key: &str, value: &str) -> bool {
-    let added = storage_units(key) + storage_units(value);
-    if added > STORAGE_QUOTA {
-        return true;
-    }
-    let Some(area) = area else { return false };
-    let mut used = 0usize;
-    for (k, v) in area {
-        if k != key {
-            used += storage_units(k) + storage_units(v);
-            if used + added > STORAGE_QUOTA {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Origin-scoped `localStorage`, shared by all pages of an engine and
-/// optionally persisted to a file.
 /// What one tab's `sessionStorage` may hold over all origins, and all tabs
 /// together, in UTF-16 units; each entry also counts [`SESSION_ENTRY_COST`].
 pub const SESSION_TAB_QUOTA: usize = 25 * 1024 * 1024;
 const SESSION_TOTAL_QUOTA: usize = 100 * 1024 * 1024;
 const SESSION_ENTRY_COST: usize = 32;
+/// The most a renderer may add on one answer, unless one entry needs more.
+const SESSION_ROOM: usize = 1024 * 1024;
+/// How long room given to a renderer is kept from the others. The renderer
+/// stops using it much sooner.
+const SESSION_ROOM_KEPT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What one entry counts against the session limits.
 fn session_cost(key: &str, value: &str) -> usize {
     storage_units(key) + storage_units(value) + SESSION_ENTRY_COST
+}
+
+/// Who room was given to: a renderer process, and the tab and epoch it asked for.
+pub type SessionWriter = (u32, u64, u64);
+
+struct SessionGrant {
+    writer: SessionWriter,
+    store: u64,
+    origin: String,
+    units: usize,
+    at: std::time::Instant,
+}
+
+/// What all session stores that count together hold, and the room renderers
+/// were given and have not used yet.
+#[derive(Default)]
+pub struct SessionTotal {
+    used: std::sync::atomic::AtomicUsize,
+    stores: std::sync::atomic::AtomicU64,
+    grants: std::sync::Mutex<Vec<SessionGrant>>,
 }
 
 /// The share of a tab's session store in the limits over all origins. The
@@ -371,20 +375,22 @@ fn session_cost(key: &str, value: &str) -> usize {
 #[derive(Default)]
 struct SessionBudget {
     used: usize,
+    /// This store among those of `total`.
+    store: u64,
     /// Shared by every session store that counts towards the same total.
-    total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    total: std::sync::Arc<SessionTotal>,
 }
 
 impl SessionBudget {
     fn change(&mut self, from: usize, to: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         self.used = self.used + to - from;
-        self.total.fetch_add(to, Relaxed);
-        self.total.fetch_sub(from, Relaxed);
+        self.total.used.fetch_add(to, Relaxed);
+        self.total.used.fetch_sub(from, Relaxed);
     }
 
     fn over(&self, from: usize, to: usize) -> bool {
-        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        let total = self.total.used.load(std::sync::atomic::Ordering::Relaxed);
         to > from && (self.used + to - from > SESSION_TAB_QUOTA || total + to - from > SESSION_TOTAL_QUOTA)
     }
 }
@@ -395,6 +401,8 @@ impl Drop for SessionBudget {
     }
 }
 
+/// Origin-scoped `localStorage`, shared by all pages of an engine and
+/// optionally persisted to a file.
 #[derive(Default)]
 pub struct LocalStorage {
     data: HashMap<String, HashMap<String, String>>,
@@ -406,13 +414,17 @@ pub struct LocalStorage {
     loaded: std::collections::HashSet<String>,
     /// Set for a `sessionStorage` store: the limits over all its origins.
     budget: Option<SessionBudget>,
+    /// The units in the area of the origin written last, so that writes in a
+    /// loop do not count it each time. None after any change but `set`.
+    measured: Option<(String, usize)>,
 }
 
 impl LocalStorage {
     /// An empty `sessionStorage` store. Stores given the same `total` share
     /// the limit over all of them.
-    pub fn session(total: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> LocalStorage {
-        LocalStorage { budget: Some(SessionBudget { used: 0, total }), ..Default::default() }
+    pub fn session(total: std::sync::Arc<SessionTotal>) -> LocalStorage {
+        let store = total.stores.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LocalStorage { budget: Some(SessionBudget { used: 0, store, total }), ..Default::default() }
     }
 
     /// Another, empty session store under the same total limit.
@@ -425,21 +437,33 @@ impl LocalStorage {
     pub fn copy_origin(&mut self, origin: &str) -> LocalStorage {
         self.ensure(origin);
         let mut copy = self.empty_session();
-        if let Some(area) = self.data.get(origin) {
-            for (key, value) in area {
-                copy.set(origin, key, Some(value));
-            }
-        }
+        copy.take_copy(origin, self.data.get(origin));
         copy
+    }
+
+    /// Copy `area` into this session store as `origin`'s, unless all session
+    /// stores together have no room for the whole of it: it stays empty then.
+    fn take_copy(&mut self, origin: &str, area: Option<&HashMap<String, String>>) {
+        let (Some(area), Some(budget)) = (area, &self.budget) else { return };
+        let cost: usize = area.iter().map(|(key, value)| session_cost(key, value)).sum();
+        let given: usize = {
+            let mut grants = budget.total.grants.lock().unwrap_or_else(|e| e.into_inner());
+            grants.retain(|grant| grant.at.elapsed() < SESSION_ROOM_KEPT);
+            grants.iter().map(|grant| grant.units).sum()
+        };
+        if budget.over(0, cost + given) {
+            return;
+        }
+        for (key, value) in area {
+            self.set(origin, key, Some(value));
+        }
     }
 
     /// An unshared copy of every area of this session store (a duplicated tab).
     pub fn copy_all(&self) -> LocalStorage {
         let mut copy = self.empty_session();
         for (origin, area) in &self.data {
-            for (key, value) in area {
-                copy.set(origin, key, Some(value));
-            }
+            copy.take_copy(origin, Some(area));
         }
         copy
     }
@@ -450,6 +474,7 @@ impl LocalStorage {
         if self.broker.is_some() {
             self.data.clear();
             self.loaded.clear();
+            self.measured = None;
         }
     }
 
@@ -457,10 +482,10 @@ impl LocalStorage {
     /// all session stores together, past their limit.
     pub fn over_session_limit(&mut self, origin: &str, key: &str, cost: usize) -> bool {
         self.ensure(origin);
-        if let Some(broker) = &self.broker {
-            return broker.local_over_limit(origin, key, cost);
-        }
         let old = self.data.get(origin).and_then(|area| area.get(key)).map_or(0, |value| session_cost(key, value));
+        if let Some(broker) = &self.broker {
+            return cost > old && broker.local_over_limit(origin, cost - old);
+        }
         self.budget.as_ref().is_some_and(|budget| budget.over(old, cost))
     }
 
@@ -478,6 +503,7 @@ impl LocalStorage {
         }
         let area: HashMap<String, String> = broker.local_load(origin).into_iter().collect();
         self.loaded.insert(origin.to_string());
+        self.measured = None;
         if !area.is_empty() {
             self.data.insert(origin.to_string(), area);
         }
@@ -562,6 +588,44 @@ impl LocalStorage {
         Ok(())
     }
 
+    /// How much `writer`, which needs `growth` units now, may add to `origin`'s
+    /// area in this session store before it asks again; none when they do not
+    /// fit. The answer replaces the writer's last one. What it gives is not
+    /// given to others, so a write within it is not refused when it arrives.
+    pub fn session_room(&mut self, writer: SessionWriter, origin: &str, growth: usize) -> Option<usize> {
+        // (An entry's own cost is no part of the area's quota.)
+        let area = STORAGE_QUOTA.saturating_sub(self.units(origin)) + SESSION_ENTRY_COST;
+        let budget = self.budget.as_ref()?;
+        let total = budget.total.used.load(std::sync::atomic::Ordering::Relaxed);
+        let mut grants = budget.total.grants.lock().unwrap_or_else(|e| e.into_inner());
+        grants.retain(|grant| grant.writer != writer && grant.at.elapsed() < SESSION_ROOM_KEPT);
+        let given = |of: &dyn Fn(&SessionGrant) -> bool| grants.iter().filter(|grant| of(grant)).map(|grant| grant.units).sum::<usize>();
+        let free = area.saturating_sub(given(&|grant| grant.store == budget.store && grant.origin == origin))
+            .min(SESSION_TAB_QUOTA.saturating_sub(budget.used + given(&|grant| grant.store == budget.store)))
+            .min(SESSION_TOTAL_QUOTA.saturating_sub(total + given(&|_| true)));
+        let units = (growth <= free).then(|| growth.max((free / 8).min(SESSION_ROOM)))?;
+        grants.push(SessionGrant { writer, store: budget.store, origin: origin.to_string(), units, at: std::time::Instant::now() });
+        Some(units)
+    }
+
+    /// Set `key` for `writer`, unless that passes a limit. What it adds comes
+    /// out of the room the writer was given.
+    pub fn session_set(&mut self, writer: SessionWriter, origin: &str, key: &str, value: &str) -> bool {
+        if self.exceeds_quota(origin, key, value) {
+            return false;
+        }
+        let old = self.data.get(origin).and_then(|area| area.get(key)).map_or(0, |old| session_cost(key, old));
+        let growth = session_cost(key, value).saturating_sub(old);
+        self.set(origin, key, Some(value));
+        if let Some(budget) = &self.budget {
+            let mut grants = budget.total.grants.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(grant) = grants.iter_mut().find(|grant| grant.writer == writer && grant.origin == origin) {
+                grant.units = grant.units.saturating_sub(growth);
+            }
+        }
+        true
+    }
+
     pub fn get(&mut self, origin: &str, key: &str) -> Option<String> {
         self.ensure(origin);
         self.data.get(origin)?.get(key).cloned()
@@ -583,6 +647,10 @@ impl LocalStorage {
                 old
             }
         };
+        if let Some((_, units)) = self.measured.as_mut().filter(|(of, _)| of == origin) {
+            let count = |v: &str| storage_units(key) + storage_units(v);
+            *units = *units + value.map_or(0, count) - old.as_deref().map_or(0, count);
+        }
         if let Some(budget) = &mut self.budget {
             budget.change(old.map_or(0, |old| session_cost(key, &old)), value.map_or(0, |v| session_cost(key, v)));
         }
@@ -601,11 +669,23 @@ impl LocalStorage {
         })
     }
 
+    /// The units in `origin`'s area as it is here.
+    fn units(&mut self, origin: &str) -> usize {
+        if let Some((_, units)) = self.measured.as_ref().filter(|(of, _)| of == origin) {
+            return *units;
+        }
+        let units = self.data.get(origin).map_or(0, |area| area.iter().map(|(key, value)| storage_units(key) + storage_units(value)).sum());
+        self.measured = Some((origin.to_string(), units));
+        units
+    }
+
     /// Whether setting `key` to `value` would take the origin's area past
     /// [`STORAGE_QUOTA`].
     pub fn exceeds_quota(&mut self, origin: &str, key: &str, value: &str) -> bool {
         self.ensure(origin);
-        storage_exceeds(self.data.get(origin), key, value)
+        let added = storage_units(key) + storage_units(value);
+        let old = self.data.get(origin).and_then(|area| area.get(key)).map_or(0, |old| storage_units(key) + storage_units(old));
+        self.units(origin) - old + added > STORAGE_QUOTA
             || (self.budget.is_some() || self.broker.is_some()) && self.over_session_limit(origin, key, session_cost(key, value))
     }
 
@@ -615,6 +695,7 @@ impl LocalStorage {
             self.loaded.insert(origin.to_string());
         }
         let removed = self.data.remove(origin);
+        self.measured = None;
         if let (Some(budget), Some(area)) = (&mut self.budget, removed) {
             budget.change(area.iter().map(|(key, value)| session_cost(key, value)).sum(), 0);
         }
@@ -636,6 +717,7 @@ impl LocalStorage {
             }
         }
         self.data.clear();
+        self.measured = None;
         if let Some(budget) = &mut self.budget {
             budget.change(budget.used, 0);
         }
@@ -649,11 +731,11 @@ mod session_store_tests {
 
     #[test]
     fn all_session_stores_together_have_a_limit() {
-        let total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total = std::sync::Arc::new(SessionTotal::default());
         let mut one = LocalStorage::session(total.clone());
         let mut two = LocalStorage::session(total.clone());
         // As if other tabs held all but 100 units.
-        total.store(SESSION_TOTAL_QUOTA - 100, std::sync::atomic::Ordering::Relaxed);
+        total.used.store(SESSION_TOTAL_QUOTA - 100, std::sync::atomic::Ordering::Relaxed);
         assert!(!one.exceeds_quota("o", "k", "v"));
         one.set("o", "k", Some(&"v".repeat(60)));
         assert!(two.exceeds_quota("o", "k", "v"), "the other store sees what the first took");
@@ -662,10 +744,123 @@ mod session_store_tests {
         assert!(!two.exceeds_quota("o", "k", "v"), "a closed tab gives its share back");
     }
 
+    /// Writers that use all the room they are given, in turn and to the last
+    /// unit, are never refused, and none gets past a limit.
+    #[test]
+    fn room_given_to_one_writer_is_not_given_to_another() {
+        let total = std::sync::Arc::new(SessionTotal::default());
+        for free in [100, 5000, 3 * SESSION_ROOM] {
+            let mut stores: Vec<_> = (0..20).map(|_| LocalStorage::session(total.clone())).collect();
+            // As if other tabs held the rest; these 20 want far more than is left.
+            total.used.store(SESSION_TOTAL_QUOTA - free, std::sync::atomic::Ordering::Relaxed);
+            let mut wrote = 0;
+            for round in 0..60 {
+                // Two writers in each store; all ask before anyone writes.
+                let rooms: Vec<_> = (0..40).map(|i| stores[i / 2].session_room((1, i as u64, 1), "o", 40)).collect();
+                for (i, room) in rooms.into_iter().enumerate() {
+                    let Some(room) = room else { continue };
+                    let key = format!("{round:02}{i:02}");
+                    let value = "v".repeat(room - SESSION_ENTRY_COST - key.len());
+                    assert!(stores[i / 2].session_set((1, i as u64, 1), "o", &key, &value), "{free}: {round} {i} {room}");
+                    wrote += room;
+                }
+            }
+            assert!(wrote <= free && wrote + 40 > free, "{wrote} of {free}");
+            drop(stores);
+            total.grants.lock().unwrap().clear();
+            total.used.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Neither windows opened with an opener nor duplicated tabs take what is
+    /// left past the limit, nor the room a writer was given.
+    #[test]
+    fn a_copy_that_does_not_fit_stays_empty() {
+        let total = std::sync::Arc::new(SessionTotal::default());
+        let used = || total.used.load(std::sync::atomic::Ordering::Relaxed);
+        let mut tab = LocalStorage::session(total.clone());
+        tab.set("a", "1", Some("v"));
+        tab.set("a", "2", Some("v"));
+        tab.set("b", "k", Some("v"));
+        let (area, all) = (2 * session_cost("k", "v"), 3 * session_cost("k", "v"));
+        let left = |free: usize| total.used.store(SESSION_TOTAL_QUOTA - free, std::sync::atomic::Ordering::Relaxed);
+        left(area);
+        let mut opened = tab.copy_origin("a");
+        assert_eq!((opened.keys("a").len(), used()), (2, SESSION_TOTAL_QUOTA));
+        assert!(tab.copy_origin("a").data.is_empty() && tab.copy_all().data.is_empty(), "full");
+        drop(opened);
+        left(area - 1);
+        assert!(tab.copy_origin("a").data.is_empty(), "all of an area or nothing");
+        left(all - 1);
+        let copy = tab.copy_all();
+        assert!(copy.data.values().map(HashMap::len).sum::<usize>() < 3 && used() <= SESSION_TOTAL_QUOTA);
+        drop(copy);
+        left(all);
+        assert_eq!(tab.copy_all().data.len(), 2);
+        tab.session_room((1, 1, 1), "a", all - area + 1).unwrap();
+        assert!(tab.copy_origin("a").data.is_empty(), "the rest is given away");
+        left(all);
+    }
+
+    #[test]
+    fn room_ends_at_each_limit_and_after_its_time() {
+        let total = std::sync::Arc::new(SessionTotal::default());
+        let mut store = LocalStorage::session(total.clone());
+        let (one, two) = ((1, 1, 1), (2, 1, 1));
+        assert_eq!(store.session_room(one, "o", 1), Some(5 * SESSION_ROOM / 8 + 4), "an eighth of the area");
+        let whole = STORAGE_QUOTA + SESSION_ENTRY_COST;
+        assert_eq!(store.session_room(one, "o", whole), Some(whole), "its own room is not in the way");
+        assert_eq!(store.session_room(one, "o", whole + 1), None);
+        assert_eq!(store.session_room(one, "o", whole), Some(whole));
+        assert_eq!(store.session_room(two, "o", 33), None, "the area is given away");
+        assert!(store.session_room(two, "p", 33).is_some());
+        assert!(!store.session_set(two, "o", "k", &"v".repeat(STORAGE_QUOTA)), "the area's own limit");
+        assert!(store.session_set(two, "o", "k", "v"));
+        assert_eq!(total.grants.lock().unwrap().iter().find(|grant| grant.writer == one).unwrap().units, whole);
+        for grant in total.grants.lock().unwrap().iter_mut() {
+            grant.at = std::time::Instant::now().checked_sub(SESSION_ROOM_KEPT).unwrap();
+        }
+        assert!(store.session_room(two, "o", 33).is_some(), "too old to count");
+        total.used.store(SESSION_TOTAL_QUOTA, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(store.session_room(two, "o", 1), None);
+        total.used.store(0, std::sync::atomic::Ordering::Relaxed);
+        store.budget.as_mut().unwrap().used = SESSION_TAB_QUOTA;
+        assert_eq!(store.session_room(two, "o", 1), None);
+        store.budget.as_mut().unwrap().used = 0;
+    }
+
+    #[test]
+    fn the_area_quota_follows_every_change() {
+        let mut store = LocalStorage::default();
+        let half = "h".repeat(STORAGE_QUOTA / 2 - 1);
+        assert!(!store.exceeds_quota("a", "1", &half));
+        store.set("a", "1", Some(&half));
+        assert!(!store.exceeds_quota("a", "2", &half), "exactly full");
+        store.set("a", "2", Some(&half));
+        assert!(store.exceeds_quota("a", "3", ""), "one unit more");
+        assert!(!store.exceeds_quota("b", "3", &half), "another area");
+        assert!(store.exceeds_quota("a", "3", ""));
+        assert!(!store.exceeds_quota("a", "1", &half), "the same size again");
+        assert!(store.exceeds_quota("a", "1", &format!("{half}h")));
+        store.set("a", "1", Some("\u{20ac}"));
+        assert!(!store.exceeds_quota("a", "3", &half[2..]), "units, not bytes");
+        assert!(store.exceeds_quota("a", "3", &half[1..]));
+        store.set("a", "2", None);
+        store.set("a", "2", None);
+        assert!(!store.exceeds_quota("a", "3", &format!("{half}{}", &half[..half.len() - 1])));
+        assert!(store.exceeds_quota("a", "3", &format!("{half}{half}")));
+        store.clear_origin("a");
+        assert!(!store.exceeds_quota("a", "3", &format!("{half}{half}h")));
+        store.set("a", "3", Some(&half));
+        store.clear_all();
+        assert!(!store.exceeds_quota("a", "3", &format!("{half}{half}h")));
+        assert!(store.exceeds_quota("a", "3", &format!("{half}{half}hh")));
+    }
+
     #[test]
     fn emptied_and_copied_areas_keep_the_count() {
-        let total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let used = || total.load(std::sync::atomic::Ordering::Relaxed);
+        let total = std::sync::Arc::new(SessionTotal::default());
+        let used = || total.used.load(std::sync::atomic::Ordering::Relaxed);
         let mut store = LocalStorage::session(total.clone());
         store.set("a", "k", Some("vv"));
         store.set("b", "k", Some("v"));

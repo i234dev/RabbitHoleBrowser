@@ -78,10 +78,12 @@ pub(super) fn serve(process: &Process, scope: &Scope, tab: u64, epoch: u64, call
                 return RpcReply::None;
             }
             let mut areas = lock(&entry.session_storage);
-            if value.as_ref().is_some_and(|v| areas.exceeds_quota(&origin, &key, v)) {
-                process.refuse("session storage", "over the origin's quota");
-            } else {
-                areas.set(&origin, &key, value.as_deref());
+            match value {
+                Some(value) if !areas.session_set((process.pid, tab, epoch), &origin, &key, &value) => {
+                    process.refuse("session storage", "over the origin's quota");
+                }
+                Some(_) => {}
+                None => areas.set(&origin, &key, None),
             }
             RpcReply::None
         }
@@ -93,9 +95,9 @@ pub(super) fn serve(process: &Process, scope: &Scope, tab: u64, epoch: u64, call
             }
             RpcReply::None
         }
-        RpcCall::SessionFits { origin, key, cost } => {
-            let fits = may_use(&entry, &origin, scope) && !lock(&entry.session_storage).over_session_limit(&origin, &key, cost as usize);
-            RpcReply::Bool(fits)
+        RpcCall::SessionRoom { origin, growth } => {
+            let room = usize::try_from(growth).ok().filter(|_| may_use(&entry, &origin, scope));
+            RpcReply::Id(room.and_then(|growth| lock(&entry.session_storage).session_room((process.pid, tab, epoch), &origin, growth)).map(|room| room as u64))
         }
         _ => RpcReply::None,
     }

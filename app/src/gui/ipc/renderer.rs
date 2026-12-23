@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CookieBroker, CookieContext, FetchError, NetworkBroker, RedirectCheck, Request, Response, SocketWriter, Url};
 use rabbithole_engine::script::{AudioOutput, IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
@@ -467,7 +467,14 @@ struct RemoteSessionStorage {
     rpc: Arc<Rpc>,
     tab: u64,
     epoch: u64,
+    /// What the browser's last answer still allows to add, for which origin,
+    /// and when it was asked for.
+    room: Mutex<(usize, Option<(String, Instant)>)>,
 }
+
+/// How long the browser's answer on the room for session storage counts:
+/// other tabs use the same total.
+const ROOM_AGE: Duration = Duration::from_secs(1);
 
 impl StorageBroker for RemoteSessionStorage {
     fn local_load(&self, origin: &str) -> Vec<(String, String)> {
@@ -482,9 +489,21 @@ impl StorageBroker for RemoteSessionStorage {
     fn local_clear(&self, origin: &str) {
         self.rpc.notify(self.tab, self.epoch, RpcCall::SessionClear { origin: origin.to_string() });
     }
-    fn local_over_limit(&self, origin: &str, key: &str, cost: usize) -> bool {
-        let call = RpcCall::SessionFits { origin: origin.to_string(), key: key.to_string(), cost: cost as u64 };
-        matches!(self.rpc.call(self.tab, self.epoch, call), RpcReply::Bool(false))
+    fn local_over_limit(&self, origin: &str, growth: usize) -> bool {
+        let mut room = self.room.lock().unwrap_or_else(|e| e.into_inner());
+        if growth > room.0 || room.1.as_ref().is_none_or(|(of, at)| of != origin || at.elapsed() > ROOM_AGE) {
+            // The writes before this call are counted in the answer, and the
+            // browser keeps the room for longer than it is used here.
+            let asked = Instant::now();
+            *room = match self.rpc.call(self.tab, self.epoch, RpcCall::SessionRoom { origin: origin.to_string(), growth: growth as u64 }) {
+                RpcReply::Id(granted) => (granted.unwrap_or(0) as usize, Some((origin.to_string(), asked))),
+                // The process is going away: the write reaches nobody.
+                _ => return false,
+            };
+        }
+        let over = growth > room.0;
+        if !over { room.0 -= growth; }
+        over
     }
     // Session storage has no databases.
     fn idb_load(&self, _origin: &str) -> Vec<(String, Vec<u8>)> {
@@ -1672,7 +1691,7 @@ impl Proc {
             loader,
             settings: config.settings,
             local_storage: base.local_storage.clone(),
-            session_storage: Arc::new(Mutex::new(LocalStorage::with_broker(Arc::new(RemoteSessionStorage { rpc: self.rpc.clone(), tab, epoch })))),
+            session_storage: Arc::new(Mutex::new(LocalStorage::with_broker(Arc::new(RemoteSessionStorage { rpc: self.rpc.clone(), tab, epoch, room: Mutex::default() })))),
             indexed_db: base.indexed_db.clone(),
             cache_storage: base.cache_storage.clone(),
             next_download_id: base.next_download_id.clone(),

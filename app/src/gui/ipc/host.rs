@@ -2667,7 +2667,7 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
             }
             RpcReply::None
         }
-        call @ (RpcCall::SessionLoad { .. } | RpcCall::SessionSet { .. } | RpcCall::SessionClear { .. } | RpcCall::SessionFits { .. }) => {
+        call @ (RpcCall::SessionLoad { .. } | RpcCall::SessionSet { .. } | RpcCall::SessionClear { .. } | RpcCall::SessionRoom { .. }) => {
             session_storage::serve(process, &scope, tab, epoch, call)
         }
         RpcCall::IdbLoad { origin } => {
@@ -3910,12 +3910,13 @@ pub(crate) mod tests {
             area(0).lock().unwrap().set(spelled, "k", Some("other spelling"));
             assert!(load(id, 1, 1, spelled).is_empty(), "{spelled}");
         }
-        let fits = |id: u64, cost: u64| match call(id, 1, 1, RpcCall::SessionFits { origin: own.into(), key: "k".into(), cost }) {
-            RpcReply::Bool(fits) => fits,
+        let room = |id: u64, origin: &str, growth: u64| match call(id, 1, 1, RpcCall::SessionRoom { origin: origin.into(), growth }) {
+            RpcReply::Id(room) => room,
             other => panic!("{other:?}"),
         };
-        assert!(fits(23, 100));
-        assert!(!fits(24, rabbithole_engine::SESSION_TAB_QUOTA as u64 + 1));
+        assert!(room(23, own, 100).is_some_and(|room| room >= 100));
+        assert_eq!(room(24, own, rabbithole_engine::SESSION_TAB_QUOTA as u64 + 1), None);
+        assert_eq!(room(25, foreign, 1), None);
         let send = |tab: u64, call: RpcCall| raw.send(&ToBrowser::Call { id: 0, tab, epoch: 1, call });
         let set = |origin: &str, key: &str, value: &str| RpcCall::SessionSet { origin: origin.into(), key: key.into(), value: Some(value.into()) };
         send(1, set(foreign, "planted", "x"));

@@ -391,7 +391,7 @@ pub enum RpcCall {
     SessionSet { origin: String, key: String, value: Option<String> },
     SessionClear { origin: String },
     /// Whether an entry of `cost` units still fits the session limits.
-    SessionFits { origin: String, key: String, cost: u64 },
+    SessionRoom { origin: String, growth: u64 },
 }
 
 /// Answers to calls that expect one.
@@ -757,7 +757,7 @@ impl Encode for RpcCall {
             RpcCall::SessionLoad { origin } => { w.tag(28); origin.encode(w); }
             RpcCall::SessionSet { origin, key, value } => { w.tag(29); origin.encode(w); key.encode(w); value.encode(w); }
             RpcCall::SessionClear { origin } => { w.tag(30); origin.encode(w); }
-            RpcCall::SessionFits { origin, key, cost } => { w.tag(31); origin.encode(w); key.encode(w); cost.encode(w); }
+            RpcCall::SessionRoom { origin, growth } => { w.tag(31); origin.encode(w); growth.encode(w); }
         }
     }
 }
@@ -799,7 +799,7 @@ impl Decode for RpcCall {
             28 => RpcCall::SessionLoad { origin: String::decode(r)? },
             29 => RpcCall::SessionSet { origin: String::decode(r)?, key: String::decode(r)?, value: Option::<String>::decode(r)? },
             30 => RpcCall::SessionClear { origin: String::decode(r)? },
-            31 => RpcCall::SessionFits { origin: String::decode(r)?, key: String::decode(r)?, cost: u64::decode(r)? },
+            31 => RpcCall::SessionRoom { origin: String::decode(r)?, growth: u64::decode(r)? },
             26 => RpcCall::IdbChange { origin: String::decode(r)?, name: String::decode(r)?,
                 revision: u64::decode(r)?, change: IdbChange::decode(r)? },
             27 => RpcCall::Cache { origin: cache::origin(r)?, call: CacheCall::decode(r)? },
@@ -1482,7 +1482,7 @@ mod tests {
             RpcCall::SessionSet { origin: "o".into(), key: "k".into(), value: Some("v".into()) },
             RpcCall::SessionSet { origin: "o".into(), key: "k".into(), value: None },
             RpcCall::SessionClear { origin: "o".into() },
-            RpcCall::SessionFits { origin: "o".into(), key: "k".into(), cost: 40 },
+            RpcCall::SessionRoom { origin: "o".into(), growth: 40 },
             RpcCall::LocalClear { origin: "o".into() },
             RpcCall::IdbLoad { origin: "o".into() },
             RpcCall::IdbSave { origin: "o".into(), name: "\"db\"".into(), snapshot: vec![1, 2, 3] },
