@@ -215,3 +215,19 @@ fn inner_text_of_an_auto_element_just_inserted_in_view_is_there() {
     let js = "var d = document.createElement('div'); d.style.contentVisibility = 'auto'; d.textContent = 'new'; document.body.prepend(d); d.innerText";
     assert_eq!(eval(&e, &mut page, js), "new");
 }
+
+#[test]
+fn find_reveals_skipped_text_as_it_reads_when_laid_out() {
+    let (e, mut page) = load(
+        "<!doctype html><style>.a { content-visibility: auto; contain-intrinsic-size: 100px } .g::before { content: 'generated words ' }</style><div style='height: 5000px'></div>\
+         <div class=a><p>far\n      needle here</p></div><div class=a><p class=g>end</p></div><div class=a><div class=a><p style='text-transform: uppercase'>stra\u{df}e</p></div></div><div class=a id=other><p>nothing</p></div>",
+    );
+    for query in ["far needle", "generated words", "STRASSE"] {
+        assert_eq!(e.find_in_page(&mut page, query).len(), 1, "{query}");
+    }
+    // Only the elements with a match are laid out.
+    assert_eq!(page.find_text(&page.fonts, "nothing").len(), 0);
+    // A mutation is searched again.
+    eval(&e, &mut page, "other.firstChild.textContent = 'now a strasse'; ''");
+    assert_eq!(e.find_in_page(&mut page, "strasse").len(), 2);
+}

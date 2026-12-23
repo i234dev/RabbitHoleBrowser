@@ -27,11 +27,20 @@ pub(crate) struct ContentRelevancy {
     pub(crate) events: Vec<(NodeId, bool)>,
     /// What the last determination looked at.
     checked: Option<Inputs>,
-    /// The lowercase text being searched for: elements containing it are
-    /// relevant.
-    search: Option<String>,
+    /// The search in progress: elements showing a match are relevant.
+    search: Option<Search>,
     /// The whole page is being captured or printed.
     all: bool,
+}
+
+/// The search in progress. The text each `auto` element shows is read once
+/// per document mutation and matched once per query.
+#[derive(Debug)]
+struct Search {
+    epoch: u64,
+    texts: HashMap<NodeId, String>,
+    query: String,
+    matches: HashSet<NodeId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -140,13 +149,56 @@ impl Engine {
     /// laid out for as long as the query matches them (CSS Contain 2 §4).
     /// An empty query ends the search.
     pub fn find_in_page(&self, page: &mut Page, query: &str) -> Vec<Rect> {
-        let search = (!query.trim().is_empty()).then(|| query.to_lowercase());
-        if page.incr.has_content_auto && page.content.search != search {
-            page.content.search = search;
+        let searching = !query.trim().is_empty() && page.incr.has_content_auto && !self.render_skipped_contents;
+        if searching {
+            self.flush_display_list(page);
+            let query = query.to_lowercase();
+            let epoch = page.doc.epoch();
+            let previous = page.content.search.take();
+            if previous.as_ref().is_some_and(|s| s.query == query && s.epoch == epoch) {
+                page.content.search = previous;
+            } else {
+                let texts = match previous {
+                    Some(s) if s.epoch == epoch => s.texts,
+                    _ => self.shown_texts(page),
+                };
+                let matches = texts.iter().filter(|(_, text)| text.contains(&query)).map(|(&n, _)| n).collect();
+                page.content.search = Some(Search { epoch, texts, query, matches });
+                page.content.checked = None;
+                self.flush_display_list(page);
+            }
+        } else if page.content.search.take().is_some() {
             page.content.checked = None;
             self.flush_display_list(page);
         }
         page.find_text(&page.fonts, query)
+    }
+
+    /// The lowercase text runs every `auto` element shows when nothing is
+    /// skipped. They are all laid out to be searched as laid out text is
+    /// (collapsed white space, generated content, `text-transform`), and
+    /// then skipped again without anything having seen it.
+    fn shown_texts(&self, page: &mut Page) -> HashMap<NodeId, String> {
+        let before = page.state.content_relevant.clone();
+        let mut relevant = (*before).clone();
+        let mut found = Vec::new();
+        // (Elements nested in skipped ones appear a level at a time.)
+        for _ in 0..8 {
+            found.clear();
+            collect(&page.layout.root, false, &mut found);
+            let known = relevant.len();
+            relevant.extend(found.iter().map(|f| f.0));
+            if relevant.len() == known {
+                break;
+            }
+            page.state.content_relevant = Arc::new(relevant.clone());
+            self.flush_layout(page);
+        }
+        let mut texts = HashMap::new();
+        box_texts(&page.layout.root, &mut texts);
+        page.state.content_relevant = before;
+        self.flush_layout(page);
+        texts
     }
 
     /// Lay out everything, skipped contents included, while the whole page
@@ -216,7 +268,7 @@ pub(crate) fn remember_size(page: &mut Page, node: NodeId) {
 fn user_relevant(page: &Page, node: NodeId) -> bool {
     let doc = &page.doc;
     let contains = |inner: NodeId| std::iter::successors(Some(inner), |&n| doc.flat_parent(n)).any(|n| n == node);
-    if page.content.all || page.content.search.as_deref().is_some_and(|q| doc.text_content(node).to_lowercase().contains(q)) {
+    if page.content.all || page.content.search.as_ref().is_some_and(|s| s.matches.contains(&node)) {
         return true;
     }
     if page.state.focused.is_some_and(contains) || doc.top_layer.iter().any(|&t| contains(t)) {
@@ -238,6 +290,21 @@ fn selected(doc: &Document, node: NodeId, start: BoundaryPoint, end: BoundaryPoi
     let before = BoundaryPoint { node: parent, offset: index };
     let after = BoundaryPoint { node: parent, offset: index + 1 };
     doc.compare_points(start, after) == Ordering::Less && doc.compare_points(end, before) == Ordering::Greater
+}
+
+/// The text runs under `b`, one to a line, filed under each `auto` element
+/// that contains them.
+fn box_texts(b: &LayoutBox, out: &mut HashMap<NodeId, String>) -> String {
+    let mut text = crate::select::box_text(b);
+    for c in &b.children {
+        text += &box_texts(c, out);
+    }
+    if b.style.content_visibility_auto && b.pseudo.is_none() {
+        if let Some(node) = b.node {
+            *out.entry(node).or_default() += &text;
+        }
+    }
+    text
 }
 
 /// The `content-visibility: auto` boxes: element, border box and whether a
