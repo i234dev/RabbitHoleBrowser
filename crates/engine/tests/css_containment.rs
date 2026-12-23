@@ -282,3 +282,18 @@ fn hidden_contents_have_geometry_when_asked_and_are_not_painted() {
     assert_eq!(page.find_text(&page.fonts, "one").len(), 0);
     assert_eq!(page.find_text(&page.fonts, "after").len(), 1);
 }
+
+#[test]
+fn resize_observers_wait_for_skipped_contents_to_be_rendered() {
+    let (e, mut page) = load(
+        "<!doctype html><div id=c><div id=r style='width: 50px; height: 50px'></div></div><script>window.seen = []; new ResizeObserver(es => seen.push(es[0].contentRect.width)).observe(r)</script>",
+    );
+    e.update_rendering(&mut page);
+    assert_eq!(eval(&e, &mut page, "seen.join()"), "50");
+    eval(&e, &mut page, "c.style.contentVisibility = 'hidden'; r.style.width = '100px'; ''");
+    e.update_rendering(&mut page);
+    assert_eq!(eval(&e, &mut page, "seen.join()"), "50");
+    eval(&e, &mut page, "c.style.contentVisibility = ''; ''");
+    e.update_rendering(&mut page);
+    assert_eq!(eval(&e, &mut page, "seen.join()"), "50,100");
+}

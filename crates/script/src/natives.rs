@@ -1122,6 +1122,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "layoutSize", 1, crate::element::layout_size_native);
     realm.define_method(o, "resizeBox", 2, crate::cssom::resize_box_native);
+    realm.define_method(o, "inSkippedContents", 1, crate::cssom::in_skipped_contents_native);
     realm.define_method(o, "frameVisibility", 0, frame_visibility);
     realm.define_method(o, "setFactory", 2, set_factory);
     crate::reporting::install(realm, o);

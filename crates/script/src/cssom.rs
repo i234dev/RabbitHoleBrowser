@@ -4854,6 +4854,22 @@ pub(crate) fn resize_box_native(realm: &mut Realm, _: Value, args: &[Value]) -> 
     Ok(Value::Bool(true))
 }
 
+/// Is the element in the skipped contents of an ancestor (CSS Contain 2
+/// §4: no resize observations there)?
+pub(crate) fn in_skipped_contents_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Bool(false)) };
+    Ok(Value::Bool(with_env(|env| {
+        let mut cur = env.doc().flat_parent(n.node);
+        while let Some(a) = cur.filter(|&a| a != rabbithole_dom::Document::ROOT) {
+            if env.computed_style(a).is_some_and(|s| s.content_visibility_hidden && s.display != Display::Inline) {
+                return true;
+            }
+            cur = env.doc().flat_parent(a);
+        }
+        false
+    })))
+}
+
 /// A retained computed declaration observes stylesheet edits in the same task.
 fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property: &str) -> JsResult<Value> {
     read_style_value(realm, reference, property, ValueStage::Resolved)
