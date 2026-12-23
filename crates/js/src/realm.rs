@@ -509,6 +509,8 @@ pub struct Realm {
     pub(crate) yield_raw: bool,
     /// Host hook for `import()` / modules (unused by the core).
     pub host_data: Option<Box<dyn Any>>,
+    /// The private key of [`Realm::slot`].
+    slot_key: Option<SymbolId>,
     /// Extra GC roots maintained by the host (e.g. DOM node wrappers).
     pub extra_roots: Vec<Value>,
     pub ops_executed: u64,
@@ -807,6 +809,7 @@ impl Realm {
             ystar: (0, 0),
             yield_raw: false,
             host_data: None,
+            slot_key: None,
             extra_roots: Vec::new(),
             ops_executed: 0,
             current_callee: None,
@@ -1120,6 +1123,30 @@ impl Realm {
 
     pub fn symbol_description(&self, sym: SymbolId) -> String {
         self.symbols.get(sym.0 as usize).and_then(|s| s.description.as_ref()).map(|d| d.to_rust_string()).unwrap_or_default()
+    }
+
+    /// Embedder data tied to an ordinary object, which keeps its kind,
+    /// prototype and properties. Scripts can neither see nor forge it: it
+    /// hangs off a private symbol that is never handed out, so a proxy of
+    /// the object or an object inheriting from it does not have it.
+    pub fn slot(&self, obj: ObjectId) -> Option<ObjectId> {
+        let key = PropertyKey::Symbol(self.slot_key?);
+        self.obj(obj).props.get(&key).and_then(|p| p.value.as_object())
+    }
+
+    /// Give `obj` its slot (once), holding `data` for as long as `obj` lives.
+    pub fn set_slot(&mut self, obj: ObjectId, data: Box<dyn Any>) -> ObjectId {
+        let key = match self.slot_key {
+            Some(key) => key,
+            None => {
+                let key = self.new_private_symbol(JsStr::new("slot"));
+                *self.slot_key.insert(key)
+            }
+        };
+        let holder = self.new_object_with_proto(None);
+        self.set_host_data(holder, data);
+        self.obj_mut(obj).props.insert(PropertyKey::Symbol(key), Property::data(Value::Object(holder), 0));
+        holder
     }
 
     pub fn is_private_symbol(&self, sym: SymbolId) -> bool {
