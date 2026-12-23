@@ -409,13 +409,19 @@ fn errors_of_a_no_cors_script_of_another_origin_are_muted() {
         body.push_str(&format!("<script {attr} src='{src}'></script>"));
     }
     body.push_str(&format!("<script>const s = document.createElement('script'); s.src = '{base}/e.js?none&throw'; document.body.append(s);</script>"));
+    // A sandboxed document's origin is nobody's: the server it came from is
+    // another origin for it too.
+    body.push_str("<script>window.boxed = []; onmessage = e => boxed.push(e.data);</script><iframe sandbox='allow-scripts' src='/boxed'></iframe>");
     let page_server = serve(move |path, _| match path {
         "/own.js" => ("text/javascript", String::new(), "throw new TypeError('secret');".into()),
+        "/boxed" => ("text/html", String::new(), "<!doctype html><body><script>onerror = (message, file, line) => parent.postMessage([message, file, line].join('|'), '*');</script>\
+            <script src='/own.js'></script>".into()),
         _ => ("text/html", String::new(), body.clone()),
     });
     let mut engine = engine();
     let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
-    wait(&engine, &mut page, "seen.length === 6");
+    wait(&engine, &mut page, "seen.length === 6 && boxed.length === 1");
+    assert_eq!(eval(&engine, &mut page, "boxed[0]"), "Script error.||0");
     let muted = eval(&engine, &mut page, "seen.filter(s => s === 'Script error.||0|0|none').length");
     assert_eq!(muted, "4", "{}", eval(&engine, &mut page, "seen.join(' ; ')"));
     // The others say where they failed.
