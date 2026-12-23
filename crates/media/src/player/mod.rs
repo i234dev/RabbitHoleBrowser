@@ -315,6 +315,19 @@ impl Shared {
 /// One media element's pipeline. Dropping it stops the worker.
 pub struct Player {
     shared: Arc<Shared>,
+    /// No picture is handed out before this (for tests: a slow decoder).
+    picture_after: Option<std::time::Instant>,
+}
+
+rabbithole_tls::thread_local! {
+    static PICTURE_DELAY: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Test hook: players made on this thread from now on hand out no picture for
+/// `delay`, as if decoding the first one took that long.
+#[doc(hidden)]
+pub fn delay_pictures(delay: std::time::Duration) {
+    PICTURE_DELAY.with(|d| d.set(delay));
 }
 
 impl Player {
@@ -351,7 +364,8 @@ impl Player {
         if let Err(e) = spawned {
             shared.fail(ERR_DECODE, e.to_string());
         }
-        Player { shared }
+        let delay = PICTURE_DELAY.with(|d| d.get());
+        Player { shared, picture_after: (!delay.is_zero()).then(|| std::time::Instant::now() + delay) }
     }
 
     /// Current status (with the clock read now).
@@ -462,6 +476,9 @@ impl Player {
     /// (new serial, frame).
     pub fn video_frame(&self, serial: u64) -> Option<(u64, VideoFrame)> {
         let mut v = self.shared.video.lock().unwrap_or_else(|e| e.into_inner());
+        if self.picture_after.is_some_and(|at| std::time::Instant::now() < at) {
+            return None;
+        }
         if self.shared.stop.load(Ordering::Acquire) || v.serial == serial || v.generation != self.shared.seek_gen.load(Ordering::Acquire) {
             return None;
         }

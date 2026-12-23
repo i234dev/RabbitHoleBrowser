@@ -1263,7 +1263,8 @@ fn run_fetch_read_jobs_once(realm: &mut Realm, mut patience: std::time::Duration
             }
             Err(message) => {
                 drop(take_network_body_reader(realm, pending.owner));
-                let error = realm.throw_type_error(&message);
+                crate::host::log_network_failure("a response body", &message);
+                let error = realm.throw_type_error("network error");
                 let _ = realm.call(pending.reject.clone(), Value::Undefined, &[error]);
             }
         }
@@ -2078,7 +2079,8 @@ pub(crate) struct PendingFetch {
     /// The request's integrity metadata (empty when there is none).
     integrity: String,
     /// Redirect targets found in violation of connect-src, to report.
-    csp_guard: Option<crate::csp::RedirectGuard>,
+    /// With the URL first requested, which violation reports name.
+    csp_guard: Option<(crate::csp::RedirectGuard, Url)>,
     /// Abandons the network request if this entry is dropped before its
     /// response head arrived (abort, document teardown).
     _abort: Option<AbortOnDrop>,
@@ -2216,9 +2218,9 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
     while let Some((sink, r, timed_out, keepalive, integrity, csp_guard)) = next_ready(realm) {
         any = true;
         // Redirects a policy refused or reported are reported now.
-        if let Some(guard) = csp_guard {
+        if let Some((guard, requested)) = csp_guard {
             for target in guard.take() {
-                crate::csp::blocks(realm, "connect-src", &target, true, None);
+                crate::csp::blocks(realm, "connect-src", &target, Some(&requested), None);
             }
         }
         let r = r.and_then(|reply| check_integrity(reply, &integrity));
@@ -2243,7 +2245,8 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
                     }
                     Err(e) => {
                         drop(keepalive);
-                        let err = realm.new_error("TypeError", &format!("Failed to fetch: {e}"));
+                        crate::host::log_network_failure(&url, &e);
+                        let err = realm.new_error("TypeError", "Failed to fetch");
                         let _ = realm.call(reject.clone(), Value::Undefined, &[err]);
                     }
                 }
@@ -2377,7 +2380,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
                 return Err(realm.throw_type_error("Failed to fetch"));
             }
         }
-        if navigation.is_none() && crate::csp::blocks(realm, "connect-src", &req.url, false, None) {
+        if navigation.is_none() && crate::csp::blocks(realm, "connect-src", &req.url, None, None) {
             return Err(realm.throw_type_error("Failed to fetch"));
         }
         let option = |realm: &mut Realm, name: &str| -> JsResult<Option<(String, bool)>> {
@@ -2475,6 +2478,14 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     };
     let mut csp_guard = None;
     if !url.starts_with("blob:") {
+        // (Set before interception: a worker may leave the request to the network.)
+        let mut request = request.clone();
+        if navigation.is_none() {
+            if let Some((check, g)) = connect_src_redirect_check() {
+                request.redirect_check = Some(check);
+                csp_guard = Some((g, request.url.clone()));
+            }
+        }
         let interception = crate::service_worker::intercept_fetch(&request);
         let (rx, cancellation, abort) = if let Some((rx, token)) = interception {
             (Some(FetchReceiver::Worker(rx)), Some(token), None)
@@ -2482,12 +2493,6 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let token = rabbithole_net::CancelToken::new();
             let mut net_request = request.clone();
             net_request.cancel = Some(token.clone());
-            if navigation.is_none() {
-                if let Some((check, g)) = connect_src_redirect_check() {
-                    net_request.redirect_check = Some(check);
-                    csp_guard = Some(g);
-                }
-            }
             let rx = with_env(|env| {
                 env.fetch_background_stream(net_request.clone()).map(FetchReceiver::Stream)
                     .or_else(|| env.fetch_background(net_request.clone()).map(FetchReceiver::Network))
@@ -2513,7 +2518,8 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             realm.call(Value::Object(resolve), Value::Undefined, &[value])?;
         }
         Err(e) => {
-            let err = realm.new_error("TypeError", &format!("Failed to fetch: {e}"));
+            crate::host::log_network_failure(&url, &e);
+            let err = realm.new_error("TypeError", "Failed to fetch");
             realm.call(Value::Object(reject), Value::Undefined, &[err])?;
         }
     }
@@ -3112,9 +3118,9 @@ fn url_create_object_url(realm: &mut Realm, _this: Value, args: &[Value]) -> JsR
         _ => return Err(realm.throw_type_error("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.")),
     };
     let uuid = crate::webcrypto::random_uuid(realm)?;
-    let origin = with_env(|env| env.document_url()).origin();
+    let (origin, identity) = with_env(|env| (env.security_origin(), env.origin_identity()));
     let url = format!("blob:{origin}/{uuid}");
-    state().borrow_mut().blob_urls.insert(url.clone(), (bytes, ty));
+    state().borrow_mut().blob_urls.insert(url.clone(), (bytes, ty, identity));
     Ok(Value::str(&url))
 }
 
@@ -3124,10 +3130,17 @@ fn url_revoke_object_url(realm: &mut Realm, _this: Value, args: &[Value]) -> JsR
     Ok(Value::Undefined)
 }
 
-/// The response for a `blob:` URL from the object URL store.
+/// The response for a `blob:` URL from the object URL store, for a
+/// requester of the creator's origin.
 pub(crate) fn blob_url_response(url: &str) -> Option<rabbithole_net::Response> {
+    let requester = with_env(|env| env.origin_identity());
+    blob_entry(url, &requester)
+}
+
+/// [`blob_url_response`] for a requester of origin `requester`.
+pub(crate) fn blob_entry(url: &str, requester: &str) -> Option<rabbithole_net::Response> {
     let key = url.split('#').next().unwrap_or(url);
-    let (bytes, ty) = state().borrow().blob_urls.get(key).cloned()?;
+    let (bytes, ty) = state().borrow().blob_urls.get(key).filter(|entry| entry.2 == requester).map(|entry| (entry.0.clone(), entry.1.clone()))?;
     let ty = rabbithole_net::mime::from_content_type_headers(std::iter::once(ty.as_str()));
     let u = Url::parse_absolute(url).or_else(|| Url::parse_absolute("about:blank"))?;
     let (content_type, charset) = rabbithole_net::parse_content_type(&ty);
@@ -3830,7 +3843,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let mut request = xhr_request(realm, o, body.as_deref());
     if let Ok(r) = &request {
         let url = r.url.clone();
-        if crate::csp::blocks(realm, "connect-src", &url, false, None) {
+        if crate::csp::blocks(realm, "connect-src", &url, None, None) {
             request = Err(format!("Refused to connect to '{url}' because it violates the Content Security Policy"));
         }
     }
@@ -3856,7 +3869,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             let mut xhr_guard = None;
             if let Some((check, g)) = connect_src_redirect_check() {
                 request.redirect_check = Some(check);
-                xhr_guard = Some(g);
+                xhr_guard = Some((g, request.url.clone()));
             }
             let request = &request;
             let (background, cancellation) = match crate::service_worker::intercept_fetch(request) {
@@ -3881,14 +3894,14 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let request = request.map(|mut request| {
         if let Some((check, g)) = connect_src_redirect_check() {
             request.redirect_check = Some(check);
-            sync_guard = Some(g);
+            sync_guard = Some((g, request.url.clone()));
         }
         request
     });
     let response = request.and_then(xhr_perform);
-    if let Some(guard) = sync_guard {
+    if let Some((guard, requested)) = sync_guard {
         for target in guard.take() {
-            crate::csp::blocks(realm, "connect-src", &target, true, None);
+            crate::csp::blocks(realm, "connect-src", &target, Some(&requested), None);
         }
     }
     let failed = response.is_err();

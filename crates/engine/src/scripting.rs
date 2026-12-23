@@ -89,6 +89,9 @@ pub struct ScriptState {
     /// `<link>` elements whose `load`/`error` event was queued, with the
     /// resource URL it was for (a new `href` fires again).
     pub link_loads: HashMap<NodeId, String>,
+    /// The fetched sheet of each loaded stylesheet link, by cache key: held
+    /// for CSSOM while the shared cache is trimmed.
+    linked_sheets: HashMap<NodeId, (String, std::sync::Arc<crate::CssSheet>)>,
     /// `load`/`error` events for `<link>` elements, fired on the next tick.
     pub link_events: Vec<(NodeId, &'static str)>,
     /// A script-created parser of this (frame) document finished and its
@@ -251,7 +254,7 @@ struct AsyncScriptLoads {
     /// Bound to the document, like the loader of its other scripts.
     loader: Loader,
     initiator: Url,
-    queued: VecDeque<(Url, Option<&'static str>, Vec<ScriptSource>)>,
+    queued: VecDeque<(Url, Vec<ScriptSource>)>,
     in_flight: Vec<AsyncScriptFetch>,
     ready: VecDeque<ScriptSource>,
     next_poll: f64,
@@ -273,12 +276,12 @@ impl AsyncScriptLoads {
                 loads.ready.push_back(script);
                 continue;
             };
-            let index = *indices.entry((url.clone(), script.script_encoding)).or_insert_with(|| {
+            let index = *indices.entry((url.clone(), script.script_encoding, script.cors)).or_insert_with(|| {
                 let i = loads.queued.len();
-                loads.queued.push_back((url.clone(), script.script_encoding, Vec::new()));
+                loads.queued.push_back((url.clone(), Vec::new()));
                 i
             });
-            loads.queued[index].2.push(script);
+            loads.queued[index].1.push(script);
         }
         loads.start_fetches();
         Some(loads)
@@ -287,9 +290,9 @@ impl AsyncScriptLoads {
     fn start_fetches(&mut self) {
         const MAX_CONCURRENT_SCRIPTS: usize = 6;
         while self.in_flight.len() < MAX_CONCURRENT_SCRIPTS {
-            let Some((url, encoding, scripts)) = self.queued.pop_front() else { break };
-            let blocking = scripts.first().is_some_and(|s| s.render_blocking);
-            let response = self.loader.fetch_async_script(url, &self.initiator, encoding, blocking);
+            let Some((url, scripts)) = self.queued.pop_front() else { break };
+            // Grouped by what the request depends on: any of them will do.
+            let response = self.loader.fetch_async_script(url, &self.initiator, &scripts[0]);
             self.in_flight.push(AsyncScriptFetch { scripts, response });
         }
     }
@@ -424,6 +427,10 @@ impl LocalStorage {
         for line in text.lines() {
             let mut parts = line.splitn(3, '\t');
             if let (Some(origin), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next()) {
+                // "null" is no origin: such an area is neither read nor written back.
+                if origin == "null" {
+                    continue;
+                }
                 self.data.entry(origin.to_string()).or_default().insert(unescape(key), unescape(value));
             }
         }
@@ -563,6 +570,7 @@ impl EngineEnv<'_> {
     fn page_fetcher(&self) -> rabbithole_net::Fetcher {
         let mut fetcher = self.engine.loader.fetcher.clone();
         fetcher.local_files = crate::page_files(self.page.local_files);
+        crate::report_timings_to(&mut fetcher, &self.page.resource_timings);
         fetcher
     }
 
@@ -725,6 +733,38 @@ impl EngineEnv<'_> {
     }
 }
 
+/// What a document with the serialized origin `origin` may see of one of
+/// its requests (times in ms since `clock`).
+fn resource_timing_record(e: rabbithole_net::TimingEvent, origin: &str, clock: std::time::Instant) -> rabbithole_script::ResourceTiming {
+    let ms = |at: std::time::Instant| at.saturating_duration_since(clock).as_secs_f64() * 1000.0;
+    let readable = e.cors_same_origin(origin);
+    let detail = (e.status != 0 && e.timing_allowed(origin)).then(|| rabbithole_script::TimingDetail {
+        redirected: e.redirected,
+        body_size: e.content_length.unwrap_or(0),
+        content_encoding: e.content_encoding.clone(),
+    });
+    rabbithole_script::ResourceTiming {
+        name: e.request_url.to_string(),
+        initiator_type: if e.beacon { "beacon" } else { match e.dest {
+            rabbithole_net::Destination::Image => "img",
+            rabbithole_net::Destination::Style => "link",
+            rabbithole_net::Destination::Script => "script",
+            rabbithole_net::Destination::Font => "css",
+            rabbithole_net::Destination::IFrame => "iframe",
+            rabbithole_net::Destination::Frame => "frame",
+            rabbithole_net::Destination::Audio => "audio",
+            rabbithole_net::Destination::Video => "video",
+            _ => "other",
+        } },
+        render_blocking: e.render_blocking,
+        start_ms: ms(e.started),
+        response_ms: ms(e.response_at),
+        status: if readable { e.status } else { 0 },
+        content_type: if readable { e.content_type } else { String::new() },
+        detail,
+    }
+}
+
 impl HostEnv for EngineEnv<'_> {
     fn pointer_active(&mut self, frame: Option<u64>, id: i32) -> bool {
         let page = match frame {
@@ -781,7 +821,53 @@ impl HostEnv for EngineEnv<'_> {
     fn document_is_complete(&self) -> bool { self.page.script.load_complete }
     fn document_is_interactive(&self) -> bool { self.page.script.waiting_for_load }
     fn security_origin(&self) -> String { crate::frames::serialize_origin(&crate::frames::page_origin(self.page)) }
+    fn linked_sheet(&mut self, frame: Option<u64>, node: NodeId) -> rabbithole_script::LinkedSheet {
+        use rabbithole_script::LinkedSheet;
+        let loader = &self.engine.loader;
+        let (load_stylesheets, caches) = (loader.load_stylesheets, loader.caches.clone());
+        let page = match frame {
+            None => &*self.page,
+            Some(id) => match self.scriptable_frame_page(id) {
+                Some(page) => &*page,
+                None => return LinkedSheet::NotLoaded,
+            },
+        };
+        let doc = &page.doc;
+        if !doc.is_element(node, "link") || doc.blocked_sheets.contains(&node) || !doc.attr(node, "rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet"))) {
+            return LinkedSheet::NotLoaded;
+        }
+        let Some(url) = doc.attr(node, "href").and_then(|href| page.base_url.join(href)) else { return LinkedSheet::NotLoaded };
+        if !load_stylesheets {
+            return LinkedSheet::Text("".into());
+        }
+        if url.scheme == "file" && !page.local_files {
+            return LinkedSheet::NotLoaded;
+        }
+        let origin = crate::frames::serialize_origin(&crate::frames::page_origin(page));
+        let cors = crate::link_cors(&url, doc.attr(node, "crossorigin"));
+        let key = crate::css_key(&url, cors, &origin);
+        let held = || page.script.linked_sheets.get(&node).filter(|(k, _)| *k == key).map(|(_, sheet)| sheet.clone());
+        let Some(sheet) = caches.lock().unwrap().css.get(&key).cloned().or_else(held) else { return LinkedSheet::NotLoaded };
+        // A failed load leaves a sheet without rules, opaque unless the link
+        // names the document's own origin.
+        if sheet.failed {
+            return if url.scheme == "data" || url.origin() == origin { LinkedSheet::Text("".into()) } else { LinkedSheet::NotReadable };
+        }
+        let readable = sheet.readable_by(&url, cors, &origin, page.local_files);
+        // A sheet refused by its integrity metadata is not used at all.
+        if let Some(meta) = doc.attr(node, "integrity").filter(|m| !m.trim().is_empty()) {
+            if sheet.integrity(meta, readable) != Some(true) {
+                return LinkedSheet::NotLoaded;
+            }
+        }
+        if !readable {
+            return LinkedSheet::NotReadable;
+        }
+        LinkedSheet::Text(sheet.applicable(doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks, &origin).unwrap_or_else(|| "".into()))
+    }
     fn opaque_origin(&self) -> bool { self.page.frame_origin_sandboxed }
+    fn storage_denied(&self) -> bool { crate::frames::storage_origin(self.page).is_none() }
+    fn origin_identity(&self) -> String { crate::frames::page_origin(self.page) }
     fn sandbox_flags(&self) -> u32 { self.page.frame_sandbox_flags }
     fn frame_cross_origin(&mut self, id: u64) -> bool {
         id != self.page.frame_id && self.scriptable_frame_page_exists(id) && self.scriptable_frame_page(id).is_none()
@@ -1347,6 +1433,17 @@ impl HostEnv for EngineEnv<'_> {
         rabbithole_script::exclude_from_watchdog(t.elapsed());
         r
     }
+    fn request_fetcher(&mut self, req: &mut Request) -> Option<rabbithole_net::Fetcher> {
+        self.stamp_client(req);
+        Some(self.page_fetcher())
+    }
+    fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
+        // Not this page's fetcher: no local files, no timing observer.
+        let mut fetcher = self.engine.loader.fetcher.clone();
+        fetcher.local_files = crate::page_files(false);
+        fetcher.timing = None;
+        Some(fetcher)
+    }
     fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         self.stamp_client(&mut req);
         if !req.url.is_http() {
@@ -1383,6 +1480,9 @@ impl HostEnv for EngineEnv<'_> {
         let client = self.page.client();
         self.open_websocket_for(url, protocols, &client)
     }
+    fn client(&mut self) -> Initiator {
+        self.page.client()
+    }
     fn open_websocket_for(&mut self, url: Url, protocols: Vec<String>, client: &Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
         Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, client, None))
     }
@@ -1408,13 +1508,17 @@ impl HostEnv for EngineEnv<'_> {
         }
         Some(img)
     }
-    fn image_readable(&mut self, node: NodeId, credentials: Option<bool>) -> bool {
+    fn image_readable(&mut self, node: NodeId, credentials: Option<bool>, video: Option<bool>) -> bool {
         let origin = self.security_origin();
-        // (A dropped decode comes back first.) A video's frames answer for
-        // their player (`media::video_readable`); any other picture for the
-        // response it was decoded from, and unknown is not readable.
+        // (A dropped decode comes back first.) A video's frame answers for
+        // its player (`video`), and without that answer is not readable; any
+        // other picture answers for the response it was decoded from, and
+        // unknown is not readable either.
         let Some(image) = self.engine.full_image_for_script(self.page, node) else { return false };
-        image.video_frame || image.access.as_ref().is_some_and(|a| a.readable_by(&origin, credentials))
+        if image.video_frame {
+            return video == Some(true);
+        }
+        video != Some(false) && image.access.as_ref().is_some_and(|a| a.readable_by(&origin, credentials))
     }
     fn set_canvas_surface(&mut self, node: NodeId, surface: u32, width: u32, height: u32) -> bool {
         crate::present::canvas_surface_shown(self.page, node, surface, width, height);
@@ -1429,6 +1533,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn video_layered(&mut self, node: NodeId, width: u32, height: u32, reader: &rabbithole_script::VideoReader) -> bool {
         self.page.video_layered(node, (width, height), reader)
+    }
+    fn reset_video_picture(&mut self, node: NodeId) {
+        self.page.reset_video_picture(node);
     }
     fn video_near_viewport(&mut self, node: NodeId) -> bool {
         self.page.video_near_viewport(node)
@@ -1495,6 +1602,9 @@ impl HostEnv for EngineEnv<'_> {
         }
     }
     fn history_url_changed(&mut self, url: &str) {
+        if !Url::parse(url).is_some_and(|url| rabbithole_script::can_rewrite_url(&self.page.url, &url)) {
+            return;
+        }
         self.engine.frames.borrow_mut().history_url_changed(self.page.frame_id, url);
         let current = &self.page.url;
         if current.is_http() {
@@ -1516,6 +1626,10 @@ impl HostEnv for EngineEnv<'_> {
             _ => return false,
         };
         let href = url.to_string();
+        // The document keeps its origin, which until now its URL may have given.
+        if page.frame_origin.is_none() && url.origin() != page.url.origin() {
+            page.frame_origin = Some(crate::frames::page_origin(page));
+        }
         page.url = url.clone();
         if url.scheme != "about" {
             page.base_url = url.clone();
@@ -1542,10 +1656,11 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.loader.fetcher.store_script_cookie(&self.page.url, value);
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
+        let origin = crate::frames::storage_origin(self.page)?;
         if local {
-            self.engine.local_storage.lock().unwrap().get(&self.page.url.origin(), key)
+            self.engine.local_storage.lock().unwrap().get(&origin, key)
         } else {
-            self.session_area().get(key).cloned()
+            self.session_area(origin).get(key).cloned()
         }
     }
 
@@ -1554,14 +1669,15 @@ impl HostEnv for EngineEnv<'_> {
         (usage, STORAGE_QUOTA * 2)
     }
     fn storage_set(&mut self, local: bool, key: &str, value: Option<&str>) {
+        let Some(origin) = crate::frames::storage_origin(self.page) else { return };
         let old = self.storage_get(local, key);
         if old.as_deref() == value {
             return;
         }
         if local {
-            self.engine.local_storage.lock().unwrap().set(&self.page.url.origin(), key, value);
+            self.engine.local_storage.lock().unwrap().set(&origin, key, value);
         } else {
-            let area = self.session_area();
+            let area = self.session_area(origin);
             match value {
                 Some(v) => {
                     area.insert(key.to_string(), v.to_string());
@@ -1574,10 +1690,11 @@ impl HostEnv for EngineEnv<'_> {
         self.notify_storage(local, Some(key.to_string()), old, value.map(str::to_string));
     }
     fn storage_exceeds_quota(&mut self, local: bool, key: &str, value: &str) -> bool {
+        let Some(origin) = crate::frames::storage_origin(self.page) else { return false };
         if local {
-            self.engine.local_storage.lock().unwrap().exceeds_quota(&self.page.url.origin(), key, value)
+            self.engine.local_storage.lock().unwrap().exceeds_quota(&origin, key, value)
         } else {
-            storage_exceeds(Some(self.session_area()), key, value)
+            storage_exceeds(Some(self.session_area(origin)), key, value)
         }
     }
     fn storage_clear(&mut self, local: bool) {
@@ -1585,22 +1702,23 @@ impl HostEnv for EngineEnv<'_> {
         if keys.is_empty() {
             return;
         }
+        let Some(origin) = crate::frames::storage_origin(self.page) else { return };
         if local {
-            let origin = self.page.url.origin();
             let mut store = self.engine.local_storage.lock().unwrap();
             for k in &keys {
                 store.set(&origin, k, None);
             }
         } else {
-            self.session_area().clear();
+            self.session_area(origin).clear();
         }
         self.notify_storage(local, None, None, None);
     }
     fn storage_keys(&mut self, local: bool) -> Vec<String> {
+        let Some(origin) = crate::frames::storage_origin(self.page) else { return Vec::new() };
         if local {
-            self.engine.local_storage.lock().unwrap().keys(&self.page.url.origin())
+            self.engine.local_storage.lock().unwrap().keys(&origin)
         } else {
-            self.session_area().keys().cloned().collect()
+            self.session_area(origin).keys().cloned().collect()
         }
     }
     fn log(&mut self, level: &str, msg: &str) {
@@ -2270,8 +2388,7 @@ impl HostEnv for EngineEnv<'_> {
 impl EngineEnv<'_> {
     /// This document's session storage area: its top-level browsing
     /// context's, for its origin.
-    fn session_area(&mut self) -> &mut HashMap<String, String> {
-        let origin = self.page.url.origin();
+    fn session_area(&mut self, origin: String) -> &mut HashMap<String, String> {
         let top: &mut Page = match crate::frames::ancestors().last() {
             // SAFETY: ancestor pages stay live while their child's script
             // runs (see `frames::ancestor_page`); the borrow ends with this
@@ -2289,7 +2406,8 @@ impl EngineEnv<'_> {
         if self.page.frames.children.is_empty() && crate::frames::ancestors().is_empty() {
             return;
         }
-        let notice = crate::frames::StorageNotice { from: self.page.frame_id, origin: self.page.url.origin(), local, key, old, new, url: self.page.url.to_string() };
+        let Some(origin) = crate::frames::storage_origin(self.page) else { return };
+        let notice = crate::frames::StorageNotice { from: self.page.frame_id, origin, local, key, old, new, url: self.page.url.to_string() };
         self.engine.frames.borrow_mut().storage.push(notice);
         crate::frames::set_mail_pending();
     }
@@ -2572,6 +2690,9 @@ impl Engine {
         if page.script.pending_scripts.is_some() || page.script.host.is_none() {
             return ScriptOutcome::default();
         }
+        if page.script.async_scripts.is_none() {
+            return ScriptOutcome::default();
+        }
         let Some(loads) = page.script.async_scripts.as_mut() else { return ScriptOutcome::default() };
         let now = self.start.elapsed().as_secs_f64() * 1000.0;
         loads.poll(now);
@@ -2726,47 +2847,25 @@ impl Engine {
         ScriptOutcome::default()
     }
 
-    /// Resource Timing: hand finished subresource fetches to the top-level
-    /// page (frames' fetches included; one lock when nothing finished).
+    /// Resource Timing: hand the document's finished fetches to it (one
+    /// lock when nothing finished). What the document may see of each is
+    /// decided here, before any script.
     pub(crate) fn deliver_resource_timings(&self, page: &mut Page) {
-        if page.frame_depth != 0 {
+        // Without a realm yet, the records wait for it (the queue is bounded
+        // and goes with the document).
+        if page.script.host.is_none() {
             return;
         }
         let events = {
-            let mut queue = self.loader.resource_timings.lock().unwrap();
+            let mut queue = page.resource_timings.lock().unwrap();
             if queue.is_empty() {
                 return;
             }
-            std::mem::take(&mut *queue)
+            std::mem::take(&mut **queue)
         };
         let Some(mut host) = page.script.host.take() else { return };
-        let ms = |at: std::time::Instant| at.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
-        let records: Vec<_> = events.into_iter().map(|e| rabbithole_script::ResourceTiming {
-            name: e.request_url.to_string(),
-            url: e.url.to_string(),
-            initiator_type: if e.beacon { "beacon" } else { match e.dest {
-                rabbithole_net::Destination::Image => "img",
-                rabbithole_net::Destination::Style => "link",
-                rabbithole_net::Destination::Script => "script",
-                rabbithole_net::Destination::Font => "css",
-                rabbithole_net::Destination::IFrame => "iframe",
-                rabbithole_net::Destination::Frame => "frame",
-                rabbithole_net::Destination::Audio => "audio",
-                rabbithole_net::Destination::Video => "video",
-                _ => "other",
-            } },
-            render_blocking: e.render_blocking,
-            start_ms: ms(e.started),
-            response_ms: ms(e.response_at),
-            status: e.status,
-            response_type: e.response_type,
-            redirected: e.redirected,
-            cross_origin_redirect: e.cross_origin_redirect,
-            content_type: e.content_type,
-            content_encoding: e.content_encoding,
-            content_length: e.content_length,
-            timing_allow_origin: e.timing_allow_origin,
-        }).collect();
+        let origin = crate::frames::serialize_origin(&crate::frames::page_origin(page));
+        let records: Vec<_> = events.into_iter().map(|e| resource_timing_record(e, &origin, self.start)).collect();
         {
             let mut env = EngineEnv { engine: self, page };
             host.deliver_resource_timings(&mut env, &records);
@@ -3011,7 +3110,8 @@ impl Engine {
                 }
                 let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
                 let Some(url) = page.base_url.join(href) else { continue };
-                let key = url.without_fragment().to_string();
+                let cors = sheet.then(|| crate::link_cors(&url, el.attr("crossorigin"))).flatten();
+                let key = crate::css_key(&url, cors, &crate::frames::serialize_origin(&crate::frames::page_origin(page)));
                 if page.script.link_loads.get(&n) == Some(&key) {
                     continue;
                 }
@@ -3042,13 +3142,15 @@ impl Engine {
                 } else if !page.local_files && key.starts_with("file:") {
                     // Never fetched: see `Loader::may_use`.
                     "error"
-                } else if !caches.css.contains_key(&key) {
+                } else if let Some(entry) = caches.css.get(&key) {
+                    page.script.linked_sheets.insert(n, (key.clone(), entry.clone()));
+                    // The element has its sheet (or none) from now on:
+                    // forget what `link.sheet` answered before.
+                    page.doc.bump_sheet_gen();
+                    if entry.failed { "error" } else { "load" }
+                } else {
                     // Not fetched (yet): the next flush that collects it fires.
                     continue;
-                } else if caches.css_failed.contains(&key) {
-                    "error"
-                } else {
-                    "load"
                 }
             } else {
                 "load"
@@ -3265,7 +3367,7 @@ impl Engine {
     pub fn navigate_fragment(&self, page: &mut Page, url: Url, push: bool, traversal: bool) -> Option<ScriptOutcome> {
         let current = page.location_url();
         if !traversal && current.without_fragment() != url.without_fragment() { return None; }
-        if traversal && current.origin() != url.origin() { return None; }
+        if traversal && !rabbithole_script::can_rewrite_url(&page.url, &url) { return None; }
         let old = current.to_string();
         if self.scripting {
             self.ensure_script_host(page);
@@ -3602,7 +3704,9 @@ impl Page {
     }
 
     pub fn location_url(&self) -> Url {
-        self.script.host.as_ref().and_then(|h| h.location_override()).and_then(|u| Url::parse(&u)).unwrap_or_else(|| self.url.clone())
+        self.script.host.as_ref().and_then(|h| h.location_override()).and_then(|u| Url::parse(&u))
+            .filter(|u| rabbithole_script::can_rewrite_url(&self.url, u))
+            .unwrap_or_else(|| self.url.clone())
     }
 
     /// Same-document URL changes and `history` traversals the page's

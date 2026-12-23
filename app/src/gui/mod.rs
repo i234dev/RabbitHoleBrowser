@@ -2600,14 +2600,8 @@ impl App {
         if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
             return; // from a replaced content thread
         }
-        if sites::active() {
-            let tab = &self.tabs[idx];
-            match &msg {
-                FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
-                    if !sites::same_document_url(tab.current_url.as_ref(), url) { return; }
-                }
-                _ => {}
-            }
+        if let FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } = &msg {
+            if !sites::same_document_url(self.tabs[idx].current_url.as_ref(), url) { return; }
         }
         let link = match &msg {
             FromContent::Navigate { request, .. } => Some((&request.url, request.client(), false)),

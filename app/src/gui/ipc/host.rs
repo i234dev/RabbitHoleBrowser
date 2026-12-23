@@ -1169,7 +1169,7 @@ fn context_navigation_checks_the_target_and_inherited_origin_before_ipc() {
         id: 1, ticket: 1, request: Request::get(url(target)), replace: false, blank, javascript_origin: None,
     };
     let inherited = |origin: &str| Some(BlankOrigin {
-        origin: origin.into(), key: origin.into(), base_url: url(&format!("{origin}/path")),
+        origin: origin.into(), key: origin.into(), file_origin: false, base_url: url(&format!("{origin}/path")),
     });
     let route = |target, blank| context_handoff_site(&a, &navigation(target, blank));
     assert_eq!(route("https://b.test/path", None).as_deref(), Some("https://b.test"));

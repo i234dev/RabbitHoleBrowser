@@ -1514,6 +1514,7 @@ mod tests {
             base_url: url("https://a.example.test/"),
             origin: "https://a.example.test".into(),
             origin_key: "https://a.example.test".into(),
+            file_origin: false,
             opener: Some(4),
             closed: false,
             name: "w".into(),

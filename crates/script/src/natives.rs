@@ -244,15 +244,27 @@ fn set_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     Ok(Value::Undefined)
 }
 
-/// `fetchText(url)`: synchronous GET through the page's fetcher (cached
-/// stylesheets). Returns the body text or null.
-fn fetch_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let url = arg_str(realm, args, 0)?;
-    let Some(u) = resolve_url(&url) else { return Ok(Value::Null) };
-    let r = with_env(|env| env.fetch(rabbithole_net::Request::get(u)));
-    match r {
-        Ok(resp) if resp.status < 400 => Ok(Value::str(&rabbithole_net::decode_text(&resp.body, resp.charset.as_deref()))),
-        _ => Ok(Value::Null),
+/// The sheet of the `<link>` element `v`, as its document may see it.
+fn linked_sheet(realm: &mut Realm, v: &Value) -> JsResult<crate::env::LinkedSheet> {
+    let n = target_node(realm, v)?;
+    let frame = frame_id_of(n.doc);
+    Ok(if n.doc == 0 || frame.is_some() { with_env(|env| env.linked_sheet(frame, n.node)) } else { crate::env::LinkedSheet::NotLoaded })
+}
+
+/// `linkedSheetLoaded(linkElement)`: whether the element has a sheet.
+fn linked_sheet_loaded(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(!matches!(linked_sheet(realm, &arg(args, 0))?, crate::env::LinkedSheet::NotLoaded)))
+}
+
+/// `linkedSheetText(linkElement, wantText)`: throws a SecurityError unless
+/// the element's document may read the sheet's rules; else its text if
+/// `wantText`, and `true` if not. Null while there is no sheet.
+fn linked_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    use crate::env::LinkedSheet;
+    match linked_sheet(realm, &arg(args, 0))? {
+        LinkedSheet::Text(text) => Ok(if realm.to_boolean(&arg(args, 1)) { Value::str(&text) } else { Value::Bool(true) }),
+        LinkedSheet::NotReadable => Err(crate::misc::dom_exception(realm, "SecurityError", "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules")),
+        LinkedSheet::NotLoaded => Ok(Value::Null),
     }
 }
 
@@ -598,41 +610,6 @@ fn set_canvas_image(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     Ok(Value::Undefined)
 }
 
-/// `imageReadable(img or video, crossorigin)`: whether the pixels of
-/// `imagePixels` may be read back; `crossorigin` is the attribute's value.
-fn image_readable(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Bool(false)) };
-    let credentials = match arg(args, 1) {
-        Value::Undefined | Value::Null => None,
-        value => Some(realm.to_string(value)?.to_rust_string().eq_ignore_ascii_case("use-credentials")),
-    };
-    let readable = crate::media::video_readable(n.node) && with_env(|env| env.image_readable(n.node, credentials));
-    Ok(Value::Bool(readable))
-}
-
-/// `imagePixels(img)` returns a pixel snapshot and its intrinsic geometry.
-/// A vector's raster size is a decoding detail, independent of its viewport.
-fn image_pixels(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Null) };
-    if n.doc != 0 {
-        return Ok(Value::Null);
-    }
-    // (Second argument: honor `image-orientation: none`, for canvas
-    // drawing from same-origin images.)
-    let honor_orientation = arg(args, 1).truthy();
-    match with_env(|env| env.canvas_image(n.node, honor_orientation)) {
-        Some(img) => {
-            let ab = crate::fetch::make_array_buffer(realm, img.pixels().to_vec());
-            Ok(object_from(realm, vec![
-                ("width", Value::Number(img.width as f64)), ("height", Value::Number(img.height as f64)),
-                ("naturalWidth", Value::Number(img.natural_width as f64)), ("naturalHeight", Value::Number(img.natural_height as f64)),
-                ("vector", Value::Bool(img.vector.is_some())), ("data", ab),
-            ]))
-        }
-        None => Ok(Value::Null),
-    }
-}
-
 /// `agentSymbol(name)`: the symbol `name` shared by the agent's realms
 /// (a new symbol in a realm outside a page agent, such as a worker's).
 fn agent_symbol(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -737,7 +714,7 @@ fn css_font_faces(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<
             ("stretch", Value::str(&f.stretch)),
             ("unicodeRange", Value::str(&f.unicode_range)),
             ("display", Value::str(&f.display)),
-            ("url", Value::str(&f.url)),
+            ("hasUrl", Value::Bool(f.has_url)),
             ("status", Value::str(f.status)),
         ]));
     }
@@ -1078,8 +1055,6 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
     realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);
-    realm.define_method(o, "imagePixels", 1, image_pixels);
-    realm.define_method(o, "imageReadable", 1, image_readable);
     realm.define_method(o, "installHandlers", 2, install_handlers);
     realm.define_method(o, "reflect", 5, crate::reflect::reflect_native);
     realm.define_method(o, "reflectAll", 0, crate::reflect::reflect_all);
@@ -1168,7 +1143,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomCount", 1, cssom_count);
     realm.define_method(o, "setSheetText", 2, set_sheet_text);
     realm.define_method(o, "sheetRefused", 1, sheet_refused);
-    realm.define_method(o, "fetchText", 1, fetch_text);
+    realm.define_method(o, "linkedSheetLoaded", 1, linked_sheet_loaded);
+    realm.define_method(o, "linkedSheetText", 2, linked_sheet_text);
     realm.define_method(o, "isShadowRoot", 1, is_shadow_root);
     realm.define_method(o, "internalsShadowRoot", 1, crate::shadow::internals_shadow_root);
     realm.define_method(o, "nodeKey", 1, node_key);
@@ -1220,6 +1196,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "permissionsPolicyFeatures", 0, crate::navapi::permissions_policy_features);
     realm.define_method(o, "documentFullyActive", 0, crate::navapi::document_fully_active);
     realm.define_method(o, "setUserActivation", 1, crate::element::set_user_activation);
+    realm.define_method(o, "hasTransientActivation", 0, crate::element::has_transient_activation);
+    realm.define_method(o, "hasStickyActivation", 0, crate::element::has_sticky_activation);
     realm.define_method(o, "barsVisible", 0, crate::element::bars_visible);
     realm.define_method(o, "viewportWidth", 0, crate::window::viewport_width);
     realm.define_method(o, "viewportHeight", 0, crate::window::viewport_height);

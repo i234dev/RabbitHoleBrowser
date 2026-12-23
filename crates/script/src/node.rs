@@ -1267,7 +1267,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 schedule_script_events(realm);
                 return;
             };
-            if crate::csp::blocks_script_element(realm, n, &url, parser_inserted, false) {
+            if crate::csp::blocks_script_element(realm, n, &url, parser_inserted, None) {
                 state().borrow_mut().pending_script_events.push((n, "error"));
                 schedule_script_events(realm);
                 return;
@@ -1292,6 +1292,11 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 });
                 let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script)
                     .with_render_blocking(blocking).with_script_encoding(script_encoding).with_referer(referer).with_referrer_policy(policy).with_redirect_check(redirect_check);
+                let cors = with_doc(0, |doc| doc.attr(n.node, "crossorigin").map(|v| v.eq_ignore_ascii_case("use-credentials"))).or(is_module.then_some(false));
+                let req = match cors {
+                    Some(use_credentials) => req.with_element_cors(&with_env(|env| env.security_origin()), use_credentials),
+                    None => req,
+                };
                 // Like browsers, download injected scripts without blocking the
                 // inserting script; they run when the download completes.
                 if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
@@ -1306,14 +1311,14 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 }
                 with_env(|env| env.fetch(req))
             };
-            let redirect_blocked = report_redirects(realm, n, parser_inserted, guard.as_ref());
+            let redirect_blocked = report_redirects(realm, n, &url, parser_inserted, guard.as_ref());
             match resp {
                 _ if redirect_blocked == Some(true) => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
                     schedule_script_events(realm);
                     return;
                 }
-                Ok(r) if redirect_blocked.is_none() && r.status < 400 && r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, parser_inserted, true) => {
+                Ok(r) if redirect_blocked.is_none() && r.status < 400 && r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, parser_inserted, Some(&url)) => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
                     schedule_script_events(realm);
                     return;
@@ -1456,14 +1461,14 @@ fn script_redirect_check(n: NodeRef, parser_inserted: bool) -> (Option<rabbithol
 /// Report the redirect targets of script element `n`'s request that a
 /// policy refused (or reports): `None` when there were none (the final
 /// URL is then checked after the fetch), else whether one was blocked.
-fn report_redirects(realm: &mut Realm, n: NodeRef, parser_inserted: bool, guard: Option<&crate::csp::RedirectGuard>) -> Option<bool> {
+fn report_redirects(realm: &mut Realm, n: NodeRef, url: &rabbithole_net::Url, parser_inserted: bool, guard: Option<&crate::csp::RedirectGuard>) -> Option<bool> {
     let targets = guard.map(|g| g.take()).unwrap_or_default();
     if targets.is_empty() {
         return None;
     }
     let mut blocked = false;
     for target in targets {
-        blocked |= crate::csp::blocks_script_element(realm, n, &target, parser_inserted, true);
+        blocked |= crate::csp::blocks_script_element(realm, n, &target, parser_inserted, Some(url));
     }
     Some(blocked)
 }
@@ -1523,12 +1528,13 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
     let any = !ready.is_empty();
     for (fetch, r) in ready {
         let PendingScriptFetch { node: n, url, is_module, script_encoding, guard, integrity, .. } = fetch;
-        let redirect_blocked = report_redirects(realm, n, false, guard.as_ref());
+        let Some(requested) = rabbithole_net::Url::parse_absolute(&url) else { continue };
+        let redirect_blocked = report_redirects(realm, n, &requested, false, guard.as_ref());
         let redirected_away = |realm: &mut Realm, resp: &rabbithole_net::Response| match redirect_blocked {
             Some(blocked) => blocked,
             None => {
                 resp.url.without_fragment().to_string() != url.split('#').next().unwrap_or(&url)
-                    && crate::csp::blocks_script_element(realm, n, &resp.url, false, true)
+                    && crate::csp::blocks_script_element(realm, n, &resp.url, false, Some(&requested))
             }
         };
         match r {

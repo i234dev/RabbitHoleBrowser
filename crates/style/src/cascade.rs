@@ -2713,7 +2713,8 @@ pub(crate) fn collect_font_faces(author: &[Stylesheet], env: &MediaEnv, opts: &S
         sheet.font_faces(env, &mut faces);
         let base = sheet.base_url.as_deref().unwrap_or(opts.document_base);
         for decls in faces {
-            if let Some(f) = parse_font_face(decls, base, opts) {
+            if let Some(mut f) = parse_font_face(decls, base, opts) {
+                f.from_script = sheet.from_script();
                 out.push(f);
             }
         }
@@ -2875,7 +2876,7 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
             _ => {}
         }
     }
-    Some(FontFace { family: family?, sources, weight, italic, stretch, display, unicode_range, feature_settings, metric_overrides })
+    Some(FontFace { family: family?, sources, weight, italic, stretch, display, unicode_range, feature_settings, metric_overrides, from_script: false })
 }
 
 /// `U+0025-00FF`, `U+4??`, `U+20AC` (also tolerates a missing `+`, which

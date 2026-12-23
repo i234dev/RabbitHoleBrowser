@@ -494,6 +494,7 @@ impl Engine {
 
     /// Configure a worker whose root document is itself embedded.
     pub fn set_remote_parent(&mut self, ancestors: Vec<String>, scripts_disabled: bool, origin_sandboxed: bool) {
+        self.loader.sandbox = super::DocumentSandbox { opaque_origin: origin_sandboxed, scripts_disabled, ..Default::default() };
         let isolation = self.frame_isolation.get_or_insert_with(Default::default);
         isolation.parent = Some(RemoteParent {
             siblings: RefCell::default(),

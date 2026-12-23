@@ -21,6 +21,7 @@ const MAX_URL_BYTES: usize = 64 * 1024;
 pub struct BlankOrigin {
     pub origin: String,
     pub key: String,
+    pub file_origin: bool,
     pub base_url: Url,
 }
 /// What a content worker asks of the context owner. In the browser process
@@ -122,7 +123,7 @@ impl BrowsingContexts {
         }
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         s.next+=1;let id=s.next;let key=self.opaque(&mut s);
-        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,creation_notified:false,pending:BTreeMap::new(),pending_bytes:0 });
+        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,creation_notified:false,pending:BTreeMap::new(),pending_bytes:0 });
         WindowBinding { backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch }
     }
     /// UI adopts an already reserved popup, never a second context identity.
@@ -237,7 +238,7 @@ impl BrowsingContexts {
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return false};
         if r.info.closed||r.owner!=Some((tab,epoch)){return false;}
         let Some(seed)=r.prepared.as_mut().filter(|p|p.ticket==ticket).and_then(|p|p.blank.take())else{return false};
-        r.info.url=Self::blank();r.info.origin=seed.origin;r.info.origin_key=seed.key;r.info.base_url=seed.base_url;true
+        r.info.url=Self::blank();r.info.origin=seed.origin;r.info.origin_key=seed.key;r.info.file_origin=seed.file_origin;r.info.base_url=seed.base_url;true
     }
     pub(crate) fn allow_javascript(&self,id:u64,tab:u64,epoch:u64,ticket:u64)->bool{
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return false};
@@ -286,7 +287,7 @@ impl BrowsingContexts {
         if !Self::related(s,source,target)||!Self::allowed_url(&url){return false;}
         let from=s.records[&source].info.clone();let to=&s.records[&target].info;
         if url.scheme=="javascript"&&from.origin_key!=to.origin_key{return false;}
-        let blank=if url.is_blank_document(){Some(BlankOrigin{origin:from.origin.clone(),key:from.origin_key.clone(),base_url:base_override.unwrap_or(&from.base_url).clone()})}else{None};
+        let blank=if url.is_blank_document(){Some(BlankOrigin{origin:from.origin.clone(),key:from.origin_key.clone(),file_origin:from.file_origin,base_url:base_override.unwrap_or(&from.base_url).clone()})}else{None};
         let javascript_origin=if url.scheme=="javascript"{Some(from.origin_key.clone())}else{None};
         let mut request=Request::get(url);
         // An inherited blank still has a real initiator even though its URL is
@@ -327,7 +328,7 @@ impl WindowHost for RendererWindowHost {
         if s.creations>=MAX_CONTEXTS||s.records.values().filter(|r|!r.info.closed).count()>=MAX_CONTEXTS{return None;}
         s.next+=1;let id=s.next;
         let name=if special=="_blank"{String::new()}else{request.name};
-        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,creation_notified:true,pending:BTreeMap::new(),pending_bytes:0});
+        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,creation_notified:true,pending:BTreeMap::new(),pending_bytes:0});
         if let Some(url)=request.url.filter(|url|!url.is_blank_document()){
             // noopener changes familiarity only after the creation navigation.
             let old=s.records[&id].group;s.records.get_mut(&id).unwrap().group=group;
@@ -373,7 +374,7 @@ impl WindowHost for RendererWindowHost {
         let blank=url.is_blank_document();
         let key=if blank{r.info.origin_key.clone()}else if origin=="null"{self.registry.opaque(&mut s)}else{origin.clone()};
         let r=s.records.get_mut(&id).unwrap();r.info.url=url.clone();r.prepared=None;
-        if !blank{r.info.origin=origin;r.info.origin_key=key;r.info.base_url=url;}
+        if !blank{r.info.file_origin=url.scheme=="file"&&origin=="null";r.info.origin=origin;r.info.origin_key=key;r.info.base_url=url;}
     }
 }
 

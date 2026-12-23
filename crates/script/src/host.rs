@@ -102,6 +102,11 @@ pub struct ObserverReg {
 
 #[allow(dead_code)]
 pub struct HostState {
+    /// The document has had a user activation.
+    pub(crate) has_been_active: bool,
+    /// When the document's own transient user activation ends, on the clock
+    /// of [`crate::env::HostEnv::now_ms`].
+    pub(crate) activation_until: f64,
     pub(crate) indexed_db: Option<crate::indexed_db::Binding>,
     pub wrappers: HashMap<NodeRef, ObjectId>,
     pub(crate) frame_retirement_epoch: u64,
@@ -273,8 +278,9 @@ pub struct HostState {
     pub report_buffer: std::collections::VecDeque<String>,
     /// A ReportingObserver is observing: new reports go to the JS module.
     pub reporting_observed: bool,
-    /// `URL.createObjectURL` store: blob URL → (bytes, MIME type).
-    pub blob_urls: HashMap<String, (Vec<u8>, String)>,
+    /// `URL.createObjectURL` store: blob URL → (bytes, MIME type, the
+    /// creator's [`crate::HostEnv::origin_identity`]).
+    pub blob_urls: HashMap<String, (Vec<u8>, String, String)>,
     /// WebSocket / EventSource connections.
     pub sockets: crate::sockets::Sockets,
     /// Media players and MediaSources.
@@ -300,7 +306,6 @@ pub struct HostState {
     pub script_referrer_policies: HashMap<String, rabbithole_net::ReferrerPolicy>,
     pub service_worker: crate::service_worker::Context,
     /// Canvas 2D surfaces.
-    pub canvases: crate::canvas2d::CanvasStore,
     /// Live range / iterator slots of collected handles (see `live.rs`).
     pub live_freed: crate::live::FreedSlots,
     /// Script-created parsers (`document.open()`) of this realm's
@@ -1757,6 +1762,13 @@ pub(crate) fn dict_value(realm: &mut Realm, dict: &Value, key: &str) -> JsResult
 /// Log through the environment (and the console sink).
 pub(crate) fn log(level: &str, msg: &str) {
     with_env(|env| env.log(level, msg));
+}
+
+/// Note why a request failed, for whoever reads the console. Script is only
+/// told that it failed: the reason can name where a redirect led or quote
+/// the headers of another origin.
+pub(crate) fn log_network_failure(what: &str, detail: &str) {
+    log("warn", &format!("Failed to load {what}: {detail}"));
 }
 
 /// Report an uncaught exception.
