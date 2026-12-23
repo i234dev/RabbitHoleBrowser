@@ -469,6 +469,7 @@ discrete_props![
     "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
     "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",
     "view-transition-class", "view-transition-name", "view-transition-group", "content-visibility",
+    "scroll-axis-lock", "scroll-marker-group", "scroll-target-group",
 ];
 
 const FONT_DISCRETE: &[&str] = &["font-family", "font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"];

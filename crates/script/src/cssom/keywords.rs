@@ -1,6 +1,6 @@
 //! CSSOM computed values of keyword properties and plain colors.
 use super::{color_css, escape_css_identifier};
-use rabbithole_style::{ComputedStyle, TextAlign};
+use rabbithole_style::{ComputedStyle, Continuation, TextAlign};
 
 /// A unit variant name in kebab case (`ScaleDown` → `scale-down`).
 fn kebab<T: std::fmt::Debug>(v: T) -> String {
@@ -99,6 +99,28 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             TextOverflow::Ellipsis => "ellipsis".into(),
             TextOverflow::String(t) => format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\"")),
         },
+        "max-lines" => super::textprops::max_lines_text(s.max_lines, s.max_lines_auto),
+        "continue" => match s.continuation {
+            Continuation::Normal => "normal",
+            Continuation::Discard => "discard",
+            Continuation::Collapse => "collapse",
+            Continuation::Legacy => "-webkit-legacy",
+        }
+        .into(),
+        "block-ellipsis" => match &s.block_ellipsis {
+            None => "no-ellipsis".into(),
+            Some(e) if **e == *"\u{2026}" => "ellipsis".into(),
+            Some(e) => format!("\"{}\"", e.replace('\\', "\\\\").replace('"', "\\\"")),
+        },
+        // The shorthand has a value only for what it can set.
+        "-webkit-line-clamp" => {
+            let default = s.block_ellipsis.as_deref() == Some("\u{2026}");
+            match (s.max_lines, s.max_lines_auto, s.continuation) {
+                (None, false, Continuation::Normal) if default => "none".into(),
+                (Some(n), false, Continuation::Legacy) if default => n.to_string(),
+                _ => String::new(),
+            }
+        }
         "word-break" => kebab(s.word_break),
         "overflow-wrap" | "word-wrap" => kebab(s.overflow_wrap),
         "text-decoration-style" => kebab(s.text_decoration_style),

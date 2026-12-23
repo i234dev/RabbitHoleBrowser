@@ -1348,6 +1348,17 @@ pub fn default_block_ellipsis() -> std::rc::Rc<str> {
     DEFAULT_BLOCK_ELLIPSIS.with(|e| e.clone())
 }
 
+/// The `continue` property. `-webkit-legacy` clamps only a vertical
+/// `display: -webkit-box`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Continuation {
+    #[default]
+    Normal,
+    Discard,
+    Collapse,
+    Legacy,
+}
+
 /// The font metric `font-size-adjust` keeps constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FontSizeAdjust {
@@ -3176,9 +3187,13 @@ pub struct ComputedStyle {
     /// The `auto` keyword of `contain-intrinsic-width` / `-height`.
     pub contain_intrinsic_width_auto: bool,
     pub contain_intrinsic_height_auto: bool,
-    /// `line_clamp` came from `-webkit-line-clamp` (applies only to
-    /// `display: -webkit-box` with `-webkit-box-orient: vertical`).
-    pub line_clamp_prefixed: bool,
+    /// `max-lines` as declared (CSS Overflow 4 §4.2): the line count and
+    /// the `auto` keyword. `line_clamp` and `line_clamp_auto` are what is
+    /// used, which also depends on `continue`.
+    pub max_lines: Option<u32>,
+    pub max_lines_auto: bool,
+    /// The `continue` property (CSS Overflow 4 §4.4).
+    pub continuation: Continuation,
     /// `line-clamp: auto`: clamp after the last line that fits in the
     /// box's (max-)height (`line_clamp` is then `Some(u32::MAX)`).
     pub line_clamp_auto: bool,
@@ -3574,7 +3589,9 @@ impl ComputedStyle {
             contain_intrinsic_height: None,
             contain_intrinsic_width_auto: false,
             contain_intrinsic_height_auto: false,
-            line_clamp_prefixed: false,
+            max_lines: None,
+            max_lines_auto: false,
+            continuation: Continuation::Normal,
             line_clamp_auto: false,
             block_ellipsis: Some(default_block_ellipsis()),
             webkit_box: false,

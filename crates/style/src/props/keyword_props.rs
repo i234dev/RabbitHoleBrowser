@@ -77,6 +77,9 @@ props! {
     42 "ruby-merge", true, "separate";
     43 "ruby-overhang", true, "auto";
     44 "scroll-initial-target", false, "none";
+    45 "scroll-axis-lock", false, "auto";
+    46 "scroll-marker-group", false, "none";
+    47 "scroll-target-group", false, "none";
 }
 
 /// The property a name stands for (aliases included).
@@ -476,6 +479,14 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "ruby-merge" => single(comps, &["separate", "merge", "auto"])?,
         // (`none` is the older name of `spaces`.)
         "ruby-overhang" => single(comps, &["auto", "spaces", "none"]).map(|k| if k == "none" { "spaces".into() } else { k })?,
+        "scroll-axis-lock" => single(comps, &["auto", "none"])?,
+        // `none | [ before | after ] [ links | tabs ]?` (CSS Overflow 5 §3.1).
+        "scroll-marker-group" => match comps {
+            [a] => one_of(a, &["none", "before", "after"])?,
+            [a, b] => format!("{} {}", one_of(a, &["before", "after"])?, one_of(b, &["links", "tabs"])?),
+            _ => return None,
+        },
+        "scroll-target-group" => single(comps, &["none", "auto"])?,
         "scroll-snap-align" => match comps {
             [a] => one_of(a, &["none", "start", "end", "center"])?,
             [a, b] => {
@@ -626,9 +637,13 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
     }
     let name = canonical(name);
     let Some(i) = index(name) else { return false };
-    if let Some(v) = parse(name, comps, px) {
+    if let Some(mut v) = parse(name, comps, px) {
         if name == "scroll-initial-target" && v == "nearest" {
             INITIAL_TARGET_SEEN.with(|c| c.set(true));
+        }
+        // (The computed value names the marker mode.)
+        if name == "scroll-marker-group" && (v == "before" || v == "after") {
+            v.push_str(" links");
         }
         store(style, i, Some(Rc::from(v)));
     }

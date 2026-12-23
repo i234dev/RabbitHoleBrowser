@@ -1174,7 +1174,7 @@ impl<'a> Layouter<'a> {
         !b.bfc_root
             // A line-clamp container contains the margins of its contents
             // (CSS Overflow 4 §4.4).
-            && (b.style.line_clamp.is_none() || b.style.line_clamp_prefixed)
+            && (b.style.line_clamp.is_none() || b.style.continuation == rabbithole_style::Continuation::Legacy)
             && b.formatting == Formatting::Block
             && b.style.padding.top.resolve_or_zero(cbw) == 0.0
             && b.style.border_width.top == 0.0

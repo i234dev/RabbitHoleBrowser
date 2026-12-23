@@ -2431,12 +2431,14 @@ fn apply_declarations(
     // `-webkit-line-clamp` only clamps a vertical `-webkit-box`, which is
     // then laid out as a block of lines (like Blink); the standard
     // `line-clamp` clamps any block container.
-    if style.line_clamp.is_some() {
+    if style.continuation != Continuation::Normal && (style.max_lines.is_some() || style.max_lines_auto) {
         let vertical_box = style.webkit_box && style.flex_direction == FlexDirection::Column;
         if vertical_box {
             style.display = if style.display == Display::InlineFlex { Display::InlineBlock } else { Display::FlowRoot };
-        } else if style.line_clamp_prefixed {
-            style.line_clamp = None;
+        }
+        if vertical_box || style.continuation != Continuation::Legacy {
+            style.line_clamp = Some(style.max_lines.unwrap_or(u32::MAX));
+            style.line_clamp_auto = style.max_lines_auto;
         }
     }
     // Named font-variant-alternates follow the element's font families.
@@ -4036,7 +4038,7 @@ fn is_inherited(name: &str) -> bool {
 #[cold]
 #[inline(never)]
 fn is_inherited_rare(name: &str) -> bool {
-    matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines") || props::keyword_props::inherited(name)
+    matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "block-ellipsis") || props::keyword_props::inherited(name)
 }
 
 /// Copy the field(s) named by `prop` from `from` into `to`.
@@ -4658,10 +4660,15 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "-webkit-line-clamp" | "line-clamp" => {
             to.line_clamp = from.line_clamp;
-            to.line_clamp_prefixed = from.line_clamp_prefixed;
             to.line_clamp_auto = from.line_clamp_auto;
+            to.max_lines = from.max_lines;
+            to.max_lines_auto = from.max_lines_auto;
+            to.continuation = from.continuation;
             to.block_ellipsis = from.block_ellipsis.clone();
         }
+        "max-lines" => (to.max_lines, to.max_lines_auto) = (from.max_lines, from.max_lines_auto),
+        "continue" => to.continuation = from.continuation,
+        "block-ellipsis" => to.block_ellipsis = from.block_ellipsis.clone(),
         "font-size-adjust" => to.font_size_adjust = from.font_size_adjust,
         "-webkit-text-stroke" => to.set_text_stroke(from.text_stroke()),
         "-webkit-text-stroke-width" => to.set_text_stroke(TextStroke { width: from.text_stroke().width, ..to.text_stroke() }),
@@ -7063,6 +7070,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if name == "vertical-align" {
         return Some(props::keyword_props::vertical_align_parts(&values::components(value)).is_some());
+    }
+    if let Some(valid) = props::text::clamp_valid(name, value) {
+        return Some(valid);
     }
     if props::keyword_props::handles(name) {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };

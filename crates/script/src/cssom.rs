@@ -1735,7 +1735,8 @@ fn checked_property(name: &str) -> bool {
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
         || transforms::handles(name) || timeline::handles(name) || trigger::is_property(name) || gaps::handles(name) || scroll_edge_property(name)
-        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name) || fragmentation_property(name) || page_break_longhand(name).is_some()
+        || matches!(name, "scroll-axis-lock" | "scroll-marker-group" | "scroll-target-group")
+        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name) || fragmentation_property(name)
 }
 
 /// One `contain-intrinsic-*` value at the start of `parts`
@@ -2312,7 +2313,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             }),
         };
     }
-    if matches!(name, "page" | "touch-action" | "-ms-touch-action" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scroll-initial-target" | "scrollbar-color" | "scrollbar-gutter" | "scrollbar-width")
+    if matches!(name, "page" | "touch-action" | "-ms-touch-action" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scroll-initial-target" | "scrollbar-color" | "scrollbar-gutter" | "scrollbar-width" | "scroll-axis-lock" | "scroll-marker-group" | "scroll-target-group")
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
     {
         // Keyword properties without cascade effects: invalid values are
@@ -5125,6 +5126,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "background-size",
     "baseline-shift",
     "baseline-source",
+    "block-ellipsis",
     "block-size",
     "border-block-end-color",
     "border-block-end-style",
@@ -5200,6 +5202,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "container-type",
     "content",
     "content-visibility",
+    "continue",
     "counter-increment",
     "counter-reset",
     "counter-set",
@@ -5313,6 +5316,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "max-block-size",
     "max-height",
     "max-inline-size",
+    "max-lines",
     "max-width",
     "min-block-size",
     "min-height",
@@ -5377,6 +5381,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "rx",
     "ry",
     "scale",
+    "scroll-axis-lock",
     "scroll-behavior",
     "scroll-margin-block-end",
     "scroll-margin-block-start",
@@ -5386,6 +5391,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "scroll-margin-left",
     "scroll-margin-right",
     "scroll-margin-top",
+    "scroll-marker-group",
     "scroll-padding-block-end",
     "scroll-padding-block-start",
     "scroll-padding-bottom",
@@ -5397,6 +5403,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "scroll-snap-align",
     "scroll-snap-stop",
     "scroll-snap-type",
+    "scroll-target-group",
     "scroll-timeline-axis",
     "scroll-timeline-name",
     "scrollbar-color",
