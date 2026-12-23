@@ -202,12 +202,30 @@ fn segments(t: &Tracks, areas: &[Area], lists: &Lists, axis: &GapAxis, cross_lis
 /// item areas as (column start, column end, row start, row end).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn grid(style: &ComputedStyle, cols: &[(f32, f32)], rows: &[(f32, f32)], areas: &[(usize, usize, usize, usize)], origin: (f32, f32), width: f32, mirror: bool) -> Vec<RulePaint> {
+    tracks(style, cols, rows, areas, origin, width, mirror, false)
+}
+
+/// The column and row rules of the rows of columns of a multi-column
+/// container that lie together (no spanner between them): a grid whose
+/// cells are the columns, `used[r]` of them filled in row `r`
+/// (CSS Gaps 1 §3).
+pub(crate) fn multicol(style: &ComputedStyle, cols: &[(f32, f32)], rows: &[(f32, f32)], used: &[usize], origin: (f32, f32), width: f32, mirror: bool) -> Vec<RulePaint> {
+    let areas: Vec<Area> = used.iter().enumerate().flat_map(|(r, &n)| (0..n).map(move |k| (k, k + 1, r, r + 1))).collect();
+    let mut rules = tracks(style, cols, rows, &areas, origin, width, mirror, true);
+    // (Column rules keep the side they have always been drawn on, which
+    // dashed and grooved styles show.)
+    rules.iter_mut().filter(|r| r.edge == 1).for_each(|r| r.edge = 3);
+    rules
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tracks(style: &ComputedStyle, cols: &[(f32, f32)], rows: &[(f32, f32)], areas: &[Area], origin: (f32, f32), width: f32, mirror: bool, multicol: bool) -> Vec<RulePaint> {
     let rules = gaps::rules(style);
     let col_lists = Lists::of(style, true);
     let row_lists = Lists::of(style, false);
     let x = |l: f32| if mirror { origin.0 + width - l } else { origin.0 + l };
     let mut columns = Vec::new();
-    for (m, s, e, r) in segments(&Tracks { main: cols, cross: rows }, areas, &col_lists, &rules.column, &row_lists, &rules.row, false) {
+    for (m, s, e, r) in segments(&Tracks { main: cols, cross: rows }, areas, &col_lists, &rules.column, &row_lists, &rules.row, multicol) {
         let xm = x(m);
         columns.push(RulePaint { rect: Rect::new(xm - r.width / 2.0, origin.1 + s, r.width, e - s), color: r.color, style: r.style, edge: 1 });
     }
@@ -226,12 +244,9 @@ pub(crate) fn grid(style: &ComputedStyle, cols: &[(f32, f32)], rows: &[(f32, f32
     }
 }
 
-/// The rule of column gap `k` of `count` in a multi-column container.
-pub(crate) fn multicol_rule(style: &ComputedStyle, k: usize, count: usize) -> Rule {
-    if style.column_rule_list == 0 {
-        return Rule { width: style.column_rule_width, style: style.column_rule_style, color: style.column_rule_color.unwrap_or(style.color) };
-    }
-    Lists::of(style, true).rule(k, count)
+/// Whether column rules are unbroken (`column-rule-break: none`).
+pub(crate) fn breaks_nowhere(style: &ComputedStyle) -> bool {
+    gaps::rules(style).column.brk == 0
 }
 
 /// One flex line for gap decorations: its cross offset and size, and the
