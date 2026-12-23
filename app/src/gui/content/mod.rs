@@ -583,6 +583,13 @@ impl ContentHandle {
     /// Start a content thread for a tab in the browser or a renderer process,
     /// according to the renderer mode.
     pub fn spawn(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
+        #[cfg(test)]
+        if STAND_IN_RENDERERS.get() {
+            let (mut handle, _) = Self::detached(tab_id, epoch, config.site);
+            // No such process: only the browser's bookkeeping sees it.
+            handle.renderer_pid = Some(i32::MAX as u32);
+            return handle;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if super::ipc::host::enabled() {
             return Self::spawn_remote(tab_id, epoch, config, sink);
@@ -705,6 +712,30 @@ impl ContentHandle {
     pub fn busy_since(&self) -> Option<u64> {
         let since = self.busy.load(Ordering::Relaxed);
         (since != 0).then_some(since)
+    }
+}
+
+#[cfg(test)]
+thread_local!(static STAND_IN_RENDERERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// While this lives, `spawn` on this thread hands out handles that look bound
+/// to a renderer and have none, so tests of the browser's own state run on
+/// every platform.
+#[cfg(test)]
+pub(in crate::gui) struct StandInRenderers;
+
+#[cfg(test)]
+impl StandInRenderers {
+    pub(in crate::gui) fn new() -> Self {
+        STAND_IN_RENDERERS.set(true);
+        StandInRenderers
+    }
+}
+
+#[cfg(test)]
+impl Drop for StandInRenderers {
+    fn drop(&mut self) {
+        STAND_IN_RENDERERS.set(false);
     }
 }
 

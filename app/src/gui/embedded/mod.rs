@@ -1368,13 +1368,9 @@ mod tests {
         assert!(!covering.tree.fits(2, ViewSize::new(2048, 1537, 1.0)), "one frame at a time");
     }
 
-    // The new document gets a renderer process of its own (see `popups.rs`).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_new_document_in_the_frame_does_not_inherit_fullscreen() {
-        use crate::gui::ipc::host::{tests::{use_test_renderer, TestHost}, ProcessModel};
-        use_test_renderer();
-        let _processes = TestHost::new(ProcessModel::Site, 12);
+        let _renderers = crate::gui::content::StandInRenderers::new();
         let mut covering = Covering::new("fs-navigate");
         covering.show();
         let request = Request::get(Url::parse_absolute("https://127.0.0.1:1/next").unwrap());
