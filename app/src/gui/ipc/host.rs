@@ -2231,7 +2231,14 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     // A top-level document: the browser's own request for it, if it made one.
     let req = match tab.as_deref().filter(|t| nav.is_some() && t.entry.embedded.is_none()) {
         Some(t) => lock(&t.entry.document).fetch_for(&req, &process.scope()),
-        None => req,
+        // Only the browser's record speaks for the user.
+        None => {
+            let mut req = req;
+            if nav.is_none() && process.restrict && req.dest.is_navigation() && *req.client() == Initiator::Browser {
+                req.set_client(Initiator::default());
+            }
+            req
+        }
     };
     let mut plan = match policy::plan_net(req, &process.scope()) {
         Ok(plan) => plan,
@@ -6123,6 +6130,25 @@ pub(crate) mod tests {
         let seen = until(&rx, 10, |m| matches!(m, FromContent::Committed { .. }));
         let Some(FromContent::Committed { url, .. }) = seen else { panic!("no commit") };
         assert_eq!(url, u("http://127.0.0.1:1/page"), "the refused address was not shown");
+    }
+
+    #[test]
+    fn a_plain_request_claiming_the_browser_gets_no_strict_cookies() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let port = serve_conn(move |head, mut stream| {
+            lock(&log).push(head);
+            respond(&mut stream, "text/html", "", b"<p>page</p>");
+        });
+        let own = format!("http://127.0.0.1:{port}/");
+        let (cfg, jar) = cfg_with_jar();
+        jar.lock().unwrap().store_from_headers(&u(&own), &["s=1; SameSite=Strict; Path=/".into(), "l=1; SameSite=Lax; Path=/".into()]);
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let request = Request::get(u(&own)).with_dest(Destination::Document).from_client(Initiator::Browser);
+        let _ = raw.fetch(1, request);
+        let head = lock(&seen).first().cloned().expect("requested").to_ascii_lowercase();
+        assert!(!head.contains("s=1") && !head.contains("sec-fetch-site: none"), "{head}");
     }
 
     #[test]
