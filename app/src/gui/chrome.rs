@@ -266,8 +266,8 @@ pub enum Action {
     Quit,
     OpenInNewTab(Url),
     OpenInNewWindow(Url),
-    OpenBookmarkWindow(Url),
-    OpenInPrivateWindow(Url),
+    /// A link of the page in a new window; `true`: a private one.
+    OpenLinkInWindow(Url, bool),
     CopyLink(Url),
     SaveUrl(Url),
     CopySelection,

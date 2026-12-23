@@ -125,7 +125,7 @@ impl DocumentState {
         let named = self.issued.iter().chain(&self.loading).map(|r| &r.url).chain(&self.delivered).any(|u| same_target(u, url));
         let shown = self.committed.as_ref().is_some_and(|c| same_target(c, url));
         match url.scheme.as_str() {
-            "about" => named || shown || url.path == "blank",
+            "about" => named || shown || url.is_inherited_document(),
             "http" | "https" | "blob" => {
                 !scope.restrict || named || self.believes(url, scope)
                     || self.issued.as_ref().is_some_and(|r| r.url.origin() == url.origin())
@@ -139,7 +139,7 @@ impl DocumentState {
 
     /// A window's address and origin as the renderer reports them.
     pub(super) fn claims_hold(&self, url: &Url, origin: &str, scope: &Scope) -> bool {
-        let blank = url.scheme == "about" && url.path == "blank";
+        let blank = url.is_inherited_document();
         // A blank document takes the origin the browser gave it.
         blank || self.may_show(url, scope)
             && (origin == "null" || origin == url.origin() || matches!(url.scheme.as_str(), "about" | "file"))
