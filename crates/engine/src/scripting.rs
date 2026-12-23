@@ -81,9 +81,6 @@ pub struct ScriptState {
     /// [`Engine::run_page_scripts_for`]).
     pub(crate) pending_scripts: Option<std::collections::VecDeque<crate::ScriptSource>>,
     async_scripts: Option<Box<AsyncScriptLoads>>,
-    /// Session storage of this top-level page's browsing context, per
-    /// origin (shared with its same-origin frames).
-    pub session_storage: HashMap<String, HashMap<String, String>>,
     /// Answers given to `confirm()` / `prompt()`.
     pub dialog_policy: DialogPolicy,
     /// `<link>` elements whose `load`/`error` event was queued, with the
@@ -1642,11 +1639,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
         let origin = crate::frames::storage_origin(self.page)?;
-        if local {
-            self.engine.local_storage.lock().unwrap().get(&origin, key)
-        } else {
-            self.session_area(origin).get(key).cloned()
-        }
+        self.storage_area(local).lock().unwrap().get(&origin, key)
     }
 
     fn local_storage_estimate(&mut self, origin: &str) -> (usize, usize) {
@@ -1659,28 +1652,12 @@ impl HostEnv for EngineEnv<'_> {
         if old.as_deref() == value {
             return;
         }
-        if local {
-            self.engine.local_storage.lock().unwrap().set(&origin, key, value);
-        } else {
-            let area = self.session_area(origin);
-            match value {
-                Some(v) => {
-                    area.insert(key.to_string(), v.to_string());
-                }
-                None => {
-                    area.remove(key);
-                }
-            }
-        }
+        self.storage_area(local).lock().unwrap().set(&origin, key, value);
         self.notify_storage(local, Some(key.to_string()), old, value.map(str::to_string));
     }
     fn storage_exceeds_quota(&mut self, local: bool, key: &str, value: &str) -> bool {
         let Some(origin) = crate::frames::storage_origin(self.page) else { return false };
-        if local {
-            self.engine.local_storage.lock().unwrap().exceeds_quota(&origin, key, value)
-        } else {
-            storage_exceeds(Some(self.session_area(origin)), key, value)
-        }
+        self.storage_area(local).lock().unwrap().exceeds_quota(&origin, key, value)
     }
     fn storage_clear(&mut self, local: bool) {
         let keys = self.storage_keys(local);
@@ -1688,23 +1665,21 @@ impl HostEnv for EngineEnv<'_> {
             return;
         }
         let Some(origin) = crate::frames::storage_origin(self.page) else { return };
+        let area = self.storage_area(local);
+        let mut store = area.lock().unwrap();
         if local {
-            let mut store = self.engine.local_storage.lock().unwrap();
             for k in &keys {
                 store.set(&origin, k, None);
             }
         } else {
-            self.session_area(origin).clear();
+            store.clear_origin(&origin);
         }
+        drop(store);
         self.notify_storage(local, None, None, None);
     }
     fn storage_keys(&mut self, local: bool) -> Vec<String> {
         let Some(origin) = crate::frames::storage_origin(self.page) else { return Vec::new() };
-        if local {
-            self.engine.local_storage.lock().unwrap().keys(&origin)
-        } else {
-            self.session_area(origin).keys().cloned().collect()
-        }
+        self.storage_area(local).lock().unwrap().keys(&origin)
     }
     fn log(&mut self, level: &str, msg: &str) {
         if self.engine.console_to_stderr {
@@ -2369,17 +2344,9 @@ impl HostEnv for EngineEnv<'_> {
 }
 
 impl EngineEnv<'_> {
-    /// This document's session storage area: its top-level browsing
-    /// context's, for its origin.
-    fn session_area(&mut self, origin: String) -> &mut HashMap<String, String> {
-        let top: &mut Page = match crate::frames::ancestors().last() {
-            // SAFETY: ancestor pages stay live while their child's script
-            // runs (see `frames::ancestor_page`); the borrow ends with this
-            // host call.
-            Some(&p) => unsafe { &mut *p },
-            None => &mut *self.page,
-        };
-        top.script.session_storage.entry(origin).or_default()
+    /// The `localStorage` or `sessionStorage` areas, per origin.
+    fn storage_area(&self, local: bool) -> std::sync::Arc<std::sync::Mutex<LocalStorage>> {
+        if local { self.engine.local_storage.clone() } else { self.engine.session_storage.clone() }
     }
 
     /// Queue `storage` events for the other same-origin documents of this

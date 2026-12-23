@@ -56,6 +56,7 @@ struct Resources {
     net: Arc<NetContext>,
     cookies: Option<Arc<Mutex<CookieJar>>>,
     local: Arc<Mutex<LocalStorage>>,
+    session: Arc<Mutex<LocalStorage>>,
     indexed_db: IndexedDbRegistry,
     cache_storage: CacheStorage,
 }
@@ -66,6 +67,7 @@ impl Resources {
             net: Arc::new(NetContext::new(None)),
             cookies: (!block_cookies).then(|| Arc::new(Mutex::new(CookieJar::new()))),
             local: Arc::default(),
+            session: Arc::default(),
             indexed_db: IndexedDbRegistry::default(),
             cache_storage: CacheStorage::default(),
         }
@@ -88,6 +90,7 @@ impl Resources {
             loader,
             settings: app.content_settings(),
             local_storage: self.local.clone(),
+            session_storage: self.session.clone(),
             indexed_db: self.indexed_db.clone(),
             cache_storage: self.cache_storage.clone(),
             next_download_id: app.next_download_id.clone(),

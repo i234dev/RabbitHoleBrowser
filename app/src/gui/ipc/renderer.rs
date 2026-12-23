@@ -461,6 +461,39 @@ impl rabbithole_engine::script::CacheBroker for RemoteStorageBroker {
     }
 }
 
+/// The calling tab's `sessionStorage`, which the browser holds: it outlives
+/// this document and this process.
+struct RemoteSessionStorage {
+    rpc: Arc<Rpc>,
+    tab: u64,
+    epoch: u64,
+}
+
+impl StorageBroker for RemoteSessionStorage {
+    fn local_load(&self, origin: &str) -> Vec<(String, String)> {
+        match self.rpc.call(self.tab, self.epoch, RpcCall::SessionLoad { origin: origin.to_string() }) {
+            RpcReply::Entries(entries) => entries,
+            _ => Vec::new(),
+        }
+    }
+    fn local_set(&self, origin: &str, key: &str, value: Option<&str>) {
+        self.rpc.notify(self.tab, self.epoch, RpcCall::SessionSet { origin: origin.to_string(), key: key.to_string(), value: value.map(str::to_string) });
+    }
+    fn local_clear(&self, origin: &str) {
+        self.rpc.notify(self.tab, self.epoch, RpcCall::SessionClear { origin: origin.to_string() });
+    }
+    // Session storage has no databases.
+    fn idb_load(&self, _origin: &str) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
+    fn idb_save(&self, _origin: &str, _name: &str, _snapshot: Vec<u8>) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn idb_delete(&self, _origin: &str, _name: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 impl StorageBroker for RemoteStorageBroker {
     fn local_load(&self, origin: &str) -> Vec<(String, String)> {
         match self.0.call(0, 0, RpcCall::LocalLoad { origin: origin.to_string() }) {
@@ -1634,6 +1667,7 @@ impl Proc {
             loader,
             settings: config.settings,
             local_storage: base.local_storage.clone(),
+            session_storage: Arc::new(Mutex::new(LocalStorage::with_broker(Arc::new(RemoteSessionStorage { rpc: self.rpc.clone(), tab, epoch })))),
             indexed_db: base.indexed_db.clone(),
             cache_storage: base.cache_storage.clone(),
             next_download_id: base.next_download_id.clone(),

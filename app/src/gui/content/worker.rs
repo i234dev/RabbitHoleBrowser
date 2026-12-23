@@ -624,6 +624,7 @@ impl Worker {
         engine.loader.defer_scripts = true;
         engine.console_to_stderr = config.console_to_stderr;
         engine.share_local_storage(config.local_storage.clone());
+        engine.share_session_storage(config.session_storage.clone());
         engine.indexed_db = config.indexed_db.clone();
         if let Err(error) = engine.service_workers.configure_cache_storage(config.cache_storage.clone()) {
             eprintln!("RabbitHole tab Cache Storage: {error}");

@@ -198,6 +198,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
         loader: rabbithole_engine::Loader::new(),
         settings: ContentSettings::new(true, true, true),
         local_storage: Arc::new(Mutex::new(LocalStorage::default())),
+        session_storage: Default::default(),
         indexed_db: Default::default(),
         cache_storage: Default::default(),
         next_download_id: Arc::new(AtomicU64::new(1)),

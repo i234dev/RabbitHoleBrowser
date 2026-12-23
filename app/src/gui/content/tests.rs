@@ -89,6 +89,7 @@ fn config(view: ViewSize) -> ContentConfig {
         loader: rabbithole_engine::Loader::new(),
         settings: ContentSettings { download_dir: dir, ..ContentSettings::new(true, true, false) },
         local_storage: Arc::new(Mutex::new(rabbithole_engine::LocalStorage::default())),
+        session_storage: Default::default(),
         indexed_db: Default::default(),
         cache_storage: Default::default(),
         next_download_id: Arc::new(AtomicU64::new(1)),

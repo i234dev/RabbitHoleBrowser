@@ -383,6 +383,10 @@ pub enum RpcCall {
     AudioOpen,
     /// Close audio stream `stream`.
     AudioClose { stream: u32 },
+    // `sessionStorage` of the calling tab
+    SessionLoad { origin: String },
+    SessionSet { origin: String, key: String, value: Option<String> },
+    SessionClear { origin: String },
 }
 
 /// Answers to calls that expect one.
@@ -743,6 +747,9 @@ impl Encode for RpcCall {
             RpcCall::Cache { origin, call } => { w.tag(27); origin.encode(w); call.encode(w); }
             RpcCall::AudioOpen => w.tag(24),
             RpcCall::AudioClose { stream } => { w.tag(25); stream.encode(w); }
+            RpcCall::SessionLoad { origin } => { w.tag(28); origin.encode(w); }
+            RpcCall::SessionSet { origin, key, value } => { w.tag(29); origin.encode(w); key.encode(w); value.encode(w); }
+            RpcCall::SessionClear { origin } => { w.tag(30); origin.encode(w); }
         }
     }
 }
@@ -781,6 +788,9 @@ impl Decode for RpcCall {
             23 => RpcCall::IdbDelete { origin: String::decode(r)?, name: String::decode(r)? },
             24 => RpcCall::AudioOpen,
             25 => RpcCall::AudioClose { stream: u32::decode(r)? },
+            28 => RpcCall::SessionLoad { origin: String::decode(r)? },
+            29 => RpcCall::SessionSet { origin: String::decode(r)?, key: String::decode(r)?, value: Option::<String>::decode(r)? },
+            30 => RpcCall::SessionClear { origin: String::decode(r)? },
             26 => RpcCall::IdbChange { origin: String::decode(r)?, name: String::decode(r)?,
                 revision: u64::decode(r)?, change: IdbChange::decode(r)? },
             27 => RpcCall::Cache { origin: cache::origin(r)?, call: CacheCall::decode(r)? },
@@ -1455,6 +1465,10 @@ mod tests {
             RpcCall::LocalLoad { origin: "https://a.example.test".into() },
             RpcCall::LocalSet { origin: "o".into(), key: "k".into(), value: Some("v".into()) },
             RpcCall::LocalSet { origin: "o".into(), key: "k".into(), value: None },
+            RpcCall::SessionLoad { origin: "https://a.example.test".into() },
+            RpcCall::SessionSet { origin: "o".into(), key: "k".into(), value: Some("v".into()) },
+            RpcCall::SessionSet { origin: "o".into(), key: "k".into(), value: None },
+            RpcCall::SessionClear { origin: "o".into() },
             RpcCall::LocalClear { origin: "o".into() },
             RpcCall::IdbLoad { origin: "o".into() },
             RpcCall::IdbSave { origin: "o".into(), name: "\"db\"".into(), snapshot: vec![1, 2, 3] },

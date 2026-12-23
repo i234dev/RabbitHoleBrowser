@@ -494,6 +494,9 @@ pub struct ContentConfig {
     pub loader: Loader,
     pub settings: ContentSettings,
     pub local_storage: Arc<Mutex<LocalStorage>>,
+    /// The tab's `sessionStorage`: the same object for every document thread
+    /// the tab gets, never written to disk.
+    pub session_storage: Arc<Mutex<LocalStorage>>,
     pub indexed_db: rabbithole_engine::script::IndexedDbRegistry,
     pub cache_storage: rabbithole_engine::script::CacheStorage,
     pub next_download_id: Arc<AtomicU64>,
