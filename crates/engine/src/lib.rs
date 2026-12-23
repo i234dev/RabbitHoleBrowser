@@ -1564,12 +1564,12 @@ impl Loader {
                 break;
             }
         }
-        let urls: Vec<Url> = wanted.iter().map(|(_, u, _)| u.clone()).collect();
-        let cors = wanted.iter().filter_map(|(n, u, _)| Some((u.to_string(), images::cors_credentials(doc, *n)?))).collect();
-        let caches = self.fetch_images_with_hints(&urls, &cors, None);
+        let requests: Vec<(Url, Option<bool>)> = wanted.iter().map(|(n, u, _)| (u.clone(), images::cors_credentials(doc, *n))).collect();
+        let caches = self.fetch_images_with_hints(&requests, None);
         wanted
             .into_iter()
-            .filter_map(|(n, u, d)| caches.images.get(&u.to_string()).cloned().flatten().map(|img| (n, images::apply_density(img, d))))
+            .zip(requests)
+            .filter_map(|((n, u, d), (_, cors))| caches.images.get(&self.image_key(&u.to_string(), cors)).cloned().flatten().map(|img| (n, images::apply_density(img, d))))
             .collect()
     }
 
@@ -1583,12 +1583,19 @@ impl Loader {
     /// ([`images::cors_credentials`]): a response that was not asked for it
     /// has to be fetched again.
     pub(crate) fn cached_image_for(&self, url: &str, cors: Option<bool>) -> Option<Option<Arc<Image>>> {
-        self.cached_image(url).filter(|image| !self.needs_cors_request(image.as_deref(), cors))
+        self.cached_image(&self.image_key(url, cors))
     }
 
-    pub(crate) fn needs_cors_request(&self, image: Option<&Image>, cors: Option<bool>) -> bool {
-        let (Some(access), Some(credentials), Some(origin)) = (image.and_then(|i| i.access.as_ref()), cors, self.client_origin()) else { return false };
-        access.needs_cors_request(&origin, credentials)
+    /// The name of an image request in the decoded-image cache: its URL, and
+    /// for a CORS request (`cors`: with credentials or not) also the origin
+    /// and credentials mode, so that no entry answers for another kind of
+    /// request. (What the network may reuse is the HTTP cache's business.)
+    pub(crate) fn image_key(&self, url: &str, cors: Option<bool>) -> String {
+        match cors.zip(self.client_origin()) {
+            // (A serialized HTTP URL holds no space.)
+            Some((credentials, origin)) if url.starts_with("http:") || url.starts_with("https:") => format!("{url} {origin} {credentials}"),
+            _ => url.to_string(),
+        }
     }
 
     /// The origin its CORS image requests are made for.
@@ -1631,43 +1638,48 @@ impl Loader {
         // engine loads those whose boxes are near the viewport afterwards.
         let cap = if self.defer_offscreen_images { self.max_background_images.min(images::PREFETCH_DEFER_BACKGROUNDS) } else { self.max_background_images };
         keys.truncate(cap);
-        let pairs: Vec<(String, Url)> = keys
+        let pairs: Vec<(String, Url, Option<bool>)> = keys
             .into_iter()
-            .filter_map(|k| Url::parse_absolute(&k).map(|u| (k, u)))
-            .filter(|(_, u)| u.scheme != "javascript" && self.may_use(u))
+            .filter_map(|k| {
+                let (url, cors) = images::css_request(&k);
+                let url = Url::parse_absolute(url)?;
+                Some((k, url, cors))
+            })
+            .filter(|(_, u, _)| u.scheme != "javascript" && self.may_use(u))
             .collect();
-        let urls: Vec<Url> = pairs.iter().map(|(_, u)| u.clone()).collect();
-        let caches = self.fetch_images_with_hints(&urls, &HashMap::new(), None);
+        let requests: Vec<(Url, Option<bool>)> = pairs.iter().map(|(_, u, cors)| (u.clone(), *cors)).collect();
+        let caches = self.fetch_images_with_hints(&requests, None);
         pairs
             .into_iter()
-            .filter_map(|(k, u)| caches.images.get(&u.to_string()).cloned().flatten().map(|img| (k, img)))
+            .filter_map(|(k, u, cors)| caches.images.get(&self.image_key(&u.to_string(), cors)).cloned().flatten().map(|img| (k, img)))
             .collect()
     }
 
     /// The page queue has already scheduled this URL on a background worker.
     /// Use the same thread for the request and its decode, including any
     /// size hint that reduces the decoded image before it reaches the cache.
-    fn fetch_image_on_worker(&self, url: &Url, cors: &HashMap<String, bool>, hints: &HashMap<String, (f32, f32)>) -> (String, Option<Arc<Image>>) {
-        let key = url.to_string();
-        let caches = self.fetch_images_with_hints(std::slice::from_ref(url), cors, Some(hints));
+    fn fetch_image_on_worker(&self, url: &Url, cors: Option<bool>, hints: &HashMap<String, (f32, f32)>) -> (String, Option<Arc<Image>>) {
+        let key = self.image_key(&url.to_string(), cors);
+        let caches = self.fetch_images_with_hints(&[(url.clone(), cors)], Some(hints));
         let image = caches.images.get(&key).cloned().flatten();
         (key, image)
     }
 
     /// Hand off the locked cache on both hits and insertion so a forced trim
     /// cannot evict an image before the caller takes its reference.
-    fn fetch_images_with_hints(&self, urls: &[Url], cors: &HashMap<String, bool>, worker_hints: Option<&HashMap<String, (f32, f32)>>) -> std::sync::MutexGuard<'_, Caches> {
-        let mut to_fetch: Vec<Url> = Vec::new();
+    fn fetch_images_with_hints(&self, urls: &[(Url, Option<bool>)], worker_hints: Option<&HashMap<String, (f32, f32)>>) -> std::sync::MutexGuard<'_, Caches> {
+        // (Cache key, URL, CORS setting.)
+        let mut to_fetch: Vec<(String, Url, Option<bool>)> = Vec::new();
         let mut hits = Vec::new();
         {
             let mut caches = self.caches.lock().unwrap();
             // Make room first: the images this call adds must stay until
             // its callers have picked them up.
             caches.enforce_image_budget();
-            for u in urls {
-                let key = u.to_string();
-                if caches.images.get(&key).is_none_or(|image| self.needs_cors_request(image.as_deref(), cors.get(&key).copied())) && !to_fetch.iter().any(|x| x.to_string() == key) {
-                    to_fetch.push(u.clone());
+            for (u, cors) in urls {
+                let key = self.image_key(&u.to_string(), *cors);
+                if !caches.images.contains_key(&key) && !to_fetch.iter().any(|x| x.0 == key) {
+                    to_fetch.push((key, u.clone(), *cors));
                 }
             }
             if to_fetch.is_empty() {
@@ -1676,7 +1688,7 @@ impl Loader {
             // A mixed batch still needs its hits while the lock is released
             // for the misses. Never reinsert them after an explicit clear.
             if to_fetch.len() < urls.len() {
-                hits.extend(urls.iter().filter_map(|u| caches.images.get(&u.to_string())?.clone()));
+                hits.extend(urls.iter().filter_map(|(u, cors)| caches.images.get(&self.image_key(&u.to_string(), *cors))?.clone()));
             }
         }
         let mut fetcher = self.fetcher.clone();
@@ -1686,29 +1698,38 @@ impl Loader {
         let on_worker = worker_hints.is_some() && to_fetch.len() == 1;
         // The `Origin` of the CORS requests among them.
         let client = self.client_origin();
-        let requests: Vec<(Request, Option<(String, bool)>)> = to_fetch.iter().map(|url| {
+        let requests: Vec<(Request, Option<(String, bool)>)> = to_fetch.iter().map(|(_, url, cors)| {
             let mut request = Request::get(url.clone()).with_dest(Destination::Image).with_referrer_policy(self.subresource_policy(url));
             request.referer = self.initiator.clone();
-            let cors = cors.get(&url.to_string()).zip(client.as_ref()).map(|(&credentials, origin)| (origin.clone(), credentials));
+            let cors = cors.zip(client.as_ref()).map(|(credentials, origin)| (origin.clone(), credentials));
             if let Some((origin, credentials)) = &cors {
                 request.cors_from(origin, *credentials);
             }
             (request, cors)
         }).collect();
         let (requests, cors): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
-        let mut results = if on_worker {
+        let results = if on_worker {
             vec![fetcher.request_with_url_list(&requests[0])]
         } else {
-            fetcher.request_many_with_url_lists(&requests, 8)
-        };
-        // A picture the CORS request may not have is still shown, never read.
-        let cors: Vec<Option<(String, bool, bool)>> = results.iter_mut().zip(cors).zip(&requests).map(|((result, cors), request)| {
-            let refused = matches!(result, Err(FetchError::Cors(_)));
-            if refused {
-                *result = fetcher.request_with_url_list(&request.clone().without_cors());
+            // Two kinds of request for one URL (with and without
+            // `crossorigin`) go one after the other: the second can then be
+            // answered by what the first left in the HTTP cache.
+            let mut seen = HashSet::new();
+            let first: Vec<bool> = to_fetch.iter().map(|(_, u, _)| seen.insert(u.to_string())).collect();
+            if first.iter().all(|&f| f) {
+                fetcher.request_many_with_url_lists(&requests, 8)
+            } else {
+                let mut waves = [true, false].map(|wave| {
+                    let of_wave: Vec<Request> = requests.iter().zip(&first).filter(|(_, f)| **f == wave).map(|(r, _)| r.clone()).collect();
+                    fetcher.request_many_with_url_lists(&of_wave, 8).into_iter()
+                });
+                first.iter().map(|&f| waves[usize::from(!f)].next().expect("one answer per request")).collect()
             }
-            // (A non-HTTP URL makes no CORS request.)
-            cors.map(|(origin, credentials)| (origin, credentials, !refused && request.mode.is_some() && rabbithole_net::cors_enforced()))
+        };
+        // (A refused CORS request is a network error. A non-HTTP URL makes
+        // no CORS request.)
+        let cors: Vec<Option<(String, bool, bool)>> = cors.into_iter().zip(&requests).map(|(cors, request)| {
+            cors.map(|(origin, credentials)| (origin, credentials, request.mode.is_some() && rabbithole_net::cors_enforced()))
         }).collect();
         let (results, access): (Vec<_>, Vec<_>) = results.into_iter().zip(cors).map(|(result, cors)| match result {
             Ok((response, urls)) => {
@@ -1719,7 +1740,7 @@ impl Loader {
         }).unzip();
         if debug {
             eprintln!("[fetch] {} images in {:?}", to_fetch.len(), t0.elapsed());
-            for (u, r) in to_fetch.iter().zip(results.iter()) {
+            for ((_, u, _), r) in to_fetch.iter().zip(results.iter()) {
                 match r {
                     Ok(resp) => eprintln!("[fetch]   {} -> {} {} {}B", u, resp.status, resp.content_type, resp.body.len()),
                     Err(e) => eprintln!("[fetch]   {} -> ERROR {}", u, e),
@@ -1728,10 +1749,11 @@ impl Loader {
         }
         // Decode without holding the cache lock (the UI thread
         // polls the cache while background loads run).
-        let jobs: Vec<(Url, Option<Response>, Option<Arc<ImageAccess>>)> = to_fetch.into_iter().zip(results).zip(access).map(|((u, r), access)| (u, r.ok().filter(|resp| resp.status < 400), access)).collect();
-        let decode = |(u, resp, access): &(Url, Option<Response>, Option<Arc<ImageAccess>>)| {
+        type Job = (String, Url, Option<Response>, Option<Arc<ImageAccess>>);
+        let jobs: Vec<Job> = to_fetch.into_iter().zip(results).zip(access).map(|(((key, u, _), r), access)| (key, u, r.ok().filter(|resp| resp.status < 400), access)).collect();
+        let decode = |(key, u, resp, access): &Job| {
             let td = std::time::Instant::now();
-            let key = u.to_string();
+            let key = key.clone();
             let img = resp.as_ref().and_then(|r| decode_image(&r.body, &r.content_type, &u.path, u.fragment.as_deref()).map(|i| i.with_source(&r.body))).map(|i| match worker_hints.and_then(|h| h.get(&key)) {
                 Some(&(w, h)) => images::display_hint(i, w, h),
                 None => i,
@@ -1766,7 +1788,7 @@ impl Loader {
         drop(hits);
         for (k, img) in decoded {
             if img.is_none() {
-                let doc_type = jobs.iter().find(|(u, _, _)| u.to_string() == k).and_then(|(_, r, _)| r.as_ref()).map(|r| {
+                let doc_type = jobs.iter().find(|job| job.0 == k).and_then(|job| job.2.as_ref()).map(|r| {
                     let mime = r.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
                     matches!(mime.as_str(), "text/html" | "application/xhtml+xml" | "text/xml" | "application/xml" | "text/plain" | "image/svg+xml") || mime.ends_with("+xml")
                 });

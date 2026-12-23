@@ -312,14 +312,8 @@ impl ByteFetcher for NetFetcher {
         if let Some(credentials) = self.credentials {
             req.cors_from(&self.origin, credentials);
         }
-        let (resp, urls) = match self.fetcher.request_stream_with_url_list(&req) {
-            // It plays all the same, and is never read back.
-            Err(rabbithole_net::FetchError::Cors(_)) => {
-                self.unreadable.store(true, Ordering::Relaxed);
-                self.fetcher.request_stream_with_url_list(&req.clone().without_cors())
-            }
-            answer => answer,
-        }.map_err(|e| e.to_string())?;
+        // (A refused CORS request is a network error.)
+        let (resp, urls) = self.fetcher.request_stream_with_url_list(&req).map_err(|e| e.to_string())?;
         // HTML "origin-clean": one response of another origin without CORS
         // approval, and the pictures cannot be read back.
         let cross_origin = urls.iter().chain([&resp.url]).any(|u| !matches!(u.scheme.as_str(), "data" | "blob") && (self.origin == "null" || u.origin() != self.origin));

@@ -448,10 +448,20 @@ fn preload_choice(doc: &Document, n: NodeId, vp: Viewport, dpr: f32, scripting: 
 /// attribute"): `None` without `crossorigin`, else whether it sends
 /// credentials.
 pub(crate) fn cors_credentials(doc: &Document, n: NodeId) -> Option<bool> {
-    if !doc.is_element(n, "img") {
+    // (A video's poster is asked for as the video's `crossorigin` says.)
+    if !(doc.is_element(n, "img") || doc.is_element(n, "video")) {
         return None;
     }
     doc.attr(n, "crossorigin").map(|value| value.eq_ignore_ascii_case("use-credentials"))
+}
+
+/// The request behind a CSS image key (see [`style_image_urls`]): a mask
+/// image is asked for with CORS, without credentials.
+pub(crate) fn css_request(key: &str) -> (&str, Option<bool>) {
+    match key.strip_prefix(rabbithole_layout::MASK_IMAGE_KEY_PREFIX) {
+        Some(url) => (url, Some(false)),
+        None => (key, None),
+    }
 }
 
 /// Choose what an image-bearing element (`img`, `input type=image`,
@@ -639,8 +649,11 @@ enum Status {
 
 #[derive(Debug, Clone)]
 struct Req {
-    /// Absolute URL (cache key).
+    /// Absolute URL.
     url: String,
+    /// The element's CORS setting when the request was made (see
+    /// [`crate::Loader::image_key`]).
+    cors: Option<bool>,
     density: f32,
     status: Status,
     /// Set when the request starts. Resuming a deferred request leaves it clear.
@@ -658,8 +671,6 @@ const IMAGE_FETCH_LIMIT: usize = 6;
 struct ImageBatch {
     loader: crate::Loader,
     hints: HashMap<String, (f32, f32)>,
-    /// URLs asked for with CORS, and whether with credentials.
-    cors: HashMap<String, bool>,
 }
 
 /// Keep the decoded image alive until the page handles the notification.
@@ -670,15 +681,23 @@ type ImageReady = (String, Option<Arc<Image>>);
 /// waiting requests. A worker exits as soon as there is no more work.
 #[derive(Default)]
 struct ImageQueue {
-    waiting: VecDeque<(Url, Arc<ImageBatch>)>,
+    /// URL, CORS setting, and what the batch shares.
+    waiting: VecDeque<(Url, Option<bool>, Arc<ImageBatch>)>,
+    /// The URLs the workers are on. Another kind of request for one of them
+    /// (with or without `crossorigin`) waits in `waiting`, so that the HTTP
+    /// cache can answer it.
+    busy: Vec<Url>,
     workers: usize,
 }
 
 impl ImageQueue {
-    fn next(&mut self) -> Option<(Url, Arc<ImageBatch>)> {
-        let next = self.waiting.pop_front();
-        if next.is_none() {
-            self.workers -= 1;
+    fn next(&mut self) -> Option<(Url, Option<bool>, Arc<ImageBatch>)> {
+        // (A worker that finds only URLs others are on leaves them to those.)
+        let ready = self.waiting.iter().position(|(url, ..)| !self.busy.contains(url));
+        let next = ready.and_then(|at| self.waiting.remove(at));
+        match &next {
+            Some((url, ..)) => self.busy.push(url.clone()),
+            None => self.workers -= 1,
         }
         next
     }
@@ -688,8 +707,23 @@ impl ImageQueue {
     fn start_failed(&mut self, tx: &Sender<ImageReady>) {
         self.workers -= 1;
         if self.workers == 0 {
-            for (url, _) in self.waiting.drain(..) {
-                let _ = tx.send((url.to_string(), None));
+            for (url, cors, batch) in self.waiting.drain(..) {
+                let _ = tx.send((batch.loader.image_key(&url.to_string(), cors), None));
+            }
+        }
+    }
+}
+
+/// A worker's hold on the URL it is on, given up when it is done with it,
+/// however that ends.
+struct OnUrl<'a>(&'a std::sync::Weak<Mutex<ImageQueue>>, Url);
+
+impl Drop for OnUrl<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0.upgrade() {
+            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = queue.busy.iter().position(|url| *url == self.1) {
+                queue.busy.swap_remove(at);
             }
         }
     }
@@ -832,13 +866,13 @@ pub struct ImageInfo {
 }
 
 impl ImageState {
-    fn enqueue(&self, urls: Vec<Url>, batch: ImageBatch) {
+    fn enqueue(&self, urls: Vec<(Url, Option<bool>)>, batch: ImageBatch) {
         let batch = Arc::new(batch);
         let start = {
             let mut queue = self.queue.lock().unwrap();
             let start = urls.len().min(IMAGE_FETCH_LIMIT - queue.workers);
             queue.workers += start;
-            queue.waiting.extend(urls.into_iter().map(|url| (url, batch.clone())));
+            queue.waiting.extend(urls.into_iter().map(|(url, cors)| (url, cors, batch.clone())));
             start
         };
         for _ in 0..start {
@@ -846,8 +880,10 @@ impl ImageState {
             let tx = self.tx.clone();
             let worker = std::thread::Builder::new().spawn(move || {
                 // Release the queue lock before any network or decode work.
-                while let Some((url, batch)) = queue.upgrade().and_then(|q| q.lock().unwrap().next()) {
-                    let ready = batch.loader.fetch_image_on_worker(&url, &batch.cors, &batch.hints);
+                while let Some((url, cors, batch)) = queue.upgrade().and_then(|q| q.lock().unwrap().next()) {
+                    let on_url = OnUrl(&queue, url.clone());
+                    let ready = batch.loader.fetch_image_on_worker(&url, cors, &batch.hints);
+                    drop(on_url);
                     if tx.send(ready).is_err() {
                         break;
                     }
@@ -889,7 +925,7 @@ pub(crate) fn for_each_css_image(styles: &rabbithole_style::StyledTree, mut visi
 fn style_images(style: &rabbithole_style::ComputedStyle) -> impl Iterator<Item = &rabbithole_style::BackgroundImage> {
     let border = style.border_image.as_deref().map(|b| &b.source);
     let list = style.list_style_image.as_deref().filter(|_| style.display == rabbithole_style::Display::ListItem);
-    style.background_layers.iter().chain(style.mask_layers.iter()).map(|l| &l.image).chain(border).chain(list)
+    style.background_layers.iter().map(|l| &l.image).chain(border).chain(list)
 }
 
 /// Avoid scanning the styled tree for a color, size or position change.
@@ -906,7 +942,15 @@ pub(crate) fn style_image_urls(style: &rabbithole_style::ComputedStyle, visit: &
     for image in style_images(style) {
         image.for_each_url(visit);
     }
+    // (Masks are asked for, and so kept, under names of their own.)
+    for layer in style.mask_layers.iter() {
+        layer.image.for_each_url(&mut |u| visit(&mask_key(u)));
+    }
     style.content.for_each_url(visit);
+}
+
+pub(crate) fn mask_key(url: &str) -> String {
+    format!("{}{url}", rabbithole_layout::MASK_IMAGE_KEY_PREFIX)
 }
 
 fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Image>>, out: &mut Vec<String>) {
@@ -922,10 +966,18 @@ fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Im
     }
     if !(b.style.background_layers.is_empty() && b.style.mask_layers.is_empty() && b.style.border_image.is_none()) && (!b.rect.intersect(view).is_empty()) {
         let border = b.style.border_image.as_deref().map(|bi| &bi.source);
-        for image in b.style.background_layers.iter().chain(b.style.mask_layers.iter()).map(|l| &l.image).chain(border) {
+        for image in b.style.background_layers.iter().map(|l| &l.image).chain(border) {
             image.for_each_url(&mut |u| {
                 if !have.contains_key(u) && !out.contains(u) {
                     out.push(u.clone());
+                }
+            });
+        }
+        for layer in b.style.mask_layers.iter() {
+            layer.image.for_each_url(&mut |u| {
+                let key = mask_key(u);
+                if !have.contains_key(&key) && !out.contains(&key) {
+                    out.push(key);
                 }
             });
         }
@@ -978,9 +1030,11 @@ impl Page {
         self.anim.for_each_image_url(&mut |url| {
             // Keyframes computed over an existing style can still carry
             // relative URLs. The loader keys images by absolute URL.
-            if !unused.remove(url) && !unused.is_empty() && !url.starts_with("data:") {
-                if let Some(absolute) = self.base_url.join(url) {
-                    unused.remove(&absolute.to_string());
+            if !unused.remove(url) && !unused.is_empty() {
+                let (url, cors) = css_request(url);
+                if let Some(absolute) = self.base_url.join(url).filter(|_| !url.starts_with("data:")) {
+                    let absolute = absolute.to_string();
+                    unused.remove(&if cors.is_some() { mask_key(&absolute) } else { absolute });
                 }
             }
         });
@@ -1035,7 +1089,7 @@ impl Page {
             // full decode. A URL may have been reloaded since removal, so
             // check source identity just as for other elements and CSS.
             let cached = self.image_state.reqs.get(&n)
-                .and_then(|req| loader.cached_image(&req.url).flatten())
+                .and_then(|req| loader.cached_image_for(&req.url, req.cors).flatten())
                 .filter(|img| !img.is_variant());
             let mut full = None;
             for img in self.images.values().chain(self.background_images.values()).chain(cached.iter()) {
@@ -1250,10 +1304,10 @@ impl Engine {
         let auto_view = Rect::new(page.page_scroll.0, page.page_scroll.1, vp.width, vp.height);
         let forced = std::mem::take(&mut page.image_state.forced);
         let mut changed = false;
-        let mut to_fetch: Vec<Url> = Vec::new();
-        let mut cors_urls: HashMap<String, bool> = HashMap::new();
+        // (URL, CORS setting) of the requests to start.
+        let mut to_fetch: Vec<(Url, Option<bool>)> = Vec::new();
         let cors_loader = self.loader.bound_to_frames_of(page);
-        // Elements waiting for each URL fetched now (their boxes give the
+        // Elements waiting for each request made now (their boxes give the
         // display size hints).
         let mut fetch_nodes: Vec<(NodeId, String)> = Vec::new();
         // The page's CSP list, built when the first new request needs it.
@@ -1280,11 +1334,12 @@ impl Engine {
                 continue;
             };
             let key = url.to_string();
+            let cors = cors_credentials(&page.doc, n);
             let existing = page.image_state.reqs.get(&n);
             if let Some(r) = existing {
                 // (A relevant mutation by script, even to the same URL,
                 // updates the image data again and fires load again.)
-                if r.url == key && r.status != Status::Deferred && !(script_nodes.contains(&n) && matches!(r.status, Status::Loaded | Status::Failed)) {
+                if r.url == key && r.cors == cors && r.status != Status::Deferred && !(script_nodes.contains(&n) && matches!(r.status, Status::Loaded | Status::Failed)) {
                     page.image_state.environment_reqs.remove(&n);
                     continue;
                 }
@@ -1295,11 +1350,11 @@ impl Engine {
                     page.image_state.initial_loads.push((n, key.clone()));
                 }
                 let delays_load = !scripting || !is_lazy(&page.doc, n);
-                page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Loaded, delays_load, removed: false });
+                page.image_state.reqs.insert(n, Req { url: key, cors, density, status: Status::Loaded, delays_load, removed: false });
                 continue;
             }
             if !dom_changed && !script_nodes.contains(&n)
-                && page.image_state.environment_reqs.get(&n).is_some_and(|r| r.url == key && r.density == density) {
+                && page.image_state.environment_reqs.get(&n).is_some_and(|r| r.url == key && r.cors == cors && r.density == density) {
                 continue;
             }
             page.image_state.environment_reqs.remove(&n);
@@ -1324,7 +1379,7 @@ impl Engine {
                 });
                 if !near {
                     DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred, delays_load: false, removed: false });
+                    page.image_state.reqs.insert(n, Req { url: key, cors, density, status: Status::Deferred, delays_load: false, removed: false });
                     continue;
                 }
             }
@@ -1336,12 +1391,12 @@ impl Engine {
                     || page.image_state.force_rect.is_some_and(|f| page.rect_of(n).is_some_and(|r| !r.intersect(&f).is_empty()));
                 if !near {
                     DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred, delays_load: false, removed: false });
+                    page.image_state.reqs.insert(n, Req { url: key, cors, density, status: Status::Deferred, delays_load: false, removed: false });
                     continue;
                 }
             }
-            let delays_load = !preload && !lazy && !environment_update && existing.is_none_or(|request| request.url != key || request.delays_load);
-            let mut request = Req { url: key, density, status: Status::Loading, delays_load, removed: false };
+            let delays_load = !preload && !lazy && !environment_update && existing.is_none_or(|request| request.url != key || request.cors != cors || request.delays_load);
+            let mut request = Req { url: key, cors, density, status: Status::Loading, delays_load, removed: false };
             // Content Security Policy (img-src): a refused request fails.
             let policies = csp.get_or_insert_with(|| crate::page_csp(page));
             if !policies.is_empty() {
@@ -1358,25 +1413,22 @@ impl Engine {
                 changed |= install(page, n, Some(None), request, false);
                 continue;
             }
-            let cors = cors_credentials(&page.doc, n);
-            match cors_loader.cached_image_for(&request.url, cors) {
+            let image_key = cors_loader.image_key(&request.url, cors);
+            match cors_loader.cached_image(&image_key) {
                 Some(None) if environment_update => {
                     request.status = Status::Failed;
                     page.image_state.environment_reqs.insert(n, request);
                 }
                 Some(result) => {
-                    let document = self.loader.is_document_resource(&request.url);
+                    let document = self.loader.is_document_resource(&image_key);
                     changed |= install(page, n, Some(result), request, document);
                 }
                 None => {
-                    if let Some(credentials) = cors {
-                        cors_urls.insert(request.url.clone(), credentials);
-                    }
-                    if !page.image_state.in_flight.contains(&request.url) && !to_fetch.iter().any(|u| u.to_string() == request.url) {
-                        to_fetch.push(url);
+                    if !page.image_state.in_flight.contains(&image_key) && !to_fetch.iter().any(|(u, c)| u.to_string() == request.url && *c == cors) {
+                        to_fetch.push((url, cors));
                     }
                     if !preload && !environment_update {
-                        fetch_nodes.push((n, request.url.clone()));
+                        fetch_nodes.push((n, image_key));
                     }
                     let requests = if environment_update { &mut page.image_state.environment_reqs } else { &mut page.image_state.reqs };
                     requests.insert(n, request);
@@ -1397,8 +1449,10 @@ impl Engine {
                 if page.image_state.bg_pending.contains(&key) {
                     continue;
                 }
-                let Some(u) = Url::parse_absolute(&key).filter(|u| u.scheme != "javascript" && may_use(u)) else { continue };
-                match self.loader.cached_image(&key) {
+                let (url, cors) = css_request(&key);
+                let Some(u) = Url::parse_absolute(url).filter(|u| u.scheme != "javascript" && may_use(u)) else { continue };
+                let image_key = cors_loader.image_key(url, cors);
+                match self.loader.cached_image(&image_key) {
                     Some(Some(img)) => {
                         page.background_images.insert(key, img);
                         changed = true;
@@ -1406,10 +1460,10 @@ impl Engine {
                     Some(None) => {}
                     None => {
                         // A pending <img> can share this request with CSS.
-                        let queued = page.image_state.in_flight.contains(&key) || to_fetch.iter().any(|x| *x == u);
+                        let queued = page.image_state.in_flight.contains(&image_key) || to_fetch.iter().any(|(x, c)| *x == u && *c == cors);
                         page.image_state.bg_pending.insert(key);
                         if !queued {
-                            to_fetch.push(u);
+                            to_fetch.push((u, cors));
                         }
                     }
                 }
@@ -1422,8 +1476,8 @@ impl Engine {
                 match self.loader.cached_image(&key) {
                     Some(r) => page.image_state.favicon = r,
                     None => {
-                        if !page.image_state.in_flight.contains(&key) && !to_fetch.iter().any(|x| x.to_string() == key) {
-                            to_fetch.push(u);
+                        if !page.image_state.in_flight.contains(&key) && !to_fetch.iter().any(|(x, c)| x.to_string() == key && c.is_none()) {
+                            to_fetch.push((u, None));
                         }
                     }
                 }
@@ -1431,14 +1485,15 @@ impl Engine {
                 page.image_state.favicon_url = Some(String::new());
             }
         }
-        to_fetch.retain(|url| page.image_state.in_flight.insert(url.to_string()));
+        to_fetch.retain(|(url, cors)| page.image_state.in_flight.insert(cors_loader.image_key(&url.to_string(), *cors)));
         if !to_fetch.is_empty() {
             page.image_state.next_poll.get_or_insert_with(|| Instant::now() + IMAGE_POLL_INTERVAL);
             // Sizes the boxes of the elements have now (known after the first
             // layout; an image without dimensions has none yet).
             let mut hints: HashMap<String, (f32, f32)> = HashMap::new();
             if image_variants_enabled() && !page.layout.root.children.is_empty() {
-                let wanted: HashSet<NodeId> = fetch_nodes.iter().filter(|(_, k)| to_fetch.iter().any(|u| u.to_string() == *k)).map(|(n, _)| *n).collect();
+                let started: HashSet<String> = to_fetch.iter().map(|(u, cors)| cors_loader.image_key(&u.to_string(), *cors)).collect();
+                let wanted: HashSet<NodeId> = fetch_nodes.iter().filter(|(_, k)| started.contains(k)).map(|(n, _)| *n).collect();
                 let mut boxes = HashMap::new();
                 if !wanted.is_empty() {
                     collect_rects(&page.layout.root, &wanted, &mut boxes);
@@ -1457,7 +1512,7 @@ impl Engine {
                 }
             }
             let loader = self.loader.bound_to(page);
-            page.image_state.enqueue(to_fetch, ImageBatch { loader, hints, cors: cors_urls });
+            page.image_state.enqueue(to_fetch, ImageBatch { loader, hints });
         }
         changed
     }
@@ -1516,55 +1571,46 @@ impl Engine {
                 page.image_state.favicon = self.loader.cached_image(&f).flatten();
             }
         }
+        let loader = self.loader.bound_to_frames_of(page);
         let mut bg_changed = false;
-        for k in done.keys() {
-            if page.image_state.bg_pending.remove(k) {
-                if let Some(Some(img)) = self.loader.cached_image(k) {
-                    page.background_images.insert(k.clone(), img);
-                    bg_changed = true;
-                }
+        let finished: Vec<(String, String)> = page.image_state.bg_pending.iter()
+            .map(|key| {
+                let (url, cors) = css_request(key);
+                (key.clone(), loader.image_key(url, cors))
+            })
+            .filter(|(_, image_key)| done.contains_key(image_key))
+            .collect();
+        for (key, image_key) in finished {
+            page.image_state.bg_pending.remove(&key);
+            if let Some(Some(img)) = self.loader.cached_image(&image_key) {
+                page.background_images.insert(key, img);
+                bg_changed = true;
             }
         }
         let ready: Vec<_> = page
             .image_state
             .reqs
             .iter()
-            .filter(|(_, r)| r.status == Status::Loading && done.contains_key(&r.url))
-            .map(|(&node, request)| (node, request.clone()))
+            .filter(|(_, r)| r.status == Status::Loading)
+            .map(|(&node, request)| (node, loader.image_key(&request.url, request.cors), request.clone()))
+            .filter(|(_, key, _)| done.contains_key(key))
             .collect();
         let mut changed = bg_changed || variants;
-        // A CORS request that joined one already on its way asks again.
-        let cors_loader = self.loader.bound_to_frames_of(page);
-        let mut again: Vec<Url> = Vec::new();
-        let mut again_cors = HashMap::new();
-        for (node, request) in ready {
-            let cached = self.loader.cached_image(&request.url);
-            if let Some(credentials) = cors_credentials(&page.doc, node).filter(|&c| cors_loader.needs_cors_request(cached.as_ref().and_then(|i| i.as_deref()), Some(c))) {
-                if let Some(url) = Url::parse_absolute(&request.url) {
-                    if page.image_state.in_flight.insert(request.url.clone()) {
-                        again.push(url);
-                    }
-                    again_cors.insert(request.url.clone(), credentials);
-                    continue;
-                }
-            }
-            let document = self.loader.is_document_resource(&request.url);
+        for (node, key, request) in ready {
+            let cached = self.loader.cached_image(&key);
+            let document = self.loader.is_document_resource(&key);
             let removed = request.removed && self.can_drop_image_pixels(page) && !page.doc.is_connected(node);
             changed |= install(page, node, cached, request, document);
             if removed {
                 page.discard_detached_pixels(node);
             }
         }
-        if !again.is_empty() {
-            let loader = self.loader.bound_to(page);
-            page.image_state.enqueue(again, ImageBatch { loader, hints: HashMap::new(), cors: again_cors });
-        }
         let ready: Vec<_> = page.image_state.environment_reqs.iter()
-            .filter(|(_, req)| req.status == Status::Loading && done.contains_key(&req.url))
+            .filter(|(_, req)| req.status == Status::Loading && done.contains_key(&loader.image_key(&req.url, req.cors)))
             .map(|(&node, request)| (node, request.clone()))
             .collect();
         for (node, request) in ready {
-            if let Some(Some(image)) = self.loader.cached_image(&request.url) {
+            if let Some(Some(image)) = loader.cached_image_for(&request.url, request.cors) {
                 page.image_state.environment_reqs.remove(&node);
                 changed |= install(page, node, Some(Some(image)), request, false);
             } else if let Some(req) = page.image_state.environment_reqs.get_mut(&node) {
@@ -2065,13 +2111,34 @@ mod tests {
     const VP: Viewport = Viewport { width: 1000.0, height: 800.0 };
 
     #[test]
+    fn a_second_kind_of_request_waits_for_the_first_without_a_worker() {
+        let mut queue = ImageQueue { workers: 2, ..ImageQueue::default() };
+        let batch = Arc::new(ImageBatch { loader: crate::Loader::default(), hints: HashMap::new() });
+        let url = |name: &str| Url::parse_absolute(&format!("https://example.test/{name}.png")).unwrap();
+        for (name, cors) in [("a", None), ("a", Some(false)), ("b", None)] {
+            queue.waiting.push_back((url(name), cors, batch.clone()));
+        }
+        assert_eq!(queue.next().map(|j| (j.0, j.1)), Some((url("a"), None)));
+        // The second worker passes over `a`, and leaves when only it is left.
+        assert_eq!(queue.next().map(|j| (j.0, j.1)), Some((url("b"), None)));
+        assert!(queue.next().is_none());
+        assert_eq!((queue.workers, queue.waiting.len()), (1, 1));
+        let queue = Arc::new(Mutex::new(queue));
+        // Given up even by a worker that dies on it.
+        let weak = Arc::downgrade(&queue);
+        let on = url("a");
+        assert!(std::thread::spawn(move || { let _hold = OnUrl(&weak, on); panic!("decode") }).join().is_err());
+        assert_eq!(queue.lock().unwrap().next().map(|j| (j.0, j.1)), Some((url("a"), Some(false))));
+    }
+
+    #[test]
     fn failed_image_worker_start_releases_waiters_only_if_no_worker_remains() {
         let (tx, rx) = channel();
         let mut queue = ImageQueue { workers: 2, ..ImageQueue::default() };
-        let batch = Arc::new(ImageBatch { loader: crate::Loader::default(), hints: HashMap::new(), cors: HashMap::new() });
+        let batch = Arc::new(ImageBatch { loader: crate::Loader::default(), hints: HashMap::new() });
         let urls = ["https://example.test/a.png", "https://example.test/b.png"];
         for url in urls {
-            queue.waiting.push_back((Url::parse_absolute(url).unwrap(), batch.clone()));
+            queue.waiting.push_back((Url::parse_absolute(url).unwrap(), None, batch.clone()));
         }
         queue.start_failed(&tx);
         assert!(rx.try_recv().is_err());

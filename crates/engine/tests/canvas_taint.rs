@@ -222,7 +222,7 @@ async function main(cases) {
     try {
       const value = await source();
       out.push(name + ':' + (typeof value === 'string' ? value : await verdict(value)));
-    } catch (e) { out.push(name + ':failed(' + e.message + ')'); }
+    } catch (e) { out.push(name + ':failed(' + e.message.replaceAll(' ', '-') + ')'); }
   }
   done = true;
 }
@@ -264,7 +264,7 @@ fn images_of_another_origin_cannot_however_they_are_reached() {
         deniedAfterRedirect: () => image('/away.png?c', 'anonymous'),
         wildcardWithCredentials: () => image('OTHER/cors.png?w', 'use-credentials'),
         originWithoutCredentials: () => image('OTHER/listed.png', 'use-credentials')"#,
-        "plain:no attached:no srcset:no picture:no svg:no redirected:no andBack:no denied:no deniedAfterRedirect:no wildcardWithCredentials:no originWithoutCredentials:no");
+        "plain:no attached:no srcset:no picture:no svg:no redirected:no andBack:no denied:failed(load-error) deniedAfterRedirect:failed(load-error) wildcardWithCredentials:failed(load-error) originWithoutCredentials:failed(load-error)");
 }
 
 /// What one request was allowed to read is not allowed to another with a
@@ -295,7 +295,7 @@ fn video_frames_and_posters_follow_their_responses() {
         redirected: () => video('/away.webm'),
         denied: () => video('OTHER/plain.webm?c', 'anonymous'),
         blob: async () => video(URL.createObjectURL(await (await fetch('/own.webm')).blob()))"#,
-        "own:read plain:no redirected:no denied:no blob:read");
+        "own:read plain:no redirected:no denied:failed(media-error) blob:read");
 }
 
 /// Per source: the frame's image drawn by the parent and by the frame, the
@@ -586,7 +586,7 @@ fn a_redirect_that_grants_nothing_fails_the_cors_request() {
     expect(r#"
         bare: () => image('OTHER/bare?to=OTHER/cors.png', 'anonymous'),
         granted: () => image('OTHER/bounce?to=OTHER/cors.png?g', 'anonymous')"#,
-        "bare:no granted:read");
+        "bare:failed(load-error) granted:read");
 }
 
 /// A sandboxed document's markup image, asked for early, can be read when
@@ -697,10 +697,10 @@ fn bitmaps_of_a_same_origin_frame_keep_their_answer() {
         "frameBitmaps:TypeError,TypeError");
 }
 
-/// The second request, made when a CORS request is refused, carries no
-/// cookie and no `Origin`, and what it brings is not read.
+/// A refused CORS request is a load error: it is made once, without the
+/// cookie, and nothing is asked for again without CORS.
 #[test]
-fn a_refused_cors_request_is_retried_without_cookies() {
+fn a_refused_cors_request_is_made_once_and_fails() {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = asked.clone();
     // Another origin of the same site (another port): cookies reach it.
@@ -708,12 +708,13 @@ fn a_refused_cors_request_is_retried_without_cookies() {
         log.lock().unwrap().push(format!("{path} cookie={} origin={}", header("cookie").unwrap_or("-"), header("origin").map_or("-", |_| "sent")));
         ok("image/png", "", PNG)
     });
-    let page = format!("<!doctype html><body><script>{LIBRARY}</script><script>main({{control: () => image('{other}/plain.png').then(() => 'ok'), refused: async () => {{ const i = await image('{other}/refused.png', 'anonymous'), c = canvas(); c.getContext('2d').drawImage(i, 0, 0); return may(() => c.toDataURL()); }}}})</script>");
+    let page = format!("<!doctype html><body><script>{LIBRARY}</script><script>main({{control: () => image('{other}/plain.png').then(() => 'ok'), refused: async () => {{ const i = new Image(); i.crossOrigin = 'anonymous'; const answer = new Promise(r => {{ i.onload = () => r('load'); i.onerror = () => r('error'); }}); i.src = '{other}/refused.png'; return [await answer, i.naturalWidth, performance.getEntriesByName(i.src).length].join(); }}}})</script>");
     let origin = serve(move |_, _, _| ok("text/html", "Set-Cookie: seen=1; Path=/\r\n", page.as_bytes()));
-    assert_eq!(collect(&format!("{origin}/")), "control:ok refused:no");
+    assert_eq!(collect(&format!("{origin}/")), "control:ok refused:error,0,1");
     let asked = asked.lock().unwrap().join(", ");
     assert!(asked.contains("/plain.png cookie=seen=1"), "{asked}");
-    assert!(asked.contains("/refused.png cookie=- origin=sent, /refused.png cookie=- origin=-"), "{asked}");
+    assert!(asked.contains("/refused.png cookie=- origin=sent"), "{asked}");
+    assert_eq!(asked.matches("/refused.png").count(), 1, "{asked}");
 }
 
 /// `transferToImageBitmap` hands the drawing over and leaves a new, blank

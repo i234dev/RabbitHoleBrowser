@@ -74,12 +74,6 @@ impl ImageAccess {
             || (origin != "null" && self.same_origin(origin))
             || matches!((&self.cors, credentials), (Some((o, c, true)), Some(asked)) if o == origin && *c == asked)
     }
-
-    /// Whether a CORS request of (`origin`, `credentials`) has to fetch the
-    /// resource again: this response was not asked for that.
-    pub fn needs_cors_request(&self, origin: &str, credentials: bool) -> bool {
-        !self.same_origin(origin) && !self.cors.as_ref().is_some_and(|(o, c, _)| o == origin && *c == credentials)
-    }
 }
 
 // Tiles are rastered on other threads from the same display list: its images
