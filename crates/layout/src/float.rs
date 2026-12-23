@@ -188,6 +188,11 @@ impl Bfc {
         let Some(shape) = b.style.shape_outside.as_deref() else { return };
         let float = self.floats.last_mut().expect("just placed a float");
         let contours = if let rabbithole_style::ClipPath::Image(image) = shape {
+            // (Vertical subtrees are laid out transposed, where the image's
+            // rows are not the float's: it keeps its box.)
+            if b.style.layout_transposed || b.style.writing_mode.is_vertical() || b.wm_wrapper {
+                return;
+            }
             let threshold = b.style.rare.as_ref().map_or(0.0, |r| r.shape_image_threshold());
             let content = b.content_rect;
             let local = Rect::new(content.x - float.rect.x, content.y - float.rect.y, content.w, content.h);

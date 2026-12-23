@@ -3843,3 +3843,10 @@ fn the_computed_image_set_keeps_every_candidate() {
     let js = "const u = document.getElementById('t'); u.style.backgroundImage = ''; u.style.backgroundImage = \"image-set(type('image/png') url(a.png) 1x)\"; u.style.cursor = 'image-set(linear-gradient(black, white) 1x)'; u.style.backgroundImage + u.style.cursor";
     assert_eq!(eval(&e, &mut page, js), "");
 }
+
+#[test]
+fn a_shape_image_leaves_a_float_its_box_in_a_vertical_mode() {
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } .v { writing-mode: vertical-rl; width: 100px; height: 100px; font: 10px/10px monospace } .f { float: left; width: 40px; height: 40px }</style><div class=v><div class=f style='shape-outside: linear-gradient(transparent, transparent)'></div><span id=a>x</span></div><div class=v><div class=f></div><span id=b>x</span></div>");
+    let js = "const r = id => { const e = document.getElementById(id), q = e.getBoundingClientRect(), p = e.parentNode.getBoundingClientRect(); return [q.x - p.x, q.y - p.y].join(); }; r('a') === r('b')";
+    assert_eq!(eval(&e, &mut page, js), "true");
+}
