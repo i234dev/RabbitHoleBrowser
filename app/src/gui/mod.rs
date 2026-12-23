@@ -467,6 +467,13 @@ pub(crate) fn client_may_open(client: &Initiator, url: &Url) -> bool {
     }
 }
 
+/// Is `page` the reader view of the local file `url`? Only the user gets one.
+fn reader_of(page: &Url, url: &Url) -> bool {
+    page.scheme == "about" && page.path == "reader"
+        && reader_page::source_of(page, &Initiator::Browser)
+            .is_some_and(|source| source.scheme == "file" && source.without_fragment() == url.without_fragment())
+}
+
 impl App {
     fn new(start_urls: Vec<String>, options: GuiOptions, profile: Profile, sink: Sink) -> App {
         let cookies = if options.private { Arc::new(Mutex::new(CookieJar::default())) } else { profile.load_cookies() };
@@ -2330,7 +2337,7 @@ impl App {
             let own = source.is_some_and(Initiator::is_browser_page);
             return match url.scheme.as_str() {
                 // Only local documents and the browser's own pages link to files.
-                "file" => own || source.is_some_and(|s| s.scheme == "file"),
+                "file" => own || source.is_some_and(|s| s.scheme == "file" || reader_of(s, url)),
                 "rabbithole" => !new_tab && own,
                 _ => true,
             };
