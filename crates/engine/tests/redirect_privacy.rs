@@ -29,7 +29,7 @@ fn result(url: &str) -> String {
 fn violations(target_host: &str) {
     let site = redirect_site::start(target_host);
     assert_eq!(result(&format!("{}/violations", site.origin)), redirect_site::expected_violations());
-    site.assert_reports();
+    site.assert_reports(7);
 }
 
 #[test]
@@ -50,6 +50,25 @@ fn fetch_errors_read_the_same() {
     }
 }
 
+#[test]
+fn other_requests_tell_nothing_of_a_redirect() {
+    for target_host in ["127.0.0.1", "localhost"] {
+        let site = redirect_site::start(target_host);
+        assert_eq!(result(&format!("{}/others", site.origin)), redirect_site::EXPECTED_OTHERS, "{target_host}");
+        let reports = site.reports.lock().unwrap();
+        assert!(reports.iter().all(|r| !r.contains("secret")), "{reports:?}");
+    }
+}
+
+#[test]
+fn a_controlled_page_checks_the_policy_after_a_redirect() {
+    for target_host in ["127.0.0.1", "localhost"] {
+        let site = redirect_site::start(target_host);
+        assert_eq!(result(&format!("{}/controlled", site.origin)), redirect_site::EXPECTED_CONTROLLED, "{target_host}");
+        site.assert_reports(2);
+    }
+}
+
 /// Markup requests are checked before they are sent, so whatever is
 /// reported or raised names what the page wrote.
 #[test]
@@ -57,7 +76,6 @@ fn markup_requests_tell_nothing_of_a_redirect() {
     for target_host in ["127.0.0.1", "localhost"] {
         let site = redirect_site::start(target_host);
         let told = result(&format!("{}/elements", site.origin));
-        println!("{target_host}: {told}");
         assert!(told != "pending" && !told.contains("secret"), "{target_host}: {told}");
         let reports = site.reports.lock().unwrap();
         assert!(reports.iter().all(|r| !r.contains("secret")), "{reports:?}");
