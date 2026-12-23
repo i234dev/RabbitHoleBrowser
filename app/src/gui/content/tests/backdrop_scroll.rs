@@ -2,7 +2,7 @@
 //! at every scroll position, but the page's own pixels are not: the base canvas keeps its rows
 //! (also when its height follows the speed of the scroll or the header's items change) and only
 //! what the scroll or the change exposes is painted. The settled frame is the same as a fresh paint.
-use super::tiled_base::{present, settle, stats, DEV1, SWITCH};
+use super::tiled_base::{present, stats, DEV1, SWITCH};
 use super::*;
 
 /// A tall page with a blurred box in its flow (so its base cannot be cut into tiles: it is one
@@ -22,7 +22,7 @@ fn spawn_with(tab: u64, html: &str) -> (ContentHandle, Received) {
     let h = spawn(tab, &sink);
     load(&h, html);
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-    settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(300));
+    settle(&h, &rx, tab);
     (h, rx)
 }
 
@@ -30,7 +30,7 @@ fn spawn_with(tab: u64, html: &str) -> (ContentHandle, Received) {
 fn fresh(tab: u64, html: &str, y: f32) -> Vec<u32> {
     let (h, rx) = spawn_with(tab, html);
     h.send(ToContent::Scroll { x: 0.0, y });
-    let f = settle(&rx, tab, Duration::from_secs(5), Duration::from_millis(500)).expect("frame at the scroll");
+    let f = settle(&h, &rx, tab).expect("frame at the scroll");
     assert_eq!(f.scroll.1, y);
     present(&f, (0.0, y), DEV1)
 }
@@ -44,7 +44,7 @@ fn a_scroll_that_speeds_up_keeps_the_base_of_a_page_with_a_blurred_header() {
     let (h, rx) = spawn_with(tab, &html);
     let mut y = 2000.0f32;
     h.send(ToContent::Scroll { x: 0.0, y });
-    settle(&rx, tab, Duration::from_secs(5), Duration::from_millis(400));
+    settle(&h, &rx, tab);
     let before = stats(tab);
     // Slow, then faster and faster: the painted margin ahead (the canvas' height) grows with the speed.
     let mut last = None;
@@ -56,7 +56,7 @@ fn a_scroll_that_speeds_up_keeps_the_base_of_a_page_with_a_blurred_header() {
             while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_millis(1), is_frame) { last = Some(f); }
         }
     }
-    let frame = settle(&rx, tab, Duration::from_secs(5), Duration::from_millis(600)).or(last).expect("frames");
+    let frame = settle(&h, &rx, tab).or(last).expect("frames");
     let after = stats(tab);
     eprintln!("blurred header, speeding scroll: full {} partial {} tiled {}", after.full - before.full, after.partial - before.partial, after.tiled_paints - before.tiled_paints);
     assert!(after.tiled_paints > before.tiled_paints, "the base of a page with a blurred header comes as tiles");
@@ -80,10 +80,10 @@ fn a_bar_that_gains_and_loses_items_does_not_repaint_the_page_under_it() {
     let html = page("<i>item 0</i>", script);
     let (h, rx) = spawn_with(tab, &html);
     h.send(ToContent::Scroll { x: 0.0, y: 300.0 });
-    settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(300));
+    settle(&h, &rx, tab);
     let before = stats(tab);
     h.send(ToContent::Eval("go(0)".into()));
-    let frame = settle(&rx, tab, Duration::from_secs(8), Duration::from_millis(800)).expect("frames while the bar changes");
+    let frame = settle(&h, &rx, tab).expect("frames while the bar changes");
     let after = stats(tab);
     eprintln!("changing bar: full {} partial {}", after.full - before.full, after.partial - before.partial);
     assert!(after.partial + after.full >= before.partial + before.full + 6, "the bar changed several times");
@@ -92,9 +92,9 @@ fn a_bar_that_gains_and_loses_items_does_not_repaint_the_page_under_it() {
     // A fresh page ends in the same state: the last change only.
     let (h2, rx2) = spawn_with(tab + 1000, &html);
     h2.send(ToContent::Scroll { x: 0.0, y: 300.0 });
-    settle(&rx2, tab + 1000, Duration::from_millis(600), Duration::from_millis(300));
+    settle(&h2, &rx2, tab + 1000);
     h2.send(ToContent::Eval("go(11)".into()));
-    let want = settle(&rx2, tab + 1000, Duration::from_secs(5), Duration::from_millis(500)).expect("fresh frame");
+    let want = settle(&h2, &rx2, tab + 1000).expect("fresh frame");
     let bad = mismatches(&present(&frame, (0.0, 300.0), DEV1), &present(&want, (0.0, 300.0), DEV1));
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint");
 }
@@ -111,10 +111,10 @@ fn page_and_bar_change_together(tiles: bool, tab: u64) {
     let html = page("<i>item 0</i>", script).replace("<script>", "<div id=dots style='position:absolute;top:400px;left:20px;width:400px'></div><script>");
     let (h, rx) = spawn_with(tab, &html);
     h.send(ToContent::Scroll { x: 0.0, y: 300.0 });
-    settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(300));
+    settle(&h, &rx, tab);
     let before = stats(tab);
     h.send(ToContent::Eval("go(0)".into()));
-    let frame = settle(&rx, tab, Duration::from_secs(8), Duration::from_millis(800)).expect("frames while both change");
+    let frame = settle(&h, &rx, tab).expect("frames while both change");
     let after = stats(tab);
     eprintln!("page and bar changing: full {} partial {}", after.full - before.full, after.partial - before.partial);
     assert!(after.partial + after.full >= before.partial + before.full + 6, "the page changed several times");
@@ -122,9 +122,9 @@ fn page_and_bar_change_together(tiles: bool, tab: u64) {
     rabbithole_engine::tiles::set_test_override(None);
     let (h2, rx2) = spawn_with(tab + 1000, &html);
     h2.send(ToContent::Scroll { x: 0.0, y: 300.0 });
-    settle(&rx2, tab + 1000, Duration::from_millis(600), Duration::from_millis(300));
+    settle(&h2, &rx2, tab + 1000);
     h2.send(ToContent::Eval("go(11)".into()));
-    let want = settle(&rx2, tab + 1000, Duration::from_secs(5), Duration::from_millis(500)).expect("fresh frame");
+    let want = settle(&h2, &rx2, tab + 1000).expect("fresh frame");
     let bad = mismatches(&present(&frame, (0.0, 300.0), DEV1), &present(&want, (0.0, 300.0), DEV1));
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint");
 }

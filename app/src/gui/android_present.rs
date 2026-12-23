@@ -719,33 +719,48 @@ mod tests {
 
     #[test]
     fn frames_queued_faster_than_the_present_thread_runs_are_coalesced() {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        fn counted(job: &Job) -> bool {
-            COUNT.fetch_add(1, SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        /// Whether presents may finish, and the first pixel of every job taken.
+        static BLOCK: Mutex<(bool, Vec<u32>)> = Mutex::new((false, Vec::new()));
+        static BLOCK_CV: Condvar = Condvar::new();
+        fn blocked(job: &Job) -> bool {
+            let mut block = BLOCK.lock().unwrap();
+            block.1.push(job.canvas[0]);
+            BLOCK_CV.notify_all();
+            while !block.0 {
+                block = BLOCK_CV.wait(block).unwrap();
+            }
             job.canvas[1] == 0
         }
-        set_gate(true);
-        let mut p = Presenter { present: Some(counted), ..Default::default() };
+        let mut p = Presenter { present: Some(blocked), ..Default::default() };
         let mut canvas = Canvas::new(4, 2);
-        let (mut produced, mut accepted) = (0, 0);
-        let start = std::time::Instant::now();
-        // A producer that never waits: it only paints when `begin` hands it a canvas.
-        while start.elapsed() < std::time::Duration::from_millis(300) {
-            produced += 1;
-            if p.begin(&mut canvas, true, redraw) {
-                paint(&mut canvas, 7);
-                p.queue(None, &mut canvas, (4, 2), (0, 0), 0, redraw);
-                accepted += 1;
-            }
-            std::thread::yield_now();
+        let queue = |p: &mut Presenter, canvas: &mut Canvas, value: u32| {
+            assert!(p.begin(canvas, true, redraw), "no buffer for frame {value}");
+            paint(canvas, value);
+            assert!(p.queue(None, canvas, (4, 2), (0, 0), 0, redraw));
+        };
+        queue(&mut p, &mut canvas, 1);
+        // The present thread has taken frame 1 and stays on it.
+        let mut block = BLOCK.lock().unwrap();
+        while block.1.is_empty() {
+            block = BLOCK_CV.wait(block).unwrap();
         }
-        p.drain(&mut canvas, false, std::time::Duration::from_secs(10));
-        let presented = COUNT.load(SeqCst);
-        assert!(presented <= accepted, "{presented} presented of {accepted}");
-        assert!(produced > presented, "{produced} attempts, {presented} presents");
-        // The present job costs 5 ms: at most one present per 5 ms however fast frames come.
-        assert!(presented <= 300 / 5 + 2, "{presented} presents");
+        drop(block);
+        queue(&mut p, &mut canvas, 2);
+        // Both buffers are out: the UI is turned away at once, however often it asks.
+        for _ in 0..100 {
+            assert!(!p.begin(&mut canvas, true, redraw));
+            assert!(p.parked());
+        }
+        // With a buffer to paint into (a third one, for this test), each new
+        // frame takes the place of the waiting one and hands its buffer back.
+        p.shared(redraw).slots().spare.push(Vec::new());
+        for value in 3..=100 {
+            queue(&mut p, &mut canvas, value);
+        }
+        BLOCK.lock().unwrap().0 = true;
+        BLOCK_CV.notify_all();
+        p.drain(&mut canvas, false, std::time::Duration::from_secs(60));
+        assert_eq!(BLOCK.lock().unwrap().1, [1, 100], "only the newest of the waiting frames is presented");
     }
 
     #[test]
