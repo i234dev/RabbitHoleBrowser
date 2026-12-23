@@ -730,6 +730,12 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/consent-owner" => CONSENT_OWNER.into(),
         "/consent-ui" => CONSENT_UI.into(),
         "/channel-owner" => CHANNEL_OWNER.into(),
+        "/tamper-owner" => TAMPER_OWNER.into(),
+        "/tamper-child" => TAMPER_CHILD.into(),
+        "/realm-tamper.js" => {
+            content_type = "Content-Type: text/javascript\r\n";
+            TAMPER_SCRIPT.into()
+        }
         "/frame-calls" => FRAME_CALLS.into(),
         "/channel-child" => CHANNEL_CHILD.into(),
         "/peer-owner" => PEER_OWNER.into(),
@@ -1239,6 +1245,57 @@ const FRAME_CALLS: &str = concat!(
     " make.all = [() => new URL('https://example.test/'), () => new Response(), () => new FormData(), () => Promise.resolve(1), () => new WeakMap()];</script>\"></iframe>",
     "<script>onload = () => { const values = [new URL('https://example.test/'), new Response(), new FormData(), Promise.resolve(1), new WeakMap()];",
     " window.got = values.map((v, k) => { try { return frames[0].take(v) + '/' + typeof frames[0].make(k); } catch (e) { return e.name; } }).join(); };</script>");
+
+// Both documents replace what the page can replace (the script crate's realm
+// guard tests use the same file), then exchange a message and a port. The data
+// keeps to the types a cross-process message carries.
+const TAMPER_OWNER: &str = r#"<!doctype html><script src="/realm-tamper.js"></script><script>
+  const channel = new MessageChannel(), replies = {};
+  const report = (name, data) => {
+    replies[name] = data[0] + '|' + data[1] + '|' + seen.join();
+    if (replies.window && replies.port) window.got = replies.window + ';' + replies.port;
+  };
+  addEventListener('message', (e) => {
+    if (e.data !== 'ready') { report('window', e.data); return; }
+    const data = { secret: 'MARKER', list: [1, -0, NaN, , 'MARKER'], map: new Map([['MARKER', 1]]), set: new Set(['MARKER']),
+      date: new Date(0), big: 5n };
+    data.self = data;
+    tamper();
+    channel.port1.onmessage = (m) => report('port', m.data);
+    document.querySelector('iframe').contentWindow.postMessage(data, '*', [channel.port2]);
+    channel.port1.postMessage(data);
+  });
+</script><iframe src="$B/tamper-child"></iframe>"#;
+const TAMPER_CHILD: &str = r#"<!doctype html><script src="/realm-tamper.js"></script><script>
+  const told = (x) => {
+    let map = '', set = '';
+    x.map.forEach((v, k) => { map += k + '=' + v; });
+    x.set.forEach((v) => { set += v; });
+    return [x.secret, x.list.length, 1 / x.list[1], x.list[2], 3 in x.list, map, set, x.date.getTime(), typeof x.big, x.self === x].join();
+  };
+  addEventListener('message', (e) => {
+    const port = e.ports[0];
+    port.onmessage = (m) => port.postMessage([told(m.data), seen.join()]);
+    e.source.postMessage([told(e.data), seen.join()], '*');
+  });
+  tamper();
+  parent.postMessage('ready', '*');
+</script>"#;
+const TAMPER_SCRIPT: &str = include_str!("../../crates/script/src/testdata/realm_tamper.js");
+
+#[test]
+fn desktop_tampered_realms_exchange_messages_without_seeing_records() {
+    const COPY: &str = "MARKER,5,-Infinity,NaN,false,MARKER=1,MARKER,0,bigint,true";
+    for multiprocess in ["0", "1"] {
+        loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let script = dir.join("script");
+            let frame = if multiprocess == "1" { "expect-frames 1 20\n" } else { "" };
+            let steps = format!("open $A/tamper-owner\nwait-load 20\n{frame}wait-eval window.got {COPY}||;{COPY}||\n");
+            fs::write(&script, sites(&steps, port)).unwrap();
+            cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {}));
+    }
+}
 
 #[test]
 fn desktop_consent_frame_is_revealed_above_the_owner_mask() {
