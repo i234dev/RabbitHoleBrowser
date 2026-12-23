@@ -2044,6 +2044,9 @@ impl Mover<'_> {
         // its rules: (start in the unfragmented box, offset).
         let decorated = b.col_rules.is_some() && !b.style.multicol && matches!(b.formatting, Formatting::Flex | Formatting::Grid);
         let mut moved: Vec<(f32, f32)> = Vec::new();
+        // (And where each row ended.)
+        let mut ended: Vec<(f32, f32)> = Vec::new();
+        let mut row_bottom = f32::MIN;
         let anchor = self.positioned.is_some() && b.formatting != Formatting::Grid && crate::block::contains_positioned(&b.style);
         let mut aligned = Vec::new();
         let rows = !b.flex_rows().is_empty();
@@ -2052,6 +2055,9 @@ impl Mover<'_> {
             if new_line {
                 if in_row {
                     self.end_row();
+                    if decorated {
+                        ended.push((std::mem::replace(&mut row_bottom, f32::MIN), self.off));
+                    }
                 } else if !rows {
                     self.next(); // Resume the flex column.
                 }
@@ -2077,6 +2083,9 @@ impl Mover<'_> {
                 self.next(); // Resume the item at the row's origin.
             }
             let c = &mut b.children[i];
+            if in_row && decorated && c.flow == Flow::InFlow {
+                row_bottom = row_bottom.max(c.margin_rect().bottom());
+            }
             if c.clamped || crate::table::is_column(c) {
                 continue;
             }
@@ -2130,6 +2139,9 @@ impl Mover<'_> {
         }
         if in_row {
             self.end_row();
+            if decorated {
+                ended.push((row_bottom, self.off));
+            }
         } else if b.flex_order().is_some() {
             self.next();
         }
@@ -2165,15 +2177,15 @@ impl Mover<'_> {
             gutters.sort_by(|a, b| a.0.total_cmp(&b.0));
             moved.extend(gutters.iter().map(|g| (g.1, g.2)));
             moved.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let end_off = self.off;
             let offset = |y: f32| moved[..moved.partition_point(|m| m.0 <= y + EPS)].last().map_or(start, |m| m.1);
-            let content_end = b.content_rect.bottom();
+            // The end of a rule moves with the row it ends in.
+            let end_offset = |y: f32| ended.iter().find(|r| r.0 >= y - 0.5).map_or_else(|| offset(y - 2.0 * EPS), |r| r.1);
             rules.retain_mut(|rule| {
                 // A rule along the block axis stretches with what it
                 // runs past.
                 if rule.edge != 2 {
                     let (top, bottom) = (rule.rect.y, rule.rect.bottom());
-                    let (from, to) = (offset(top), if bottom >= content_end - EPS { end_off } else { offset(bottom - 2.0 * EPS) });
+                    let (from, to) = (offset(top), end_offset(bottom));
                     rule.rect.y = top + from;
                     rule.rect.h = (bottom + to - rule.rect.y).max(0.0);
                     return true;

@@ -1708,7 +1708,7 @@ impl<'a> Layouter<'a> {
         if matches!(b.column_groups.as_deref(), Some(crate::multicol::ColumnGroups::Flex(_))) {
             b.column_groups = None;
         }
-        if self.in_column_flow && b.flow == Flow::InFlow && rows.inherited.is_none()
+        if self.in_column_flow && b.flow == Flow::InFlow
             && items.iter().all(|it| it.area.row.1 == it.area.row.0 + 1 && !rows.tracks.get(it.area.row.0 as usize).is_some_and(|t| t.collapsed))
         {
             let tracks: Vec<(f32, f32)> = rows.tracks.iter().zip(&row_pos).map(|(t, &y)| (y, t.base)).collect();
