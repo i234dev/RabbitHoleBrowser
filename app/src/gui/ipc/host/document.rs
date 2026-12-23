@@ -161,7 +161,7 @@ impl DocumentState {
         if !self.may_show(url, scope) {
             return None;
         }
-        let issued = self.issued.take().filter(|r| same_target(&r.url, url));
+        let issued = self.issued.take_if(|r| same_target(&r.url, url));
         let fetched = self.loading.take().filter(|r| same_target(self.delivered.as_ref().unwrap_or(&r.url), url));
         let source = match fetched.or(issued) {
             Some(request) => EntrySource::of(&request),
@@ -216,5 +216,15 @@ mod tests {
             assert!(state.commit(&url(page), &scope).is_some(), "{page}");
             assert_eq!(*state.rebuild(&target, &scope).client() == Initiator::Browser, browser, "{page}");
         }
+    }
+
+    #[test]
+    fn a_commit_of_another_address_leaves_the_issued_load_waiting() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let scope = Scope::new(vec!["https://a.test".into()], true);
+        let mut state = DocumentState::default();
+        state.sent(&ToContent::Navigate { request: Request::get(url("https://a.test/typed")).from_client(Initiator::Browser), push_history: true });
+        state.commit(&url("https://a.test/other"), &scope).expect("own site");
+        assert_eq!(state.commit(&url("https://a.test/typed"), &scope).expect("issued").client, Initiator::Browser);
     }
 }
