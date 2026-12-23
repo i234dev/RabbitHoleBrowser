@@ -381,6 +381,51 @@ fn srcdoc_and_sandboxed_documents_ask_with_their_own_origin() {
     }
 }
 
+/// A classic script of another origin loaded without CORS tells the page only
+/// that it failed, whatever the page has put in the way.
+#[test]
+fn errors_of_a_no_cors_script_of_another_origin_are_muted() {
+    let script = |path: &str| match path.split_once('?').map_or("", |(_, q)| q.split('&').nth(1).unwrap_or("")) {
+        "parse" => "let secret = ;".to_string(),
+        _ => "throw new TypeError('secret');".to_string(),
+    };
+    let far = serve(move |path, head| ("text/javascript", allow(path, head), script(path)));
+    let base = far.origin.clone();
+    // (what the script is, its attribute, its address, its errors are muted)
+    let cases = [
+        ("parsed", "", format!("{base}/a.js?none&throw"), true),
+        ("parsed_syntax", "", format!("{base}/b.js?none&parse"), true),
+        ("deferred", "defer", format!("{base}/c.js?none&throw"), true),
+        ("anonymous", "crossorigin", format!("{base}/d.js?star&throw"), false),
+        ("own", "", "/own.js".to_string(), false),
+    ];
+    let mut body = "<!doctype html><body><script>window.seen = []; window.taken = []; \
+        for (const key of ['stack', 'message', 'name']) Object.defineProperty(Object.getPrototypeOf(TypeError.prototype), key, \
+            { configurable: true, get() { taken.push(this); return ''; } }); \
+        console.error = (...all) => taken.push(...all); \
+        onerror = (message, file, line, column, error) => { seen.push([message, file, line, column, error === null || error === undefined ? 'none' : 'error'].join('|')); };</script>"
+        .to_string();
+    for (_, attr, src, _) in &cases {
+        body.push_str(&format!("<script {attr} src='{src}'></script>"));
+    }
+    body.push_str(&format!("<script>const s = document.createElement('script'); s.src = '{base}/e.js?none&throw'; document.body.append(s);</script>"));
+    let page_server = serve(move |path, _| match path {
+        "/own.js" => ("text/javascript", String::new(), "throw new TypeError('secret');".into()),
+        _ => ("text/html", String::new(), body.clone()),
+    });
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "seen.length === 6");
+    let muted = eval(&engine, &mut page, "seen.filter(s => s === 'Script error.||0|0|none').length");
+    assert_eq!(muted, "4", "{}", eval(&engine, &mut page, "seen.join(' ; ')"));
+    // The others say where they failed.
+    for name in ["/d.js", "/own.js"] {
+        assert_eq!(eval(&engine, &mut page, &format!("seen.some(s => s.includes('{name}') && s.endsWith('|error'))")), "true", "{name}");
+    }
+    // Muted exceptions never reach the page's getters or console.
+    assert_eq!(eval(&engine, &mut page, "taken.filter(x => String(x && x.constructor && x.constructor.name).includes('SyntaxError')).length"), "0");
+}
+
 /// A data: worker's origin is opaque: its imports and fetches are not its
 /// creator's requests.
 #[test]

@@ -651,6 +651,9 @@
   }
   hidden(g, 'reportError', reportError);
   N.setFactory('reportException', reportError);
+  // A muted script's error: nothing of the exception reaches the page.
+  // True unless canceled.
+  N.setFactory('reportMutedError', () => dispatchRuntimeError(new RuntimeErrorEvent('error', { message: 'Script error.', error: null, cancelable: true })));
 
   // Plugins / MIME types (the PDF viewer entries every desktop browser has).
   class MimeType { constructor() { ILLEGAL(); } get type() { return this[S].type; } get description() { return 'Portable Document Format'; } get suffixes() { return 'pdf'; } get enabledPlugin() { return this[S].plugin; } }

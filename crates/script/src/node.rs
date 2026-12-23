@@ -1254,6 +1254,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         return;
     }
     let external = src.is_some();
+    let mut muted = false;
     // A src attribute that is the empty string: an error event (queued).
     if !external && with_doc(0, |doc| doc.attr(n.node, "src").is_some() && doc.element(n.node).is_some_and(|e| e.ns != Namespace::Svg)) {
         state().borrow_mut().pending_script_events.push((n, "error"));
@@ -1313,6 +1314,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                         && with_doc(0, |doc| doc.attr(n.node, "async").is_none());
                     state().borrow_mut().pending_script_fetches.push(PendingScriptFetch {
                         node: n, url: url.to_string(), is_module, script_encoding, rx, guard, integrity, ordered, result: None,
+                        no_cors: cors.is_none(),
                     });
                     return;
                 }
@@ -1335,7 +1337,10 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                     schedule_script_events(realm);
                     return;
                 }
-                Ok(r) if r.status < 400 && !is_module => (rabbithole_net::decode_script(&r.body, r.charset.as_deref(), script_encoding), url.to_string()),
+                Ok(r) if r.status < 400 && !is_module => {
+                    muted = with_doc(0, |doc| doc.attr(n.node, "crossorigin").is_none()) && crate::mutes_errors(&r.url, &with_env(|env| env.security_origin()));
+                    (rabbithole_net::decode_script(&r.body, r.charset.as_deref(), script_encoding), url.to_string())
+                }
                 Ok(r) if r.status < 400 && crate::modules::module_script_text(&r).is_some() => {
                     (crate::modules::module_script_text(&r).unwrap_or_default(), url.to_string())
                 }
@@ -1381,7 +1386,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         realm.eval(&source, &url)
     };
     state().borrow_mut().current_script = prev;
-    let event = script_outcome(realm, r, is_module, &url);
+    let event = script_outcome(realm, r, is_module, &url, muted);
     // Only scripts from an external file fire load (any can fire error).
     if external || event == "error" {
         state().borrow_mut().pending_script_events.push((n, event));
@@ -1391,14 +1396,18 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
 
 /// Report a script's exception; a module graph that failed to fetch fires
 /// `error` at the element instead. The event to fire.
-fn script_outcome(realm: &mut Realm, r: JsResult<Value>, is_module: bool, url: &str) -> &'static str {
+fn script_outcome(realm: &mut Realm, r: JsResult<Value>, is_module: bool, url: &str, muted: bool) -> &'static str {
     let Err(e) = r else { return "load" };
     if is_module && std::mem::take(&mut state().borrow_mut().modules.fetch_failed) {
         let msg = realm.error_to_string(&e);
         crate::host::log("error", &format!("{msg} ({url})"));
         return "error";
     }
-    report_error(realm, &e, url);
+    if muted {
+        crate::host::report_muted_error(realm, &e);
+    } else {
+        report_error(realm, &e, url);
+    }
     "load"
 }
 
@@ -1484,6 +1493,8 @@ pub(crate) struct PendingScriptFetch {
     rx: std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>,
     guard: Option<crate::csp::RedirectGuard>,
     integrity: Option<ScriptIntegrity>,
+    /// Requested without CORS.
+    no_cors: bool,
     /// In the "list of scripts that will execute in order as soon as possible".
     ordered: bool,
     /// The finished download, kept while earlier ordered scripts are pending.
@@ -1528,7 +1539,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
     };
     let any = !ready.is_empty();
     for (fetch, r) in ready {
-        let PendingScriptFetch { node: n, url, is_module, script_encoding, guard, integrity, .. } = fetch;
+        let PendingScriptFetch { node: n, url, is_module, script_encoding, guard, integrity, no_cors, .. } = fetch;
         let Some(requested) = rabbithole_net::Url::parse_absolute(&url) else { continue };
         let redirect_blocked = report_redirects(realm, n, &requested, false, guard.as_ref());
         let redirected_away = |realm: &mut Realm, resp: &rabbithole_net::Response| match redirect_blocked {
@@ -1567,7 +1578,8 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                     eprintln!("[script] async done  {url} in {:?}", t.elapsed());
                 }
                 state().borrow_mut().current_script = prev;
-                let event = script_outcome(realm, r, is_module, &url);
+                let muted = no_cors && !is_module && crate::mutes_errors(&resp.url, &with_env(|env| env.security_origin()));
+                let event = script_outcome(realm, r, is_module, &url, muted);
                 state().borrow_mut().pending_script_events.push((n, event));
             }
             _ => state().borrow_mut().pending_script_events.push((n, "error")),

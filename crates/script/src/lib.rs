@@ -165,6 +165,12 @@ rabbithole_tls::thread_local! {
 /// A task at least this long (ms) is a long task.
 const LONG_TASK_MS: f64 = 50.0;
 
+/// Whether a classic script loaded without CORS, whose response came from
+/// `url`, hides its errors from the document of origin `origin`.
+pub fn mutes_errors(url: &rabbithole_net::Url, origin: &str) -> bool {
+    url.is_http() && url.origin() != origin
+}
+
 /// Capture the blocking state when a resource is requested. Later changes
 /// to the element or its position cannot change the timing entry.
 pub fn element_render_blocking(doc: &Document, node: NodeId, implicit: bool) -> bool {
@@ -950,16 +956,31 @@ impl ScriptHost {
     /// resolved through the document's import maps) and evaluated; pending
     /// jobs are drained afterwards.
     pub fn run_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, is_module: bool) -> Result<(), String> {
-        self.own_realm().begin_task_with(script_budget(source.len()));
         if is_module {
+            self.own_realm().begin_task_with(script_budget(source.len()));
             return self.enter(env, |realm| modules::run_module_script(realm, source, url, false));
         }
+        self.run_classic_script(env, source, url, false)
+    }
+
+    /// [`ScriptHost::run_script`] for a classic script whose errors are muted
+    /// (see [`mutes_errors`]).
+    pub fn run_muted_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
+        self.run_classic_script(env, source, url, true)
+    }
+
+    fn run_classic_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, muted: bool) -> Result<(), String> {
+        self.own_realm().begin_task_with(script_budget(source.len()));
         self.enter(env, |realm| {
             let r = realm.exec(source, url);
             shadow::flush(realm);
             match r {
                 Ok(_) => Ok(()),
                 Err(e) => {
+                    if muted {
+                        host::report_muted_error(realm, &e);
+                        return Err("Script error.".into());
+                    }
                     let msg = realm.error_to_string(&e);
                     host::report_error(realm, &e, url);
                     Err(msg)
