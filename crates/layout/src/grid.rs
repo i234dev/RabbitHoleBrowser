@@ -2551,6 +2551,11 @@ impl<'a> Layouter<'a> {
         if child.style.ua_default_size & 1 != 0 && matches!(it.justify, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.left && !it.edges.auto.right {
             return self.clamp_width(&child.style.clone(), avail_inner, aw, it.edges.pb_h);
         }
+        // `stretch` fills the area whatever the item's alignment (CSS
+        // Sizing 4 §6).
+        if rabbithole_style::is_stretch(child.style.width) && !child.wm_wrapper {
+            return self.clamp_width(&child.style.clone(), avail_inner, aw, it.edges.pb_h);
+        }
         match resolve_size(child.style.width, Some(aw), bb, it.edges.pb_h) {
             // An orthogonal item's wrapper carries no padding or border of
             // its own: a content-box width adds the item's (Grid2 §6.6).
@@ -2632,7 +2637,8 @@ impl<'a> Layouter<'a> {
             && !it.edges.auto.bottom
             && (child.style.height.is_auto() || child.style.ua_default_size & 2 != 0)
             && child.kind != BoxKind::Image
-            && !ratio_sized;
+            && !ratio_sized
+            || rabbithole_style::is_stretch(child.style.height) && !child.wm_wrapper && child.kind != BoxKind::Image;
         let forced = if stretch_h { Some((ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0)) } else { None };
         let cb = Cb {
             x: 0.0,

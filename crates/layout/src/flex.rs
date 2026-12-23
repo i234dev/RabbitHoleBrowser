@@ -906,7 +906,7 @@ impl<'a> Layouter<'a> {
     #[allow(clippy::too_many_arguments)]
     fn measure_flex_item(&mut self, b: &mut LayoutBox, idx: usize, axis: Axis, cbw: f32, cbh: Option<f32>, avail_main: Option<f32>, stretch_line: Option<f32>, container: &ComputedStyle) -> FlexItem {
         let child_style = b.children[idx].style.clone();
-        let edges = ItemEdges::new(&child_style, cbw);
+        let mut edges = ItemEdges::new(&child_style, cbw);
         let bb = child_style.box_sizing == BoxSizing::BorderBox;
         let pb_main = edges.pb(axis);
         let (size_prop, min_prop, max_prop, cross_prop) = match axis {
@@ -915,6 +915,16 @@ impl<'a> Layouter<'a> {
         };
         // A control whose cross size is only the UA's default stretches.
         let cross_prop = if child_style.ua_default_size & (if axis == Axis::Row { 2 } else { 1 }) != 0 { Length::Auto } else { cross_prop };
+        // A `stretch` cross size fills the line whatever the item's
+        // alignment, auto margins counting as zero (CSS Sizing 4 §6).
+        let cross_stretch = rabbithole_style::is_stretch(cross_prop) && !b.children[idx].wm_wrapper;
+        let cross_prop = if cross_stretch { Length::Auto } else { cross_prop };
+        if cross_stretch {
+            match axis {
+                Axis::Row => (edges.auto.top, edges.auto.bottom) = (false, false),
+                Axis::Column => (edges.auto.left, edges.auto.right) = (false, false),
+            }
+        }
         // `stretch` in the main axis: the margin box fills the space.
         let resolve_main = |l: Length| {
             if rabbithole_style::is_stretch(l) {
@@ -959,6 +969,8 @@ impl<'a> Layouter<'a> {
             ItemAlign::FlexEnd if wrap_reverse => ItemAlign::FlexStart,
             a => a,
         };
+
+        let align = if cross_stretch { ItemAlign::Stretch } else { align };
 
         // Items with a preferred aspect ratio and a definite cross size
         // (specified, or stretched in a single-line container with a

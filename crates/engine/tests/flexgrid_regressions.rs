@@ -98,6 +98,22 @@ fn sizes(body: &str, side: &str) -> String {
 }
 
 #[test]
+fn a_stretch_width_leaves_room_for_the_margins_of_flex_and_grid_items() {
+    let column = "<div class=c style='display: flex; flex-direction: column; align-items: center'><div class=t></div></div>";
+    assert_eq!(sizes(column, "Width"), "45");
+    let wrapped = "<div class=c style='display: flex; flex-flow: column wrap'><div class=t></div><div style='width: 60px'></div></div>";
+    assert_eq!(sizes(wrapped, "Width"), "55");
+    let grid = "<div class=c style='display: grid; justify-items: center; grid-template-columns: 35px'><div class=t></div></div>";
+    assert_eq!(sizes(grid, "Width"), "30");
+}
+
+#[test]
+fn a_stretch_height_fills_a_flex_line() {
+    let row = "<div style='display: flex; align-items: center'><div class=t style='height: stretch; width: 10px'></div><div style='height: 50px'></div></div>";
+    assert_eq!(sizes(row, "Height"), "50");
+}
+
+#[test]
 fn a_scroll_container_keeps_its_central_baseline_inside_its_border_box() {
     let html = "<!doctype html><style>body { margin: 0 } .t { display: flex; position: relative; writing-mode: vertical-rl; \
         line-height: 0; font-size: 20px; inline-size: 100px; align-items: last baseline } span { display: inline-block; width: 1em; height: 1em }</style>\
