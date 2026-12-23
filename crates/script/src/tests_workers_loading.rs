@@ -280,11 +280,14 @@ fn values_without_serialization_steps_throw_data_clone_error() {
       ];
       console.log('values', values.map((v) => kind(() => structuredClone({{ v }}))).join(','));
       // StructuredSerializeForStorage refuses what postMessage accepts.
+      // No realm is cross-origin isolated, so none may send shared memory.
+      console.log('isolated', self.crossOriginIsolated, kind(() => postMessage(new SharedArrayBuffer(1), '*')));
       console.log('storage', kind(() => history.pushState(m, '')), kind(() => history.replaceState({{ m }}, '')), kind(() => structuredClone(m)));
     "#));
     let observed = until_log(&mut env, &mut host, "storage ");
     let values = format!("values {}", ["DataCloneError"; 9].join(","));
     assert!(observed.iter().any(|l| *l == values), "{observed:?}");
+    assert!(observed.iter().any(|l| l == "isolated false DataCloneError"), "{observed:?}");
     assert!(observed.iter().any(|l| l == "storage DataCloneError DataCloneError ok"), "{observed:?}");
 }
 
