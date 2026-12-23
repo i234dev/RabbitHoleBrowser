@@ -304,3 +304,113 @@ fn a_window_a_subframe_opens_carries_the_frame() {
         assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("l=1; n=1", "cross-site"), "{}", page.url);
     }
 }
+
+#[test]
+fn a_sandboxed_frame_without_a_url_keeps_its_creator_and_gets_no_origin() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let nested = "<iframe sandbox='allow-scripts' srcdoc=\"<iframe></iframe>\"></iframe>";
+    for frame in ["<iframe sandbox='allow-scripts' srcdoc='<p>x</p>'></iframe>", "<iframe sandbox='allow-scripts'></iframe>", nested] {
+        let mut page = engine.load_html(frame, Url::parse("https://a.test/dir/page").unwrap(), VIEW);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let innermost = |page: &Page| {
+            let (mut pages, mut depth) = (page.frame_pages(), 0);
+            while let Some(&(_, child)) = pages.first() {
+                depth += 1;
+                let next = child.frame_pages();
+                if next.is_empty() {
+                    return Some((child.client(), depth));
+                }
+                pages = next;
+            }
+            None
+        };
+        let want = if frame == nested { 2 } else { 1 };
+        while innermost(&page).is_none_or(|(_, depth)| depth < want) && Instant::now() < deadline {
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (client, _) = innermost(&page).unwrap_or_else(|| panic!("{frame}: no frame"));
+        assert_eq!(client.origin().as_deref(), Some("null"), "{frame}: {client:?}");
+        assert!(client.is_secure(), "{frame}: {client:?}");
+        assert_eq!(client.creator().map(|url| url.host.as_str()), Some("a.test"), "{frame}: {client:?}");
+    }
+}
+
+#[test]
+fn the_reader_view_acts_for_the_articles_origin_and_unknown_about_pages_for_nobody() {
+    let client = |url: &str| {
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.load_html("<p>x</p>", Url::parse(url).unwrap(), VIEW).client()
+    };
+    assert_eq!(client("about:reader?url=https%3A%2F%2Fa.test%2Fstory%3Fq%3D1"), Initiator::of(&Url::parse("https://a.test/").unwrap()));
+    assert_eq!(client("about:reader"), Initiator::default());
+    assert_eq!(client("about:whatever"), Initiator::default());
+    for own in ["about:home", "about:history", "about:settings", "rabbithole://settings"] {
+        assert_eq!(client(own), Initiator::Browser, "{own}");
+    }
+}
+
+fn opaque_requests(path: &str, port: u16) -> String {
+    let script = |tag: &str| {
+        format!(
+            "fetch('http://127.0.0.1:{port}/{tag}-fetch',{{credentials:'include'}}).catch(function(){{}});\
+             new EventSource('http://127.0.0.1:{port}/{tag}-events',{{withCredentials:true}});\
+             new WebSocket('ws://127.0.0.1:{port}/{tag}-socket');"
+        )
+    };
+    match path {
+        "/data-worker" => format!("<script>new Worker(\"data:text/javascript,{}\")</script>", script("worker")),
+        "/sandboxed-frame" => format!("<iframe sandbox='allow-scripts' srcdoc=\"<script>{}</script>\"></iframe>", script("frame")),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn data_workers_and_sandboxed_frames_send_a_null_origin_and_no_strict_cookie() {
+    for (page_path, tag) in [("/data-worker", "worker"), ("/sandboxed-frame", "frame")] {
+        let server = Server::start(opaque_requests);
+        let mut engine = server.engine();
+        let mut page = engine.load(&server.url(page_path), VIEW).unwrap();
+        for kind in ["fetch", "events", "socket"] {
+            let seen = server.wait(&mut engine, &mut page, &format!("/{tag}-{kind}"));
+            assert_eq!(seen.origin.as_deref(), Some("null"), "{tag} {kind}: {seen:?}");
+            assert!(!seen.cookie.contains("s=1"), "{tag} {kind}: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn an_empty_about_path_is_a_blank_document_like_about_blank() {
+    let engine_client = |url: &str| {
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.load_html("<p>x</p>", Url::parse(url).unwrap(), VIEW).client()
+    };
+    assert_eq!(engine_client("about:"), Initiator::default());
+    // Filled from outside, it still has its creator's policy and base.
+    fn pages(path: &str, _: u16) -> String {
+        let filled = |src: &str| {
+            format!(
+                "<meta http-equiv=Content-Security-Policy content=\"img-src 'none'\"><iframe src='{src}'></iframe>\
+                 <script>onload = function() {{ var d = frames[0].document; d.body.innerHTML = '<img src=\"/image\">'; fetch('/done'); }}</script>"
+            )
+        };
+        match path {
+            "/blank" => filled("about:blank"),
+            "/empty" => filled("about:"),
+            _ => String::new(),
+        }
+    }
+    for path in ["/blank", "/empty"] {
+        let server = Server::start(pages);
+        let mut engine = server.engine();
+        let mut page = engine.load(&server.url(path), VIEW).unwrap();
+        server.wait(&mut engine, &mut page, "/done");
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let seen = server.seen.lock().unwrap().clone();
+        assert!(seen.iter().all(|s| s.path != "/image"), "{path}: {seen:?}");
+    }
+}

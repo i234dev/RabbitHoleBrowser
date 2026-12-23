@@ -2541,7 +2541,7 @@ impl Engine {
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
-        if child.url.scheme == "about" && child.url.path == "blank"
+        if child.url.is_blank_document()
             && child.base_url == child.url && child.doc.fallback_base.is_none() {
             child.inherit_about_base(frame_document_base(page));
         }

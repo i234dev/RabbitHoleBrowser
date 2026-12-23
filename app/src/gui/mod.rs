@@ -2279,7 +2279,7 @@ impl App {
         if !sites::active() {
             // Only local documents and the browser's own pages link to files.
             return url.scheme != "file" || self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref()).is_some_and(|source| {
-                matches!(source.scheme.as_str(), "file" | "rabbithole") || source.scheme == "about" && !matches!(source.path.as_str(), "blank" | "srcdoc")
+                matches!(source.scheme.as_str(), "file" | "rabbithole") || source.scheme == "about" && !source.is_inherited_document()
             });
         }
         if Url::parse_absolute(&url.to_string()).as_ref() != Some(url) { return false; }

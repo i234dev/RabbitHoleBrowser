@@ -111,6 +111,20 @@ pub(crate) struct WorkerEnv<'a> {
     pub(crate) service_worker: Option<crate::ServiceWorkerScope>,
 }
 
+impl WorkerEnv<'_> {
+    /// A `data:` worker is an opaque client of its own. Any other worker
+    /// shares its owner's.
+    fn own_client(&self) -> Option<rabbithole_net::Initiator> {
+        (self.url.scheme == "data").then(rabbithole_net::Initiator::default)
+    }
+
+    fn name_client(&self, req: &mut Request) {
+        if let Some(client) = self.own_client() {
+            req.set_client(client);
+        }
+    }
+}
+
 impl HostEnv for WorkerEnv<'_> {
     fn indexed_db_registry(&self) -> Option<crate::IndexedDbRegistry> {
         self.outer.indexed_db_registry()
@@ -143,23 +157,39 @@ impl HostEnv for WorkerEnv<'_> {
         (0.0, 0.0)
     }
     fn set_scroll(&mut self, _x: f32, _y: f32) {}
-    fn fetch(&mut self, req: Request) -> Result<Response, String> {
+    fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
+        self.name_client(&mut req);
         self.outer.fetch(req)
     }
-    fn fetch_background(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+    fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+        self.name_client(&mut req);
         self.outer.fetch_background(req)
     }
-    fn fetch_background_xhr(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
+    fn fetch_background_xhr(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
+        self.name_client(&mut req);
         self.outer.fetch_background_xhr(req)
     }
-    fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
+    fn fetch_background_stream(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
+        self.name_client(&mut req);
         self.outer.fetch_background_stream(req)
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
-        self.outer.open_websocket(url, protocols)
+        match self.own_client() {
+            Some(client) => self.outer.open_websocket_for(url, protocols, &client),
+            None => self.outer.open_websocket(url, protocols),
+        }
+    }
+    fn open_websocket_for(&mut self, url: Url, protocols: Vec<String>, client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        self.outer.open_websocket_for(url, protocols, client)
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
-        self.outer.open_event_source(url, with_credentials)
+        match self.own_client() {
+            Some(client) => self.outer.open_event_source_for(url, with_credentials, &client),
+            None => self.outer.open_event_source(url, with_credentials),
+        }
+    }
+    fn open_event_source_for(&mut self, url: Url, with_credentials: bool, client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
+        self.outer.open_event_source_for(url, with_credentials, client)
     }
     fn navigate(&mut self, _url: Url, _replace: bool) {}
     fn cookies(&mut self) -> String {
