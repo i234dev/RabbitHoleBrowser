@@ -433,3 +433,11 @@ fn hidden_contents_do_not_intersect_for_an_observer() {
     frames(&e, &mut page);
     assert_eq!(eval(&e, &mut page, "log.join()"), "true,false,true");
 }
+
+#[test]
+fn hidden_contents_cannot_be_scrolled_to() {
+    let (e, mut page) = load("<!doctype html><style>#s { height: 3000px } #c { height: 150px; content-visibility: hidden } #t { height: 100px }</style><div id=s></div><div id=c><div id=t></div></div><div id=v style='height: 900px'></div>");
+    let js = "const y = () => document.scrollingElement.scrollTop, out = []; document.getElementById('t').getBoundingClientRect(); document.getElementById('t').scrollIntoView(); out.push(y()); location.hash = 't'; out.push(y()); \
+        document.getElementById('v').scrollIntoView(); out.push(y() > 0); out.join()";
+    assert_eq!(eval(&e, &mut page, js), "0,0,true");
+}

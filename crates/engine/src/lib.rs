@@ -5137,10 +5137,23 @@ impl Page {
         let id = fragment.trim_start_matches('#');
         let id = rabbithole_net::percent_decode(id);
         let max = (self.content_height() - self.viewport.height).max(0.0);
-        if let Some(r) = self.anchor_node(&id).and_then(|n| self.rect_of(n)) {
-            return Some(r.y.clamp(0.0, max));
+        if let Some(target) = self.anchor_node(&id) {
+            // Contents hidden by `content-visibility: hidden` cannot be
+            // scrolled to (CSS Contain 2 §4).
+            if self.hidden_contents(target) {
+                return None;
+            }
+            if let Some(r) = self.rect_of(target) {
+                return Some(r.y.clamp(0.0, max));
+            }
         }
         (id.is_empty() || id.eq_ignore_ascii_case("top")).then_some(0.0)
+    }
+
+    /// Is `node` in the contents of a `content-visibility: hidden` element?
+    fn hidden_contents(&self, node: NodeId) -> bool {
+        std::iter::successors(self.doc.flat_parent(node), |&a| self.doc.flat_parent(a))
+            .any(|a| self.styles.get(a).is_some_and(|s| s.skips_contents() && !s.content_visibility_auto))
     }
 
     /// Document-space rectangle of the element with `id` (or `<a name>`).

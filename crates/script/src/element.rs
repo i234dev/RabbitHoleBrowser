@@ -1947,6 +1947,21 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
     if n.doc != 0 || !with_doc(0, |doc| doc.is_connected(n.node)) {
         return;
     }
+    // Contents hidden by `content-visibility: hidden` cannot be scrolled to
+    // (CSS Contain 2 §4); those `auto` skips are laid out for it.
+    let hidden = with_env(|env| {
+        let mut cur = env.doc().flat_parent(n.node);
+        while let Some(a) = cur {
+            if env.computed_style(a).is_some_and(|s| s.skips_contents() && !s.content_visibility_auto) {
+                return true;
+            }
+            cur = env.doc().flat_parent(a);
+        }
+        false
+    });
+    if hidden {
+        return;
+    }
     // The new offset along one axis of a scrollport [lo, hi) for a target
     // [t0, t1) (all in the same coordinates), from the current offset.
     let aligned = |cur: f32, lo: f32, hi: f32, t0: f32, t1: f32, how: &str, flip: bool| {
