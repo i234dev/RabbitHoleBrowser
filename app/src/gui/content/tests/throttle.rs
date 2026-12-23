@@ -15,6 +15,7 @@ fn embedded_config() -> ContentConfig {
         scripts_disabled: false,
         forms_disabled: false,
         frame_policy: Vec::new(),
+        delegation: Default::default(),
     });
     cfg
 }

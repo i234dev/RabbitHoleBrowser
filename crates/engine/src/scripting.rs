@@ -1959,9 +1959,11 @@ impl HostEnv for EngineEnv<'_> {
         }
     }
     fn permissions_policy_allows(&mut self, feature: &str, default_self: bool) -> bool {
-        use crate::permissions_policy::{container_allows, header_allows};
-        if self.engine.has_remote_parent() { return true; }
-        let own = crate::frames::page_origin(self.page);
+        use crate::permissions_policy::{header_allows, step_allows};
+        // Under a parent in another process the browser says what this
+        // renderer's root got; nothing until it does.
+        if self.engine.has_remote_parent() && !self.engine.remote_grant(feature) { return false; }
+        let own = crate::frames::policy_origin(self.page);
         // The document's own header, then for each container up the tree its
         // `allow` attribute and the parent's header (for the child's origin).
         let mut ok = header_allows(self.page.permissions_policy.as_deref(), feature, &own, &own, default_self);
@@ -1970,10 +1972,10 @@ impl HostEnv for EngineEnv<'_> {
             // SAFETY: live while this frame runs (see `frames::ancestor_page`).
             let (parent, page) = unsafe { (&*parent, &*child) };
             let Some(node) = parent.frames.children.iter().find(|c| c.id == page.frame_id).map(|c| c.node) else { return false };
-            let (parent_origin, child_origin) = (crate::frames::page_origin(parent), crate::frames::page_origin(page));
-            ok = ok
-                && header_allows(parent.permissions_policy.as_deref(), feature, &child_origin, &parent_origin, default_self)
-                && container_allows(parent.doc.attr(node, "allow").as_deref(), feature, &parent_origin, &child_origin, default_self);
+            let (parent_origin, child_origin) = (crate::frames::policy_origin(parent), crate::frames::policy_origin(page));
+            let declared = crate::frames::declared_frame_origin(parent, node);
+            ok = ok && step_allows(feature, default_self, parent.permissions_policy.as_deref(), &parent_origin,
+                parent.doc.attr(node, "allow").as_deref(), parent.doc.attr(node, "allowfullscreen").is_some(), &declared, &child_origin);
             if !ok { return false; }
             child = parent;
         }
@@ -2006,36 +2008,7 @@ impl HostEnv for EngineEnv<'_> {
         Some([vis.0 - org.0, vis.1 - org.1, vis.2 - org.0, vis.3 - org.1, org.0, org.1, top_w, top_h])
     }
     fn fullscreen_allowed(&mut self) -> bool {
-        if self.engine.has_remote_parent() { return false; }
-        // Each frame on the way up must be allowed by its container: the
-        // `allowfullscreen` attribute or an `allow` directive for
-        // "fullscreen" (`'none'` disables it), else the default allowlist
-        // `'self'` (same origin as the parent).
-        let mut child: *const Page = self.page;
-        for parent in crate::frames::ancestors() {
-            // SAFETY: live while this frame runs (see `frames::ancestor_page`).
-            let (parent, page) = unsafe { (&*parent, &*child) };
-            let Some(node) = parent.frames.children.iter().find(|c| c.id == page.frame_id).map(|c| c.node) else { return false };
-            let directive = parent.doc.attr(node, "allow").and_then(|allow| allow.split(';').map(str::trim)
-                .find(|d| d.split_ascii_whitespace().next().is_some_and(|name| name.eq_ignore_ascii_case("fullscreen")))
-                .map(str::to_string));
-            let same_origin = crate::frames::page_origin(parent) == crate::frames::page_origin(page);
-            let allowed = match directive {
-                Some(d) => {
-                    let values: Vec<&str> = d.split_ascii_whitespace().skip(1).collect();
-                    let child_origin = crate::frames::page_origin(page);
-                    values.is_empty() || values.iter().any(|v| {
-                        *v == "*" || v.eq_ignore_ascii_case("'src'")
-                            || v.eq_ignore_ascii_case("'self'") && same_origin
-                            || v.trim_end_matches('/').eq_ignore_ascii_case(&child_origin)
-                    })
-                }
-                None => parent.doc.attr(node, "allowfullscreen").is_some() || same_origin,
-            };
-            if !allowed { return false; }
-            child = parent;
-        }
-        true
+        self.permissions_policy_allows("fullscreen", true)
     }
     fn post_message(&mut self, target: u64, data: String, target_origin: String) {
         self.queue_message(target, data, target_origin);
