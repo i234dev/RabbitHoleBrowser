@@ -1,0 +1,183 @@
+//! Module scripts and `crossorigin` scripts are CORS requests: another origin
+//! is only read or run when its response allows it. Loopback servers only.
+
+use rabbithole_engine::{Engine, Page, Viewport};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const VIEWPORT: Viewport = Viewport { width: 800.0, height: 600.0 };
+
+/// (path with query, request head in lower case)
+type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+struct Server {
+    origin: String,
+    seen: Seen,
+}
+
+/// A response's content type, its extra header lines and its body.
+type Answer = (&'static str, String, String);
+
+fn serve(route: impl Fn(&str, &str) -> Answer + Send + Sync + 'static) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen: Seen = Default::default();
+    let (log, route) = (seen.clone(), Arc::new(route));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let (log, route) = (log.clone(), route.clone());
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push((path.clone(), head.clone()));
+                let (kind, mut headers, body) = route(&path, &head);
+                if !headers.contains("Cache-Control") {
+                    headers.push_str("Cache-Control: no-store\r\n");
+                }
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    Server { origin, seen }
+}
+
+/// The CORS headers a path asks for: `?star`, `?exact` (with credentials) or
+/// none.
+fn allow(path: &str, head: &str) -> String {
+    let query = path.split_once('?').map_or("", |(_, q)| q);
+    if query.starts_with("star") {
+        "Access-Control-Allow-Origin: *\r\n".into()
+    } else if query.starts_with("exact") {
+        let origin = head.lines().find_map(|l| l.strip_prefix("origin: ")).unwrap_or("null").trim();
+        format!("Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true\r\n")
+    } else {
+        String::new()
+    }
+}
+
+/// The other origin: modules of every type and classic scripts that record
+/// that they ran.
+fn other() -> Server {
+    serve(|path, head| {
+        let name = path.split('?').next().unwrap_or(path);
+        let (kind, body) = match name {
+            "/m.js" => ("text/javascript", "export const v = 'read';".to_string()),
+            "/d.json" => ("application/json", "{\"v\":\"read\"}".to_string()),
+            "/s.css" => ("text/css", ".read{color:red}".to_string()),
+            "/t.txt" => ("text/plain", "read".to_string()),
+            "/parent.js" => ("text/javascript", "import { v } from './m.js?exact&child'; window.ran.push(v);".to_string()),
+            _ => ("text/javascript", format!("(window.ran = window.ran || []).push('{}');", path.split_once('?').map_or("", |(_, q)| q))),
+        };
+        (kind, allow(path, head), body)
+    })
+}
+
+/// A page on its own origin with `body`.
+fn own(body: String) -> Server {
+    serve(move |path, _| match path.split('?').next().unwrap_or(path) {
+        "/m.js" => ("text/javascript", String::new(), "export const v = 'read';".into()),
+        "/login" => ("text/html", "Set-Cookie: strict=s; SameSite=Strict; Path=/\r\nSet-Cookie: lax=l; Path=/\r\n".into(), "in".into()),
+        _ => ("text/html", String::new(), body.clone()),
+    })
+}
+
+fn engine() -> Engine {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.loader.fetcher.cookies = Some(Arc::new(Mutex::new(rabbithole_net::cookies::CookieJar::new())));
+    engine
+}
+
+fn eval(engine: &Engine, page: &mut Page, js: &str) -> String {
+    engine.eval_in_page(page, js).trim_matches(|c| c == '\'' || c == '"').to_string()
+}
+
+fn wait(engine: &Engine, page: &mut Page, condition: &str) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if engine.eval_in_page(page, condition) == "true" {
+            return;
+        }
+        engine.tick(page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("condition did not settle: {condition}; console={:?}", page.take_console());
+}
+
+fn head_of(server: &Server, path: &str) -> String {
+    let seen = server.seen.lock().unwrap();
+    seen.iter().find(|(p, _)| p == path).unwrap_or_else(|| panic!("{path} was not requested: {:?}", seen.iter().map(|(p, _)| p).collect::<Vec<_>>())).1.clone()
+}
+
+const KINDS: [(&str, &str, &str); 4] = [
+    ("/m.js", "", "m.v"),
+    ("/d.json", "with { type: 'json' }", "m.default.v"),
+    ("/s.css", "with { type: 'css' }", "m.default.cssRules[0].selectorText.slice(1)"),
+    ("/t.txt", "with { type: 'text' }", "m.default"),
+];
+
+#[test]
+fn imports_of_another_origin_need_cors() {
+    let far = other();
+    let base = far.origin.clone();
+    let mut script = "<!doctype html><body><script>window.got = {}; window.done = 0;".to_string();
+    let mut statics = String::new();
+    let mut expected = Vec::new();
+    for (i, (path, attr, read)) in KINDS.iter().enumerate() {
+        let ty = attr.strip_prefix("with ").map_or(String::new(), |a| format!(", {{ with: {a} }}"));
+        for (answer, outcome) in [("none", "refused"), ("star", "read")] {
+            script.push_str(&format!("import('{base}{path}?{answer}&d'{ty}).then(m => got.d{i}{answer} = {read}, () => got.d{i}{answer} = 'refused').finally(() => done++);"));
+            statics.push_str(&format!("<script type=module onerror=\"got.s{i}{answer} = 'refused'; done++\">import * as m from '{base}{path}?{answer}&s' {attr}; got.s{i}{answer} = {read}; done++;</script>"));
+            expected.push((format!("d{i}{answer}"), outcome));
+            expected.push((format!("s{i}{answer}"), outcome));
+        }
+    }
+    let page_server = own(format!("{script}</script>{statics}"));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    // (A graph that fails to fetch leaves its inline script unrun.)
+    wait(&engine, &mut page, "done >= 12");
+    for _ in 0..100 {
+        engine.tick(&mut page);
+    }
+    for (key, outcome) in expected {
+        let got = eval(&engine, &mut page, &format!("String(got.{key})"));
+        let want = if outcome == "read" { "read" } else if got == "undefined" { "undefined" } else { "refused" };
+        assert_eq!(got, want, "{key}");
+    }
+    let head = head_of(&far, "/m.js?star&d");
+    assert!(head.contains("sec-fetch-mode: cors") && head.contains(&format!("origin: {}", page_server.origin)), "{head}");
+}
+
+/// The imports of a worker made from an object URL are its creator's origin's:
+/// another origin needs CORS and gets no cookies.
+#[test]
+fn imports_of_an_object_url_worker_are_requests_of_its_origin() {
+    let far = other();
+    let base = far.origin.clone();
+    let page_server = own(format!("<!doctype html><body><script>window.got = []; for (const q of ['none', 'star']) {{ \
+        const w = new Worker(URL.createObjectURL(new Blob([`import {{ v }} from '{base}/m.js?${{q}}'; postMessage(v)`], {{ type: 'text/javascript' }})), {{ type: 'module' }}); \
+        w.onmessage = () => got.push(q + ' read'); w.onerror = () => got.push(q + ' refused'); }}</script>"));
+    let mut engine = engine();
+    // Cookies of the other server's host (cookies do not tell ports apart).
+    let mut login = engine.load(&format!("{}/login", page_server.origin), VIEWPORT).unwrap();
+    engine.tick(&mut login);
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got.length === 2");
+    assert_eq!(eval(&engine, &mut page, "got.sort().join()"), "none refused,star read");
+    for q in ["none", "star"] {
+        let head = head_of(&far, &format!("/m.js?{q}"));
+        assert!(!head.contains("cookie:"), "{head}");
+        assert!(head.contains(&format!("origin: {}", page_server.origin)), "{head}");
+    }
+}

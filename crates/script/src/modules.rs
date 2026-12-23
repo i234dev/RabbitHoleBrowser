@@ -60,6 +60,9 @@ pub struct ModuleState {
     pub import_map_nodes: HashSet<NodeId>,
     /// Whether the document has been scanned for import maps at least once.
     pub scanned: bool,
+    /// Modules fetched with `crossorigin=use-credentials`: what they import
+    /// is requested with credentials too.
+    pub include_credentials: HashSet<String>,
     /// A module of the graph being loaded could not be fetched (an error
     /// event at the script element, not a reported exception).
     pub fetch_failed: bool,
@@ -559,7 +562,7 @@ pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value
         let resp = if local {
             crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}"))
         } else {
-            let mut request = module_request(&url, referer.clone(), ModuleKind::JavaScript).with_dest(destination).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+            let mut request = module_request(&url, referer.clone(), ModuleKind::JavaScript).with_dest(destination);
             if let Some((check, g)) = crate::csp::redirect_check(crate::csp::RedirectKind::Url("script-src-elem")) {
                 request.redirect_check = Some(check);
                 guard = Some(g);
@@ -604,7 +607,8 @@ pub(crate) fn worklet_function_native(realm: &mut Realm, _this: Value, args: &[V
     realm.eval(&format!("(function({params}) {{\n{source}\n}})"), &url)
 }
 
-/// A module script request with the document's referrer policy.
+/// A module script request with the document's referrer policy: a CORS
+/// request, as module scripts always are.
 fn module_request(url: &Url, referer: Url, kind: ModuleKind) -> rabbithole_net::Request {
     let policy = crate::window::request_referrer_policy();
     // The request's destination follows the module type: JSON and text
@@ -616,11 +620,10 @@ fn module_request(url: &Url, referer: Url, kind: ModuleKind) -> rabbithole_net::
         ModuleKind::Json => (rabbithole_net::Destination::Empty, Some("json")),
         ModuleKind::Text => (rabbithole_net::Destination::Empty, Some("text")),
     };
-    // Module scripts are fetched in `cors` mode with `same-origin` credentials.
     let mut request = rabbithole_net::Request::get(url.clone()).with_dest(dest).with_referer(referer).with_referrer_policy(policy);
     request.metadata_dest = name;
-    request.metadata_mode = Some("cors");
-    request.credentials = rabbithole_net::CredentialsMode::SameOrigin;
+    // (The environment that sends it says whose request it is.)
+    request.cors_from(false);
     request
 }
 
@@ -631,6 +634,16 @@ fn import_request(realm: &Realm, referrer: &str, url: &Url, kind: ModuleKind, no
     let mut request = module_request(url, referer, kind);
     if let Some(p) = state().borrow().script_referrer_policies.get(referrer).copied() {
         request.referrer_policy = p;
+    }
+    {
+        let state = state();
+        let mut st = state.borrow_mut();
+        if st.modules.include_credentials.contains(referrer) {
+            st.modules.include_credentials.insert(url.to_string());
+            if url.is_http() {
+                request.credentials = rabbithole_net::CredentialsMode::Include;
+            }
+        }
     }
     let guard = crate::csp::module_redirect_check(realm, kind.directive(), nonce).map(|(check, guard)| {
         request.redirect_check = Some(check);
