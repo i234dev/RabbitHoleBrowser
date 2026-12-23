@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 /// shared table, which allocates. On Android its 5 variables take 5 pthread
 /// keys, but only when the diagnostic `alloc-sample` feature is compiled in
 /// (the file is empty otherwise); release builds do not enable it.
-const ALLOWED: [&str; 4] = ["crates/js/src/alloc.rs", "crates/js/src/alloc_sample.rs", "crates/js/src/jit/windows_unwind.rs", "crates/js/src/tests_vm.rs"];
+/// `webgl/src/alloc_count.rs` is the counting allocator of that crate's unit
+/// tests and is called from inside the allocator too.
+const ALLOWED: [&str; 5] = ["crates/js/src/alloc.rs", "crates/js/src/alloc_sample.rs", "crates/js/src/jit/windows_unwind.rs", "crates/js/src/tests_vm.rs", "crates/webgl/src/alloc_count.rs"];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };

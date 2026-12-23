@@ -1,4 +1,4 @@
-//! Experimental, dependency-free software WebGL rendering. See README.md
+//! Experimental software WebGL rendering. See README.md
 //! for the supported GLSL subset and explicit implementation limits.
 #[cfg(test)]
 mod alloc_count;

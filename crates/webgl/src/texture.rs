@@ -1325,7 +1325,7 @@ impl Context {
 }
 
 #[cfg(test)]
-thread_local! {
+rabbithole_tls::thread_local! {
     pub(crate) static COMPLETE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

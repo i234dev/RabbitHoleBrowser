@@ -2664,6 +2664,9 @@ dependencies = [
 [[package]]
 name = "rabbithole-webgl"
 version = "0.2.80"
+dependencies = [
+ "rabbithole-tls",
+]
 
 [[package]]
 name = "rabbithole-wpt"

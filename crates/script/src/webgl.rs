@@ -122,7 +122,7 @@ fn unpremultiply_table() -> &'static [u8] {
 }
 
 #[cfg(test)]
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Number of drawing-buffer copies made on this thread.
     pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

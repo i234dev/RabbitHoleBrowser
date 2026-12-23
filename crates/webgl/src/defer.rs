@@ -19,7 +19,7 @@ pub(crate) const MAX_DEFERRED_COMMANDS: usize = 2048;
 /// Estimated bytes of old resource versions one list may keep alive.
 pub(crate) const MAX_DEFERRED_BYTES: usize = 64 << 20;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static RASTERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
