@@ -184,10 +184,11 @@ fn run_headless(args: Vec<String>) -> ExitCode {
     std::process::exit(code)
 }
 
-/// A further window; `--from-page` says its URLs are a page's links.
+/// A further window; `--from-page[=ORIGIN]` says its URLs are a page's links.
 fn run_window(rest: &[String], private: bool) -> Result<(), String> {
-    let from_page = rest.first().is_some_and(|arg| arg == "--from-page");
-    gui::run(rest[usize::from(from_page)..].to_vec(), gui::GuiOptions { private, new_window: true, from_page })
+    let from_page = rest.first().and_then(|arg| gui::from_page_arg(arg, private));
+    let urls = rest[usize::from(from_page.is_some())..].to_vec();
+    gui::run(urls, gui::GuiOptions { private, new_window: true, from_page })
 }
 
 fn run(args: &[String]) -> Result<(), String> {

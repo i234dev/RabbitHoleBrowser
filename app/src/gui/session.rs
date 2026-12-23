@@ -158,7 +158,7 @@ impl Session {
                 let _ = tx.send((tab, epoch, msg));
             }
         });
-        let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true, from_page: false }, profile, sink);
+        let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true, from_page: None }, profile, sink);
         app.lists_dir = dir;
         app.new_tab(None, false);
         let mut s = Session { app, rx, shots, owner, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
@@ -978,6 +978,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
 #[cfg(test)]
 mod initiator_tests {
     use super::*;
+    use rabbithole_engine::net::{Initiator, Url};
     use std::io::{Read, Write};
 
     /// Who a page's link was followed for is kept by back, reload and the
@@ -1020,11 +1021,20 @@ mod initiator_tests {
             "open {app}/set\nwait-load\nopen {other}/start\nwait-load\nclick-text go\nwait-load\nexpect-url /target\nopen {app}/other\nwait-load\nback\nwait-load\nexpect-url /target\nreload\nwait-load\n\
              open {other}/start\nwait-load\nclick 50 150\nwait 2\nclick-text open\nwait 2\nexpect-tabs 3"
         ));
+        // The link menu's "open in new tab".
+        let failed = failed + s.run_script(&format!("open {other}/start\nwait-load"));
+        s.app.follow_link(Url::parse_absolute(&format!("{app}/menu")).unwrap(), true);
+        let failed = failed + s.run_script("wait 2\nexpect-tabs 4");
         // A further window started with a page's link.
-        s.app.options.from_page = true;
+        s.app.options.from_page = crate::gui::from_page_arg("--from-page", false);
         s.app.start_urls = vec![format!("{app}/window")];
         s.app.open_initial_tabs();
-        let failed = failed + s.run_script("wait 2\nexpect-tabs 4");
+        let failed = failed + s.run_script("wait 2\nexpect-tabs 5");
+        // And with a link of the site itself, which its window knows.
+        s.app.options.from_page = crate::gui::from_page_arg(&format!("--from-page={app}"), false);
+        s.app.start_urls = vec![format!("{app}/own")];
+        s.app.open_initial_tabs();
+        let failed = failed + s.run_script("wait 2\nexpect-tabs 6");
         s.finish();
         assert_eq!(failed, 0);
         let seen = seen.lock().unwrap().clone();
@@ -1034,8 +1044,24 @@ mod initiator_tests {
         assert_eq!(of("/target"), [("l=1", "cross-site", from.as_str()); 3]);
         assert_eq!(of("/linked"), [("l=1", "cross-site", from.as_str())]);
         assert_eq!(of("/opened"), [("l=1", "cross-site", "")]);
+        assert_eq!(of("/menu"), [("l=1", "cross-site", from.as_str())]);
         assert_eq!(of("/window"), [("l=1", "cross-site", "")]);
+        assert_eq!(of("/own"), [("s=1; l=1", "same-origin", "")]);
         // A typed address stays the user's.
         assert_eq!(of("/other"), [("s=1; l=1", "none", "")]);
+    }
+
+    #[test]
+    fn a_further_window_takes_only_an_exact_web_origin_for_its_page() {
+        use crate::gui::from_page_arg;
+        let opaque = Some(Initiator::default());
+        let page = Url::parse_absolute("https://a.test:8443").unwrap();
+        assert_eq!(from_page_arg("--from-page=https://a.test:8443", false), Some(Initiator::of(&page)));
+        assert_eq!(from_page_arg("--from-page=https://a.test:8443", true), opaque);
+        for arg in ["--from-page", "--from-page=", "--from-page=null", "--from-page=https://a.test/path", "--from-page=https://u@a.test", "--from-page=file:///etc", "--from-page=rabbithole://settings", "--from-page=data:,x"] {
+            assert_eq!(from_page_arg(arg, false), opaque, "{arg}");
+        }
+        assert_eq!(from_page_arg("--from-pages", false), None);
+        assert_eq!(from_page_arg("https://a.test", false), None);
     }
 }

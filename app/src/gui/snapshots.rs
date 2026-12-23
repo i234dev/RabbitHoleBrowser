@@ -44,7 +44,7 @@ pub(super) fn headless_app(tag: &str) -> App {
     let _ = std::fs::remove_dir_all(&dir);
     let profile = Profile::at(&dir);
     let sink: super::content::Sink = Arc::new(|_, _, _| {});
-    App::new(Vec::new(), GuiOptions { private: false, new_window: true, from_page: false }, profile, sink)
+    App::new(Vec::new(), GuiOptions { private: false, new_window: true, from_page: None }, profile, sink)
 }
 
 /// Render HTML with our engine into a canvas.
@@ -448,7 +448,7 @@ fn session_restore_loads_only_the_active_tab() {
         .collect();
     crate::profile::Session { tabs, active: 1 }.save(&profile.session_path());
     let sink: super::content::Sink = Arc::new(|_, _, _| {});
-    let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: false, from_page: false }, profile, sink);
+    let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: false, from_page: None }, profile, sink);
     app.settings.restore_session = true;
     app.open_initial_tabs();
     assert_eq!(app.tabs.len(), 3);

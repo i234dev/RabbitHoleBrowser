@@ -1,6 +1,7 @@
 //! Mouse and keyboard handling on the UI thread. Chrome input is handled
 //! here; page input is forwarded to the tab's content thread.
 
+use rabbithole_engine::net::Initiator;
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::NodeId;
@@ -1036,8 +1037,8 @@ impl App {
             Action::NewTab => {
                 self.new_tab(None, false);
             }
-            Action::NewWindow => self.open_window(None, false, false),
-            Action::NewPrivateWindow => self.open_window(None, true, false),
+            Action::NewWindow => self.open_window(None, false, None),
+            Action::NewPrivateWindow => self.open_window(None, true, None),
             Action::CloseTabAt(i) => self.close_tab(i, event_loop),
             Action::SelectTab(i) => {
                 if i < self.tabs.len() {
@@ -1065,9 +1066,9 @@ impl App {
             Action::PrintPdf => self.print_pdf(),
             Action::Quit => self.shutdown(event_loop),
             Action::OpenInNewTab(u) => self.follow_link(u, true),
-            Action::OpenInNewWindow(u) => self.open_window(Some(&u.to_string()), false, true),
-            Action::OpenBookmarkWindow(u) => self.open_window(Some(&u.to_string()), false, false),
-            Action::OpenInPrivateWindow(u) => self.open_window(Some(&u.to_string()), true, true),
+            Action::OpenInNewWindow(u) => self.open_window(Some(&u.to_string()), false, Some(self.page_on_screen())),
+            Action::OpenBookmarkWindow(u) => self.open_window(Some(&u.to_string()), false, None),
+            Action::OpenInPrivateWindow(u) => self.open_window(Some(&u.to_string()), true, Some(Initiator::default())),
             Action::CopyLink(u) => self.clipboard_set(&u.to_string()),
             Action::SaveUrl(u) => self.send_active(ToContent::SaveUrl(u)),
             Action::CopySelection => self.send_active(ToContent::CopySelection),
@@ -1278,7 +1279,7 @@ impl App {
                         self.new_tab(None, false);
                         return;
                     }
-                    "n" => return self.open_window(None, shift, false),
+                    "n" => return self.open_window(None, shift, None),
                     "l" if self.ui_focus != UiFocus::Console => return self.focus_url_field(),
                     "k" | "e" if !shift => {
                         // Focus the address bar for a search.

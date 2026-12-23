@@ -169,8 +169,32 @@ pub struct GuiOptions {
     pub private: bool,
     /// An additional window (does not restore or save the session).
     pub new_window: bool,
-    /// The start URLs are links a page offered, not something typed.
-    pub from_page: bool,
+    /// Set when the start URLs are links a page offered, not something
+    /// typed: who that page is.
+    pub from_page: Option<Initiator>,
+}
+
+const FROM_PAGE: &str = "--from-page";
+
+/// `--from-page[=ORIGIN]` of a further window's command line. Only an exact
+/// http(s) origin names the page; anything else leaves it opaque, as does a
+/// private window.
+pub fn from_page_arg(arg: &str, private: bool) -> Option<Initiator> {
+    let rest = arg.strip_prefix(FROM_PAGE)?;
+    let origin = match rest.strip_prefix('=') {
+        None if rest.is_empty() => None,
+        None => return None,
+        Some(value) => Url::parse_absolute(value).filter(|url| !private && url.is_http() && url.origin() == value),
+    };
+    Some(origin.map_or_else(Initiator::default, |url| Initiator::of(&url)))
+}
+
+/// The argument that says `from` offered a further window's URL.
+fn from_page_flag(from: &Initiator, private: bool) -> String {
+    match from {
+        Initiator::Page(url) if url.is_http() && !private => format!("{FROM_PAGE}={}", url.origin()),
+        _ => FROM_PAGE.to_string(),
+    }
 }
 
 /// A busy content thread shows the "not responding" bar after this long.
@@ -1588,15 +1612,15 @@ impl App {
 
     /// Open a new browser window (a separate process sharing the profile)
     /// or a private window (a throwaway profile).
-    pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool, from_page: bool) {
+    pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool, from_page: Option<Initiator>) {
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => return self.set_status(format!("Could not open a window: {e}")),
         };
         let mut cmd = std::process::Command::new(exe);
         cmd.arg(if private { "--private" } else { "--new-window" });
-        if from_page {
-            cmd.arg("--from-page");
+        if let Some(from) = &from_page {
+            cmd.arg(from_page_flag(from, private));
         }
         if let Some(u) = url {
             cmd.arg(u);
@@ -1604,6 +1628,17 @@ impl App {
         if let Err(e) = cmd.spawn() {
             self.set_status(format!("Could not open a window: {e}"));
         }
+    }
+
+    /// Who the page on screen is, for a link of it opened in another window:
+    /// its http(s) origin, opaque for anything else.
+    pub(crate) fn page_on_screen(&self) -> Initiator {
+        let page = self.tabs.get(self.active)
+            .filter(|tab| !matches!(tab.source_at(tab.index).client, Initiator::Opaque(_)))
+            .and_then(|tab| tab.current_url.as_ref())
+            .filter(|url| url.is_http())
+            .and_then(|url| Url::parse_absolute(&url.origin()));
+        page.map_or_else(Initiator::default, |url| Initiator::of(&url))
     }
 
     pub(crate) fn update_title(&self) {
@@ -3508,8 +3543,8 @@ impl App {
         let explicit: Vec<String> = std::mem::take(&mut self.start_urls).into_iter().map(|u| self.resolve_input(&u)).collect();
         if !explicit.is_empty() {
             for (i, u) in explicit.iter().enumerate() {
-                match Url::parse(u).filter(|_| self.options.from_page) {
-                    Some(url) => self.open_link_tab(Request::get(url).from_client(Initiator::default())),
+                match self.options.from_page.clone().zip(Url::parse(u)) {
+                    Some((from, url)) => self.open_link_tab(Request::get(url).from_client(from)),
                     None => { self.new_tab(Some(u), i > 0); }
                 }
             }
