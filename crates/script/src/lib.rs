@@ -649,6 +649,7 @@ impl ScriptHost {
         );
         let state = Rc::new(RefCell::new(HostState {
             has_been_active: false,
+            activation_until: 0.0,
             indexed_db: None,
             wrappers: HashMap::default(),
             frame_retirement_epoch: 0,

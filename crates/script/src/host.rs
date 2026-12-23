@@ -104,6 +104,9 @@ pub struct ObserverReg {
 pub struct HostState {
     /// The document has had a user activation.
     pub(crate) has_been_active: bool,
+    /// When the document's own transient user activation ends, on the clock
+    /// of [`crate::env::HostEnv::now_ms`].
+    pub(crate) activation_until: f64,
     pub(crate) indexed_db: Option<crate::indexed_db::Binding>,
     pub wrappers: HashMap<NodeRef, ObjectId>,
     pub(crate) frame_retirement_epoch: u64,

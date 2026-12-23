@@ -43,7 +43,7 @@ use crate::gui::content::Pixels;
 use super::shm::SharedBuffer;
 use super::transport::Channel;
 use super::wire::{from_bytes, to_bytes, Encode, Writer};
-use crate::gui::browsing_context::{BlankOrigin, ContextBackend, WindowBinding};
+use crate::gui::browsing_context::{ContextBackend, WindowBinding};
 use crate::gui::content::{now_ms, spawn_worker_thread, ContentConfig, DownloadHook, Frame, FromContent, Inbox, Sink, ToContent, VideoLayer};
 
 #[cfg(target_os = "android")]
