@@ -315,6 +315,12 @@ impl App {
                 self.touch.finger = Some(f);
             }
             TouchPhase::Ended => {
+                let Some(f) = self.touch.finger.filter(|f| f.id == touch.id) else { return };
+                let slop = (TOUCH_SLOP * self.ui_scale()) as f64;
+                if !f.crossed && !f.consumed && !f.popup && touch::lifted_outside_slop((f.start.x, f.start.y), (pos.x, pos.y), slop) {
+                    // No move told of this swipe: the release stands in for it.
+                    self.handle_touch(Touch { phase: TouchPhase::Moved, ..touch }, event_loop);
+                }
                 let Some(mut f) = self.touch.finger.filter(|f| f.id == touch.id) else { return };
                 if f.touching && !f.consumed && f.crossed && !f.dragging && !f.page_owned {
                     // Lifted while the page was still being asked: decide now

@@ -79,6 +79,15 @@ pub fn allows_pan(bits: u8, vertical: bool) -> bool {
 #[cfg(any(test, target_os = "android"))]
 pub const TOUCH_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Whether a finger that never left the tap slop while it was down lifted
+/// outside it. On a fast swipe the system may deliver no move between the
+/// press and the release, or only moves at the press position: the release
+/// is then the only sign of the drag, and it must not click.
+#[cfg(any(test, target_os = "android"))]
+pub fn lifted_outside_slop(start: (f64, f64), end: (f64, f64), slop: f64) -> bool {
+    (end.0 - start.0).hypot(end.1 - start.1) > slop
+}
+
 /// Who a finger's gesture belongs to once it left the tap slop.
 #[cfg(any(test, target_os = "android"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -392,6 +401,16 @@ mod tests {
 
     fn ms(t: Instant, n: u64) -> Instant {
         t + Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_swipe_seen_only_at_its_release_is_not_a_tap() {
+        // Taken from a phone: press, one move at the same place, release.
+        assert!(lifted_outside_slop((540.0, 555.0), (540.0, 1887.0), 24.0));
+        assert!(lifted_outside_slop((900.0, 555.0), (100.0, 555.0), 24.0));
+        // A finger that rests or trembles still taps.
+        assert!(!lifted_outside_slop((540.0, 555.0), (540.0, 555.0), 24.0));
+        assert!(!lifted_outside_slop((540.0, 555.0), (550.0, 570.0), 24.0));
     }
 
     #[test]
