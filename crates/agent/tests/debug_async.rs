@@ -69,7 +69,7 @@ impl Server {
     fn release(&self) { let (lock, changed) = &*self.release; *lock.lock().unwrap() = true; changed.notify_all(); }
     fn url(&self, path: &str) -> String { format!("http://{}{path}", self.address) }
     fn agent(&self) -> Agent {
-        let mut agent = Agent::new(Config { settle_cap: Duration::from_millis(500), ..Config::default() });
+        let mut agent = Agent::new(Config { settle_cap: Duration::from_millis(500), allow_local: true, ..Config::default() });
         call(&mut agent, "open", &json!({"url":self.url("/")})).unwrap();
         agent
     }
@@ -224,7 +224,7 @@ fn debug_async_http_timeout_does_not_wait_for_a_held_response_or_cancel_it() {
 #[test]
 fn debug_pumps_iframe_and_image_ready_events_and_cancels_foreign_open() {
     let server = Server::new();
-    let mut agent = Agent::new(Config { images: true, settle_cap: Duration::from_millis(500), ..Config::default() });
+    let mut agent = Agent::new(Config { images: true, settle_cap: Duration::from_millis(500), allow_local: true, ..Config::default() });
     call(&mut agent, "open", &json!({"url":server.url("/")})).unwrap();
     let result = eval(&mut agent, "new Promise((r,j)=>{const f=document.createElement('iframe');f.onload=()=>r(7);f.onerror=()=>j(new Error('frame failed'));f.src='/next';document.body.appendChild(f)})", 1000);
     assert!(result.contains("\n7\n"), "{result}");

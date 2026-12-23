@@ -8,6 +8,7 @@
 //! redirect semantics for scripts (`cors`), plus WebSocket (`websocket`)
 //! and EventSource (`eventsource`) clients.
 
+pub mod access;
 pub mod url;
 mod idna_table;
 pub mod psl;
@@ -38,6 +39,7 @@ pub mod blocker;
 pub mod orb;
 mod rec;
 
+pub use access::{is_public_ip, local_refusal, may_load_file, AccessPolicy};
 pub use url::{percent_decode, percent_encode_component, site_of, site_key, Url};
 pub use broker::{AbortHandle, BrokeredResponse, BrokeredSocket, LocalNetworkBroker, NetworkBroker, SocketWriter};
 pub use cookies::{Cookie, CookieBroker, CookieContext, CookieJar, LocalCookieBroker};

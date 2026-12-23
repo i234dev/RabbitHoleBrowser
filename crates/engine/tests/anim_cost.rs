@@ -50,7 +50,7 @@ fn animated_frame_cost() {
     }
     html += "</div>";
     let mut engine = Engine::new_bundled_fonts_only();
-    let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    let mut page = engine.load_html(&html, Url::parse("file:///page.html").unwrap(), Viewport { width: 800.0, height: 600.0 });
     let mut canvas = Canvas::new(800, 600);
     let _ = engine.render_damage(&mut page, &mut canvas);
     println!("items={} gifs={nimg} paras={paras}", page.display_list.items.len());

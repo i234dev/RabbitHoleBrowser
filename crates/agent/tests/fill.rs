@@ -83,7 +83,7 @@ fn html(body: &'static str) -> Option<(u16, &'static str, Vec<u8>, Vec<(String, 
 }
 
 fn agent() -> Agent {
-    Agent::new(Config { profile_dir: None, settle_cap: Duration::from_secs(3), ..Config::default() })
+    Agent::new(Config { profile_dir: None, settle_cap: Duration::from_secs(3), allow_local: true, ..Config::default() })
 }
 
 fn ok(a: &mut Agent, tool: &str, args: Value) -> String {

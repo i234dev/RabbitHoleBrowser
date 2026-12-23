@@ -4,6 +4,7 @@
 //! priority-ordered wait queue for those slots, and fallback to HTTP/1.1
 //! on any HTTP/2 protocol failure.
 
+use crate::access::AccessPolicy;
 use crate::h1::{self, H1Body, H1Conn};
 use crate::h2::{H2Conn, H2Error, StreamPriority};
 use crate::transport::{self, Alpn, Stream};
@@ -183,11 +184,15 @@ fn await_response_start(io: &mut io::BufReader<Stream>, token: &CancelToken, lim
 pub enum ClientError {
     Timeout,
     Io(String),
+    /// Refused by the access policy; the text is the whole message.
+    Blocked(String),
 }
 
 impl From<io::Error> for ClientError {
     fn from(e: io::Error) -> Self {
-        if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock {
+        if let Some(message) = transport::refusal(&e) {
+            ClientError::Blocked(message)
+        } else if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock {
             ClientError::Timeout
         } else {
             ClientError::Io(e.to_string())
@@ -284,6 +289,8 @@ pub struct Client {
     /// Plain-http origins spoken to with HTTP/2 prior knowledge (tests).
     pub(crate) h2c: Mutex<HashSet<String>>,
     pub stats: Stats,
+    /// Applied to every new connection, so pools belong to one policy.
+    access: Option<Arc<AccessPolicy>>,
     /// One-shot scheduling control; absent from production builds.
     #[cfg(test)]
     after_h2_miss: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -312,9 +319,15 @@ impl Client {
             limiter: Limiter { st: Mutex::new((HashMap::new(), 0)), cv: Condvar::new(), per_host: per_host.max(1) },
             h2c: Mutex::new(HashSet::new()),
             stats: Stats::default(),
+            access: None,
             #[cfg(test)]
             after_h2_miss: Mutex::new(None),
         }
+    }
+
+    /// A client whose connections obey `access`.
+    pub(crate) fn restricted(per_host: usize, access: Arc<AccessPolicy>) -> Client {
+        Client { access: Some(access), ..Client::new(per_host) }
     }
 
     /// Whether `url`'s origin currently has a usable HTTP/2 connection
@@ -550,7 +563,7 @@ impl Client {
                 let no_h2 = self.origins.lock().unwrap().get(key).map(|o| o.no_h2).unwrap_or(false);
                 let port = req.url.port.or(req.url.default_port()).unwrap_or(80);
                 let alpn = if no_h2 { Alpn::Http1 } else { Alpn::H2OrHttp1 };
-                let connected = transport::connect(&req.url.scheme, &req.url.host, port, alpn, timeout);
+                let connected = transport::connect_with(&req.url.scheme, &req.url.host, port, alpn, timeout, self.access.as_deref());
                 let connected = match connected {
                     Ok(c) => c,
                     Err(e) => {

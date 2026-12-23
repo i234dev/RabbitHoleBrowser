@@ -257,6 +257,9 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
     let url = if raw.is_empty() { None } else {
         Some(crate::host::in_entry_realm(realm, || crate::host::resolve_url(&raw)).ok_or_else(|| crate::misc::dom_exception(realm, "SyntaxError", "Invalid URL passed to window.open."))?)
     };
+    if url.as_ref().is_some_and(|url| with_env(|env| env.refuses_local(url))) {
+        return Ok(Value::Null);
+    }
     let noreferrer = feature(&features, "noreferrer");
     let noopener = noreferrer || feature(&features, "noopener");
     if !noopener {

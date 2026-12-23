@@ -2547,6 +2547,9 @@ fn base_target(doc: &Document) -> Option<String> {
 /// choosing a navigable"): the current one, a frame ancestor, a named frame
 /// or popup, or a new popup when the embedder keeps them.
 fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<String>, noopener: bool, noreferrer: bool) {
+    if with_env(|env| env.refuses_local(&url)) {
+        return;
+    }
     let name = target.unwrap_or_default();
     let lower = name.to_ascii_lowercase();
     if name.is_empty() || lower == "_self" {

@@ -619,6 +619,9 @@ impl EngineEnv<'_> {
 
     fn navigate_form_request(&mut self, form: NodeId, submitter: Option<NodeId>, request: Option<Request>) {
         let Some(request) = request else { return };
+        if self.page.refuses_local(&request.url) {
+            return;
+        }
         let doc = &self.page.doc;
         let target = submitter.and_then(|node| doc.attr(node, "formtarget")).or_else(|| doc.attr(form, "target")).filter(|name| !name.is_empty()).map(str::to_owned);
         let rel = doc.attr(form, "rel").unwrap_or("").to_owned();
@@ -1320,6 +1323,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
         req.opaque_client = self.page.frame_origin_sandboxed;
+        if self.page.refuses_local(&req.url) {
+            return Err(rabbithole_net::local_refusal(&req.url));
+        }
         if !req.url.is_http() && req.url.scheme != "data" && req.url.scheme != "file" {
             return Err(format!("unsupported scheme {}", req.url.scheme));
         }
@@ -1359,7 +1365,9 @@ impl HostEnv for EngineEnv<'_> {
         req.url.is_http().then(|| self.engine.loader.fetcher.fetch_api_stream_async(req))
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
-        Some(self.engine.loader.fetcher.clone())
+        let mut fetcher = self.engine.loader.fetcher.clone();
+        fetcher.local_files = self.page.local_files;
+        Some(fetcher)
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
         Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, Some(&self.page.url), None))
@@ -1425,7 +1433,13 @@ impl HostEnv for EngineEnv<'_> {
     fn set_user_activation(&mut self, remaining_ms: f64) {
         self.page.script.user_activation_until = (remaining_ms > 0.0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(remaining_ms as u64));
     }
+    fn refuses_local(&mut self, url: &Url) -> bool {
+        self.page.refuses_local(url)
+    }
     fn download_link(&mut self, url: Url, policy: rabbithole_net::ReferrerPolicy) {
+        if self.page.refuses_local(&url) {
+            return;
+        }
         let active = self.page.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now());
         let request = Request::get(url).with_dest(rabbithole_net::Destination::Empty)
             .with_referer(self.page.navigation_source_url()).with_referrer_policy(policy).with_user_activation(active);
@@ -1436,6 +1450,9 @@ impl HostEnv for EngineEnv<'_> {
         }
     }
     fn navigate(&mut self, url: Url, replace: bool) {
+        if self.page.refuses_local(&url) {
+            return;
+        }
         self.page.script.pending_navigation = Some(PendingNavigation {
             request: Request::get(url).with_referer(self.page.navigation_source_url()).with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active()),
             replace,
@@ -1714,6 +1731,9 @@ impl HostEnv for EngineEnv<'_> {
         if self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_TOP_NAVIGATION != 0
             && id != self.page.frame_id && self.frame_parent(id).is_none() && !self.engine.frames.borrow().is_aux(id) { return; }
         if let Some(u) = self.page.resolve(url) {
+            if self.page.refuses_local(&u) {
+                return;
+            }
             if id == self.page.frame_id {
                 self.navigate(u, false);
             } else if self.engine.frames.borrow().is_aux(id) {
@@ -3006,6 +3026,9 @@ impl Engine {
             let ev = if sheet && self.loader.load_stylesheets {
                 if !page.doc.blocked_sheets.is_empty() && page.doc.blocked_sheets.contains(&n) {
                     // Refused by Content Security Policy or integrity.
+                    "error"
+                } else if !page.local_files && key.starts_with("file:") {
+                    // Never fetched: see `Loader::may_use`.
                     "error"
                 } else if !caches.css.contains_key(&key) {
                     // Not fetched (yet): the next flush that collects it fires.

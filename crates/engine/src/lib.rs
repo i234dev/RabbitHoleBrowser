@@ -548,12 +548,26 @@ impl Loader {
         self.element_referrer_policies.get(&url.to_string()).copied().or(self.referrer_policy).unwrap_or_default()
     }
 
+    /// Only local documents use `file:` resources. The network refuses the
+    /// others' fetches; this also keeps them from what a `file:` document
+    /// left in the caches shared with them.
+    fn may_use(&self, url: &Url) -> bool {
+        url.scheme != "file" || self.fetcher.local_files
+    }
+
+    /// This loader for the requests of `page`, as far as `file:` goes.
+    pub(crate) fn for_files_of(&self, page: &Page) -> Loader {
+        let mut loader = self.clone();
+        loader.fetcher.local_files = page.local_files;
+        loader
+    }
+
     /// Bind to `page` for loading its frames' documents: the initiator
     /// and referrer policy only (no element attributes to collect; each
     /// new document binds its own).
     pub(crate) fn bound_to_frames_of(&self, page: &Page) -> Loader {
         let initiator = page.srcdoc.as_ref().map(|s| s.fallback_base.clone()).unwrap_or_else(|| page.location_url());
-        Loader { initiator: Some(initiator), referrer_policy: Some(page.referrer_policy), element_referrer_policies: Arc::default(), ..self.clone() }
+        Loader { initiator: Some(initiator), referrer_policy: Some(page.referrer_policy), element_referrer_policies: Arc::default(), ..self.for_files_of(page) }
     }
 
     /// Bind to `page` for its subresource requests.
@@ -565,7 +579,7 @@ impl Loader {
             initiator: Some(initiator),
             referrer_policy: Some(page.referrer_policy),
             element_referrer_policies: Arc::new(element_referrer_policies(&page.doc, &page.base_url)),
-            ..self.clone()
+            ..self.for_files_of(page)
         }
     }
 }
@@ -686,6 +700,8 @@ pub struct LoadedPage {
     pub url: Url,
     pub base_url: Url,
     srcdoc: Option<Arc<SrcdocDocument>>,
+    /// See [`Page::local_files`].
+    local_files: bool,
     pub doc: Document,
     pub title: String,
     pub status: u16,
@@ -958,8 +974,17 @@ impl Loader {
         let base = doc.find_element("base").and_then(|b| doc.attr(b, "href")).and_then(|h| fallback.join(h)).unwrap_or_else(|| fallback.clone());
         // An about:srcdoc document's requests come from its creator.
         let srcdoc = url.scheme == "about" && url.path == "srcdoc";
-        let initiator = if srcdoc && fallback_base.as_ref().is_some_and(|b| b.is_http()) { fallback_base.clone() } else { Some(url.clone()) };
+        let initiator = if srcdoc && fallback_base.as_ref().is_some_and(|b| b.is_http() || b.scheme == "file") { fallback_base.clone() } else { Some(url.clone()) };
+        // A file: document is local, an about: one inherits from the loader's
+        // document (the operator's own for a top level one), no other is.
+        let mut fetcher = self.fetcher.clone();
+        fetcher.local_files = match url.scheme.as_str() {
+            "file" => true,
+            "about" | "rabbithole" => self.fetcher.local_files,
+            _ => false,
+        };
         let bound = Loader {
+            fetcher,
             initiator,
             referrer_policy: document_referrer_policy(&doc).or(inherited),
             element_referrer_policies: Arc::new(element_referrer_policies(&doc, &base)),
@@ -1067,6 +1092,7 @@ impl Loader {
             url,
             base_url,
             srcdoc: None,
+            local_files: self.fetcher.local_files,
             doc,
             title,
             status: 200,
@@ -1104,6 +1130,12 @@ impl Loader {
     /// and `<link>` elements it refuses are left out (links are not even
     /// fetched) and listed in `refused`, as are sheets failing integrity.
     fn collect_stylesheets_with(&self, doc: &Document, base: &Url, env: MediaEnv, mut deferred: Option<&mut Vec<CssRequest>>, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
+        // A restricted context loads a document's sheets in its name, so that
+        // a web page's requests never pass for the operator's.
+        if let Some(document) = origin.filter(|o| self.fetcher.net.access().is_some() && self.initiator.as_ref() != Some(*o)) {
+            let bound = Loader { initiator: Some(document.clone()), ..self.clone() };
+            return bound.collect_stylesheets_with(doc, base, env, deferred, origin, csp, refused);
+        }
         #[derive(Clone, PartialEq, Eq, Hash)]
         enum Src {
             Inline(String, Option<String>),
@@ -1178,6 +1210,8 @@ impl Loader {
         for root in doc.connected_shadow_roots() {
             scan(root, Some(root), &mut sources, &mut link_integrity);
         }
+
+        sources.retain(|(src, ..)| !matches!(src, Src::Link(url, _) if !self.may_use(url)));
 
         // Content Security Policy (`style-src-elem`): refused elements are
         // dropped before anything is fetched.
@@ -1424,7 +1458,7 @@ impl Loader {
             .iter()
             .enumerate()
             .filter_map(|(i, r)| match r {
-                Rule::Import { href, query, layer, supported } => css_import_url(sheet_url, href).map(|u| (i, u, query.clone(), layer.clone(), *supported)),
+                Rule::Import { href, query, layer, supported } => css_import_url(sheet_url, href).filter(|u| self.may_use(u)).map(|u| (i, u, query.clone(), layer.clone(), *supported)),
                 _ => None,
             })
             .collect();
@@ -1494,7 +1528,7 @@ impl Loader {
             }
             let Some(choice) = images::select_image(doc, n, viewport, self.device_pixel_ratio, self.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url)) else { continue };
             let Some(url) = base.join(&choice.url) else { continue };
-            if url.scheme == "javascript" {
+            if url.scheme == "javascript" || !self.may_use(&url) {
                 continue;
             }
             wanted.push((n, url, choice.density));
@@ -1554,7 +1588,7 @@ impl Loader {
         let pairs: Vec<(String, Url)> = keys
             .into_iter()
             .filter_map(|k| Url::parse_absolute(&k).map(|u| (k, u)))
-            .filter(|(_, u)| u.scheme != "javascript")
+            .filter(|(_, u)| u.scheme != "javascript" && self.may_use(u))
             .collect();
         let urls: Vec<Url> = pairs.iter().map(|(_, u)| u.clone()).collect();
         let caches = self.fetch_images_with_hints(&urls, None);
@@ -1928,6 +1962,7 @@ impl Loader {
                 break;
             }
         }
+        picked.retain(|(_, url)| self.may_use(url));
         FontPick { picked, credentialed, integrity }
     }
 
@@ -2245,6 +2280,12 @@ impl Drop for LivePage {
 
 pub struct Page {
     live: LivePage,
+    /// May this document read and navigate to `file:` URLs? Only local
+    /// documents, and those inheriting from one.
+    pub(crate) local_files: bool,
+    /// The last local resource refused to this document. Embedders report it
+    /// from here: a page can write anything to its console.
+    refused_local: Option<Url>,
     /// The document's referrer policy (`Referrer-Policy` header, then
     /// `<meta name=referrer>`), for the navigations it starts.
     pub referrer_policy: rabbithole_net::ReferrerPolicy,
@@ -2372,6 +2413,24 @@ pub struct Page {
 enum UnloadArena {
     Queued(rabbithole_script::AuxiliaryDocument),
     Running(rabbithole_script::AuxiliaryDocument),
+}
+
+impl Page {
+    /// Whether this document is refused `url` because it is a local resource;
+    /// says so in the page's console.
+    pub(crate) fn refuses_local(&mut self, url: &Url) -> bool {
+        let refused = url.scheme == "file" && !self.local_files;
+        if refused {
+            self.script.console.push(("error".into(), rabbithole_net::local_refusal(url)));
+            self.refused_local = Some(url.clone());
+        }
+        refused
+    }
+
+    /// Take the last local resource this document was refused, if any.
+    pub fn take_refused_local(&mut self) -> Option<Url> {
+        self.refused_local.take()
+    }
 }
 
 impl Page {
@@ -2611,6 +2670,7 @@ impl Engine {
             return false;
         }
         let mut fetcher = self.loader.fetcher.clone();
+        fetcher.local_files = page.local_files;
         fetcher.max_body = 4 * 1024 * 1024;
         let policy = page.referrer_policy;
         let results = fetcher.fetch_many_with_policy(&urls, 4, Destination::Style, Some(&page.url), &|_| policy);
@@ -2669,7 +2729,10 @@ impl Engine {
             also.extend(page.resources.waiting_families().cloned());
             also.extend(page.resources.requested.iter().cloned());
             let registered = page.incr.registered_faces();
-            let (mut loaded, fetch) = self.loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
+            // (The cache is shared with other documents: see `may_use`.)
+            let bound = if self.loader.fetcher.net.access().is_some() { Some(self.loader.bound_to(page)) } else { (!page.local_files).then(|| self.loader.for_files_of(page)) };
+            let loader = bound.as_ref().unwrap_or(&self.loader);
+            let (mut loaded, fetch) = loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
             // `font-display: fallback` / `optional` past their swap period.
             loaded.retain(|f| !page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
             if !fetch.urls.is_empty() {
@@ -2781,6 +2844,8 @@ impl Engine {
         let style_refusals = std::mem::take(&mut loaded.style_refusals);
         let mut page = Page {
             live: LivePage::new(),
+            local_files: loaded.local_files && !frame.as_ref().is_some_and(|f| f.origin_sandboxed),
+            refused_local: None,
             referrer_policy,
             csp_headers: loaded.csp_headers,
             permissions_policy: loaded.permissions_policy,
@@ -2854,6 +2919,7 @@ impl Engine {
             page.frames.isolated_opaque = true;
             page.frame_origin = Some("null".into());
             page.frame_origin_sandboxed = true;
+            page.local_files = false;
             page.frame_forms_disabled = true;
             page.frame_scripts_disabled = true;
         }
@@ -2870,6 +2936,8 @@ impl Engine {
             if let Some(context) = &self.window_context {
                 if page.url.scheme == "about" && page.url.path == "blank" {
                     if let Some(info) = context.host.info(context.id) {
+                        // A popup inherits from the document that opened it.
+                        page.local_files &= info.opener.is_none() && info.origin == "null";
                         page.frame_origin = Some(info.origin);
                         page.inherit_about_base(info.base_url);
                     }
@@ -2904,7 +2972,7 @@ impl Engine {
         if !csp.is_empty() {
             let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
             refusals.clear();
-            page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, page_media_env(page, self.scripting, self.device_pixel_ratio), Some(&origin), &csp, &mut refusals);
+            page.sheets = self.loader.for_files_of(page).collect_stylesheets(&page.doc, &page.base_url, page_media_env(page, self.scripting, self.device_pixel_ratio), Some(&origin), &csp, &mut refusals);
             page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
             let mut found = Vec::new();
             for n in page.doc.descendants(Document::ROOT) {
@@ -4117,6 +4185,9 @@ impl Page {
         }
         let target = meta_refresh_target(self, scripting, immediate_only)?;
         self.script.declarative_refresh_document = Some(self.doc.weak_identity());
+        if self.refuses_local(&target) {
+            return None;
+        }
         Some(PendingNavigation {
             reload_srcdoc: false,
             request: Request::get(target).with_referer(self.url.clone()).with_referrer_policy(self.referrer_policy).with_user_activation(false),

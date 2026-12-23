@@ -314,6 +314,8 @@ claude mcp add rabbithole -- /path/to/rabbithole mcp             # MCP server
 
 The MCP server gives agents a semantic snapshot of the page with element refs,
 actions on those refs and a read mode; see [docs/AI_INTERFACE.md](docs/AI_INTERFACE.md).
+By default agent mode only reaches public web addresses: add `--allow-local` for
+a local development server and `--allow-file` for local files.
 Keyboard shortcuts, all CLI commands and the MCP tool list are in
 [docs/usage.md](docs/usage.md). The full feature list is in
 [docs/features.md](docs/features.md).

@@ -64,7 +64,9 @@ AGENT / MCP OPTIONS:
     --no-robots           With --bot: keep the bot identity but do not check robots.txt
     --ephemeral           In-memory profile (default: <profile>/agent, persistent)
     --profile <DIR>       Profile directory for the default context
-    --allow <D1,D2>       Only load these domains
+    --allow <D1,D2>       Only load these domains (and their subdomains)
+    --allow-local         Also reach localhost and private network addresses (blocked by default)
+    --allow-file          Allow file: URLs (blocked by default; web pages can never read them)
     --live                Serve a live view of the agent's tab on a local HTTP port
     --timeout <MS>        Cap of the auto-wait after loads and actions (default 5000)
 

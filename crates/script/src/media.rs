@@ -323,7 +323,13 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
             None => return Ok(Value::str("blob URL not found")),
         }
     } else {
-        let fetcher = with_env(|env| env.media_fetcher()).unwrap_or_else(rabbithole_net::Fetcher::isolated);
+        // A realm without a fetcher (a removed frame) must not get one that
+        // ignores the page's network restrictions; `data:` needs no network.
+        let fetcher = match with_env(|env| env.media_fetcher()) {
+            Some(fetcher) => fetcher,
+            None if url.starts_with("data:") => rabbithole_net::Fetcher::isolated(),
+            None => return Ok(Value::str("media cannot be loaded in this document")),
+        };
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
         let dest = if video_element { rabbithole_net::Destination::Video } else { rabbithole_net::Destination::Audio };
         PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, dest }) as Arc<dyn ByteFetcher> }

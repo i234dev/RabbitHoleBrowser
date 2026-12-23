@@ -31,7 +31,7 @@ fn page_with(engine: &mut Engine, n: usize) -> (rabbithole_engine::Page, Vec<std
         html += &format!("<img src='file://{}' width=60 height=40 style='display:block'>", p.display());
         files.push(p);
     }
-    let page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    let page = engine.load_html(&html, Url::parse("file:///page.html").unwrap(), Viewport { width: 800.0, height: 600.0 });
     (page, files)
 }
 

@@ -2,6 +2,7 @@
 //! referrer policy, Sec-Fetch-*, CORS for scripts) on top of the HTTP
 //! cache (`cache`) and the connection layer (`client`: HTTP/2 + HTTP/1.1).
 
+use crate::access::AccessPolicy;
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
 use crate::broker::{BrokeredResponse, NetworkBroker};
@@ -606,6 +607,7 @@ impl From<ClientError> for FetchError {
         match e {
             ClientError::Timeout => FetchError::Timeout,
             ClientError::Io(m) => FetchError::Io(m),
+            ClientError::Blocked(m) => FetchError::Other(m),
         }
     }
 }
@@ -947,6 +949,7 @@ pub struct NetContext {
     /// Parsed robots.txt per origin (bot profile).
     pub robots: crate::robots::RobotsCache,
     revalidating: Mutex<HashSet<String>>,
+    access: Option<Arc<AccessPolicy>>,
 }
 
 impl std::fmt::Debug for NetContext {
@@ -958,7 +961,7 @@ impl std::fmt::Debug for NetContext {
 impl NetContext {
     /// A fresh context with the given cache.
     pub fn new(cache: Option<Arc<HttpCache>>) -> NetContext {
-        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), orb_media: Default::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()) }
+        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), orb_media: Default::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()), access: None }
     }
 
     /// The process-wide default context: memory cache (64 MB) backed by
@@ -966,29 +969,51 @@ impl NetContext {
     /// (memory only) or `RH_HTTP_CACHE=0` (no cache).
     pub fn shared() -> Arc<NetContext> {
         static CTX: OnceLock<Arc<NetContext>> = OnceLock::new();
-        CTX.get_or_init(|| {
-            let off = |n: &str| std::env::var(n).map(|v| v == "0" || v.eq_ignore_ascii_case("off")).unwrap_or(false);
-            let cache = if off("RH_HTTP_CACHE") {
-                None
-            } else if off("RH_DISK_CACHE") {
-                Some(Arc::new(HttpCache::memory(64 << 20)))
-            } else {
-                match platform_cache_dir() {
-                    Some(dir) => {
-                        // Cached responses may vary on the User-Agent without
-                        // saying so: key the disk cache to its family (the
-                        // version token is dropped so releases keep it).
-                        let ua = default_user_agent();
-                        let identity = ua.rsplit_once(" RabbitHole/").map_or(ua, |(base, _)| base);
-                        Some(Arc::new(HttpCache::with_disk_identity(64 << 20, &dir, 256 << 20, identity)))
-                    }
-                    None => Some(Arc::new(HttpCache::memory(64 << 20))),
-                }
-            };
-            Arc::new(NetContext::new(cache))
-        })
-        .clone()
+        CTX.get_or_init(|| Arc::new(NetContext::new(default_cache(false)))).clone()
     }
+
+    /// A context limited by `policy`: its own connections, preflight and
+    /// robots caches. Unless the policy allows local addresses, the HTTP
+    /// cache is separate too (in a sibling directory), because the shared
+    /// one may hold responses obtained from private hosts.
+    pub fn restricted(policy: impl Into<Arc<AccessPolicy>>) -> Arc<NetContext> {
+        static PUBLIC: OnceLock<Option<Arc<HttpCache>>> = OnceLock::new();
+        let policy = policy.into();
+        let cache = if policy.allows_local() {
+            NetContext::shared().cache.clone()
+        } else {
+            PUBLIC.get_or_init(|| default_cache(true)).clone()
+        };
+        let mut ctx = NetContext::new(cache);
+        ctx.client = Arc::new(Client::restricted(6, policy.clone()));
+        ctx.access = Some(policy);
+        Arc::new(ctx)
+    }
+
+    /// The restrictions of this context, if any.
+    pub fn access(&self) -> Option<&Arc<AccessPolicy>> {
+        self.access.as_ref()
+    }
+}
+
+fn default_cache(public_only: bool) -> Option<Arc<HttpCache>> {
+    let off = |n: &str| std::env::var(n).map(|v| v == "0" || v.eq_ignore_ascii_case("off")).unwrap_or(false);
+    if off("RH_HTTP_CACHE") {
+        return None;
+    }
+    let dir = if off("RH_DISK_CACHE") { None } else { platform_cache_dir() };
+    let Some(mut dir) = dir else { return Some(Arc::new(HttpCache::memory(64 << 20))) };
+    if public_only {
+        let mut name = dir.file_name().unwrap_or_default().to_os_string();
+        name.push("-public");
+        dir.set_file_name(name);
+    }
+    // Cached responses may vary on the User-Agent without saying so: key the
+    // disk cache to its family (the version token is dropped so releases keep
+    // it).
+    let ua = default_user_agent();
+    let identity = ua.rsplit_once(" RabbitHole/").map_or(ua, |(base, _)| base);
+    Some(Arc::new(HttpCache::with_disk_identity(64 << 20, &dir, 256 << 20, identity)))
 }
 
 #[derive(Debug, Clone)]
@@ -1036,6 +1061,9 @@ pub struct Fetcher {
     pub observer: Option<NetObserver>,
     /// Receives a [`TimingEvent`] per HTTP request (Resource Timing).
     pub timing: Option<TimingObserver>,
+    /// Whether `file:` URLs may be read at all. Cleared for the fetches of
+    /// documents that are not local (see [`crate::may_load_file`]).
+    pub local_files: bool,
 }
 
 /// One finished HTTP request, for a network log.
@@ -1187,6 +1215,7 @@ impl Default for Fetcher {
             log: None,
             observer: None,
             timing: None,
+            local_files: true,
         }
     }
 }
@@ -1226,6 +1255,11 @@ impl Fetcher {
     fn check_robots(&self, req: &Request) -> Result<(), FetchError> {
         let top_level = req.dest == Destination::Document && req.mode.is_none_or(|m| m == RequestMode::Navigate);
         if !self.respect_robots || !top_level || !req.url.is_http() || req.url.path == "/robots.txt" {
+            return Ok(());
+        }
+        // The request itself reports the refusal; do not remember the origin
+        // as having no rules.
+        if self.net.access().is_some_and(|a| a.check_url(&req.url).is_err()) {
             return Ok(());
         }
         let origin = req.url.origin();
@@ -1592,10 +1626,18 @@ impl Fetcher {
     pub fn fetch(&self, url: &Url) -> Result<Response, FetchError> {
         match url.scheme.as_str() {
             "http" | "https" => self.request(&Request::get(url.clone())),
-            "file" => match &self.network_broker {
-                Some(broker) => broker.read_file(url),
-                None => self.fetch_file(url),
-            },
+            "file" => {
+                if !self.local_files {
+                    return Err(FetchError::Other(crate::access::local_refusal(url)));
+                }
+                if let Some(access) = self.net.access() {
+                    access.check_file_from(None).map_err(FetchError::Other)?;
+                }
+                match &self.network_broker {
+                    Some(broker) => broker.read_file(url),
+                    None => self.fetch_file(url),
+                }
+            }
             "data" => fetch_data(url),
             "about" => {
                 if url.path == "blank" || url.path.is_empty() {
@@ -1616,12 +1658,29 @@ impl Fetcher {
         }
     }
 
+    /// A non-http request: `file:` URLs are for the operator and for `file:`
+    /// documents, never for web pages.
+    fn fetch_local(&self, req: &Request) -> Result<Response, FetchError> {
+        if req.url.scheme == "file" {
+            let opaque = req.opaque_client.then(Url::default);
+            let initiator = opaque.as_ref().or(req.initiator.as_ref()).or(req.referer.as_ref());
+            // A policy goes first: its refusal names the flag it lacks.
+            if let Some(access) = self.net.access() {
+                access.check_file_from(initiator).map_err(FetchError::Other)?;
+            }
+            if !crate::access::may_load_file(initiator) {
+                return Err(FetchError::Other(crate::access::local_refusal(&req.url)));
+            }
+        }
+        self.fetch(&req.url)
+    }
+
     /// Perform an arbitrary request (GET/POST/...): redirects (303 and
     /// 301/302 on POST become GET, as in browsers), cookies (SameSite
     /// aware), referrer policy, HTTP cache, HTTP/2 when available.
     pub fn request(&self, req: &Request) -> Result<Response, FetchError> {
         if !req.url.is_http() {
-            return self.fetch(&req.url);
+            return self.fetch_local(req);
         }
         self.check_robots(req)?;
         let Some(log) = self.log.clone() else { return self.request_inner(req) };
@@ -1672,7 +1731,7 @@ impl Fetcher {
         }
         if !req.url.is_http() {
             if req.url.scheme == "data" || req.url.scheme == "about" || req.url.scheme == "file" {
-                let r = self.fetch(&req.url)?;
+                let r = self.fetch_local(&req)?;
                 return Ok(ApiResponse { url_list: vec![r.url.clone()], response: r, kind: ResponseType::Basic, redirected: false });
             }
             return Err(FetchError::UnsupportedScheme(req.url.scheme.clone()));
@@ -1706,7 +1765,7 @@ impl Fetcher {
     /// and the cache are handled like `request`.
     pub fn request_stream(&self, req: &Request) -> Result<StreamedResponse, FetchError> {
         if !req.url.is_http() {
-            let r = self.fetch(&req.url)?;
+            let r = self.fetch_local(req)?;
             let len = r.body.len() as u64;
             return Ok(StreamedResponse {
                 url: r.url,
@@ -1745,7 +1804,7 @@ impl Fetcher {
             return Err(FetchError::Other("downloads are performed by the browser process".into()));
         }
         if !req.url.is_http() {
-            let resp = self.fetch(&req.url)?;
+            let resp = self.fetch_local(req)?;
             std::fs::write(dest, &resp.body).map_err(|e| FetchError::Io(e.to_string()))?;
             progress(resp.body.len() as u64, Some(resp.body.len() as u64));
             return Ok(Response { body: Vec::new(), ..resp });
@@ -2142,6 +2201,10 @@ impl Fetcher {
                 if let Some(last) = url_list.last_mut() {
                     *last = url.clone();
                 }
+            }
+            // Every hop, before the cache, cookies or the network.
+            if let Some(access) = self.net.access() {
+                access.check_url(&url).map_err(FetchError::Other)?;
             }
             let referer = referrer_source.as_ref().and_then(|r| cors::referrer_for(r, &url, policy));
             referrer_source = referer.as_deref().and_then(Url::parse_absolute);

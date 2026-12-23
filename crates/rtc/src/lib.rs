@@ -6,6 +6,7 @@ pub use certificate::Certificate;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
@@ -37,7 +38,14 @@ pub enum PeerEvent {
 /// A full application message must fit both the send buffer and the negotiated limit.
 pub const MESSAGE_CAPACITY: u32 = 256 * 1024;
 
+/// The addresses bound by this process' live peers: always reachable, so
+/// that connections within one page work under a destination filter.
+static OWN_SOCKETS: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
+
+type DestinationFilter = Box<dyn Fn(SocketAddr) -> bool + Send>;
+
 pub struct Peer {
+    destinations: Option<DestinationFilter>,
     rtc: Rtc,
     sockets: Vec<(SocketAddr, UdpSocket)>,
     channels: HashMap<u32, ChannelId>,
@@ -122,9 +130,11 @@ impl Peer {
             let candidate = Candidate::host(addr, "udp").map_err(io::Error::other)?;
             if rtc.add_local_candidate(candidate).is_some() {
                 sockets.push((addr, socket));
+                OWN_SOCKETS.lock().unwrap().push(addr);
             }
         }
         Ok(Self {
+            destinations: None,
             rtc,
             sockets,
             channels: HashMap::new(),
@@ -136,6 +146,16 @@ impl Peer {
             application: false,
             selected_pair: None,
         })
+    }
+
+    /// Drop datagrams to addresses `allowed` refuses, other than the
+    /// sockets of this process' own peers.
+    pub fn set_destination_filter(&mut self, allowed: impl Fn(SocketAddr) -> bool + Send + 'static) {
+        self.destinations = Some(Box::new(allowed));
+    }
+
+    fn may_send(&self, to: SocketAddr) -> bool {
+        self.destinations.as_ref().is_none_or(|allowed| allowed(to) || OWN_SOCKETS.lock().unwrap().contains(&to))
     }
 
     fn allocate_handle(&mut self) -> io::Result<u32> {
@@ -355,7 +375,7 @@ impl Peer {
                 }
                 Output::Transmit(t) => {
                     // The current socket backend gathers UDP host candidates.
-                    if t.proto != Protocol::Udp { continue; }
+                    if t.proto != Protocol::Udp || !self.may_send(t.destination) { continue; }
                     if let Some((_, socket)) =
                         self.sockets.iter().find(|(addr, _)| *addr == t.source)
                     {
@@ -404,6 +424,17 @@ impl Peer {
             }
         }
         Ok(events)
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let mut own = OWN_SOCKETS.lock().unwrap();
+        for (addr, _) in &self.sockets {
+            if let Some(i) = own.iter().position(|a| a == addr) {
+                own.swap_remove(i);
+            }
+        }
     }
 }
 
@@ -535,5 +566,66 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn public_only() -> impl Fn(SocketAddr) -> bool + Send + 'static {
+        let policy = rabbithole_net::AccessPolicy::new(false, false, Vec::new());
+        move |to| policy.check_datagram(to)
+    }
+
+    fn connect(a: &mut Peer, b: &mut Peer) {
+        a.add_channel(ChannelConfig::default()).unwrap();
+        let offer = a.create_offer().unwrap();
+        let answer = b.answer_offer(&offer).unwrap();
+        a.accept_answer(&answer).unwrap();
+    }
+
+    #[test]
+    fn a_filtered_peer_still_reaches_peers_of_its_own_process() {
+        let interfaces = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let mut a = Peer::bind(&interfaces).unwrap();
+        let mut b = Peer::bind(&interfaces).unwrap();
+        a.set_destination_filter(public_only());
+        b.set_destination_filter(public_only());
+        connect(&mut a, &mut b);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(8), "no connection");
+            a.poll().unwrap();
+            if b.poll().unwrap().iter().any(|e| matches!(e, PeerEvent::Open { .. })) { return; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_filtered_peer_sends_nothing_to_a_foreign_local_socket() {
+        let interfaces = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        for filtered in [false, true] {
+            let service = UdpSocket::bind("127.0.0.1:0").unwrap();
+            service.set_nonblocking(true).unwrap();
+            let mut a = Peer::bind(&interfaces).unwrap();
+            let mut b = Peer::bind(&interfaces).unwrap();
+            if filtered { a.set_destination_filter(public_only()); }
+            connect(&mut a, &mut b);
+            let port = service.local_addr().unwrap().port();
+            a.add_candidate(&format!("candidate:1 1 udp 2122260223 127.0.0.1 {port} typ host")).unwrap();
+            let start = Instant::now();
+            let mut received = false;
+            while !received && start.elapsed() < Duration::from_secs(2) {
+                a.poll().unwrap();
+                received = service.recv_from(&mut [0; 2048]).is_ok();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(received, !filtered);
+        }
+    }
+
+    #[test]
+    fn dropped_peers_leave_the_own_socket_registry() {
+        let peer = Peer::bind(&[IpAddr::V4(Ipv4Addr::LOCALHOST)]).unwrap();
+        let addr = peer.sockets[0].0;
+        assert!(OWN_SOCKETS.lock().unwrap().contains(&addr));
+        drop(peer);
+        assert!(!OWN_SOCKETS.lock().unwrap().contains(&addr));
     }
 }

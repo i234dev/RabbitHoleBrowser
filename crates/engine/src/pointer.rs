@@ -1480,7 +1480,7 @@ impl Engine {
             } else if button == BUTTON_AUXILIARY {
                 let prevented = self.dispatch_into(page, &mut out, c, "auxclick", counted_mouse(x, y, button, m, count));
                 if !prevented && out.navigation.is_none() {
-                    if let Some(url) = page.link_of(c) {
+                    if let Some(url) = page.link_of(c).filter(|url| !page.refuses_local(url)) {
                         action = ClickAction::Navigate { url, new_tab: true };
                     }
                 }
@@ -1747,7 +1747,7 @@ impl Engine {
                 }
                 ClickAction::Changed
             }
-            "a" | "area" => match page.link_of(a) {
+            "a" | "area" => match page.link_of(a).filter(|url| !page.refuses_local(url)) {
                 Some(url) => {
                     let blank = page.doc.attr(a, "target").map(|t| t.eq_ignore_ascii_case("_blank")).unwrap_or(false);
                     ClickAction::Navigate { url, new_tab: m.ctrl || m.meta || blank }
