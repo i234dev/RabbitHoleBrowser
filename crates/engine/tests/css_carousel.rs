@@ -151,3 +151,21 @@ fn the_links_of_a_scroll_target_group_follow_a_page_that_scrolls_leftwards() {
         const out = [v()]; scrollTo(-800, 0); out.push(v()); scrollTo(-1600, 0); out.push(v()); out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "caa|bca|bbc");
 }
+
+#[test]
+fn a_scroll_marker_works_in_a_vertical_writing_mode() {
+    let (e, mut page) = load(
+        "<!doctype html><style>html { writing-mode: vertical-rl } body { margin: 0 } #s { width: 100px; height: 100px; overflow: auto; scroll-marker-group: after } \
+         #s::scroll-marker-group { display: flex } #s > div { width: 100px } #s > div + div { width: 60px } \
+         #s > div::scroll-marker { content: ''; width: 20px; height: 20px; background: red } \
+         #s > div::scroll-marker:target-current { background: green }</style><div id=s><div id=a></div><div id=b></div><div id=c></div></div>",
+    );
+    let marker = rabbithole_css::PseudoElement::parse_carousel("::scroll-marker").unwrap();
+    let js = "[s.scrollLeft, ...[...s.children].map(d => getComputedStyle(d, '::scroll-marker').backgroundColor === 'rgb(0, 128, 0)' ? 'c' : '-')].join('')";
+    assert_eq!(eval(&e, &mut page, js), "0c--");
+    let b = page.doc.element_by_id("b").unwrap();
+    let r = page.layout.pseudo_box_rect(b, marker).unwrap();
+    click(&e, &mut page, r.x + r.w / 2.0, r.y + r.h / 2.0);
+    // The right side of the second box is at the right of the scrollport.
+    assert_eq!(eval(&e, &mut page, js), "-100-c-");
+}

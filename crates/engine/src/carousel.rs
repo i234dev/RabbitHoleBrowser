@@ -110,6 +110,7 @@ fn box_under(page: &Page, x: f32, y: f32) -> Option<(NodeId, CarouselPart, u32)>
             }
         }
         let mut columns = 0;
+        let (x, y) = b.to_contents((x, y));
         for child in &b.children {
             find(child, x, y, columns, out);
             if matches!(child.pseudo, Some(PseudoElement::Carousel(c)) if c.part == CarouselPart::ColumnMarker) {
@@ -352,11 +353,11 @@ impl Engine {
             CarouselPart::Marker => {
                 let Some((&origin, _)) = page.styles.carousel.iter().find(|(&n, c)| c.group.is_some() && group_markers(page, n).contains(&node)) else { return true };
                 let Some(s) = self.carousel_scroller(page, origin) else { return true };
-                let Some(rect) = page.layout.box_of(&page.doc, node).map(|b| b.rect) else { return true };
-                let wanted = |at: f32, offset: f32, range: (f32, f32)| (at + offset).clamp(range.0, range.1);
+                let Some((_, rect)) = page.layout.box_in_document(&page.doc, node) else { return true };
+                let at = s.start_position(rect);
                 let to = (
-                    if s.x.1 > s.x.0 { wanted(rect.x - s.port.x, s.shown.0, s.x) } else { s.offset.0 },
-                    if s.y.1 > s.y.0 { wanted(rect.y - s.port.y, s.shown.1, s.y) } else { s.offset.1 },
+                    if s.x.1 > s.x.0 { at.0.clamp(s.x.0, s.x.1) } else { s.offset.0 },
+                    if s.y.1 > s.y.0 { at.1.clamp(s.y.0, s.y.1) } else { s.offset.1 },
                 );
                 self.set_element_scroll(page, origin, to.0, to.1);
                 let offset = self.carousel_scroller(page, origin).map_or(to, |s| s.offset);
@@ -447,15 +448,10 @@ impl Engine {
         let mut best: Option<((f32, f32), NodeId)> = None;
         let vertical = scroller.y.1 > scroller.y.0;
         for &marker in markers {
-            let Some(target) = page.layout.box_of(&page.doc, marker) else { continue };
-            // (The boxes are where the scroll position now shows them; the
-            // distance is from where a smooth scroll will end.)
-            let (at, shown, offset, range) = if vertical {
-                (target.rect.y - scroller.port.y, scroller.shown.1, scroller.offset.1, scroller.y)
-            } else {
-                (target.rect.x - scroller.port.x, scroller.shown.0, scroller.offset.0, scroller.x)
-            };
-            let wanted = at + shown;
+            let Some((_, rect)) = page.layout.box_in_document(&page.doc, marker) else { continue };
+            // (The distance is from where a smooth scroll will end.)
+            let at = scroller.start_position(rect);
+            let (wanted, offset, range) = if vertical { (at.1, scroller.offset.1, scroller.y) } else { (at.0, scroller.offset.0, scroller.x) };
             let distance = ((wanted.clamp(range.0, range.1) - offset).abs(), (wanted - offset).abs());
             if best.is_none_or(|(d, _)| distance.0 < d.0 - 0.5 || (distance.0 < d.0 + 0.5 && distance.1 < d.1)) {
                 best = Some((distance, marker));
@@ -482,6 +478,14 @@ struct Scroller {
 }
 
 impl Scroller {
+    /// The scroll position that shows `rect` (where it is now, on the page)
+    /// at the start of the scrollport: its right side when the contents
+    /// extend to the left.
+    fn start_position(&self, rect: rabbithole_gfx::Rect) -> (f32, f32) {
+        let x = if self.x.0 < 0.0 { rect.right() - self.port.right() } else { rect.x - self.port.x };
+        (x + self.shown.0, rect.y - self.port.y + self.shown.1)
+    }
+
     fn can_scroll(&self, direction: ButtonDirection) -> bool {
         match direction {
             ButtonDirection::Up => self.offset.1 > self.y.0 + 0.5,

@@ -832,6 +832,14 @@ impl LayoutBox {
         }
     }
 
+    /// A point in the coordinates of this box, in those of its contents
+    /// (which a writing mode wrapper turns).
+    pub fn to_contents(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let Some(m) = &self.wm_transform else { return (x, y) };
+        let p = rabbithole_gfx::path::transform_point(&rabbithole_gfx::path::invert(m), rabbithole_gfx::Point::new(x, y));
+        (p.x, p.y)
+    }
+
     /// Padding box rectangle.
     pub fn padding_rect(&self) -> Rect {
         let b = &self.style.border_width;
