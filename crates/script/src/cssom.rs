@@ -4569,8 +4569,14 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             let words: Vec<String> = declared(s, "baseline-source").map(String::from).into_iter().chain(align).chain(shift).collect();
             if words.is_empty() { "baseline".into() } else { words.join(" ") }
         }
-        "filter" => effects::filters(&s.filters, s.color),
-        "backdrop-filter" => effects::filters(&s.backdrop_filters, s.color),
+        "filter" | "backdrop-filter" => {
+            let list = if prop == "filter" { &s.filters } else { &s.backdrop_filters };
+            // A value that names `currentcolor` is resolved again when it is
+            // inherited, so its stored colors are right (one mixed with
+            // another color is not the element's color).
+            let named = s.current_color_deps.as_ref().is_some_and(|d| d.iter().any(|(n, _)| *n == prop));
+            effects::filters(list, (!named).then_some(s.color))
+        }
         "box-shadow" => effects::shadows(&s.box_shadow, true),
         "border-shape" => shapes::border_computed(s.border_shape.as_deref()),
         "clip-path" => match s.clip_path.as_deref() {

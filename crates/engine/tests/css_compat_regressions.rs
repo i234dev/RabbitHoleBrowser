@@ -3801,3 +3801,13 @@ fn background_layers_blend_with_the_color_but_not_the_page() {
     assert_eq!(pixel(10), 0x000000);
     assert_eq!(pixel(50), 0xffff00);
 }
+
+#[test]
+fn a_mixed_currentcolor_shadow_keeps_its_mix_in_the_computed_filter() {
+    let (e, mut page) = load("<!doctype html><div style='color: red'><div id=t style='filter: drop-shadow(color-mix(in srgb, currentcolor, blue) 1px 1px)'></div></div><div style='color: red; filter: drop-shadow(1px 1px)'><div id=u style='color: lime; filter: inherit'></div></div>");
+    let js = "['t', 'u'].map(i => getComputedStyle(document.getElementById(i)).filter).join('|')";
+    let out = eval(&e, &mut page, js);
+    let (mixed, followed) = out.split_once('|').unwrap();
+    assert!(!mixed.contains("255, 0, 0"), "{mixed}");
+    assert!(followed.contains("0, 255, 0"), "{followed}");
+}
