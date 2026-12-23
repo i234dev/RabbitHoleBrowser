@@ -2005,10 +2005,10 @@ impl App {
             ("pause", Some(id)) => self.downloads.pause(id),
             ("resume", Some(id)) => self.resume_download(id),
             ("retry", Some(id)) => {
-                if let Some(u) = self.downloads.get(id).and_then(|d| Url::parse(&d.url)) {
+                if let Some((u, source)) = self.downloads.get(id).and_then(|d| Some((Url::parse(&d.url)?, d.source.clone()))) {
                     self.downloads.remove(id);
                     self.save_downloads();
-                    self.start_download(u);
+                    self.spawn_download(source.request(u));
                 }
             }
             ("open", Some(id)) => {
@@ -2064,8 +2064,12 @@ impl App {
 
     /// Download a URL directly (save link / image as, retry).
     pub(crate) fn start_download(&mut self, url: Url) {
+        self.spawn_download(Request::get(url).from_client(Initiator::Browser));
+    }
+
+    fn spawn_download(&mut self, request: Request) {
         let sink = self.sink.clone();
-        loader::spawn_download(self.engine.loader.clone(), Request::get(url).from_client(Initiator::Browser), self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
+        loader::spawn_download(self.engine.loader.clone(), request, self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
     }
 
     fn resume_download(&mut self, id: u64) {
@@ -2077,9 +2081,9 @@ impl App {
         d.control.pause.store(false, std::sync::atomic::Ordering::SeqCst);
         d.state = DownloadState::InProgress;
         d.sample = None;
-        let (path, control) = (d.path.clone(), d.control.clone());
+        let (path, control, source) = (d.path.clone(), d.control.clone(), d.source.clone());
         let sink = self.sink.clone();
-        loader::spawn_resume(self.engine.loader.clone(), url, path, id, control, move |e| sink(0, 0, FromContent::Download(e)));
+        loader::spawn_resume(self.engine.loader.clone(), url, source, path, id, control, move |e| sink(0, 0, FromContent::Download(e)));
     }
 
     /// A new document was committed on a tab's content thread.
@@ -2933,13 +2937,15 @@ impl App {
                 self.sync_view(i);
                 self.request_redraw();
             }
-            DownloadEvent::Started { id, url, filename, path, total, resumable, control } => {
+            DownloadEvent::Started { id, url, filename, path, total, resumable, control, source } => {
                 if let Some(d) = self.downloads.get_mut(id) {
                     // A retried / resumed entry.
                     d.total = total;
                     d.state = DownloadState::InProgress;
                 } else {
-                    self.downloads.items.push(DownloadItem::new(id, url, filename.clone(), path, total, resumable, control));
+                    let mut item = DownloadItem::new(id, url, filename.clone(), path, total, resumable, control);
+                    item.source = source;
+                    self.downloads.items.push(item);
                 }
                 #[cfg(target_os = "android")]
                 {

@@ -260,7 +260,7 @@ impl EntrySource {
         request.from_client(self.client.clone())
     }
 
-    fn save(&self) -> String {
+    pub(crate) fn save(&self) -> String {
         let (kind, url) = match &self.client {
             Initiator::Browser => ("b", None),
             Initiator::Page(url) => ("p", Some(url)),
@@ -271,7 +271,7 @@ impl EntrySource {
     }
 
     /// Parse the fields of a `from` line; anything unreadable is opaque.
-    fn load(fields: &str) -> EntrySource {
+    pub(crate) fn load(fields: &str) -> EntrySource {
         let mut f = fields.split('\t');
         let (kind, url, referrer) = (f.next(), f.next().and_then(Url::parse_absolute), f.next().and_then(Url::parse_absolute));
         let client = match (kind, url) {
