@@ -248,7 +248,7 @@ struct AsyncScriptFetch {
 
 /// Async scripts share a fetch per URL and fallback encoding.
 struct AsyncScriptLoads {
-    queued: VecDeque<(Url, Option<&'static str>, Vec<ScriptSource>)>,
+    queued: VecDeque<(Url, Vec<ScriptSource>)>,
     in_flight: Vec<AsyncScriptFetch>,
     ready: VecDeque<ScriptSource>,
     next_poll: f64,
@@ -268,12 +268,12 @@ impl AsyncScriptLoads {
                 loads.ready.push_back(script);
                 continue;
             };
-            let index = *indices.entry((url.clone(), script.script_encoding)).or_insert_with(|| {
+            let index = *indices.entry((url.clone(), script.script_encoding, script.cors)).or_insert_with(|| {
                 let i = loads.queued.len();
-                loads.queued.push_back((url.clone(), script.script_encoding, Vec::new()));
+                loads.queued.push_back((url.clone(), Vec::new()));
                 i
             });
-            loads.queued[index].2.push(script);
+            loads.queued[index].1.push(script);
         }
         loads.start_fetches(loader, initiator);
         loads
@@ -282,9 +282,9 @@ impl AsyncScriptLoads {
     fn start_fetches(&mut self, loader: &Loader, initiator: &Url) {
         const MAX_CONCURRENT_SCRIPTS: usize = 6;
         while self.in_flight.len() < MAX_CONCURRENT_SCRIPTS {
-            let Some((url, encoding, scripts)) = self.queued.pop_front() else { break };
-            let blocking = scripts.first().is_some_and(|s| s.render_blocking);
-            let response = loader.fetch_async_script(url, initiator, encoding, blocking);
+            let Some((url, scripts)) = self.queued.pop_front() else { break };
+            // Grouped by what the request depends on: any of them will do.
+            let response = loader.fetch_async_script(url, initiator, &scripts[0]);
             self.in_flight.push(AsyncScriptFetch { scripts, response });
         }
     }
@@ -710,6 +710,56 @@ impl EngineEnv<'_> {
             Some(pseudo) => style.pseudo_custom_property(node, pseudo, name),
             None => style.custom_property(node, name),
         }
+    }
+}
+
+/// What a document with the serialized origin `origin` may see of one of
+/// its requests (times in ms since `clock`).
+fn resource_timing_record(e: rabbithole_net::TimingEvent, origin: &str, clock: std::time::Instant) -> rabbithole_script::ResourceTiming {
+    let ms = |at: std::time::Instant| at.saturating_duration_since(clock).as_secs_f64() * 1000.0;
+    let readable = e.cors_same_origin(origin);
+    let detail = (e.status != 0 && e.timing_allowed(origin)).then(|| rabbithole_script::TimingDetail {
+        redirected: e.redirected,
+        body_size: e.content_length.unwrap_or(0),
+        content_encoding: e.content_encoding.clone(),
+    });
+    rabbithole_script::ResourceTiming {
+        name: e.request_url.to_string(),
+        initiator_type: if e.beacon { "beacon" } else { match e.dest {
+            rabbithole_net::Destination::Image => "img",
+            rabbithole_net::Destination::Style => "link",
+            rabbithole_net::Destination::Script => "script",
+            rabbithole_net::Destination::Font => "css",
+            rabbithole_net::Destination::IFrame => "iframe",
+            rabbithole_net::Destination::Frame => "frame",
+            rabbithole_net::Destination::Audio => "audio",
+            rabbithole_net::Destination::Video => "video",
+            _ => "other",
+        } },
+        render_blocking: e.render_blocking,
+        start_ms: ms(e.started),
+        response_ms: ms(e.response_at),
+        status: if readable { e.status } else { 0 },
+        content_type: if readable { e.content_type } else { String::new() },
+        detail,
+    }
+}
+
+/// A script host request must say whose it is (an initiator or referrer)
+/// or how it is made (a mode): one with neither would pass for one the
+/// browser itself started.
+pub(crate) fn lacks_client(req: &Request) -> bool {
+    req.initiator.is_none() && req.referer.is_none() && req.mode.is_none()
+}
+
+pub(crate) const NO_CLIENT: &str = "request without a client refused";
+
+impl EngineEnv<'_> {
+    /// The fetcher for this document's requests.
+    fn document_fetcher(&self) -> rabbithole_net::Fetcher {
+        let mut fetcher = self.engine.loader.fetcher.clone();
+        crate::report_timings_to(&mut fetcher, &self.page.resource_timings);
+        fetcher
     }
 }
 
@@ -1322,6 +1372,9 @@ impl HostEnv for EngineEnv<'_> {
         self.page.requested_scroll = Some((x, y));
     }
     fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
+        if lacks_client(&req) {
+            return Err(NO_CLIENT.into());
+        }
         req.opaque_client = self.page.frame_origin_sandboxed;
         if self.page.refuses_local(&req.url) {
             return Err(rabbithole_net::local_refusal(&req.url));
@@ -1331,16 +1384,16 @@ impl HostEnv for EngineEnv<'_> {
         }
         // Waiting for the network is not script time.
         let t = std::time::Instant::now();
-        let r = self.engine.loader.fetcher.request(&req).map_err(|e| e.to_string());
+        let r = self.document_fetcher().request(&req).map_err(|e| e.to_string());
         rabbithole_script::exclude_from_watchdog(t.elapsed());
         r
     }
     fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         req.opaque_client = self.page.frame_origin_sandboxed;
-        if !req.url.is_http() {
+        if !req.url.is_http() || lacks_client(&req) {
             return None;
         }
-        let fetcher = self.engine.loader.fetcher.clone();
+        let fetcher = self.document_fetcher();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(fetcher.request(&req).map_err(|e| e.to_string()));
@@ -1349,10 +1402,10 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn fetch_background_xhr(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
         req.opaque_client = self.page.frame_origin_sandboxed;
-        if !req.url.is_http() {
+        if !req.url.is_http() || lacks_client(&req) {
             return None;
         }
-        let fetcher = self.engine.loader.fetcher.clone();
+        let fetcher = self.document_fetcher();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = fetcher.request(&req).map_err(|error| error.to_string());
@@ -1362,10 +1415,10 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn fetch_background_stream(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         req.opaque_client = self.page.frame_origin_sandboxed;
-        req.url.is_http().then(|| self.engine.loader.fetcher.fetch_api_stream_async(req))
+        (req.url.is_http() && !lacks_client(&req)).then(|| self.document_fetcher().fetch_api_stream_async(req))
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
-        let mut fetcher = self.engine.loader.fetcher.clone();
+        let mut fetcher = self.document_fetcher();
         fetcher.local_files = self.page.local_files;
         Some(fetcher)
     }
@@ -2343,7 +2396,7 @@ impl Engine {
             }
         }
         if !asyncs.is_empty() {
-            page.script.async_scripts = Some(Box::new(AsyncScriptLoads::new(asyncs, &self.loader, &page.url)));
+            page.script.async_scripts = Some(Box::new(AsyncScriptLoads::new(asyncs, &self.script_loader(page), &page.url)));
         }
         page.script.pending_scripts = Some(classic.into_iter().chain(deferred).collect());
         true
@@ -2537,13 +2590,24 @@ impl Engine {
         }
     }
 
+    /// The engine's loader, reporting to the page's Resource Timing.
+    fn script_loader(&self, page: &Page) -> Loader {
+        let mut loader = self.loader.clone();
+        crate::report_timings_to(&mut loader.fetcher, &page.resource_timings);
+        loader
+    }
+
     fn tick_async_scripts(&self, page: &mut Page) -> ScriptOutcome {
         if page.script.pending_scripts.is_some() || page.script.host.is_none() {
             return ScriptOutcome::default();
         }
+        if page.script.async_scripts.is_none() {
+            return ScriptOutcome::default();
+        }
+        let loader = self.script_loader(page);
         let Some(loads) = page.script.async_scripts.as_mut() else { return ScriptOutcome::default() };
         let now = self.start.elapsed().as_secs_f64() * 1000.0;
-        loads.poll(&self.loader, &page.url, now);
+        loads.poll(&loader, &page.url, now);
         let Some(script) = loads.ready.pop_front() else { return ScriptOutcome::default() };
         let mut host = page.script.host.take().expect("checked above");
         Self::run_load_time_script(&mut host, &mut EngineEnv { engine: self, page }, script);
@@ -2695,47 +2759,25 @@ impl Engine {
         ScriptOutcome::default()
     }
 
-    /// Resource Timing: hand finished subresource fetches to the top-level
-    /// page (frames' fetches included; one lock when nothing finished).
+    /// Resource Timing: hand the document's finished fetches to it (one
+    /// lock when nothing finished). What the document may see of each is
+    /// decided here, before any script.
     pub(crate) fn deliver_resource_timings(&self, page: &mut Page) {
-        if page.frame_depth != 0 {
+        // Without a realm yet, the records wait for it (the queue is bounded
+        // and goes with the document).
+        if page.script.host.is_none() {
             return;
         }
         let events = {
-            let mut queue = self.loader.resource_timings.lock().unwrap();
+            let mut queue = page.resource_timings.lock().unwrap();
             if queue.is_empty() {
                 return;
             }
             std::mem::take(&mut *queue)
         };
         let Some(mut host) = page.script.host.take() else { return };
-        let ms = |at: std::time::Instant| at.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
-        let records: Vec<_> = events.into_iter().map(|e| rabbithole_script::ResourceTiming {
-            name: e.request_url.to_string(),
-            url: e.url.to_string(),
-            initiator_type: if e.beacon { "beacon" } else { match e.dest {
-                rabbithole_net::Destination::Image => "img",
-                rabbithole_net::Destination::Style => "link",
-                rabbithole_net::Destination::Script => "script",
-                rabbithole_net::Destination::Font => "css",
-                rabbithole_net::Destination::IFrame => "iframe",
-                rabbithole_net::Destination::Frame => "frame",
-                rabbithole_net::Destination::Audio => "audio",
-                rabbithole_net::Destination::Video => "video",
-                _ => "other",
-            } },
-            render_blocking: e.render_blocking,
-            start_ms: ms(e.started),
-            response_ms: ms(e.response_at),
-            status: e.status,
-            response_type: e.response_type,
-            redirected: e.redirected,
-            cross_origin_redirect: e.cross_origin_redirect,
-            content_type: e.content_type,
-            content_encoding: e.content_encoding,
-            content_length: e.content_length,
-            timing_allow_origin: e.timing_allow_origin,
-        }).collect();
+        let origin = crate::frames::serialize_origin(&crate::frames::page_origin(page));
+        let records: Vec<_> = events.into_iter().map(|e| resource_timing_record(e, &origin, self.start)).collect();
         {
             let mut env = EngineEnv { engine: self, page };
             host.deliver_resource_timings(&mut env, &records);

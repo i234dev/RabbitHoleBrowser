@@ -1292,6 +1292,11 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 });
                 let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script)
                     .with_render_blocking(blocking).with_script_encoding(script_encoding).with_referer(referer).with_referrer_policy(policy).with_redirect_check(redirect_check);
+                let cors = with_doc(0, |doc| doc.attr(n.node, "crossorigin").map(|v| v.eq_ignore_ascii_case("use-credentials"))).or(is_module.then_some(false));
+                let req = match cors {
+                    Some(use_credentials) => req.with_element_cors(&with_env(|env| env.security_origin()), use_credentials),
+                    None => req,
+                };
                 // Like browsers, download injected scripts without blocking the
                 // inserting script; they run when the download completes.
                 if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {

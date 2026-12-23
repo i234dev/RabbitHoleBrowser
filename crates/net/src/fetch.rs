@@ -475,6 +475,18 @@ impl Request {
             render_blocking: false,
         }
     }
+    /// A `crossorigin` element's request made without a CORS mode: a
+    /// cross-origin one names the document's `origin` and sends credentials
+    /// only with `use-credentials`.
+    pub fn with_element_cors(mut self, origin: &str, use_credentials: bool) -> Request {
+        if self.url.is_http() && self.url.origin() != origin {
+            if !use_credentials {
+                self.credentials = CredentialsMode::SameOrigin;
+            }
+            self = self.with_header("Origin", origin);
+        }
+        self
+    }
     /// Fetch Metadata names for destinations without a [`Destination`].
     pub fn with_metadata(mut self, dest: &'static str, mode: Option<&'static str>) -> Request {
         self.metadata_dest = Some(dest);
@@ -1131,9 +1143,6 @@ pub struct TimingEvent {
     pub beacon: bool,
     /// Whether this request blocked rendering when it started (Resource Timing).
     pub render_blocking: bool,
-    /// The requesting client's origin or document URL (`initiator`, else
-    /// `referer`).
-    pub client: Option<Url>,
     pub started: std::time::Instant,
     pub response_at: std::time::Instant,
     /// 0 for a network error.
@@ -1141,15 +1150,70 @@ pub struct TimingEvent {
     /// `basic`, `cors`, `opaque`, `opaqueredirect`, or `error`.
     pub response_type: &'static str,
     pub redirected: bool,
-    /// A redirect left the request URL's origin.
-    pub cross_origin_redirect: bool,
+    /// The URL of every response in the redirect chain, the final one last.
+    pub url_list: Vec<Url>,
+    /// Each response's `Timing-Allow-Origin` (parallel to `url_list`; `None`
+    /// also where it is not known). A network broker (process mode) reports
+    /// only the final response's headers, so after a redirect it made the
+    /// check fails for every hop that is not same-origin.
+    pub hop_timing_allow: Vec<Option<String>>,
+    /// The request was made with CORS (a `crossorigin` element, a font, a
+    /// module script).
+    pub cors_request: bool,
+    /// A CORS request that sent credentials.
+    pub cors_credentials: bool,
+    /// The final response's `Access-Control-*` header lines.
+    pub cors_headers: Vec<(String, String)>,
     /// MIME type essence of the response.
     pub content_type: String,
     /// For distinguishing frame downloads from document responses.
     pub content_disposition: Option<String>,
     pub content_encoding: String,
     pub content_length: Option<u64>,
-    pub timing_allow_origin: Option<String>,
+}
+
+impl TimingEvent {
+    /// Fetch's TAO check over every response of the chain, for a document
+    /// with the serialized origin `origin` ("null" when opaque): whether it
+    /// may see detailed timing and sizes.
+    pub fn timing_allowed(&self, origin: &str) -> bool {
+        let navigation = self.dest.is_navigation();
+        let (mut basic, mut tainted) = (true, false);
+        for (i, url) in self.url_list.iter().enumerate() {
+            if i > 0 {
+                let previous = self.url_list[i - 1].origin();
+                tainted |= url.origin() != previous && previous != origin;
+            }
+            let same = origin != "null" && url.origin() == origin;
+            basic &= same;
+            let request_origin = if tainted { "null" } else { origin };
+            let listed = self.hop_timing_allow.get(i).and_then(Option::as_deref).is_some_and(|value| {
+                value.split(',').map(|v| v.trim_matches([' ', '\t'])).any(|v| v == "*" || v == request_origin)
+            });
+            if !(listed || if navigation { same } else { basic }) {
+                return false;
+            }
+        }
+        !self.url_list.is_empty()
+    }
+
+    /// Whether the response is CORS-same-origin for such a document, so
+    /// that it may see its status and content type.
+    pub fn cors_same_origin(&self, origin: &str) -> bool {
+        if matches!(self.response_type, "opaqueredirect" | "error") {
+            return false;
+        }
+        if origin != "null" && !self.url_list.is_empty() && self.url_list.iter().all(|url| url.origin() == origin) {
+            return true;
+        }
+        if self.dest.is_navigation() || self.response_type == "opaque" {
+            return false;
+        }
+        if self.response_type == "cors" {
+            return true;
+        }
+        self.cors_request && cors::cors_check(&self.cors_headers, origin, self.cors_credentials).is_ok()
+    }
 }
 
 /// Callback receiving [`TimingEvent`]s (shared by fetcher clones). It runs
@@ -1505,6 +1569,9 @@ struct Outcome {
     h1_framing: Option<Framing>,
     kind: ResponseType,
     url_list: Vec<Url>,
+    /// `Timing-Allow-Origin` of each response of `url_list` (empty when a
+    /// broker made the hops).
+    hop_timing_allow: Vec<Option<String>>,
     body_abort: Option<BodyAbort>,
     /// The real status and headers of an opaque response (which carries none),
     /// for Opaque Response Blocking; never handed to a page.
@@ -1604,43 +1671,59 @@ impl Fetcher {
             dest: req.dest,
             beacon: req.beacon,
             render_blocking: req.render_blocking,
-            client: req.initiator.clone().or_else(|| req.referer.clone()),
             started,
             response_at: std::time::Instant::now(),
             status: 0,
             response_type: "error",
             redirected: false,
-            cross_origin_redirect: false,
+            url_list: vec![req.url.clone()],
+            hop_timing_allow: vec![None],
+            cors_request: false,
+            cors_credentials: false,
+            cors_headers: Vec::new(),
             content_type: String::new(),
             content_disposition: None,
             content_encoding: String::new(),
             content_length: None,
-            timing_allow_origin: None,
         };
+        let cors_mode = req.mode == Some(RequestMode::Cors) || req.metadata_mode == Some("cors") || req.dest == Destination::Font
+            || req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("origin"));
+        event.cors_request = cors_mode;
+        // Fonts are fetched with `same-origin` credentials.
+        event.cors_credentials = cors_mode && req.dest != Destination::Font && req.credentials == CredentialsMode::Include;
         if let Ok(o) = out {
             let mime = crate::mime::from_content_type_headers(o.headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
             event.url = o.url.clone();
             event.status = o.status;
             event.response_type = match o.kind {
-                // Legacy (mode-less) subresource fetches: a response that
-                // allows CORS stands for a CORS-mode one.
-                ResponseType::Default if header(o, "access-control-allow-origin").is_some() => "cors",
                 ResponseType::Basic | ResponseType::Default => "basic",
                 ResponseType::Cors => "cors",
                 ResponseType::Opaque => "opaque",
                 ResponseType::OpaqueRedirect => "opaqueredirect",
             };
             event.redirected = o.url_list.len() > 1 || o.url != req.url;
-            let origin = req.url.origin();
-            event.cross_origin_redirect = o.url_list.iter().chain(std::iter::once(&o.url)).any(|u| u.origin() != origin);
+            event.url_list = if o.url_list.is_empty() { vec![o.url.clone()] } else { o.url_list.clone() };
+            // An opaque response's own headers are kept aside.
+            let head = o.raw_head.as_ref().map_or(o.headers.as_slice(), |(_, headers)| headers.as_slice());
+            let joined = |name: &str| {
+                let values: Vec<&str> = head.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect();
+                (!values.is_empty()).then(|| values.join(", "))
+            };
+            let hops = event.url_list.len();
+            event.hop_timing_allow = if o.hop_timing_allow.len() == hops {
+                o.hop_timing_allow.clone()
+            } else {
+                let mut unknown = vec![None; hops];
+                unknown[hops - 1] = joined("timing-allow-origin");
+                unknown
+            };
+            event.cors_headers = head.iter().filter(|(k, _)| k.starts_with("access-control-")).cloned().collect();
             event.content_type = mime.split(';').next().unwrap_or("").to_string();
             if matches!(req.dest, Destination::IFrame | Destination::Frame) {
                 event.content_disposition = header(o, "content-disposition");
             }
             event.content_encoding = header(o, "content-encoding").unwrap_or_default();
             event.content_length = header(o, "content-length").and_then(|v| v.trim().parse().ok());
-            let tao: Vec<&str> = o.headers.iter().filter(|(k, _)| k == "timing-allow-origin").map(|(_, v)| v.as_str()).collect();
-            event.timing_allow_origin = (!tao.is_empty()).then(|| tao.join(", "));
         }
         event
     }
@@ -2200,6 +2283,7 @@ impl Fetcher {
                 h1_framing: None,
                 kind: r.kind,
                 url_list: r.url_list,
+                hop_timing_allow: Vec::new(),
                 body_abort: if cancellable { r.abort.map(BodyAbort::new) } else { None },
                 raw_head: r.raw_head,
             });
@@ -2225,6 +2309,7 @@ impl Fetcher {
         // from the original initiator used for Origin, Fetch Metadata and cookies.
         let mut referrer_source = req.referer.clone();
         let mut url_list = vec![url.clone()];
+        let mut hop_timing_allow = Vec::new();
         let mut tainting = ResponseType::Basic;
         let mut tainted_origin = req.opaque_client;
         let site_client = opaque_client.as_ref().or(req.initiator.as_ref()).or(req.referer.as_ref());
@@ -2329,11 +2414,15 @@ impl Fetcher {
             if tainting == ResponseType::Cors {
                 cors::cors_check(&hop.headers, &origin_value, req.credentials == CredentialsMode::Include).map_err(FetchError::Cors)?;
             }
+            if self.timing.is_some() {
+                let values: Vec<&str> = hop.headers.iter().filter(|(k, _)| k == "timing-allow-origin").map(|(_, v)| v.as_str()).collect();
+                hop_timing_allow.push((!values.is_empty()).then(|| values.join(", ")));
+            }
             let is_redirect = matches!(hop.status, 301 | 302 | 303 | 307 | 308);
             let location = hop.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| native_response_value(v).trim().to_string());
             // A redirect status without a Location is still an opaque redirect in manual mode.
             if is_redirect && location.is_none() && api && (!req.follow_redirects || req.redirect == RedirectMode::Manual) {
-                return Ok(Outcome { url, status: 0, reason: Some(String::new()), headers: Vec::new(), body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind: ResponseType::OpaqueRedirect, url_list, body_abort: hop.body_abort, raw_head: None });
+                return Ok(Outcome { url, status: 0, reason: Some(String::new()), headers: Vec::new(), body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind: ResponseType::OpaqueRedirect, url_list, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
             }
             if let (true, Some(loc)) = (is_redirect, location) {
                 let redirect_mode = if !req.follow_redirects { RedirectMode::Manual } else { req.redirect };
@@ -2344,7 +2433,7 @@ impl Fetcher {
                         let kind = if api && req.mode != Some(RequestMode::Navigate) { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
                         let reason = if kind == ResponseType::OpaqueRedirect { Some(String::new()) } else { hop.reason };
-                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort, raw_head: None });
+                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -2424,7 +2513,7 @@ impl Fetcher {
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
             let reason = if kind == ResponseType::Opaque { Some(String::new()) } else { hop.reason };
-            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort, raw_head });
+            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, hop_timing_allow, body_abort: hop.body_abort, raw_head });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -2550,7 +2639,7 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, raw_head: _ } = outcome;
+            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, raw_head: _, hop_timing_allow: _ } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
@@ -3062,6 +3151,25 @@ pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, Fetc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_allow_and_cors_checks_of_an_opaque_origin() {
+        let url = Url::parse_absolute("http://a.test/x.png").unwrap();
+        let mut event = TimingEvent {
+            request_url: url.clone(), url: url.clone(), url_list: vec![url], dest: Destination::Image,
+            beacon: false, render_blocking: false, started: std::time::Instant::now(), response_at: std::time::Instant::now(),
+            status: 200, response_type: "basic", redirected: false, content_type: String::new(), content_disposition: None,
+            content_encoding: String::new(), content_length: None, hop_timing_allow: vec![None],
+            cors_request: false, cors_credentials: false, cors_headers: Vec::new(),
+        };
+        assert!(event.timing_allowed("http://a.test") && event.cors_same_origin("http://a.test"));
+        // An opaque origin is same-origin with nothing and only "*" or "null" name it.
+        assert!(!event.timing_allowed("null") && !event.cors_same_origin("null"));
+        for (value, allowed) in [("http://a.test", false), ("x, null", true), ("*", true)] {
+            event.hop_timing_allow = vec![Some(value.to_string())];
+            assert_eq!(event.timing_allowed("null"), allowed, "{value}");
+        }
+    }
 
     #[test]
     fn response_tee_is_driven_by_either_branch_and_queues_for_the_slower_one() {

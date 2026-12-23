@@ -166,25 +166,29 @@ pub fn element_render_blocking(doc: &Document, node: NodeId, implicit: bool) -> 
 }
 
 /// A finished subresource fetch for Resource Timing, reported by the
-/// embedder (times in ms on the engine clock that `now_ms` uses).
+/// embedder (times in ms on the engine clock that `now_ms` uses). It holds
+/// only what the document may see: the embedder decides that.
 #[derive(Debug, Clone)]
 pub struct ResourceTiming {
     /// The request URL before redirects.
     pub name: String,
-    /// The final response URL.
-    pub url: String,
     pub initiator_type: &'static str,
     pub render_blocking: bool,
     pub start_ms: f64,
     pub response_ms: f64,
+    /// 0 unless the response is CORS-same-origin.
     pub status: u16,
-    pub response_type: &'static str,
-    pub redirected: bool,
-    pub cross_origin_redirect: bool,
+    /// Empty unless the response is CORS-same-origin.
     pub content_type: String,
+    /// Present when the response passed the timing allow check.
+    pub detail: Option<TimingDetail>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TimingDetail {
+    pub redirected: bool,
+    pub body_size: u64,
     pub content_encoding: String,
-    pub content_length: Option<u64>,
-    pub timing_allow_origin: Option<String>,
 }
 
 /// Web APIs implemented in JavaScript, evaluated in order at startup.
@@ -1190,14 +1194,15 @@ impl ScriptHost {
             let mut items = Vec::with_capacity(records.len());
             for r in records {
                 let o = realm.new_object();
+                let detail = r.detail.as_ref();
                 for (key, value) in [
-                    ("name", Value::str(&r.name)), ("url", Value::str(&r.url)), ("initiatorType", Value::str(r.initiator_type)),
+                    ("name", Value::str(&r.name)), ("initiatorType", Value::str(r.initiator_type)),
                     ("renderBlocking", Value::Bool(r.render_blocking)),
                     ("startTime", Value::Number(r.start_ms - origin)), ("responseStart", Value::Number(r.response_ms - origin)),
-                    ("status", Value::Number(r.status as f64)), ("responseType", Value::str(r.response_type)), ("redirected", Value::Bool(r.redirected)), ("crossOriginRedirect", Value::Bool(r.cross_origin_redirect)),
-                    ("contentType", Value::str(&r.content_type)), ("contentEncoding", Value::str(&r.content_encoding)),
-                    ("contentLength", r.content_length.map_or(Value::Null, |n| Value::Number(n as f64))),
-                    ("timingAllowOrigin", r.timing_allow_origin.as_deref().map_or(Value::Null, Value::str)),
+                    ("status", Value::Number(r.status as f64)), ("contentType", Value::str(&r.content_type)),
+                    ("detailed", Value::Bool(detail.is_some())), ("redirected", Value::Bool(detail.is_some_and(|d| d.redirected))),
+                    ("contentEncoding", Value::str(detail.map_or("", |d| &d.content_encoding))),
+                    ("size", Value::Number(detail.map_or(0, |d| d.body_size) as f64)),
                 ] {
                     realm.define_property(o, key, value, rabbithole_js::ALL);
                 }

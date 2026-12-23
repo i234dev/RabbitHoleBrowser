@@ -3002,10 +3002,8 @@ fn dynamic_scripts_finishing_after_the_poll_wait_for_their_resource_timings() {
 
         host.poll_script_fetches();
         host.deliver_resource_timings(&mut env, &[ResourceTiming {
-            name: name.clone(), url: name, initiator_type: "script", render_blocking: false,
-            start_ms: 1999.0, response_ms: 2000.0, status, response_type: "basic",
-            redirected: false, cross_origin_redirect: false, content_type: "application/javascript".into(),
-            content_encoding: String::new(), content_length: Some(0), timing_allow_origin: None,
+            name, initiator_type: "script", render_blocking: false,
+            start_ms: 1999.0, response_ms: 2000.0, status, content_type: "application/javascript".into(), detail: None,
         }]);
         host.run_timers_after_script_poll(&mut env, 2001.0);
         host.run_jobs(&mut env);

@@ -29,9 +29,12 @@ impl HostEnv for NavigationEnv<'_> {
     fn viewport(&self) -> (f32, f32) { (self.viewport.width, self.viewport.height) }
     fn scroll(&self) -> (f32, f32) { (0.0, 0.0) }
     fn set_scroll(&mut self, _: f32, _: f32) {}
-    fn fetch(&mut self, request: Request) -> Result<Response, String> { self.engine.loader.fetcher.request(&request).map_err(|e| e.to_string()) }
+    fn fetch(&mut self, request: Request) -> Result<Response, String> {
+        if crate::scripting::lacks_client(&request) { return Err(crate::scripting::NO_CLIENT.into()); }
+        self.engine.loader.fetcher.request(&request).map_err(|e| e.to_string())
+    }
     fn fetch_background(&mut self, request: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
-        if !request.url.is_http() { return None; }
+        if !request.url.is_http() || crate::scripting::lacks_client(&request) { return None; }
         let fetcher = self.engine.loader.fetcher.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(fetcher.request(&request).map_err(|e| e.to_string())); });
