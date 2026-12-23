@@ -1060,6 +1060,7 @@ impl App {
         let html = pages::error_page(&url.to_string(), reason);
         tab.generated_docs = 1;
         tab.redirect_swapped = false;
+        tab.keep_source = tab.history.get(tab.index) == Some(&url);
         tab.send(ToContent::LoadHtml { html, url, push_history: false });
         if active {
             self.set_status(reason);
@@ -1755,6 +1756,7 @@ impl App {
         let tab = &mut self.tabs[idx];
         tab.generated_docs = 0;
         tab.redirect_swapped = false;
+        tab.keep_source = false;
         tab.nav_not_replayable = !matches!(method, "GET" | "HEAD");
         tab.restore_scroll = None;
         tab.loading = Some(url.clone());
@@ -2166,7 +2168,9 @@ impl App {
                 // Redirects: keep the final URL in the history entry.
                 tab.replace_history(url.clone());
             }
-            tab.set_source(source);
+            if !std::mem::take(&mut tab.keep_source) || push_history {
+                tab.set_source(source);
+            }
             tab.zoom = zoom;
         }
         if idx == self.active {

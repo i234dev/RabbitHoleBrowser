@@ -1256,6 +1256,22 @@ mod initiator_tests {
     }
 
     #[test]
+    fn the_page_shown_after_a_crash_keeps_who_asked_for_the_address() {
+        use crate::profile::EntrySource;
+        let mut s = Session::new(None, false).unwrap();
+        s.app.new_tab(None, false);
+        let idx = s.app.active;
+        let url = Url::parse_absolute("https://a.test/act?x=1").unwrap();
+        let source = EntrySource { client: Initiator::of(&Url::parse_absolute("https://b.test/").unwrap()), referrer: None };
+        s.app.tabs[idx].push_history(url.clone());
+        s.app.tabs[idx].set_source(source.clone());
+        s.app.tabs[idx].current_url = Some(url.clone());
+        s.app.restart_content(idx, "test");
+        s.app.on_committed(idx, url, String::new(), false, EntrySource::default());
+        assert_eq!(s.app.tabs[idx].source_at(s.app.tabs[idx].index), source);
+    }
+
+    #[test]
     fn a_shortcut_is_only_the_one_asked_for_and_of_the_tabs_page() {
         let mut s = Session::new(None, false).unwrap();
         s.app.new_tab(None, false);

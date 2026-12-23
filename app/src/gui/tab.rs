@@ -66,6 +66,9 @@ pub struct Tab {
     pub generated_docs: u8,
     /// The user asked for a home screen shortcut and the page's links are due.
     pub shortcut_asked: bool,
+    /// The coming commit is the browser's page about the current entry, which
+    /// stays as it was asked for.
+    pub keep_source: bool,
     /// The renderer was already replaced for the navigation in progress after
     /// it committed on another site (redirect): the loop guard.
     pub redirect_swapped: bool,
@@ -151,6 +154,7 @@ impl Tab {
             restore_scroll: None,
             generated_docs: 0,
             shortcut_asked: false,
+            keep_source: false,
             redirect_swapped: false,
             nav_not_replayable: false,
             handoffs: 0,
