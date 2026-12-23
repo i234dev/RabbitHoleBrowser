@@ -205,6 +205,11 @@
     return bodyUsed(value) || !!stream?.locked;
   }
   hidden(N, 'fetchBodyUnusable', bodyUnusable);
+  // { reason } once the fetch that delivers `value`'s body was aborted.
+  hidden(N, 'fetchBodyAbort', (value) => {
+    const state = liveBodies.get(value);
+    return state && state.aborted ? state : null;
+  });
   function liveBodyState(response) {
     let state = liveBodies.get(response);
     if (!state) {

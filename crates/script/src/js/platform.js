@@ -1219,7 +1219,10 @@
     };
     // Only a body over the script's own stream has to be read here.
     const own = N.hasFetchBody(response) ? undefined : response.arrayBuffer();
-    return Promise.resolve(own).then(fallback => N.cacheCapture(response, fallback)).then(capture => ({ request, record, capture }));
+    // An abort ends the read; it is reported with the signal's reason.
+    const aborted = () => { const state = N.fetchBodyAbort(response); if (state) throw state.reason; };
+    return Promise.resolve(own).then(fallback => N.cacheCapture(response, fallback))
+      .then(capture => { aborted(); return { request, record, capture }; }, error => { aborted(); throw error; });
   };
   const cacheStoreBatch = (id, entries) => {
     const keys = entries.map(entry => JSON.stringify(entry.record.request));
