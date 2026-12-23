@@ -1632,6 +1632,8 @@ impl Fetcher {
                 }
                 if let Some(access) = self.net.access() {
                     access.check_file_from(None).map_err(FetchError::Other)?;
+                    // Before anything touches the filesystem.
+                    access.check_url(url).map_err(FetchError::Other)?;
                 }
                 match &self.network_broker {
                     Some(broker) => broker.read_file(url),

@@ -10,6 +10,8 @@ use std::sync::RwLock;
 /// Shown when local files are refused.
 const NO_FILES: &str = "Local files are blocked in agent mode; whoever starts the server can allow them with --allow-file.";
 
+const NOT_A_FILE: &str = "That file URL names a network or device path, which agent mode does not open.";
+
 fn local_address(host: &str) -> String {
     format!("{host} is a local or private network address. Agent mode only reaches public addresses; whoever starts the server can allow it with --allow-local.")
 }
@@ -129,6 +131,29 @@ pub fn local_refusal(url: &Url) -> String {
     format!("Not allowed to load local resource: {url}")
 }
 
+/// Whether the path of a `file:` URL can name something other than a file of
+/// this machine on Windows: a network share or device namespace (`//host`,
+/// `\\?\`, `\\.\`, also percent-encoded) or a reserved device name. A policy
+/// refuses these on every system.
+fn is_network_or_device_path(url: &Url) -> bool {
+    if !url.host.is_empty() && !url.host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let path = crate::url::percent_decode(&url.path);
+    let separator = ['/', '\\'];
+    let rest = path.strip_prefix(separator).unwrap_or(&path);
+    rest.starts_with(separator) || rest.starts_with("??") || rest.split(separator).any(is_device_name)
+}
+
+fn is_device_name(component: &str) -> bool {
+    let stem = component.split(['.', ':']).next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|n| {
+            let mut chars = n.chars();
+            chars.next().is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')) && chars.next().is_none()
+        })
+}
+
 /// The restrictions of one [`crate::NetContext`].
 #[derive(Debug, Default)]
 pub struct AccessPolicy {
@@ -193,7 +218,13 @@ impl AccessPolicy {
     pub fn check_url(&self, url: &Url) -> Result<(), String> {
         match url.scheme.as_str() {
             "http" | "https" | "ws" | "wss" => {}
-            "file" => return if self.allow_file { Ok(()) } else { Err(NO_FILES.into()) },
+            "file" => {
+                return match () {
+                    _ if !self.allow_file => Err(NO_FILES.into()),
+                    _ if is_network_or_device_path(url) => Err(NOT_A_FILE.into()),
+                    _ => Ok(()),
+                }
+            }
             _ => return Ok(()),
         }
         let host = normal_host(&url.host);
@@ -356,6 +387,34 @@ mod tests {
         web.local_files = LocalFiles::Refused;
         assert!(web.fetch(&target).unwrap_err().to_string().contains("Not allowed"));
         assert!(web.request(&crate::Request::get(target)).unwrap_err().to_string().contains("Not allowed"));
+    }
+
+    #[test]
+    fn a_policy_refuses_network_and_device_file_paths() {
+        let policy = std::sync::Arc::new(AccessPolicy::new(false, true, Vec::new()));
+        let mut fetcher = crate::Fetcher::isolated();
+        fetcher.net = crate::NetContext::restricted(policy.clone());
+        // `.invalid` never resolves, and nothing below may reach the system.
+        for bad in [
+            "file:////example.invalid/share/x", "file://example.invalid/share/x", "file:///%5Cexample.invalid/share",
+            "file:///%5C%5Cexample.invalid/share", "file:///%2Fexample.invalid/share", "file:////?/C:/x", "file:////./pipe/x",
+            "file:///%3F%3F/C:/x", "file:///C:/dir/CON", "file:///tmp/nul.txt", "file:///C:/Aux%20/x", "file:///tmp/com1",
+            "file:///C:/LPT9.log", "file:///tmp/conin$",
+        ] {
+            let refused = |e: String| assert!(e.contains("network or device"), "{bad}: {e}");
+            refused(policy.check_url(&url(bad)).unwrap_err());
+            refused(fetcher.fetch(&url(bad)).unwrap_err().to_string());
+            refused(fetcher.request(&crate::Request::get(url(bad))).unwrap_err().to_string());
+        }
+        for ok in ["file:///tmp/a.txt", "file:///C:/Users/x/console.txt", "file://localhost/tmp/a", "file:///tmp//double", "file:///tmp/com10", "file:///tmp/nullable"] {
+            assert!(policy.check_url(&url(ok)).is_ok(), "{ok}");
+        }
+        // Without a policy a web page is refused all the same.
+        let plain = crate::Fetcher::isolated();
+        for bad in ["file:////example.invalid/share/x", "file:///%5C%5Cexample.invalid/share"] {
+            let e = plain.request(&crate::Request::get(url(bad)).with_referer(url("http://example.test/"))).unwrap_err().to_string();
+            assert!(e.contains("Not allowed to load local resource"), "{e}");
+        }
     }
 
     #[test]
