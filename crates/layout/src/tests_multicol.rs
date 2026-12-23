@@ -1449,3 +1449,12 @@ fn the_items_of_a_grid_row_break_as_parallel_flows() {
     assert_eq!(a.iter().map(|r| (r.x, r.y, r.h)).collect::<Vec<_>>(), [(0.0, 0.0, 70.0), (100.0, 0.0, 30.0)]);
     assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 40.0, 40.0, 10.0));
 }
+
+#[test]
+fn what_overflows_a_clamped_height_does_not_move_what_follows() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:100px; column-fill:auto">
+        <div style="max-height:40px"><div style="height:150px"></div></div>
+        <div id=after style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "after"), Rect::new(0.0, 40.0, 100.0, 20.0));
+}

@@ -408,10 +408,10 @@ fn children_within(c: &LayoutBox) -> bool {
     c.flex_order().is_none() && c.children.iter().all(|i| i.flow != Flow::InFlow || i.clamped || i.rect.bottom() <= c.rect.bottom() + EPS)
 }
 
-/// What overflows a block of definite height is a parallel flow: its
+/// What overflows a block of definite or clamped height is a parallel flow: its
 /// breaks do not move what follows the box (CSS Fragmentation 3 §4).
 fn overflows_height(c: &LayoutBox) -> bool {
-    c.formatting == Formatting::Block && !c.style.height.is_auto() && !c.clips && !children_within(c)
+    c.formatting == Formatting::Block && (!c.style.height.is_auto() || !c.style.max_height.is_auto()) && !c.clips && !children_within(c)
 }
 
 /// A definite flex block size is not enlarged by interior breaks.
