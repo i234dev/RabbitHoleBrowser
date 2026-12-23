@@ -1276,3 +1276,44 @@ fn a_sandboxed_frames_markup_images_come_from_an_opaque_client() {
         "/sandboxed-plain.png - -".to_string(),
     ]);
 }
+
+/// Frame documents of a local scheme: the `Origin` of their CORS images is
+/// their creator's, or `null` when sandboxing made them opaque, and that same
+/// origin decides what of them can be read.
+#[test]
+fn crossorigin_images_of_local_scheme_frames_ask_as_their_document() {
+    const SCRIPT: &str = r#"<script>var out = [], done = false, got = [];
+    const pictures = name => ['exact', 'star'].map(kind => `<img id=${kind} crossorigin src='OTHER/${kind}-${name}.png'>`).join('');
+    const read = (doc, id) => { const i = doc.getElementById(id); if (!i.naturalWidth) return 'error'; const c = doc.createElement('canvas'); c.getContext('2d').drawImage(i, 0, 0); try { c.toDataURL(); return 'read'; } catch (e) { return e.name; } };
+    const settled = doc => Promise.all(['exact', 'star'].map(id => new Promise(done => { const i = doc.getElementById(id); if (i.complete) done(); else i.onload = i.onerror = done; })));
+    const report = name => `<script>const read = ${read}, settled = ${settled}; settled(document).then(() => parent.postMessage('${name}:' + read(document, 'exact') + ',' + read(document, 'star'), '*'));<\/script>`;
+    const frame = () => document.body.appendChild(document.createElement('iframe'));
+    onmessage = e => { out.push(e.data); done = out.length === 4; };
+    frame().src = URL.createObjectURL(new Blob([pictures('blob') + report('blob')], { type: 'text/html' }));
+    frame().srcdoc = pictures('srcdoc') + report('srcdoc');
+    const sandboxed = document.createElement('iframe'); sandboxed.sandbox = 'allow-scripts';
+    sandboxed.srcdoc = pictures('sandboxed') + report('sandboxed'); document.body.appendChild(sandboxed);
+    const blank = frame().contentDocument; blank.body.innerHTML = pictures('blank');
+    settled(blank).then(() => postMessage('blank:' + read(blank, 'exact') + ',' + read(blank, 'star'), '*'));
+    </script>"#;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let server = serve_headers(move |path, header, own| {
+        if path.ends_with(".png") {
+            log.lock().unwrap().push(format!("{path} {}", header("origin").unwrap_or("-")));
+            let allowed = if path.starts_with("/star") { "*" } else { own };
+            return ok("image/png", &format!("Access-Control-Allow-Origin: {allowed}\r\n"), PNG);
+        }
+        let other = own.replace("127.0.0.1", "localhost");
+        // (The base of the srcdoc documents is the images' origin, which is
+        // not who they are.)
+        ok("text/html", "", format!("<!doctype html><base href='{other}/'><body>{}", SCRIPT.replace("OTHER", &other)).as_bytes())
+    });
+    assert_eq!(collect(&format!("{server}/")), "blank:read,read blob:read,read sandboxed:error,read srcdoc:read,read");
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort();
+    let mut want: Vec<String> = ["blank", "blob", "srcdoc"].iter().flat_map(|name| ["exact", "star"].map(|kind| format!("/{kind}-{name}.png {server}"))).collect();
+    want.extend(["exact", "star"].map(|kind| format!("/{kind}-sandboxed.png null")));
+    want.sort();
+    assert_eq!(asked, want);
+}
