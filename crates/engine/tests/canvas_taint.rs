@@ -1060,3 +1060,34 @@ fn a_new_source_never_makes_the_old_picture_readable() {
     expect(&format!("...(() => {{ {library} return {{ {cases} }}; }})()"),
         "object:no,safe,own refused:no,safe,own reload:no,safe,own src:no,safe,own");
 }
+
+/// A video frame is readable only when its player says so: one that no player
+/// answers for is not, while the document's own poster stays readable.
+#[test]
+fn a_video_frame_without_a_mark_is_not_readable() {
+    let origin = serve(|path, _, _| match path {
+        "/" => ok("text/html", "", b"<!doctype html><video id=v muted poster=/own.png></video><script>
+            function read() {
+              const c = document.createElement('canvas'), x = c.getContext('2d'), v = document.getElementById('v');
+              // (What a video without a player holds is drawn only by a page
+              // that says it has data; what may be read is not up to it.)
+              Object.defineProperty(v, 'readyState', { value: 2, configurable: true });
+              x.drawImage(v, 0, 0);
+              try { return x.getImageData(0, 0, 20, 10).data.some(b => b) ? 'read' : 'nothing'; } catch (e) { return e.name; }
+            }</script>"),
+        "/own.png" => ok("image/png", "", PNG),
+        _ => missing(),
+    });
+    let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let mut page = engine.load(&format!("{origin}/"), rabbithole_engine::Viewport { width: 640.0, height: 480.0 }).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while engine.eval_in_page(&mut page, "read()") != "'read'" {
+        assert!(Instant::now() < end, "no poster: {}", engine.eval_in_page(&mut page, "read()"));
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    engine.feed_test_video(&mut page, false, "v", 1);
+    assert_eq!(engine.eval_in_page(&mut page, "read()"), "'SecurityError'");
+}

@@ -396,7 +396,8 @@ fn element_pixels(n: NodeRef, img: bool, drawing: bool, pixels: bool) -> Source 
     }
     let credentials = with_doc(0, |d| d.attr(n.node, "crossorigin").map(|c| c.eq_ignore_ascii_case("use-credentials")));
     // The picture and whether it may be read are taken in this one call.
-    let readable = crate::media::video_readable(n.node) && with_env(|env| env.image_readable(n.node, credentials));
+    let mark = crate::media::video_mark(n.node);
+    let readable = with_env(|env| env.image_readable(n.node, credentials, mark));
     let Some(image) = with_env(|env| env.canvas_image(n.node, drawing && img && readable)) else { return Source::Unavailable };
     if image.width == 0 || image.height == 0 {
         return Source::Unavailable;

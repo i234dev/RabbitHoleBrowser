@@ -337,7 +337,7 @@ pub trait HostEnv {
     /// HTML "origin-clean": whether the pixels [`HostEnv::image_pixels`]
     /// gives for `node` may be read back by the document. `credentials` is
     /// the element's CORS setting (`None` without `crossorigin`).
-    fn image_readable(&mut self, _node: NodeId, _credentials: Option<bool>) -> bool {
+    fn image_readable(&mut self, _node: NodeId, _credentials: Option<bool>, _video: Option<bool>) -> bool {
         false
     }
     /// The decoded source together with its intrinsic dimensions. A host
