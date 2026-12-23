@@ -456,7 +456,7 @@ discrete_props![
     "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
     "text-underline-position", "text-emphasis-position", "text-emphasis-style", "hyphenate-character", "text-decoration-skip-ink", "line-break",
     "text-wrap-style", "row-rule-style", "column-rule-break", "row-rule-break", "column-rule-visibility-items",
-    "row-rule-visibility-items", "rule-overlap", "font-palette",
+    "row-rule-visibility-items", "rule-overlap", "font-palette", "dynamic-range-limit",
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "backface-visibility",
     "background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "cursor", "font-family", "text-decoration-line",
     "border-image-repeat", "mask-border-repeat", "mask-border-mode",
@@ -3233,6 +3233,14 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 None => discrete(),
             }
         }
+        // `dynamic-range-limit` interpolates as a mix of its endpoints.
+        (Val::Discrete(x), Val::Discrete(y)) if x.name == "dynamic-range-limit" && y.name == "dynamic-range-limit" && x.css != y.css => {
+            let Some(css) = rabbithole_style::props::dynamic_range::interpolate(&x.css, &y.css, t) else { return discrete() };
+            let mut style = (*x.style).clone();
+            let tokens = rabbithole_css::Tokenizer::tokenize(&css);
+            rabbithole_style::props::keyword_props::apply(x.name, &rabbithole_style::values::components(&tokens), &mut style, &|_| None);
+            Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), hiding: None })
+        }
         // (Oblique angles interpolate, `normal` as 0deg; `italic` is discrete.)
         (Val::FontStyle(k, a), Val::FontStyle(l, b)) if *k != 1 && *l != 1 => {
             if t == 0.0 { a_val(a, k) } else if t == 1.0 { a_val(b, l) } else { Val::FontStyle(3, lerp(*a, *b, t).clamp(-90.0, 90.0)) }
@@ -4200,13 +4208,17 @@ impl Engine {
         }
         // Discrete properties transition only with `allow-discrete`.
         let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_) | Prop::Custom(_))).map(|t| t.prop.clone()).collect();
-        // (`font-palette` and `background-image` interpolate, the latter by
-        // switching halfway between two images, so they transition without that.)
+        // (`font-palette`, `dynamic-range-limit` and `background-image`
+        // interpolate, the last by switching halfway between two images, so
+        // they transition without that.)
         for t in after.transitions.iter().filter(|t| !t.allow_discrete) {
             let all = t.property.trim().eq_ignore_ascii_case("all");
             let names = |wanted: &[&str]| t.property.split(',').any(|n| wanted.iter().any(|w| n.trim().eq_ignore_ascii_case(w)));
             if all || names(&["font-palette"]) {
                 discrete.push(Prop::Discrete("font-palette"));
+            }
+            if all || names(&["dynamic-range-limit"]) {
+                discrete.push(Prop::Discrete("dynamic-range-limit"));
             }
             if all || names(&["background-image", "background"]) {
                 discrete.push(Prop::Discrete("background-image"));
@@ -6224,7 +6236,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, 0.5)).is_some(),
         (Val::FontStyle(k, _), Val::FontStyle(l, _)) => *k != 1 && *l != 1,
-        (Val::Discrete(x), Val::Discrete(y)) => matches!(x.name, "font-palette" | "background-image") && x.name == y.name,
+        (Val::Discrete(x), Val::Discrete(y)) => matches!(x.name, "font-palette" | "dynamic-range-limit" | "background-image") && x.name == y.name,
         (Val::Chars(x), Val::Chars(y)) => (0..3).all(|i| (x[i] == rabbithole_style::HYPHENATE_AUTO) == (y[i] == rabbithole_style::HYPHENATE_AUTO)),
         (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, 0.5).is_some(),

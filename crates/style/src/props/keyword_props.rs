@@ -80,6 +80,7 @@ props! {
     45 "scroll-axis-lock", false, "auto";
     46 "scroll-marker-group", false, "none";
     47 "scroll-target-group", false, "none";
+    48 "dynamic-range-limit", true, "no-limit";
 }
 
 /// The property a name stands for (aliases included).
@@ -431,6 +432,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "buffered-rendering" => single(comps, &["auto", "dynamic", "static"])?,
         "baseline-source" => single(comps, &["auto", "first", "last"])?,
         "baseline-shift" => baseline_shift_text(comps, px)?,
+        "dynamic-range-limit" => super::dynamic_range::computed(comps)?,
         "dominant-baseline" => single(comps, &["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "field-sizing" => single(comps, &["fixed", "content"])?,
         "text-decoration-skip-spaces" => match comps {

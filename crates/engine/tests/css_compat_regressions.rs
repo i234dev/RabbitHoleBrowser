@@ -3657,3 +3657,23 @@ fn anchored_boxes_follow_a_stuck_anchor() {
     </style><div id=s><div style="height:50px"></div><div id=h></div><div style="height:300px"></div></div><div id=u></div>"#);
     assert_eq!(eval(&e, &mut page, "s.scrollTop = 200; String(u.getBoundingClientRect().top - h.getBoundingClientRect().bottom)"), "0");
 }
+
+#[test]
+fn dynamic_range_limit_parses_computes_and_inherits() {
+    let (e, mut page) = load("<!doctype html><div id=o style='dynamic-range-limit: standard'><div id=d></div></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(d).dynamicRangeLimit"), "standard");
+    let js = "d.style.dynamicRangeLimit = 'dynamic-range-limit-mix(20% dynamic-range-limit-mix(standard 10%, no-limit 30%), standard 80%)'; [d.style.dynamicRangeLimit, getComputedStyle(d).dynamicRangeLimit].join(' / ')";
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "dynamic-range-limit-mix(dynamic-range-limit-mix(standard 10%, no-limit 30%) 20%, standard 80%) / dynamic-range-limit-mix(standard 85%, no-limit 15%)"
+    );
+    let js = "['hdr', 'dynamic-range-limit-mix(no-limit 1%)', 'dynamic-range-limit-mix(no-limit 0%, standard 0%)', 'dynamic-range-limit-mix(no-limit 101%, standard 1%)'].map(v => CSS.supports('dynamic-range-limit', v)).join()";
+    assert_eq!(eval(&e, &mut page, js), "false,false,false,false");
+}
+
+#[test]
+fn dynamic_range_limit_interpolates_as_a_mix() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "const a = d.animate([{ dynamicRangeLimit: 'no-limit' }, { dynamicRangeLimit: 'standard' }], { duration: 1000, fill: 'both' }); a.pause(); a.currentTime = 250; getComputedStyle(d).dynamicRangeLimit";
+    assert_eq!(eval(&e, &mut page, js), "dynamic-range-limit-mix(standard 25%, no-limit 75%)");
+}
