@@ -512,7 +512,7 @@
     if (v instanceof CSSMathNegate) return open('-' + serializeMath(v.value, true, false));
     if (v instanceof CSSMathProduct) {
       const items = [...v.values];
-      let s = items[0] instanceof CSSMathInvert ? '1 / ' + serializeMath(items[0].value, true, false) : serializeMath(items[0], true, false);
+      let s = serializeMath(items[0], true, false);
       for (const item of items.slice(1)) {
         if (item instanceof CSSMathInvert) s += ' / ' + serializeMath(item.value, true, false);
         else s += ' * ' + serializeMath(item, true, false);
@@ -975,7 +975,16 @@
     entries() { return this[S].members.entries(); }
     keys() { return this[S].members.keys(); }
     values() { return this[S].members.values(); }
-    toString() { return this[S].members.map(String).join(''); }
+    // (A comment keeps two members from being read back as one token.)
+    toString() {
+      let out = '';
+      for (const m of this[S].members) {
+        const text = String(m);
+        if (/[\w\-\u0080-\uffff]$/.test(out) && /^[\w\-\u0080-\uffff]/.test(text)) out += '/**/';
+        out += text;
+      }
+      return out;
+    }
   }
   tag(CSSUnparsedValue, 'CSSUnparsedValue');
 
@@ -1122,9 +1131,26 @@
       this[S] = { length, is2D: false };
     }
     get length() { return this[S].length; }
-    set length(v) { if (!(v instanceof CSSKeywordValue) && !isLength(v)) throw new TypeError('Not a length'); this[S].length = v; }
+    set length(v) {
+      if (typeof v === 'string') v = new CSSKeywordValue(v);
+      if (v instanceof CSSKeywordValue ? v.value !== 'none' : !isLength(v)) throw new TypeError('Not a length');
+      this[S].length = v;
+    }
     get is2D() { return false; } set is2D(v) {}
-    [TEXT]() { return `perspective(${this[S].length})`; }
+    // (A negative length is only valid inside calc().)
+    [TEXT]() {
+      const v = this[S].length;
+      return v instanceof CSSUnitValue && v.value < 0 ? `perspective(calc(${v}))` : `perspective(${v})`;
+    }
+    toMatrix() {
+      component(this);
+      const v = this[S].length;
+      if (v instanceof CSSKeywordValue) return new DOMMatrix();
+      let px;
+      try { px = v.to('px').value; } catch (e) { throw new TypeError('The length is not absolute'); }
+      // (Distances below 1px are clamped to 1px, CSS Transforms 2.)
+      return new DOMMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1 / Math.max(1, px), 0, 0, 0, 1]);
+    }
   }
   tag(CSSPerspective, 'CSSPerspective');
   class CSSMatrixComponent extends CSSTransformComponent {
@@ -1135,7 +1161,11 @@
     }
     get matrix() { return this[S].matrix; }
     set matrix(m) { this[S].matrix = m; }
-    toMatrix() { return DOMMatrix.fromMatrix ? DOMMatrix.fromMatrix(this[S].matrix) : this[S].matrix; }
+    toMatrix() {
+      const { matrix: m, is2D } = this[S];
+      if (is2D && !m.is2D) return new DOMMatrix([m.m11, m.m12, m.m21, m.m22, m.m41, m.m42]);
+      return DOMMatrix.fromMatrix ? DOMMatrix.fromMatrix(m) : m;
+    }
     [TEXT]() {
       const m = this[S].matrix;
       if (this[S].is2D) return `matrix(${[m.a, m.b, m.c, m.d, m.e, m.f].map(fmt).join(', ')})`;
@@ -1261,8 +1291,13 @@
   const UNTYPED = new Set(['flex-flow', 'grid-area', 'grid-gap', 'offset', 'mask', 'marker', 'scroll-margin',
     'scroll-padding', 'transition', 'font', 'font-variant', 'font-family', 'text-decoration', 'grid-template',
     'vertical-align', 'column-rule-width', 'border-top-left-radius', 'border-top-right-radius',
-    'border-bottom-left-radius', 'border-bottom-right-radius', 'border-image-outset', 'border-image-slice',
-    'border-image-width']);
+    'border-bottom-left-radius', 'border-bottom-right-radius']);
+  // Computed values that are lists or four sides: no typed form there, though
+  // a single declared value has one.
+  const COMPUTED_OPAQUE = new Set(['column-rule-width', 'column-rule-style', 'border-image-width',
+    'border-image-outset', 'border-image-slice', 'border-image-repeat']);
+  // List properties Typed OM does not split: a list is one opaque value.
+  const WHOLE_LIST = new Set(['transition', 'transition-property', 'will-change', 'text-shadow']);
   // A named color is as opaque as a color function; currentcolor is a keyword.
   const isColorName = (property, name) => /color$|^fill$|^stroke$/.test(property) &&
     !/^(?:currentcolor|auto|none|context-fill|context-stroke)$/i.test(name) && g.CSS.supports('color', name);
@@ -1312,12 +1347,12 @@
     if (property.startsWith('--')) return reifyCustom(property, text);
     if (hasVariable(text)) return unparsedFrom(text);
     if (WIDE.has(text.toLowerCase())) return new CSSKeywordValue(text.toLowerCase());
+    if (source?.computed && COMPUTED_OPAQUE.has(property)) return opaque(text, property);
     // A paint sequence can serialize as just its first operation.
     // Only normal and an explicitly assigned keyword are identifiers.
     if (property === 'paint-order' && text !== 'normal' && !source?.paintKeyword(text)) return opaque(text, property);
-    // (A math function set on a corner radius or a border image longhand
-    // keeps its typed form.)
-    if (COMPOUND.has(property) || (UNTYPED.has(property) && !(/-radius$|^border-image-/.test(property) && /^calc\(/i.test(text))))
+    // (A math function set on a corner radius keeps its typed form.)
+    if (COMPOUND.has(property) || (UNTYPED.has(property) && !(/-radius$/.test(property) && /^calc\(/i.test(text))))
       return opaque(text, property);
     if ((property === 'transition-property' && text !== 'none') || (property === 'will-change' && text !== 'auto'))
       return opaque(text, property);
@@ -1328,7 +1363,12 @@
     if (tokens.length === 1 && tokens[0].type === 'ident') {
       return isColorName(property, tokens[0].name) ? opaque(text, property) : new CSSKeywordValue(tokens[0].name);
     }
-    const numeric = parseNumeric(tokens);
+    let numeric = parseNumeric(tokens);
+    // A single size serializes with its implied `auto` second value.
+    if (!numeric && (property === 'background-size' || property === 'mask-size')) {
+      const one = /^(.*\S)\s+auto$/i.exec(text);
+      if (one) numeric = parseNumeric(tokenize(one[1]).filter((t) => t.type !== 'ws'));
+    }
     if (numeric) return GRID_LINES.has(property) ? opaque(text, property) : numeric;
     if (property === 'transform') {
       const t = transformFrom(text);
@@ -1370,7 +1410,11 @@
   }
 
   function reify(property, text, source) {
-    if (LIST_VALUED.has(property) && !hasVariable(text)) return splitTopLevel(text, ',').map((t) => reifyOne(property, t));
+    if (LIST_VALUED.has(property) && !hasVariable(text)) {
+      const items = splitTopLevel(text, ',');
+      if (items.length > 1 && WHOLE_LIST.has(property)) return [opaque(text, property)];
+      return items.map((t) => reifyOne(property, t, source));
+    }
     return [reifyOne(property, text, source)];
   }
 
@@ -1378,6 +1422,7 @@
     property = String(property);
     if (!property.startsWith('--')) property = property.toLowerCase();
     cssText = String(cssText).trim();
+    if (property.startsWith('--') && !cssText) throw new TypeError('Invalid property value');
     if (!property.startsWith('--') && !g.CSS.supports(property, 'initial')) throw new TypeError(`Unknown property '${property}'`);
     if (!property.startsWith('--') && !g.CSS.supports(property, cssText)) throw new TypeError(`'${cssText}' is not a valid value for '${property}'`);
     if (property === 'paint-order' || N.isAlphaProperty(property)) {
@@ -1591,6 +1636,7 @@
     computedStyleMap(el) {
       const map = new StylePropertyMapReadOnly(INTERNAL);
       map[S] = {
+        computed: true,
         paintKeyword: (text) => N.hasPaintKeyword(el.style) && el.style.getPropertyValue('paint-order') === text,
         // (Properties without a computed serialization fall back to the
         // declared value.)
@@ -1601,10 +1647,10 @@
           const cs = g.getComputedStyle(el);
           const names = [];
           for (let i = 0; i < cs.length; i++) names.push(cs.item ? cs.item(i) : cs[i]);
-          // Standard properties, then prefixed, then custom ones (which
-          // the computed style already lists in code point order).
+          // Standard properties, then prefixed, then custom ones, each in
+          // UTF-16 code unit order (as Chrome sorts them).
           const rank = (n) => (n.startsWith('--') ? 2 : n.startsWith('-') ? 1 : 0);
-          return names.sort((a, b) => rank(a) - rank(b) || (rank(a) === 2 || a === b ? 0 : a < b ? -1 : 1));
+          return names.sort((a, b) => rank(a) - rank(b) || (a === b ? 0 : a < b ? -1 : 1));
         },
       };
       return map;

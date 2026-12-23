@@ -88,9 +88,12 @@
     return o;
   };
   if (g.Element) {
-    defineProperty(g.Element.prototype, 'attributeStyleMap', {
-      __proto__: null, get: getOwnPropertyDescriptor({ get attributeStyleMap() { return typedomHooks().styleMap(element(this)); } }, 'attributeStyleMap').get, configurable: true, enumerable: true,
-    });
+    // (ElementCSSInlineStyle: the elements that have `style`.)
+    for (const C of [g.HTMLElement, g.SVGElement, g.MathMLElement].filter(Boolean)) {
+      defineProperty(C.prototype, 'attributeStyleMap', {
+        __proto__: null, get: getOwnPropertyDescriptor({ get attributeStyleMap() { return typedomHooks().styleMap(element(this)); } }, 'attributeStyleMap').get, configurable: true, enumerable: true,
+      });
+    }
     defineProperty(g.Element.prototype, 'computedStyleMap', {
       __proto__: null, value: function computedStyleMap() { return typedomHooks().computedStyleMap(element(this)); }, writable: true, configurable: true,
     });

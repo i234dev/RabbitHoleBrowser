@@ -3731,3 +3731,17 @@ fn typed_om_sets_initial_and_clamped_values() {
     let js = "const m = d.attributeStyleMap, c = d.computedStyleMap(); const out = []; for (const p of ['text-indent', 'word-spacing', 'outline-offset', 'scroll-margin-block-end']) { m.set(p, CSS.px(0)); out.push(String(m.get(p))); } for (const p of ['perspective', 'shape-margin', 'outline-width']) { m.set(p, CSS.em(-3)); out.push(String(m.get(p)), String(c.get(p))); } m.set('column-gap', CSS.percent(-3)); out.push(String(c.get('column-gap'))); out.join(' ')";
     assert_eq!(eval(&e, &mut page, js), "0px 0px 0px 0px calc(-3em) 0px calc(-3em) 0px calc(-3em) 0px 0%");
 }
+
+#[test]
+fn typed_om_reifies_declared_and_computed_lists() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "const m = d.attributeStyleMap, c = d.computedStyleMap(), kind = v => v.constructor.name; m.set('border-image-width', CSS.px(3)); m.set('background-size', CSS.px(4)); d.style.columnRuleStyle = 'dashed'; d.style.transitionProperty = 'width, height'; [kind(m.get('border-image-width')), kind(c.get('border-image-width')), kind(m.get('background-size')), kind(m.get('column-rule-style')), kind(c.get('column-rule-style')), m.get('transition-property')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "CSSUnitValue|CSSStyleValue|CSSUnitValue|CSSKeywordValue|CSSStyleValue|width, height");
+}
+
+#[test]
+fn typed_om_serialization_and_transform_edges() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "let thrown = 'no'; try { CSSStyleValue.parse('--foo', ''); } catch (x) { thrown = x.name; } const p = new CSSPerspective(CSS.px(0)); p.length = 'none'; [String(new CSSUnparsedValue(['a', 'b'])), String(new CSSMathProduct(new CSSMathInvert(CSS.number(1)), 2)), String(new CSSPerspective(CSS.px(-1))), String(p), new CSSPerspective(CSS.px(0.5)).toMatrix().m34, thrown, 'attributeStyleMap' in HTMLElement.prototype, Object.hasOwn(Element.prototype, 'attributeStyleMap')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "a/**/b|calc((1 / 1) * 2)|perspective(calc(-1px))|perspective(none)|-1|TypeError|true|false");
+}
