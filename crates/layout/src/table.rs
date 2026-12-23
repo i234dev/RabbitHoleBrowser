@@ -1191,6 +1191,19 @@ impl<'a> Layouter<'a> {
                 crate::multicol::record_cell_flows(row, self.in_column_flow);
             }
         }
+        // The table's baselines: its first and last visible rows' (CSS 2.1
+        // §17.5.3). A row without a baseline-aligned cell has the lowest
+        // content edge of its cells.
+        for (set, row) in [first, last].into_iter().enumerate() {
+            let Some(r) = row else {
+                b.flex_baselines[set] = crate::tree::FLEX_BASELINE_UNSET;
+                continue;
+            };
+            let cells = || g.cells.iter().filter(|c| c.row == r).map(|c| cell_ref(b, c));
+            let aligned = cells().any(|c| baseline_aligned(&c.style));
+            let base = if aligned { Some(row_base[r]) } else { cells().map(|c| c.content_rect.bottom() - row_y[r]).reduce(f32::max) };
+            b.flex_baselines[set] = base.map_or(crate::tree::FLEX_BASELINE_UNSET, |base| (row_y[r] + base - b.rect.y).to_bits());
+        }
         // Row groups span their rows.
         let mut cursor = grid_top;
         let mut i = 0;

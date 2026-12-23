@@ -970,6 +970,11 @@ impl<'a> Builder<'a> {
         if let Some(af) = after {
             children.push(af);
         }
+        if tag == "fieldset" {
+            if let Some(c) = children.iter_mut().find(|c| c.flow == Flow::InFlow && c.pseudo.is_none()) {
+                c.rendered_legend = c.node.is_some_and(|n| doc.tag(n) == Some("legend"));
+            }
+        }
         let is_table_part = matches!(
             style.display,
             Display::Table | Display::InlineTable | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup

@@ -363,13 +363,19 @@ pub(super) fn container_baselines(container: &ComputedStyle, items: &[GridItem],
     };
     let pick = |last: bool| -> u32 {
         let row: Vec<&&GridItem> = in_flow.iter().filter(|it| if last { it.area.row.1 == last_row } else { it.area.row.0 == first_row }).collect();
-        let aligned = row.iter().find(|it| participates(it, true) && last_preference(container, &children[it.idx].style, true) == last);
+        // The row's baseline-sharing groups: an item joins that of the row
+        // it starts in (first baseline) or ends in (last baseline).
+        let shares = |it: &GridItem| {
+            participates(it, true) && if last_preference(container, &children[it.idx].style, true) { it.area.row.1 == if last { last_row } else { first_row + 1 } } else { it.area.row.0 == if last { last_row - 1 } else { first_row } }
+        };
+        let aligned = row.iter().find(|it| shares(it) && last_preference(container, &children[it.idx].style, true) == last);
         let ordered = if last {
             row.iter().max_by_key(|it| (it.area.row.0, it.area.col.0, it.idx))
         } else {
             row.iter().min_by_key(|it| (it.area.row.0, it.area.col.0, it.idx))
         };
-        aligned.or(ordered).map_or(none, |it| it.idx as u32)
+        // (Items aligned by the other baseline still share one, §10.7.)
+        aligned.or_else(|| row.iter().find(|it| shares(it))).or(ordered).map_or(none, |it| it.idx as u32)
     };
     [pick(false), pick(true)]
 }

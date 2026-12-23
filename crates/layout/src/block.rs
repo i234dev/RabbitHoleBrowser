@@ -1786,8 +1786,7 @@ impl<'a> Layouter<'a> {
         }
         let source = if b.style.rare.is_some() && !textarea { rabbithole_style::props::keyword_props::declared(style, "baseline-source") } else { None };
         b.baseline = if let Some(first) = source.map(|s| s == "first").filter(|_| matches!(source, Some("first" | "last"))) {
-            let fieldset = first && b.node.is_some_and(|n| self.ctx.doc.tag(n) == Some("fieldset"));
-            if fieldset { self.fieldset_first_baseline(b) } else if first { b.first_baseline() } else { b.last_baseline() }.map(|bl| bl - b.rect.y)
+            if first { b.first_baseline() } else { b.last_baseline() }.map(|bl| bl - b.rect.y)
         } else if b.clips && !control_baseline && !content_baseline {
             None
         } else if b.ruby == 1 {
@@ -1822,16 +1821,6 @@ impl<'a> Layouter<'a> {
         let font = self.font_for(style);
         let m = self.ctx.fonts.line_metrics(font, style.font_size);
         crate::inline::line_extents(m, style.line_height, style.central_baseline()).0
-    }
-
-    /// A fieldset's rendered legend sits on its border: the baseline is its
-    /// content's.
-    fn fieldset_first_baseline(&self, b: &LayoutBox) -> Option<f32> {
-        let legend = b.children.iter().position(|c| c.is_in_flow() && c.node.is_some_and(|n| self.ctx.doc.tag(n) == Some("legend")));
-        match legend {
-            Some(at) => b.children.iter().enumerate().filter(|(i, c)| *i != at && c.is_in_flow()).find_map(|(_, c)| c.first_baseline()),
-            None => b.first_baseline(),
-        }
     }
 
     /// The content height of a `<textarea>` with an auto height: `rows`

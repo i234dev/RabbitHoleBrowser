@@ -561,6 +561,9 @@ pub struct LayoutBox {
     pub(crate) wm_background: Option<Rc<ComputedStyle>>,
     /// Ruby layout role: 1 = a base/annotation pair box, 2 = its base.
     pub(crate) ruby: u8,
+    /// A fieldset's rendered legend: it sits on the border and gives the
+    /// fieldset no baseline (HTML §15.3.12).
+    pub(crate) rendered_legend: bool,
     /// A box of a multi-column flow broken across columns: its fragments
     /// (`rect` is then their union; see `multicol.rs`).
     pub(crate) col_pieces: Option<Box<crate::multicol::ColPieces>>,
@@ -664,6 +667,7 @@ impl LayoutBox {
             aligned_inline: false,
             fallback_text: false,
             ruby: 0,
+            rendered_legend: false,
             wm_transform: None,
             motion_transform: std::cell::Cell::new(None),
             wm_kind: WmKind::Cw,
@@ -1275,7 +1279,15 @@ impl LayoutBox {
     /// initial scroll position, CSS Align 3 §9.1: contents moved by a
     /// scroll offset are measured back from it.)
     pub fn first_baseline(&self) -> Option<f32> {
-        let dy = self.scroll_offset.1;
+        self.baseline_set(false)
+    }
+
+    /// Baseline of the last line (absolute y).
+    pub fn last_baseline(&self) -> Option<f32> {
+        self.baseline_set(true)
+    }
+
+    fn baseline_set(&self, last: bool) -> Option<f32> {
         // Layout containment suppresses the baselines (CSS Contain 2 §3.2):
         // one is synthesized.
         if self.wm_wrapper || self.style.contain_layout {
@@ -1283,29 +1295,84 @@ impl LayoutBox {
             // lines are in its own, logical, space): one is synthesized.
             return None;
         }
-        if matches!(self.formatting, Formatting::Flex | Formatting::Grid) && self.flex_baselines[0] != FLEX_BASELINE_UNSET {
-            // An item without a baseline has one synthesized from its
-            // border box's bottom edge.
-            return self.children.get(self.flex_baselines[0] as usize).map(|c| self.clamped_to_scroll_border_box(c.first_baseline().unwrap_or(self.synthesized_baseline_of(c))) + dy);
+        let dy = self.scroll_offset.1;
+        let set = usize::from(last);
+        match self.formatting {
+            // A table's baselines are those of its first and last rows
+            // (CSS 2.1 §17.5.3); its wrapper's captions have no say.
+            Formatting::Table if self.flex_baselines[set] != FLEX_BASELINE_UNSET => return Some(self.rect.y + f32::from_bits(self.flex_baselines[set])),
+            Formatting::TableWrapper => {
+                if let Some(table) = self.children.iter().find(|c| c.formatting == Formatting::Table) {
+                    return table.baseline_set(last);
+                }
+            }
+            Formatting::Flex | Formatting::Grid if self.flex_baselines[set] != FLEX_BASELINE_UNSET => {
+                // An item without a baseline has one synthesized from its
+                // border box's bottom edge.
+                return self.children.get(self.flex_baselines[set] as usize).map(|c| self.clamped_to_scroll_border_box(c.baseline_set(last).unwrap_or(self.synthesized_baseline_of(c))) + dy);
+            }
+            _ => {}
         }
-        if let Some(l) = self.lines.first() {
-            return Some(l.baseline + dy);
-        }
-        self.children
-            .iter()
-            .filter(|c| c.is_in_flow())
-            .find_map(|c| c.first_baseline())
+        let found = if self.style.multicol {
+            self.column_baseline(last)
+        } else {
+            let line = if last { self.lines.last() } else { self.lines.first() };
+            line.map(|l| l.baseline).or_else(|| {
+                let of = |c: &LayoutBox| if c.is_in_flow() && !c.rendered_legend { c.baseline_set(last) } else { None };
+                if last { self.children.iter().rev().find_map(of) } else { self.children.iter().find_map(of) }
+            })
+        };
+        found
             // An outside marker's line.
             .or_else(|| self.marker.as_ref().map(|m| m.baseline))
-            .or_else(|| self.synthesized_item_baseline(false))
-            .map(|v| v + dy)
+            .or_else(|| self.synthesized_item_baseline(last))
+            // A scroll container's baseline stays inside its border box
+            // (CSS Align 3 §9.1).
+            .map(|v| self.clamped_to_scroll_border_box(v + dy))
     }
 
-    /// A flex or grid scroll container's baseline stays inside its border
-    /// box (a tall centered item must not push it out).
+    /// A multi-column container takes the highest first (lowest last)
+    /// baseline among the columns of its first (last) row, a spanner
+    /// making a row of its own (CSS Align 3 §9.1).
+    fn column_baseline(&self, last: bool) -> Option<f32> {
+        let pick = |a: f32, b: f32| if last { a.max(b) } else { a.min(b) };
+        if !self.lines.is_empty() {
+            return self.lines.iter().map(|l| l.baseline).reduce(pick);
+        }
+        // Each column has the baseline of its first (last) box, wherever
+        // its margins put the later ones.
+        let mut columns: Vec<f32> = Vec::new();
+        let mut found: Option<f32> = None;
+        let mut row = |c: &LayoutBox| {
+            if !c.is_in_flow() || c.rendered_legend {
+                return false;
+            }
+            let spanner = c.style.column_span_all;
+            if spanner && found.is_some() {
+                return true;
+            }
+            let column = c.rect.x - c.margin.left;
+            if columns.iter().all(|x| (x - column).abs() > 0.5) {
+                if let Some(v) = c.baseline_set(last) {
+                    columns.push(column);
+                    found = Some(found.map_or(v, |w| pick(w, v)));
+                }
+            }
+            spanner && found.is_some()
+        };
+        if last {
+            self.children.iter().rev().any(&mut row);
+        } else {
+            self.children.iter().any(&mut row);
+        }
+        found
+    }
+
+    /// A scroll container's baseline stays inside its border box (a tall
+    /// centered item must not push it out).
     fn clamped_to_scroll_border_box(&self, baseline: f32) -> f32 {
         let scrolls = |o| matches!(o, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto);
-        if scrolls(self.style.overflow_y) && !self.style.central_baseline() {
+        if scrolls(self.style.overflow_y) {
             baseline.clamp(self.rect.y, self.rect.bottom().max(self.rect.y))
         } else {
             baseline
@@ -1332,28 +1399,6 @@ impl LayoutBox {
         let item = if last { items.last() } else { items.next() };
         // (Orthogonal items keep the margin-box fallback of the container.)
         item.filter(|c| !c.wm_wrapper).map(|c| c.rect.bottom())
-    }
-
-    /// Baseline of the last line (absolute y).
-    pub fn last_baseline(&self) -> Option<f32> {
-        let dy = self.scroll_offset.1;
-        if self.wm_wrapper || self.style.contain_layout {
-            return None;
-        }
-        if matches!(self.formatting, Formatting::Flex | Formatting::Grid) && self.flex_baselines[1] != FLEX_BASELINE_UNSET {
-            return self.children.get(self.flex_baselines[1] as usize).map(|c| self.clamped_to_scroll_border_box(c.last_baseline().unwrap_or(self.synthesized_baseline_of(c))) + dy);
-        }
-        if let Some(l) = self.lines.last() {
-            return Some(l.baseline + dy);
-        }
-        self.children
-            .iter()
-            .rev()
-            .filter(|c| c.is_in_flow())
-            .find_map(|c| c.last_baseline())
-            .or_else(|| self.marker.as_ref().map(|m| m.baseline))
-            .or_else(|| self.synthesized_item_baseline(true))
-            .map(|v| v + dy)
     }
 
     /// Visit every absolutely positioned descendant whose containing block is

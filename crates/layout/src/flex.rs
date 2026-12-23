@@ -190,8 +190,12 @@ struct FlexItem {
     align: ItemAlign,
     /// `safe` alignment: overflowing items align to the start.
     align_safe: bool,
-    /// `last baseline` alignment.
+    /// `last baseline` alignment: the item's group is aligned at the
+    /// cross end.
     last_baseline: bool,
+    /// The item asks for the last baseline (across a column the group it
+    /// joins also depends on its block flow).
+    last_preference: bool,
     /// The item sets its own writing mode (an orthogonal flow wrapper).
     orthogonal: bool,
     /// Distance from the margin-box top to the first baseline (row axis).
@@ -582,6 +586,15 @@ impl<'a> Layouter<'a> {
             } else {
                 0.0
             };
+            // (A wrap-reverse column's last-baseline group.)
+            let last_above = if wrap_reverse && axis == Axis::Column {
+                line.iter()
+                    .filter(|&&k| participates_in_baseline(&items[k], axis) && items[k].last_baseline)
+                    .map(|&k| items[k].outer_cross(axis) - items[k].below)
+                    .fold(0.0f32, f32::max)
+            } else {
+                0.0
+            };
             for &i in line {
                 let it = &mut items[i];
                 let cross_axis = other(axis);
@@ -616,7 +629,11 @@ impl<'a> Layouter<'a> {
                         ItemAlign::Center => free_cross / 2.0,
                         ItemAlign::Baseline => {
                             if participates_in_baseline(it, axis) {
-                                if it.last_baseline {
+                                if it.last_baseline && wrap_reverse && axis == Axis::Column {
+                                    // The cross end is on the left: the
+                                    // group sits flush against it.
+                                    last_above - (outer - it.below)
+                                } else if it.last_baseline {
                                     lc - line_metrics[li][2] - (outer - it.below)
                                 } else if wrap_reverse && !it.last_baseline {
                                     // Wrap-reverse puts the cross start at the
@@ -1127,6 +1144,7 @@ impl<'a> Layouter<'a> {
             // (Across a column the baseline is synthesized at the same edge
             // whichever baseline is asked for.)
             last_baseline: mods.last && align == ItemAlign::Baseline && axis == Axis::Row,
+            last_preference: mods.last && align == ItemAlign::Baseline,
             orthogonal: b.children[idx].wm_wrapper,
             ascent: 0.0,
             below: 0.0,
@@ -1371,6 +1389,20 @@ impl<'a> Layouter<'a> {
             // (Only a horizontal right-to-left column mirrors this; in a
             // vertical writing mode the group stays on the line-left side.)
             it.ascent = if b.style.direction == Direction::Rtl && !b.style.writing_mode.is_vertical() { it.outer_cross(axis) - it.edges.margin.left } else { it.edges.margin.left };
+            // An orthogonal item has its own baselines across the column.
+            // One whose block flow runs against the cross axis shares the
+            // group of the opposite preference (Align 3 §9.1), aligned at
+            // the cross end.
+            if it.orthogonal && it.align == ItemAlign::Baseline && b.style.direction != Direction::Rtl {
+                if let (Some(m), Some(inner)) = (child.wm_transform, child.children.first()) {
+                    let line = if it.last_preference { inner.last_baseline() } else { inner.first_baseline() };
+                    let under = child.rect.x;
+                    let at = line.map_or(under, |y| m[2] * y + m[4]);
+                    it.last_baseline = it.last_preference != (m[2] <= 0.0);
+                    it.ascent = at - (child.rect.x - it.edges.margin.left);
+                    it.below = child.rect.right() + it.edges.margin.right - at;
+                }
+            }
             return;
         }
         let margin_top = child.rect.y - it.edges.margin.top;
@@ -2008,9 +2040,7 @@ fn participates_in_baseline(it: &FlexItem, axis: Axis) -> bool {
     it.align == ItemAlign::Baseline
         && match axis {
             Axis::Row => !it.edges.auto.top && !it.edges.auto.bottom,
-            // Across a column the baselines of items in the container's own
-            // writing mode are synthesized (orthogonal items are not supported).
-            Axis::Column => !it.orthogonal && !it.edges.auto.left && !it.edges.auto.right,
+            Axis::Column => !it.edges.auto.left && !it.edges.auto.right,
         }
 }
 

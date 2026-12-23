@@ -1,0 +1,113 @@
+//! Regressions of flex, grid, table and sizing layout.
+
+use rabbithole_engine::net::Url;
+use rabbithole_engine::{Engine, Page, Viewport};
+
+fn load(html: &str) -> (Engine, Page) {
+    let mut e = Engine::new_bundled_fonts_only();
+    e.scripting = true;
+    e.loader.load_scripts = true;
+    let page = e.load_html(html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    (e, page)
+}
+
+fn eval(e: &Engine, page: &mut Page, js: &str) -> String {
+    e.eval_in_page(page, js).trim_matches(|c| c == '\'' || c == '"').to_string()
+}
+
+/// The `offsetTop` (`offsetLeft`) of the elements matching `selector`.
+fn offsets(html: &str, selector: &str, side: &str) -> String {
+    let (e, mut page) = load(html);
+    eval(&e, &mut page, &format!("Array.from(document.querySelectorAll('{selector}'), x => x.offset{side}).join(' ')"))
+}
+
+/// A row of baseline-aligned flex items: a 20px box and `other`.
+fn baseline_row(align: &str, other: &str) -> String {
+    format!(
+        "<!doctype html><style>body {{ margin: 0 }} .row {{ display: flex; position: relative; line-height: 0; align-items: {align}; }} \
+         s {{ display: inline-block; width: 20px; height: 20px; }} td {{ padding: 5px; }} table {{ border-spacing: 0 }} \
+         caption {{ height: 20px; margin: 10px }} fieldset {{ padding: 10px; border: solid 10px; margin: 0 }}</style>\
+         <div class=row><div class=probe><s></s></div>{other}</div>"
+    )
+}
+
+#[test]
+fn a_scroll_container_item_keeps_its_baseline_inside_its_border_box() {
+    let item = "<div style='overflow: hidden; height: 80px; border: solid 5px'><div style='margin-top: -200px'><s></s></div></div>";
+    // The content's baseline is above the box: its top edge stands for it.
+    assert_eq!(offsets(&baseline_row("first baseline", item), ".probe", "Top"), "0");
+    assert_eq!(offsets(&baseline_row("first baseline", item), ".row > div:last-child", "Top"), "20");
+}
+
+#[test]
+fn a_table_item_has_the_baselines_of_its_rows_not_of_its_captions() {
+    let table = "<table><caption>top</caption><tr><td><s></s></td></tr><tr><td><s></s></td></tr><caption style='caption-side: bottom'>bottom</caption></table>";
+    // Caption 40px, then rows of 30px with their baselines 25px down.
+    assert_eq!(offsets(&baseline_row("first baseline", table), ".probe", "Top"), "45");
+    assert_eq!(offsets(&baseline_row("last baseline", table), ".probe", "Top"), "75");
+    // A row without a baseline has the lowest content edge of its cells.
+    let empty = "<table><tr><td style='border: solid 10px'></td><td style='border: solid 5px'></td><td style='border: solid 20px'></td></tr></table>";
+    assert_eq!(offsets(&baseline_row("first baseline", empty), ".probe", "Top"), "20");
+}
+
+#[test]
+fn a_fieldset_item_takes_no_baseline_from_its_legend() {
+    let fieldset = "<fieldset><legend><s></s></legend><s></s></fieldset>";
+    let plain = offsets(&baseline_row("first baseline", "<fieldset><s></s></fieldset>"), ".probe", "Top");
+    let top: f32 = plain.parse().unwrap();
+    assert_eq!(offsets(&baseline_row("first baseline", fieldset), ".probe", "Top"), format!("{}", top + 20.0));
+    // A legend alone gives the item no baseline: one is synthesized.
+    let alone = "<fieldset><legend><s></s></legend></fieldset>";
+    assert_eq!(
+        offsets(&baseline_row("first baseline", alone), ".probe", "Top"),
+        offsets(&baseline_row("first baseline", &alone.replace("<fieldset>", "<fieldset style='contain: layout'>")), ".probe", "Top"),
+    );
+}
+
+#[test]
+fn a_multicol_item_takes_its_highest_first_and_lowest_last_baseline() {
+    let columns = "<div style='columns: 3; width: 90px; column-gap: 0; column-fill: auto'>\
+        <div style='break-after: column; padding-top: 30px'><s></s></div><div style='break-after: column'><s></s></div>\
+        <div style='padding-top: 50px'><s></s></div></div>";
+    assert_eq!(offsets(&baseline_row("first baseline", columns), ".probe", "Top"), "0");
+    assert_eq!(offsets(&baseline_row("first baseline", columns), ".row > div:last-child", "Top"), "0");
+    assert_eq!(offsets(&baseline_row("last baseline", columns), ".probe", "Top"), "50");
+}
+
+#[test]
+fn a_grid_takes_its_first_baseline_from_a_group_of_the_other_preference() {
+    let grid = "<div style='display: grid; grid-template-columns: 30px 30px; align-items: last baseline'>\
+        <div style='align-self: start'><s></s></div><div style='padding-top: 15px'><s></s></div></div>";
+    assert_eq!(offsets(&baseline_row("first baseline", grid), ".probe", "Top"), "15");
+}
+
+#[test]
+fn orthogonal_items_share_baselines_across_a_column() {
+    let html = "<!doctype html><style>body { margin: 0 } #c { display: flex; flex-direction: column; align-items: first baseline; width: 200px; position: relative; line-height: 20px; } \
+        #c > div { writing-mode: vertical-lr; } s { display: inline-block; width: 20px; height: 20px; vertical-align: top }</style>\
+        <div id=c><div style='padding-left: 30px'><s></s></div><div><s></s></div></div>";
+    assert_eq!(offsets(html, "#c > div", "Left"), "0 30");
+}
+
+/// The border-box sizes (`offsetWidth`) of the elements with class `t`.
+fn sizes(body: &str, side: &str) -> String {
+    let (e, mut page) = load(&format!(
+        "<!doctype html><style>body {{ margin: 0 }} .c {{ width: 50px; height: 40px; }} .t {{ margin: 0 3px 0 2px; width: stretch; height: 10px; }}</style>{body}"
+    ));
+    eval(&e, &mut page, &format!("Array.from(document.querySelectorAll('.t'), x => x.offset{side}).join(' ')"))
+}
+
+#[test]
+fn a_scroll_container_keeps_its_central_baseline_inside_its_border_box() {
+    let html = "<!doctype html><style>body { margin: 0 } .t { display: flex; position: relative; writing-mode: vertical-rl; \
+        line-height: 0; font-size: 20px; inline-size: 100px; align-items: last baseline } span { display: inline-block; width: 1em; height: 1em }</style>\
+        <div class=t><div id=a><span></span></div><div style='overflow: hidden; block-size: 40px'><div style='margin-block-start: -200px'><span></span></div></div></div>";
+    let x: f32 = offsets(html, "#a", "Left").parse().unwrap();
+    assert!((0.0..=60.0).contains(&x), "{x}");
+}
+
+#[test]
+fn a_column_has_the_baseline_of_its_first_box_not_of_a_box_pulled_above_it() {
+    let multicol = "<div style='columns: 1; width: 40px'><div style='padding-top: 30px'><s></s></div><div style='margin-top: -50px'><s></s></div></div>";
+    assert_eq!(offsets(&baseline_row("first baseline", multicol), ".probe", "Top"), "30");
+}
