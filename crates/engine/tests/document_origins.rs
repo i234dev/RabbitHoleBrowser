@@ -627,3 +627,38 @@ fn service_worker_pass_through_requests_stay_their_documents() {
 fn service_worker_pass_through_requests_stay_their_documents_beside_a_sandbox() {
     pass_through(false);
 }
+
+/// A data: worker asks as an opaque origin, also when the page it runs in is
+/// controlled by a service worker that lets the request through, and when that
+/// page is sandboxed.
+#[test]
+fn data_workers_stay_opaque_under_a_controlled_and_a_sandboxed_page() {
+    let worker = |server: &str, name: &str| format!("new Worker('data:text/javascript,' + encodeURIComponent(\"fetch('{server}/{name}').then(() => postMessage(1), () => postMessage(0))\"))");
+    let server: Arc<Mutex<String>> = Default::default();
+    let this = server.clone();
+    let (own, seen) = serve(move |path| {
+        let this = this.lock().unwrap().clone();
+        match path {
+            "/controlled" => ("text/html", format!("<!doctype html><body><script>window.got = null; \
+                navigator.serviceWorker.oncontrollerchange = async () => {{ await fetch('/page-data'); {}.onmessage = e => got = e.data; }}; \
+                navigator.serviceWorker.register('/sw.js');</script>", worker(&this, "controlled-asks"))),
+            "/sw.js" => ("text/javascript", "onactivate = e => e.waitUntil(clients.claim()); onfetch = () => {};".to_string()),
+            "/sandboxing" => ("text/html", "<!doctype html><body><iframe sandbox='allow-scripts' src='/sandboxed'></iframe>".to_string()),
+            "/sandboxed" => ("text/html", format!("<!doctype html><body><script>{};</script>", worker(&this, "sandboxed-asks"))),
+            _ => ("text/plain", String::new()),
+        }
+    });
+    *server.lock().unwrap() = own.clone();
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/controlled"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got !== null");
+    // (The control: the page's own request, let through by the same worker.)
+    let data = requested(&engine, &mut page, &seen, "/page-data");
+    assert!(data.contains("sec-fetch-site: same-origin") && !data.contains("origin: null"), "{data}");
+    let mut sandboxing = engine.load(&format!("{own}/sandboxing"), VIEWPORT).unwrap();
+    requested(&engine, &mut sandboxing, &seen, "/sandboxed-asks");
+    for path in ["/controlled-asks", "/sandboxed-asks"] {
+        let head = requested(&engine, &mut page, &seen, path);
+        assert!(head.contains("origin: null") && head.contains("sec-fetch-site: cross-site"), "{path}: {head}");
+    }
+}
