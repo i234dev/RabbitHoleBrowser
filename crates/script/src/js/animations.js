@@ -1374,6 +1374,9 @@
   function finishNotification(a) {
     const st = a[S];
     if (playStateOf(a) !== 'finished') return;
+    // A CSS animation or transition in skipped contents reports its end
+    // when they are shown again.
+    if (st.external && st.effect && N.inSkippedContents(st.effect[S].target)) return;
     st.finishedState = 'resolved';
     st.finishedResolve(a);
     // Scheduled at the time the end was reached.
@@ -1910,7 +1913,7 @@
     if (st.pendingTask) return;
     const now = playStateOf(a);
     if (now === 'finished' && st.finishedState === 'pending' && (was !== 'finished' || !st.seenFinished)) finishNotification(a);
-    st.seenFinished = now === 'finished';
+    st.seenFinished = now === 'finished' && st.finishedState !== 'pending';
     if (now !== 'finished' && st.finishedState === 'resolved') newFinished(a);
     const runs = now === 'running';
     if (runs !== cssTicking.has(a)) { if (runs) cssTicking.add(a); else cssTicking.delete(a); refreshActive(); }

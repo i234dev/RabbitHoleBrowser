@@ -5262,6 +5262,11 @@ impl Engine {
             }
             let new = t.phase_at(now);
             let old = t.phase;
+            if new != old && in_hidden_contents(&page.doc, &page.styles, t.node) {
+                // (Seen again, and reported, once the contents are shown.)
+                i += 1;
+                continue;
+            }
             let duration = t.duration.max(0.0);
             let interval_start = (-t.delay).min(duration).max(0.0);
             let (node, name) = (t.node, t.event_name().to_owned());
@@ -5320,6 +5325,10 @@ impl Engine {
             nodes.push(a.node);
             let new = a.phase_at(now);
             let old = a.phase;
+            let changes = new != old || new == Phase::Active && a.current_iteration(now) != a.iteration;
+            if changes && in_hidden_contents(&page.doc, &page.styles, a.node) {
+                continue;
+            }
             let active = a.active_duration();
             let interval_start = (-a.delay).min(active).max(0.0);
             let name = a.name.clone();
@@ -5587,6 +5596,16 @@ fn length_css(l: Length) -> String {
         Length::Percent(v) => format!("{v}%"),
         _ => "auto".into(),
     }
+}
+
+/// Is the target in the skipped contents of a `content-visibility: hidden`
+/// ancestor? Its animations run on, but send no events there (CSS Contain 2
+/// §4).
+fn in_hidden_contents(doc: &rabbithole_dom::Document, styles: &rabbithole_style::StyledTree, key: NodeId) -> bool {
+    let node = key_node(key);
+    let first = if key_pseudo(key).is_some() { Some(node) } else { doc.flat_parent(node) };
+    std::iter::successors(first, |&a| doc.flat_parent(a))
+        .any(|a| styles.get(a).is_some_and(|s| s.content_visibility_hidden && !s.content_visibility_auto))
 }
 
 /// Is `node` connected and rendered (not `display: none`)?
