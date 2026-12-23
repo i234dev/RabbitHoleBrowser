@@ -1949,9 +1949,9 @@ impl Loader {
     /// with credentials or not) always the origin and the credentials mode, so
     /// that no entry answers for another client or kind of request. (What the network may reuse is the HTTP cache's business.)
     pub(crate) fn image_key(&self, url: &str, cors: Option<bool>) -> String {
-        match cors.zip(self.client_origin()) {
+        match cors {
             // (A serialized HTTP URL holds no space.)
-            Some((credentials, origin)) if url.starts_with("http:") || url.starts_with("https:") => format!("{url} {origin} {credentials}"),
+            Some(credentials) if url.starts_with("http:") || url.starts_with("https:") => format!("{url} {} {credentials}", self.cors_origin()),
             _ => self.client_key(url),
         }
     }
@@ -1962,6 +1962,13 @@ impl Loader {
             Some(origin) => format!("{url} {origin}"),
             None => url.to_string(),
         }
+    }
+
+    /// The origin CORS image requests are made for. With none known it is an
+    /// opaque one: such a request must neither go out without CORS nor share
+    /// a cache entry with an ordinary one.
+    fn cors_origin(&self) -> String {
+        self.client_origin().unwrap_or_else(|| "null".into())
     }
 
     fn font_client(&self) -> Initiator {
@@ -2089,15 +2096,19 @@ impl Loader {
         let t0 = std::time::Instant::now();
         let on_worker = worker_hints.is_some() && to_fetch.len() == 1;
         // The `Origin` of the CORS requests among them.
-        let client = self.client_origin();
+        let known = self.client_origin().is_some();
+        let origin = self.cors_origin();
         let requests: Vec<(Request, Option<(String, bool)>)> = to_fetch.iter().map(|(_, url, cors)| {
             let mut request = Request::get(url.clone()).with_dest(Destination::Image).with_referrer_policy(self.subresource_policy(url));
             if let Some(referrer) = self.initiator.clone() {
                 request = request.with_referer(referrer);
             }
             request = self.claim(request);
-            let cors = cors.zip(client.as_ref()).map(|(credentials, origin)| (origin.clone(), credentials));
+            let cors = cors.map(|credentials| (origin.clone(), credentials));
             if let Some((_, credentials)) = &cors {
+                if !known {
+                    request.set_client(Initiator::default());
+                }
                 request.cors_from(*credentials);
             }
             (request, cors)
@@ -5687,5 +5698,53 @@ mod sheet_request_tests {
             assert!(sheet_requests(text, &base).imports.is_empty(), "{text}");
             assert!(!may_import(text), "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod unbound_cors_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn a_cors_image_without_a_known_origin_is_asked_for_as_an_opaque_one() {
+        const PNG: &[u8] = include_bytes!("../tests/fixtures/images/red_20x10.png");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let (mut head, mut buf) = (Vec::new(), [0u8; 1024]);
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n @ 1..) = stream.read(&mut buf) else { break };
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let allow = if head.starts_with("get /any") { "Access-Control-Allow-Origin: *\r\n" } else { "" };
+                let _ = seen.send(head);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n", PNG.len());
+                let _ = stream.write_all(PNG);
+            }
+        });
+        let loader = Loader::new();
+        assert!(loader.client_origin().is_none());
+        let fetch = |path: &str, cors: Option<bool>| {
+            let url = Url::parse_absolute(&format!("{base}{path}")).unwrap();
+            let key = loader.image_key(&url.to_string(), cors);
+            let caches = loader.fetch_images_with_hints(&[(url, cors)], None);
+            let loaded = caches.images.get(&key).cloned().flatten().is_some();
+            (key.clone(), loaded)
+        };
+        let (key, loaded) = fetch("/none.png", Some(false));
+        assert_eq!(key, format!("{base}/none.png null false"));
+        assert!(!loaded, "a response that allows nobody must be refused");
+        assert!(requests.recv().unwrap().contains("\r\norigin: null\r\n"));
+        assert!(fetch("/any.png", Some(false)).1);
+        // An ordinary request has its own entry and sends no `Origin`.
+        let _ = requests.recv().unwrap();
+        let (key, loaded) = fetch("/none.png", None);
+        assert_eq!(key, format!("{base}/none.png"));
+        assert!(loaded);
     }
 }
