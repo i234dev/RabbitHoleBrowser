@@ -70,7 +70,7 @@ impl Ray {
             } else {
                 // (A unitless zero is not an angle here.)
                 if matches!(a, [Token::Number(..)]) { return None; }
-                let deg = super::angle(a)?.to_degrees();
+                let deg = super::angle_degrees(a)?;
                 if angle.replace(deg).is_some() { return None; }
             }
             i += 1;
@@ -127,7 +127,7 @@ impl OffsetRotate {
             } else {
                 // The angle grammar requires units, even for zero.
                 if matches!(**part,[Token::Number(..)]) { return None; }
-                let angle = super::angle(part)?.to_degrees();
+                let angle = super::angle_degrees(part)?;
                 if degrees.replace(angle).is_some() { return None; }
             }
         }

@@ -3563,3 +3563,13 @@ fn computed_calc_subtracts_a_negative_length() {
     let (e, mut page) = load("<!doctype html><div id=t style='display:none; width: calc(100% - 16px)'></div>");
     assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('t')).width"), "calc(100% - 16px)");
 }
+
+#[test]
+fn offset_rotate_keeps_the_precision_of_its_angle() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t');
+        const read = (v) => { t.style.offsetRotate = v; return getComputedStyle(t).offsetRotate; };
+        const radians = t.computedStyleMap && (t.style.offsetRotate = '3.14rad', t.computedStyleMap().get('offset-rotate').value);
+        [Math.abs(radians - 3.14 * 180 / Math.PI) < 1e-4, read('auto 5turn'), read('calc(90deg - 0.5turn - 300grad)'), read('100grad')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "true|auto 1800deg|-360deg|90deg");
+}

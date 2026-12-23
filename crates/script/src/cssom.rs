@@ -4121,8 +4121,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "offset-rotate" => {
             let v = s.motion().rotate;
             if v.follows_path && v.degrees == 0.0 { "auto".into() }
-            // (Turns and radians round-trip through `f32` with noise.)
-            else { format!("{}{}deg", if v.follows_path { "auto " } else { "" }, fmt_num((v.degrees * 1000.0).round() / 1000.0)) }
+            else { format!("{}{}deg", if v.follows_path { "auto " } else { "" }, fmt_num(v.degrees)) }
         }
         "offset-position" | "offset-anchor" => {
             use rabbithole_style::props::motion::OffsetPosition;

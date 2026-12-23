@@ -79,7 +79,7 @@ pub fn is_math_function(name: &str) -> bool {
     MATH_FUNCTIONS.iter().any(|f| name.eq_ignore_ascii_case(f))
 }
 
-fn angle_deg(v: f64, unit: &str) -> Option<f64> {
+pub(crate) fn angle_deg(v: f64, unit: &str) -> Option<f64> {
     Some(match unit {
         "deg" => v,
         "rad" => v.to_degrees(),
