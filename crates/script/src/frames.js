@@ -3,7 +3,7 @@
 // `event.source`), cross-realm `postMessage` with structured cloning.
 // Evaluated once per realm; `post(targetId, data, targetOrigin)` and
 // `info(id, what, index)` are natives implemented by the engine.
-(function (post, info, bridgeNamespace, encodeBlob, decodeBlob, encodeBytes, decodeBytes, encodeRecord, decodeRecord, brandOf, decodeByteList) {
+(function (post, info, bridgeNamespace, encodeBlob, decodeBlob, encodeBytes, decodeBytes, encodeRecord, decodeRecord, brandOf, decodeByteList, encodeModule, decodeModule) {
   'use strict';
   if (typeof bridgeNamespace !== 'string' || !bridgeNamespace) throw new TypeError('Missing frame bridge namespace');
   const SELF = info(-1, 'self', 0);
@@ -128,7 +128,8 @@
   // postMessage/structuredClone): WindowProxies cross by reference as
   // { t: 'win', f: frame id } instead of failing with DataCloneError.
   const HOLE = { __proto__: null, t: 'h' };
-  function walk(value, ports, offscreen, windows, transferred) {
+  // `storage` is the forStorage flag of StructuredSerializeInternal.
+  function walk(value, ports, offscreen, windows, transferred, storage) {
     const pendingCanvases = [];
     const seen = new MapC();
     let next = 0;
@@ -238,6 +239,15 @@
           return { __proto__: null, t: 'ta', id, k: tag, b: enc(buffer), o: dataViewOffset(v), l: dataViewLength(v) };
         }
         case 'Object': case 'Unclonable': break;
+        case 'WebAssembly.Module':
+          if (storage) throw cloneError(tag);
+          return { __proto__: null, t: 'wm', id, v: encodeModule(v) };
+        // No serialization steps: only a cross-origin isolated realm may
+        // share memory, and none here is. (A scripted call into another
+        // realm, `windows`, is not a structured clone and still passes it.)
+        case 'SharedArrayBuffer':
+          if (!windows) throw cloneError(tag);
+          break;
         default: {
           // A typed array.
           const buffer = viewBuffer(v);
@@ -269,7 +279,7 @@
     for (let i = 0; i < pendingCanvases.length; i++) pendingCanvases[i][1].size = codec.canvasSize(pendingCanvases[i][0]);
     return encoded;
   }
-  const serialize = (value, ports, offscreen, windows) => encodeRecord(walk(value, ports, offscreen, windows, null));
+  const serialize = (value, ports, offscreen, windows, storage) => encodeRecord(walk(value, ports, offscreen, windows, null, storage));
 
   function deserialize(text, ports, remote = false, windows = false) {
     const objs = new MapC();
@@ -342,6 +352,7 @@
           for (let i = 0; i < entries.length; i++) setAdd(out, dec(entries[i]));
           return out;
         }
+        case 'wm': out = decodeModule(x.v); break;
         case 'blob': out = decodeBlob(x.v[0], x.v[1], x.v[2], x.v[3]); break;
         case 'ab': out = typeof x.s === 'string' ? decodeBytes(x.s) : decodeByteList(x.v); break;
         case 'ck': out = codec.cryptoKey ? codec.cryptoKey.decode(x.v) : undefined; break;
@@ -480,7 +491,7 @@
       if (!sameOrigin(id)) throw new DOMException('Cannot access a cross-origin History', 'SecurityError');
       // The state is serialized; the title and URL arguments are strings.
       for (let i = 1; i < args.length && i < 3; i++) if (args[i] !== undefined && args[i] !== null) args[i] = `${args[i]}`;
-      info(id, 'history', replace, serialize(args));
+      info(id, 'history', replace, serialize(args, undefined, undefined, false, true));
     }
     const history = {
       pushState(...args) { updateHistory(false, args); },
@@ -824,7 +835,9 @@
   }
   const offscreenSet = new WeakSetC();
   const offscreen = { __proto__: null, add: (v) => { weakSetAdd(offscreenSet, v); }, has: (v) => weakSetHas(offscreenSet, v) };
-  const codec = { __proto__: null, init, serialize, deserialize, pack, windowMessageTransfer, offscreen, isPort: () => false, platform: [], transferables: [],
+  // StructuredSerializeForStorage, then deserialization in this realm.
+  const storageClone = (value) => deserialize(serialize(value, undefined, undefined, false, true));
+  const codec = { __proto__: null, init, serialize, deserialize, pack, storageClone, windowMessageTransfer, offscreen, isPort: () => false, platform: [], transferables: [],
     encodeRecord, decodeRecord };
   Object.defineProperty(g, '__rhClone', { value: codec, configurable: true });
   // (Geometry objects register their serialization in prelude.js.)

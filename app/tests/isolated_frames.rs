@@ -778,6 +778,9 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/channel-owner" => CHANNEL_OWNER.into(),
         "/types-owner" => TYPES_OWNER.into(),
         "/types-child" => TYPES_CHILD.into(),
+        "/module-owner" => MODULE_OWNER.into(),
+        "/module-middle" => MODULE_MIDDLE.into(),
+        "/module-leaf" => MODULE_LEAF.into(),
         "/clone-types.js" => {
             content_type = "Content-Type: text/javascript\r\n";
             CLONE_TYPES.into()
@@ -1545,6 +1548,41 @@ fn desktop_cross_site_messages_carry_data_types_and_report_the_rest() {
         fs::write(&script, sites(&steps, port)).unwrap();
         cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
     }, |_| {}));
+}
+
+// A Module stays in its agent cluster. The top is told of one from another
+// site's frame, and of one from a frame of its own site under that frame, which
+// has a process of its own.
+const MODULE_OWNER: &str = r#"<!doctype html><script>
+  const got = [];
+  addEventListener('messageerror', (e) => got.push(`${e.origin} error ${e.data}`));
+  addEventListener('message', (e) => {
+    got.push(`${e.origin} message ${e.data}`);
+    if (got.length === 4) window.got = got.sort().join();
+  });
+</script><iframe src="$B/module-middle"></iframe>"#;
+const MODULE_MIDDLE: &str = r#"<!doctype html><script>
+  parent.postMessage(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])), '*');
+  parent.postMessage('after', '*');
+</script><iframe src="$A/module-leaf"></iframe>"#;
+const MODULE_LEAF: &str = r#"<!doctype html><script>
+  top.postMessage(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])), '$A');
+  top.postMessage('after', '$A');
+</script>"#;
+
+#[test]
+fn desktop_modules_from_other_processes_are_messageerrors() {
+    let script = r#"open $A/module-owner
+wait-load 20
+expect-frames 2 20
+wait-eval window.got==='$A error null,$A message after,$B error null,$B message after' true
+tabs"#;
+    let (report, _, _) = loopback_session(script, 12, |_| {});
+    let owner = report.lines().find(|line| line.starts_with("  tab ")).expect("owner process");
+    let frames = report.lines().filter(|line| line.starts_with("  isolated-frame ")).collect::<Vec<_>>();
+    assert_eq!(frames.len(), 2, "{report}");
+    let leaf = frames.iter().find(|line| line.contains(" site=http://127.0.0.1 ")).expect("same-site frame");
+    assert_ne!(sandboxed_pid(owner, &report), sandboxed_pid(leaf, &report), "{report}");
 }
 
 #[test]

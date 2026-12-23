@@ -702,7 +702,7 @@
       if (arguments.length < 1) throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.");
       const st = this[S];
       if (st.state === 0) throw domError("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
-      const isText = !(data instanceof ArrayBuffer || ArrayBuffer.isView(data) || data instanceof g.Blob);
+      const isText = !(N.isArrayBuffer(data) || ArrayBuffer.isView(data) || data instanceof g.Blob);
       if (isText) data = String(data);
       // After close() the data only counts towards bufferedAmount.
       if (st.state > 1 || st.id === null) { st.buffered += byteLen(data); return; }

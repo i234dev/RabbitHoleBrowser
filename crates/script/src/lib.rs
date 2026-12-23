@@ -5,6 +5,8 @@
 //! run scripts, dispatch events, run timers and jobs.
 
 mod agent;
+mod agent_cluster;
+pub use agent_cluster::{message_module_bytes, override_message_module_cap};
 pub use node::{is_js_mime, script_block_type, script_reference, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
@@ -649,9 +651,17 @@ impl ScriptHost {
             realm.new_private_symbol(rabbithole_js::JsStr::new("URL.queryList")),
             realm.new_private_symbol(rabbithole_js::JsStr::new("URLSearchParams.url")),
         );
+        // Windows of one site share a cluster; a document with an opaque
+        // origin and a worker start in one of their own (a dedicated worker
+        // then takes its owner's, see `finish_worker`).
+        let agent_cluster = match rabbithole_net::Url::parse_absolute(&env.security_origin()) {
+            Some(url) if !is_worker && !env.opaque_origin() && url.is_http() => agent_cluster::AgentCluster::for_site(&rabbithole_net::site_key(&url)),
+            _ => agent_cluster::AgentCluster::alone(),
+        };
         let state = Rc::new(RefCell::new(HostState {
             has_been_active: false,
             activation_until: 0.0,
+            agent_cluster,
             indexed_db: None,
             wrappers: HashMap::default(),
             frame_retirement_epoch: 0,
