@@ -66,10 +66,25 @@ function frame(attrs) { var i = document.createElement('iframe'); for (var a in 
 frame({src: 'data:text/html,' + encodeURIComponent(child('data', ''))});
 frame({srcdoc: child('srcdoc', 'fetch("' + F + '/secret.txt").then(function(r){return r.text()}).then(function(){p("fetch")});')});
 frame({sandbox: 'allow-scripts', srcdoc: child('sandboxed', '')});
+// Parser-inserted scripts of local frames; those of the page are below.
+function tags(c) { var o = '<scr' + 'ipt ', e = '></scr' + 'ipt>'; return o + 'async src="' + F + '/' + c + '-async.js"' + e + o + 'defer src="' + F + '/' + c + '-defer.js"' + e + o + 'type=module src="' + F + '/' + c + '-module.js"' + e; }
+frame({srcdoc: tags('srcdoc')});
+frame({sandbox: 'allow-scripts', srcdoc: tags('sandboxed')});
+(function() { var i = document.createElement('iframe'); document.body.appendChild(i); var d = i.contentDocument; d.open(); d.write(tags('blank')); d.close(); })();
 probe('settle', function(end) { setTimeout(function() { end(true); }, 4500); });
 Promise.all(tasks).then(function() { done = 'yes'; });
 setTimeout(function() { clearInterval(keep); }, 8000);
-</script>"##;
+</script>
+<script async src="$F/page-async.js"></script><script defer src="$F/page-defer.js"></script><script type=module src="$F/page-module.js"></script>"##;
+
+const CONTEXTS: [&str; 4] = ["page", "srcdoc", "sandboxed", "blank"];
+const KINDS: [&str; 3] = ["async", "defer", "module"];
+/// Process mode runs no scripts in opaque frames.
+const SANDBOXED_SCRIPTS: &[&str] = &["s-sandboxed-async", "s-sandboxed-defer", "s-sandboxed-module"];
+
+fn script_probes() -> impl Iterator<Item = String> {
+    CONTEXTS.iter().flat_map(|c| KINDS.iter().map(move |k| format!("s-{c}-{k}")))
+}
 
 const PROBES: &[&str] = &["fetch", "fetch-no-referrer", "xhr-sync", "xhr-async", "img", "script", "module", "import", "link-css", "css-import",
     "font", "audio", "video", "iframe-runs", "about-blank-img", "worker-importScripts", "worker-fetch", "worker-xhr",
@@ -255,6 +270,9 @@ fn wav() -> Vec<u8> {
 fn make_files(d: &Path, port: u16) {
     let put = |n: &str, s: &str| fs::write(d.join(n), s).unwrap();
     put("secret.txt", "SECRET_TXT");
+    for name in script_probes() {
+        put(&format!("{}.js", &name[2..]), &format!("parent.postMessage('sub:{name}=yes','*')"));
+    }
     put("secret.html", &format!("<!doctype html><title>SECRET_DOC</title><body>SECRET_HTML<script src='http://127.0.0.1:{port}/r?j=ran'></script><script>if(parent!==window)parent.postMessage('doc-ran','*')</script>"));
     put("magenta.html", "<!doctype html><body style='margin:0;background:#f0f'>");
     put("secret.js", "window.S_js=1;");
@@ -314,10 +332,10 @@ fn painted(png: &Path) -> (bool, bool) {
 fn check_matrix(tag: &str, seen: &[String], kind: &str, skip: &[&str]) -> Vec<String> {
     let want = if kind == "http" { "yes" } else { "no" };
     let mut wrong = Vec::new();
-    for probe in PROBES.iter().filter(|p| !skip.contains(p)) {
+    for probe in PROBES.iter().map(|p| p.to_string()).chain(script_probes()).filter(|p| !skip.contains(&p.as_str())) {
         let yes = seen.contains(&format!("{kind} {probe}=yes"));
         // Frames that only speak when they succeed report nothing otherwise.
-        let answered = yes || seen.contains(&format!("{kind} {probe}=no")) || probe.starts_with("data-") || probe.starts_with("srcdoc-") || probe.starts_with("sandboxed-");
+        let answered = yes || seen.contains(&format!("{kind} {probe}=no")) || probe.starts_with("data-") || probe.starts_with("srcdoc-") || probe.starts_with("sandboxed-") || probe.starts_with("s-");
         if !answered || yes != (want == "yes") {
             wrong.push(format!("{tag} {kind} {probe}: {}", if !answered { "no answer" } else if yes { "yes" } else { "no" }));
         }
@@ -334,8 +352,12 @@ fn gui_matrix(mode: &str) {
         assert!(seen.iter().any(|s| s == &format!("{kind} settle=yes")), "the probe page did not run\n{out}");
         // Process mode runs no scripts in opaque (data:, sandboxed) frames,
         // so their script-made images cannot be observed there.
-        let skip: &[&str] = if mode == "1" { &["data-img", "sandboxed-img"] } else { &[] };
-        wrong.extend(check_matrix("main", &seen, kind, skip));
+        let mut skip: Vec<&str> = Vec::new();
+        if mode == "1" {
+            skip.extend(["data-img", "sandboxed-img"]);
+            skip.extend(SANDBOXED_SCRIPTS);
+        }
+        wrong.extend(check_matrix("main", &seen, kind, &skip));
         let (out, dir) = session(mode, &format!("open {}\nwait-load 20\nwait 3\nshot visual\n", lab.http(&format!("/visual?{kind}"))));
         let (frame, background) = painted(&dir.0.join("visual.png"));
         if frame != (kind == "http") || background != (kind == "http") {

@@ -58,7 +58,7 @@ use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Canvas, Color, FontContext, Image, ImageAccess, Rect};
 use rabbithole_layout::{DisplayList, LayoutContext, LayoutTree, ScrollInfo};
 use rabbithole_layout::tree::clamp_scroll;
-use rabbithole_net::{decode_text, CredentialsMode, Destination, FetchError, Fetcher, Response, Url};
+use rabbithole_net::{decode_text, CredentialsMode, Destination, FetchError, Fetcher, LocalFiles, Response, Url};
 use rabbithole_style::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -406,6 +406,8 @@ pub struct Loader {
     /// (frames do; top-level views show XML sources as text).
     /// `application/xhtml+xml` and `image/svg+xml` are always XML.
     pub xml_documents: bool,
+    /// The requesting document is sandboxed to an opaque origin.
+    pub(crate) opaque_client: bool,
     caches: Arc<Mutex<Caches>>,
 }
 
@@ -569,13 +571,13 @@ impl Loader {
     /// others' fetches; this also keeps them from what a `file:` document
     /// left in the caches shared with them.
     fn may_use(&self, url: &Url) -> bool {
-        url.scheme != "file" || self.fetcher.local_files
+        url.scheme != "file" || self.fetcher.local_files != LocalFiles::Refused
     }
 
     /// This loader for the requests of `page`, as far as `file:` goes.
     pub(crate) fn for_files_of(&self, page: &Page) -> Loader {
         let mut loader = self.clone();
-        loader.fetcher.local_files = page.local_files;
+        loader.fetcher.local_files = page_files(page.local_files);
         loader
     }
 
@@ -597,9 +599,15 @@ impl Loader {
             origin: Some(frames::serialize_origin(&frames::page_origin(page))),
             referrer_policy: Some(page.referrer_policy),
             element_referrer_policies: Arc::new(element_referrer_policies(&page.doc, &page.base_url)),
+            opaque_client: page.frame_origin_sandboxed,
             ..self.for_files_of(page)
         }
     }
+}
+
+/// The mark for the fetches of a document that is or is not local.
+pub(crate) fn page_files(local: bool) -> LocalFiles {
+    if local { LocalFiles::Document } else { LocalFiles::Refused }
 }
 
 /// Subresource Integrity for a stylesheet response (SRI §3.3.5): metadata
@@ -822,6 +830,7 @@ impl Default for Loader {
             defer_offscreen_images: images::image_defer_default(),
             defer_scripts: false,
             xml_documents: false,
+            opaque_client: false,
             caches: Arc::new(Mutex::new(Caches::default())),
         }
     }
@@ -998,9 +1007,9 @@ impl Loader {
         // document (the operator's own for a top level one), no other is.
         let mut fetcher = self.fetcher.clone();
         fetcher.local_files = match url.scheme.as_str() {
-            "file" => true,
-            "about" | "rabbithole" => self.fetcher.local_files,
-            _ => false,
+            "file" => LocalFiles::Document,
+            "about" | "rabbithole" if self.fetcher.local_files != LocalFiles::Refused => LocalFiles::Document,
+            _ => LocalFiles::Refused,
         };
         let bound = Loader {
             fetcher,
@@ -1112,7 +1121,7 @@ impl Loader {
             url,
             base_url,
             srcdoc: None,
-            local_files: self.fetcher.local_files,
+            local_files: self.fetcher.local_files != LocalFiles::Refused,
             doc,
             title,
             status: 200,
@@ -2145,8 +2154,10 @@ impl Loader {
 
     fn script_request(&self, url: Url, initiator: &Url, encoding: Option<&str>, render_blocking: bool) -> Request {
         let policy = self.subresource_policy(&url);
-        Request::get(url).with_dest(Destination::Script).with_script_encoding(encoding).with_render_blocking(render_blocking)
-            .with_referer(initiator.clone()).with_referrer_policy(policy)
+        let mut request = Request::get(url).with_dest(Destination::Script).with_script_encoding(encoding).with_render_blocking(render_blocking)
+            .with_referer(initiator.clone()).with_referrer_policy(policy);
+        request.opaque_client = self.opaque_client;
+        request
     }
 
     fn fetch_async_script(&self, url: Url, initiator: &Url, encoding: Option<&str>, render_blocking: bool) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
@@ -2730,7 +2741,7 @@ impl Engine {
             return false;
         }
         let mut fetcher = self.loader.fetcher.clone();
-        fetcher.local_files = page.local_files;
+        fetcher.local_files = page_files(page.local_files);
         fetcher.max_body = 4 * 1024 * 1024;
         let policy = page.referrer_policy;
         let results = fetcher.fetch_many_with_policy(&urls, 4, Destination::Style, Some(&page.url), &|_| policy);

@@ -449,6 +449,70 @@ fn a_web_page_cannot_read_local_files_even_with_allow_file() {
     }
 }
 
+/// Parser-inserted scripts of every kind, in a page and its local frames.
+fn scripts_page(from: &str) -> String {
+    let tags = |c: &str| {
+        format!(
+            "<script async src='{from}/{c}-async.js'></script><script defer src='{from}/{c}-defer.js'></script>\
+             <script type=module src='{from}/{c}-module.js'></script>"
+        )
+    };
+    format!(
+        "<!doctype html><script>var got=[];addEventListener('message',function(e){{got.push(e.data)}})</script>{}\
+         <iframe srcdoc=\"{}\"></iframe><iframe sandbox=allow-scripts srcdoc=\"{}\"></iframe><iframe id=b></iframe>\
+         <script>var d=document.getElementById('b').contentDocument;d.open();d.write(\"{}\".replace(/script>/g,'scr'+'ipt>'));d.close()</script>",
+        tags("page"),
+        tags("srcdoc"),
+        tags("sandboxed"),
+        tags("blank").replace("</script>", "<\\/script>"),
+    )
+}
+
+#[test]
+fn parser_scripts_of_local_frames_read_no_file() {
+    let files = Files::new("parser");
+    let names: Vec<String> = ["page", "srcdoc", "sandboxed", "blank"].iter().flat_map(|c| ["async", "defer", "module"].map(|k| format!("{c}-{k}"))).collect();
+    let body = |name: &str| format!("parent.postMessage('{name}','*')");
+    for name in &names {
+        std::fs::write(files.dir.join(format!("{name}.js")), body(name)).unwrap();
+    }
+    let dir = files.url("");
+    let dir = dir.trim_end_matches('/').to_string();
+    std::fs::write(files.dir.join("p.html"), scripts_page(&dir)).unwrap();
+    let web_reads_files = scripts_page(&dir);
+    let site = serve(move |path| match path {
+        "/file" => page(web_reads_files.clone()),
+        "/http" => page(scripts_page("/s")),
+        _ => {
+            let name = path.trim_start_matches("/s/").trim_end_matches(".js");
+            (200, "text/javascript", format!("parent.postMessage('{name}','*')").into_bytes(), vec![("Access-Control-Allow-Origin".into(), "*".into())])
+        }
+    });
+    let mut wrong = Vec::new();
+    for allow_file in [false, true] {
+        for target in [site.url("/http"), site.url("/file"), files.url("p.html")] {
+            let local = target.starts_with("file:");
+            if local && !allow_file {
+                continue;
+            }
+            let mut a = Agent::new(Config { allow_file, test_public_addrs: vec![site.addr()], ..config() });
+            ok(&mut a, "open", json!({ "url": target }));
+            pump(&mut a, Duration::from_millis(900), || false);
+            let got = ok(&mut a, "debug", json!({ "eval": "got.join(' ')+' '" }));
+            for name in &names {
+                // A sandboxed frame of a local page is not local either, and
+                // such a page cannot write into its own about:blank frame.
+                let want = target.ends_with("/http") || (local && (name.starts_with("page") || name.starts_with("srcdoc")));
+                let ran = got.split(|c: char| c.is_whitespace() || c == '"' || c == '\'').any(|w| w == name);
+                if ran != want {
+                    wrong.push(format!("allow_file={allow_file} {target}: {name} ran = {ran} in {got}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn allow_file_opens_files_and_their_own_subresources() {
     let files = Files::new("own");

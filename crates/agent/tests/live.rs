@@ -4,6 +4,8 @@ use rabbithole_agent::live::Live;
 use rabbithole_engine::{Engine, Viewport};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CAPTION: &str = "CAPTION-MARKER private tab";
@@ -331,7 +333,7 @@ fn a_slow_drip_is_cut_off() {
 fn stalled_connections_are_limited_and_expire() {
     let v = view();
     let mut held: Vec<TcpStream> = (0..80).map(|_| connect(v.address)).collect();
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(500));
     let mut open = 0;
     for s in &mut held {
         s.set_nonblocking(true).unwrap();
@@ -352,6 +354,88 @@ fn stalled_connections_are_limited_and_expire() {
         assert!(started.elapsed() < Duration::from_secs(12), "stalled connections never expired");
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Any page in the person's browser can open connections here without the
+/// token. That must neither shut the viewer out nor cut off a reply to them.
+#[test]
+fn a_flood_of_idle_connections_does_not_starve_the_viewer() {
+    let v = view();
+    let large: Vec<u8> = (0..8 << 20).map(|i| (i % 251) as u8).collect();
+    v.live.publish(large.clone(), CAPTION.into());
+    // A reply in progress, not read until the flood has passed over it.
+    let mut frame = connect(v.address);
+    write!(frame, "GET {} HTTP/1.1\r\n{}\r\n\r\n", v.paths()[2], v.host()).unwrap();
+    let mut first = [0; 1];
+    frame.read_exact(&mut first).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let opened = Arc::new(AtomicUsize::new(0));
+    let flood: Vec<_> = (0..2)
+        .map(|_| {
+            let (address, stop, opened) = (v.address, stop.clone(), opened.clone());
+            std::thread::spawn(move || {
+                // Keep every connection the server still holds, as a hostile page would.
+                let mut held: Vec<TcpStream> = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(s) = TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
+                        opened.fetch_add(1, Ordering::Relaxed);
+                        if s.set_nonblocking(true).is_ok() && held.len() < 200 {
+                            held.push(s);
+                        }
+                    }
+                    held.retain_mut(|s| matches!(s.read(&mut [0; 512]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        })
+        .collect();
+    let started = Instant::now();
+    while opened.load(Ordering::Relaxed) < 200 {
+        assert!(started.elapsed() < Duration::from_secs(10), "the flood did not get going");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let before = opened.load(Ordering::Relaxed);
+    for poll in 0..30 {
+        // Like the page itself, ask again if a request is lost.
+        let asked = Instant::now();
+        loop {
+            let r = v.get(&v.paths()[1], &[]);
+            if r.status == 200 {
+                assert_eq!(r.body, format!("2\n{CAPTION}").into_bytes());
+                break;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(2), "poll {poll} got no answer: {}", r.status);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let during = opened.load(Ordering::Relaxed) - before;
+    stop.store(true, Ordering::Relaxed);
+    for t in flood {
+        t.join().unwrap();
+    }
+    assert!(during >= 200, "only {during} connections during the polls");
+
+    let mut raw = first.to_vec();
+    frame.read_to_end(&mut raw).unwrap();
+    assert!(raw.ends_with(&large), "the reply in progress was cut off at {} bytes", raw.len());
+}
+
+/// A browser may open connections ahead of need and say nothing on them.
+#[test]
+fn spare_idle_connections_are_harmless_and_dropped_soon() {
+    let v = view();
+    let mut spare: Vec<TcpStream> = (0..6).map(|_| connect(v.address)).collect();
+    let started = Instant::now();
+    for path in v.paths() {
+        assert_eq!(v.get(&path, &[]).status, 200, "{path}");
+    }
+    for s in &mut spare {
+        assert!(read_reply(s).raw.is_empty());
+    }
+    assert!(started.elapsed() < Duration::from_secs(4), "silent connections are kept too long");
 }
 
 /// The printed URL, opened as it is, polls and shows what was published.

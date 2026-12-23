@@ -39,7 +39,7 @@ pub mod blocker;
 pub mod orb;
 mod rec;
 
-pub use access::{is_public_ip, local_refusal, may_load_file, AccessPolicy};
+pub use access::{is_public_ip, local_refusal, may_load_file, AccessPolicy, LocalFiles};
 pub use url::{percent_decode, percent_encode_component, site_of, site_key, Url};
 pub use broker::{AbortHandle, BrokeredResponse, BrokeredSocket, LocalNetworkBroker, NetworkBroker, SocketWriter};
 pub use cookies::{Cookie, CookieBroker, CookieContext, CookieJar, LocalCookieBroker};

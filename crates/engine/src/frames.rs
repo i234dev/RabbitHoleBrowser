@@ -1737,6 +1737,7 @@ impl Engine {
                     && (self.frame_isolation.is_none() || loader.load_scripts);
                 match c.source.clone() {
                     FrameSource::Blank => {
+                        sandbox_loader(page.frame_origin_sandboxed, &page.doc, node, &mut loader);
                         let url = Url::parse("about:blank").expect("about:blank");
                         let fallback_base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
                         c.start_load(self, move |_| {
@@ -1745,6 +1746,7 @@ impl Engine {
                         });
                     }
                     FrameSource::Srcdoc(html) => {
+                        sandbox_loader(page.frame_origin_sandboxed, &page.doc, node, &mut loader);
                         let url = Url::parse("about:srcdoc").unwrap_or_else(|| page.url.clone());
                         let base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
                         c.start_load(self, move |_| {
@@ -2410,7 +2412,7 @@ impl Engine {
         let status = if url.is_http() { 200 } else { 0 };
         let mut requests = Vec::new();
         if let Some(group) = group {
-            let Some(target) = named.iter().find(|(name, _)| name == group).and_then(|(_, u)| Url::parse_absolute(u)) else { return };
+            let Some(target) = named.iter().find(|(name, _)| name == group).and_then(|(_, u)| Url::parse_absolute(u)).filter(Url::is_http) else { return };
             let payload = rabbithole_net::reporting::csp_violation_report_json(violation, &url.to_string(), &url.to_string(), "", status, &self.loader.fetcher.user_agent);
             let request = rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
                 .with_referer(url.clone())
@@ -2430,7 +2432,9 @@ impl Engine {
         for mut request in requests {
             request.redirect = rabbithole_net::RedirectMode::Error;
             request.dest = rabbithole_net::Destination::Empty;
-            let fetcher = self.loader.fetcher.clone();
+            let mut fetcher = self.loader.fetcher.clone();
+            // A report never writes to or reads from the filesystem.
+            fetcher.local_files = rabbithole_net::LocalFiles::Refused;
             std::thread::spawn(move || {
                 let _ = fetcher.request(&request);
             });
@@ -2658,6 +2662,7 @@ impl Engine {
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let sandbox = self.frame_sandbox(page, node);
         let mut loader = self.loader.for_files_of(page);
+        sandbox_loader(page.frame_origin_sandboxed, &page.doc, node, &mut loader);
         let Some(frame) = page.frame_mut(node) else { return };
         let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
         frame.sandbox = sandbox;
@@ -2963,6 +2968,9 @@ impl Engine {
             return;
         }
         let mut loader = self.loader.for_files_of(page);
+        if req.url.scheme == "about" {
+            sandbox_loader(page.frame_origin_sandboxed, &page.doc, node, &mut loader);
+        }
         let Some(frame) = page.frame_mut(node) else { return };
         if !allowed || sandbox.forms_disabled && req.method != "GET"
             || self.requires_remote_frame(&req.url) && !remote::allowed_remote_payload(&req) {
@@ -3293,6 +3301,15 @@ fn frame_sandbox_flags(page: &Page, node: NodeId) -> u32 {
 /// the framing iframe carried allow-popups-to-escape-sandbox.
 fn popup_escapes_sandbox(page: &Page, popup: bool) -> bool {
     popup && !page.frames.isolated_opaque && page.frame_sandbox_flags & rabbithole_script::SANDBOX_KEEP_IN_POPUPS == 0
+}
+
+/// The loader of an inline or blank frame document that sandboxing gives an
+/// opaque origin: its creator's files are not for it.
+fn sandbox_loader(parent_sandboxed: bool, doc: &Document, node: NodeId, loader: &mut crate::Loader) {
+    if parent_sandboxed || lacks_frame_sandbox_permission(doc, node, "allow-same-origin") {
+        loader.opaque_client = true;
+        loader.fetcher.local_files = rabbithole_net::LocalFiles::Refused;
+    }
 }
 
 fn lacks_frame_sandbox_permission(doc: &Document, node: NodeId, permission: &str) -> bool {

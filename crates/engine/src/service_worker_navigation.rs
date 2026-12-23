@@ -17,6 +17,14 @@ struct NavigationEnv<'a> {
     viewport: Viewport,
     console: Vec<(String, String)>,
 }
+impl NavigationEnv<'_> {
+    /// Service workers belong to web origins.
+    fn web_fetcher(&self) -> rabbithole_net::Fetcher {
+        let mut fetcher = self.engine.loader.fetcher.clone();
+        fetcher.local_files = rabbithole_net::LocalFiles::Refused;
+        fetcher
+    }
+}
 impl HostEnv for NavigationEnv<'_> {
     fn service_worker_registry(&self) -> Option<rabbithole_script::ServiceWorkerRegistry> { Some(self.engine.service_workers.clone()) }
     fn doc(&mut self) -> &mut Document { &mut self.doc }
@@ -29,19 +37,16 @@ impl HostEnv for NavigationEnv<'_> {
     fn viewport(&self) -> (f32, f32) { (self.viewport.width, self.viewport.height) }
     fn scroll(&self) -> (f32, f32) { (0.0, 0.0) }
     fn set_scroll(&mut self, _: f32, _: f32) {}
-    fn fetch(&mut self, request: Request) -> Result<Response, String> { self.engine.loader.fetcher.request(&request).map_err(|e| e.to_string()) }
+    fn fetch(&mut self, request: Request) -> Result<Response, String> { self.web_fetcher().request(&request).map_err(|e| e.to_string()) }
     fn fetch_background(&mut self, request: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         if !request.url.is_http() { return None; }
-        let fetcher = self.engine.loader.fetcher.clone();
+        let fetcher = self.web_fetcher();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(fetcher.request(&request).map_err(|e| e.to_string())); });
         Some(rx)
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
-        // Service workers belong to web origins.
-        let mut fetcher = self.engine.loader.fetcher.clone();
-        fetcher.local_files = false;
-        Some(fetcher)
+        Some(self.web_fetcher())
     }
     fn font_context(&mut self) -> Option<Rc<rabbithole_gfx::FontContext>> { Some(self.engine.fonts.clone()) }
     fn navigate(&mut self, _: Url, _: bool) {}
