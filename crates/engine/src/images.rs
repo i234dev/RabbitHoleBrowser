@@ -620,6 +620,20 @@ pub(crate) fn display_hint(img: Image, dw: f32, dh: f32) -> Image {
     }
 }
 
+impl Page {
+    /// Drops the video frame `n` shows, if it shows one; its poster is then
+    /// loaded again like any image.
+    pub(crate) fn reset_video_picture(&mut self, n: NodeId) {
+        if self.doc.tag(n) != Some("video") || !self.images.get(&n).is_some_and(|i| i.video_frame) {
+            return;
+        }
+        self.images.remove(&n);
+        self.image_state.reqs.remove(&n);
+        self.image_state.script_changed(n);
+        self.script.dom_dirty = true;
+    }
+}
+
 /// Elements whose image is chosen by [`select_image`].
 pub(crate) fn is_image_element(doc: &Document, n: NodeId) -> bool {
     match doc.tag(n) {

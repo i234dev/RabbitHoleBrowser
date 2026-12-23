@@ -6,6 +6,8 @@ use std::io::{BufRead as _, Write as _};
 use std::time::{Duration, Instant};
 
 const PNG: &[u8] = include_bytes!("fixtures/images/red_20x10.png");
+const GREEN_MP4: &[u8] = include_bytes!("../../media/tests/fixtures/green-h264-frag.mp4");
+const BLUE_WEBM: &[u8] = include_bytes!("../../media/tests/fixtures/blue-vp9.webm");
 const WEBM: &[u8] = include_bytes!("../../media/tests/fixtures/red-av1.webm");
 
 type Reply = (&'static str, String, Vec<u8>);
@@ -94,6 +96,8 @@ fn run(cases: &str) -> String {
             "/frame.html" => ok("text/html", "", page.split("<script>main(").next().unwrap().as_bytes()),
             "/own.png" => ok("image/png", "", PNG),
             "/own.webm" => ok("video/webm", "", WEBM),
+            "/blue.webm" => ok("video/webm", "", BLUE_WEBM),
+            "/green.mp4" => ok("video/mp4", "", GREEN_MP4),
             "/own.svg" => ok("image/svg+xml", "", &svg("<rect width='20' height='10'/>")),
             "/references.svg" => ok("image/svg+xml", "", &svg(&format!("<image href='{elsewhere}/plain.png' width='20' height='10'/><foreignObject width='20' height='10'><img xmlns='http://www.w3.org/1999/xhtml' src='{elsewhere}/plain.png'/></foreignObject>"))),
             "/away.png" => found(format!("{elsewhere}/plain.png?away")),
@@ -202,8 +206,7 @@ function video(url, crossOrigin) {
   v.muted = true; v.loop = true; v.width = 20; v.height = 10;
   return new Promise((resolve, reject) => {
     v.onerror = () => reject(new Error('media error'));
-    // (Stopped at that frame: a loop starting over has none for a moment.)
-    v.requestVideoFrameCallback(() => { v.pause(); resolve(v); });
+    v.requestVideoFrameCallback(() => resolve(v));
     v.src = url;
     document.body.appendChild(v);
     v.play();
@@ -988,4 +991,72 @@ fn replaced_image_data_accessors_change_no_pixels() {
           return out.join(',');
         }"#,
         "replaced:20x10:255.0.0.255,20x10:255.0.0.255,20x10:255.0.0.255,DataCloneError,1x1:255.0.0.255,TypeError");
+}
+
+/// The foreign video is red and the document's own are not. Between a change
+/// of source and the new first picture the old picture may still be drawn,
+/// but never as readable.
+#[test]
+fn a_new_source_never_makes_the_old_picture_readable() {
+    let cases = r#"
+      src: () => swaps(async (v) => { v.src = '/blue.webm'; }),
+      object: () => swaps(async (v) => {
+        const data = await (await fetch('/green.mp4')).arrayBuffer(), media = new MediaSource();
+        media.onsourceopen = () => { const b = media.addSourceBuffer('video/mp4; codecs="avc1.42E01E"'); b.onupdateend = () => media.endOfStream(); b.appendBuffer(data); };
+        v.removeAttribute('src'); v.srcObject = media;
+      }),
+      reload: () => swaps(async (v) => { v.setAttribute('src', '/blue.webm'); v.load(); }),
+      refused: () => swaps(async (v) => {
+        const failed = new Promise(resolve => v.onerror = resolve);
+        v.crossOrigin = 'anonymous'; v.src = 'OTHER/plain.webm?refused'; await failed;
+        probe(v); v.onerror = null; v.removeAttribute('crossorigin'); v.src = '/blue.webm';
+      })
+    "#;
+    let library = r#"
+      const seen = new Set(), pending = [];
+      function look(draw) {
+        const c = canvas(); try { draw(c); } catch (e) { return seen.add(e.name === 'SecurityError' ? 'no' : 'none'); }
+        let p;
+        try { p = c.getContext('2d').getImageData(10, 5, 1, 1).data; } catch (e) { return seen.add(e.name === 'SecurityError' ? 'no' : e.name); }
+        seen.add(!p[3] ? 'none' : p[0] > 200 ? 'RED' : 'own');
+      }
+      let current = null;
+      function probe(v) {
+        if (v !== current) return;
+        look(c => c.getContext('2d').drawImage(v, 0, 0));
+        look(c => { const x = c.getContext('2d'); const p = x.createPattern(v, 'repeat'); if (p) { x.fillStyle = p; x.fillRect(0, 0, 20, 10); } });
+        const gl = canvas().getContext('webgl');
+        gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+        try {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+          const p = new Uint8Array(4);
+          gl.readPixels(v.videoWidth >> 1, v.videoHeight >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+          seen.add(!p[3] ? 'none' : p[0] > 200 ? 'RED' : 'own');
+        } catch (e) { seen.add(e.name === 'SecurityError' ? 'no' : 'none'); }
+              pending.push(createImageBitmap(v).then(b => look(c => c.getContext('2d').drawImage(b, 0, 0)), () => seen.add('none')));
+      }
+      async function swaps(change) {
+        const v = await video('OTHER/plain.webm');
+        current = v; seen.clear(); probe(v);
+        await Promise.all(pending.splice(0));
+        const before = [...seen].join('+');
+        seen.clear();
+        for (const type of ['emptied', 'loadstart', 'loadedmetadata']) v.addEventListener(type, () => probe(v));
+        const arrived = new Promise(resolve => v.addEventListener('loadeddata', resolve, { once: true }));
+        await change(v);
+        probe(v);
+        const timer = setInterval(() => probe(v), 1);
+        v.play();
+        await arrived; clearInterval(timer);
+        await Promise.all(pending.splice(0));
+        const after = canvas(); after.getContext('2d').drawImage(v, 0, 0);
+        const p = after.getContext('2d').getImageData(10, 5, 1, 1).data;
+        return before + ',' + (seen.has('RED') ? [...seen].join('+') : 'safe') + ',' + (p[0] < 100 ? 'own' : 'other');
+      }
+    "#;
+    rabbithole_script::set_autoplay_allowed(true);
+    expect(&format!("...(() => {{ {library} return {{ {cases} }}; }})()"),
+        "object:no,safe,own refused:no,safe,own reload:no,safe,own src:no,safe,own");
 }

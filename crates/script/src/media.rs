@@ -153,6 +153,18 @@ pub(crate) fn video_readable(node: NodeId) -> bool {
     with_media(|m| m.picture_readable(node))
 }
 
+/// `mediaForgetPicture(el)`: the element's load starts over, so its picture
+/// goes, and with it what was known about whether that picture may be read.
+fn media_forget_picture(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(n) = node_of(realm, &arg(args, 0)) {
+        if n.doc == 0 {
+            with_env(|env| env.reset_video_picture(n.node));
+            with_media(|m| m.picture_flags.remove(&n.node));
+        }
+    }
+    Ok(Value::Undefined)
+}
+
 /// `mediaFrame(id, el)`: paint the player's current video picture into
 /// the element when it changed. Returns whether it did (2: the video is
 /// far off screen and nothing was taken).
@@ -872,6 +884,7 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "mediaStatus", 1, media_status);
     realm.define_method(o, "mediaTime", 1, media_time);
     realm.define_method(o, "mediaFrame", 2, media_frame);
+    realm.define_method(o, "mediaForgetPicture", 1, media_forget_picture);
     realm.define_method(o, "mediaVideoStats", 1, media_video_stats);
     realm.define_method(o, "mediaSetUi", 9, media_set_ui);
     realm.define_method(o, "mediaSetMutationHook", 1, media_set_mutation_hook);

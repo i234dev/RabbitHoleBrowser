@@ -364,6 +364,9 @@ pub trait HostEnv {
         self.set_video_image(node, width, height, rgba, reader);
     }
     fn trace_video_frame(&mut self, _node: NodeId, _timing: crate::FrameTiming) {}
+    /// Drop the video frame `node` shows, if it shows one (its poster, if it
+    /// has one, shows again).
+    fn reset_video_picture(&mut self, _node: NodeId) {}
     /// The embedder composites pictures of this size for the video `node`
     /// itself: the page needs no copy of them.
     /// `reader` is the player the picture comes from: a layer built for
