@@ -2257,6 +2257,9 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         process.refuse("network", why);
         return fail(FetchError::Other(format!("refused by the browser: {why}")));
     }
+    if let Some(t) = tab.as_deref().filter(|t| nav.is_some() && t.entry.embedded.is_none()) {
+        lock(&t.entry.document).accepted(&plan.request);
+    }
     let fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
     let check = has_check.then(|| {
         let (process, stream) = (process.clone(), stream.clone());
@@ -6104,6 +6107,22 @@ pub(crate) mod tests {
         let head = lock(&seen).first().cloned().expect("requested").to_ascii_lowercase();
         assert!(!head.contains("s=1") && !head.contains("sec-fetch-site: none"), "{head}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refused_request_does_not_vouch_for_its_address() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (_entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        let request = Request::get(u("about:history")).with_dest(Destination::Document);
+        raw.send(&ToBrowser::NetStartNav { id: 1, tab: 1, epoch: 1, req: request, cancellable: false, has_redirect_check: false });
+        assert!(raw.next(Duration::from_secs(10)).is_some(), "refused");
+        from_tab(&raw, committed("about:history", Initiator::Browser));
+        from_tab(&raw, committed("http://127.0.0.1:1/page", Initiator::Browser));
+        let seen = until(&rx, 10, |m| matches!(m, FromContent::Committed { .. }));
+        let Some(FromContent::Committed { url, .. }) = seen else { panic!("no commit") };
+        assert_eq!(url, u("http://127.0.0.1:1/page"), "the refused address was not shown");
     }
 
     #[test]

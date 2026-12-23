@@ -116,8 +116,18 @@ impl DocumentState {
             None => self.rebuild(source, scope),
         };
         request.dest = Destination::Document;
-        self.loading = Some(request.clone());
+        self.loading = None;
         request
+    }
+
+    /// The browser runs `request` for the tab. Only a web address it accepted
+    /// speaks for what commits next.
+    pub(super) fn accepted(&mut self, request: &Request) {
+        if request.url.is_http() {
+            let mut request = request.clone();
+            request.redirect_handoff = None;
+            self.loading = Some(request);
+        }
     }
 
     /// Whether the tab may show `url` as its document.
