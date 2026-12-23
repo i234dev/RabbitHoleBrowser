@@ -231,3 +231,39 @@ fn find_reveals_skipped_text_as_it_reads_when_laid_out() {
     eval(&e, &mut page, "other.firstChild.textContent = 'now a strasse'; ''");
     assert_eq!(e.find_in_page(&mut page, "strasse").len(), 2);
 }
+
+#[test]
+fn a_search_reads_again_only_the_elements_that_changed() {
+    let mut html = String::from("<!doctype html><style>.a { content-visibility: auto; contain-intrinsic-size: 100px }</style><div id=clock>0</div><div style='height: 5000px'></div>");
+    for i in 0..200 {
+        html += &format!("<div class=a id=s{i}><p>section {i}</p></div>");
+    }
+    let (e, mut page) = load(&html);
+    assert_eq!(e.find_in_page(&mut page, "needle").len(), 0);
+    let read = page.find_scans();
+    assert_eq!(read, 200);
+    eval(&e, &mut page, "clock.textContent = '1'; ''");
+    assert_eq!(e.find_in_page(&mut page, "needle").len(), 0);
+    assert_eq!((page.find_scans(), page.find_retry_in()), (read, None));
+    eval(&e, &mut page, "s150.firstChild.textContent = 'a needle'; ''");
+    assert_eq!(e.find_in_page(&mut page, "needle").len(), 1);
+    assert_eq!(page.find_scans(), read + 1);
+    // Another query is matched against the text already read.
+    assert_eq!(e.find_in_page(&mut page, "section 7").len(), 11);
+    assert_eq!(page.find_scans(), read + 1);
+}
+
+#[test]
+fn a_search_picks_up_changes_it_cannot_pin_on_elements() {
+    let (e, mut page) = load("<!doctype html><style>.a { content-visibility: auto; contain-intrinsic-size: 100px }</style><style id=sheet></style><div style='height: 5000px'></div><div class=a><p>word</p></div>");
+    assert_eq!(e.find_in_page(&mut page, "needle").len(), 0);
+    eval(&e, &mut page, "sheet.textContent = 'p:has(+ i), p::after { content: \" needle\" }'; ''");
+    let found = e.find_in_page(&mut page, "needle").len();
+    // Now, or after the delay it asks for.
+    if let Some(wait) = page.find_retry_in() {
+        std::thread::sleep(wait);
+        assert_eq!(e.find_in_page(&mut page, "needle").len(), 1);
+    } else {
+        assert_eq!(found, 1);
+    }
+}

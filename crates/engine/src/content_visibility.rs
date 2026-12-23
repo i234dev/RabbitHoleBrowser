@@ -5,12 +5,14 @@
 //! without such elements pay nothing.
 
 use crate::{Engine, Page};
-use rabbithole_dom::{BoundaryPoint, Document, NodeId};
+use rabbithole_dom::{BoundaryPoint, Document, Mutation, MutationLog, NodeId};
 use rabbithole_gfx::Rect;
 use rabbithole_layout::LayoutBox;
+use rabbithole_style::RestyleOutcome;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// "Close to the viewport" (§4.1 leaves it to the UA): within this many
 /// viewport heights of it. The GUI rasterizes tiles up to two viewport
@@ -29,19 +31,29 @@ pub(crate) struct ContentRelevancy {
     checked: Option<Inputs>,
     /// The search in progress: elements showing a match are relevant.
     search: Option<Search>,
+    scans: u64,
     /// The whole page is being captured or printed.
     all: bool,
 }
 
-/// The search in progress. The text each `auto` element shows is read once
-/// per document mutation and matched once per query.
+/// The search in progress. The text each `auto` element shows is kept until
+/// something under the element changes.
 #[derive(Debug)]
 struct Search {
-    epoch: u64,
     texts: HashMap<NodeId, String>,
     query: String,
     matches: HashSet<NodeId>,
+    /// `texts` has entries that `matches` does not account for yet, or
+    /// lost some.
+    changed: bool,
+    /// Something changed that cannot be pinned on elements (a full
+    /// restyle): everything is read again, at most once per [`RESCAN`].
+    unsure: bool,
+    scanned: Instant,
 }
+
+/// The least time between two readings of the whole document for a search.
+const RESCAN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Inputs {
@@ -59,6 +71,56 @@ fn inputs(page: &Page) -> Inputs {
         viewport: (page.viewport.width, page.viewport.height),
         focused: page.state.focused,
         selection: page.doc.selection_generation(),
+    }
+}
+
+impl ContentRelevancy {
+    /// The document was restyled: forget the text of the `auto` elements
+    /// that the changes are under. `outcome` is `None` when everything was
+    /// recomputed.
+    pub(crate) fn restyled(&mut self, doc: &Document, log: &MutationLog, outcome: Option<&RestyleOutcome>) {
+        let Some(search) = self.search.as_mut() else { return };
+        if log.overflow || outcome.is_none_or(|o| o.full) {
+            search.unsure = true;
+        }
+        let known = search.texts.len();
+        let mut forget = |from: NodeId| {
+            for n in std::iter::successors(Some(from), |&n| doc.flat_parent(n)) {
+                search.texts.remove(&n);
+            }
+        };
+        for m in &log.entries {
+            forget(match m {
+                Mutation::Attr { node, .. } | Mutation::Text { node } | Mutation::Node { node } => *node,
+                Mutation::Children { parent, .. } => *parent,
+            });
+        }
+        if let Some(o) = outcome {
+            for c in &o.changes {
+                // (An element starting or ending to skip changes no text.)
+                let flipped = matches!((&c.old, &c.new), (Some(a), Some(b)) if a.content_visibility_auto && a.content_visibility_hidden != b.content_visibility_hidden);
+                if !flipped || c.pseudo_changed {
+                    forget(c.node);
+                }
+            }
+            for &n in &o.flat_changed {
+                forget(n);
+            }
+        }
+        search.changed |= search.texts.len() != known;
+    }
+}
+
+impl Page {
+    /// How long until [`Engine::find_in_page`] should be called again for a
+    /// change it has put off reading.
+    pub fn find_retry_in(&self) -> Option<Duration> {
+        self.content.search.as_ref().filter(|s| s.unsure).map(|s| RESCAN.saturating_sub(s.scanned.elapsed()))
+    }
+
+    /// How many `auto` elements searches have read so far (for tests).
+    pub fn find_scans(&self) -> u64 {
+        self.content.scans
     }
 }
 
@@ -153,19 +215,29 @@ impl Engine {
         if searching {
             self.flush_display_list(page);
             let query = query.to_lowercase();
-            let epoch = page.doc.epoch();
             let previous = page.content.search.take();
-            if previous.as_ref().is_some_and(|s| s.query == query && s.epoch == epoch) {
-                page.content.search = previous;
+            let mut search = previous.unwrap_or_else(|| Search { texts: HashMap::new(), query: String::new(), matches: HashSet::new(), changed: true, unsure: false, scanned: Instant::now() });
+            if search.unsure && search.scanned.elapsed() >= RESCAN {
+                search.unsure = false;
+                search.texts.clear();
+            }
+            if search.texts.is_empty() {
+                search.scanned = Instant::now();
+            }
+            search.changed |= self.read_texts(page, &mut search.texts);
+            if search.changed || search.query != query {
+                search.changed = false;
+                search.query = query;
+                let matches: HashSet<NodeId> = search.texts.iter().filter(|(_, text)| text.contains(&search.query)).map(|(&n, _)| n).collect();
+                let moved = matches != search.matches;
+                search.matches = matches;
+                page.content.search = Some(search);
+                if moved {
+                    page.content.checked = None;
+                    self.flush_display_list(page);
+                }
             } else {
-                let texts = match previous {
-                    Some(s) if s.epoch == epoch => s.texts,
-                    _ => self.shown_texts(page),
-                };
-                let matches = texts.iter().filter(|(_, text)| text.contains(&query)).map(|(&n, _)| n).collect();
-                page.content.search = Some(Search { epoch, texts, query, matches });
-                page.content.checked = None;
-                self.flush_display_list(page);
+                page.content.search = Some(search);
             }
         } else if page.content.search.take().is_some() {
             page.content.checked = None;
@@ -174,31 +246,47 @@ impl Engine {
         page.find_text(&page.fonts, query)
     }
 
-    /// The lowercase text runs every `auto` element shows when nothing is
-    /// skipped. They are all laid out to be searched as laid out text is
-    /// (collapsed white space, generated content, `text-transform`), and
-    /// then skipped again without anything having seen it.
-    fn shown_texts(&self, page: &mut Page) -> HashMap<NodeId, String> {
+    /// Add the lowercase text runs of the `auto` elements not yet in
+    /// `texts`: what they show when not skipped. They are laid out to be
+    /// searched as laid out text is (collapsed white space, generated
+    /// content, `text-transform`), and then skipped again without anything
+    /// having seen it. Returns whether there were any.
+    fn read_texts(&self, page: &mut Page, texts: &mut HashMap<NodeId, String>) -> bool {
+        texts.retain(|&n, _| page.doc.is_connected(n));
         let before = page.state.content_relevant.clone();
         let mut relevant = (*before).clone();
+        let mut unknown = HashSet::new();
         let mut found = Vec::new();
+        let mut laid_out = false;
         // (Elements nested in skipped ones appear a level at a time.)
         for _ in 0..8 {
             found.clear();
             collect(&page.layout.root, false, &mut found);
-            let known = relevant.len();
-            relevant.extend(found.iter().map(|f| f.0));
-            if relevant.len() == known {
+            let mut added = false;
+            for &(node, ..) in &found {
+                if !texts.contains_key(&node) && unknown.insert(node) {
+                    added |= relevant.insert(node);
+                }
+            }
+            if !added {
                 break;
             }
             page.state.content_relevant = Arc::new(relevant.clone());
             self.flush_layout(page);
+            laid_out = true;
         }
-        let mut texts = HashMap::new();
-        box_texts(&page.layout.root, &mut texts);
-        page.state.content_relevant = before;
-        self.flush_layout(page);
-        texts
+        if unknown.is_empty() {
+            return false;
+        }
+        page.content.scans += unknown.len() as u64;
+        let mut read = HashMap::new();
+        box_texts(&page.layout.root, texts, &mut read);
+        texts.extend(read);
+        if laid_out {
+            page.state.content_relevant = before;
+            self.flush_layout(page);
+        }
+        true
     }
 
     /// Lay out everything, skipped contents included, while the whole page
@@ -292,17 +380,20 @@ fn selected(doc: &Document, node: NodeId, start: BoundaryPoint, end: BoundaryPoi
     doc.compare_points(start, after) == Ordering::Less && doc.compare_points(end, before) == Ordering::Greater
 }
 
-/// The text runs under `b`, one to a line, filed under each `auto` element
-/// that contains them.
-fn box_texts(b: &LayoutBox, out: &mut HashMap<NodeId, String>) -> String {
+/// The text runs under `b`, one to a line, filed in `out` under each `auto`
+/// element that contains them. A skipped element stands for what `known`
+/// says it shows.
+fn box_texts(b: &LayoutBox, known: &HashMap<NodeId, String>, out: &mut HashMap<NodeId, String>) -> String {
+    let auto = b.node.filter(|_| b.style.content_visibility_auto && b.pseudo.is_none());
+    if let Some(text) = auto.filter(|_| b.style.content_visibility_hidden).and_then(|n| known.get(&n)) {
+        return text.clone();
+    }
     let mut text = crate::select::box_text(b);
     for c in &b.children {
-        text += &box_texts(c, out);
+        text += &box_texts(c, known, out);
     }
-    if b.style.content_visibility_auto && b.pseudo.is_none() {
-        if let Some(node) = b.node {
-            *out.entry(node).or_default() += &text;
-        }
+    if let Some(node) = auto {
+        *out.entry(node).or_default() += &text;
     }
     text
 }

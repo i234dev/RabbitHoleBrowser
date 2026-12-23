@@ -836,6 +836,9 @@ impl Worker {
             // turn, before the messages that arrived meanwhile.
             if t0.elapsed() < SCRIPT_SLICE {
                 self.tick_if_due(timed_out);
+                if timed_out && !self.find.query.is_empty() && self.page.as_ref().and_then(|p| p.find_retry_in()).is_some_and(|d| d.is_zero()) {
+                    self.refresh_find(false);
+                }
             } else {
                 self.tick_deferred = true;
             }
@@ -1137,6 +1140,11 @@ impl Worker {
         if self.ahead_on && self.scroll_dir != 0 && self.active && self.page.is_some() {
             // Come back when the scroll has ended, to prepaint the margins of a page at rest.
             let ms = SCROLL_DIR_TTL.saturating_sub(self.scroll_dir_at.elapsed()).as_secs_f64() * 1000.0 + 1.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
+        // A search has a change in skipped contents to read later.
+        if let Some(d) = self.page.as_ref().filter(|_| !self.find.query.is_empty()).and_then(|p| p.find_retry_in()) {
+            let ms = d.as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
         if self.scroll_event_pending {

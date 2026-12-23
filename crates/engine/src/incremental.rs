@@ -714,6 +714,7 @@ impl Engine {
         if fresh {
             let mut se = StyleEngine::new(&page.sheets, &env);
             previous_styles = std::mem::replace(&mut page.styles, se.full(&page.doc, &page.sheets, &opts)).styles;
+            page.content.restyled(&page.doc, &log, None);
             incr.style = Some(se);
             incr.stats.style_full += 1;
             incr.layout_full = true;
@@ -721,6 +722,7 @@ impl Engine {
             let se = incr.style.as_mut().expect("style engine");
             let mut out = se.update(&page.doc, &mut page.styles, &log, &opts, &page.sheets);
             previous_styles = std::mem::take(&mut out.previous);
+            page.content.restyled(&page.doc, &log, Some(&out));
             if debug_enabled() {
                 eprintln!("[incr] style: full={} recomputed={} changed={} mutations={}", out.full, out.recomputed, out.changes.len(), log.entries.len());
                 if out.full || out.recomputed > 500 {
