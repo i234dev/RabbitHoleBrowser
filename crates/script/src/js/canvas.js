@@ -521,8 +521,9 @@
         data = new Uint8ClampedArray(w * h * 4);
       }
       const o = Object.create(new.target ? new.target.prototype : ImageData.prototype);
-      hidden(o, S, { data, width: w, height: h, colorSpace: colorSpaceOf(settings, 'srgb', 'ImageDataSettings'), pixelFormat: (settings && settings.pixelFormat) || 'rgba-unorm8' });
-      N.canvasImageData(o);
+      const colorSpace = colorSpaceOf(settings, 'srgb', 'ImageDataSettings');
+      hidden(o, S, { data, width: w, height: h, colorSpace, pixelFormat: (settings && settings.pixelFormat) || 'rgba-unorm8' });
+      N.canvasImageData(o, data, w, h, colorSpace);
       return o;
     }
     get width() { return this[S].width; }

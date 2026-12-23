@@ -886,10 +886,12 @@ fn hostile_swaps_name_no_other_pixels() {
           for (const c of [taintedCanvas, cleanCanvas]) { try { c.toDataURL(); if (read(c)) return true; } catch (e) {} }
           return false;
         };
+        let swaps = 0;
         for (const key of ['owner', 'canvas', 'surface', 'mode', 'type', 'ctx', 'el', 'width', 'height', 'generation']) {
           for (const a of mine) for (const b of other) {
             const hasA = Object.getOwnPropertyDescriptor(a, key), hasB = Object.getOwnPropertyDescriptor(b, key);
             if (!hasA || !hasB || !hasA.writable || !hasB.writable) continue;
+            swaps++;
             a[key] = hasB.value; b[key] = hasA.value;
             if (leaked()) return 'leak ' + key;
             a[key] = hasA.value; b[key] = hasB.value;
@@ -898,7 +900,8 @@ fn hostile_swaps_name_no_other_pixels() {
             b[key] = hasB.value;
           }
         }
-        return 'safe';"#);
+        // (Nothing to swap would test nothing.)
+        return swaps ? 'safe' : 'nothing to swap';"#);
 }
 
 /// In a worker too, a tainted bitmap cannot arrive, a look-alike is no
@@ -958,4 +961,30 @@ fn a_status_zero_answer_grants_nothing() {
         engine.eval_in_page(&mut page, "out")
     };
     assert_eq!((verdict(200), verdict(0)), ("'read'".to_string(), "'no'".to_string()));
+}
+
+/// A page that replaces `ImageData` and the accessors of its prototype changes
+/// neither what a clone of a bitmap holds, nor what a real `ImageData` or a
+/// decoded Blob puts into a bitmap: those are read as they were made.
+#[test]
+fn replaced_image_data_accessors_change_no_pixels() {
+    expect(r#"
+        replaced: async () => {
+          const data = new ImageData(20, 10); for (let i = 0; i < data.data.length; i += 4) data.data.set([255, 0, 0, 255], i);
+          const clean = await createImageBitmap(data), tainted = await createImageBitmap(await image('OTHER/plain.png?replaced'));
+          const blob = await new Promise(r => { const c = canvas(); c.getContext('2d').putImageData(data, 0, 0); c.toBlob(r); });
+          const Real = ImageData, dataOf = Object.getOwnPropertyDescriptor(Real.prototype, 'data').get;
+          for (const [name, value] of [['width', 1], ['height', 1], ['data', new Uint8ClampedArray(4)], ['colorSpace', 'display-p3']]) Object.defineProperty(Real.prototype, name, { get: () => value, configurable: true });
+          window.ImageData = function () { throw new Error('replaced'); };
+          const at = bitmap => { const x = canvas().getContext('2d'); x.drawImage(bitmap, 0, 0); return bitmap.width + 'x' + bitmap.height + ':' + dataOf.call(x.getImageData(15, 7, 1, 1)).join('.'); };
+          const out = [];
+          for (const make of [() => structuredClone(clean), () => createImageBitmap(data), () => createImageBitmap(blob), () => structuredClone(tainted), () => data]) {
+            try { out.push(at(await make())); } catch (e) { out.push(e.name); }
+          }
+          // (The pixels are read from the array at each use, as long as it is.)
+          structuredClone(0, { transfer: [dataOf.call(data).buffer] });
+          try { await createImageBitmap(data); out.push('made'); } catch (e) { out.push(e.name); }
+          return out.join(',');
+        }"#,
+        "replaced:20x10:255.0.0.255,20x10:255.0.0.255,20x10:255.0.0.255,DataCloneError,1x1:255.0.0.255,TypeError");
 }

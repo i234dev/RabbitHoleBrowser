@@ -18,8 +18,8 @@ use std::rc::Rc;
 
 /// What the slot of a script object holds.
 enum Held {
-    /// An `ImageData` object: the pixels are the page's own, read from it at
-    /// each use.
+    /// An `ImageData` object: the pixels are the page's own. The slot's
+    /// object keeps what it was made with, out of the page's reach.
     ImageData,
     /// A `<canvas>` or `OffscreenCanvas`: its surface.
     Canvas { id: u32, realm: u64, _surface: Releases },
@@ -370,20 +370,19 @@ fn resolve(realm: &mut Realm, v: &Value, drawing: bool, pixels: bool) -> JsResul
         return Ok(element_pixels(n, img, drawing, pixels));
     }
     // Pixels the script brought itself, in an ImageData (which is also what
-    // a decoded Blob arrives as).
+    // a decoded Blob arrives as): the values it was made with, not what
+    // accessors on the page say now.
     if !matches!(held(realm, v), Some(Held::ImageData)) {
         return Ok(Source::Not);
     }
-    let data = dict_value(realm, v, "data")?;
-    if data.is_nullish() {
-        return Ok(Source::Not);
-    }
-    let width = dict_value(realm, v, "width")?;
+    let Some(holder) = object(realm, v).and_then(|o| realm.slot(o)).map(Value::Object) else { return Ok(Source::Not) };
+    let data = dict_value(realm, &holder, "data")?;
+    let width = dict_value(realm, &holder, "width")?;
     let width = realm.to_number(width)? as u32;
-    let height = dict_value(realm, v, "height")?;
+    let height = dict_value(realm, &holder, "height")?;
     let height = realm.to_number(height)? as u32;
-    let space = dict_value(realm, v, "colorSpace")?;
-    let space = if space.is_nullish() { Space::default() } else { Space::parse(&realm.to_string(space)?.to_rust_string()) };
+    let space = dict_value(realm, &holder, "colorSpace")?;
+    let space = Space::parse(&realm.to_string(space)?.to_rust_string());
     let rgba = pixel_bytes(realm, &data)?;
     if width == 0 || height == 0 || Some(rgba.len()) != (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)) {
         return Ok(Source::Unavailable);
@@ -661,10 +660,15 @@ fn draw_image(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     Ok(Value::Undefined)
 }
 
-/// `canvasImageData(o)`: `o` is an `ImageData` being constructed.
+/// `canvasImageData(o, data, width, height, colorSpace)`: `o` is an
+/// `ImageData` being constructed with these.
 fn image_data_new(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     if let Some(obj) = object(realm, &arg(args, 0)) {
-        realm.set_slot(obj, Box::new(Held::ImageData));
+        if let Some(holder) = realm.set_slot(obj, Box::new(Held::ImageData)) {
+            for (at, name) in ["data", "width", "height", "colorSpace"].into_iter().enumerate() {
+                realm.define_property(holder, name, arg(args, at + 1), 0);
+            }
+        }
     }
     Ok(Value::Undefined)
 }
@@ -963,7 +967,7 @@ pub(super) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "canvasColorSpace", 2, color_space);
     realm.define_method(o, "canvasGetImageData", 6, get_image_data);
     realm.define_method(o, "canvasEncode", 3, encode);
-    realm.define_method(o, "canvasImageData", 1, image_data_new);
+    realm.define_method(o, "canvasImageData", 5, image_data_new);
     realm.define_method(o, "canvasSourceInfo", 2, source_info);
     realm.define_method(o, "canvasSourceRead", 1, source_read);
     realm.define_method(o, "canvasDrawImage", 7, draw_image);
