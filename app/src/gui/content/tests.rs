@@ -961,6 +961,17 @@ fn print_to_pdf_writes_pages() {
 }
 
 #[test]
+fn find_reaches_text_skipped_far_from_the_viewport() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<html><body><div style='height:5000px'></div><div style='content-visibility:auto'>needle</div></body></html>");
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    h.send(ToContent::Find("needle".into()));
+    let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::FindResult { .. })).expect("find result");
+    assert!(matches!(m, FromContent::FindResult { count: 1, current: 0 }), "{m:?}");
+}
+
+#[test]
 fn fixed_header_stays_in_place_before_the_scroll_repaint() {
     use rabbithole_engine::gfx::Canvas;
     let (sink, rx) = sink();

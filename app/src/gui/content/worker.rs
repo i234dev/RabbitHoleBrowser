@@ -1716,13 +1716,16 @@ impl Worker {
     /// "Print": rasterize the page into A4 pages and write a PDF.
     fn print_pdf(&mut self, path: std::path::PathBuf) {
         let Some(page) = self.page.as_mut() else { return };
-        // Everything is printed: no painted-area shortcut.
+        // Everything is printed: no painted-area shortcut, and nothing
+        // left out for being far from view.
+        self.engine.render_whole_page(page, true);
         page.incr.present_area = None;
         self.engine.present(page);
         let t = Instant::now();
         let pages = crate::gui::pdf::paginate(&page.display_list, &page.fonts, page.viewport.width, page.content_height(), page.background, 2.0);
         let title = if page.title.trim().is_empty() { page.url.to_string() } else { page.title.trim().to_string() };
         let pdf = crate::gui::pdf::write_pdf(&pages, crate::gui::pdf::A4, &title);
+        self.engine.render_whole_page(page, false);
         debug_time("print to PDF", t);
         let msg = match std::fs::write(&path, pdf) {
             Ok(()) => format!("Saved PDF ({} page{}): {}", pages.len(), if pages.len() == 1 { "" } else { "s" }, path.display()),
@@ -2510,7 +2513,8 @@ impl Worker {
 
     fn scroll_to_fragment(&mut self, fragment: &str) {
         // An element named by the fragment wins over the special `top`.
-        if let Some(y) = self.page.as_ref().and_then(|p| p.fragment_scroll(fragment)) {
+        let engine = &self.engine;
+        if let Some(y) = self.page.as_mut().and_then(|p| engine.fragment_scroll(p, fragment)) {
             self.set_scroll(0.0, y);
         }
     }
@@ -4578,9 +4582,10 @@ impl Worker {
     // ---------------------------------------------------------------- find
 
     fn refresh_find(&mut self, scroll: bool) {
-        let matches = match self.page.as_ref() {
-            Some(p) if !self.find.query.is_empty() => p.find_text(&p.fonts, &self.find.query),
-            _ => Vec::new(),
+        // (An empty query ends the search of skipped contents.)
+        let matches = match self.page.as_mut() {
+            Some(p) => self.engine.find_in_page(p, &self.find.query),
+            None => Vec::new(),
         };
         self.find.current = self.find.current.min(matches.len().saturating_sub(1));
         self.find.matches = matches;
