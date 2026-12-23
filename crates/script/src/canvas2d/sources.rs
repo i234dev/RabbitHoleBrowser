@@ -281,9 +281,11 @@ fn canvas_of(realm: &mut Realm, v: &Value) -> Option<u32> {
         return Some(new_canvas(realm, obj, w, h));
     };
     // (A WebGL drawing buffer is resized by its context.)
-    let stale = store(|st| !st.webgl.contexts.contains_key(&id) && st.surfaces.get(&id).is_some_and(|s| s.attr != (w, h)));
+    // (No pixels are read, and WebGL asks before every call: the drawing
+    // buffer is not copied for this.)
+    let stale = store_unsynced(|st| !st.webgl.contexts.contains_key(&id) && st.surfaces.get(&id).is_some_and(|s| s.attr != (w, h)));
     if stale {
-        store(|st| st.reset_surface(id, w, h));
+        store_unsynced(|st| st.reset_surface(id, w, h));
     }
     Some(id)
 }
@@ -509,7 +511,7 @@ fn attach(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 /// Returns its generation, which changes with every reset.
 fn sync(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(id) = canvas_of(realm, &arg(args, 0)) else { return Err(realm.throw_type_error("canvas surface is gone")) };
-    Ok(Value::Number(store(|st| st.surfaces.get(&id).map_or(0, |s| s.generation)) as f64))
+    Ok(Value::Number(store_unsynced(|st| st.surfaces.get(&id).map_or(0, |s| s.generation)) as f64))
 }
 
 /// `canvasResize(canvas[, w, h])`: a new, clean, transparent bitmap.
