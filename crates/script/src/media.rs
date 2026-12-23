@@ -26,6 +26,9 @@ pub struct MediaState {
     voices: HashMap<u32, rabbithole_media::AudioSink>,
     /// Players that received a response script may not read.
     unreadable: HashMap<u32, Arc<AtomicBool>>,
+    /// Players whose resource is not CORS-same-origin: their errors all
+    /// read the same.
+    opaque_errors: HashMap<u32, Arc<AtomicBool>>,
     /// Videos whose last picture came from such a player.
     unreadable_videos: HashSet<NodeId>,
     /// Last video frame serial painted per player.
@@ -292,6 +295,8 @@ struct NetFetcher {
     origin: String,
     credentials: Option<bool>,
     unreadable: Arc<AtomicBool>,
+    /// Set when what went wrong must not be told to the document.
+    opaque_error: Arc<AtomicBool>,
 }
 
 impl ByteFetcher for NetFetcher {
@@ -309,12 +314,31 @@ impl ByteFetcher for NetFetcher {
                 }
             }
         }
-        let (resp, urls) = self.fetcher.request_stream_with_url_list(&req).map_err(|e| e.to_string())?;
+        let origin = self.origin.clone();
+        let is_cross = move |u: &rabbithole_net::Url| !matches!(u.scheme.as_str(), "data" | "blob") && (origin == "null" || u.origin() != origin);
+        // A failed request has no URL list: note where its redirects went.
+        let redirected_cross = Arc::new(AtomicBool::new(false));
+        req.redirect_check = Some(rabbithole_net::fetch::RedirectCheck(Arc::new({
+            let (seen, is_cross) = (redirected_cross.clone(), is_cross.clone());
+            move |target| {
+                if is_cross(target) {
+                    seen.store(true, Ordering::Relaxed);
+                }
+                false
+            }
+        })));
+        let (resp, urls) = self.fetcher.request_stream_with_url_list(&req).map_err(|e| {
+            if is_cross(&req.url) || redirected_cross.load(Ordering::Relaxed) {
+                self.opaque_error.store(true, Ordering::Relaxed);
+            }
+            e.to_string()
+        })?;
         // HTML "origin-clean": one response of another origin without CORS
         // approval, and the pictures cannot be read back.
-        let cross_origin = urls.iter().chain([&resp.url]).any(|u| !matches!(u.scheme.as_str(), "data" | "blob") && (self.origin == "null" || u.origin() != self.origin));
+        let cross_origin = urls.iter().chain([&resp.url]).any(&is_cross);
         if cross_origin && !self.credentials.is_some_and(|c| rabbithole_net::cors::cors_check(&resp.headers, &self.origin, c).is_ok()) {
             self.unreadable.store(true, Ordering::Relaxed);
+            self.opaque_error.store(true, Ordering::Relaxed);
         }
         if resp.status >= 400 {
             return Err(format!("HTTP {}", resp.status));
@@ -353,6 +377,7 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         value => Some(realm.to_string(value)?.to_rust_string().eq_ignore_ascii_case("use-credentials")),
     };
     let unreadable = Arc::new(AtomicBool::new(false));
+    let opaque_error = Arc::new(AtomicBool::new(false));
     let source = if !matches!(ms, Value::Undefined | Value::Null) {
         let ms = realm.to_number(ms)? as u32;
         match with_media(|m| m.sources.get(&ms).cloned()) {
@@ -378,13 +403,14 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
         let dest = if video_element { rabbithole_net::Destination::Video } else { rabbithole_net::Destination::Audio };
         let origin = with_env(|env| env.security_origin());
-        PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, dest, origin, credentials, unreadable: unreadable.clone() }) as Arc<dyn ByteFetcher> }
+        PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, dest, origin, credentials, unreadable: unreadable.clone(), opaque_error: opaque_error.clone() }) as Arc<dyn ByteFetcher> }
     };
     let player = Player::for_element(source, video_element);
     let id = with_media(|m| {
         m.next += 1;
         m.players.insert(m.next, player);
         m.unreadable.insert(m.next, unreadable);
+        m.opaque_errors.insert(m.next, opaque_error);
         m.next
     });
     Ok(Value::Number(id as f64))
@@ -396,6 +422,7 @@ fn media_destroy(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
         m.frame_serials.remove(&id);
         m.flags.remove(&id);
         m.unreadable.remove(&id);
+        m.opaque_errors.remove(&id);
         m.players.remove(&id)
     });
     drop(p);
@@ -407,11 +434,15 @@ fn ranges(realm: &mut Realm, r: &[(f64, f64)]) -> Value {
     array(realm, items)
 }
 
-fn status_object(realm: &mut Realm, st: &Status) -> Value {
+/// `MediaError.message` for every failure of a resource the document may
+/// not read.
+const OPAQUE_MEDIA_ERROR: &str = "MEDIA_ELEMENT_ERROR: Could not load the media resource";
+
+fn status_object(realm: &mut Realm, st: &Status, opaque_error: bool) -> Value {
     let buffered = ranges(realm, &st.buffered);
     let seekable = ranges(realm, &st.seekable);
     let error = match &st.error {
-        Some((code, msg)) => array(realm, vec![Value::Number(*code as f64), Value::str(msg)]),
+        Some((code, msg)) => array(realm, vec![Value::Number(*code as f64), Value::str(if opaque_error { OPAQUE_MEDIA_ERROR } else { msg })]),
         None => Value::Null,
     };
     object_from(
@@ -440,8 +471,12 @@ fn status_object(realm: &mut Realm, st: &Status) -> Value {
 
 fn media_status(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let id = id_arg(realm, args, 0)?;
-    let Some(st) = with_media(|m| m.players.get(&id).map(|p| p.status())) else { return Ok(Value::Null) };
-    Ok(status_object(realm, &st))
+    let found = with_media(|m| {
+        let st = m.players.get(&id)?.status();
+        Some((st, m.opaque_errors.get(&id).is_some_and(|flag| flag.load(Ordering::Relaxed))))
+    });
+    let Some((st, opaque_error)) = found else { return Ok(Value::Null) };
+    Ok(status_object(realm, &st, opaque_error))
 }
 
 fn with_player(realm: &mut Realm, args: &[Value], f: impl FnOnce(&Player, &[f64])) -> JsResult<Value> {

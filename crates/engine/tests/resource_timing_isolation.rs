@@ -1,4 +1,4 @@
-//! Resource Timing across origins, over two loopback
+//! Resource Timing and media errors across origins, over two loopback
 //! servers: each document sees its own requests, and only what the timing
 //! allow and CORS checks let it see of them.
 
@@ -358,4 +358,34 @@ fn fetch_entries_of_opaque_and_redirected_responses_stay_blank() {
     let (engine, mut page) = open(&a.origin);
     run_until(&engine, &mut page, "done && performance.getEntriesByType('resource').length === 2");
     assert_eq!(eval(&engine, &mut page, "describe()"), "/go 0  false false|/plain 0  false false");
+}
+
+#[test]
+fn media_errors_of_unreadable_resources_read_the_same() {
+    let (a, b) = (Server::start(), Server::start());
+    b.route("/refused", reply("text/plain", "no").status(403));
+    b.route("/allowed", reply("text/plain", "no").status(404).with("Access-Control-Allow-Origin", "*"));
+    b.route("/garbage", reply("video/mp4", "not a movie"));
+    a.route("/go", redirect(&format!("{}/refused", b.origin)));
+    // A port nothing listens on.
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    a.page("/", "<!doctype html>");
+    let (engine, mut page) = open(&a.origin);
+    let mut message = |attributes: &str, url: &str| {
+        eval(&engine, &mut page, &format!(
+            "var v = document.createElement('video'), out = null; {attributes} v.onerror = () => out = v.error.message; v.src = '{url}'; document.body.appendChild(v); ''"));
+        run_until(&engine, &mut page, "out !== null");
+        eval(&engine, &mut page, "out")
+    };
+    let generic = "MEDIA_ELEMENT_ERROR: Could not load the media resource";
+    for url in [format!("{}/refused", b.origin), format!("{}/missing", b.origin), format!("{}/garbage", b.origin), format!("{closed}/x"), format!("{}/go", a.origin)] {
+        assert_eq!(message("", &url), generic, "{url}");
+    }
+    assert_eq!(message("v.crossOrigin = 'anonymous';", &format!("{}/refused", b.origin)), generic);
+    // Same-origin and CORS-approved failures keep their text.
+    assert_eq!(message("", "/missing"), "HTTP 404");
+    assert_eq!(message("v.crossOrigin = 'anonymous';", &format!("{}/allowed", b.origin)), "HTTP 404");
 }
