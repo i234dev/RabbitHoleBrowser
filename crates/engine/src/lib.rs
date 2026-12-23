@@ -1708,7 +1708,7 @@ impl Loader {
                 *result = fetcher.request_with_url_list(&request.clone().without_cors());
             }
             // (A non-HTTP URL makes no CORS request.)
-            cors.map(|(origin, credentials)| (origin, credentials, !refused && request.mode.is_some()))
+            cors.map(|(origin, credentials)| (origin, credentials, !refused && request.mode.is_some() && rabbithole_net::cors_enforced()))
         }).collect();
         let (results, access): (Vec<_>, Vec<_>) = results.into_iter().zip(cors).map(|(result, cors)| match result {
             Ok((response, urls)) => {

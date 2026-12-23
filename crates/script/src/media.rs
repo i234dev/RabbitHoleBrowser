@@ -324,7 +324,7 @@ impl ByteFetcher for NetFetcher {
         // approval, and the pictures cannot be read back.
         let cross_origin = urls.iter().chain([&resp.url]).any(|u| !matches!(u.scheme.as_str(), "data" | "blob") && (self.origin == "null" || u.origin() != self.origin));
         // (The fetcher checked a CORS request; status 0 is an opaque answer.)
-        if cross_origin && !(self.credentials.is_some() && req.url.is_http() && resp.status != 0) {
+        if cross_origin && !(self.credentials.is_some() && req.url.is_http() && resp.status != 0 && rabbithole_net::cors_enforced()) {
             self.unreadable.store(true, Ordering::Relaxed);
         }
         if resp.status >= 400 {
