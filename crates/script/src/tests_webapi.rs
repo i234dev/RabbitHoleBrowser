@@ -6765,3 +6765,118 @@ fn a_gesture_activates_whatever_the_page_did_to_its_own_objects() {
     run(&mut env, &mut host, "log=[]; Object.defineProperty(Event.prototype, 'isTrusted', { get: () => true, configurable: true }); document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); document.exitFullscreen(); a.requestFullscreen().then(()=>log.push('resolved'),e=>log.push('rejected '+e.name))");
     assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), vec!["rejected TypeError"]);
 }
+
+#[test]
+fn cssom_interfaces_check_receivers_arguments_and_shapes() {
+    let (mut env, mut host) = setup("<!doctype html><html><head><style>@page { @top-left {} } @media all and (color) {} div { flex: initial; flex-basis: initial } p { overflow-x: scroll; overflow-y: hidden }</style></head><body><svg><style></style></svg></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const sheet = document.styleSheets[0];
+        const throws = (f) => { try { f(); return 'no'; } catch (e) { return e.name; } };
+        const r = sheet.cssRules;
+        console.log(r[0].cssRules.length, r[0].cssRules[0].name, r[1].cssText.replace(/\n/g, ''), r[2].style.cssText, r[3].style.cssText);
+        const get = (C, n) => Object.getOwnPropertyDescriptor(C.prototype, n).get;
+        console.log(throws(() => get(StyleSheet, 'type').call({})), throws(() => get(Document, 'styleSheets').call(Document.prototype)),
+            throws(() => get(MouseEvent, 'pageX').call({})), throws(() => Object.getOwnPropertyDescriptor(window, 'innerWidth').get.call({})));
+        console.log(throws(() => sheet.insertRule()), throws(() => sheet.media.item()), throws(() => moveTo(1)), getComputedStyle.length,
+            Element.prototype.scrollTo.length, Object.prototype.toString.call(CSS));
+        const e = new MouseEvent('x', { clientX: 3, clientY: 4 });
+        console.log(e.x, e.pageY, e.offsetX, Object.keys(e).includes('x'), new MediaQueryListEvent('change', { matches: true }).matches);
+        sheet.media.appendMedium('screen, print');
+        console.log(sheet.media.length, sheet.media[0]);
+        console.log(document.adoptedStyleSheets === document.adoptedStyleSheets);
+        console.log(throws(() => sheet.insertRule('@namespace a "u";')));
+        console.log('rejected', throws(() => document.body.scrollTo(1)));
+        document.body.scrollTo(0, 0).then((v) => console.log('done', v.interrupted));
+    "#);
+    assert_eq!(out, [
+        "1 top-left @media (color) {} flex: initial; overflow: scroll hidden;",
+        "TypeError TypeError TypeError TypeError",
+        "TypeError TypeError TypeError 1 0 [object CSS]",
+        "3 4 3 false true",
+        "0 undefined",
+        "true",
+        "InvalidStateError",
+        "rejected TypeError",
+        "done false",
+    ]);
+}
+
+#[test]
+fn cssom_all_shorthand_computed_listing_and_pseudo_arguments() {
+    let (mut env, mut host) = setup("<!doctype html><html><head><style>p { width: 50px; all: revert }</style></head><body><div id=a></div></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const s = document.getElementById('a').style;
+        s.cssText = 'width: 100px; --a: a; all: inherit; --b: b; height: inherit; direction: ltr';
+        console.log(s.cssText, s.getPropertyValue('width'), s.margin, s.getPropertyValue('all'));
+        s.setProperty('margin-top', '1px');
+        console.log(JSON.stringify([s.margin, s.getPropertyValue('all')]));
+        s.removeProperty('all');
+        console.log(s.cssText);
+        const r = document.styleSheets[0].cssRules[0].style;
+        console.log(r.cssText, r.getPropertyValue('width'), r.getPropertyValue('margin'));
+        const cs = getComputedStyle(document.body);
+        console.log(Object.getOwnPropertyDescriptor(cs, 'cssFloat') === undefined && !!Object.getOwnPropertyDescriptor(cs, 'marginBlockStart'), Object.keys(cs).includes('inlineSize'), Object.getOwnPropertyDescriptor(cs, 'nope'));
+        console.log(getComputedStyle(document.body, 'before-ignored').length > 0, getComputedStyle(document.body, '::before0').length, getComputedStyle(document.body, ':bef\\oRE').length > 0);
+    "#);
+    assert_eq!(out, [
+        "--a: a; all: inherit; --b: b; direction: ltr; inherit inherit inherit",
+        "[\"\",\"\"]",
+        "--a: a; --b: b; direction: ltr;",
+        "all: revert; revert revert",
+        "true true undefined",
+        "true 0 true",
+    ]);
+}
+
+#[test]
+fn typed_om_interfaces_check_receivers_and_order_computed_keys() {
+    let (mut env, mut host) = setup("<!doctype html><html><body><div id=a style=\"--b: 1; --a: 2\"></div></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const tried = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+        const a = document.getElementById('a');
+        console.log(tried(() => HTMLElement.prototype.attributeStyleMap), tried(() => Element.prototype.computedStyleMap.call({})), tried(() => CSSStyleRule.prototype.styleMap));
+        const proto = CSSTransformComponent.prototype;
+        console.log(Object.hasOwn(proto, 'toString'), tried(() => proto.toString.call({})), tried(() => proto.toMatrix.call({})), String(new CSSSkewX(CSS.deg(1))));
+        const map = StylePropertyMapReadOnly.prototype;
+        console.log(map[Symbol.iterator] === map.entries, Object.getOwnPropertyDescriptor(map, 'keys').enumerable);
+        const keys = [...a.computedStyleMap().keys()];
+        const prefixed = keys.findIndex((k) => k.startsWith('-') && !k.startsWith('--'));
+        console.log(prefixed === -1 || keys.slice(prefixed).every((k) => k.startsWith('-')));
+    "#);
+    assert_eq!(out, ["TypeError TypeError TypeError", "true TypeError TypeError skewX(1deg)", "true true", "true"]);
+}
+
+#[test]
+fn cssom_has_no_op_removals_and_null_media_text() {
+    let (mut env, mut host) = setup("<!doctype html><html><head><style>p { color: red }</style></head><body><div id=a></div></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const a = document.getElementById('a');
+        const rule = document.styleSheets[0].cssRules[0].style;
+        console.log('getPropertyCSSValue' in rule, 'color' in rule, 'marginTop' in rule);
+        const m = new MutationObserver(() => {});
+        a.style.color = 'red';
+        m.observe(a, { attributes: true });
+        a.style.removeProperty('margin'); a.style.width = '';
+        const unchanged = m.takeRecords().length;
+        a.style.removeProperty('color');
+        console.log(unchanged, m.takeRecords().length);
+        const list = document.styleSheets[0].media;
+        list.mediaText = null;
+        console.log(JSON.stringify(list.mediaText));
+    "#);
+    assert_eq!(out, ["false true true", "0 1", "\"\""]);
+}
+
+#[test]
+fn typed_om_untyped_values_and_color_interfaces() {
+    let (mut env, mut host) = setup("<!doctype html><html><body><div id=a></div></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const map = document.getElementById('a').attributeStyleMap;
+        const kind = (p, text) => { map.set(p, text); return map.get(p).constructor.name; };
+        console.log(kind('color', 'red'), kind('color', 'currentcolor'), kind('border-top-left-radius', '2px'), kind('vertical-align', 'middle'),
+            kind('transition-property', 'width'), kind('width', '2px'), kind('width', 'auto'));
+        console.log(CSSColorValue.length, CSSRGB.length, CSSColor.length, Object.getOwnPropertyDescriptor(CSSHSL.prototype, 'h').get.name,
+            typeof Object.getOwnPropertyDescriptor(CSSColor.prototype, 'channels').set);
+    "#);
+    assert_eq!(out, ["CSSStyleValue CSSKeywordValue CSSStyleValue CSSStyleValue CSSStyleValue CSSUnitValue CSSKeywordValue", "0 3 2 get h function"]);
+}
