@@ -1061,9 +1061,9 @@ pub struct Fetcher {
     pub observer: Option<NetObserver>,
     /// Receives a [`TimingEvent`] per HTTP request (Resource Timing).
     pub timing: Option<TimingObserver>,
-    /// Whether `file:` URLs may be read at all. Cleared for the fetches of
-    /// documents that are not local (see [`crate::may_load_file`]).
-    pub local_files: bool,
+    /// Which `file:` URLs may be read. The engine marks the fetchers of its
+    /// documents (see [`crate::may_load_file`]).
+    pub local_files: crate::LocalFiles,
 }
 
 /// One finished HTTP request, for a network log.
@@ -1215,7 +1215,7 @@ impl Default for Fetcher {
             log: None,
             observer: None,
             timing: None,
-            local_files: true,
+            local_files: crate::LocalFiles::default(),
         }
     }
 }
@@ -1627,7 +1627,7 @@ impl Fetcher {
         match url.scheme.as_str() {
             "http" | "https" => self.request(&Request::get(url.clone())),
             "file" => {
-                if !self.local_files {
+                if self.local_files == crate::LocalFiles::Refused {
                     return Err(FetchError::Other(crate::access::local_refusal(url)));
                 }
                 if let Some(access) = self.net.access() {
@@ -1668,7 +1668,8 @@ impl Fetcher {
             if let Some(access) = self.net.access() {
                 access.check_file_from(initiator).map_err(FetchError::Other)?;
             }
-            if !crate::access::may_load_file(initiator) {
+            let unmarked = initiator.is_some_and(|u| u.scheme == "about") && self.local_files != crate::LocalFiles::Document;
+            if unmarked || !crate::access::may_load_file(initiator) {
                 return Err(FetchError::Other(crate::access::local_refusal(&req.url)));
             }
         }

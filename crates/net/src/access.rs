@@ -103,11 +103,23 @@ fn listed(list: &[String], host: &str) -> bool {
     })
 }
 
+/// Which `file:` URLs a fetcher may read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalFiles {
+    /// The operator or the tool itself. An `about:` initiator is not enough:
+    /// only the engine knows which document it inherits from.
+    #[default]
+    Operator,
+    /// The requests of a local document, or of one inheriting from it.
+    Document,
+    /// The requests of any other document.
+    Refused,
+}
+
 /// Whether a request made by `initiator` (none: the operator or the tool
 /// itself) may load a `file:` URL, with or without an [`AccessPolicy`]. Web,
-/// `data:`, `blob:` and opaque documents never may. `about:` and `rabbithole:`
-/// initiators pass: an `about:` document that inherits from a web page is
-/// stopped by [`crate::Fetcher::local_files`], which the engine clears.
+/// `data:`, `blob:` and opaque documents never may. An `about:` initiator passes
+/// here, but [`crate::Fetcher`] also wants [`LocalFiles::Document`] for it.
 pub fn may_load_file(initiator: Option<&Url>) -> bool {
     initiator.is_none_or(|u| matches!(u.scheme.as_str(), "file" | "about" | "rabbithole"))
 }
@@ -316,6 +328,13 @@ mod tests {
             assert!(may_load_file(ok.as_ref()), "{ok:?}");
         }
         let fetcher = crate::Fetcher::isolated();
+        // `about:` passes only with the engine's mark.
+        let mut about = crate::Request::get(target.clone()).with_referer(url("about:srcdoc"));
+        assert!(fetcher.request(&about).unwrap_err().to_string().contains("Not allowed"));
+        let mut local = fetcher.clone();
+        local.local_files = LocalFiles::Document;
+        about.initiator = Some(url("about:blank"));
+        assert!(!local.request(&about).map_or_else(|e| e.to_string(), |_| String::new()).contains("Not allowed"));
         for web in ["http://example.test/", "https://example.test/", "data:text/html,a", "blob:http://example.test/1"] {
             assert!(!may_load_file(Some(&url(web))), "{web}");
             for request in [crate::Request::get(target.clone()).with_referer(url(web)), {
@@ -334,7 +353,7 @@ mod tests {
         sandboxed.opaque_client = true;
         assert!(fetcher.request(&sandboxed).unwrap_err().to_string().contains("Not allowed"));
         let mut web = fetcher.clone();
-        web.local_files = false;
+        web.local_files = LocalFiles::Refused;
         assert!(web.fetch(&target).unwrap_err().to_string().contains("Not allowed"));
         assert!(web.request(&crate::Request::get(target)).unwrap_err().to_string().contains("Not allowed"));
     }

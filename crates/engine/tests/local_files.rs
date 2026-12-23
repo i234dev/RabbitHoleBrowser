@@ -121,3 +121,142 @@ fn sheets_added_after_load_stay_local_only_without_a_referrer() {
         assert_eq!(got.trim_matches(['"', '\'']), want, "{base}");
     }
 }
+
+const CONTEXTS: [&str; 4] = ["page", "srcdoc", "sandboxed", "blank"];
+const KINDS: [&str; 3] = ["async", "defer", "module"];
+
+/// Answers every script of the matrix, with permission for any origin.
+fn serve_scripts() -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let name = line.split_whitespace().nth(1).unwrap_or_default().trim_start_matches('/').trim_end_matches(".js").to_string();
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let body = script_body(&name);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    origin
+}
+
+fn script_body(name: &str) -> String {
+    format!("parent.postMessage('{name}','*')")
+}
+
+/// Parser-inserted scripts of every kind, in the page and its local frames.
+fn scripts_document(from: &str) -> String {
+    let tags = |context: &str| {
+        format!(
+            "<script async src='{from}/{context}-async.js'></script><script defer src='{from}/{context}-defer.js'></script>\
+             <script type=module src='{from}/{context}-module.js'></script>"
+        )
+    };
+    format!(
+        "<!doctype html><script>var got=[];addEventListener('message',function(e){{got.push(e.data)}})</script>{}\
+         <iframe width=20 height=20 srcdoc=\"{}\"></iframe><iframe width=20 height=20 sandbox=allow-scripts srcdoc=\"{}\"></iframe>\
+         <iframe id=b width=20 height=20></iframe>\
+         <script>var d=document.getElementById('b').contentDocument;d.open();d.write(\"{}\".replace(/script>/g,'scr'+'ipt>'));d.close()</script>",
+        tags("page"),
+        tags("srcdoc"),
+        tags("sandboxed"),
+        tags("blank").replace("</script>", "<\\/script>"),
+    )
+}
+
+#[test]
+fn parser_scripts_of_local_frames_stay_local() {
+    let (dir, files) = files("scripts");
+    for context in CONTEXTS {
+        for kind in KINDS {
+            let name = format!("{context}-{kind}");
+            std::fs::write(dir.0.join(format!("{name}.js")), script_body(&name)).unwrap();
+        }
+    }
+    let http = serve_scripts();
+    let page = format!("{files}/page.html");
+    let web = "http://example.test/".to_string();
+    let mut wrong = Vec::new();
+    for (base, from) in [(&web, &http), (&web, &files), (&page, &files)] {
+        let mut engine = engine();
+        let mut page = engine.load_html(&scripts_document(from), url(base), VIEWPORT);
+        run(&mut engine, &mut page);
+        run(&mut engine, &mut page);
+        let got = engine.eval_in_page(&mut page, "got.join()");
+        let got: Vec<&str> = got.trim_matches(['"', '\'']).split(',').collect();
+        for context in CONTEXTS {
+            for kind in KINDS {
+                // A web page reads no file; a sandboxed frame of a local one
+                // is not local either.
+                // (A local page's origin is opaque: it cannot write into its
+                // own about:blank frame.)
+                let want = from == &http || (base.starts_with("file:") && matches!(context, "page" | "srcdoc"));
+                let name = format!("{context}-{kind}");
+                if got.contains(&name.as_str()) != want {
+                    wrong.push(format!("{base} from {from}: {name} ran = {}", !want));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Async scripts of a srcdoc frame are requested like its other scripts.
+#[test]
+fn async_scripts_of_a_srcdoc_frame_send_the_creators_headers() {
+    use std::io::{BufRead, BufReader, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", server.local_addr().unwrap());
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let mut headers = Vec::new();
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+                let lower = h.to_ascii_lowercase();
+                if ["referer:", "origin:", "sec-fetch-site:"].iter().any(|n| lower.starts_with(n)) {
+                    headers.push(lower.trim().to_string());
+                }
+            }
+            headers.sort();
+            log.lock().unwrap().push((path, headers.join("|")));
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let tags = |c: &str| {
+        format!("<script src='{origin}/{c}-plain.js'></script><script async src='{origin}/{c}-async.js'></script>")
+    };
+    let html = format!("<!doctype html>{}<iframe width=20 height=20 srcdoc=\"{}\"></iframe>", tags("page"), tags("srcdoc"));
+    let mut engine = engine();
+    let mut page = engine.load_html(&html, url(&format!("{origin}/dir/page.html")), VIEWPORT);
+    run(&mut engine, &mut page);
+    let seen = seen.lock().unwrap();
+    let of = |path: &str| seen.iter().find(|(p, _)| p == path).unwrap_or_else(|| panic!("{path} not requested: {seen:?}")).1.clone();
+    for context in ["page", "srcdoc"] {
+        assert_eq!(of(&format!("/{context}-async.js")), of(&format!("/{context}-plain.js")), "{context}");
+    }
+    assert_eq!(of("/srcdoc-async.js"), of("/page-async.js"));
+}
