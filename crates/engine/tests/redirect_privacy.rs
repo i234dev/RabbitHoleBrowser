@@ -49,3 +49,17 @@ fn fetch_errors_read_the_same() {
         assert_eq!(result(&format!("{}/errors", site.origin)), redirect_site::EXPECTED_ERRORS, "{target_host}");
     }
 }
+
+/// Markup requests are checked before they are sent, so whatever is
+/// reported or raised names what the page wrote.
+#[test]
+fn markup_requests_tell_nothing_of_a_redirect() {
+    for target_host in ["127.0.0.1", "localhost"] {
+        let site = redirect_site::start(target_host);
+        let told = result(&format!("{}/elements", site.origin));
+        println!("{target_host}: {told}");
+        assert!(told != "pending" && !told.contains("secret"), "{target_host}: {told}");
+        let reports = site.reports.lock().unwrap();
+        assert!(reports.iter().all(|r| !r.contains("secret")), "{reports:?}");
+    }
+}
