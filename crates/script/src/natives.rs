@@ -992,6 +992,14 @@ fn buffer_source_detached(realm: &mut Realm, _: Value, args: &[Value]) -> JsResu
     Ok(Value::Bool(rabbithole_js::builtins::typed_array::is_detached_buffer(realm, buffer)))
 }
 
+/// A non-shared `ArrayBuffer` of any realm, which `instanceof` is not.
+fn is_array_buffer(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(V::Object(object)) = args.first().map(Value::v) else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(Value::Bool(matches!(&realm.obj(object).kind, rabbithole_js::ObjectKind::ArrayBuffer(b) if !b.shared)))
+}
+
 fn is_proxy(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(V::Object(object)) = args.first().map(Value::v) else {
         return Ok(Value::Bool(false));
@@ -1024,6 +1032,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.mark_gc_safe(o, "lazyInitializer");
     realm.define_method(o, "webidlEnumerable", 1, webidl_enumerable);
     realm.define_method(o, "bufferSourceDetached", 1, buffer_source_detached);
+    realm.define_method(o, "isArrayBuffer", 1, is_array_buffer);
     realm.define_method(o, "isProxy", 1, is_proxy);
     realm.define_method(o, "dispatchIdbEvent", 4, crate::events::dispatch_idb_event);
     realm.define_method(o, "trustEvent", 1, crate::events::trust_event);

@@ -2042,8 +2042,8 @@ impl Worker {
             }
         }
         crate::gui::memlog::log_line(&format!(
-            "{label} tab={} page_images={} px={} anim={} cache_images={cn} cache={} cache_unref={cun}/{} js_live={} js_slots={} live_pages={} live_realms={} thread_net={} proc_live={} fonts={ff}/{} glyphs={gn}/{} paint_canvas={} layers~{} dl_items={}",
-            self.tab_id, m.images, fmt_mb(m.image_bytes), fmt_mb(m.anim_bytes), fmt_mb(cb), fmt_mb(cub), m.js_live_objects, m.js_slots,
+            "{label} tab={} page_images={} px={} anim={} cache_images={cn} cache={} cache_unref={cun}/{} js_live={} js_slots={} msg_modules={} live_pages={} live_realms={} thread_net={} proc_live={} fonts={ff}/{} glyphs={gn}/{} paint_canvas={} layers~{} dl_items={}",
+            self.tab_id, m.images, fmt_mb(m.image_bytes), fmt_mb(m.anim_bytes), fmt_mb(cb), fmt_mb(cub), m.js_live_objects, m.js_slots, fmt_mb(m.message_module_bytes),
             rabbithole_engine::LIVE_PAGES.load(Ordering::Relaxed), rabbithole_engine::LIVE_REALMS.load(Ordering::Relaxed),
             fmt_mb(m.thread_bytes.max(0) as usize), fmt_mb(m.process_bytes.max(0) as usize), fmt_mb(fb), fmt_mb(gb), fmt_mb(paint), fmt_mb(layers), m.display_items
         ));
