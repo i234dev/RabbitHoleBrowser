@@ -13,7 +13,7 @@ fn embedded_config() -> ContentConfig {
         partition: 0,
         ancestors: vec!["https://parent.test".to_string()],
         scripts_disabled: false,
-        forms_disabled: false,
+        forms_disabled: false, popups_disabled: false,
         frame_policy: Vec::new(),
         delegation: Default::default(),
     });

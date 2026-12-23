@@ -4021,8 +4021,6 @@ impl Worker {
     }
 
     fn follow_link(&mut self, link: Url, new_tab: bool, referrer_policy: Option<ReferrerPolicy>) {
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-        if new_tab && self.config.embedding.is_some() { return; }
         let Some(page) = self.page.as_ref() else { return };
         // The link's `rel=noreferrer` or `referrerpolicy` over the document's.
         let request = Request::get(link).with_referer(page.url.clone()).from_client(page.client()).with_referrer_policy(referrer_policy.unwrap_or(page.referrer_policy));

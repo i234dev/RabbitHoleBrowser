@@ -3349,7 +3349,7 @@ impl Engine {
             frame_forms_disabled: frame.as_ref().is_some_and(|f| f.forms_disabled),
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
             file_origin,
-            frame_sandbox_flags: frame.as_ref().map_or(0, |f| f.sandbox_flags),
+            frame_sandbox_flags: frame.as_ref().map_or_else(|| self.remote_sandbox_flags(), |f| f.sandbox_flags),
             frame_ancestor_origins: frame.as_ref().map(|f| f.ancestor_origins.clone()).unwrap_or_default(),
             frame_hidden: frame.as_ref().is_some_and(|f| f.hidden),
             offscreen: false,

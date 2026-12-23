@@ -516,6 +516,30 @@ fn remote_frames_forbid_sandbox_forms_popups_and_ancestor_navigation() {
 }
 
 #[test]
+fn a_remote_frame_asks_for_popups_only_if_they_leave_its_sandbox() {
+    for (sandbox, asks) in [
+        ("", true),
+        ("sandbox='allow-scripts allow-same-origin'", false),
+        ("sandbox='allow-scripts allow-same-origin allow-popups'", false),
+        ("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", true),
+    ] {
+        let (mut owner, _) = isolated(OWNER);
+        let mut page = owner.load_html(&format!("<iframe {sandbox} src='https://child.test'></iframe>"), url(OWNER), VIEW);
+        let frame = first(&owner, &mut page);
+        assert_eq!(frame.popups_disabled, !asks, "{sandbox}");
+        let (mut child, _) = isolated(CHILD);
+        child.set_remote_parent(frame.ancestors, false, false);
+        if !frame.popups_disabled { child.allow_remote_popups(); }
+        let mut page = child.load_html("<iframe src='https://other.test'></iframe>", url(CHILD), VIEW);
+        // What the frame's own frame may do follows from it.
+        assert_eq!(first(&child, &mut page).popups_disabled, !asks, "{sandbox}");
+        let (value, outcome) = child.eval_with_outcome(&mut page, "window.open('/popup','_blank')===null");
+        assert_eq!(value, "true");
+        assert_eq!(outcome.new_windows.len(), usize::from(asks), "{sandbox}");
+    }
+}
+
+#[test]
 fn remote_frames_broker_checks_all_ancestor_origins_and_repeated_headers() {
     use rabbithole_engine::allows_embedded_headers;
     let ancestors = [OWNER.into(), "https://outer.test".into()];

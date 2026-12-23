@@ -279,6 +279,8 @@ pub struct RemoteFrame {
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     pub origin_sandboxed: bool,
+    /// Sandboxed without `allow-popups`: the frame opens no tabs.
+    pub popups_disabled: bool,
     /// The frame elements from this one up to the owner's root, nearest
     /// first: the browser decides the permissions policy from them.
     pub containers: Vec<FrameContainer>,
@@ -377,6 +379,8 @@ struct RemoteParent {
     ancestors: Vec<String>,
     scripts_disabled: bool,
     forms_disabled: bool,
+    /// Refused until the embedder says the iframe's sandbox allows them.
+    popups_allowed: bool,
     origin_sandboxed: bool,
     /// The policy features the browser gave this renderer's root.
     granted: Cell<FeatureSet>,
@@ -495,7 +499,7 @@ impl Engine {
         isolation.parent = Some(RemoteParent {
             siblings: RefCell::default(),
             name: String::new(),
-            ancestors, scripts_disabled, forms_disabled: false, origin_sandboxed,
+            ancestors, scripts_disabled, forms_disabled: false, popups_allowed: false, origin_sandboxed,
             granted: Cell::new(0), root: Cell::new(0), proxies: RefCell::default(),
         });
         if scripts_disabled {
@@ -577,6 +581,20 @@ impl Engine {
         if let Some(parent) = self.frame_isolation.as_mut().and_then(|state| state.parent.as_mut()) {
             parent.forms_disabled = true;
         }
+    }
+
+    /// The iframe that embeds this renderer's root lets its popups leave the
+    /// sandbox. Apply like `disable_remote_forms`, before building a document.
+    pub fn allow_remote_popups(&mut self) {
+        if let Some(parent) = self.frame_isolation.as_mut().and_then(|state| state.parent.as_mut()) {
+            parent.popups_allowed = true;
+        }
+    }
+
+    /// The sandbox flags of a root document that has no local parent.
+    pub(crate) fn remote_sandbox_flags(&self) -> u32 {
+        let parent = self.frame_isolation.as_ref().and_then(|state| state.parent.as_ref());
+        if parent.is_some_and(|p| !p.popups_allowed) { rabbithole_script::SANDBOX_NO_POPUPS } else { 0 }
     }
 
     pub(super) fn frame_sandbox(&self, page: &Page, node: NodeId) -> Sandbox {
@@ -954,6 +972,10 @@ impl Page {
                     frame_policy: remote.frame_policy.clone(),
                     rect, clip, anchor, interactive, warped, ancestors: ancestor_origins_of(self),
                     scripts_disabled: remote.scripts_disabled, forms_disabled: remote.forms_disabled, origin_sandboxed: remote.origin_sandboxed,
+                    // A tab cannot inherit a sandbox, so one that would keep it
+                    // is refused like one the sandbox forbids.
+                    popups_disabled: crate::frames::DocumentSandbox::for_frame(self, frame.node).flags
+                        & (rabbithole_script::SANDBOX_NO_POPUPS | rabbithole_script::SANDBOX_KEEP_IN_POPUPS) != 0,
                     containers: self.frame_containers(frame.node, outer),
                     fullscreen: self.doc.is_fullscreen(frame.node),
                 });
