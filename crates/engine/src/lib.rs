@@ -552,6 +552,8 @@ fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSe
     let percent = |(lo, hi): (u16, u16)| if lo == hi { format!("{lo}%") } else { format!("{lo}% {hi}%") };
     faces
         .iter()
+        // (Faces added by script are listed by `document.fonts` itself.)
+        .filter(|f| !f.from_script)
         .map(|f| rabbithole_dom::CssFontFace {
             family: f.family.clone(),
             style: if f.italic { "italic" } else { "normal" }.into(),
@@ -562,7 +564,7 @@ fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSe
                 Some(r) => r.iter().map(|&(lo, hi)| if lo == hi { format!("U+{lo:X}") } else { format!("U+{lo:X}-{hi:X}") }).collect::<Vec<_>>().join(", "),
             },
             display: f.display.clone(),
-            url: f.sources.first().map(|s| s.url.clone()).unwrap_or_default(),
+            has_url: f.sources.iter().any(|s| !s.url.is_empty()),
             status: if loaded.iter().any(|l| l.face == *f) || registered.contains(&face_key(f)) { "loaded" } else { "unloaded" },
         })
         .collect()

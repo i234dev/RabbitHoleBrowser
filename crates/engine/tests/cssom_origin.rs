@@ -331,6 +331,28 @@ fn a_local_document_reads_its_file_sheets() {
 }
 
 #[test]
+fn faces_of_a_sheet_do_not_give_script_its_urls() {
+    let s = serve(page_with(
+        "<link rel=stylesheet href='{b}/faces.css'><link rel=stylesheet href='/own-faces.css'><style>body{font-family:Hidden}</style>",
+    ));
+    let (e, mut page) = load(&format!("{}/page", s.a));
+    until(&e, &mut page, "document.readyState === 'complete'");
+    let look = "var seen = []; var realUrl = URL; var real = fetch; window.fetch = (u, ...a) => { seen.push(String(u)); return real(u, ...a); };
+    window.URL = function (u) { seen.push(String(u)); };
+    var faces = Array.from(document.fonts);
+    var dump = f => Object.getOwnPropertySymbols(f).map(k => JSON.stringify(f[k])).join();
+    faces.forEach(f => seen.push(dump(f)));
+    faces.forEach(f => f.load().then(() => log.push(f.family + ':ok'), () => log.push(f.family + ':fail')));
+    faces.map(f => f.family).sort().join()";
+    assert_eq!(eval(&e, &mut page, look), "Hidden,Mine");
+    until(&e, &mut page, "log.length === 2");
+    assert_eq!(eval(&e, &mut page, "faces.forEach(f => seen.push(dump(f))); String(seen.filter(x => /TOKEN|\\.ttf/.test(x)).length)"), "0");
+    assert_eq!(eval(&e, &mut page, "log.slice().sort().join()"), "Hidden:ok,Mine:ok");
+    // A face added by script is listed once.
+    assert_eq!(eval(&e, &mut page, "window.URL = realUrl; var own = new FontFace('Added', 'url(/mine.ttf)'); document.fonts.add(own); getComputedStyle(document.body).color; String(Array.from(document.fonts).filter(f => f.family === 'Added').length)"), "1");
+}
+
+#[test]
 fn integrity_needs_a_readable_response_that_matches() {
     const HASH: &str = "sha256-hCcWF+6IARHcyvDT/MbbhQia3cOy+lVv5Yb01U/c2pA=";
     let hits: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -436,3 +458,12 @@ fn a_sandboxed_document_asks_for_each_sheet_once() {
     assert_eq!(s.hits_for("?cors"), ["a /any.css?cors null"]);
 }
 
+#[test]
+fn faces_that_differ_in_their_source_stay_apart() {
+    let s = serve(page_with(
+        "<style>@font-face{font-family:Two;src:url(/mine.ttf?1)} @font-face{font-family:Two;src:url(/mine.ttf?2)}</style>",
+    ));
+    let (e, mut page) = load(&format!("{}/page", s.a));
+    until(&e, &mut page, "document.readyState === 'complete'");
+    assert_eq!(eval(&e, &mut page, "var a = Array.from(document.fonts); a.length + ' ' + (a[0] !== a[1]) + ' ' + (Array.from(document.fonts)[1] === a[1])"), "2 true true");
+}

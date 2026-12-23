@@ -74,6 +74,9 @@ pub struct FontFace {
     pub feature_settings: Vec<rabbithole_gfx::FontFeature>,
     /// `ascent-override`, `descent-override` and `line-gap-override`.
     pub metric_overrides: rabbithole_gfx::MetricOverrides,
+    /// Registered by `document.fonts` rather than by a style sheet of the
+    /// document.
+    pub from_script: bool,
 }
 
 pub(crate) struct Keyframes {

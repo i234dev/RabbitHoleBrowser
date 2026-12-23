@@ -749,7 +749,7 @@ fn css_font_faces(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<
             ("stretch", Value::str(&f.stretch)),
             ("unicodeRange", Value::str(&f.unicode_range)),
             ("display", Value::str(&f.display)),
-            ("url", Value::str(&f.url)),
+            ("hasUrl", Value::Bool(f.has_url)),
             ("status", Value::str(f.status)),
         ]));
     }
