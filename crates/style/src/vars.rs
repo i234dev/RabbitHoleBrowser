@@ -94,6 +94,11 @@ impl Vars {
         }
     }
 
+    /// The names of every defined property, in no particular order.
+    pub(crate) fn names(&self) -> Vec<Rc<str>> {
+        self.flatten().into_keys().collect()
+    }
+
     /// Every defined property, with this layer's entries overriding.
     pub(crate) fn flatten(&self) -> HashMap<Rc<str>, Option<Rc<[Token]>>> {
         let mut layers = Vec::new();

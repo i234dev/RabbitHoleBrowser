@@ -432,10 +432,6 @@ fn mouse_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
             ("clientY", zero.clone()),
             ("screenX", zero.clone()),
             ("screenY", zero.clone()),
-            ("pageX", zero.clone()),
-            ("pageY", zero.clone()),
-            ("offsetX", zero.clone()),
-            ("offsetY", zero.clone()),
             ("movementX", zero.clone()),
             ("movementY", zero.clone()),
             ("button", zero.clone()),
@@ -456,19 +452,6 @@ fn mouse_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
             ("deltaMode", zero),
         ],
     )?;
-    // x/y aliases
-    let cx = realm.get_str(Value::Object(id), "clientX")?;
-    let cy = realm.get_str(Value::Object(id), "clientY")?;
-    // An untrusted event has no scroll offset or target box of its own:
-    // pageX/offsetX follow clientX (doubles for every mouse event).
-    for name in ["pageX", "offsetX"] {
-        realm.define_property(id, name, cx.clone(), ACC);
-    }
-    for name in ["pageY", "offsetY"] {
-        realm.define_property(id, name, cy.clone(), ACC);
-    }
-    realm.define_property(id, "x", cx, ACC);
-    realm.define_property(id, "y", cy, ACC);
     define_extra_modifiers(realm, id, &dict)?;
     Ok(Value::Object(id))
 }

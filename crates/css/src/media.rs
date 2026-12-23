@@ -639,9 +639,15 @@ impl MediaAlternative {
             } else if self.only {
                 s.push_str("only ");
             }
-            s.push_str(&escape_ident(t));
+            // CSSOM "serialize a media query": `all and` is left out.
+            let omit = !self.negated && !self.only && t.eq_ignore_ascii_case("all") && self.condition.is_some();
+            if !omit {
+                s.push_str(&escape_ident(t));
+            }
             if let Some(c) = &self.condition {
-                s.push_str(" and ");
+                if !omit {
+                    s.push_str(" and ");
+                }
                 s.push_str(&c.serialize());
             }
         } else if let Some(c) = &self.condition {

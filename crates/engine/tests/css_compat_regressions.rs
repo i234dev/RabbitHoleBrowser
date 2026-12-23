@@ -3548,3 +3548,18 @@ fn an_interpolated_percentage_calc_size_of_an_indefinite_height_is_auto() {
         const a = t.animate({height: ['calc-size(20%, size)', 'calc-size(60%, size)']}, {duration: 100, fill: 'both'}); a.pause(); a.currentTime = 50; getComputedStyle(t).height";
     assert_eq!(eval(&e, &mut page, js), "100px");
 }
+
+#[test]
+fn custom_properties_are_listed_after_the_standard_ones_in_computed_style() {
+    let (e, mut page) = load("<!doctype html><style>:root{--z: 1}</style><div id=t style='--b: 1; --a: 2'></div>");
+    let js = "const t = document.getElementById('t'), s = getComputedStyle(t);
+        [s[s.length - 3], s.item(s.length - 2), s[s.length - 1], [...t.computedStyleMap().keys()].slice(-3).join(),
+         Object.keys(s).includes('--a')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "--a|--b|--z|--a,--b,--z|false");
+}
+
+#[test]
+fn computed_calc_subtracts_a_negative_length() {
+    let (e, mut page) = load("<!doctype html><div id=t style='display:none; width: calc(100% - 16px)'></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('t')).width"), "calc(100% - 16px)");
+}

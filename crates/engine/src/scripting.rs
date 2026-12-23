@@ -1597,6 +1597,10 @@ impl HostEnv for EngineEnv<'_> {
         }
         Self::custom_property(self.page, node, pseudo, name)
     }
+    fn computed_custom_property_names(&mut self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>) -> Vec<Rc<str>> {
+        self.engine.flush_computed_style(self.page);
+        self.page.incr.style_engine().map_or_else(Vec::new, |se| se.custom_property_names(node, pseudo))
+    }
     fn computed_pseudo_style(&mut self, node: NodeId, pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
         use rabbithole_css::PseudoElement::*;
         self.engine.flush_computed_style(self.page);

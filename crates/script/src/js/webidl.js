@@ -67,6 +67,28 @@
     HTMLDialogElement: { close: 0, requestClose: 0 },
     HTMLCanvasElement: { toDataURL: 0, toBlob: 1, transferControlToOffscreen: 0 },
     Window: { postMessage: 1 },
+    CSSGroupingRule: { insertRule: 1, deleteRule: 1 },
+    CSSStyleRule: { insertRule: 1, deleteRule: 1 },
+    CSSRuleList: { item: 1 },
+    CSSStyleSheet: { insertRule: 1, deleteRule: 1, replaceSync: 1, addRule: 0, removeRule: 0 },
+    MediaList: { item: 1, appendMedium: 1, deleteMedium: 1, toString: 0 },
+    StyleSheetList: { item: 1 },
+    MediaQueryList: { addListener: 1, removeListener: 1 },
+  };
+  // Attributes whose accessors are written in JavaScript and do not check
+  // their receiver (Web IDL §3.7.6: a TypeError on any other object).
+  const ATTRIBUTES = {
+    StyleSheet: ['type', 'parentStyleSheet', 'media'],
+    CSSStyleSheet: ['ownerRule', 'rules'],
+    CSSRule: ['cssText'],
+    CSSImportRule: ['media', 'styleSheet'],
+    Document: ['styleSheets', 'adoptedStyleSheets'],
+    ShadowRoot: ['styleSheets', 'adoptedStyleSheets'],
+    HTMLStyleElement: ['sheet'],
+    HTMLLinkElement: ['sheet'],
+    SVGStyleElement: ['sheet'],
+    MouseEvent: ['pageX', 'pageY', 'x', 'y', 'offsetX', 'offsetY'],
+    VisualViewport: ['offsetLeft', 'offsetTop', 'pageLeft', 'pageTop', 'width', 'height', 'scale'],
   };
   for (const name of ['HTMLInputElement', 'HTMLButtonElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLOutputElement', 'HTMLFieldSetElement']) {
     REQUIRED[name] = Object.assign(REQUIRED[name] || {}, { checkValidity: 0, reportValidity: 0 });
@@ -96,6 +118,26 @@
     const C = g[iface];
     if (typeof C !== 'function') continue;
     for (const [name, n] of Object.entries(ops)) requireArgs(C, iface, name, n, null);
+  }
+  for (const [iface, names] of Object.entries(ATTRIBUTES)) {
+    const lazy = Object.getOwnPropertyDescriptor(g, iface);
+    if (lazy && lazy.get) continue;
+    const C = g[iface];
+    if (typeof C !== 'function' || !C.prototype) continue;
+    for (const name of names) {
+      const d = Object.getOwnPropertyDescriptor(C.prototype, name);
+      if (!d || !d.get || !d.configurable) continue;
+      d.get = g.__rhNative.idl(d.get, C.prototype, 0, 0, `get ${name}`, iface);
+      if (d.set) d.set = g.__rhNative.idl(d.set, C.prototype, 1, 1, `set ${name}`, iface);
+      Object.defineProperty(C.prototype, name, d);
+    }
+  }
+  // Window's operations are own, enumerable properties of the window.
+  const WINDOW_REQUIRED = { moveTo: 2, moveBy: 2, resizeTo: 2, resizeBy: 2, matchMedia: 1 };
+  for (const [name, n] of Object.entries(WINDOW_REQUIRED)) requireArgs(g, 'Window', name, n, null);
+  for (const name of ['scroll', 'scrollTo', 'scrollBy', 'getComputedStyle', 'matchMedia', 'moveTo', 'moveBy', 'resizeTo', 'resizeBy', 'getSelection']) {
+    const d = Object.getOwnPropertyDescriptor(g, name);
+    if (d && d.configurable && !d.enumerable) { d.enumerable = true; Object.defineProperty(g, name, d); }
   }
   // Function lengths: the number of required arguments (WebIDL §3.7.4
   // "length" of operations; interface objects: their constructor's).

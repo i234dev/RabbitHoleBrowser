@@ -142,7 +142,7 @@
   const alphaProperties = new Set(['opacity', 'fill-opacity', 'stroke-opacity', 'flood-opacity', 'stop-opacity']);
   hidden(N, 'isAlphaProperty', (name) => alphaProperties.has(name));
   const borderImageLonghands = ['border-image-source','border-image-slice','border-image-width','border-image-outset','border-image-repeat'];
-  const checkedProperties = new Set([...alphaProperties, ...borderImageLonghands, 'border-image', 'aspect-ratio', 'page', 'page-orientation', 'flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
+  const checkedProperties = new Set([...alphaProperties, ...borderImageLonghands, 'margin-block', 'margin-block-start', 'margin-block-end', 'margin-inline', 'margin-inline-start', 'margin-inline-end', 'padding-block', 'padding-block-start', 'padding-block-end', 'padding-inline', 'padding-inline-start', 'padding-inline-end', 'inset-block', 'inset-block-start', 'inset-block-end', 'inset-inline', 'inset-inline-start', 'inset-inline-end', 'block-size', 'min-block-size', 'max-block-size', 'inline-size', 'min-inline-size', 'max-inline-size', 'border-image', 'aspect-ratio', 'page', 'page-orientation', 'flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
     'z-index', 'order', '-webkit-order', '-ms-flex-order', 'initial-letter', 'column-count', '-webkit-column-count', '-moz-column-count',
     'orphans', 'widows', 'flex-line-count', '-webkit-line-clamp', 'counter-reset', 'counter-increment', 'counter-set', 'content', 'quotes',
     'list-style', 'list-style-position', 'list-style-type', 'list-style-image',
@@ -171,6 +171,7 @@
     topSides.set(sides[0], name);
   }
   const pairedLonghands = new Map([
+    ['overflow',['overflow-x','overflow-y']],
     ['place-items',['align-items','justify-items']], ['place-self',['align-self','justify-self']],
     ['-webkit-text-stroke',['-webkit-text-stroke-width','-webkit-text-stroke-color']],
     ['position-try',['position-try-order','position-try-fallbacks']],
@@ -182,8 +183,20 @@
   const cornerCandidate = name => name.startsWith('corner') ||
       (name.startsWith('border-') && name.endsWith('-radius'));
   const cornerLonghands = name => cornerCandidate(name) ? N.cssomCorner(name) : null;
+  // The `all` shorthand sets every property except these and custom ones.
+  const coveredByAll = (k) => !k.startsWith('--') && k !== 'direction' && k !== 'unicode-bidi';
   function appendDeclaration(list, name, value, important) {
     name = canonicalPropertyName(name);
+    if (name === 'all') {
+      if (!important && list.some(([k, , imp]) => k === 'all' && imp)) return;
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (coveredByAll(list[i][0]) && (important || !list[i][2] || list[i][0] === 'all')) list.splice(i, 1);
+      }
+      list.push([name, value, important]);
+      return;
+    }
+    const all = list.find(([k]) => k === 'all');
+    if (all && coveredByAll(name) && all[1] === value && !!all[2] === !!important) return;
     if (name === 'marker') {
       for (const k of markerLonghands) list.push([k,value,important]);
       return;
@@ -196,6 +209,7 @@
   }
   function dropDeclaration(list,name) {
     name = canonicalPropertyName(name);
+    if (name === 'all') return list.filter(([k]) => !coveredByAll(k));
     const pair = name === 'marker' ? markerLonghands : name === 'flex' ? flexLonghands : name === 'flex-flow' ? flexFlowLonghands : name === 'border-image' ? borderImageLonghands : sideLonghands.get(name) || pairedLonghands.get(name) || cornerLonghands(name);
     return list.filter(([k]) => k !== name && !pair?.includes(k));
   }
@@ -204,6 +218,7 @@
     if (width === '0px') return color;
     return width+' '+color;
   }
+  const isShorthand = (k) => sideLonghands.has(k) || pairedLonghands.has(k) || k === 'flex' || k === 'flex-flow' || k === 'border-image' || k === 'marker';
   function declarationValue(list,name) {
     name = canonicalPropertyName(name);
     function direct(k) {
@@ -212,8 +227,13 @@
         if (list[i][2]) return list[i];
         last ||= list[i];
       }
+      if (!last && k !== 'all' && coveredByAll(k) && !isShorthand(k)) { const a = direct('all'); return a && [k, a[1], a[2]]; }
       return last;
     }
+    const all = direct('all');
+    const overrides = all && list.some(([k]) => k !== 'all' && coveredByAll(k));
+    if (name === 'all') return all && !overrides ? all : [name, '', false];
+    if (all && !overrides && coveredByAll(name)) return [name, all[1], all[2]];
     const found = direct(name);
     if (found) return found;
     if (name === 'marker') {
@@ -315,6 +335,11 @@
         if (value === 'normal') value = other[1];
         else if (value !== other[1]) value += ' '+other[1];
         i++;
+      } else if (other && name === 'overflow-x' && other[0] === 'overflow-y' && other[2] === priority &&
+          (value === other[1] || (!cssWide.has(value) && !cssWide.has(other[1])))) {
+        name = 'overflow';
+        if (value !== other[1]) value += ' ' + other[1];
+        i++;
       } else if (other && name.startsWith('align-') && other[0] === 'justify-'+name.slice(6) &&
           other[2] === priority && (value === other[1] || (!cssWide.has(value) && !cssWide.has(other[1])))) {
         const shorthand = 'place-'+name.slice(6);
@@ -413,9 +438,9 @@
       i++;
     }
     flush(n);
-    if (kind === 'page' || kind === 'margin') {
-      // Declarations can be interleaved with margin rules. Keep the last
-      // occurrence at its own position, respecting important declarations.
+    if (out.length > 1) {
+      // A declaration block holds a property once: the last occurrence, at
+      // its own position, unless an earlier one is important and it is not.
       const winners = new Map();
       for (const d of out) {
         if (winners.get(d[0])?.[2] && !d[2]) continue;
@@ -571,7 +596,7 @@
         set(kebab(k), v, false);
         return true;
       },
-      has(t, k) { return typeof k === 'string' && !allowed ? true : k in t; },
+      has(t, k) { return k in t || (typeof k === 'string' && !allowed && !isDigits(k) && CSS.supports(kebab(k), 'initial')); },
       ownKeys() { return st.decls.map((_, i) => String(i)); },
       getOwnPropertyDescriptor(t, k) {
         if (isDigits(k) && +k < st.decls.length) return { value: st.decls[+k][0], enumerable: true, configurable: true, writable: false };
@@ -587,14 +612,20 @@
   class MediaList {
     constructor() { ILLEGAL(); }
     get mediaText() { return this[S].list.join(', '); }
-    set mediaText(v) { this[S].list = N.mediaList(String(v)); this[S].changed(); }
+    set mediaText(v) { this[S].list = N.mediaList(v === null ? '' : String(v)); this[S].changed(); }
     get length() { return this[S].list.length; }
     item(i) { return this[S].list[i] ?? null; }
-    appendMedium(m) { m = N.mediaSerialize(String(m)); if (!this[S].list.includes(m)) { this[S].list.push(m); this[S].changed(); } }
+    // CSSOM "parse a media query": a list of several is not one, and is ignored.
+    appendMedium(m) {
+      const parsed = N.mediaList(String(m));
+      if (parsed.length === 1 && !this[S].list.includes(parsed[0])) { this[S].list.push(parsed[0]); this[S].changed(); }
+    }
     deleteMedium(m) {
-      const i = this[S].list.indexOf(N.mediaSerialize(String(m)));
-      if (i < 0) throw domError("Failed to execute 'deleteMedium' on 'MediaList': Failed to delete '" + m + "'.", 'NotFoundError');
-      this[S].list.splice(i, 1); this[S].changed();
+      const parsed = N.mediaList(String(m));
+      if (parsed.length !== 1) return;
+      const left = this[S].list.filter((q) => q !== parsed[0]);
+      if (left.length === this[S].list.length) throw domError("Failed to execute 'deleteMedium' on 'MediaList': Failed to delete '" + m + "'.", 'NotFoundError');
+      this[S].list = left; this[S].changed();
     }
     toString() { return this.mediaText; }
     [Symbol.iterator]() { return this[S].list[Symbol.iterator](); }
@@ -603,7 +634,7 @@
   function makeMediaList(text, changed) {
     const m = Object.create(MediaList.prototype);
     hidden(m, S, { list: N.mediaList(String(text || '')), changed: changed || (() => {}) });
-    return new Proxy(m, { get(t, k) { return isDigits(k) ? t.item(+k) : Reflect.get(t, k, t); } });
+    return new Proxy(m, { get(t, k) { return isDigits(k) ? t[S].list[+k] : Reflect.get(t, k, t); } });
   }
 
   // --------------------------------------------------------- CSSRuleList
@@ -821,7 +852,8 @@
   class CSSImportRule extends CSSRule {
     get href() { return this[S].import.href; }
     get media() { const st = this[S]; return st.mediaList || (st.mediaList = makeMediaList(st.import.media, () => { st.import.media = st.mediaList.mediaText; touch(this); })); }
-    get styleSheet() { return null; }
+    set media(v) { this.media.mediaText = v; }
+    get styleSheet() { return importedSheet(this); }
     get layerName() { return this[S].import.layer; }
     get supportsText() { return this[S].import.supports; }
   }
@@ -841,6 +873,7 @@
       touch(this);
     }
     get style() { return this[S].style; }
+    set style(v) { this[S].style.cssText = v; }
   }
   tag(CSSKeyframeRule, 'CSSKeyframeRule');
   class CSSKeyframesRule extends CSSRule {
@@ -851,7 +884,7 @@
     appendRule(text) {
       if (this[S]?.type !== TYPES.KEYFRAMES_RULE) throw new TypeError('Illegal invocation');
       const chunks = splitRules(`${text}`);
-      if (chunks.length !== 1) return;
+      if (chunks.length !== 1 || chunks.tail) return;
       const r = parseChunk(chunks[0], this[S].sheet, this, true);
       if (r) { this[S].children.push(r); touch(this); }
     }
@@ -1302,7 +1335,9 @@
       const close = matchParen(rest, 8);
       if (close >= 0) { supports = rest.slice(9, close).trim(); rest = rest.slice(close + 1).trim(); }
     }
-    return { href, modifiers, layer, supports, media: rest };
+    // What is left is a media query list; `layer()` that names no layer is
+    // part of it, and so not a valid one.
+    return { href, modifiers, layer, supports, media: /^layer\(/i.test(rest) ? N.mediaSerialize(rest) : rest };
   }
   const importText = (i) => '@import url("' + i.href.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\a ') + '"' + (i.modifiers || '') + ')'
     + (i.layer === null ? '' : i.layer === '' ? ' layer' : ` layer(${i.layer})`)
@@ -1369,7 +1404,7 @@
       const group = (C, type, kw) => {
         const rr = newRule(C, type, { ...context, condition: kw === 'media' ? N.mediaSerialize(rest) : kw === 'supports' ? serializeSupports(rest) : rest });
         rr[S].children = insideStyle || inFunction || inScopedBlock(rr) ? parseNestedBody(block, rr, false).children : parseList(block || '', sheet, rr);
-        rr[S].text = () => serializeGroup(`@${kw}${rr[S].condition ? ' ' + rr[S].condition : ''}`, rr);
+        rr[S].text = () => serializeGroup(`@${kw}${rr[S].condition || kw === 'media' ? ' ' + rr[S].condition : ''}`, rr);
         return rr;
       };
       switch (block === null ? name + ';' : name) {
@@ -1424,7 +1459,9 @@
             const ident = /^(?:--|-?[A-Za-z_\u0080-\uffff\\])(?:[\w\-\u0080-\uffff]|\\.)*$/.test(nm) && !/^(?:none|default|initial|inherit|unset|revert|revert-layer)$/i.test(nm);
             if (!quoted && !ident) return null;
           }
-          r = newRule(CSSKeyframesRule, TYPES.KEYFRAMES_RULE, { condition: unq(rest) });
+          // Indexed getter (CSS Animations: `rule[0]` is its first keyframe).
+          r = new Proxy(newRule(CSSKeyframesRule, TYPES.KEYFRAMES_RULE, { condition: unq(rest) }),
+            { get(t, k) { return isDigits(k) ? t[S].children[+k] : Reflect.get(t, k, t); } });
           r[S].children = splitRules(block || '').map((c) => parseChunk(c, sheet, r, true)).filter(Boolean);
           const kw = name;
           r[S].text = () => `@${kw} ${r[S].condition} {\n${serializeChildren(r)}\n}`;
@@ -1611,9 +1648,16 @@
   function parseList(text, sheet, parent) {
     const rules = [];
     if (!parent) sheet[S].rules = rules;
+    // @import may follow only @import and @layer statements, @namespace
+    // those and other @namespace rules; neither goes inside a rule.
+    let stage = 0;
     for (const chunk of splitRules(String(text))) {
       const rule = parseChunk(chunk, sheet, parent, false);
-      if (rule) rules.push(rule);
+      if (!rule) continue;
+      if (rule instanceof CSSImportRule) { if (parent || stage > 0) continue; }
+      else if (rule instanceof CSSNamespaceRule) { if (parent || stage > 1) continue; stage = 1; }
+      else if (!(rule instanceof CSSLayerStatementRule)) stage = 2;
+      rules.push(rule);
     }
     return rules;
   }
@@ -1647,6 +1691,14 @@
       const leading = (r) => r instanceof CSSImportRule || r instanceof CSSLayerStatementRule;
       if (rule instanceof CSSImportRule && list.slice(0, index).some((r) => !leading(r))) throw domError("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.", 'HierarchyRequestError');
       if (!leading(rule) && list.slice(index).some((r) => r instanceof CSSImportRule)) throw domError("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.", 'HierarchyRequestError');
+      // @namespace goes after those and before everything else, and only a
+      // sheet of nothing but @import and @namespace takes one.
+      if (rule instanceof CSSNamespaceRule) {
+        if (list.slice(0, index).some((r) => !leading(r) && !(r instanceof CSSNamespaceRule)) || list.slice(index).some((r) => r instanceof CSSImportRule)) throw domError("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.", 'HierarchyRequestError');
+        if (list.some((r) => !leading(r) && !(r instanceof CSSNamespaceRule))) throw domError("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the @namespace rule.", 'InvalidStateError');
+      } else if (!leading(rule) && list.slice(index).some((r) => r instanceof CSSNamespaceRule)) {
+        throw domError("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.", 'HierarchyRequestError');
+      }
     }
     if (owner instanceof CSSStyleSheet && rule instanceof CSSImportRule && owner[S].constructed) throw domError("Can't insert @import rules into a constructed stylesheet.", 'SyntaxError');
     list.splice(index, 0, rule);
@@ -1668,6 +1720,9 @@
   function deleteFrom(owner, list, index) {
     index = Number(index) >>> 0;
     if (index >= list.length) throw domError(`Failed to execute 'deleteRule': The index provided (${index}) is larger than the maximum index (${list.length - 1}).`, 'IndexSizeError');
+    if (owner instanceof CSSStyleSheet && list[index] instanceof CSSNamespaceRule && list.some((r) => !(r instanceof CSSImportRule || r instanceof CSSNamespaceRule))) {
+      throw domError("Failed to execute 'deleteRule' on 'CSSStyleSheet': Failed to delete the @namespace rule.", 'InvalidStateError');
+    }
     const [gone] = list.splice(index, 1);
     if (gone) detachRule(gone);
     if (gone instanceof CSSNamespaceRule && owner instanceof CSSStyleSheet) owner[S].nsEpoch = (owner[S].nsEpoch || 0) + 1;
@@ -1681,9 +1736,10 @@
     get type() { return 'text/css'; }
     get href() { return this[S].href; }
     get ownerNode() { const o = this[S].owner; return o && !this[S].constructed && o.isConnected === false ? null : o; }
-    get parentStyleSheet() { return null; }
-    get title() { const o = this[S].owner; return o && o.getAttribute ? o.getAttribute('title') : null; }
+    get parentStyleSheet() { const r = this[S].ownerRule; return r ? r.parentStyleSheet : null; }
+    get title() { const o = this[S].owner; return (o && o.getAttribute && o.getAttribute('title')) || null; }
     get media() { return this[S].mediaList || (this[S].mediaList = makeMediaList(this[S].media, () => { this[S].media = this[S].mediaList.mediaText; })); }
+    set media(v) { this.media.mediaText = v; }
     get disabled() { return this[S].disabled; }
     set disabled(v) {
       v = !!v;
@@ -1705,7 +1761,7 @@
       });
       return self;
     }
-    get ownerRule() { return null; }
+    get ownerRule() { return this[S].ownerRule || null; }
     get cssRules() { ensureLoaded(this); return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].rules)); }
     get rules() { return this.cssRules; }
     insertRule(text, index = 0) {
@@ -1769,6 +1825,29 @@
   const linkOwner = Function.call.bind(WeakMap.prototype.get);
   const setLinkOwner = Function.call.bind(WeakMap.prototype.set);
 
+  // The style sheet of an @import rule (CSSOM): loaded when first read,
+  // none when its supports() condition is false.
+  function importedSheet(rule) {
+    const st = rule[S];
+    if (st.childSheet !== undefined) return st.childSheet;
+    const s = st.import.supports;
+    let ok = true;
+    if (s !== null) try { ok = g.CSS.supports(s) || g.CSS.supports(`(${s})`); } catch (e) { ok = false; }
+    if (!ok || !st.sheet) return (st.childSheet = null);
+    const parent = st.sheet[S];
+    const base = parent.href || parent.baseURL || (parent.owner && parent.owner.ownerDocument || g.document).baseURI;
+    let href = st.import.href;
+    try { href = new g.URL(href, base).href; } catch (e) { /* kept as written */ }
+    const child = Object.create(CSSStyleSheet.prototype);
+    hidden(child, S, {
+      rules: [], owner: null, ownerRule: rule, href, constructed: false, disabled: false,
+      get media() { return rule.media.mediaText; }, set media(v) { rule.media.mediaText = v; },
+      get mediaList() { return rule.media; },
+      adopters: new Set(), loaded: false, imported: true,
+    });
+    return (st.childSheet = child);
+  }
+
   // Parses a sheet's rules on first use. A linked sheet's rules exist here
   // only if the host, asked on every access, says its document may read
   // them; it throws the SecurityError otherwise.
@@ -1820,7 +1899,7 @@
   }
   N.setFactory('flushSheets',flushSheets);
   const gcs = g.getComputedStyle;
-  if (gcs) hidden(g, 'getComputedStyle', function getComputedStyle(el, pseudo) { if (pendingSheets.size) flushSheets(); return gcs.call(this, el, pseudo); });
+  if (gcs) hidden(g, 'getComputedStyle', function getComputedStyle(el, pseudo = undefined) { if (pendingSheets.size) flushSheets(); return gcs.call(this, el, pseudo); });
   // Geometry queries see pending CSSOM changes too.
   const geometry = [
     [g.Element, ['getBoundingClientRect', 'getClientRects'], ['clientTop', 'clientLeft', 'clientWidth', 'clientHeight', 'scrollWidth', 'scrollHeight']],
@@ -1974,28 +2053,49 @@
     const list = adopted.get(target) || [];
     N.setAdoptedStyles(target, list.filter((s) => !s[S].disabled).map(sheetText), list.length !== 0);
   }
+  // A sheet constructed for another document is not adoptable.
+  const toTag = Object.prototype.toString;
+  const otherDocumentSheet = (s) => !(s instanceof CSSStyleSheet) && toTag.call(s) === '[object CSSStyleSheet]';
+  const NOT_HERE = "Sharing constructed stylesheets in multiple documents is not allowed";
+  const adoptedProxies = new WeakMap();
   function adoptedArray(target) {
+    let proxy = adoptedProxies.get(target);
+    if (proxy) return proxy;
     let rec = adopted.get(target);
     if (!rec) { rec = []; adopted.set(target, rec); }
     // An observable array: index writes / push / splice resync the sheets.
-    return new Proxy(rec, {
-      set(t, k, v) {
+    const check = (k, v) => {
+        if (isDigits(k) && otherDocumentSheet(v)) throw domError(NOT_HERE, 'NotAllowedError');
         if (isDigits(k) && !(v instanceof CSSStyleSheet)) throw new TypeError("Failed to set an indexed property on 'ObservableArray<CSSStyleSheet>': Failed to convert value to 'CSSStyleSheet'.");
         if (isDigits(k) && !v[S].constructed) throw domError("Failed to set an indexed property on 'ObservableArray<CSSStyleSheet>': Can't adopt non-constructed stylesheets.", 'NotAllowedError');
+    };
+    const store = (t, k, v) => {
         const old = t[k];
-        t[k] = v;
+        if (!Reflect.defineProperty(t, k, k === 'length' ? { value: v } : { value: v, writable: true, enumerable: true, configurable: true })) return false;
         if (old instanceof CSSStyleSheet && !t.includes(old)) old[S].adopters.delete(target);
         if (v instanceof CSSStyleSheet) v[S].adopters.add(target);
         syncAdopted(target);
         return true;
+    };
+    proxy = new Proxy(rec, {
+      set(t, k, v) { check(k, v); return store(t, k, v); },
+      defineProperty(t, k, d) {
+        if (!isDigits(k)) return Reflect.defineProperty(t, k, d);
+        // An observable array's indexed properties are plain data.
+        if (d.get || d.set || d.configurable === false || d.enumerable === false || d.writable === false) return false;
+        check(k, d.value);
+        return store(t, k, d.value);
       },
       deleteProperty(t, k) { delete t[k]; syncAdopted(target); return true; },
     });
+    adoptedProxies.set(target, proxy);
+    return proxy;
   }
   function setAdopted(target, value) {
     if (value == null || typeof value[Symbol.iterator] !== 'function') throw new TypeError("Failed to set the 'adoptedStyleSheets' property: The provided value cannot be converted to a sequence.");
     const list = Array.from(value);
     for (const s of list) {
+      if (otherDocumentSheet(s)) throw domError(NOT_HERE, 'NotAllowedError');
       if (!(s instanceof CSSStyleSheet)) throw new TypeError("Failed to set the 'adoptedStyleSheets' property: Failed to convert value to 'CSSStyleSheet'.");
       if (!s[S].constructed) throw domError("Failed to set the 'adoptedStyleSheets' property: Can't adopt non-constructed stylesheets.", 'NotAllowedError');
     }
@@ -2102,6 +2202,7 @@
   define('CSSFunctionDescriptors', CSSFunctionDescriptors);
   // The operations of the CSS namespace are enumerable (WebIDL).
   if (g.CSS) {
+    Object.defineProperty(g.CSS, Symbol.toStringTag, { value: 'CSS', configurable: true });
     for (const k of Object.getOwnPropertyNames(g.CSS)) {
       const d = Object.getOwnPropertyDescriptor(g.CSS, k);
       if (d && typeof d.value === 'function' && !d.enumerable && d.configurable) Object.defineProperty(g.CSS, k, { ...d, enumerable: true });

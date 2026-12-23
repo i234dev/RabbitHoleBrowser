@@ -677,6 +677,9 @@ pub trait HostEnv {
     fn computed_custom_property(&mut self, _node: NodeId, _pseudo: Option<rabbithole_css::PseudoElement>, _name: &str) -> Option<Vec<rabbithole_css::Token>> {
         None
     }
+    fn computed_custom_property_names(&mut self, _node: NodeId, _pseudo: Option<rabbithole_css::PseudoElement>) -> Vec<Rc<str>> {
+        Vec::new()
+    }
     fn computed_pseudo_style(&mut self, _node: NodeId, _pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
         None
     }

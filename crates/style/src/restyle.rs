@@ -1345,6 +1345,19 @@ impl StyleEngine {
         crate::cascade::resolve_custom_property(name, vars)
     }
 
+    /// The custom properties in the computed style of an element or one of
+    /// its pseudo-elements, sorted: those declared or inherited, and the
+    /// registered ones with an initial value (CSSOM lists them all).
+    pub fn custom_property_names(&self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>) -> Vec<Rc<str>> {
+        let vars = pseudo.and_then(|p| self.pseudo_vars.get(&node).and_then(|values| values.iter().find(|(kind, _)| *kind == p)).map(|(_, v)| v))
+            .or_else(|| self.vars.get(node).and_then(Option::as_ref));
+        let mut names: std::collections::BTreeSet<Rc<str>> = vars.into_iter().flat_map(|vars| {
+            vars.names().into_iter().filter(|name| crate::cascade::resolve_custom_property(name, vars).is_some())
+        }).collect();
+        names.extend(crate::registered::active().iter().filter(|(_, r)| r.initial.is_some()).map(|(name, _)| Rc::from(&**name)));
+        names.into_iter().collect()
+    }
+
     /// `value` with its `var()` references substituted: names `lookup`
     /// knows take its value, the others the element's own custom properties.
     /// Keyframes of registered properties refer to values that animate.

@@ -13,8 +13,13 @@
   const N = g.__rhNative;
   const defineWindowProperty = Object.defineProperty;
   // Window [Replaceable] setters create an own data property (Web IDL).
+  // (`this` of a window member: another frame's window counts.)
+  const isWindow = (o) => o === null || o === undefined || o === g || o.window === o;
   const replaceableWindowValue = (name, value) => defineWindowProperty(g, name, {
-    get() { return value; },
+    get: Object.defineProperty(function () {
+      if (!isWindow(this)) throw new TypeError('Illegal invocation');
+      return value;
+    }, 'name', { value: 'get ' + name, configurable: true }),
     set(value) {
       const receiver = this === null || this === undefined ? g : this;
       if (receiver !== g) throw new TypeError('Illegal invocation');
@@ -575,8 +580,10 @@
   replaceableWindowValue('visualViewport', vv);
   g.addEventListener('resize', () => vv.dispatchEvent(new Event('resize')));
   g.addEventListener('scroll', () => vv.dispatchEvent(new Event('scroll')));
-  hidden(g, 'moveBy', function moveBy() {});
-  hidden(g, 'resizeBy', function resizeBy() {});
+  // Scripts cannot move or resize the window; the receiver is still checked.
+  for (const name of ['moveTo', 'moveBy', 'resizeTo', 'resizeBy']) {
+    hidden(g, name, { [name](x, y) { if (!isWindow(this)) throw new TypeError('Illegal invocation'); } }[name]);
+  }
 
   // --------------------------------------------------- MediaQueryList events
   const MQL = g.MediaQueryList;
@@ -599,6 +606,7 @@
     method(MQL, 'addListener', function addListener(f) { brand(this); if (f !== null && f !== undefined) this.addEventListener('change', f); }, true);
     method(MQL, 'removeListener', function removeListener(f) { brand(this); if (f !== null && f !== undefined) this.removeEventListener('change', f); }, true);
     hidden(g, 'matchMedia', function matchMedia(q) {
+      if (!isWindow(this)) throw new TypeError('Illegal invocation');
       if (arguments.length < 1) throw new TypeError("Failed to execute 'matchMedia' on 'Window': 1 argument required, but only 0 present.");
       const m = nativeMatchMedia.call(g, q);
       const media = m.media;
@@ -1405,7 +1413,8 @@
       configurable: true, enumerable: true,
     });
     Object.defineProperty(g.Element.prototype, 'checkVisibility', {
-      value: function checkVisibility(options) {
+      value: function checkVisibility(options = undefined) {
+        if (!(this instanceof g.Element)) throw new TypeError('Illegal invocation');
         const o = options || {};
         if (!this.isConnected) return false;
         const checkOpacity = !!(o.checkOpacity || o.opacityProperty);

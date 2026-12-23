@@ -3,6 +3,7 @@
 use crate::element::{get_attribute, make_proxy, set_attribute};
 use rabbithole_js::V;
 use crate::env::with_env;
+use std::rc::Rc;
 use crate::host::*;
 use rabbithole_css::{parse_declaration_list, Declaration, PseudoElement, Token};
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
@@ -805,8 +806,35 @@ fn offset_shorthand(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     Some(out)
 }
 
+/// Whether the `all` shorthand sets `name`: every property except
+/// `direction`, `unicode-bidi` and custom properties (CSS Cascade §3.2).
+fn covered_by_all(name: &str) -> bool {
+    !name.starts_with("--") && name != "direction" && name != "unicode-bidi"
+}
+
 impl DeclList {
+    /// The `all` declaration and its priority, if the block has one.
+    fn all(&self) -> Option<(&str, bool)> {
+        self.items.iter().find(|(k, _, _)| k == "all").map(|(_, v, imp)| (v.as_str(), *imp))
+    }
+
     fn push(&mut self, name: String, value: String, important: bool) {
+        if name == "all" {
+            // `all` replaces what it sets (but important declarations only
+            // when it is important too).
+            if !important && self.all().is_some_and(|(_, imp)| imp) { return; }
+            self.items.retain(|(k, _, imp)| !covered_by_all(k) || (*imp && !important && k != "all"));
+            self.items.push((name, value, important));
+            return;
+        }
+        self.push_property(name, value, important);
+        // A declaration that only repeats `all` adds nothing to it.
+        if let Some((all, imp)) = self.all().map(|(v, imp)| (v.to_string(), imp)) {
+            self.items.retain(|(k, v, i)| k == "all" || !covered_by_all(k) || *v != all || *i != imp);
+        }
+    }
+
+    fn push_property(&mut self, name: String, value: String, important: bool) {
         if name == "marker" {
             for longhand in rabbithole_style::cascade::MARKER_LONGHANDS {
                 self.items.push((longhand.into(), value.clone(), important));
@@ -1117,7 +1145,12 @@ impl DeclList {
         Some((text, important))
     }
 
+    /// The declared value of `prop`: its own declaration, else `all`'s.
     fn direct(&self, prop: &str) -> Option<(&str,bool)> {
+        self.own_declaration(prop).or_else(|| self.all().filter(|_| covered_by_all(prop)))
+    }
+
+    fn own_declaration(&self, prop: &str) -> Option<(&str,bool)> {
         self.items.iter().rev().filter(|(k,_,_)| k==prop)
             .find(|(_,_,imp)| *imp).or_else(|| self.items.iter().rev().find(|(k,_,_)| k==prop))
             .map(|(_,v,imp)| (v.as_str(),*imp))
@@ -1152,7 +1185,20 @@ impl DeclList {
                 }
             }
         }
-        if let Some((v,imp)) = self.direct(prop) {
+        let all = self.all();
+        if let Some((v, imp)) = all {
+            let others = self.items.iter().any(|(k, _, _)| k != "all" && covered_by_all(k));
+            // `all` itself has a value only while nothing it sets says
+            // otherwise; alone it sets every property, shorthands included.
+            if prop == "all" && others {
+                return (String::new(), false);
+            }
+            if covered_by_all(prop) && !others {
+                return (v.into(), imp);
+            }
+        }
+        let shorthand = all.is_some() && (simple_longhands(prop).is_some() || box_longhands(prop).is_some() || border_sides(prop).is_some() || paired_longhands(prop).is_some());
+        if let Some((v,imp)) = if shorthand { self.own_declaration(prop) } else { self.direct(prop) } {
             if keeps_source_text(prop, v) {
                 if let Some(serialized) = specified_color(prop, &rabbithole_css::Tokenizer::tokenize(v)) { return (serialized,imp); }
             }
@@ -1381,6 +1427,10 @@ impl DeclList {
 
     fn remove(&mut self, prop: &str) {
         if self.typed != 0 { self.typed &= !typed_bit(prop); }
+        if prop == "all" {
+            self.items.retain(|(k, _, _)| !covered_by_all(k));
+            return;
+        }
         if let Some(group) = corner_groups::shorthand(prop) {
             self.items.retain(|(k, _, _)| k != prop && !group.longhands().any(|name| name == k));
             return;
@@ -3068,7 +3118,12 @@ fn replace_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, im
     // dialogs make every declaration important this way) visits them all.
     let old_index = list.items.iter().position(|(k, _, _)| k == prop);
     let old_len = list.items.len();
+    let before = value.is_empty().then(|| list.items.clone());
     list.remove(prop);
+    // Removing what is not there changes no attribute (no mutation record).
+    if before.is_some_and(|items| items == list.items) {
+        return;
+    }
     if !value.is_empty() {
         list.push(prop.to_string(), value.to_string(), important);
         if typed { list.typed |= typed_bit(prop); }
@@ -3227,6 +3282,13 @@ fn px(v: f32) -> String {
     format!("{}px", (v * 1000.0).round() / 1000.0 + 0.0)
 }
 
+/// `calc()` of a percentage and a length: a negative term is subtracted
+/// (CSS Values 4 §10.13).
+fn calc_sum(percent: impl std::fmt::Display, length: f32) -> String {
+    let sign = if length < 0.0 { '-' } else { '+' };
+    format!("calc({percent}% {sign} {})", px(length.abs()))
+}
+
 fn length_css(l: &Length, base: f32) -> String {
     match l {
         Length::Px(v) => px(*v),
@@ -3252,7 +3314,7 @@ fn computed_length_css(l: &Length) -> String {
         Length::Percent(p) => format!("{}%", images::number(*p)),
         Length::Calc(v, p) if *p == 0.0 => px(*v),
         Length::Calc(v, p) if *v == 0.0 => format!("{}%", images::number(*p)),
-        Length::Calc(v, p) => format!("calc({}% + {})", images::number(*p), px(*v)),
+        Length::Calc(v, p) => calc_sum(images::number(*p), *v),
         Length::Math(id) => rabbithole_style::computed::math_node(*id).map_or_else(|| length_css(l, 0.0), |n| n.to_css()),
         l => length_css(l, 0.0),
     }
@@ -3266,7 +3328,7 @@ fn border_image_field(bi: &rabbithole_style::BorderImage, prop: &str) -> String 
         BorderImageWidth::Length(Length::Percent(p)) => format!("{}%", images::number(*p)),
         BorderImageWidth::Length(Length::Calc(v, p)) if *p == 0.0 => px(*v),
         BorderImageWidth::Length(Length::Calc(v, p)) if *v == 0.0 => format!("{}%", images::number(*p)),
-        BorderImageWidth::Length(Length::Calc(v, p)) => format!("calc({}% + {})", images::number(*p), px(*v)),
+        BorderImageWidth::Length(Length::Calc(v, p)) => calc_sum(images::number(*p), *v),
         BorderImageWidth::Length(l) => length_css(l, 0.0),
         BorderImageWidth::Auto => "auto".into(),
     }).collect::<Vec<_>>());
@@ -4421,7 +4483,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 rabbithole_style::Length::Px(x) => px(*x),
                 rabbithole_style::Length::Calc(x, p) if *x == 0.0 => format!("{}%", effects::num(*p)),
                 rabbithole_style::Length::Calc(x, p) if *p == 0.0 => px(*x),
-                rabbithole_style::Length::Calc(x, p) => format!("calc({}% + {})", effects::num(*p), px(*x)),
+                rabbithole_style::Length::Calc(x, p) => calc_sum(effects::num(*p), *x),
                 _ => "0px".into(),
             };
             let (a, b) = s.text_decoration_inset;
@@ -4897,6 +4959,12 @@ fn cs_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     // A pseudo-element argument that does not parse has no style: every
     // property reads as the empty string (CSSOM section 2.3).
     if empty_computed_pseudo(realm, &arg(args, 0)) { return Ok(Value::str("")); }
+    // (Custom properties are listed after the longhands.)
+    if let Ok(i) = key.parse::<usize>() {
+        if i >= computed_longhands().len() {
+            return Ok(computed_item(realm, &arg(args, 0), i)?.map_or(Value::Undefined, |name| Value::str(&name)));
+        }
+    }
     let reference = computed_reference(realm, &arg(args, 0))?;
     let prop = camel_to_kebab(&key);
     read_computed_value(realm, reference, &prop)
@@ -5357,11 +5425,88 @@ fn cs_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let reference = computed_reference(realm, &this)?;
     let display = read_computed_value(realm, reference, "display")?;
     let rendered = realm.to_rust_string(display)?;
-    Ok(Value::Number(if rendered.is_empty() { 0.0 } else { computed_longhands().len() as f64 }))
+    if rendered.is_empty() { return Ok(Value::Number(0.0)); }
+    let custom = computed_custom_names(reference).len();
+    Ok(Value::Number((computed_longhands().len() + custom) as f64))
+}
+
+/// The custom properties of a computed style (listed after the longhands).
+fn computed_custom_names(reference: ComputedReference) -> Vec<Rc<str>> {
+    let ComputedReference { node, pseudo } = reference;
+    if node.doc != 0 { return Vec::new(); }
+    with_env(|env| env.computed_custom_property_names(node.node, pseudo))
+}
+
+/// The name at index `i` of a computed style.
+fn computed_item(realm: &mut Realm, this: &Value, i: usize) -> JsResult<Option<Rc<str>>> {
+    let longhands = computed_longhands();
+    if let Some(name) = longhands.get(i) { return Ok(Some(Rc::from(*name))); }
+    let reference = computed_reference(realm, this)?;
+    Ok(computed_custom_names(reference).get(i - longhands.len()).cloned())
+}
+
+/// Computed styles have a property for every index and every CSS property's
+/// camel-cased name (CSSOM `CSSStyleProperties`).
+fn cs_own_keys(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let target = arg(args, 0);
+    let count = cs_length(realm, target, &[])?;
+    let count = realm.to_number(count)? as usize;
+    let longhands = computed_longhands();
+    let mut keys: Vec<Value> = (0..count).map(|i| Value::str(&i.to_string())).collect();
+    keys.extend(longhands.iter().map(|name| Value::str(&kebab_to_camel(name))));
+    Ok(realm.new_array_value(keys))
+}
+
+fn cs_get_own_property(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(key) = key_of(realm, args) else { return Ok(Value::Undefined) };
+    // (Members of the interfaces, `cssFloat` among them, are inherited.)
+    if let V::Object(id) = arg(args, 0).v() {
+        let property_key = realm.to_property_key(arg(args, 1))?;
+        if realm.has_property(id, &property_key)? {
+            return Ok(Value::Undefined);
+        }
+    }
+    let value = if let Ok(i) = key.parse::<usize>() {
+        let target = arg(args, 0);
+        match computed_item(realm, &target, i)? {
+            Some(name) => Value::str(&name),
+            None => return Ok(Value::Undefined),
+        }
+    } else if !key.starts_with("--") && rabbithole_style::cascade::recognizes_property(&camel_to_kebab(&key)) {
+        cs_get(realm, this, args)?
+    } else {
+        return Ok(Value::Undefined);
+    };
+    let flag = Value::Bool(true);
+    Ok(object_from(realm, vec![("value", value), ("writable", flag.clone()), ("enumerable", flag.clone()), ("configurable", flag)]))
 }
 
 fn empty_computed_pseudo(realm: &Realm, this: &Value) -> bool {
     host_obj(realm, this).and_then(|id| realm.host_data::<HeldComputedReference>(id)).is_some_and(|s| s.empty)
+}
+
+/// The text of a pseudo-element argument with its CSS escapes resolved.
+fn unescape_pseudo(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' { out.push(c); continue; }
+        let mut hex = 0u32;
+        let mut digits = 0;
+        while digits < 6 {
+            let Some(d) = chars.peek().and_then(|c| c.to_digit(16)) else { break };
+            hex = hex * 16 + d;
+            digits += 1;
+            chars.next();
+        }
+        if digits > 0 {
+            if chars.peek().is_some_and(|c| c.is_ascii_whitespace()) { chars.next(); }
+            out.push(char::from_u32(hex).filter(|c| *c != '\0').unwrap_or('\u{fffd}'));
+        } else if let Some(next) = chars.next() {
+            out.push(next);
+        }
+    }
+    out
 }
 
 /// Whether text is not a pseudo-element selector at all: `::name`, the
@@ -5388,7 +5533,7 @@ fn invalid_computed_pseudo(realm: &Realm, this: &Value) -> bool {
 fn cs_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let i = realm.to_uint32(arg(args, 0))? as usize;
     if invalid_computed_pseudo(realm, &this) { return Ok(Value::str("")); }
-    Ok(Value::str(computed_longhands().get(i).copied().unwrap_or("")))
+    Ok(Value::str(computed_item(realm, &this, i)?.as_deref().unwrap_or("")))
 }
 
 fn cs_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -5398,7 +5543,9 @@ fn cs_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
 /// The name in `::highlight(name)` (lowercased input), when it is a
 /// valid custom identifier.
 fn highlight_pseudo_name(text: &str) -> Option<String> {
-    let inner = text.strip_prefix("::highlight(")?.strip_suffix(')')?.trim();
+    // (End of input closes the parenthesis, CSS Syntax §5.4.9.)
+    let rest = text.strip_prefix("::highlight(")?;
+    let inner = rest.strip_suffix(')').unwrap_or(rest).trim();
     let mut chars = inner.chars();
     let first = chars.next()?;
     let ident = (first.is_ascii_alphabetic() || first == '_' || first == '-' || !first.is_ascii())
@@ -5412,38 +5559,53 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     };
     let p = proto("CSSStyleProperties");
     let target = realm.new_object_with_proto(Some(p));
-    let pseudo = if matches!(arg(args, 1).v(), V::Null | V::Undefined) {
-        None
-    } else {
-        let text = arg_str(realm, args, 1)?;
-        match text.to_ascii_lowercase().as_str() {
-            ":before" | "::before" => Some(PseudoElement::Before),
-            ":after" | "::after" => Some(PseudoElement::After),
-            ":first-letter" | "::first-letter" => Some(PseudoElement::FirstLetter),
-            ":first-line" | "::first-line" => Some(PseudoElement::FirstLine),
-            "::backdrop" => Some(PseudoElement::Backdrop),
-            "::marker" => Some(PseudoElement::Marker),
-            "::placeholder" => Some(PseudoElement::Placeholder),
-            "::selection" => Some(PseudoElement::Selection),
-            "::target-text" => Some(PseudoElement::TargetText),
-            "::search-text" => Some(PseudoElement::SearchText),
-            "::spelling-error" => Some(PseudoElement::SpellingError),
-            "::grammar-error" => Some(PseudoElement::GrammarError),
-            name if name.trim_start().starts_with("::view-transition") => rabbithole_css::selector::parse_view_transition_pseudo(&text),
-            name => highlight_pseudo_name(name).map(|n| PseudoElement::Highlight(rabbithole_css::selector::highlight_atom(&n))),
-        }
+    // CSSOM `getComputedStyle`: only an argument starting with a colon is
+    // a pseudo-element selector; any other is ignored.
+    let text = if matches!(arg(args, 1).v(), V::Null | V::Undefined) { String::new() } else { arg_str(realm, args, 1)? };
+    let text = if text.starts_with(':') { unescape_pseudo(&text) } else { String::new() };
+    let lower = text.to_ascii_lowercase();
+    let pseudo = match lower.as_str() {
+        "" => None,
+        ":before" | "::before" => Some(PseudoElement::Before),
+        ":after" | "::after" => Some(PseudoElement::After),
+        ":first-letter" | "::first-letter" => Some(PseudoElement::FirstLetter),
+        ":first-line" | "::first-line" => Some(PseudoElement::FirstLine),
+        "::backdrop" => Some(PseudoElement::Backdrop),
+        "::marker" => Some(PseudoElement::Marker),
+        "::placeholder" => Some(PseudoElement::Placeholder),
+        "::selection" => Some(PseudoElement::Selection),
+        "::target-text" => Some(PseudoElement::TargetText),
+        "::search-text" => Some(PseudoElement::SearchText),
+        "::spelling-error" => Some(PseudoElement::SpellingError),
+        "::grammar-error" => Some(PseudoElement::GrammarError),
+        name if name.starts_with("::view-transition") => rabbithole_css::selector::parse_view_transition_pseudo(&text),
+        name => highlight_pseudo_name(name).map(|n| PseudoElement::Highlight(rabbithole_css::selector::highlight_atom(&n))),
     };
     // A pseudo-element argument this engine does not know has no style.
-    let pseudo_invalid = pseudo.is_none() && !matches!(arg(args, 1).v(), V::Null | V::Undefined) && !arg_str(realm, args, 1)?.is_empty();
+    let pseudo_invalid = pseudo.is_none() && !lower.is_empty();
     // Ill-formed text has no style at all, unlike a well-formed pseudo-element
     // this engine does not style, which reads as the element itself. An
     // invalid `::highlight()` name is ill-formed as well.
-    let empty = pseudo.is_none() && pseudo_invalid && {
-        let text = arg_str(realm, args, 1)?;
-        ill_formed_pseudo(&text) || text.to_ascii_lowercase().starts_with("::highlight(")
-    };
+    let empty = pseudo_invalid && (ill_formed_pseudo(&lower) || lower.starts_with("::highlight("));
     realm.set_host_data(target, Box::new(HeldComputedReference { node: HeldNode::new(n), pseudo, invalid: pseudo_invalid, empty }));
-    Ok(make_proxy(realm, target, &[("get", cs_get), ("set", cs_set_trap), ("has", cs_has)]))
+    // Every computed style shares one handler object.
+    let cache = crate::agent::shared_private_symbol(realm, "getComputedStyle.handler");
+    let global = realm.global();
+    let cached = realm.obj(global).props.get(&rabbithole_js::PropertyKey::Symbol(cache)).map(|p| p.value.clone());
+    let handler = match cached.as_ref().map(Value::v) {
+        Some(V::Object(handler)) => handler,
+        _ => {
+            let handler = realm.new_object();
+            let traps: [(&str, rabbithole_js::NativeFn); 5] = [("get", cs_get), ("set", cs_set_trap), ("has", cs_has), ("ownKeys", cs_own_keys), ("getOwnPropertyDescriptor", cs_get_own_property)];
+            for (name, f) in traps {
+                realm.define_method(handler, name, 3, f);
+            }
+            realm.define_property(global, cache, Value::Object(handler), 0);
+            handler
+        }
+    };
+    let proxy = realm.alloc(rabbithole_js::heap::Object::new(None, rabbithole_js::ObjectKind::Proxy { target, handler, revoked: false }));
+    Ok(Value::Object(proxy))
 }
 
 // ---------------------------------------------------------------- matchMedia
@@ -5491,7 +5653,8 @@ fn mql_noop(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Undefined)
 }
 
-fn match_media(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+fn match_media(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    crate::window::window_receiver(realm, &this)?;
     let media = arg_str(realm, args, 0)?;
     let p = proto("MediaQueryList");
     let o = realm.new_object_with_proto(Some(p));
