@@ -31,7 +31,7 @@ pub(super) struct ItemBaseline {
 }
 
 /// Whether the item asks for last-baseline alignment in the axis.
-fn last_preference(container: &ComputedStyle, child: &ComputedStyle, rows: bool) -> bool {
+pub(super) fn last_preference(container: &ComputedStyle, child: &ComputedStyle, rows: bool) -> bool {
     let flags = if rows {
         if child.align_self == ItemAlign::Auto { container.align_items_flags } else { child.align_self_flags }
     } else if child.justify_self == ItemAlign::Auto {

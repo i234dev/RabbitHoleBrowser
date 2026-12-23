@@ -167,6 +167,21 @@ fn grid_rows_align_inside_a_maximum_height() {
 }
 
 #[test]
+fn a_grid_lanes_item_has_the_lowest_last_baseline_of_its_lanes() {
+    let lanes = "<div style='display: grid-lanes; grid-template-columns: 20px 20px'>\
+        <div style='padding-top: 30px'><s></s></div><div><s></s></div><div><s></s></div></div>";
+    assert_eq!(offsets(&baseline_row("last baseline", lanes), ".probe", "Top"), "30");
+}
+
+#[test]
+fn reversed_column_lanes_fall_back_to_the_items_own_start_for_baselines() {
+    let html = "<!doctype html><style>body { margin: 0 }</style>\
+        <div style='position: relative; display: grid-lanes; grid-lanes-direction: column fill-reverse; grid-template-columns: 80px; justify-items: baseline; line-height: 20px'>\
+        <div id=a style='writing-mode: vertical-rl; width: 20px; height: 20px'>x</div></div>";
+    assert_eq!(offsets(html, "#a", "Left"), "60");
+}
+
+#[test]
 fn table_cells_inherit_the_vertical_alignment_of_their_row() {
     let html = "<!doctype html><style>body { margin: 0 } table { border-spacing: 0 } td { padding: 0 } \
         span { display: block; height: 10px }</style>\
