@@ -249,7 +249,7 @@ impl BrowsingContexts {
         matches!((s.records.get(&source),s.records.get(&target)),(Some(a),Some(b)) if !a.info.closed&&!b.info.closed&&a.group==b.group)
     }
     fn url_bytes(url:&Url)->usize{url.scheme.len().saturating_add(url.host.len()).saturating_add(url.path.len()).saturating_add(url.query.as_ref().map_or(0,String::len)).saturating_add(url.fragment.as_ref().map_or(0,String::len)).saturating_add(url.username.len()).saturating_add(url.password.len())}
-    fn allowed_url(url:&Url)->bool{Self::url_bytes(url)<=MAX_URL_BYTES&&(matches!(url.scheme.as_str(),"http"|"https"|"data"|"javascript")||(url.scheme=="about"&&url.path=="blank"))}
+    fn allowed_url(url:&Url)->bool{Self::url_bytes(url)<=MAX_URL_BYTES&&(matches!(url.scheme.as_str(),"http"|"https"|"data"|"javascript")||url.is_blank_document())}
     fn ticket_of(command:&ToContent)->u64{match command{ToContent::ContextNavigate{ticket,..}|ToContent::ContextMessage{ticket,..}=>*ticket,_=>unreachable!("only context commands are queued")}}
     fn dispatch(record: &mut Record) {
         if record.handoff.is_some() { return; }
@@ -286,7 +286,7 @@ impl BrowsingContexts {
         if !Self::related(s,source,target)||!Self::allowed_url(&url){return false;}
         let from=s.records[&source].info.clone();let to=&s.records[&target].info;
         if url.scheme=="javascript"&&from.origin_key!=to.origin_key{return false;}
-        let blank=if url.scheme=="about"&&url.path=="blank"{Some(BlankOrigin{origin:from.origin.clone(),key:from.origin_key.clone(),base_url:base_override.unwrap_or(&from.base_url).clone()})}else{None};
+        let blank=if url.is_blank_document(){Some(BlankOrigin{origin:from.origin.clone(),key:from.origin_key.clone(),base_url:base_override.unwrap_or(&from.base_url).clone()})}else{None};
         let javascript_origin=if url.scheme=="javascript"{Some(from.origin_key.clone())}else{None};
         let mut request=Request::get(url);
         // An inherited blank still has a real initiator even though its URL is
@@ -328,7 +328,7 @@ impl WindowHost for RendererWindowHost {
         s.next+=1;let id=s.next;
         let name=if special=="_blank"{String::new()}else{request.name};
         s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,creation_notified:true,pending:BTreeMap::new(),pending_bytes:0});
-        if let Some(url)=request.url.filter(|url|!(url.scheme=="about"&&url.path=="blank")){
+        if let Some(url)=request.url.filter(|url|!url.is_blank_document()){
             // noopener changes familiarity only after the creation navigation.
             let old=s.records[&id].group;s.records.get_mut(&id).unwrap().group=group;
             let success=BrowsingContexts::navigate_locked(&mut s,request.source,id,url,false,request.noreferrer,Some(&request.source_base_url));
@@ -370,7 +370,7 @@ impl WindowHost for RendererWindowHost {
     fn disown(&self,source:u64){let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source){return;}if let Some(r)=s.records.get_mut(&source){r.info.opener=None;}}
     fn document_changed(&self,id:u64,url:Url,origin:String){
         let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,id){return;}let Some(r)=s.records.get(&id)else{return};if r.info.closed{return;}
-        let blank=url.scheme=="about"&&url.path=="blank";
+        let blank=url.is_blank_document();
         let key=if blank{r.info.origin_key.clone()}else if origin=="null"{self.registry.opaque(&mut s)}else{origin.clone()};
         let r=s.records.get_mut(&id).unwrap();r.info.url=url.clone();r.prepared=None;
         if !blank{r.info.origin=origin;r.info.origin_key=key;r.info.base_url=url;}
@@ -511,6 +511,13 @@ mod tests {
         assert!(host.info(child).unwrap().closed,"a closed window of the group stays readable");
         assert_eq!(host.info(parent.id).unwrap().url,url("https://one.example.test/page"));
     }
+    #[test]
+    fn about_with_no_path_is_the_blank_document(){
+        let registry=registry();let parent=parent(&registry);let host=parent.context().host;
+        let child=host.open(request(parent.id,"https://one.example.test","empty")).unwrap();
+        assert!(host.navigate(parent.id,child,url("about:"),false));
+    }
+
     #[test]
     fn a_blank_document_comes_only_from_the_command_that_carried_it(){
         let registry=registry();let parent=parent(&registry);let host=parent.context().host;
