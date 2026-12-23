@@ -18,6 +18,9 @@ use std::rc::Rc;
 
 /// What the slot of a script object holds.
 enum Held {
+    /// An `ImageData` object: the pixels are the page's own, read from it at
+    /// each use.
+    ImageData,
     /// A `<canvas>` or `OffscreenCanvas`: its surface.
     Canvas { id: u32, realm: u64, _surface: Releases },
     Bitmap(Bitmap),
@@ -126,7 +129,7 @@ fn held<'a>(realm: &'a Realm, v: &Value) -> Option<&'a Held> {
         // has been adopted into.)
         Held::Canvas { realm: maker, .. } => *maker == serial() || element(realm, v).is_some(),
         Held::Bitmap(b) => b.realm == serial(),
-        Held::Pattern(_) => true,
+        Held::Pattern(_) | Held::ImageData => true,
     };
     ours.then_some(held)
 }
@@ -366,9 +369,9 @@ fn resolve(realm: &mut Realm, v: &Value, drawing: bool, pixels: bool) -> JsResul
         }
         return Ok(element_pixels(n, img, drawing, pixels));
     }
-    // Pixels the script brought itself (ImageData, a decoded Blob).
-    let Some(obj) = object(realm, v) else { return Ok(Source::Not) };
-    if realm.host_data::<crate::host::HeldNode>(obj).is_some() {
+    // Pixels the script brought itself, in an ImageData (which is also what
+    // a decoded Blob arrives as).
+    if !matches!(held(realm, v), Some(Held::ImageData)) {
         return Ok(Source::Not);
     }
     let data = dict_value(realm, v, "data")?;
@@ -655,6 +658,14 @@ fn draw_image(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         }
         s.record(Op::DrawImage { data: source.rgba, iw, ih, sr, dr: [dr[0], dr[1], dr[2], dr[3]], m, smooth, p });
     });
+    Ok(Value::Undefined)
+}
+
+/// `canvasImageData(o)`: `o` is an `ImageData` being constructed.
+fn image_data_new(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(obj) = object(realm, &arg(args, 0)) {
+        realm.set_slot(obj, Box::new(Held::ImageData));
+    }
     Ok(Value::Undefined)
 }
 
@@ -952,6 +963,7 @@ pub(super) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "canvasColorSpace", 2, color_space);
     realm.define_method(o, "canvasGetImageData", 6, get_image_data);
     realm.define_method(o, "canvasEncode", 3, encode);
+    realm.define_method(o, "canvasImageData", 1, image_data_new);
     realm.define_method(o, "canvasSourceInfo", 2, source_info);
     realm.define_method(o, "canvasSourceRead", 1, source_read);
     realm.define_method(o, "canvasDrawImage", 7, draw_image);

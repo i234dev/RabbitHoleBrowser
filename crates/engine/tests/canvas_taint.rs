@@ -825,3 +825,137 @@ fn texture_uploads_of_every_source_arrive_whole_and_cropped() {
         }"#,
         "uploads:canvas=111.001.111.001.010.001.111.111,offscreen=111.001.111.001.010.001.111.111,bitmap=111.001.111.001.010.001.111.111,img=111.001.111.001.010.001.111.111,data=111.001.111.001.010.001.111.111,video=100.100.100.100.100.100.100.100");
 }
+
+/// Only a real `ImageData` hands the page's own pixels to a canvas, a bitmap
+/// or a texture: an object that merely looks like one is not a source.
+#[test]
+fn only_an_image_data_brings_pixels() {
+    expect(r#"
+        data: async () => {
+          const red = () => { const d = new ImageData(20, 10); for (let i = 0; i < d.data.length; i += 4) d.data.set([255, 0, 0, 255], i); return d; };
+          const x = canvas().getContext('2d'), gl = canvas().getContext('webgl');
+          gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+          const out = [], plain = { width: 20, height: 10, data: red().data, colorSpace: 'srgb' };
+          for (const source of [plain, Object.create(ImageData.prototype, { width: { value: 20 }, height: { value: 10 }, data: { value: red().data } })]) {
+            for (const use of [() => x.drawImage(source, 0, 0), () => x.createPattern(source, 'repeat'), () => createImageBitmap(source), () => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)]) {
+              try { await use(); out.push('used'); } catch (e) { out.push(e.name); }
+            }
+          }
+          const alpha = async source => { const c = canvas().getContext('2d'); c.drawImage(await createImageBitmap(source), 0, 0); return c.getImageData(1, 1, 1, 1).data[0]; };
+          const blob = await new Promise(r => { const c = canvas(); c.getContext('2d').putImageData(red(), 0, 0); c.toBlob(r); });
+          const frame = document.createElement('iframe'), ready = loaded(frame); frame.src = '/frame.html'; document.body.appendChild(frame); await ready;
+          const theirs = new frame.contentWindow.ImageData(20, 10); theirs.data.fill(255);
+          out.push(await alpha(red()), await alpha(structuredClone(red())), await alpha(blob), await alpha(theirs));
+          return out.join(',');
+        }"#,
+        "data:TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,255,255,255,255");
+}
+
+/// A WebGL canvas that is in no document is read with its current pixels by
+/// each of what takes a canvas as its source.
+#[test]
+fn a_webgl_canvas_out_of_sight_is_read_by_every_reader() {
+    expect(r#"
+        unseen: async () => {
+          const made = () => { const c = canvas(), gl = c.getContext('webgl'); gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); return c; };
+          const green = draw => { const c = canvas(), x = c.getContext('2d'); draw(x); return x.getImageData(1, 1, 1, 1).data[1]; };
+          const bitmap = await createImageBitmap(made());
+          const off = new OffscreenCanvas(20, 10), gl = off.getContext('webgl'); gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+          const given = off.transferToImageBitmap();
+          return [
+            green(x => x.drawImage(made(), 0, 0)),
+            green(x => x.drawImage(bitmap, 0, 0)),
+            green(x => { x.fillStyle = x.createPattern(made(), 'repeat'); x.fillRect(0, 0, 20, 10); }),
+            green(x => x.drawImage(given, 0, 0)),
+          ].join(',');
+        }"#,
+        "unseen:255,255,255,255");
+}
+
+/// A page that swaps what its canvas objects hold, wherever it can reach it
+/// (which canvas a context draws on, its kind, its size), reads nothing of
+/// another origin.
+#[test]
+fn hostile_swaps_name_no_other_pixels() {
+    safe("swap", r#"
+        const taintedCanvas = canvas(), tainted = taintedCanvas.getContext('2d'); tainted.drawImage(await image('OTHER/plain.png?swap'), 0, 0);
+        const cleanCanvas = canvas(), clean = cleanCanvas.getContext('2d');
+        const mine = walk(tainted).concat(walk(taintedCanvas)), other = walk(clean).concat(walk(cleanCanvas));
+        const leaked = () => {
+          for (const x of [tainted, clean]) try { if (red(x.getImageData(0, 0, 20, 10).data)) return true; } catch (e) {}
+          for (const c of [taintedCanvas, cleanCanvas]) { try { c.toDataURL(); if (read(c)) return true; } catch (e) {} }
+          return false;
+        };
+        for (const key of ['owner', 'canvas', 'surface', 'mode', 'type', 'ctx', 'el', 'width', 'height', 'generation']) {
+          for (const a of mine) for (const b of other) {
+            const hasA = Object.getOwnPropertyDescriptor(a, key), hasB = Object.getOwnPropertyDescriptor(b, key);
+            if (!hasA || !hasB || !hasA.writable || !hasB.writable) continue;
+            a[key] = hasB.value; b[key] = hasA.value;
+            if (leaked()) return 'leak ' + key;
+            a[key] = hasA.value; b[key] = hasB.value;
+            b[key] = hasA.value;
+            if (leaked()) return 'leak ' + key;
+            b[key] = hasB.value;
+          }
+        }
+        return 'safe';"#);
+}
+
+/// In a worker too, a tainted bitmap cannot arrive, a look-alike is no
+/// source and replaced globals change no answer.
+#[test]
+fn hostile_workers_receive_no_tainted_pixels() {
+    safe("worker", r#"
+        const tainted = await createImageBitmap(await image('OTHER/plain.png?worker')), clean = await createImageBitmap(new ImageData(20, 10));
+        const code = `onmessage = async e => {
+          const out = [], c = new OffscreenCanvas(20, 10), x = c.getContext('2d');
+          self.Uint8ClampedArray = class extends Uint8ClampedArray {}; self.ImageData = function () {};
+          x.drawImage(e.data, 0, 0); out.push(Object.getOwnPropertySymbols(e.data).length, x.getImageData(1, 1, 1, 1).data[3]);
+          try { x.drawImage({ width: 1, height: 1, data: new Uint8Array(4) }, 0, 0); out.push('used'); } catch (error) { out.push(error.name); }
+          postMessage(out.join('/'));
+        };`;
+        const worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+        const out = [];
+        for (const send of [() => worker.postMessage(tainted), () => worker.postMessage(tainted, [tainted]), () => worker.postMessage({ a: [tainted] })]) {
+          try { send(); out.push('sent'); } catch (e) { out.push(e.name); }
+        }
+        const answer = new Promise(r => worker.onmessage = e => r(e.data));
+        worker.postMessage(clean);
+        out.push(await answer);
+        const want = 'DataCloneError,DataCloneError,DataCloneError,0/0/TypeError';
+        return out.join(',') === want ? 'safe' : out.join(',');"#);
+}
+
+/// A network broker's answer of status 0 (an opaque one) to a CORS image
+/// request grants nothing, whatever it brings.
+#[test]
+fn a_status_zero_answer_grants_nothing() {
+    use rabbithole_net::{BrokeredResponse, BrokeredSocket, FetchError, NetworkBroker, RedirectCheck, Request, Response, ResponseType, Url};
+    struct Broker(u16);
+    impl NetworkBroker for Broker {
+        fn run(&self, request: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
+            Ok(BrokeredResponse {
+                url: request.url.clone(), status: self.0, reason: None, headers: vec![("content-type".into(), "image/png".into())],
+                content_length: None, kind: ResponseType::Cors, url_list: vec![request.url.clone()], raw_head: None, abort: None,
+                body: Box::new(std::io::Cursor::new(PNG)),
+            })
+        }
+        fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> { panic!("unexpected socket") }
+    }
+    let verdict = |status| {
+        let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
+        engine.scripting = true;
+        engine.loader.fetcher.network_broker = Some(std::sync::Arc::new(Broker(status)));
+        let source = "<script>var out = 'none'; const i = new Image(); i.crossOrigin = 'anonymous'; i.onload = () => { const c = document.createElement('canvas'); c.getContext('2d').drawImage(i, 0, 0); try { c.toDataURL(); out = 'read'; } catch (e) { out = 'no'; } }; i.onerror = () => out = 'error'; i.src = 'https://images.test/a.png';</script>";
+        let mut page = engine.load_html(source, Url::parse_absolute("https://owner.test/").unwrap(), rabbithole_engine::Viewport { width: 640.0, height: 480.0 });
+        let end = Instant::now() + Duration::from_secs(20);
+        while engine.eval_in_page(&mut page, "out") == "'none'" {
+            assert!(Instant::now() < end, "no answer");
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        engine.eval_in_page(&mut page, "out")
+    };
+    assert_eq!((verdict(200), verdict(0)), ("'read'".to_string(), "'no'".to_string()));
+}
