@@ -498,3 +498,37 @@ fn requests_of_unreadable_stylesheets_have_no_entries() {
     }
     assert_eq!(eval(&engine, &mut page, names), expected.join(" "));
 }
+
+/// Imports cached by an earlier document of the same engine are not fetched
+/// again, but what they name still is, and still has no entry.
+#[test]
+fn cached_imports_of_unreadable_stylesheets_stay_without_entries() {
+    let (a, b) = (Server::start(), Server::start());
+    for name in ["linked", "inline"] {
+        b.route(&format!("/of-{name}.css"), reply("text/css", format!("#{name} {{ background-image: url(/{name}.png) }}")));
+        b.route(&format!("/{name}.png"), png());
+    }
+    a.route("/parent.css", reply("text/css", format!("@import '{}/of-linked.css';", b.origin)));
+    let html = |body: &str| format!(
+        r#"<!doctype html><style>div {{ width: 20px; height: 20px }}</style><style>@import '{b}/of-inline.css';</style>
+        <link rel=stylesheet href="/parent.css"><body>{body}"#, b = b.origin);
+    // The first document uses neither sheet's image, the second both.
+    a.page("/first", &html(""));
+    a.page("/second", &html("<div id=linked></div><div id=inline></div>"));
+    let (mut engine, _first) = open(&format!("{}/first", a.origin));
+    assert!(b.requested("/of-linked.css") && b.requested("/of-inline.css"));
+    let loaded = engine.loader.load(&format!("{}/second", a.origin), VIEWPORT).expect("page loads");
+    let mut page = engine.build_page(loaded, VIEWPORT);
+    engine.run_page_scripts(&mut page);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(b.requested("/linked.png") && b.requested("/inline.png")) {
+        assert!(Instant::now() < deadline, "{:?}", b.seen.lock().unwrap());
+        let _ = engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..20 {
+        let _ = engine.tick(&mut page);
+    }
+    let names = "performance.getEntriesByType('resource').map(e => e.name).sort().join(' ')";
+    assert_eq!(eval(&engine, &mut page, names), "");
+}
