@@ -1451,8 +1451,9 @@ pub fn script_integrity_allows(metadata: &str, crossorigin: bool, origin: &str, 
     if !known {
         return true;
     }
-    // (A CORS request that was not allowed has already failed.)
-    if resp.url.scheme != "data" && resp.url.origin() != origin && !crossorigin {
+    // (A CORS request that was not allowed has already failed. Without
+    // CORS the answer is opaque after any hop through another origin.)
+    if !crossorigin && (resp.opaque || resp.url.scheme != "data" && resp.url.origin() != origin) {
         return false;
     }
     crate::webcrypto::integrity_matches(metadata, &resp.body)
