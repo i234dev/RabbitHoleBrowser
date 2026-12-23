@@ -75,7 +75,7 @@ fn a_skipped_element_is_revealed_to_be_scrolled_to() {
 #[test]
 fn style_containment_scopes_the_quote_depth() {
     let (e, mut page) = load(
-        "<!doctype html><style>div { quotes: 'A' 'Z' '1' '9'; font: 20px/1 monospace; width: max-content } div::before, span::before { content: open-quote } div::after { content: close-quote } span { contain: style }</style>\
+        "<!doctype html><style>div { quotes: 'A' 'Z' '1' '999'; font: 20px/1 monospace; width: max-content } div::before, span::before { content: open-quote } div::after { content: close-quote } span { contain: style }</style>\
          <div id=a><span></span></div><div id=b>A1Z</div><style>#b::before, #b::after { content: none }</style>",
     );
     assert_eq!(eval(&e, &mut page, "a.offsetWidth === b.offsetWidth ? 'same' : a.offsetWidth + ' ' + b.offsetWidth"), "same");
