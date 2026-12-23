@@ -201,6 +201,8 @@ pub(super) struct LayerInput<'a> {
     pub animated: Option<&'a [AnimatedRun]>,
     /// The size of the document (CSS px): what the list's items are culled against.
     pub content: (f32, f32),
+    /// The document's left edge (CSS px, 0 or negative).
+    pub min_scroll_x: f32,
     /// Page scroll and viewport in CSS px (a sticky box's place).
     pub page_scroll: (f32, f32),
     pub viewport_css: (f32, f32),
@@ -598,7 +600,7 @@ impl TiledLayers {
         let cull = if fixed {
             [0i64, 0, input.viewport_dev.0 as i64, input.viewport_dev.1 as i64]
         } else {
-            [0i64, 0, (input.content.0 * s).ceil() as i64, (input.content.1 * s).ceil() as i64]
+            [(input.min_scroll_x * s).floor() as i64, 0, (input.content.0 * s).ceil() as i64, (input.content.1 * s).ceil() as i64]
         };
         let cull = [cull[0] + d.0 as i64, cull[1] + d.1 as i64, cull[2] + d.0 as i64, cull[3] + d.1 as i64];
         let (col0, row0) = (origin.0.div_euclid(TS), origin.1.div_euclid(TS));

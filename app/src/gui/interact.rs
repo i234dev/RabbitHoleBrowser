@@ -1777,7 +1777,7 @@ mod scrollbar_tests {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 mattes: Default::default(),
                 seq: 1, canvas: Arc::new(Pixels::default()), tiles: None, origin: (0.0, 0.0),
-                scale: zoom, scroll: (0.0, 0.0), content: (3000.0, 5000.0),
+                scale: zoom, scroll: (0.0, 0.0), content: (3000.0, 5000.0), min_scroll_x: 0.0,
                 #[cfg(target_os = "android")]
                 hold_scroll: false,
                 #[cfg(target_os = "android")]

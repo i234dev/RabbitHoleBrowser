@@ -152,13 +152,15 @@ impl Input {
 impl Document {
     fn bounds(&self) -> Point {
         let Some(f) = self.frame.as_ref() else { return (0.0, 0.0) };
-        ((f.content.0 - self.view.viewport.width).max(0.0), (f.content.1 - self.view.viewport.height).max(0.0))
+        // (The far end of each range: negative on x for `vertical-rl`.)
+        let x = if f.min_scroll_x() < 0.0 { f.min_scroll_x() } else { (f.content.0 - self.view.viewport.width).max(0.0) };
+        (x, (f.content.1 - self.view.viewport.height).max(0.0))
     }
 
     pub(super) fn scroll_to(&mut self, x: f32, y: f32) {
         if !x.is_finite() || !y.is_finite() { return; }
         let (mx, my) = self.bounds();
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let (x, y) = (x.clamp(mx.min(0.0), mx.max(0.0)), y.clamp(0.0, my));
         self.scroll = (x, y);
         self.handle.send(ToContent::Scroll { x, y });
     }
@@ -707,8 +709,9 @@ fn child_input(msg: &ToContent) -> Option<ToContent> {
 
 fn step(at: f32, max: f32, delta: f32, locked: bool) -> (f32, f32) {
     if locked { return (at, delta); }
-    let start = at.clamp(0.0, max);
-    let next = (start + delta).clamp(0.0, max);
+    let (low, high) = (max.min(0.0), max.max(0.0));
+    let start = at.clamp(low, high);
+    let next = (start + delta).clamp(low, high);
     let used = (next - start).clamp(delta.min(0.0), delta.max(0.0));
     (next, delta - used)
 }

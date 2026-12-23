@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
+use rabbithole_engine::layout::tree::clamp_scroll;
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
 use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{Request, Url};
@@ -2295,18 +2296,16 @@ impl Worker {
         self.set_scroll(x, target);
     }
 
-    fn max_scroll(&self) -> (f32, f32) {
-        let vp = self.view.viewport;
-        match self.page.as_ref() {
-            Some(p) => ((p.content_width() - vp.width).max(0.0), (p.content_height() - vp.height).max(0.0)),
-            None => (0.0, 0.0),
-        }
+    /// The far end of the page's scroll range on each axis; the origin is 0.
+    /// Negative on x for `vertical-rl` documents: clamp with `clamp_scroll`.
+    fn scroll_end(&self) -> (f32, f32) {
+        self.page.as_ref().map_or((0.0, 0.0), |p| p.viewport_scroll_end())
     }
 
     /// The UI scrolled the page.
     fn on_ui_scroll(&mut self, x: f32, y: f32) {
-        let (mx, my) = self.max_scroll();
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let (end_x, end_y) = self.scroll_end();
+        let (x, y) = (clamp_scroll(x, end_x), clamp_scroll(y, end_y));
         if (x, y) == self.scroll {
             return;
         }
@@ -2336,8 +2335,8 @@ impl Worker {
     /// Scroll requested by the page itself (keys, find, focus, scripts):
     /// apply it and tell the UI.
     fn set_scroll(&mut self, x: f32, y: f32) {
-        let (mx, my) = self.max_scroll();
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let (end_x, end_y) = self.scroll_end();
+        let (x, y) = (clamp_scroll(x, end_x), clamp_scroll(y, end_y));
         if (x, y) == self.scroll {
             return;
         }
@@ -3511,6 +3510,7 @@ impl Worker {
             scale: s,
             scroll: (sx, sy),
             content: (page.content_width(), page.content_height()),
+            min_scroll_x: page.viewport_scroll_end().0.min(0.0),
             background: if page.background.a > 0 { page.background } else { Color::WHITE },
             scroll_containers: Arc::new(containers),
             blocked_buttons: Arc::new(blocked_buttons),
@@ -3746,9 +3746,10 @@ impl Worker {
                 self.engine.set_page_scroll(page, x, y);
             }
             let (x, y) = self.scroll;
-            let (mx, my) = self.max_scroll();
-            if x > mx || y > my {
-                self.set_scroll(x.min(mx), y.min(my));
+            let (end_x, end_y) = self.scroll_end();
+            let (nx, ny) = (clamp_scroll(x, end_x), y.min(end_y));
+            if (nx, ny) != (x, y) {
+                self.set_scroll(nx, ny);
             }
             if !self.find.query.is_empty() {
                 self.refresh_find(false);
@@ -4650,6 +4651,7 @@ fn tiled_layer_input<'a>(page: &'a Page, runs: &'a [(LayerKind, std::ops::Range<
         scrollers: &page.display_list.scrollers,
         animated,
         content: (page.content_width(), page.content_height()),
+        min_scroll_x: page.viewport_scroll_end().0.min(0.0),
         page_scroll: page.page_scroll,
         viewport_css: (page.viewport.width, page.viewport.height),
     }

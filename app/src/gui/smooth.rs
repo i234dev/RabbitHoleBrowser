@@ -49,8 +49,8 @@ impl ScrollAnim {
     }
 
     /// Keep the target inside the scrollable range.
-    pub fn clamp_target(&mut self, max: (f32, f32)) {
-        self.target = (self.target.0.clamp(0.0, max.0.max(0.0)), self.target.1.clamp(0.0, max.1.max(0.0)));
+    pub fn clamp_target(&mut self, min_x: f32, max: (f32, f32)) {
+        self.target = (self.target.0.clamp(min_x.min(0.0), max.0.max(0.0)), self.target.1.clamp(0.0, max.1.max(0.0)));
     }
 }
 
@@ -78,7 +78,7 @@ mod tests {
         assert_eq!(a.target, (0.0, 200.0));
         let p = a.position(t0 + DURATION / 2);
         assert!(p.1 > 50.0, "continues from where it was: {p:?}");
-        a.clamp_target((0.0, 150.0));
+        a.clamp_target(0.0, (0.0, 150.0));
         assert_eq!(a.target, (0.0, 150.0));
     }
 }

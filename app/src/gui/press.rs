@@ -157,7 +157,7 @@ mod tests {
             origin: (0.0, 0.0),
             scale: 1.0,
             scroll: (0.0, 0.0),
-            content: (1200.0, 3000.0),
+            content: (1200.0, 3000.0), min_scroll_x: 0.0,
             background: Color::rgb(0x20, 0x20, 0x20),
             #[cfg(target_os = "android")]
             hold_scroll: false,
