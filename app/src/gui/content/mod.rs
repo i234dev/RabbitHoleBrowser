@@ -260,6 +260,10 @@ pub enum ToContent {
     /// and touch events. `seq` numbers the finger's messages; a cancelable
     /// `Start` or `Move` is answered with `FromContent::TouchAck`.
     Touch { seq: u32, phase: TouchPhase, id: u32, x: f32, y: f32, mods: Modifiers, cancelable: bool },
+    /// Something drives the user's scroll (a finger, a grabbed scrollbar, a
+    /// fling, a wheel animation), or no longer does: only then do scrollers
+    /// snap and fire `scrollend`.
+    ScrollHeld(bool),
     /// The browser took the finger's gesture (a pan): the page sees
     /// `pointercancel`; touch events go on without a way to cancel them.
     TouchPointerCancel { id: u32, mods: Modifiers },

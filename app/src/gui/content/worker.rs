@@ -532,6 +532,8 @@ struct Worker {
     press: Option<Press>,
     find: Find,
     last_scroll_dispatch: Instant,
+    /// Positions sent to the UI that it has not repeated yet.
+    asked_scrolls: std::collections::VecDeque<(f32, f32)>,
     settle_pending: Option<SettlePending>,
     /// When the last document was committed, until its first frame is sent
     /// (Android memory diagnostics).
@@ -711,6 +713,7 @@ impl Worker {
             press: None,
             find: Find::default(),
             last_scroll_dispatch: Instant::now(),
+            asked_scrolls: Default::default(),
             settle_pending: None,
             #[cfg(target_os = "android")]
             commit_at: None,
@@ -1536,6 +1539,9 @@ impl Worker {
                 }
             }
             ToContent::Scroll { x, y } => self.on_ui_scroll(x, y),
+            ToContent::ScrollHeld(held) => {
+                if let Some(page) = self.page.as_mut() { self.engine.hold_user_scroll(page, held); }
+            }
             ToContent::PointerMove { x, y, mods } => self.pointer_move(x, y, mods),
             ToContent::PointerLeave { mods } => self.pointer_leave(mods),
             ToContent::PointerDown { x, y, button, mods, click_count } => self.pointer_down(x, y, button, mods, click_count),
@@ -2221,6 +2227,7 @@ impl Worker {
         self.find.current = 0;
         self.scroll = (0.0, 0.0);
         self.scrolled_containers.clear();
+        self.asked_scrolls.clear();
         self.painted = None;
         self.reset_scale_tracking();
         self.cache = None;
@@ -2453,6 +2460,15 @@ impl Worker {
     fn on_ui_scroll(&mut self, x: f32, y: f32) {
         let (end_x, end_y) = self.scroll_end();
         let (x, y) = (clamp_scroll(x, end_x), clamp_scroll(y, end_y));
+        // The UI repeats what the page asked for. A repetition with a newer
+        // request behind it is out of date, and none is a scroll of the user.
+        let echo = self.asked_scrolls.iter().position(|&asked| asked == (x, y));
+        if let Some(i) = echo {
+            self.asked_scrolls.drain(..=i);
+            if !self.asked_scrolls.is_empty() {
+                return;
+            }
+        }
         if (x, y) == self.scroll {
             return;
         }
@@ -2471,7 +2487,11 @@ impl Worker {
         }
         self.scroll = (x, y);
         if let Some(page) = self.page.as_mut() {
-            self.engine.set_page_scroll(page, x, y);
+            if echo.is_some() {
+                self.engine.set_page_scroll(page, x, y);
+            } else {
+                self.engine.user_scroll_page(page, x, y);
+            }
         }
         if self.needs_repaint_at_scroll() {
             self.dirty = true;
@@ -2492,12 +2512,21 @@ impl Worker {
             self.engine.set_page_scroll(page, x, y);
         }
         self.dirty = true;
-        self.send(FromContent::ScrollTo { x, y });
+        self.ask_scroll(x, y);
         // Coordinates change now; scroll is an event-loop notification. A
         // handler can request another position after >16ms: dispatching here
         // would recursively enter it again from apply_outcome, before input,
         // painting or load-time script continuation can get another turn.
         self.scroll_event_pending = true;
+    }
+
+    /// Ask the UI to scroll the page; it repeats the position as a `Scroll`.
+    fn ask_scroll(&mut self, x: f32, y: f32) {
+        if self.asked_scrolls.len() == 8 {
+            self.asked_scrolls.pop_front();
+        }
+        self.asked_scrolls.push_back((x, y));
+        self.send(FromContent::ScrollTo { x, y });
     }
 
     fn dispatch_scroll_event(&mut self) {
@@ -2641,7 +2670,7 @@ impl Worker {
         }
         self.scroll = (x, y);
         self.dirty = true;
-        self.send(FromContent::ScrollTo { x, y });
+        self.ask_scroll(x, y);
     }
 
     /// Ensure a document rect is visible (vertically).

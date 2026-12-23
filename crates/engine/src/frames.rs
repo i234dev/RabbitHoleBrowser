@@ -3271,7 +3271,7 @@ impl Engine {
             let nx = rabbithole_layout::tree::clamp_scroll(sx + dx, end_x);
             let ny = rabbithole_layout::tree::clamp_scroll(sy + dy, end_y);
             if (nx, ny) != (sx, sy) {
-                self.set_page_scroll(child, nx, ny);
+                self.user_scroll_page(child, nx, ny);
                 true
             } else {
                 false

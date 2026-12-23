@@ -124,6 +124,14 @@ pub struct TouchState {
     rect: Option<(i32, i32, i32, i32)>,
 }
 
+impl TouchState {
+    /// A finger or a fling is scrolling the page or something in it.
+    pub(crate) fn scrolls_page(&self) -> bool {
+        self.fling.is_some() && self.route != TouchRoute::Popup
+            || self.finger.is_some_and(|f| f.dragging && f.on_page && !f.popup && !f.page_owned)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WindowGeometry {
     pub full: PhysicalSize<u32>,

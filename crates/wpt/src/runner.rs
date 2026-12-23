@@ -259,7 +259,7 @@ fn user_scroll(engine: &Engine, page: &mut Page, at: (f32, f32), dx: f32, dy: f3
     let (sx, sy) = page.page_scroll;
     let to = ((sx + dx).clamp(0.0, max.0), (sy + dy).clamp(0.0, max.1));
     if to != (sx, sy) {
-        engine.set_page_scroll(page, to.0, to.1);
+        engine.user_scroll_page(page, to.0, to.1);
         let _ = engine.dispatch_window_event(page, "scroll");
     }
 }
@@ -298,6 +298,7 @@ fn touch_action_step(engine: &Engine, page: &mut Page, m: rabbithole_engine::Mod
                         f.owner = TouchOwner::Page;
                     } else {
                         f.owner = TouchOwner::Browser;
+                        engine.hold_user_scroll(page, true);
                         let _ = engine.touch_pointer_cancel(page, f.id, m);
                         f.last_scroll = f.start;
                         touch_pan(engine, page, f);
@@ -317,6 +318,7 @@ fn touch_action_step(engine: &Engine, page: &mut Page, m: rabbithole_engine::Mod
         }
         "pointerUp" if f.down => {
             f.down = false;
+            engine.hold_user_scroll(page, false);
             engine.touch(page, TouchPhase::End, f.id, f.pos.0, f.pos.1, m, f.owner != TouchOwner::Browser);
             if f.owner == TouchOwner::Undecided {
                 // A tap: the compatibility mouse events (swallowed by the
@@ -336,6 +338,7 @@ fn touch_action_step(engine: &Engine, page: &mut Page, m: rabbithole_engine::Mod
         }
         "pointerCancel" if f.down => {
             f.down = false;
+            engine.hold_user_scroll(page, false);
             if f.owner != TouchOwner::Browser {
                 let _ = engine.touch_pointer_cancel(page, f.id, m);
             }
