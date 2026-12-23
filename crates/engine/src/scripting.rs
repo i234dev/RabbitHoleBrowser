@@ -251,6 +251,9 @@ struct AsyncScriptFetch {
 
 /// Async scripts share a fetch per URL and fallback encoding.
 struct AsyncScriptLoads {
+    /// Bound to the document, like the loader of its other scripts.
+    loader: Loader,
+    initiator: Url,
     queued: VecDeque<(Url, Vec<ScriptSource>)>,
     in_flight: Vec<AsyncScriptFetch>,
     ready: VecDeque<ScriptSource>,
@@ -258,8 +261,10 @@ struct AsyncScriptLoads {
 }
 
 impl AsyncScriptLoads {
-    fn new(scripts: Vec<ScriptSource>, loader: &Loader, initiator: &Url) -> Self {
+    fn new(scripts: Vec<ScriptSource>, loader: Loader) -> Option<Self> {
         let mut loads = Self {
+            initiator: loader.initiator.clone()?,
+            loader,
             queued: VecDeque::new(),
             in_flight: Vec::new(),
             ready: VecDeque::new(),
@@ -278,21 +283,21 @@ impl AsyncScriptLoads {
             });
             loads.queued[index].1.push(script);
         }
-        loads.start_fetches(loader, initiator);
-        loads
+        loads.start_fetches();
+        Some(loads)
     }
 
-    fn start_fetches(&mut self, loader: &Loader, initiator: &Url) {
+    fn start_fetches(&mut self) {
         const MAX_CONCURRENT_SCRIPTS: usize = 6;
         while self.in_flight.len() < MAX_CONCURRENT_SCRIPTS {
             let Some((url, scripts)) = self.queued.pop_front() else { break };
             // Grouped by what the request depends on: any of them will do.
-            let response = loader.fetch_async_script(url, initiator, &scripts[0]);
+            let response = self.loader.fetch_async_script(url, &self.initiator, &scripts[0]);
             self.in_flight.push(AsyncScriptFetch { scripts, response });
         }
     }
 
-    fn poll(&mut self, loader: &Loader, initiator: &Url, now: f64) {
+    fn poll(&mut self, now: f64) {
         if self.in_flight.is_empty() || now < self.next_poll {
             return;
         }
@@ -310,7 +315,7 @@ impl AsyncScriptLoads {
             }
             false
         });
-        self.start_fetches(loader, initiator);
+        self.start_fetches();
     }
 
     fn is_empty(&self) -> bool {
@@ -561,6 +566,14 @@ pub struct EngineEnv<'a> {
 }
 
 impl EngineEnv<'_> {
+    /// The engine's fetcher for requests of this document.
+    fn page_fetcher(&self) -> rabbithole_net::Fetcher {
+        let mut fetcher = self.engine.loader.fetcher.clone();
+        fetcher.local_files = crate::page_files(self.page.local_files);
+        crate::report_timings_to(&mut fetcher, &self.page.resource_timings);
+        fetcher
+    }
+
     /// A frame is as large as its owner's layout makes it: bring that up to
     /// date, then take the frame's content box as the viewport.
     fn sync_frame_viewport(&mut self) {
@@ -749,15 +762,6 @@ fn resource_timing_record(e: rabbithole_net::TimingEvent, origin: &str, clock: s
         status: if readable { e.status } else { 0 },
         content_type: if readable { e.content_type } else { String::new() },
         detail,
-    }
-}
-
-impl EngineEnv<'_> {
-    /// The fetcher for this document's requests.
-    fn document_fetcher(&self) -> rabbithole_net::Fetcher {
-        let mut fetcher = self.engine.loader.fetcher.clone();
-        crate::report_timings_to(&mut fetcher, &self.page.resource_timings);
-        fetcher
     }
 }
 
@@ -1425,7 +1429,7 @@ impl HostEnv for EngineEnv<'_> {
         }
         // Waiting for the network is not script time.
         let t = std::time::Instant::now();
-        let r = self.document_fetcher().request(&req).map_err(|e| e.to_string());
+        let r = self.page_fetcher().request(&req).map_err(|e| e.to_string());
         rabbithole_script::exclude_from_watchdog(t.elapsed());
         r
     }
@@ -1434,7 +1438,7 @@ impl HostEnv for EngineEnv<'_> {
         if !req.url.is_http() {
             return None;
         }
-        let fetcher = self.document_fetcher();
+        let fetcher = self.page_fetcher();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(fetcher.request(&req).map_err(|e| e.to_string()));
@@ -1446,7 +1450,7 @@ impl HostEnv for EngineEnv<'_> {
         if !req.url.is_http() {
             return None;
         }
-        let fetcher = self.document_fetcher();
+        let fetcher = self.page_fetcher();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = fetcher.request(&req).map_err(|error| error.to_string());
@@ -1456,12 +1460,10 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn fetch_background_stream(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         self.stamp_client(&mut req);
-        req.url.is_http().then(|| self.document_fetcher().fetch_api_stream_async(req))
+        req.url.is_http().then(|| self.page_fetcher().fetch_api_stream_async(req))
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
-        let mut fetcher = self.document_fetcher();
-        fetcher.local_files = self.page.local_files;
-        Some(fetcher)
+        Some(self.page_fetcher())
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
         Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, &self.page.client(), None))
@@ -2451,7 +2453,7 @@ impl Engine {
             }
         }
         if !asyncs.is_empty() {
-            page.script.async_scripts = Some(Box::new(AsyncScriptLoads::new(asyncs, &self.script_loader(page), &page.url)));
+            page.script.async_scripts = AsyncScriptLoads::new(asyncs, self.loader.bound_to(page)).map(Box::new);
         }
         page.script.pending_scripts = Some(classic.into_iter().chain(deferred).collect());
         true
@@ -2645,13 +2647,6 @@ impl Engine {
         }
     }
 
-    /// The engine's loader, reporting to the page's Resource Timing.
-    fn script_loader(&self, page: &Page) -> Loader {
-        let mut loader = self.loader.clone();
-        crate::report_timings_to(&mut loader.fetcher, &page.resource_timings);
-        loader
-    }
-
     fn tick_async_scripts(&self, page: &mut Page) -> ScriptOutcome {
         if page.script.pending_scripts.is_some() || page.script.host.is_none() {
             return ScriptOutcome::default();
@@ -2659,10 +2654,9 @@ impl Engine {
         if page.script.async_scripts.is_none() {
             return ScriptOutcome::default();
         }
-        let loader = self.script_loader(page);
         let Some(loads) = page.script.async_scripts.as_mut() else { return ScriptOutcome::default() };
         let now = self.start.elapsed().as_secs_f64() * 1000.0;
-        loads.poll(&loader, &page.url, now);
+        loads.poll(now);
         let Some(script) = loads.ready.pop_front() else { return ScriptOutcome::default() };
         let mut host = page.script.host.take().expect("checked above");
         Self::run_load_time_script(&mut host, &mut EngineEnv { engine: self, page }, script);

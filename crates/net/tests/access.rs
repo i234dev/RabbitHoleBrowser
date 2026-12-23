@@ -63,7 +63,10 @@ fn every_spelling_of_loopback_is_refused_before_connecting() {
         refused(fetcher.request(&Request::get(target)), "--allow-local");
         // The connector decides on its own, on the address it would use.
         let direct = connect_with("http", host, port, Alpn::Http1, Duration::from_secs(5), Some(&policy));
-        assert_eq!(direct.err().unwrap_or_else(|| panic!("{host} connected")).kind(), std::io::ErrorKind::PermissionDenied, "{host}");
+        let error = direct.err().unwrap_or_else(|| panic!("{host} connected"));
+        // The Windows resolver does not know the abbreviated forms at all.
+        let unresolved = cfg!(windows) && host.starts_with(|c: char| c.is_ascii_digit()) && host.parse::<std::net::Ipv4Addr>().is_err();
+        assert!(unresolved || error.kind() == std::io::ErrorKind::PermissionDenied, "{host}: {error}");
     }
     forbidden.untouched();
 }
