@@ -1173,6 +1173,17 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
     /// every load of it; the user's own request stays the user's.
     #[test]
     fn a_pages_link_to_the_reader_view_is_the_pages_request() {
+        reader_address_requests();
+    }
+
+    #[test]
+    fn a_reader_address_keeps_who_asked_with_renderer_processes() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        reader_address_requests();
+    }
+
+    /// The article of a reader address is fetched for whoever asked for it.
+    fn reader_address_requests() {
         let (port, seen) = reader_server("file:///none".to_string());
         let mut s = Session::new(None, false).unwrap();
         let typed = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&format!("http://localhost:{port}/typed")).unwrap());

@@ -120,11 +120,29 @@ impl DocumentState {
                 }
                 request
             }
-            None => self.rebuild(source, scope),
+            None => match self.reader_article(source) {
+                Some(request) => request,
+                None => self.rebuild(source, scope),
+            },
         };
         request.dest = Destination::Document;
         self.loading = None;
         request
+    }
+
+    /// A reader address the browser sent also asks, once, for its article: the
+    /// renderer loads that one itself when it does not have it.
+    fn reader_article(&mut self, source: &Request) -> Option<Request> {
+        let client = self.issued.as_ref().filter(|issued| {
+            source.method == "GET" && issued.url.scheme == "about" && issued.url.path == "reader"
+                && crate::gui::reader_page::source_of(&issued.url, issued.client()).is_some_and(|url| url == source.url)
+        })?.client().clone();
+        self.issued = None;
+        let mut request = Request::get(source.url.clone()).from_client(client);
+        if matches!(source.cache, CacheMode::Reload | CacheMode::NoCache) {
+            request.cache = source.cache;
+        }
+        Some(request)
     }
 
     /// The browser runs `request` for the tab. Only a web address it accepted
@@ -268,6 +286,26 @@ mod tests {
             let mut state = DocumentState::default();
             state.sent(&ToContent::ShowReader { source, push_history: true, client: client.clone() });
             assert_eq!(state.commit(&shown, &scope).expect("issued").client, client);
+        }
+    }
+
+    #[test]
+    fn a_reader_address_stands_once_for_its_own_article() {
+        let scope = Scope::new(vec!["https://a.test".into()], true);
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let source = url("https://a.test/article");
+        let sent = || {
+            let mut state = DocumentState::default();
+            let shown = Url::parse(&crate::gui::reader_page::address(&source)).unwrap();
+            state.sent(&ToContent::Navigate { request: Request::get(shown).from_client(Initiator::Browser), push_history: true });
+            state
+        };
+        let article = Request::get(source.clone());
+        let mut state = sent();
+        assert_eq!(*state.fetch_for(&article, &scope).client(), Initiator::Browser);
+        assert_ne!(*state.fetch_for(&article, &scope).client(), Initiator::Browser, "once");
+        for other in [Request::get(url("https://a.test/other")), Request::new("POST", source.clone())] {
+            assert_ne!(*sent().fetch_for(&other, &scope).client(), Initiator::Browser);
         }
     }
 }
