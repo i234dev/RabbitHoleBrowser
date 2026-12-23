@@ -11,6 +11,7 @@ mod broker;
 mod disk;
 
 pub use broker::{CacheBroker, CacheCall, CacheReply};
+pub(crate) use broker::encode_meta;
 
 /// Cache Storage data budgets. Encoded UTF-8 keys, records, names and origin
 /// strings are charged. Entry and cache counts also bound container overhead.

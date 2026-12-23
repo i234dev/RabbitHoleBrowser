@@ -848,16 +848,6 @@ fn cache_batch_strings(realm: &mut Realm, value: Value) -> JsResult<Vec<String>>
     }
     values.into_iter().map(|value| realm.to_rust_string(value)).collect()
 }
-/// `meta` with its `response` member written from `record`.
-fn cache_meta(meta: &str, record: &crate::fetch::ResponseRecord) -> Option<String> {
-    let mut meta: serde_json::Value = serde_json::from_str(meta).ok()?;
-    meta.as_object_mut()?.insert("response".into(), serde_json::json!({
-        "status": record.status, "statusText": record.status_text, "headers": record.headers,
-        "url": record.url, "type": record.ty, "redirected": record.redirected,
-    }));
-    Some(meta.to_string())
-}
-
 /// The response record stored in `meta`.
 fn cache_record(meta: &str) -> Option<crate::fetch::ResponseRecord> {
     let meta: serde_json::Value = serde_json::from_str(meta).ok()?;
@@ -891,7 +881,7 @@ fn cache_batch_operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResul
         let capture = item.as_object().and_then(|o| realm.host_data::<crate::fetch::CacheCapture>(o));
         let Some(capture) = capture else { return Err(realm.throw_type_error("Invalid Cache Storage batch")) };
         bodies.push(capture.body.clone());
-        *meta = cache_meta(meta, &capture.record).ok_or_else(|| realm.throw_type_error("Invalid Cache Storage batch"))?;
+        *meta = crate::cache_storage::encode_meta(meta, &capture.record).ok_or_else(|| realm.throw_type_error("Invalid Cache Storage batch"))?;
     }
     let (store, origin) = cache_for(realm)?;
     let puts = keys.into_iter().zip(urls).zip(metas).zip(bodies).map(|(((key, url), meta), body)| CacheEntry { key, url, meta, body: body.into() }).collect();
