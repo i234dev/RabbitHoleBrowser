@@ -431,3 +431,42 @@ fn an_object_url_frame_inside_srcdoc_inherits_origin_and_policies() {
     wait(&engine, &mut page, "window.got !== null");
     assert_eq!(eval(&engine, &mut page, "got"), format!("{own},secret,no-eval,false,true"));
 }
+
+#[test]
+fn document_open_from_an_inherited_frame_keeps_the_origins() {
+    let (own, _) = serve(|path| match path {
+        "/blank" => ("text/html", "<!doctype html><body><iframe></iframe>".to_string()),
+        _ => ("text/html", "<!doctype html><body><iframe srcdoc=\"<body>\"></iframe>".to_string()),
+    });
+    let report = "(async () => { window.got = [origin, localStorage.getItem('k'), sessionStorage.getItem('k'), \
+        await (await fetch(window.made)).text(), URL.createObjectURL(new Blob([])).startsWith('blob:' + origin)].join(); })()";
+    for path in ["/blank", "/srcdoc"] {
+        let mut engine = engine();
+        let mut a = engine.load(&format!("{own}{path}"), VIEWPORT).unwrap();
+        wait(&engine, &mut a, "document.querySelector('iframe').contentDocument.body !== null");
+        eval(&engine, &mut a, "localStorage.setItem('k', 'l'); sessionStorage.setItem('k', 's'); window.made = URL.createObjectURL(new Blob(['b'])); \
+            const d = document.querySelector('iframe').contentDocument; const s = d.createElement('script'); \
+            s.textContent = 'parent.document.open()'; d.body.append(s)");
+        wait(&engine, &mut a, "document.querySelector('iframe') === null");
+        assert_ne!(eval(&engine, &mut a, "document.URL"), format!("{own}{path}"), "the frame is the caller");
+        eval(&engine, &mut a, "document.write('<body><p>written</p>'); document.close()");
+        eval(&engine, &mut a, report);
+        wait(&engine, &mut a, "window.got !== undefined");
+        assert_eq!(eval(&engine, &mut a, "got"), format!("{own},l,s,b,true"), "{path}");
+        assert_eq!(eval(&engine, &mut a, "document.body.textContent"), "written", "{path}");
+    }
+}
+
+/// The reverse direction: a frame's document keeps its creator's origin when
+/// the creator opens it.
+#[test]
+fn document_open_of_an_inherited_frame_by_its_creator_keeps_the_origin() {
+    let (own, _) = serve(|_| ("text/html", "<!doctype html><body><iframe></iframe><iframe srcdoc=\"<body>\"></iframe>".to_string()));
+    let mut engine = engine();
+    let mut a = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut a, "frames[1].document.body !== null && frames[1].document.URL === 'about:srcdoc'");
+    eval(&engine, &mut a, "localStorage.setItem('k', 'l'); for (const f of document.querySelectorAll('iframe')) { \
+        const d = f.contentDocument; d.open(); d.write('<script>parent.document.title += [origin, localStorage.getItem(\"k\")].join() + \";\"</scr' + 'ipt>'); d.close(); }");
+    wait(&engine, &mut a, "document.title.split(';').length === 3");
+    assert_eq!(eval(&engine, &mut a, "document.title"), format!("{own},l;{own},l;"));
+}
