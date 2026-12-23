@@ -1400,10 +1400,11 @@ mod tests {
         ] {
             same(&m);
         }
-        let req = Request::get(url("https://a.example.test/")).with_header("x", "y");
+        // What crosses the wire names its client; an unset one arrives as opaque.
+        let req = Request::get(url("https://a.example.test/")).with_header("x", "y").from_client(Default::default());
         for m in [
             ToBrowser::NetStart { id: 1, req, cancellable: true, has_redirect_check: true },
-            ToBrowser::NetStartNav { id: 2, tab: 3, epoch: 4, req: Request::post(url("https://a.example.test/f"), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: b"x".to_vec() }), cancellable: false, has_redirect_check: false },
+            ToBrowser::NetStartNav { id: 2, tab: 3, epoch: 4, req: Request::post(url("https://a.example.test/f"), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: b"x".to_vec() }).from_client(Default::default()), cancellable: false, has_redirect_check: false },
             ToBrowser::NetAck { id: 1, bytes: 65536 },
             ToBrowser::NetCancel { id: 1 },
             ToBrowser::RedirectCheckReply { id: 1, allow: false },

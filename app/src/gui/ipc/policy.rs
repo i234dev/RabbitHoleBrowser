@@ -289,7 +289,7 @@ mod tests {
 
     fn req(url: &str, dest: Destination, initiator: Option<&str>) -> Request {
         let mut r = Request::get(u(url)).with_dest(dest);
-        r.set_client(initiator.map_or_else(Default::default, |i| net::Initiator::of(&u(i))));
+        if let Some(initiator) = initiator { r.set_client(net::Initiator::of(&u(initiator))); }
         r
     }
 

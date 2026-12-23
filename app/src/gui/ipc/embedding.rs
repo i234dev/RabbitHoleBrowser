@@ -370,7 +370,7 @@ impl Decode for Snapshot {
             };
             let ancestors = read_ancestors(r)?;
             let name = read_text(r, MAX_NAME)?;
-            if referrer { if let Some(origin) = origin_url(&ancestors[0]) { request = request.with_referer(origin); } }
+            if referrer { if let Some(origin) = origin_url(&ancestors[0]) { request.set_client(Initiator::of(&origin)); request = request.with_referer(origin); } }
             let scripts_disabled = bool::decode(r)?;
             let forms_disabled = bool::decode(r)?;
             let origin_sandboxed = bool::decode(r)?;
