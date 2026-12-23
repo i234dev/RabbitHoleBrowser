@@ -369,7 +369,7 @@ mod tests {
         assert!(fetcher.request(&about).unwrap_err().to_string().contains("Not allowed"));
         let mut local = fetcher.clone();
         local.local_files = LocalFiles::Document;
-        about.initiator = Some(url("about:blank"));
+        about.set_client(Initiator::of(&url("about:blank")));
         assert!(!local.request(&about).map_or_else(|e| e.to_string(), |_| String::new()).contains("Not allowed"));
         for web in ["http://example.test/", "https://example.test/", "data:text/html,a", "blob:http://example.test/1"] {
             assert!(!may_load_file(&Initiator::of(&url(web))), "{web}");
