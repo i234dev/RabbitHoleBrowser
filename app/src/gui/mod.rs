@@ -457,10 +457,11 @@ pub struct App {
 
 /// May a document whose requests are `client`'s send the browser to `url`?
 /// The tab it is in does not count: a web frame of a local file or of one of
-/// the browser's pages is still the web.
+/// the browser's pages is still the web. The reader view of a local file may
+/// go back to that file and no other.
 pub(crate) fn client_may_open(client: &Initiator, url: &Url) -> bool {
     let local = *client == Initiator::Browser
-        || client.creator().is_some_and(|from| from.scheme == "file" || Initiator::is_browser_page(from));
+        || client.creator().is_some_and(|from| from.scheme == "file" || Initiator::is_browser_page(from) || reader_of(from, url));
     local || match url.scheme.as_str() {
         "file" | "rabbithole" => false,
         _ => true,

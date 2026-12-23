@@ -1233,7 +1233,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         let dir = std::env::temp_dir().join(format!("rh-reader-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let text = "FILEWORDS of a local article, with commas, and enough words to be one. ".repeat(8);
-        std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><p>{text}</p></article>")).unwrap();
+        std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><iframe src='b.html'></iframe><p>{text}</p></article>")).unwrap();
         let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
         let (port, seen) = reader_server(file.clone());
         let mut s = Session::new(None, false).unwrap();
@@ -1712,7 +1712,8 @@ mod reader_original_tests {
         let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
         let reader = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&file).unwrap());
         let mut s = Session::new(None, false).unwrap();
-        let click = "expect-url about:reader\nclick-text View original\nwait 3\nexpect-url a.html";
+        // No frame gets into the view, to borrow what it may open.
+        let click = "expect-url about:reader\nexpect-eval document.querySelectorAll('iframe,frame').length 0\nclick-text View original\nwait 3\nexpect-url a.html";
         let shows_file = |s: &Session| s.app.tabs[s.app.active].current_url.as_ref().is_some_and(|u| u.scheme == "file");
         // The reader button on the open file.
         assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 1")), 0);
@@ -1729,6 +1730,31 @@ mod reader_original_tests {
         assert!(!s.app.accepts_page_link(idx, &other, false), "another file");
         s.finish();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_reader_view_of_a_file_may_open_that_file() {
+        use rabbithole_engine::net::{Initiator, Url};
+        let url = |u: &str| Url::parse_absolute(u).unwrap();
+        let reader = |of: &str| Initiator::Opaque(Some(url(&crate::gui::reader_page::address(&url(of)))));
+        let may = |client: &Initiator, to: &str| crate::gui::client_may_open(client, &url(to));
+        let file = "file:///tmp/a.html";
+        assert!(may(&reader(file), file));
+        assert!(may(&reader(file), "file:///tmp/a.html#part"));
+        assert!(!may(&reader(file), "file:///tmp/b.html"));
+        assert!(!may(&reader(file), "rabbithole://history/clear"));
+        for client in [
+            reader("https://a.test/"),
+            Initiator::page("https://a.test").unwrap(),
+            Initiator::Opaque(Some(url("https://a.test/reader?url=file%3A%2F%2F%2Ftmp%2Fa.html"))),
+            Initiator::Opaque(Some(url("about:blank?url=file%3A%2F%2F%2Ftmp%2Fa.html"))),
+            Initiator::Opaque(Some(url("data:text/html,reader?url=file:///tmp/a.html"))),
+            Initiator::Opaque(None),
+            // A web frame, wherever it is.
+            Initiator::of_document("https://a.test", &url("https://a.test/frame")),
+        ] {
+            assert!(!may(&client, file), "{client:?}");
+        }
     }
 
     #[test]
