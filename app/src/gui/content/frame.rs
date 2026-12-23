@@ -420,7 +420,7 @@ impl Frame {
         // A zoom change is shown at the old scale until the repaint.
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let x = area.x + ((self.origin.0 - scroll.0) * s).round();
-        let y = area.y + ((self.origin.1 - scroll.1) * s).round();
+        let y = area.y + canvas_offset(self.origin.1, scroll.1, s);
         (s, x, y)
     }
 
@@ -428,7 +428,7 @@ impl Frame {
     /// painted for, whole device px (the anchor of sticky layers).
     pub(crate) fn painted_origin(&self, area: Rect, s: f32) -> (i32, i32) {
         let x = area.x + ((self.origin.0 - self.scroll.0) * s).round();
-        let y = area.y + ((self.origin.1 - self.scroll.1) * s).round();
+        let y = area.y + canvas_offset(self.origin.1, self.scroll.1, s);
         (x as i32, y as i32)
     }
 
@@ -658,6 +658,15 @@ pub(crate) fn clip_ints(dw: u32, dh: u32, clip: Rect) -> Option<(i32, i32, i32, 
     let cx1 = (clip.right().ceil() as i32).min(dw as i32);
     let cy1 = (clip.bottom().ceil() as i32).min(dh as i32);
     Some((cx0, cy0, cx1, cy1))
+}
+
+/// Device rows from the top of the window to the top of a canvas painted from
+/// `origin` (CSS px, on a whole device row) when the page is scrolled to
+/// `scroll`. Each position is rounded on its own, so the row shown does not
+/// depend on where the canvas starts: rounding their difference put it one row
+/// apart between canvases when the scroll was on half a device pixel.
+pub(super) fn canvas_offset(origin: f32, scroll: f32, scale: f32) -> f32 {
+    (origin * scale).round() - (scroll * scale).round()
 }
 
 /// Copy the base layer's tiles to `dst`, the window's corner at (x, y), only inside `clip`.
