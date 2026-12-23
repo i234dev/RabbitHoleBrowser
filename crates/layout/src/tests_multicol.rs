@@ -1537,3 +1537,28 @@ fn gap_decorations_follow_a_grid_across_columns() {
     let rules: Vec<_> = fx.find(&tree, "g").col_rules.as_deref().unwrap().iter().map(|r| r.rect).collect();
     assert_eq!(rules, [Rect::new(39.0, 0.0, 2.0, 130.0)]);
 }
+
+#[test]
+fn gap_rules_of_many_tracks_are_painted_in_linear_time() {
+    let fx = Fx::new(r#"<div id=mc style="columns:1; width:10px; height:10px; column-gap:2px; column-fill:auto; column-rule:2px solid">
+        <div style="height:200000px"></div></div>
+        <div id=g style="display:grid; grid-template-columns:repeat(4, 10px); grid-auto-rows:10px; gap:2px; column-rule:2px solid; row-rule:2px solid"></div>"#);
+    let tree = fx.layout();
+    let style = |id: &str| fx.find(&tree, id).style.clone();
+    let tracks = |n: usize| -> Vec<(f32, f32)> { (0..n).map(|k| (k as f32 * 12.0, 10.0)).collect() };
+
+    let t = std::time::Instant::now();
+    let columns = crate::gap_rules::multicol(&style("mc"), &tracks(20000), &tracks(1), &[20000], (0.0, 0.0), 10.0, false);
+    let multicol = t.elapsed();
+    let areas: Vec<_> = (0..5000).flat_map(|r| (0..4).map(move |c| (c, c + 1, r, r + 1))).collect();
+    let t = std::time::Instant::now();
+    let grid = crate::gap_rules::grid(&style("g"), &tracks(4), &tracks(5000), &areas, (0.0, 0.0), 46.0, false);
+    let grid_time = t.elapsed();
+
+    assert_eq!(columns.len(), 19999);
+    // Three column rules over all the rows and 4999 row rules.
+    assert_eq!(grid.len(), 3 + 4999);
+    // (A scan of every item for every cell takes seconds for either.)
+    let limit = std::time::Duration::from_millis(500);
+    assert!(multicol < limit && grid_time < limit, "{multicol:?} {grid_time:?}");
+}
