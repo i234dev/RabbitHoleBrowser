@@ -648,6 +648,7 @@ impl ScriptHost {
             realm.new_private_symbol(rabbithole_js::JsStr::new("URLSearchParams.url")),
         );
         let state = Rc::new(RefCell::new(HostState {
+            has_been_active: false,
             indexed_db: None,
             wrappers: HashMap::default(),
             frame_retirement_epoch: 0,

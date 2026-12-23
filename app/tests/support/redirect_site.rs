@@ -46,6 +46,48 @@ onload = () => setTimeout(() => window.result = [blocked.sort(), events.sort(), 
 </script><link rel=stylesheet href="/r/link"><link rel=preload as=style href="/r/preload"><style>@import '/r/import';
 @font-face { font-family: f; src: url(/r/font) } body { font-family: f }</style><body>x<img src="/r/img"><iframe src="/r/frame"></iframe><script src="/r/markup"></script>"#;
 
+/// The requests `/violations` does not make. The result lists the URLs
+/// violations named, then what script was told.
+const OTHERS: &str = r#"<!doctype html><script>
+window.result = 'pending';
+const blocked = [], told = [];
+const own = u => u.replace(location.origin, '');
+document.addEventListener('securitypolicyviolation', e => { blocked.push(own(e.blockedURI)); done(); });
+function fail(name, message) { told.push(name + ':' + own(String(message ?? ''))); done(); }
+function done() {
+  if (told.length < 4) return;
+  window.result = [blocked.sort().join(','), told.sort().join(',')].join('|').replace(/ /g, '_');
+}
+onload = () => {
+  const ws = new WebSocket(location.origin.replace('http', 'ws') + '/r/socket'); ws.onerror = e => fail('socket', e.message);
+  const es = new EventSource('/r/events'); es.onerror = e => { es.close(); fail('events', e.message); };
+  const media = new Audio('/r/media'); media.onerror = () => fail('media', media.error.message);
+  new Worker('/imports.js').onmessage = e => fail('imports', e.data);
+};
+</script>"#;
+
+/// Requests of a page a service worker controls but leaves to the network.
+const CONTROLLED: &str = r#"<!doctype html><script>
+window.result = 'pending';
+const blocked = [], told = [];
+const own = u => u.replace(location.origin, '');
+document.addEventListener('securitypolicyviolation', e => { blocked.push(own(e.blockedURI)); done(); });
+function fail(name, message) { told.push(name + ':' + own(String(message))); done(); }
+function done() {
+  if (blocked.length < 2 || told.length < 2) return;
+  window.result = [blocked.sort().join(','), told.sort().join(',')].join('|').replace(/ /g, '_');
+}
+onload = async () => {
+  const controlled = new Promise(r => navigator.serviceWorker.oncontrollerchange = r);
+  await navigator.serviceWorker.register('/sw.js');
+  if (!navigator.serviceWorker.controller) await controlled;
+  fetch('/r/fetch').then(() => fail('fetch', 'loaded'), e => fail('fetch', e.message));
+  const x = new XMLHttpRequest(); x.open('GET', '/r/xhr'); x.onload = () => fail('xhr', 'loaded'); x.onerror = () => fail('xhr', x.statusText + x.responseURL); x.send();
+};
+</script>"#;
+
+const CONTROLLER: &str = "onactivate = e => e.waitUntil(clients.claim()); oninstall = () => skipWaiting(); onfetch = () => {};";
+
 /// Failures that have nothing to do with a policy; `OTHER` is the other origin.
 const ERRORS: &str = r#"<!doctype html><script>
 window.result = 'pending';
@@ -103,6 +145,10 @@ pub fn start(target_host: &str) -> Site {
                         "/violations" => (kind, extra, body) = ("text/html", format!("Content-Security-Policy: {POLICY}\r\n"), VIOLATIONS.to_string()),
                         "/elements" => (kind, extra, body) = ("text/html", format!("Content-Security-Policy: {POLICY}\r\n"), ELEMENTS.to_string()),
                         "/errors" => (kind, body) = ("text/html", ERRORS.replace("OTHER", &other)),
+                        "/others" => (kind, extra, body) = ("text/html", format!("Content-Security-Policy: {POLICY}\r\n"), OTHERS.to_string()),
+                        "/controlled" => (kind, extra, body) = ("text/html", format!("Content-Security-Policy: {POLICY}\r\n"), CONTROLLED.to_string()),
+                        "/sw.js" => (kind, body) = ("text/javascript", CONTROLLER.to_string()),
+                        "/imports.js" => (kind, extra, body) = ("text/javascript", format!("Content-Security-Policy: {POLICY}\r\n"), "try { importScripts('/r/imports'); postMessage('loaded'); } catch (e) { postMessage(e.name); }".to_string()),
                         "/worker.js" => (kind, body) = ("text/javascript", "import '/r/dep';".to_string()),
                         "/report" => reports.lock().unwrap().push(String::from_utf8_lossy(&sent).into_owned()),
                         "/acao" => extra = "Access-Control-Allow-Origin: http://secret.example.test\r\n".to_string(),
@@ -124,18 +170,22 @@ pub fn expected_violations() -> String {
     format!("{URLS}|{URLS}|{TOLD}").replace(' ', "_")
 }
 
+/// `window.result` of `/others` and of `/controlled`.
+pub const EXPECTED_OTHERS: &str = "|events:,imports:NetworkError,media:MEDIA_ELEMENT_ERROR:_Could_not_load_the_media_resource,socket:";
+pub const EXPECTED_CONTROLLED: &str = "/r/fetch,/r/xhr|fetch:Failed_to_fetch,xhr:";
+
 /// `window.result` of `/errors`.
 pub const EXPECTED_ERRORS: &str = "Failed_to_fetch|Failed_to_fetch|Failed_to_fetch|XMLHttpRequest_did_not_receive_a_response";
 
 impl Site {
-    /// Every report names a URL of the site and none a redirect target.
-    pub fn assert_reports(&self) {
+    /// The `count` reports name a URL of the site and none a redirect target.
+    pub fn assert_reports(&self, count: usize) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while self.reports.lock().unwrap().len() < 7 && std::time::Instant::now() < deadline {
+        while self.reports.lock().unwrap().len() < count && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let reports = self.reports.lock().unwrap();
-        assert_eq!(reports.len(), 7, "{reports:?}");
+        assert_eq!(reports.len(), count, "{reports:?}");
         for report in reports.iter() {
             assert!(report.contains(&format!("\"blocked-uri\":\"{}/r/", self.origin)) && !report.contains("secret"), "{report}");
         }

@@ -2478,6 +2478,14 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     };
     let mut csp_guard = None;
     if !url.starts_with("blob:") {
+        // (Set before interception: a worker may leave the request to the network.)
+        let mut request = request.clone();
+        if navigation.is_none() {
+            if let Some((check, g)) = connect_src_redirect_check() {
+                request.redirect_check = Some(check);
+                csp_guard = Some((g, request.url.clone()));
+            }
+        }
         let interception = crate::service_worker::intercept_fetch(&request);
         let (rx, cancellation, abort) = if let Some((rx, token)) = interception {
             (Some(FetchReceiver::Worker(rx)), Some(token), None)
@@ -2485,12 +2493,6 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let token = rabbithole_net::CancelToken::new();
             let mut net_request = request.clone();
             net_request.cancel = Some(token.clone());
-            if navigation.is_none() {
-                if let Some((check, g)) = connect_src_redirect_check() {
-                    net_request.redirect_check = Some(check);
-                    csp_guard = Some((g, net_request.url.clone()));
-                }
-            }
             let rx = with_env(|env| {
                 env.fetch_background_stream(net_request.clone()).map(FetchReceiver::Stream)
                     .or_else(|| env.fetch_background(net_request.clone()).map(FetchReceiver::Network))

@@ -1739,7 +1739,7 @@
       return true;
     }
     if (cmd === 'copy' || cmd === 'cut') {
-      if (!doc.defaultView?.navigator.userActivation?.isActive) return false;
+      if (!N.hasTransientActivation()) return false;
       return clipboardGesture(doc, cmd) !== false;
     }
     if (!enabled(cmd, t)) return false;

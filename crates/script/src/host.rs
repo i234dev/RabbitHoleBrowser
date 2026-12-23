@@ -102,6 +102,8 @@ pub struct ObserverReg {
 
 #[allow(dead_code)]
 pub struct HostState {
+    /// The document has had a user activation.
+    pub(crate) has_been_active: bool,
     pub(crate) indexed_db: Option<crate::indexed_db::Binding>,
     pub wrappers: HashMap<NodeRef, ObjectId>,
     pub(crate) frame_retirement_epoch: u64,

@@ -470,9 +470,11 @@ fn navigation_preload(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<V
     let id = realm.to_number(arg(args, 0))? as u64;
     let op = arg_str(realm, args, 1)?;
     let value = arg_str(realm, args, 2)?;
+    let origin = with_env(|e| e.security_origin());
     let store = registry(realm)?;
     let mut s = store.borrow_mut();
-    let Some(r) = s.registrations.get_mut(&id) else { return Err(exception(realm, "InvalidStateError", "The registration was unregistered.")) };
+    // Only the registrations of the document's origin are there for it.
+    let Some(r) = s.registrations.get_mut(&id).filter(|r| r.scope.origin() == origin) else { return Err(exception(realm, "InvalidStateError", "The registration was unregistered.")) };
     match op.as_str() {
         "enable" | "disable" => {
             if r.active.is_none() {

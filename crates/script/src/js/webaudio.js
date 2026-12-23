@@ -397,8 +397,7 @@
       const rate = options && options.sampleRate ? +options.sampleRate : RATE;
       initContext(c, rate, 'suspended');
       // Autoplay policy: running after a user gesture (or RH_AUTOPLAY).
-      const ua = g.navigator && g.navigator.userActivation;
-      if ((ua && ua.hasBeenActive) || N.mediaAutoplayEnv()) setState(c, 'running');
+      if (N.hasStickyActivation() || N.mediaAutoplayEnv()) setState(c, 'running');
       return c;
     }
     get baseLatency() { return 0.01; }

@@ -123,6 +123,9 @@ pub(crate) struct AgentTable {
     /// objects.
     pub(crate) agent_symbols: std::collections::HashMap<String, SymbolId>,
     pub(crate) agent_private_symbols: std::collections::HashMap<String, SymbolId>,
+    /// When the transient user activation of the agent's documents ends, on
+    /// the clock of [`crate::env::HostEnv::now_ms`].
+    pub(crate) activation_until: f64,
 }
 
 /// A private symbol shared by every realm of the agent: Request, Response

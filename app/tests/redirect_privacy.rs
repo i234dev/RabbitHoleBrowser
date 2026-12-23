@@ -49,8 +49,10 @@ fn check(multiprocess: &str) {
     for target_host in ["127.0.0.1", "localhost"] {
         let site = redirect_site::start(target_host);
         session(&format!("{}/violations", site.origin), &redirect_site::expected_violations(), multiprocess);
-        site.assert_reports();
+        site.assert_reports(7);
         session(&format!("{}/errors", site.origin), redirect_site::EXPECTED_ERRORS, multiprocess);
+        session(&format!("{}/controlled", site.origin), redirect_site::EXPECTED_CONTROLLED, multiprocess);
+        site.assert_reports(9);
     }
 }
 
