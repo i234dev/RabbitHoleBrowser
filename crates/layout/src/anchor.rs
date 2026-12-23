@@ -283,6 +283,21 @@ fn uncompensated_scroll(ctx: &LayoutContext, tree: &LayoutTree, default: Option<
     shift
 }
 
+/// How far sticky positioning moves `anchor` relative to `target`; `None`
+/// when no sticky box is involved.
+fn sticky_shift(ctx: &LayoutContext, tree: &LayoutTree, anchor: AnchorKey, target: NodeId) -> Option<(f32,f32)> {
+    let sticky = |n: NodeId| ctx.styles.get(n).is_some_and(|s| s.position == Position::Sticky);
+    let own = anchor.1.is_some() && style_of(ctx,anchor).is_some_and(|s| s.position == Position::Sticky);
+    if !own && !std::iter::successors(Some(anchor.0), |&n| ctx.doc.flat_parent(n)).any(sticky) { return None; }
+    let holds_target = |n: NodeId| ctx.doc.is_shadow_including_inclusive_ancestor(n,target);
+    let mut shift = (0.0, 0.0);
+    let last = tree.sticky_offset_with_ancestors(ctx.doc,anchor.0,ctx.page_scroll,|n,(x,y)| {
+        if !holds_target(n) { shift.0 += x; shift.1 += y; }
+    });
+    if !holds_target(anchor.0) { shift.0 += last.0; shift.1 += last.1; }
+    Some(shift)
+}
+
 /// Is `node` laid out in viewport coordinates, inside a fixed box?
 fn in_viewport_frame(ctx: &LayoutContext, tree: &LayoutTree, (node,pseudo): AnchorKey) -> bool {
     if pseudo.is_some() && tree.anchor_box(ctx.doc,(node,pseudo)).is_some_and(|b| b.fixed) { return true; }
@@ -769,7 +784,10 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
         // The anchor's border box as the target's containing block sees it:
         // through the CSS transforms of the anchor and of its ancestors
         // below that containing block.
-        let target_in_viewport = cb_node.is_none() && (s.position == Position::Fixed || (pseudo.is_none() && ctx.doc.top_layer.contains(&node)));
+        let target_in_viewport = match cb_node {
+            None => s.position == Position::Fixed || (pseudo.is_none() && ctx.doc.top_layer.contains(&node)),
+            Some(cb) => in_viewport_frame(ctx,tree,(cb,None)),
+        };
         // Boxes are laid out before the scroll containers around their
         // containing block shift them: place them in that unshifted frame.
         let (frame,own_scroll) = scroll_frame(ctx,tree,cb_node);
@@ -788,6 +806,12 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
                 if anchor_in_viewport { r.translate(x,y) } else { r.translate(-x,-y) }
             };
             let r = r.translate(frame.0,frame.1);
+            // A stuck anchor, or one in a stuck box, is where it is painted
+            // (the boxes that also hold the target move both).
+            let r = match sticky_shift(ctx,tree,a,node) {
+                Some((x,y)) => { viewport_shift.set(true); r.translate(x,y) }
+                None => r,
+            };
             let (ux,uy) = uncompensated_scroll(ctx,tree,scrolls,a,cb_node);
             r.translate(ux,uy)
         });
@@ -875,6 +899,8 @@ fn anchor_shows(ctx: &LayoutContext, tree: &LayoutTree, anchor: AnchorKey, cb: O
             let (clip_x,clip_y) = b.overflow_clip_axes();
             if clip_x || clip_y {
                 let clip = crate::tree::physical_rect(coordinates,b.padding_rect());
+                // A sticky anchor stays in view where it sticks.
+                let rect = sticky_shift(ctx,tree,anchor,node).map_or(rect,|(x,y)| rect.translate(x,y));
                 let outside_x = clip_x && (rect.right() < clip.x || rect.x > clip.right()
                     || (rect.w > 0. && (rect.right() <= clip.x || rect.x >= clip.right())));
                 let outside_y = clip_y && (rect.bottom() < clip.y || rect.y > clip.bottom()

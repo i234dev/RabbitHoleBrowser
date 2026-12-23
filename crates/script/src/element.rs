@@ -2034,7 +2034,8 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
     let t = node_rect(n);
     let mut c = Some(n.node);
     while let Some(x) = c {
-        if with_env(|env| env.computed_style(x)).map(|s| s.position == rabbithole_style::Position::Sticky || s.position == rabbithole_style::Position::Fixed).unwrap_or(false) {
+        // (A fixed box positioned against its default anchor can move with the document.)
+        if with_env(|env| env.computed_style(x)).map(|s| s.position == rabbithole_style::Position::Sticky || s.position == rabbithole_style::Position::Fixed && !(s.needs_anchor_layout() && s.references_default_anchor())).unwrap_or(false) {
             // Stuck / fixed in the viewport already.
             return;
         }

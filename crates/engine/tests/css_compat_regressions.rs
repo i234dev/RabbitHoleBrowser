@@ -3643,3 +3643,14 @@ fn anchors_resolve_inside_an_inline_containing_block() {
     let at = "const r = x => x.getBoundingClientRect(); [r(t).left - r(a).right, r(t).top - r(a).bottom].map(Math.round).join()";
     assert_eq!(eval(&e, &mut page, at), "0,0");
 }
+
+#[test]
+fn anchored_boxes_follow_a_stuck_anchor() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      body { margin: 0 }
+      #s { overflow: scroll; height: 100px; width: 100px }
+      #h { anchor-name: --h; position: sticky; top: 0; height: 20px }
+      #u { position: absolute; position-anchor: --h; left: anchor(left); top: anchor(bottom); width: 10px; height: 10px }
+    </style><div id=s><div style="height:50px"></div><div id=h></div><div style="height:300px"></div></div><div id=u></div>"#);
+    assert_eq!(eval(&e, &mut page, "s.scrollTop = 200; String(u.getBoundingClientRect().top - h.getBoundingClientRect().bottom)"), "0");
+}
