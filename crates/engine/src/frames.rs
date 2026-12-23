@@ -1030,6 +1030,7 @@ impl Engine {
         let id = page.frames.children.get(i)?.id;
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
         child.pointer.touch_compat = page.pointer.touch_compat;
+        child.pointer.automatic = page.pointer.automatic;
         let r = {
             let _g = AncestorGuard::push(page);
             let _detached = DetachedFrameGuard::push(&mut child);
@@ -2946,7 +2947,7 @@ impl Engine {
             }
             // A new tab is asked for by the document that has the link.
             crate::ClickAction::Navigate { url, referrer_policy, .. } => {
-                if let Some(child) = page.frames.children[index].page.as_ref() {
+                if let Some(child) = page.frames.children[index].page.as_ref().filter(|_| !page.pointer.automatic) {
                     out.new_windows.push(Request::get(url).with_referer(child.navigation_source_url()).from_client(child.client())
                         .with_referrer_policy(referrer_policy.unwrap_or(child.referrer_policy)));
                 }

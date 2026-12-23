@@ -456,3 +456,29 @@ fn a_new_tab_link_in_a_frame_is_asked_for_by_the_frame() {
         assert!(request.referer.is_some(), "{path} {button}");
     }
 }
+
+#[test]
+fn an_automatic_click_on_a_frames_link_opens_no_tab() {
+    fn pages(path: &str, port: u16) -> String {
+        let at = "style='position:absolute;left:0;top:0;width:300px;height:200px;border:0;margin:0'";
+        match path {
+            "/top" => format!("<iframe id=f {at} src='http://localhost:{port}/link'></iframe>"),
+            "/link" => "<a id=a target=_blank href='/next' style='position:absolute;left:0;top:0;width:100px;height:40px'>go</a><script>a.onclick=function(){window.open('/asked')}</script>".into(),
+            _ => String::new(),
+        }
+    }
+    let server = Server::start(pages);
+    let mut engine = server.engine();
+    let mut page = engine.load(&server.url("/top"), VIEW).unwrap();
+    let until = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < until {
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let frame = page.doc.element_by_id("f").unwrap();
+    let link = page.frames.get(frame).and_then(|c| c.page.as_ref()).unwrap().doc.element_by_id("a").unwrap();
+    let (_, out, real) = engine.consent_click(&mut page, &[frame], link);
+    assert!(real, "the click goes through the pointer path");
+    let paths: Vec<&str> = out.new_windows.iter().map(|r| r.url.path.as_str()).collect();
+    assert_eq!(paths, ["/asked"]);
+}

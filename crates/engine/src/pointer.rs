@@ -97,6 +97,8 @@ pub struct PointerState {
     /// releases fire the compatibility mouse events of a tap, never
     /// pointer events (those come from [`Engine::touch`]).
     pub touch_compat: bool,
+    /// The browser is clicking by itself: links open no tabs.
+    pub(crate) automatic: bool,
     /// The element the last compatibility `mouseover` went to.
     compat_over: Option<NodeId>,
     pub(crate) touch: crate::touch::TouchState,
