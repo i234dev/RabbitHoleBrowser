@@ -1705,6 +1705,16 @@ impl<'a> Layouter<'a> {
                 child.translate(2.0 * content_x + cbw - 2.0 * x - w - m.right + m.left, 0.0);
             }
         }
+        if matches!(b.column_groups.as_deref(), Some(crate::multicol::ColumnGroups::Flex(_))) {
+            b.column_groups = None;
+        }
+        if self.in_column_flow && b.flow == Flow::InFlow && rows.inherited.is_none() && !crate::gap_rules::has_rules(&style)
+            && items.iter().all(|it| it.area.row.1 == it.area.row.0 + 1 && !rows.tracks.get(it.area.row.0 as usize).is_some_and(|t| t.collapsed))
+        {
+            let tracks: Vec<(f32, f32)> = rows.tracks.iter().zip(&row_pos).map(|(t, &y)| (y, t.base)).collect();
+            let placed = items.iter().filter(|it| b.children[it.idx].flow != Flow::Absolute).map(|it| (it.idx, it.area.row.0 as usize)).collect();
+            crate::multicol::record_grid_rows(b, &tracks, placed, row_gap);
+        }
         // Gap decorations (CSS Gaps 1), only for containers with rules.
         if crate::gap_rules::has_rules(&style) {
             // (Collapsed tracks and their gaps are left out; item lines

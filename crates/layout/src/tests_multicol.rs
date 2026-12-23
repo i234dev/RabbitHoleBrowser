@@ -1437,3 +1437,15 @@ fn balancing_grows_the_columns_to_honour_widows() {
     let tree = fx.layout();
     assert_eq!(fx.rect(&tree, "mc").h, 40.0);
 }
+
+#[test]
+fn the_items_of_a_grid_row_break_as_parallel_flows() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:70px; column-fill:auto">
+        <div style="display:grid; grid-template-columns:40px 40px; row-gap:10px">
+            <div id=a><div style="height:100px"></div></div><div id=b><div style="height:50px"></div></div>
+            <div id=c style="height:10px"></div><div style="height:10px"></div></div></div>"#);
+    let tree = fx.layout();
+    let a = fx.pieces(&tree, "a");
+    assert_eq!(a.iter().map(|r| (r.x, r.y, r.h)).collect::<Vec<_>>(), [(0.0, 0.0, 70.0), (100.0, 0.0, 30.0)]);
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 40.0, 40.0, 10.0));
+}

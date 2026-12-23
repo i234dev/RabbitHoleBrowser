@@ -212,6 +212,50 @@ pub(crate) fn record_cell_flows(row: &mut LayoutBox, in_columns: bool) {
     FlexBreaks::default().store(row, Vec::new(), order, vec![lines]);
 }
 
+/// The items sharing a grid row are parallel flows too, and a row gap is
+/// truncated at a break (CSS Grid 2 §12). `rows` are the tracks as
+/// (offset in the content box, size), `items` (child, row). Only grids
+/// whose items stay within one row each are broken this way; others are
+/// left to break as stacked boxes, if they are stacked.
+pub(crate) fn record_grid_rows(grid: &mut LayoutBox, rows: &[(f32, f32)], mut items: Vec<(usize, usize)>, row_gap: f32) {
+    items.sort_unstable_by_key(|&(i, r)| (r, i));
+    if !items.windows(2).any(|p| p[0].1 == p[1].1)
+        || items.len() != grid.children.iter().filter(|c| c.flow != Flow::Absolute).count()
+        || !items.iter().all(|&(i, r)| {
+            let (item, origin) = (&grid.children[i], grid.content_rect.y);
+            item.flow == Flow::InFlow && !item.clamped && !item.style.multicol && rows.get(r).is_some_and(|&(top, h)| {
+                item.rect.y >= origin + top - EPS && item.rect.bottom() <= origin + top + h + EPS
+            })
+        })
+    {
+        return;
+    }
+    let mut order: Vec<FlexMember> = Vec::with_capacity(grid.children.len());
+    order.extend(grid.children.iter().enumerate().filter(|(_, c)| c.flow == Flow::Absolute).map(|(i, _)| FlexMember::new(i, false, None)));
+    let (mut lines, mut gaps) = (Vec::new(), Vec::new());
+    for line in items.chunk_by(|a, b| a.1 == b.1) {
+        let (top, height) = rows[line[0].1];
+        let start = order.len();
+        for (n, &(i, _)) in line.iter().enumerate() {
+            let item = &grid.children[i];
+            let used = item.lines.iter().map(|l| l.rect.bottom())
+                .chain(item.children.iter().filter(|c| c.flow == Flow::InFlow).map(|c| c.margin_rect().bottom()))
+                .fold(item.content_rect.y, f32::max);
+            let reserve = (item.style.height.is_auto()).then(|| (item.content_rect.bottom() - used).max(0.0));
+            order.push(FlexMember::new(i, n == 0, reserve));
+        }
+        if !lines.is_empty() && row_gap > 0.0 {
+            gaps.push(FlexGap { item: line[0].0, end: top, size: row_gap });
+        }
+        lines.push(FlexRow::new((top, height), grid, &order[start..]));
+    }
+    let mut edges = FlexBreaks::default();
+    if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
+        edges = FlexBreaks { before: first.edges.before, after: last.edges.after };
+    }
+    edges.store(grid, gaps, order, lines);
+}
+
 /// Rows of a nested multi-column container or horizontal grid lanes.
 /// Each has (top, height) in the enclosing flow. The container either
 /// fits at the current position or starts at the next fragmentainer.
