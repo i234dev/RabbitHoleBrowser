@@ -952,7 +952,7 @@ fn a_status_zero_answer_grants_nothing() {
             })
         }
         fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
-        fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> { panic!("unexpected socket") }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> { panic!("unexpected socket") }
     }
     let verdict = |status| {
         let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
