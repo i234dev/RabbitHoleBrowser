@@ -231,3 +231,14 @@ fn tampered_realm_crypto_keys() {
     assert_eq!(got, ["case keys ,InvalidAccessError,InvalidAccessError,InvalidAccessError,16,32 extractable=false"]);
     assert_eq!(run(&mut env, &mut host, "console.log('seen', seen.join());"), ["seen "]);
 }
+
+#[test]
+fn hybrid_kem_keys_survive_cloning() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, r#"
+      crypto.subtle.generateKey('MLKEM768-P256', false, ['decapsulateBits'])
+        .then((pair) => console.log('case', structuredClone(pair.privateKey).type))
+        .catch((e) => console.log('case', e.name, e.message));
+    "#);
+    assert_eq!(until_logs(&mut env, &mut host, 1, "case "), ["case private"]);
+}
