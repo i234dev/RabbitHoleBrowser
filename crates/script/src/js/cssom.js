@@ -185,8 +185,11 @@
   const cornerLonghands = name => cornerCandidate(name) ? N.cssomCorner(name) : null;
   // The `all` shorthand sets every property except these and custom ones.
   const coveredByAll = (k) => !k.startsWith('--') && k !== 'direction' && k !== 'unicode-bidi';
+  // A zero length serializes with its unit (CSSOM, "serialize a CSS value").
+  const lengthOnly = /^(?:(?:min-|max-)?(?:width|height|inline-size|block-size)|top|right|bottom|left|(?:margin|padding)-(?:top|right|bottom|left))$/;
   function appendDeclaration(list, name, value, important) {
     name = canonicalPropertyName(name);
+    if (value === '0' && lengthOnly.test(name)) value = '0px';
     if (name === 'all') {
       if (!important && list.some(([k, , imp]) => k === 'all' && imp)) return;
       for (let i = list.length - 1; i >= 0; i--) {

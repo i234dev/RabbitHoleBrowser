@@ -5708,7 +5708,7 @@ pub(crate) fn container_parse_native(realm: &mut Realm, _: Value, args: &[Value]
     let text = arg_str(realm, args, 0)?;
     let Some(q) = rabbithole_css::container::parse(&rabbithole_css::Tokenizer::tokenize(&text)) else { return Ok(Value::Null) };
     let unknown = q.has_unknown();
-    let items: Vec<Value> = q.conditions().iter().map(|(n, c)| realm.new_array_value(vec![Value::str(n), Value::str(c), Value::Bool(unknown)])).collect();
+    let items: Vec<Value> = q.conditions().iter().map(|(n, c)| realm.new_array_value(vec![Value::str(n), Value::str(&rabbithole_css::container::keep_style_values(c, &text)), Value::Bool(unknown)])).collect();
     Ok(realm.new_array_value(items))
 }
 
