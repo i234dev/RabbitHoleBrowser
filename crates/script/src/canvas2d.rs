@@ -29,7 +29,7 @@ pub struct Surface {
     /// The size the canvas was given: the element's attributes, or what a
     /// script set. `width` and `height` are those of the pixel buffer, which
     /// is empty when that size cannot be allocated.
-    attr: (u32, u32),
+    pub(crate) attr: (u32, u32),
     /// HTML "origin-clean" is false. Only ever set; [`Surface::reset`],
     /// which drops every pixel, is what clears it.
     tainted: bool,

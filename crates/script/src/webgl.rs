@@ -198,6 +198,7 @@ pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
             .resize(w.max(1), h.max(1))
             .map_err(|e| e.code())?;
         if let Some(surface) = store.surfaces.get_mut(&id) {
+            surface.attr = (w, h);
             record.sync(surface);
         }
         Ok(())

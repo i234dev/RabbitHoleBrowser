@@ -714,3 +714,28 @@ fn a_refused_cors_request_is_retried_without_cookies() {
     assert!(asked.contains("/plain.png cookie=seen=1"), "{asked}");
     assert!(asked.contains("/refused.png cookie=- origin=sent, /refused.png cookie=- origin=-"), "{asked}");
 }
+
+/// `transferToImageBitmap` hands the drawing over and leaves a new, blank
+/// bitmap of the canvas's current size, for a WebGL canvas too.
+#[test]
+fn a_transfer_from_a_webgl_canvas_leaves_it_blank() {
+    expect(r#"
+        blank: async () => {
+          const off = new OffscreenCanvas(4, 4), gl = off.getContext('webgl', { preserveDrawingBuffer: true });
+          const pixel = bitmap => { const c = canvas(), x = c.getContext('2d'); x.drawImage(bitmap, 0, 0); return x.getImageData(1, 1, 1, 1).data; };
+          const red = () => { gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); };
+          red();
+          const first = off.transferToImageBitmap(), left = new Uint8Array(4);
+          gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, left);
+          const second = off.transferToImageBitmap();
+          return [pixel(first)[0], pixel(first)[3], left[0], left[3], pixel(second)[0], pixel(second)[3]].join(',');
+        },
+        resized: async () => {
+          const off = new OffscreenCanvas(4, 4), gl = off.getContext('webgl');
+          off.width = 8; off.height = 6;
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          const first = off.transferToImageBitmap(), second = off.transferToImageBitmap();
+          return [first.width, first.height, second.width, second.height, off.width, gl.drawingBufferWidth].join(',');
+        }"#,
+        "blank:255,255,0,0,0,0 resized:8,6,8,6,8,8");
+}

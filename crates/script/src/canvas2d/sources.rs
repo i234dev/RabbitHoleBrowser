@@ -676,12 +676,22 @@ fn bitmap_from(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     if store(|st| st.surfaces.get(&id).is_some_and(|s| s.width == 0 && s.attr.0 > 0 && s.attr.1 > 0)) {
         return Ok(Value::Bool(false));
     }
-    store(|st| {
+    // What is left behind is blank, the drawing buffer of a WebGL canvas too.
+    let drawing = store(|st| {
+        if st.webgl.contexts.contains_key(&id) {
+            return st.surfaces.get(&id).map(|s| s.attr);
+        }
         if let Some(s) = st.surfaces.get_mut(&id) {
             let (w, h) = s.attr;
             s.reset(w, h);
         }
+        None
     });
+    if let Some((w, h)) = drawing {
+        if crate::webgl::resize_surface(id, w, h).is_err() {
+            return Err(realm.throw_type_error("canvas surface is gone"));
+        }
+    }
     hold_bitmap(realm, &arg(args, 0), pixels, false);
     Ok(Value::Undefined)
 }
