@@ -35,39 +35,44 @@ fn stats(tab: u64) -> super::super::worker::PaintStats {
     super::super::worker::TEST_PAINT_STATS.lock().unwrap().iter().find(|e| e.0 == tab).map(|e| e.1).unwrap_or_default()
 }
 
-fn frames_for(rx: &Received, tab: u64, span: Duration) -> Vec<Frame> {
-    let mut out = Vec::new();
-    let end = Instant::now() + span;
-    while let Some((_, FromContent::Frame(f))) = wait_for(rx, tab, end.saturating_duration_since(Instant::now()), is_frame) {
-        out.push(f);
-    }
-    out
-}
-
 fn shown_at(f: &Frame, y: f32) -> Vec<u32> {
     let mut dst = Canvas::new(VIEW.0, VIEW.1);
     f.present(&mut dst, rabbithole_engine::gfx::Rect::new(0.0, 0.0, VIEW.0 as f32, VIEW.1 as f32), (0.0, y), 1.0);
     dst.data
 }
 
-/// The frame after the page settles, with the scroll at `y`.
-fn settled(tab: u64, html: &str, y: f32, span: Duration) -> (Frame, super::super::worker::PaintStats, super::super::worker::PaintStats) {
+/// The frame at rest with the scroll at `y`, then after `start()` (if the page has one)
+/// and everything it set going, with the statistics at both moments.
+fn settled(tab: u64, html: &str, y: f32) -> (Frame, super::super::worker::PaintStats, super::super::worker::PaintStats) {
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
     load(&h, html);
     let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
     if y > 0.0 { h.send(ToContent::Scroll { x: 0.0, y }); }
-    if let Some(f) = frames_for(&rx, tab, Duration::from_millis(700)).pop() { last = f; }
+    // (A paused animation keeps an animation frame pending: its timers never run out.)
+    if let Some(f) = frames_until(&h, &rx, tab, false).pop() { last = f; }
     let before = stats(tab);
-    if let Some(f) = frames_for(&rx, tab, span).pop() { last = f; }
+    h.send(ToContent::Eval("window.start&&start()".into()));
+    let deadline = Instant::now() + IDLE_LIMIT;
+    loop {
+        h.send(ToContent::Eval("window.start?k:9".into()));
+        let Some((_, FromContent::EvalResult(k))) = wait_for(&rx, tab, IDLE_LIMIT, |m| {
+            if let FromContent::Frame(f) = m { last = f.clone(); }
+            matches!(m, FromContent::EvalResult(r) if r != "undefined")
+        }) else { panic!("no answer from the page") };
+        if k == "9" { break; }
+        assert!(Instant::now() < deadline, "the churn stopped at {k}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if let Some(f) = frames_until(&h, &rx, tab, false).pop() { last = f; }
     (last, before, stats(tab))
 }
 
-/// Churn from 0.9 s to 1.8 s (k = 1..9), then compare with a page that starts in the final state.
+/// Churn (k = 1..9, one every 100 ms), then compare with a page that starts in the final state.
 fn check(tab: u64, kind: &str, y: f32) -> (super::super::worker::PaintStats, super::super::worker::PaintStats) {
-    let churn = "var k=0;setTimeout(function(){var t=setInterval(function(){set(++k);if(k>=9)clearInterval(t)},100)},900)";
-    let (got, before, after) = settled(tab, &page(kind, churn), y, Duration::from_millis(2600));
-    let (want, _, _) = settled(tab + 1000, &page(kind, "set(9)"), y, Duration::from_millis(600));
+    let churn = "var k=0;function start(){var t=setInterval(function(){set(++k);if(k>=9)clearInterval(t)},100)}";
+    let (got, before, after) = settled(tab, &page(kind, churn), y);
+    let (want, _, _) = settled(tab + 1000, &page(kind, "set(9)"), y);
     let bad = mismatches(&shown_at(&got, y), &shown_at(&want, y));
     assert_eq!(bad, 0, "{kind} at scroll {y}: {bad} pixels differ from a fresh paint");
     (before, after)
