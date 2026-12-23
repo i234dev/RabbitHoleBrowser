@@ -3410,10 +3410,6 @@ fn refuse_files_if_opaque(loader: &mut crate::Loader) {
     }
 }
 
-pub(crate) fn popups_sandboxed(page: &Page, node: NodeId) -> bool {
-    page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_POPUPS != 0 || lacks_frame_sandbox_permission(&page.doc, node, "allow-popups")
-}
-
 fn lacks_frame_sandbox_permission(doc: &Document, node: NodeId, permission: &str) -> bool {
     doc.is_element(node, "iframe") && doc.attr(node, "sandbox").is_some_and(|sandbox| {
         !sandbox.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(permission))

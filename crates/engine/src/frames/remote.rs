@@ -583,8 +583,8 @@ impl Engine {
         }
     }
 
-    /// The iframe that embeds this renderer's root does not sandbox popups
-    /// away. Apply like `disable_remote_forms`, before building a document.
+    /// The iframe that embeds this renderer's root lets its popups leave the
+    /// sandbox. Apply like `disable_remote_forms`, before building a document.
     pub fn allow_remote_popups(&mut self) {
         if let Some(parent) = self.frame_isolation.as_mut().and_then(|state| state.parent.as_mut()) {
             parent.popups_allowed = true;
@@ -972,7 +972,10 @@ impl Page {
                     frame_policy: remote.frame_policy.clone(),
                     rect, clip, anchor, interactive, warped, ancestors: ancestor_origins_of(self),
                     scripts_disabled: remote.scripts_disabled, forms_disabled: remote.forms_disabled, origin_sandboxed: remote.origin_sandboxed,
-                    popups_disabled: crate::frames::popups_sandboxed(self, frame.node),
+                    // A tab cannot inherit a sandbox, so one that would keep it
+                    // is refused like one the sandbox forbids.
+                    popups_disabled: crate::frames::DocumentSandbox::for_frame(self, frame.node).flags
+                        & (rabbithole_script::SANDBOX_NO_POPUPS | rabbithole_script::SANDBOX_KEEP_IN_POPUPS) != 0,
                     containers: self.frame_containers(frame.node, outer),
                     fullscreen: self.doc.is_fullscreen(frame.node),
                 });

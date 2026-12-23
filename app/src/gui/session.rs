@@ -1480,6 +1480,10 @@ mod frame_link_tests {
                         "/top" => (frame("", &format!("http://localhost:{port}/child")), ""),
                         "/sandboxed" => (frame("sandbox='allow-scripts allow-same-origin'", &format!("http://localhost:{port}/child")), ""),
                         "/popups" => (frame("sandbox='allow-scripts allow-same-origin allow-popups'", &format!("http://localhost:{port}/child")), ""),
+                        "/escape" => (frame("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", &format!("http://localhost:{port}/child")), ""),
+                        "/nested" => (frame("sandbox='allow-scripts allow-same-origin allow-popups'", &format!("http://localhost:{port}/mid")), ""),
+                        "/nested-escape" => (frame("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", &format!("http://localhost:{port}/mid")), ""),
+                        "/mid" => (frame("", &format!("http://127.0.0.1:{port}/child")), ""),
                         "/child" => (child(port), ""),
                         "/onload" => (frame("", &format!("http://localhost:{port}/opens")), ""),
                         "/opens" => (format!("<script>setTimeout(function(){{window.open('http://127.0.0.1:{port}/timer','_blank')}},100)</script>"), ""),
@@ -1622,8 +1626,8 @@ mod frame_link_tests {
         compare(true);
     }
 
-    /// A tab needs input to the frame, and a sandbox without `allow-popups`
-    /// keeps it shut.
+    /// A tab needs input to the frame, and a sandbox that forbids popups or
+    /// would have to pass to the tab keeps it shut, also for a frame inside.
     #[test]
     fn a_frame_in_another_process_opens_no_tab_by_itself_or_against_its_sandbox() {
         let _host = TestHost::new(ProcessModel::Site, 12);
@@ -1631,10 +1635,10 @@ mod frame_link_tests {
         let mut s = Session::new(None, false).unwrap();
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/onload\nwait-load 20\nwait 3\nexpect-tabs 1")), 0);
         for case in ["blank", "ctrl", "window-open"] {
-            let got = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/sandboxed"), case);
-            assert!(got.contains("tabs=1"), "{got}");
-            let got = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/popups"), case);
-            assert!(got.contains("tabs=2"), "{got}");
+            for (page, tabs) in [("sandboxed", 1), ("popups", 1), ("nested", 1), ("escape", 2), ("nested-escape", 2)] {
+                let got = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/{page}"), case);
+                assert!(got.contains(&format!("tabs={tabs}")), "{page} {got}");
+            }
         }
         s.finish();
     }
