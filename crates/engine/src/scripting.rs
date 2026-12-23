@@ -1650,10 +1650,12 @@ impl HostEnv for EngineEnv<'_> {
         self.navigate_form_request(form, submitter, request);
     }
     fn cookies(&mut self) -> String {
-        self.engine.loader.fetcher.script_cookies(&self.page.url)
+        let url = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.script_cookies(url.as_ref().unwrap_or(&self.page.url))
     }
     fn set_cookie(&mut self, value: &str) {
-        self.engine.loader.fetcher.store_script_cookie(&self.page.url, value);
+        let url = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.store_script_cookie(url.as_ref().unwrap_or(&self.page.url), value);
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
         let origin = crate::frames::storage_origin(self.page)?;

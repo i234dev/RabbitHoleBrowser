@@ -922,10 +922,11 @@ pub(crate) fn page_csp(page: &Page) -> Vec<rabbithole_net::csp::Policy> {
 /// only applies to the nodes the parser created after it.
 pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>, usize, Option<NodeId>) {
     use rabbithole_net::csp::parse_header;
-    // An about:srcdoc document's 'self' is its creator's URL.
-    // About:blank documents in frames get theirs too (their base URL).
+    // A blank or srcdoc document's 'self' is its origin, or (sandboxed into
+    // an opaque one) its creator's URL, as the policy it inherits has it.
+    let own = crate::frames::inherited_url(page);
     let blank_base = (page.url.is_blank_document() && page.base_url.is_http()).then_some(&page.base_url);
-    let self_url = page.srcdoc.as_ref().map_or(blank_base.unwrap_or(&page.url), |s| &s.fallback_base);
+    let self_url = own.as_ref().unwrap_or_else(|| page.srcdoc.as_ref().map_or(blank_base.unwrap_or(&page.url), |s| &s.fallback_base));
     let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
     let header_len = out.len();
     let mut first_meta = None;
