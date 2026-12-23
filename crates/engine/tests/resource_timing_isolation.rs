@@ -390,3 +390,46 @@ fn media_errors_of_unreadable_resources_read_the_same() {
     assert_eq!(message("", "/missing"), "HTTP 404");
     assert_eq!(message("v.crossOrigin = 'anonymous';", &format!("{}/allowed", b.origin)), "HTTP 404");
 }
+
+#[test]
+fn stylesheets_imports_fonts_and_preloads_have_entries() {
+    let a = Server::start();
+    a.route("/sheet.css", reply("text/css", "@import '/imported.css'; @font-face { font-family: f; src: url(/font.woff) } body { font-family: f }"));
+    a.route("/imported.css", reply("text/css", "p { color: red }"));
+    a.route("/added.css", reply("text/css", "p { color: blue }"));
+    a.route("/font.woff", reply("font/woff", "not a font"));
+    a.route("/preloaded.png", png());
+    a.page("/", r#"<!doctype html><link rel="stylesheet" href="/sheet.css"><link rel="preload" as="image" href="/preloaded.png">
+        <body><p>text</p><script>
+        const link = document.createElement('link'); link.rel = 'stylesheet'; link.href = '/added.css'; document.body.appendChild(link);
+        function rules() { return [...document.styleSheets].map(s => s.cssRules.length).join(); }
+        </script></body>"#);
+    let (engine, mut page) = open(&a.origin);
+    run_until(&engine, &mut page, "performance.getEntriesByType('resource').length === 5 && rules() === '3,1'");
+    assert_eq!(eval(&engine, &mut page, "performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).sort().join()"),
+        "/added.css,/font.woff,/imported.css,/preloaded.png,/sheet.css");
+}
+
+#[test]
+fn a_frame_navigation_a_service_worker_answers_is_the_containers() {
+    let (a, b) = (Server::start(), Server::start());
+    for server in [&a, &b] {
+        server.route("/sw.js", reply("text/javascript", "onactivate = e => e.waitUntil(clients.claim()); \
+            onfetch = e => { if (e.request.mode === 'navigate') e.respondWith(fetch(e.request)); };"));
+        server.page("/register", "<!doctype html><script>let controlled = false; navigator.serviceWorker.register('sw.js'); \
+            navigator.serviceWorker.ready.then(r => controlled = navigator.serviceWorker.controller === r.active)</script>");
+        server.page("/framed", "<!doctype html><p>framed</p>");
+    }
+    a.page("/", &format!(r#"<!doctype html><script>{DESCRIBE} let loaded = 0;</script>
+        <iframe src="/framed" onload="loaded++"></iframe><iframe src="{}/framed" onload="loaded++"></iframe>"#, b.origin));
+    let (mut engine, mut page) = open(&format!("{}/register", b.origin));
+    run_until(&engine, &mut page, "controlled");
+    for (path, ready) in [("/register", "controlled"), ("/", "loaded === 2")] {
+        let loaded = engine.loader.load(&format!("{}{path}", a.origin), VIEWPORT).expect("page loads");
+        page = engine.build_page(loaded, VIEWPORT);
+        engine.run_page_scripts(&mut page);
+        run_until(&engine, &mut page, ready);
+    }
+    run_until(&engine, &mut page, "performance.getEntriesByType('resource').length === 2");
+    assert_eq!(eval(&engine, &mut page, "describe()"), "/framed 0  false false|/framed 200 text/html true false");
+}

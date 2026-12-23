@@ -1186,9 +1186,9 @@ pub struct TimingEvent {
 impl TimingEvent {
     /// Fetch's TAO check over every response of the chain, for a document
     /// with the serialized origin `origin` ("null" when opaque): whether it
-    /// may see detailed timing and sizes.
+    /// may see detailed timing and sizes. A navigation back from another
+    /// origin needs the header like any other request.
     pub fn timing_allowed(&self, origin: &str) -> bool {
-        let navigation = self.dest.is_navigation();
         let (mut basic, mut tainted) = (true, false);
         for (i, url) in self.url_list.iter().enumerate() {
             if i > 0 {
@@ -1201,7 +1201,7 @@ impl TimingEvent {
             let listed = self.hop_timing_allow.get(i).and_then(Option::as_deref).is_some_and(|value| {
                 value.split(',').map(|v| v.trim_matches([' ', '\t'])).any(|v| v == "*" || v == request_origin)
             });
-            if !(listed || if navigation { same } else { basic }) {
+            if !(listed || basic) {
                 return false;
             }
         }
@@ -3158,6 +3158,21 @@ pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, Fetc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_navigation_back_from_another_origin_still_needs_timing_allow_origin() {
+        let urls: Vec<Url> = ["http://a.test/1", "http://b.test/2", "http://a.test/3"].iter().map(|u| Url::parse_absolute(u).unwrap()).collect();
+        let mut event = TimingEvent {
+            request_url: urls[0].clone(), url: urls[2].clone(), url_list: urls, dest: Destination::IFrame,
+            beacon: false, render_blocking: false, started: std::time::Instant::now(), response_at: std::time::Instant::now(),
+            status: 200, response_type: "basic", redirected: true, content_type: String::new(), content_disposition: None,
+            content_encoding: String::new(), content_length: None, hop_timing_allow: vec![Some("*".into()), Some("*".into()), None],
+            cors_request: false, cors_credentials: false, cors_headers: Vec::new(),
+        };
+        assert!(!event.timing_allowed("http://a.test"));
+        event.hop_timing_allow[2] = Some("*".into());
+        assert!(event.timing_allowed("http://a.test"));
+    }
 
     #[test]
     fn timing_allow_and_cors_checks_of_an_opaque_origin() {
