@@ -873,6 +873,43 @@ fn exit_reason_severe(reason: i32) -> bool {
     matches!(reason, 4..=7)
 }
 
+/// The system's reason for a process end, in words.
+fn exit_reason_words(reason: i32) -> Option<&'static str> {
+    Some(match reason {
+        2 => "stopped by a signal",
+        3 => "low memory",
+        9 => "excessive resource use",
+        10 => "closed by the user or the system",
+        11 => "stopped by the user",
+        12 => "a system component stopped",
+        13 => "closed by the system",
+        14 => "frozen by the system",
+        _ => return None,
+    })
+}
+
+/// The exit reason codes a report states about its own run: its head and a
+/// record added later, not the unfiltered list of all records.
+fn report_reasons(text: &str) -> impl Iterator<Item = i32> + '_ {
+    let head = text.split("\n--- process exit records").next().unwrap_or(text);
+    let late = text.split_once("(recorded after this report) ---").map_or("", |(_, s)| s);
+    head.lines().chain(late.lines()).filter_map(|l| l.strip_prefix("reason: ")?.strip_suffix(')')?.rsplit_once('(')?.1.parse().ok())
+}
+
+/// What the bar and `about:crashes` call a report, longest wording first.
+/// "Crashed" is kept for failures of the app itself.
+pub fn report_words(kind: &str, text: &str) -> Vec<String> {
+    if matches!(kind, "panic" | "native") || report_reasons(text).any(exit_reason_severe) {
+        return vec!["RabbitHole crashed".into()];
+    }
+    // The last one fits beside the two buttons on a phone.
+    let mut words = vec!["RabbitHole closed unexpectedly".to_string(), "Closed unexpectedly".to_string(), "Unexpected exit".to_string()];
+    if let Some(reason) = report_reasons(text).find_map(exit_reason_words) {
+        words.insert(0, format!("RabbitHole closed unexpectedly ({reason})"));
+    }
+    words
+}
+
 /// The session marker: a session was in use (foreground) when written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Marker {
@@ -888,11 +925,42 @@ static SESSION: OnceLock<(i32, u64)> = OnceLock::new();
 /// cleanly). A no-op without a crash directory (desktop).
 pub fn mark_running(on: bool) {
     let Some(dir) = global_dir() else { return };
-    if on {
-        let (pid, start) = *SESSION.get_or_init(|| (std::process::id() as i32, unix_now()));
-        dir.write_marker(pid, start);
-    } else {
+    let hidden = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+    running_marker(dir, on, *hidden, || *SESSION.get_or_init(|| (std::process::id() as i32, unix_now())));
+}
+
+/// `hidden`: the activity stopped while the event loop was still catching
+/// up, so a late "in use" must not bring the marker back.
+fn running_marker(dir: &CrashDir, on: bool, hidden: bool, session: impl FnOnce() -> (i32, u64)) {
+    if !on {
         dir.clear_marker();
+    } else if !hidden {
+        let (pid, start) = session();
+        dir.write_marker(pid, start);
+    }
+}
+
+/// Held while the marker is written or removed: two threads do both.
+static HIDDEN: Mutex<bool> = Mutex::new(false);
+
+/// The activity was stopped or started, told on its own thread: the marker
+/// must be gone before `onStop` returns, because the process may be ended
+/// (`System.exit`, swipe from recents) before the event loop gets the news.
+pub fn set_hidden(hidden: bool) {
+    let mut now = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+    *now = hidden;
+    if let Some(dir) = global_dir() {
+        visibility_marker(dir, hidden, SESSION.get().copied());
+    }
+}
+
+/// Before the start-up scan there is no session, and the marker on disk is
+/// still the previous run's: a start must not overwrite it.
+fn visibility_marker(dir: &CrashDir, hidden: bool, session: Option<(i32, u64)>) {
+    if hidden {
+        dir.clear_marker();
+    } else if let Some((pid, start)) = session {
+        dir.write_marker(pid, start);
     }
 }
 
@@ -1029,6 +1097,18 @@ pub fn format_exit_record(r: &ExitRecord) -> String {
     )
 }
 
+/// "summary: closed unexpectedly (low memory)" or "summary: crashed".
+fn summary_line(reason: Option<i32>) -> String {
+    match reason {
+        Some(r) if exit_reason_severe(r) => "summary: crashed\n".into(),
+        Some(r) => match exit_reason_words(r) {
+            Some(words) => format!("summary: closed unexpectedly ({words})\n"),
+            None => "summary: closed unexpectedly\n".into(),
+        },
+        None => "summary: closed unexpectedly\n".into(),
+    }
+}
+
 fn report_head(kind: &str, secs: u64) -> String {
     let rev = revision();
     let mut s = format!("RabbitHole crash report\nkind: {kind}\ntime: {}\nversion: {VERSION} ({})\n", utc_text(secs), if rev.is_empty() { "unknown revision" } else { rev });
@@ -1050,6 +1130,7 @@ fn report_tail(s: &mut String, all_records: &str, state: &str) {
 /// An `exit` (or quiet `note`) report for one exit record.
 pub fn format_exit_report(kind: &str, r: &ExitRecord, marker: Option<&Marker>, all_records: &str, state: &str) -> String {
     let mut s = report_head(kind, (r.ts_ms.max(0) / 1000) as u64);
+    s.push_str(&summary_line(Some(r.reason)));
     let _ = writeln!(s, "reason: {} ({})\nstatus: {}\nimportance: {}", reason_name(r.reason), r.reason, r.status, r.importance);
     let fg = if closed_in_background(r) {
         if marker.is_some_and(|m| m.pid == r.pid) {
@@ -1111,6 +1192,7 @@ pub fn previous_log_text(log: &str, max_lines: usize) -> String {
 /// The report for a session that died while in use with no exit record.
 pub fn format_unexpected_report(m: &Marker, now: u64, all_records: &str, state: &str) -> String {
     let mut s = report_head("unexpected", now);
+    s.push_str(&summary_line(None));
     let _ = writeln!(s, "reason: none recorded (Android < 11 or record missing)\nforeground at exit: yes (marker present)\nsession start: {} (pid {})", utc_text(m.start), m.pid);
     report_tail(&mut s, all_records, state);
     s
@@ -1288,6 +1370,74 @@ mod tests {
     fn set_mtime(dir: &CrashDir, name: &str, secs: u64) {
         let f = std::fs::File::options().write(true).open(dir.path().join(name)).unwrap();
         f.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_activity_leaves_no_marker_and_a_start_keeps_the_old_one() {
+        let dir = CrashDir::new(temp("visibility"));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        dir.write_marker(7, 100);
+        // onStart before the start-up scan: the previous run's marker stays.
+        visibility_marker(&dir, false, None);
+        assert_eq!(dir.take_marker(), Some(Marker { pid: 7, start: 100 }));
+        visibility_marker(&dir, false, Some((9, 200)));
+        visibility_marker(&dir, true, Some((9, 200)));
+        assert_eq!(dir.take_marker(), None);
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    #[test]
+    fn an_intended_end_leaves_nothing_for_the_next_start() {
+        let dir = CrashDir::new(temp("intended"));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        // The isolation switch, Quit and a relaunch: in use, then
+        // `mark_running(false)` before the process ends itself.
+        running_marker(&dir, true, false, || (7, 100));
+        running_marker(&dir, false, false, || (7, 100));
+        // onStop came first and the event loop is behind: no new marker.
+        running_marker(&dir, true, true, || (7, 100));
+        assert_eq!(dir.take_marker(), None);
+        assert!(plan_startup(None, &[], false, false, |_| false).is_empty());
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    #[test]
+    fn ordinary_ends_on_android_11_never_say_crashed() {
+        let marker = Marker { pid: 7, start: 100 };
+        let record = |reason, importance, description: &str| ExitRecord { ts_ms: 200_000, pid: 7, reason, importance, description: description.into(), ..Default::default() };
+        let verdict = |m: Option<&Marker>, r: ExitRecord| plan_startup(m, &[r], false, false, |_| false)[0].1;
+        // Reason, what the bar adds, verdict for a kill in the foreground.
+        for (reason, words, in_use) in [(10, "closed by the user or the system", Verdict::Note), (3, "low memory", Verdict::Banner), (2, "stopped by a signal", Verdict::Banner), (13, "closed by the system", Verdict::Banner), (9, "excessive resource use", Verdict::Banner)] {
+            let r = record(reason, 100, "");
+            assert_eq!(verdict(Some(&marker), r.clone()), in_use, "{reason}");
+            // Backgrounded (marker gone, not visible): never the bar.
+            assert_ne!(verdict(None, record(reason, 400, "")), Verdict::Banner, "{reason}");
+            let text = format_exit_report("exit", &r, Some(&marker), "", "");
+            assert!(text.contains(&format!("summary: closed unexpectedly ({words})\n")), "{text}");
+            let said = report_words("exit", &text);
+            assert_eq!(said[0], format!("RabbitHole closed unexpectedly ({words})"));
+            assert_eq!(said.last().unwrap(), "Unexpected exit");
+        }
+        // A vendor killer in the background is a note.
+        assert_eq!(verdict(Some(&marker), record(13, 400, "[UNKNOWN] o-kill(4010)")), Verdict::Note);
+    }
+
+    #[test]
+    fn crashed_is_said_only_for_failures_of_the_app() {
+        for kind in ["panic", "native"] {
+            assert_eq!(report_words(kind, ""), ["RabbitHole crashed"]);
+        }
+        for reason in 4..=7 {
+            let r = ExitRecord { reason, ..Default::default() };
+            let text = format_exit_report("exit", &r, None, "", "");
+            assert_eq!(report_words("exit", &text), ["RabbitHole crashed"], "{text}");
+        }
+        // Without a record, and with another run's crash in the full list.
+        let other = format_exit_records(&[ExitRecord { reason: 4, ..Default::default() }]);
+        let marker = Marker { pid: 7, start: 100 };
+        let text = format_unexpected_report(&marker, 200, &other, "");
+        assert!(text.contains("summary: closed unexpectedly\n"), "{text}");
+        assert_eq!(report_words("unexpected", &text), ["RabbitHole closed unexpectedly", "Closed unexpectedly", "Unexpected exit"]);
     }
 
     #[test]

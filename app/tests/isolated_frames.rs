@@ -491,6 +491,17 @@ const MATTE_LOCAL_MIDDLE: &str = r#"<!doctype html><style>html,body{margin:0;bac
 <script>addEventListener('message', e => { if (e.origin === '$B' && e.data === 'clicked') parent.childClicks++; });</script>
 <body><iframe src="$B/matte-child" style="position:absolute;left:20px;top:20px;width:200px;height:100px;border:0"></iframe>"#;
 
+const LATE_OWNER: &str = r#"<!doctype html><title>late</title>
+<script src="/late-first"></script>
+<script>note('inline'); document.write('<script>note("written")<\/script>'); note('after');
+addEventListener('load', () => note('load'));</script>
+<script type="module">note('module');</script>
+<script defer src="/late-script?deferred"></script>
+<script type="module" src="/late-script?modulefile"></script>
+<script async src="/late-script?async"></script>
+<body onclick="note('click')"><iframe src="/late-parent"></iframe><iframe src="/late-top"></iframe><iframe src="/late-element"></iframe>
+<script>note('last');</script>"#;
+
 const MATTE_LEAF: &str = r#"<!doctype html><style>html,body{margin:0;background:#33bb33;height:100%}</style><body>"#;
 
 fn matte_page(path: &str) -> Option<String> {
@@ -767,6 +778,27 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/channel-owner" => CHANNEL_OWNER.into(),
         "/channel-child" => CHANNEL_CHILD.into(),
         "/peer-owner" => PEER_OWNER.into(),
+        // Scripts of every kind, all slow, around frames that reach this page
+        // before the first of them arrives.
+        "/late-owner" => LATE_OWNER.into(),
+        "/late-first" => {
+            content_type = "Content-Type: text/javascript\r\n";
+            thread::sleep(Duration::from_millis(1500));
+            "window.ran = window.ran || []; function note(what) { ran.push(what); } note('first');".into()
+        }
+        "/late-parent" => "<!doctype html><script>parent.early = (parent.early || '') + 'p' + typeof parent.ran;</script>".into(),
+        "/late-top" => "<!doctype html><script>top.early = (top.early || '') + 't' + top.document.title;</script>".into(),
+        "/late-element" => "<!doctype html><script>var w = frameElement.ownerDocument.defaultView; w.early = (w.early || '') + 'e' + w.document.readyState;</script>".into(),
+        "/late-start" => "<!doctype html><script>reached = 0; addEventListener('message', () => reached++);</script>start".into(),
+        "/late-popup" => "<!doctype html><script>setInterval(() => opener.postMessage('hello', '*'), 20);</script>popup".into(),
+        _ if path.starts_with("/late-script?") => {
+            content_type = "Content-Type: text/javascript\r\n";
+            thread::sleep(Duration::from_millis(1500));
+            match path.rsplit('?').next().unwrap() {
+                "async" => "window.asyncRan = (window.asyncRan || 0) + 1;".into(),
+                kind => format!("note('{kind}');"),
+            }
+        }
         "/peer-input" => PEER_INPUT.into(),
         "/peer-output" => PEER_OUTPUT.into(),
         "/input-owner" => INPUT_OWNER.into(),
@@ -1160,6 +1192,66 @@ wait-eval window.sheetState sheet
 wait-eval window.sheetLoads.indexOf('capture:sheet') >= 0 true
 expect-eval window.sheetLoads.indexOf('deferred') >= 0 true"#;
     loopback_session(script, 12, |_| {});
+}
+
+/// Whoever asks for a page's realm first, a same-origin frame or a popup, the
+/// page's own scripts still run, once and in order.
+fn check_late_scripts(multiprocess: &str, steps: &str) {
+    // `async` runs whenever it arrives.
+    let order = "wait-eval String(window.ran) first,inline,written,after,last,module,deferred,modulefile,load\nwait-eval window.asyncRan 1";
+    let script = steps.replace("$ORDER", order);
+    loopback(|port| {
+        let report = inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let file = dir.join("script");
+            fs::write(&file, sites(&script, port)).unwrap();
+            cmd.arg("ui-session").arg(file).arg("--shots").arg(dir);
+        }, |_| {});
+        assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+        report
+    });
+}
+
+const LATE_FRAMES: &str = "open $A/late-owner
+wait-load 20
+$ORDER
+expect-eval early.includes('pundefined')&&early.includes('tlate')&&early.includes('eloading') true
+expect-eval early.length 23
+eval document.body.click();true
+wait-eval ran.at(-1) click
+eval var f=document.createElement('iframe');f.src='/late-element';document.body.append(f);true
+wait-eval early.length 32
+expect-eval early.endsWith('ecomplete') true
+expect-eval ran.length 10";
+
+#[test]
+fn frames_reaching_their_parent_early_leave_its_scripts_to_run() {
+    check_late_scripts("1", LATE_FRAMES);
+}
+
+#[test]
+fn local_frames_reaching_their_parent_early_leave_its_scripts_to_run() {
+    check_late_scripts("0", LATE_FRAMES);
+}
+
+const LATE_OPENER: &str = "open $A/late-start
+wait-load 20
+eval typeof window.open('/late-popup')
+wait 2
+expect-tabs 2
+tab 0
+wait-eval reached>0 true
+eval location.href='/late-owner';true
+wait 1
+$ORDER";
+
+#[test]
+fn a_popup_reaching_its_opener_early_leaves_its_scripts_to_run() {
+    check_late_scripts("1", LATE_OPENER);
+}
+
+#[test]
+fn a_local_popup_reaching_its_opener_early_leaves_its_scripts_to_run() {
+    check_late_scripts("0", LATE_OPENER);
 }
 
 #[test]

@@ -2446,8 +2446,9 @@ impl Engine {
         page.script.scripts_ran = true;
         page.script.load_complete = false;
         let scripts = std::mem::take(&mut page.scripts);
-        let prepared = if page.script.service_worker_client.is_some() { page.script.host.take() } else { None };
-        let host = prepared.unwrap_or_else(|| self.new_script_host(page));
+        // A same-origin frame, a message or a service worker client may have
+        // asked for the realm before the scripts arrived.
+        let host = page.script.host.take().unwrap_or_else(|| self.new_script_host(page));
         page.script.host = Some(host);
         // Parser resources can finish before the realm exists. Publish
         // their timings before scripts can clear the buffer or observe it.
@@ -2484,8 +2485,11 @@ impl Engine {
         if page.script.host.is_some() || page.script.realm_serial.is_some() || page.script.scripts_ran || page.script.pending_scripts.is_some() {
             return;
         }
-        page.script.scripts_ran = true;
-        page.script.load_complete = !page.script.waiting_for_load;
+        // The scripts of a page built before they arrived are still to run.
+        if page.scripts.is_empty() {
+            page.script.scripts_ran = true;
+            page.script.load_complete = !page.script.waiting_for_load;
+        }
         page.script.resize_seen = Some((page.viewport.width, page.viewport.height));
         let host = self.new_script_host(page);
         page.script.host = Some(host);
