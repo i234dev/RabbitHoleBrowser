@@ -4066,7 +4066,7 @@ pub(crate) const EVENT_HANDLER_NAMES: &[&str] = &[
     "pointerout", "pointerenter", "pointerleave", "pointercancel", "drag", "dragstart", "dragend", "dragover", "dragenter", "dragleave", "drop",
     "animationstart", "animationend", "animationiteration", "transitionend", "transitionstart", "select", "invalid", "toggle", "play", "pause",
     "ended", "canplay", "loadeddata", "loadedmetadata", "timeupdate", "volumechange", "cut", "copy", "paste", "beforeinput", "compositionstart",
-    "compositionend", "auxclick", "search", "contentvisibilityautostatechange",
+    "compositionend", "auxclick", "search", "contentvisibilityautostatechange", "scrollsnapchange", "scrollsnapchanging",
 ];
 
 pub(crate) fn install(realm: &mut Realm) {

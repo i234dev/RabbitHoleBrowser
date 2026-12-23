@@ -206,6 +206,13 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             let related = wrap_opt(realm, 0, *related);
             realm.define_property(id, "relatedTarget", related, ACC);
         }
+        Some(EventDetail::Snap { block, inline }) => {
+            let _event_root = realm.root_object(id);
+            let block = wrap_opt(realm, 0, *block);
+            realm.define_property(id, "snapTargetBlock", block, ACC);
+            let inline = wrap_opt(realm, 0, *inline);
+            realm.define_property(id, "snapTargetInline", inline, ACC);
+        }
         Some(EventDetail::ContentVisibility { skipped }) => {
             realm.define_property(id, "skipped", Value::Bool(*skipped), ACC);
         }
@@ -1513,6 +1520,7 @@ fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
         }
         Some(EventDetail::Pointer(_)) => "PointerEvent",
         Some(EventDetail::ContentVisibility { .. }) => "ContentVisibilityAutoStateChangeEvent",
+        Some(EventDetail::Snap { .. }) => "SnapEvent",
         Some(EventDetail::Touch(_)) => "TouchEvent",
         Some(EventDetail::Wheel { .. }) => "WheelEvent",
         Some(EventDetail::Key { .. }) => "KeyboardEvent",

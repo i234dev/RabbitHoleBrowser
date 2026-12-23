@@ -3199,6 +3199,7 @@ impl Engine {
             self.rebuild_display_list(page);
         }
         out.merge(self.fire_content_visibility_events(page));
+        out.merge(self.fire_snap_events(page));
         let Some(mut host) = page.script.host.take() else {
             return out;
         };
@@ -3666,6 +3667,23 @@ impl Engine {
             }
         }
         self.dispatch_dom_event(page, target, event_type, init)
+    }
+
+    /// The queued `scrollsnapchanging` and `scrollsnapchange` events. At the
+    /// viewport they target the document and bubble to the window.
+    fn fire_snap_events(&self, page: &mut Page) -> ScriptOutcome {
+        let mut out = ScriptOutcome::default();
+        for change in std::mem::take(&mut page.snap_changes) {
+            let target = change.node.unwrap_or(Document::ROOT);
+            if !page.doc.is_connected(target) {
+                continue;
+            }
+            for event in ["scrollsnapchanging", "scrollsnapchange"] {
+                let init = EventInit { bubbles: change.node.is_none(), cancelable: false, detail: Some(EventDetail::Snap { block: change.block, inline: change.inline }) };
+                out.merge(self.dispatch_dom_event(page, target, event, init));
+            }
+        }
+        out
     }
 
     /// The queued `contentvisibilityautostatechange` events.
@@ -4241,7 +4259,7 @@ impl Page {
             due = Some(due.map_or(at, |d| d.min(at)));
         }
         if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
-            || self.script.focus_fixup_pending.is_some() || self.autofocus_due() || !self.content.events.is_empty() {
+            || self.script.focus_fixup_pending.is_some() || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
             due = Some(0.0);
         }
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {

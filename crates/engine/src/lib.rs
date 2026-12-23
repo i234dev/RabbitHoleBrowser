@@ -2863,6 +2863,8 @@ pub struct Page {
     /// The scroll anchor selected in the last clean layout (CSS Scroll
     /// Anchoring), invalidated when the page scrolls.
     pub(crate) scroll_anchor: Option<rabbithole_layout::ScrollAnchor>,
+    /// Snap events not yet dispatched.
+    pub(crate) snap_changes: Vec<snap::SnapChange>,
     /// `content-visibility: auto` relevancy.
     pub(crate) content: content_visibility::ContentRelevancy,
     /// The scroll anchors of scrolled element scroll containers.
@@ -3406,6 +3408,7 @@ impl Engine {
             scroll_anchor: None,
             element_anchors: Vec::new(),
             content: Default::default(),
+            snap_changes: Vec::new(),
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
             cosmetic_rescan: false,
@@ -3782,6 +3785,9 @@ impl Engine {
         if page.incr.layout_current() && !page.doc.has_mutations() && self.update_content_relevancy(page) {
             self.rebuild_display_list(page);
         }
+        if page.doc.html_element().and_then(|h| page.styles.get(h)).is_some_and(|s| s.rare.is_some() && snap::snap_type(s).is_some()) {
+            self.note_snap_targets(page, None);
+        }
     }
 
     /// Only a viewport scroll with a known relative intent can update
@@ -3889,6 +3895,9 @@ impl Engine {
             self.relayout_only(page);
         }
         self.reselect_element_anchor(page, node);
+        if page.styles.get(node).is_some_and(|s| s.rare.is_some() && snap::snap_type(s).is_some()) {
+            self.note_snap_targets(page, Some(node));
+        }
         // `scroll-state()` queries look at the scroll position.
         if page.incr.has_containers && page.state.containers.get(&node).is_some_and(|c| c.scroll_state.is_some()) {
             self.flush_layout_after_scroll(page, delta.map(|d| (node, d)));
