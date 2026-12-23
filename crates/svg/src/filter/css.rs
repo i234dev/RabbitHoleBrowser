@@ -443,7 +443,9 @@ pub fn reduced_backdrop_over(data: &[u32], w: usize, h: usize, inset: usize, sig
 /// their own when the surface (`pixels`) is big. Rows are independent: the same result either way.
 fn in_row_bands<T: Send>(out: &mut [T], len: usize, pixels: usize, row: impl Fn(usize, &mut [T]) + Sync) {
     let rows = out.len() / len.max(1);
-    let threads = if pixels >= PARALLEL_BLUR_PIXELS { std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) } else { 1 };
+    // On a phone (big and little cores, already busy with raster) the bands cost processor time and
+    // gained nothing on the screen.
+    let threads = if cfg!(not(target_os = "android")) && pixels >= PARALLEL_BLUR_PIXELS { std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) } else { 1 };
     let band = rows.div_ceil(threads).max(1);
     if threads <= 1 || band >= rows {
         for (y, dst) in out.chunks_exact_mut(len.max(1)).enumerate() {
