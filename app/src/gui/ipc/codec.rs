@@ -1464,7 +1464,7 @@ impl Encode for ToContent {
             ToContent::JavascriptUrl(url) => { w.tag(26); url.encode(w); }
             ToContent::ShowText => w.tag(27),
             ToContent::ShortcutLinks => w.tag(28),
-            ToContent::ShowReader { source, push_history } => { w.tag(29); source.encode(w); push_history.encode(w); }
+            ToContent::ShowReader { source, push_history, client } => { w.tag(29); source.encode(w); push_history.encode(w); client.encode(w); }
             ToContent::Settings(settings) => { w.tag(30); settings.encode(w); }
             ToContent::PrintPdf(path) => { w.tag(31); path.encode(w); }
             ToContent::InspectTree => w.tag(32),
@@ -1577,7 +1577,7 @@ impl Decode for ToContent {
             26 => ToContent::JavascriptUrl(Url::decode(r)?),
             27 => ToContent::ShowText,
             28 => ToContent::ShortcutLinks,
-            29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)? },
+            29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)?, client: Decode::decode(r)? },
             30 => ToContent::Settings(ContentSettings::decode(r)?),
             31 => ToContent::PrintPdf(std::path::PathBuf::decode(r)?),
             32 => ToContent::InspectTree,
@@ -1895,7 +1895,7 @@ mod tests {
             T::Eval("1+1".into()),
             T::JavascriptUrl(url("javascript:void(0)")),
             T::ShowText, T::ShortcutLinks,
-            T::ShowReader { source: url("https://example.test/article"), push_history: true },
+            T::ShowReader { source: url("https://example.test/article"), push_history: true, client: rabbithole_engine::net::Initiator::Browser },
             T::Settings(settings()),
             T::PrintPdf("/tmp/out.pdf".into()),
             T::InspectTree, T::CopyElements,

@@ -2944,7 +2944,14 @@ impl Engine {
                 }
                 crate::ClickAction::Changed
             }
-            a @ crate::ClickAction::Navigate { .. } => a,
+            // A new tab is asked for by the document that has the link.
+            crate::ClickAction::Navigate { url, referrer_policy, .. } => {
+                if let Some(child) = page.frames.children[index].page.as_ref() {
+                    out.new_windows.push(Request::get(url).with_referer(child.navigation_source_url()).from_client(child.client())
+                        .with_referrer_policy(referrer_policy.unwrap_or(child.referrer_policy)));
+                }
+                crate::ClickAction::Changed
+            }
             _ => crate::ClickAction::Changed,
         };
         self.frame_side_effects(page, node, o, &mut out);

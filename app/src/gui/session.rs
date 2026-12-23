@@ -1126,6 +1126,106 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         no_route_reaches_an_internal_action();
     }
 
+    /// A server that notes, per path, whether the Strict cookie came and what
+    /// `Sec-Fetch-Site` said. `localhost` is the other site of `127.0.0.1`.
+    fn reader_server(secret: String) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut conn) = stream else { continue };
+                let (log, secret) = (log.clone(), secret.clone());
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 4096];
+                    let n = conn.read(&mut head).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let cookie = head.contains("cookie: s=1");
+                    let site = head.lines().find_map(|l| l.strip_prefix("sec-fetch-site: ")).unwrap_or("-").trim().to_string();
+                    log.lock().unwrap().push(format!("{path} cookie={cookie} site={site}"));
+                    let reader = |url: String| crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&url).unwrap());
+                    let text = "A long enough paragraph of the article, with words, commas, and more words to read. ".repeat(8);
+                    let article = |link: String| format!("<title>Story</title><body><article><h1>Story</h1><p>{text}</p><p>{text}</p></article>{link}</body>");
+                    let body = match path.as_str() {
+                        "/set" => String::new(),
+                        "/linker" => format!(
+                            "<title>Linker</title><body><a href='{}'>same</a><br><a target=_blank href='{}' style='position:fixed;left:0;top:150px;width:200px;height:100px'>tab</a><br><a href='{}'>local</a></body>",
+                            reader(format!("http://localhost:{port}/same")), reader(format!("http://localhost:{port}/tab")), reader(secret.clone())
+                        ),
+                        "/own" => article(format!("<a href='{}'>read me</a>", reader(format!("http://localhost:{port}/own")))),
+                        _ => article(String::new()),
+                    };
+                    let extra = if path == "/set" { "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n" } else { "" };
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn requests_of(seen: &std::sync::Mutex<Vec<String>>, path: &str) -> Vec<String> {
+        seen.lock().unwrap().iter().filter(|line| line.split(' ').next() == Some(path)).cloned().collect()
+    }
+
+    /// A page's link to the reader view asks for the source as the page, on
+    /// every load of it; the user's own request stays the user's.
+    #[test]
+    fn a_pages_link_to_the_reader_view_is_the_pages_request() {
+        let (port, seen) = reader_server("file:///none".to_string());
+        let mut s = Session::new(None, false).unwrap();
+        let typed = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&format!("http://localhost:{port}/typed")).unwrap());
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen {typed}\nwait-load 20\nwait 1")), 0);
+        assert_eq!(requests_of(&seen, "/typed"), ["/typed cookie=true site=none"]);
+        let linked = |path: &str, count: usize| {
+            let got = requests_of(&seen, path);
+            assert_eq!(got.len(), count, "{:?}", seen.lock().unwrap());
+            assert!(got.iter().all(|line| line.ends_with("cookie=false site=cross-site")), "{got:?}");
+        };
+        let linker = format!("open http://127.0.0.1:{port}/linker\nwait-load 20");
+        assert_eq!(s.run_script(&format!("{linker}\nclick-text same\nwait 2")), 0);
+        linked("/same", 1);
+        assert_eq!(s.run_script("reload\nwait 2"), 0);
+        linked("/same", 2);
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/other\nwait-load 20\nback\nwait 2")), 0);
+        linked("/same", 3);
+        assert_eq!(s.run_script(&format!("{linker}\nclick 20 180\nwait 3\nexpect-tabs 2")), 0);
+        linked("/tab", 1);
+        s.finish();
+    }
+
+    #[test]
+    fn the_reader_view_still_works_and_only_the_user_reads_files_in_it() {
+        let dir = std::env::temp_dir().join(format!("rh-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "FILEWORDS of a local article, with commas, and enough words to be one. ".repeat(8);
+        std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><p>{text}</p></article>")).unwrap();
+        let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+        let (port, seen) = reader_server(file.clone());
+        let mut s = Session::new(None, false).unwrap();
+        let shown = "expect-eval (document.body.textContent.indexOf('FILEWORDS')>=0)";
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/linker\nwait-load 20\nclick-text local\nwait 2\n{shown} false")), 0);
+        let typed = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&file).unwrap());
+        assert_eq!(s.run_script(&format!("open {typed}\nwait-load 20\nwait 1\n{shown} true")), 0);
+        // The reader button, and a page's link to its own reader view.
+        let reading = "expect-url about:reader\nexpect-eval document.title Story";
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/own\nwait-load 20")), 0);
+        let idx = s.app.active;
+        s.app.open_reader(idx);
+        assert_eq!(s.run_script(&format!("wait 2\n{reading}\nreload\nwait 2\n{reading}")), 0);
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/own\nwait-load 20\nclick-text read me\nwait 2\n{reading}\nreload\nwait 2\n{reading}")), 0);
+        assert_eq!(requests_of(&seen, "/own").len(), 2, "the view is made from the page shown");
+        // A theme change draws the open view again.
+        assert!(s.app.change_setting("theme", "dark"));
+        assert_eq!(s.run_script(&format!("wait 2\n{reading}")), 0);
+        assert_eq!(s.run_script(&format!("open {typed}\nwait-load 20\nwait 1")), 0);
+        assert!(s.app.change_setting("theme", "light"));
+        assert_eq!(s.run_script(&format!("wait 2\n{shown} true")), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        s.finish();
+    }
+
     /// The real `App` with renderer processes (sandboxed unless the
     /// environment says otherwise) driven through navigation, swaps, a form
     /// redirect and popups.
