@@ -6861,6 +6861,9 @@ const SUPPORTS_PROBE: &[(&str, &str)] = &[
     ("columns", "7px 3 / 7px"), ("column-wrap", "wrap"), ("column-fill", "auto"), ("column-span", "all"), ("column-rule", "7px dotted rgb(1, 2, 3)"),
     ("break-before", "column"), ("break-after", "column"), ("break-inside", "avoid-column"), ("orphans", "7"), ("widows", "7"),
     ("column-gap", "7px"), ("row-gap", "7px"), ("box-decoration-break", "clone"),
+    // (So that their zero, initial or clamped values are told apart.)
+    ("text-indent", "7px"), ("word-spacing", "7px"), ("outline-offset", "7px"), ("scroll-margin", "7px"),
+    ("shape-image-threshold", "0.5"),
 ];
 
 /// Properties every value of which `SUPPORTS_PROBE` detects.

@@ -3724,3 +3724,10 @@ fn computed_style_map_keeps_widths_numbers_and_times() {
     let js = "const m = d.computedStyleMap(); [m.get('border-top-width'), m.get('line-height').unit, m.get('transition-delay'), getComputedStyle(d).borderTopWidth].join(' ')";
     assert_eq!(eval(&e, &mut page, js), "5px number -0.00314s 0px");
 }
+
+#[test]
+fn typed_om_sets_initial_and_clamped_values() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "const m = d.attributeStyleMap, c = d.computedStyleMap(); const out = []; for (const p of ['text-indent', 'word-spacing', 'outline-offset', 'scroll-margin-block-end']) { m.set(p, CSS.px(0)); out.push(String(m.get(p))); } for (const p of ['perspective', 'shape-margin', 'outline-width']) { m.set(p, CSS.em(-3)); out.push(String(m.get(p)), String(c.get(p))); } m.set('column-gap', CSS.percent(-3)); out.push(String(c.get('column-gap'))); out.join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "0px 0px 0px 0px calc(-3em) 0px calc(-3em) 0px calc(-3em) 0px 0%");
+}

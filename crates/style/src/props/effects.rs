@@ -586,7 +586,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 Some("medium") => Some(3.0 * ctx.zoom),
                 Some("thick") => Some(5.0 * ctx.zoom),
                 Some(_) => None,
-                None => super::px(c0, ctx),
+                None if values::negative_literal(c0) => None,
+                // (A calculation is clamped to the range instead.)
+                None => super::px(c0, ctx).map(|w| w.max(0.0)),
             };
             if let Some(w) = w {
                 style.outline_width = snap_outline_width(w);
@@ -665,8 +667,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 [Token::Number(n, _)] if webkit => Some(*n as f32),
                 _ => None,
             }), comps.len()) {
-                if d >= 0.0 {
-                    style.transform3d_mut().perspective = Some(d);
+                // (A calculation is clamped to the range instead.)
+                if !values::negative_literal(c0) {
+                    style.transform3d_mut().perspective = Some(d.max(0.0));
                 }
             }
         }
@@ -827,8 +830,13 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "shape-margin" => {
             if let [value] = comps {
                 if let Some(length) = super::len_no_auto(value, ctx) {
-                    if !matches!(length, Length::Px(v) | Length::Percent(v) if v < 0.0) {
-                        style.shape_margin = length;
+                    // (A calculation is clamped to the range instead.)
+                    if !values::negative_literal(value) {
+                        style.shape_margin = match length {
+                            Length::Px(v) if v < 0.0 => Length::ZERO,
+                            Length::Percent(v) if v < 0.0 => Length::Percent(0.0),
+                            l => l,
+                        };
                     }
                 }
             }

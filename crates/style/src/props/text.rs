@@ -688,7 +688,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                         return true;
                     }
                     metric = Some(m);
-                } else if let Some(n) = values::number(c).filter(|n| *n >= 0.0 || matches!(c, [Token::Function(_), ..])) {
+                } else if let Some(n) = values::number(c).filter(|_| !values::negative_literal(c)).map(|n| n.max(0.0)) {
                     if value.is_some() {
                         return true;
                     }

@@ -101,6 +101,8 @@ fn track_breadth_comp(c: &[Token], ctx: &LengthContext) -> Option<TrackSize> {
             }
             match l.resolve(ctx) {
                 Length::Auto => None,
+                Length::Px(v) if v < 0.0 => Some(TrackSize::Length(Length::ZERO)),
+                Length::Percent(v) if v < 0.0 => Some(TrackSize::Length(Length::Percent(0.0))),
                 l => Some(TrackSize::Length(l)),
             }
         }

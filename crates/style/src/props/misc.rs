@@ -773,8 +773,11 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             let v = single_list(comps, |c| {
                 if values::is_ident(c, "infinite") {
                     Some(None)
+                } else if values::negative_literal(c) {
+                    None
                 } else {
-                    values::number(c).map(Some)
+                    // (A calculation is clamped to the range instead.)
+                    values::number(c).map(|n| Some(n.max(0.0)))
                 }
             });
             if let Some(v) = v {
