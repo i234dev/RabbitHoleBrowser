@@ -680,9 +680,11 @@ impl Collector {
         });
         let barrier = spanner_barrier(c) as u32;
         self.nested += barrier;
-        self.clip_depth += c.clips as u32;
+        // (Only what clips in the block axis hides what overflows there.)
+        let clips = u32::from(c.overflow_clip_axes().1);
+        self.clip_depth += clips;
         self.contents(c);
-        self.clip_depth -= c.clips as u32;
+        self.clip_depth -= clips;
         self.nested -= barrier;
         let empty = self.evs.len() == at + 1;
         if empty && c.content_rect.h <= 0.01 {
@@ -1558,6 +1560,26 @@ impl Positioned {
     }
 }
 
+/// The block-axis extent of a positioned box's subtree in the flow:
+/// its border box, what overflows it, and the boxes positioned in it.
+fn flow_extent(b: &LayoutBox) -> (f32, f32) {
+    let mut extent = (b.rect.y, b.rect.bottom());
+    if !b.overflow_clip_axes().1 && !b.wm_wrapper {
+        for l in &b.lines {
+            extent = (extent.0.min(l.rect.y), extent.1.max(l.rect.bottom()));
+        }
+        for c in b.children.iter().filter(|c| !c.clamped && !c.fixed) {
+            let (top, bottom) = flow_extent(c);
+            // (A box without a size of its own, such as a table column,
+            // extends nothing.)
+            if bottom > top {
+                extent = (extent.0.min(top), extent.1.max(bottom));
+            }
+        }
+    }
+    extent
+}
+
 /// Moves the flow's pieces into their columns.
 struct Mover<'p> {
     evs: &'p [Ev],
@@ -1573,6 +1595,9 @@ struct Mover<'p> {
     g: Geometry,
     /// Nearest positioned containing block inside this flow.
     positioned: Option<Positioned>,
+    /// Nearest containing block of fixed boxes inside this flow (a
+    /// transformed box, or one with layout or paint containment).
+    fixed_owner: Option<Positioned>,
     /// The translation of the first piece placed in the current container
     /// (for its list marker).
     first: Option<(f32, f32)>,
@@ -1633,10 +1658,11 @@ impl Mover<'_> {
     }
 
     fn move_abs_at(&mut self, c: &mut LayoutBox, overflow: Option<usize>, off: f32) {
-        if c.fixed || c.style.position == rabbithole_style::Position::Fixed {
+        if c.fixed {
             return;
         }
-        let Some(owner) = self.positioned else {
+        let fixed = c.style.position == rabbithole_style::Position::Fixed;
+        let Some(owner) = (if fixed { self.fixed_owner } else { self.positioned }) else {
             // The outside containing block lays out its descendants
             // later. Move just the static position of the placeholder.
             let k = self.lock.or(overflow).unwrap_or_else(|| self.column(c.static_pos.1 + off));
@@ -1657,16 +1683,20 @@ impl Mover<'_> {
         let start = c.rect.y + off;
         // A relayout can turn a fragmented positioned box into a single
         // piece. Rebuild its geometry to clear the old fragments too.
-        if owner.lock.is_none() && fragmentable_box(c)
-            && (c.col_pieces.is_some() || self.g.column_at(start, minimum) < self.g.end_column(c.rect.bottom() + off))
-        {
+        // What overflows the box breaks too, and so do the positioned
+        // boxes it contains.
+        let parallel = owner.lock.is_none() && fragmentable_box(c) && (c.col_pieces.is_some() || {
+            let (top, bottom) = flow_extent(c);
+            self.g.column_at(top + off, minimum) < self.g.end_column(bottom + off)
+        });
+        if parallel {
             // Its contents are a parallel flow: they break by the same
             // rules as the content of the columns.
-            let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: c.clips as u32, deltas: Default::default(), nested: 1 };
+            let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: u32::from(c.overflow_clip_axes().1), deltas: Default::default(), nested: 1 };
             collector.contents(c);
             let plan = paginate(&collector.evs, &collector.clipped, 0, collector.evs.len(), &self.g, off);
             let sets = [Set { first: 0, end: collector.evs.len(), g: self.g, flow_end: f32::INFINITY }];
-            let mut sub = Mover { evs: &collector.evs, minimum, struts: &plan.struts, sets: &sets, spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), first: None, locked: &plan.locked, lock: None, nested: 1, changed: false, misplaced: Vec::new() };
+            let mut sub = Mover { evs: &collector.evs, minimum, struts: &plan.struts, sets: &sets, spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), fixed_owner: if c.style.establishes_fixed_containing_block() { Some(Positioned::new(c, off, None, minimum)) } else { self.fixed_owner }, first: None, locked: &plan.locked, lock: None, nested: 1, changed: false, misplaced: Vec::new() };
             let _ = sub.contents(c);
             let grown = if c.style.height.is_auto() { sub.off } else { off };
             let end = (c.rect.bottom() + grown).max(start);
@@ -1922,14 +1952,19 @@ impl Mover<'_> {
         }
         let outer_first = self.first.take();
         let outer_positioned = self.positioned;
+        let outer_fixed = self.fixed_owner;
         if crate::block::contains_positioned(&c.style) {
             self.positioned = Some(Positioned::new(c, self.off, self.lock, self.minimum));
+            if c.style.establishes_fixed_containing_block() {
+                self.fixed_owner = self.positioned;
+            }
         }
         let barrier = spanner_barrier(c) as u32;
         self.nested += barrier;
         let overflows = self.contents(c);
         self.nested -= barrier;
         self.positioned = outer_positioned;
+        self.fixed_owner = outer_fixed;
         self.next();
         let end = (c.rect.bottom() + self.off).max(start);
         self.fragment(c, start, end, contained && !fixed, if contained { &overflows } else { &[] });
@@ -2655,12 +2690,12 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
     if sets.is_empty() {
         // (Spanners only.)
         let g = Geometry { first: None, y0: p.y0, colh: 1.0, lift: 0.0, step: p.step, per_row: usize::MAX, row_gap: 0.0 };
-        let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
+        let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, fixed_owner: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
         let _ = mover.contents(root);
         return (rows, phys, mover.misplaced, violated_first);
     }
     let g = sets[0].g;
-    let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
+    let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, fixed_owner: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
     let _ = mover.contents(root);
     (rows, phys, mover.misplaced, violated_first)
 }

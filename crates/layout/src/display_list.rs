@@ -1561,12 +1561,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let clips = self.piece_clips(c, p);
         for d in out {
             let r = d.b.rect;
-            let best = clips.iter().max_by(|a, b| {
-                let area = |x: &Rect| { let i = x.intersect(&r); i.w.max(0.0) * i.h.max(0.0) };
-                area(a).total_cmp(&area(b))
-            });
-            if let (Some(best), Some(slot)) = (best, d.clips.get_mut(at)) {
-                *slot = ClipEdge { rect: *best, radii: [(0.0, 0.0); 4] };
+            // A descendant broken along with the box has a part in
+            // several of its fragments.
+            let area = |x: &Rect| { let i = x.intersect(&r); i.w.max(0.0) * i.h.max(0.0) };
+            let touched = clips.iter().filter(|c| area(c) > 0.0).fold(None::<Rect>, |u, c| Some(u.map_or(*c, |u| u.union(c))));
+            if let (Some(rect), Some(slot)) = (touched.or_else(|| clips.first().copied()), d.clips.get_mut(at)) {
+                *slot = ClipEdge { rect, radii: [(0.0, 0.0); 4] };
             }
         }
     }

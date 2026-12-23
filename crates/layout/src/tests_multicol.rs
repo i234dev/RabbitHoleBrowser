@@ -1346,3 +1346,26 @@ fn the_contents_of_a_positioned_box_break_with_it() {
     // A monolithic box that would cross the column end moves past it.
     assert_eq!(fx.rect(&tree, "m"), Rect::new(75.0, 0.0, 25.0, 40.0));
 }
+
+#[test]
+fn what_overflows_a_positioned_box_breaks_too() {
+    // A short positioned box with taller contents is a parallel flow all
+    // the same (CSS Fragmentation 3 §4).
+    let fx = Fx::new(r#"<div style="columns:2; width:50px; height:100px; column-gap:0; column-fill:auto">
+        <div style="position:relative; width:30px">
+            <div style="position:absolute; top:0; width:5px; height:10px">
+                <div id=b style="width:25px; height:200px"></div>
+            </div></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "b"), [Rect::new(0.0, 0.0, 25.0, 100.0), Rect::new(25.0, 0.0, 25.0, 100.0)]);
+}
+
+#[test]
+fn a_fixed_box_of_a_transformed_box_in_columns_breaks_with_it() {
+    let fx = Fx::new(r#"<div style="columns:2; width:100px; height:100px; column-gap:0; column-fill:auto">
+        <div style="transform:translateX(0)">
+            <div id=f style="position:fixed; top:0; width:50px; height:200px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 50.0, 100.0), Rect::new(50.0, 0.0, 50.0, 100.0)]);
+}
