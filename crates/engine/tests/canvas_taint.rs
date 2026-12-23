@@ -1362,7 +1362,10 @@ const DEFERRED: &str = r#"
   await new Promise(done => {
     let frame = 0;
     const tick = () => {
-      gl.clear(gl.COLOR_BUFFER_BIT); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      // (The frames rasterised before the deferring starts are blue, so a
+      // surface nobody replayed does not pass for the drawn one.)
+      gl.clearColor(0, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+      if (frame >= 8) gl.drawArrays(gl.TRIANGLES, 0, 3);
       if (++frame < 16) return requestAnimationFrame(tick);
       const refused = [may(() => upload(other)), may(() => update(other))];
       paint.drawImage(other, 0, 0);
