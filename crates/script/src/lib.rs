@@ -8,7 +8,7 @@ mod agent;
 pub use node::{is_js_mime, script_block_type, script_reference, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
-pub use canvas2d::{fail_canvas_allocation, override_canvas_budget, take_canvas_peak};
+pub use canvas2d::{fail_canvas_allocation, canvas_pixel_bytes, override_canvas_budget, take_canvas_peak};
 mod aria;
 mod compression;
 mod cssom;
@@ -2022,6 +2022,8 @@ impl Drop for ScriptHost {
             e.attached = false;
         }
         if self.shares_agent() {
+            let nodes: Vec<_> = self.state.borrow().wrappers.values().copied().collect();
+            canvas2d::document_gone(self.agent.realm_mut(), &nodes);
             agent::release_document(&self.state);
             agent::make_weak(self.agent.realm_mut(), self.index, &self.state);
         }
@@ -2031,6 +2033,5 @@ impl Drop for ScriptHost {
         }
         drop(self.state.borrow_mut().indexed_db.take());
         service_worker::drop_context(&self.state.borrow().service_worker);
-        canvas2d::reap();
     }
 }

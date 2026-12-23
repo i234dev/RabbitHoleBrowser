@@ -247,6 +247,14 @@ fn new_canvas(realm: &mut Realm, obj: ObjectId, w: u32, h: u32) -> u32 {
     id
 }
 
+/// The surface the object `obj` has as a canvas.
+pub(super) fn element_surface(realm: &Realm, obj: ObjectId) -> Option<u32> {
+    match realm.host_data::<Held>(realm.slot(obj)?)? {
+        Held::Canvas { id, .. } => Some(*id),
+        _ => None,
+    }
+}
+
 /// The surface of the canvas `v`, sized as the element now says.
 fn canvas_of(realm: &mut Realm, v: &Value) -> Option<u32> {
     let id = match held(realm, v) {

@@ -53,6 +53,10 @@ async function main() {
 main();
 </script>"#;
 
+thread_local!(
+    /// The canvas pixels (MiB) still held when the last page finished.
+    static HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
 /// Runs `page` until it sets `done`, and returns its `out`.
 fn run(source: &str) -> Vec<String> {
     rabbithole_script::override_canvas_budget(BUDGET_BYTES);
@@ -70,6 +74,7 @@ fn run(source: &str) -> Vec<String> {
         std::thread::sleep(Duration::from_millis(2));
     }
     let got = engine.eval_in_page(&mut page, "out.join(' ')");
+    HELD.set(rabbithole_script::canvas_pixel_bytes() >> 20);
     got.trim_matches('\'').split(' ').map(str::to_string).collect()
 }
 
@@ -267,3 +272,88 @@ fn resident_mb() -> u64 {
     let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output();
     out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok()).unwrap_or(0) / 1024
 }
+
+/// A page left for another takes its canvases with it at once.
+#[test]
+fn the_canvases_of_a_page_that_was_left_are_freed_at_once() {
+    rabbithole_script::override_canvas_budget(BUDGET_BYTES);
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    let base = rabbithole_net::Url::parse("https://canvas.test/").unwrap();
+    let source = "<canvas width=2048 height=2048></canvas><script>document.querySelector('canvas').getContext('2d').fillRect(0, 0, 9, 9)</script>";
+    let viewport = Viewport { width: 640.0, height: 480.0 };
+    for _ in 0..5 {
+        let page = engine.load_html(source, base.clone(), viewport);
+        assert_eq!(rabbithole_script::canvas_pixel_bytes() >> 20, 16);
+        drop(page);
+        assert_eq!(rabbithole_script::canvas_pixel_bytes(), 0);
+    }
+}
+
+/// A canvas taken out of a frame before the frame goes keeps its pixels.
+#[test]
+fn a_canvas_adopted_out_of_a_removed_frame_stays() {
+    let cases = r#"
+    adopted: async () => {
+      const kept = [];
+      for (let i = 0; i < 8; i++) {
+        const frame = document.body.appendChild(document.createElement('iframe'));
+        const canvas = frame.contentDocument.body.appendChild(frame.contentDocument.createElement('canvas'));
+        canvas.width = canvas.height = 2048;
+        canvas.getContext('2d').fillRect(0, 0, 2048, 2048);
+        kept.push(document.body.appendChild(document.adoptNode(canvas)));
+        frame.remove();
+        await new Promise(r => setTimeout(r, 0));
+      }
+      const x = window.canvas(1, 1).getContext('2d');
+      return kept.map(c => { x.clearRect(0, 0, 1, 1); x.drawImage(c, 0, 0); return x.getImageData(0, 0, 1, 1).data[3]; }).join('/');
+    },
+"#;
+    assert_eq!(run(&page(cases)), ["adopted:255/255/255/255/255/255/255/255"]);
+}
+
+/// Canvases of documents that are gone (a removed frame, a frame that
+/// navigated) do not stay.
+#[test]
+fn the_canvases_of_a_document_that_is_gone_are_freed() {
+    let only = std::env::var("RH_ONLY").ok();
+    for (name, cases) in [("removed", REMOVED_FRAMES), ("navigated", NAVIGATED_FRAME)].into_iter().filter(|c| only.as_deref().is_none_or(|o| o == c.0)) {
+        let rss = resident_mb();
+        let answer = run(&page(cases));
+        let held = HELD.get();
+        println!("{name}: {answer:?}; held {held} MiB, process +{} MiB", resident_mb().saturating_sub(rss));
+        assert_eq!(answer, [format!("{name}:50")]);
+        assert!(held <= 128, "{name}: {held} MiB held");
+    }
+}
+
+const REMOVED_FRAMES: &str = r#"
+    removed: async () => {
+      let drawn = 0;
+      for (let i = 0; i < 50; i++) {
+        const frame = document.body.appendChild(document.createElement('iframe'));
+        const canvas = frame.contentDocument.body.appendChild(frame.contentDocument.createElement('canvas'));
+        canvas.width = canvas.height = 2048;
+        const x = canvas.getContext('2d'); x.fillRect(0, 0, 2048, 2048);
+        drawn += x.getImageData(0, 0, 1, 1).data[3] === 255;
+        frame.remove();
+        await new Promise(r => setTimeout(r, 0));
+      }
+      return drawn;
+    },
+"#;
+
+const NAVIGATED_FRAME: &str = r#"
+    navigated: async () => {
+      const frame = document.body.appendChild(document.createElement('iframe'));
+      let drawn = 0;
+      for (let i = 0; i < 50; i++) {
+        const loaded = new Promise(r => frame.onload = r);
+        frame.srcdoc = `<canvas width=2048 height=2048></canvas><script>const x = document.querySelector('canvas').getContext('2d'); x.fillRect(0, 0, 2048, 2048); parent.lastDrawn = x.getImageData(0, 0, 1, 1).data[3]; /* ${i} */</` + 'script>';
+        await loaded;
+        drawn += window.lastDrawn === 255;
+        window.lastDrawn = 0;
+      }
+      return drawn;
+    },
+"#;

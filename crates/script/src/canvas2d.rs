@@ -17,7 +17,7 @@ use crate::host::*;
 use rabbithole_gfx::path::{flatten, Polylines};
 use rabbithole_gfx::raster::{box_blur, rasterize, Mask};
 use rabbithole_gfx::{FillRule, FontContext, GlyphBitmap, LineCap, LineJoin, PathSeg, Point, StrokeStyle};
-use rabbithole_js::{JsResult, Realm, Value, V};
+use rabbithole_js::{JsResult, ObjectId, Realm, Value, V};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
@@ -78,6 +78,12 @@ static BUDGET_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 #[doc(hidden)]
 pub fn override_canvas_budget(bytes: u64) {
     BUDGET_OVERRIDE.store(bytes, Ordering::Relaxed);
+}
+
+/// Test hook: the pixel bytes of every canvas surface of this thread.
+#[doc(hidden)]
+pub fn canvas_pixel_bytes() -> u64 {
+    store(|st| st.surfaces.values().map(|s| s.rgba.len() as u64).sum())
 }
 
 /// Test hook: the most budgeted bytes a realm of this thread has held since
@@ -341,6 +347,9 @@ pub struct CanvasStore {
     collections: i64,
     /// The most budgeted bytes a realm has held (for tests).
     peak: u64,
+    /// Pixel bytes of `<canvas>` elements of documents that are gone, since a
+    /// collection was last asked for on their account.
+    orphaned: u64,
     /// Surfaces whose canvas object was collected, not yet freed.
     dead: Rc<RefCell<Vec<u32>>>,
 }
@@ -490,6 +499,25 @@ pub(crate) fn store<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
         st.reap();
         f(&mut st)
     })
+}
+
+/// A frame's document, whose nodes have the wrappers `nodes`, is gone, its
+/// realm not yet (a canvas adopted elsewhere is no longer among them). Its
+/// objects stay usable, so the pixels of its `<canvas>` elements wait for
+/// the collector, which is asked for once enough of them have piled up.
+pub(crate) fn document_gone(realm: &mut Realm, nodes: &[ObjectId]) {
+    let ids: Vec<u32> = nodes.iter().filter_map(|&n| sources::element_surface(realm, n)).collect();
+    let due = store(|st| {
+        st.orphaned += ids.iter().filter_map(|id| st.surfaces.get(id)).map(|s| s.rgba.len() as u64).sum::<u64>();
+        let due = st.orphaned >= MIN_GROWTH_BYTES;
+        if due {
+            st.orphaned = 0;
+        }
+        due
+    });
+    if due {
+        realm.request_collection();
+    }
 }
 
 /// Free the surfaces whose canvases have been collected.
