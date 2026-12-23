@@ -2867,6 +2867,10 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
             }
             "font-style" => {
                 italic = comps.iter().any(|c| matches!(values::ident(c).as_deref(), Some("italic" | "oblique")));
+                // (`oblique 0deg` is `normal`.)
+                if comps.len() > 1 && values::is_ident(comps[0], "oblique") && comps[1..].iter().all(|c| props::angle_degrees(c) == Some(0.0)) {
+                    italic = false;
+                }
             }
             "font-stretch" | "font-width" => {
                 let ws: Vec<u16> = comps.iter().filter_map(|c| values::font_stretch(c)).collect();

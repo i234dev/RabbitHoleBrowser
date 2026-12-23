@@ -140,6 +140,11 @@ fn stretch_keyword(v: f32) -> Option<&'static str> {
     })
 }
 
+/// Whether a keyword longhand the `font` shorthand resets is not initial.
+fn keyword_set(s: &ComputedStyle, name: &str, initial: &str) -> bool {
+    rabbithole_style::props::keyword_props::computed(s, name).is_some_and(|v| v != initial)
+}
+
 /// The computed value of `prop` when it is a font property.
 pub(super) fn computed(s: &ComputedStyle, prop: &str, family: &dyn Fn() -> String) -> Option<String> {
     let none = FontFeatureProps::default();
@@ -186,7 +191,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str, family: &dyn Fn() -> Strin
             // Longhands the shorthand cannot express leave it empty.
             let variant = caps(f);
             let only_caps = FontFeatureProps { caps: f.caps.clone(), ..Default::default() };
-            if *f != only_caps || !matches!(variant, "normal" | "small-caps") || s.font_size_adjust.is_some() || !s.font_variation_settings.is_empty() {
+            if *f != only_caps || !matches!(variant, "normal" | "small-caps") || s.font_size_adjust.is_some() || !s.font_variation_settings.is_empty() || keyword_set(s, "font-optical-sizing", "auto") || keyword_set(s, "font-variant-emoji", "normal") {
                 return Some(String::new());
             }
             let Some(stretch) = stretch_keyword(s.font_stretch) else { return Some(String::new()) };

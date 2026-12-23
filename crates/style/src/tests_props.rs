@@ -2793,3 +2793,18 @@ fn font_size_adjust_computes_from_font_and_clamps_calculations() {
     let d = style_of(&doc, &t, "div");
     assert_eq!(d.font_size_adjust, Some((FontSizeAdjust::CapHeight, Some(0.0))));
 }
+
+#[test]
+fn quoted_css_wide_keywords_are_family_names() {
+    let (doc, t) = styled("<p>x</p>", "p { font-family: \"inherit\", serif }");
+    let list = format!("{:?}", style_of(&doc, &t, "p"));
+    assert!(list.contains("\"inherit\""));
+}
+
+#[test]
+fn a_zero_oblique_face_is_upright() {
+    let sheet = parse_stylesheet("@font-face { font-family: f; font-style: oblique 0deg; src: url(a.ttf) }");
+    let doc = rabbithole_html::parse("<p>x</p>");
+    let tree = style_tree(&doc, &[sheet], &env());
+    assert!(!tree.font_faces[0].italic);
+}

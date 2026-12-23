@@ -295,7 +295,8 @@ fn style(parts: &[&[Token]]) -> Option<String> {
                 if !(-90.0..=90.0).contains(&d) {
                     return None;
                 }
-                Some(format!("oblique {}", tokens_to_css(a)))
+                // (`oblique 0deg` is `normal`.)
+                Some(if d == 0.0 { "normal".into() } else { format!("oblique {}", tokens_to_css(a)) })
             }
             _ => None,
         },

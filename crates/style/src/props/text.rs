@@ -209,7 +209,8 @@ fn family_names_with(comps: &[&[Token]], keep_generics: bool) -> Vec<String> {
             out.push(lower);
             continue;
         }
-        if matches!(
+        // (A quoted `"inherit"` is a family name.)
+        if !quoted && matches!(
             lower.as_str(),
             "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "ui-serif" | "ui-sans-serif"
                 | "ui-monospace" | "ui-rounded" | "emoji" | "math" | "fangsong" | "inherit" | "initial" | "unset"
