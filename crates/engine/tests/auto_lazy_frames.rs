@@ -30,7 +30,7 @@ impl NetworkBroker for Broker {
             url: url.clone(), status: 200, reason: None,
             headers: vec![("content-type".into(), "text/html".into())],
             content_length: None, kind: ResponseType::Basic, url_list: vec![url],
-            raw_head: None, abort: None,
+            opaque: false, raw_head: None, abort: None,
             body: Box::new(std::io::Cursor::new(b"<body>local".to_vec())),
         })
     }

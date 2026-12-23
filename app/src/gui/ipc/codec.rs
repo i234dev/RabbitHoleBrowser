@@ -370,7 +370,7 @@ impl Decode for FetchError {
 impl Encode for Response {
     fn encode(&self, w: &mut Writer) {
         self.url.encode(w);
-        self.via.encode(w);
+        self.opaque.encode(w);
         self.status.encode(w);
         self.content_type.encode(w);
         self.charset.encode(w);
@@ -383,7 +383,7 @@ impl Decode for Response {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         Ok(Response {
             url: Url::decode(r)?,
-            via: Vec::<Url>::decode(r)?,
+            opaque: bool::decode(r)?,
             status: u16::decode(r)?,
             content_type: String::decode(r)?,
             charset: Option::<String>::decode(r)?,

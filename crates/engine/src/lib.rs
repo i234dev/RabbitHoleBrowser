@@ -518,9 +518,9 @@ pub struct ScriptSource {
     /// The element's CORS setting (`None` without `crossorigin`, else
     /// whether it is `use-credentials`); module scripts always have one.
     pub cors: Option<bool>,
-    /// Where an external script's response came from, and the URLs
-    /// redirected from on the way there.
-    pub response_url: Option<(Url, Vec<Url>)>,
+    /// An external script's response was opaque (see `Response::opaque`):
+    /// its errors are muted.
+    pub opaque: bool,
     /// An external script already fetched, including an empty response.
     pub fetched: bool,
     /// An external script whose fetch failed (network error or HTTP
@@ -538,7 +538,7 @@ impl ScriptSource {
 
     fn finish_fetch(&mut self, result: &Result<Response, FetchError>) {
         self.fetched = true;
-        self.response_url = result.as_ref().ok().map(|resp| (resp.url.clone(), resp.via.clone()));
+        self.opaque = result.as_ref().is_ok_and(|resp| resp.opaque);
         match result {
             Ok(resp) if resp.status < 400 && !self.is_module => {
                 self.source = rabbithole_net::decode_script(&resp.body, resp.charset.as_deref(), self.script_encoding);
@@ -2571,7 +2571,7 @@ impl Loader {
                 render_blocking: rabbithole_script::element_render_blocking(doc, n,
                     !is_module && el.attr("async").is_none() && el.attr("defer").is_none()),
                 cors: el.attr("crossorigin").map(|v| v.eq_ignore_ascii_case("use-credentials")).or(is_module.then_some(false)),
-                response_url: None,
+                opaque: false,
                 fetched: false,
                 failed: false,
             });

@@ -661,7 +661,7 @@ mod tests {
             let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' {attr}><g class='reftest-wait'/></svg>");
             let response = rabbithole_net::Response {
                 url: rabbithole_net::Url::parse("https://example.test/fixture.svg").unwrap(),
-                via: Vec::new(),
+                opaque: false,
                 status: 200,
                 content_type: "image/svg+xml".into(),
                 charset: Some("utf-8".into()),

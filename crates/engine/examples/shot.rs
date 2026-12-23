@@ -54,7 +54,7 @@ fn main() {
             is_async: false,
             render_blocking: false,
             fetched: false,
-            response_url: None, failed: false,
+            opaque: false, failed: false,
         });
     }
     let t1b = std::time::Instant::now();

@@ -32,6 +32,12 @@ for (const q of ['none', 'star']) {
     document.body.append(s);
   }
 }
+// A script without CORS that went through another origin and came back: the
+// browser says its errors are muted.
+onerror = message => note('muted', message === 'Script error.' ? 'yes' : 'no');
+const bounced = document.createElement('script');
+bounced.src = '/leave';
+document.body.append(bounced);
 // A data: worker is an opaque origin: the page's own is another to it.
 const code = `import('$B/m.js?star&data').then(() => postMessage(['dataimport', 'read']), () => postMessage(['dataimport', 'refused']));
   const events = new EventSource('${location.origin}/events');
@@ -72,9 +78,18 @@ fn serve() -> u16 {
                     "/t.txt" => ("text/plain", "read".to_string()),
                     "/r.js" => ("text/javascript", "ran.push(1);".to_string()),
                     "/f.js" => ("text/javascript", format!("parent.postMessage(['frame{}', 'read'], '*');", query)),
+                    "/boom.js" => ("text/javascript", "throw new TypeError('secret');".to_string()),
                     "/events" => ("text/event-stream", "data: 1\n\n".to_string()),
                     _ => ("text/html", PAGE.replace("$B", &format!("http://localhost:{port}"))),
                 };
+                if let Some(to) = match path {
+                    "/leave" => Some(format!("http://localhost:{port}/back")),
+                    "/back" => Some(format!("http://127.0.0.1:{port}/boom.js")),
+                    _ => None,
+                } {
+                    let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
                 let allow = if query.starts_with("star") { "Access-Control-Allow-Origin: *\r\n" } else { "" };
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n{body}", body.len());
             });
@@ -92,7 +107,7 @@ fn cross_origin_scripts(multiprocess: &str) {
         expected.push(format!("{name}none=refused"));
         expected.push(format!("{name}star=read"));
     }
-    expected.extend(["plainnone=read", "plainstar=read", "dataimport=read", "datasocket=refused", "framenone=refused", "framestar=read"].map(String::from));
+    expected.extend(["plainnone=read", "plainstar=read", "dataimport=read", "datasocket=refused", "framenone=refused", "framestar=read", "muted=yes"].map(String::from));
     expected.sort_by(|a, b| a.split('=').next().cmp(&b.split('=').next()));
     fs::write(&file, format!("open http://127.0.0.1:{port}/app\nwait-load 20\n\
 wait-eval Object.keys(got).length<{n} false\nexpect-eval report() {want}\n", n = expected.len(), want = expected.join(","))).unwrap();

@@ -1255,7 +1255,6 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     }
     let external = src.is_some();
     let mut muted = false;
-    let mut no_cors = false;
     // A src attribute that is the empty string: an error event (queued).
     if !external && with_doc(0, |doc| doc.attr(n.node, "src").is_some() && doc.element(n.node).is_some_and(|e| e.ns != Namespace::Svg)) {
         state().borrow_mut().pending_script_events.push((n, "error"));
@@ -1295,7 +1294,6 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script)
                     .with_render_blocking(blocking).with_script_encoding(script_encoding).with_referer(referer).with_referrer_policy(policy).with_redirect_check(redirect_check);
                 let cors = with_doc(0, |doc| doc.attr(n.node, "crossorigin").map(|v| v.eq_ignore_ascii_case("use-credentials"))).or(is_module.then_some(false));
-                no_cors = cors.is_none();
                 let req = match cors {
                     Some(use_credentials) => {
                         if is_module && use_credentials {
@@ -1316,7 +1314,6 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                         && with_doc(0, |doc| doc.attr(n.node, "async").is_none());
                     state().borrow_mut().pending_script_fetches.push(PendingScriptFetch {
                         node: n, url: url.to_string(), is_module, script_encoding, rx, guard, integrity, ordered, result: None,
-                        no_cors: cors.is_none(),
                     });
                     return;
                 }
@@ -1340,7 +1337,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                     return;
                 }
                 Ok(r) if r.status < 400 && !is_module => {
-                    muted = no_cors && crate::mutes_errors(&r.url, &r.via, &with_env(|env| env.security_origin()));
+                    muted = r.opaque;
                     (rabbithole_net::decode_script(&r.body, r.charset.as_deref(), script_encoding), url.to_string())
                 }
                 Ok(r) if r.status < 400 && crate::modules::module_script_text(&r).is_some() => {
@@ -1495,8 +1492,6 @@ pub(crate) struct PendingScriptFetch {
     rx: std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>,
     guard: Option<crate::csp::RedirectGuard>,
     integrity: Option<ScriptIntegrity>,
-    /// Requested without CORS.
-    no_cors: bool,
     /// In the "list of scripts that will execute in order as soon as possible".
     ordered: bool,
     /// The finished download, kept while earlier ordered scripts are pending.
@@ -1541,7 +1536,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
     };
     let any = !ready.is_empty();
     for (fetch, r) in ready {
-        let PendingScriptFetch { node: n, url, is_module, script_encoding, guard, integrity, no_cors, .. } = fetch;
+        let PendingScriptFetch { node: n, url, is_module, script_encoding, guard, integrity, .. } = fetch;
         let Some(requested) = rabbithole_net::Url::parse_absolute(&url) else { continue };
         let redirect_blocked = report_redirects(realm, n, &requested, false, guard.as_ref());
         let redirected_away = |realm: &mut Realm, resp: &rabbithole_net::Response| match redirect_blocked {
@@ -1580,7 +1575,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                     eprintln!("[script] async done  {url} in {:?}", t.elapsed());
                 }
                 state().borrow_mut().current_script = prev;
-                let muted = no_cors && !is_module && crate::mutes_errors(&resp.url, &resp.via, &with_env(|env| env.security_origin()));
+                let muted = !is_module && resp.opaque;
                 let event = script_outcome(realm, r, is_module, &url, muted);
                 state().borrow_mut().pending_script_events.push((n, event));
             }

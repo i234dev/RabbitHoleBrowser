@@ -406,7 +406,7 @@ mod image_preload {
             Ok(BrokeredResponse {
                 url: req.url.clone(), status: 200, reason: None, headers,
                 content_length: None, kind: ResponseType::Basic, url_list,
-                raw_head: None, abort: None, body,
+                opaque: false, raw_head: None, abort: None, body,
             })
         }
 

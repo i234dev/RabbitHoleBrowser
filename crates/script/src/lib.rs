@@ -165,13 +165,6 @@ rabbithole_tls::thread_local! {
 /// A task at least this long (ms) is a long task.
 const LONG_TASK_MS: f64 = 50.0;
 
-/// Whether a classic script loaded without CORS hides its errors from the
-/// document of origin `origin`: its response is opaque, one URL it came
-/// through (the final one included) being of another origin.
-pub fn mutes_errors(url: &rabbithole_net::Url, via: &[rabbithole_net::Url], origin: &str) -> bool {
-    via.iter().chain([url]).any(|url| url.is_http() && url.origin() != origin)
-}
-
 /// Capture the blocking state when a resource is requested. Later changes
 /// to the element or its position cannot change the timing entry.
 pub fn element_render_blocking(doc: &Document, node: NodeId, implicit: bool) -> bool {

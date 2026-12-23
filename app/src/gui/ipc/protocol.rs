@@ -229,6 +229,8 @@ pub struct NetHeadData {
     pub content_length: Option<u64>,
     pub kind: ResponseType,
     pub url_list: Vec<Url>,
+    /// See `Response::opaque`.
+    pub opaque: bool,
 }
 
 /// What a brokered WebSocket negotiated.
@@ -991,6 +993,7 @@ impl Encode for NetHeadData {
         self.content_length.encode(w);
         self.kind.encode(w);
         self.url_list.encode(w);
+        self.opaque.encode(w);
     }
 }
 impl Decode for NetHeadData {
@@ -1003,6 +1006,7 @@ impl Decode for NetHeadData {
             content_length: Option::<u64>::decode(r)?,
             kind: ResponseType::decode(r)?,
             url_list: Vec::<Url>::decode(r)?,
+            opaque: bool::decode(r)?,
         })
     }
 }
@@ -1367,6 +1371,7 @@ mod tests {
             content_length: Some(5),
             kind: ResponseType::Cors,
             url_list: vec![url("https://a.example.test/"), url("https://a.example.test/x")],
+            opaque: true,
         };
         for m in [
             ToRenderer::NetHead { id: 1, result: Ok(head.clone()) },
@@ -1389,7 +1394,7 @@ mod tests {
                 id: 9,
                 payload: RpcReply::File(Ok(Response {
                     url: url("file:///tmp/a.txt"),
-                    via: Vec::new(),
+                    opaque: true,
                     status: 200,
                     content_type: "text/plain".into(),
                     charset: None,

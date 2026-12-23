@@ -13,7 +13,7 @@ fn load(content_type: &str, body: &str) -> (Engine, Page) {
     e.loader.load_scripts = true;
     let response = Response {
         url: Url::parse("https://example.test/a.xml").unwrap(),
-        via: Vec::new(),
+        opaque: false,
         status: 200,
         content_type: content_type.into(),
         charset: Some("utf-8".into()),
