@@ -1053,6 +1053,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "listenIdb", 1, crate::indexed_db::listen);
     realm.define_method(o, "deferIdbCleanup", 1, crate::indexed_db::defer_cleanup);
     realm.define_method(o, "idb", 5, crate::indexed_db::operation);
+    realm.define_method(o, "idbSplice", 4, crate::indexed_db::splice);
     realm.define_method(o, "inflate", 2, native_inflate);
     realm.define_method(o, "deflate", 2, native_deflate);
     realm.define_method(o, "codecNew", 2, crate::compression::codec_new);

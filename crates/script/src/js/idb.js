@@ -286,17 +286,20 @@
       insertAt(idx.records, i, e);
     }
   }
-  function indexRemovePrimary(idx, primaryKey) {
-    const out = [];
-    for (let i = 0; i < idx.records.length; i++) if (cmp(idx.records[i].primaryKey, primaryKey) !== 0) append(out, idx.records[i]);
-    idx.records = out;
+  // Stored records never pass through a page's array methods: lists are read
+  // by index and changed by a native splice.
+  const insertAt = (list, at, item) => N.idbSplice(list, at, 0, item);
+  // Removes, a run at a time, the items `test` accepts.
+  function removeWhere(list, test) {
+    let end = list.length;
+    for (let i = end - 1; i >= 0; i--) {
+      if (test(list[i])) continue;
+      if (end > i + 1) N.idbSplice(list, i + 1, end - i - 1);
+      end = i;
+    }
+    if (end > 0) N.idbSplice(list, 0, end);
   }
-  // Stored records never pass through a page's array methods: these use
-  // indexed access only.
-  function insertAt(list, at, item) {
-    for (let i = list.length; i > at; i--) list[i] = list[i - 1];
-    list[at] = item;
-  }
+  function indexRemovePrimary(idx, primaryKey) { removeWhere(idx.records, (e) => cmp(e.primaryKey, primaryKey) === 0); }
   function copyRange(list, from, to) {
     const out = [];
     for (let i = from; i < to && i < list.length; i++) append(out, list[i]);
@@ -842,18 +845,17 @@
     if (st.upper !== undefined) { const c = cmp(k, st.upper); if (c > 0 || (c === 0 && st.upperOpen)) return false; }
     return true;
   };
-  // One pass over the records, then one over each index.
+  // The records are sorted by key, so the deleted ones are one slice of them.
+  // An index is sorted by its own key: it takes one pass.
   function deleteRange(store, r) {
-    const s = storeData(store), st = r[S];
-    const kept = [];
-    for (let i = 0; i < s.records.length; i++) if (!within(st, s.records[i].key)) append(kept, s.records[i]);
-    if (kept.length === s.records.length) return;
-    s.records = kept;
-    for (const idx of activeIndexes(s)) {
-      const entries = [];
-      for (let i = 0; i < idx.records.length; i++) if (!within(st, idx.records[i].primaryKey)) append(entries, idx.records[i]);
-      idx.records = entries;
-    }
+    const s = storeData(store), st = r[S], list = s.records;
+    let start = st.lower === undefined ? 0 : lowerBoundIdx(list, st.lower);
+    if (st.lowerOpen && start < list.length && st.lower !== undefined && cmp(list[start].key, st.lower) === 0) start++;
+    let end = st.upper === undefined ? list.length : lowerBoundIdx(list, st.upper);
+    if (!st.upperOpen && end < list.length && st.upper !== undefined && cmp(list[end].key, st.upper) === 0) end++;
+    if (end <= start) return;
+    N.idbSplice(list, start, end - start);
+    for (const idx of activeIndexes(s)) removeWhere(idx.records, (e) => within(st, e.primaryKey));
     markStoreDirty(store);
   }
   // `value` is already a clone. `key` is undefined when the key generator has to supply it.
