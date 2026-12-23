@@ -44,8 +44,8 @@ impl DocumentState {
             ToContent::LoadHtml { url, .. } => own(url.clone()),
             // Documents the renderer writes itself when asked to.
             ToContent::ShowText => own(crate::gui::about_page("text")),
-            ToContent::ShowReader { source, .. } => match Url::parse(&crate::gui::reader_page::address(source)) {
-                Some(url) => own(url),
+            ToContent::ShowReader { source, client, .. } => match Url::parse(&crate::gui::reader_page::address(source)) {
+                Some(url) => Request::get(url).from_client(client.clone()),
                 None => return,
             },
             ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } => {
@@ -255,6 +255,19 @@ mod tests {
             ("https://a.test", &none, false),
         ] {
             assert_eq!(state.may_use_origin(origin, scope), may, "{origin}");
+        }
+    }
+
+    #[test]
+    fn the_reader_view_keeps_who_asked_for_it() {
+        let scope = Scope::new(vec!["https://a.test".into()], true);
+        let page = Initiator::of(&Url::parse_absolute("https://b.test/list").unwrap());
+        for client in [page, Initiator::Browser] {
+            let source = Url::parse_absolute("https://a.test/article").unwrap();
+            let shown = Url::parse(&crate::gui::reader_page::address(&source)).unwrap();
+            let mut state = DocumentState::default();
+            state.sent(&ToContent::ShowReader { source, push_history: true, client: client.clone() });
+            assert_eq!(state.commit(&shown, &scope).expect("issued").client, client);
         }
     }
 }
