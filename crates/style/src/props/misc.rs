@@ -292,8 +292,15 @@ fn each_transition<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn
     if vals.is_empty() {
         return;
     }
-    if style.transitions.len() < vals.len() {
-        style.transitions.resize(vals.len(), Transition { allow_discrete: false, property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into() });
+    // A new entry repeats the lists already applied (CSS Transitions §2).
+    let old = style.transitions.len();
+    for i in old..vals.len() {
+        let mut entry = match old {
+            0 => Transition { allow_discrete: false, property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into() },
+            _ => style.transitions[i % old].clone(),
+        };
+        entry.property = "all".into();
+        style.transitions.push(entry);
     }
     let n = style.transitions.len();
     for i in 0..n {
@@ -305,11 +312,17 @@ fn each_animation<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(
     if vals.is_empty() {
         return;
     }
-    if style.animations.len() < vals.len() {
-        style.animations.resize(
-            vals.len(),
-            Animation { name: String::new(), name_scope: None, duration: 0.0, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: Default::default(), range_start: Default::default(), range_end: Default::default() },
-        );
+    // A new entry repeats the lists already applied, whichever longhand
+    // was declared first (CSS Animations §4.2); it has no name yet.
+    let old = style.animations.len();
+    for i in old..vals.len() {
+        let mut entry = match old {
+            0 => Animation { name: String::new(), name_scope: None, duration: 0.0, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: Default::default(), range_start: Default::default(), range_end: Default::default() },
+            _ => style.animations[i % old].clone(),
+        };
+        entry.name.clear();
+        entry.name_scope = None;
+        style.animations.push(entry);
     }
     let n = style.animations.len();
     for i in 0..n {

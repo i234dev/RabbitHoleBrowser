@@ -3530,3 +3530,13 @@ fn keyframes_count_the_siblings_of_the_animated_element() {
     );
     assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('t')).fontWeight"), "300");
 }
+
+#[test]
+fn animation_longhands_declared_before_the_names_apply_to_every_name() {
+    let (e, mut page) = load(
+        "<!doctype html><style>@keyframes a { from, to { width: 40px } } @keyframes b { from, to { height: 30px } } \
+         #t { width: 10px; height: 10px; animation-duration: 100s; animation-name: a, b; }</style><div id=t></div>",
+    );
+    let js = "const c = getComputedStyle(document.getElementById('t')); c.width + ' ' + c.height";
+    assert_eq!(eval(&e, &mut page, js), "40px 30px");
+}
