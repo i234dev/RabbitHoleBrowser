@@ -448,6 +448,7 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "storagePersisted", 0, storage_persisted);
     realm.define_method(n, "storageEstimate", 0, storage_estimate);
     realm.define_method(n, "cacheBatchOperation", 7, cache_batch_operation);
+    realm.define_method(n, "cacheCapture", 2, crate::fetch::cache_capture);
     realm.define_method(n, "cacheQuery", 4, cache_query);
     realm.define_method(n, "swRegister", 5, register);
     realm.define_method(n, "swUnregister", 1, unregister);
@@ -656,23 +657,19 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     let request = store.borrow().fetches[&id].request.clone();
     let value = arg(args, 1); let o = value.as_object().filter(|o| realm.obj(*o).class_name() == Some("Response")).ok_or_else(|| realm.throw_type_error("respondWith requires a Response"))?;
     realm.native_root(value.clone());
-    let status = realm.get_str(value.clone(), "status")?; let status = realm.to_number(status)?;
-    let ty = realm.get_str(value.clone(), "type")?; let ty = realm.to_rust_string(ty)?;
+    // Everything about the response comes from its internal slots.
+    let crate::fetch::ResponseRecord { url, status, status_text, ty, redirected, mut headers } =
+        crate::fetch::response_record(realm, &value).ok_or_else(|| realm.throw_type_error("respondWith requires a Response"))?;
+    let status = f64::from(status);
     if (!(200.0..600.0).contains(&status) && !(status == 0.0 && matches!(ty.as_str(), "opaque" | "opaqueredirect"))) || ty == "error" || (ty == "cors" && request.mode == Some(rabbithole_net::RequestMode::SameOrigin)) || (ty == "opaque" && request.mode != Some(rabbithole_net::RequestMode::NoCors)) || (ty == "opaqueredirect" && request.redirect != rabbithole_net::RedirectMode::Manual) {
         return Err(realm.throw_type_error("Invalid service worker response type or status"));
     }
-    let redirected_flag = realm.get_str(value.clone(), "redirected")?;
-    let redirected_flag = realm.to_boolean(&redirected_flag);
-    if redirected_flag && request.redirect != rabbithole_net::RedirectMode::Follow {
+    if redirected && request.redirect != rabbithole_net::RedirectMode::Follow {
         return Err(realm.throw_type_error("A redirected response cannot answer a request whose redirect mode is not follow"));
     }
-    let status_text = realm.get_str(value.clone(), "statusText")?; let status_text = realm.to_rust_string(status_text)?;
-    let url = realm.get_str(value.clone(), "url")?; let url = realm.to_rust_string(url)?;
+    // A response the worker made itself has no URL: the request's is used.
     let url = if url.is_empty() { request.url.clone() } else { Url::parse_absolute(&url).ok_or_else(|| realm.throw_type_error("Invalid response URL"))? };
-    let headers = realm.get_str(value.clone(), "headers")?;
-    let mut headers = crate::fetch::headers_from_init(realm, &headers)?;
     headers.retain(|(name, _)| !matches!(name.to_ascii_lowercase().as_str(), "set-cookie" | "set-cookie2"));
-    let redirected = realm.get_str(value.clone(), "redirected")?; let redirected = realm.to_boolean(&redirected);
     // A generated redirect response (basic type, redirect status and a Location) is a redirect for the page's request.
     let (mut ty, mut status) = (ty, status);
     if ty == "basic" && request.mode != Some(rabbithole_net::RequestMode::Navigate) && matches!(status as u16, 301 | 302 | 303 | 307 | 308) && headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("location")) {
@@ -865,26 +862,41 @@ fn cache_batch_strings(realm: &mut Realm, value: Value) -> JsResult<Vec<String>>
     }
     values.into_iter().map(|value| realm.to_rust_string(value)).collect()
 }
-/// `(id, removals, keys, urls, metas, bodies, revision)`: commit the batch
-/// if the caller still has the current metadata revision.
+/// The response record stored in `meta`.
+fn cache_record(meta: &str) -> Option<crate::fetch::ResponseRecord> {
+    let meta: serde_json::Value = serde_json::from_str(meta).ok()?;
+    let response = meta.get("response")?;
+    let text = |name: &str| response.get(name).and_then(|v| v.as_str()).map(str::to_string);
+    Some(crate::fetch::ResponseRecord {
+        url: text("url")?,
+        status: response.get("status")?.as_u64()?.try_into().ok()?,
+        status_text: text("statusText")?,
+        ty: text("type")?,
+        redirected: response.get("redirected")?.as_bool()?,
+        headers: serde_json::from_value(response.get("headers")?.clone()).ok()?,
+    })
+}
+
+/// `(id, removals, keys, urls, metas, captures, revision)`: commit the batch
+/// if the caller still has the current metadata revision. Bodies and response
+/// metadata come from the captures, never from the description in `metas`.
 fn cache_batch_operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = realm.to_number(arg(args, 0))? as u64;
     let removals = cache_batch_strings(realm, arg(args, 1))?;
     let keys = cache_batch_strings(realm, arg(args, 2))?;
     let urls = cache_batch_strings(realm, arg(args, 3))?;
-    let metas = cache_batch_strings(realm, arg(args, 4))?;
-    let bodies_value = arg(args, 5);
-    let mut bodies = Vec::with_capacity(keys.len());
-    if !bodies_value.is_undefined() {
-        for index in 0..keys.len() {
-            let item = realm.get_str(bodies_value.clone(), &index.to_string())?;
-            realm.native_root(item.clone());
-            bodies.push(if item.is_undefined() { Vec::new() } else { crate::fetch::buffer_source_bytes(realm, &item, "body")? });
-        }
-    }
-    bodies.resize(keys.len(), Vec::new());
+    let mut metas = cache_batch_strings(realm, arg(args, 4))?;
     if keys.len() != metas.len() || keys.len() != urls.len() || keys.iter().collect::<std::collections::BTreeSet<_>>().len() != keys.len() { return Err(realm.throw_type_error("Invalid Cache Storage batch")); }
     let revision = realm.to_number(arg(args, 6))? as u64;
+    let captures = arg(args, 5);
+    let mut bodies = Vec::with_capacity(keys.len());
+    for (index, meta) in metas.iter_mut().enumerate() {
+        let item = realm.get_str(captures.clone(), &index.to_string())?;
+        let capture = item.as_object().and_then(|o| realm.host_data::<crate::fetch::CacheCapture>(o));
+        let Some(capture) = capture else { return Err(realm.throw_type_error("Invalid Cache Storage batch")) };
+        bodies.push(capture.body.clone());
+        *meta = crate::cache_storage::encode_meta(meta, &capture.record).ok_or_else(|| realm.throw_type_error("Invalid Cache Storage batch"))?;
+    }
     let (store, origin) = cache_for(realm)?;
     let puts = keys.into_iter().zip(urls).zip(metas).zip(bodies).map(|(((key, url), meta), body)| CacheEntry { key, url, meta, body: body.into() }).collect();
     store.replace(id, &origin, revision, &removals, puts).map(Value::Bool).map_err(|error| cache_write_error(realm, error))
@@ -902,9 +914,17 @@ fn cache_query(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let root_mark = realm.native_roots.len();
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
-        let body = row.body.map(|bytes| crate::fetch::make_array_buffer(realm, bytes.to_vec())).unwrap_or(Value::Undefined);
-        realm.native_root(body.clone());
-        let entry = object(realm, &[("key", Value::str(&row.key)), ("meta", Value::str(&row.meta)), ("body", body)]);
+        // With the bytes comes the Response itself, built here so that its
+        // slots hold the stored record.
+        let response = match row.body {
+            Some(bytes) => {
+                let record = cache_record(&row.meta).ok_or_else(|| exception(realm, "UnknownError", "Cache Storage data is damaged"))?;
+                crate::fetch::make_recorded_response(realm, record, bytes.to_vec())
+            }
+            None => Value::Undefined,
+        };
+        realm.native_root(response.clone());
+        let entry = object(realm, &[("key", Value::str(&row.key)), ("meta", Value::str(&row.meta)), ("response", response)]);
         realm.native_root(entry.clone());
         entries.push(entry);
     }

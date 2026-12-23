@@ -421,6 +421,13 @@ pub fn allocate_buffer(realm: &mut Realm, len: usize, proto: Option<ObjectId>) -
     Ok(realm.alloc(Object::new(Some(proto), ObjectKind::ArrayBuffer(ArrayBufferData::new(bytes)))))
 }
 
+/// A new `ArrayBuffer` of this realm over `bytes`, from the intrinsic
+/// prototype: nothing a script has replaced takes part.
+pub fn buffer_from_bytes(realm: &mut Realm, bytes: Vec<u8>) -> ObjectId {
+    let proto = realm.intrinsics.others["ArrayBufferPrototype"];
+    realm.alloc(Object::new(Some(proto), ObjectKind::ArrayBuffer(ArrayBufferData::new(bytes))))
+}
+
 /// `len` zero bytes, or `None` when the allocation fails.
 pub fn zeroed_bytes(len: usize) -> Option<Vec<u8>> {
     let mut v: Vec<u8> = Vec::new();

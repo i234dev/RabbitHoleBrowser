@@ -791,6 +791,19 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/consent-owner" => CONSENT_OWNER.into(),
         "/consent-ui" => CONSENT_UI.into(),
         "/channel-owner" => CHANNEL_OWNER.into(),
+        "/types-owner" => TYPES_OWNER.into(),
+        "/types-child" => TYPES_CHILD.into(),
+        "/clone-types.js" => {
+            content_type = "Content-Type: text/javascript\r\n";
+            CLONE_TYPES.into()
+        }
+        "/tamper-owner" => TAMPER_OWNER.into(),
+        "/tamper-child" => TAMPER_CHILD.into(),
+        "/realm-tamper.js" => {
+            content_type = "Content-Type: text/javascript\r\n";
+            TAMPER_SCRIPT.into()
+        }
+        "/frame-calls" => FRAME_CALLS.into(),
         "/channel-child" => CHANNEL_CHILD.into(),
         "/peer-owner" => PEER_OWNER.into(),
         // Scripts of every kind, all slow, around frames that reach this page
@@ -1419,6 +1432,134 @@ wait-eval window.answers read/read"#;
     // The refused one is a load error, asked for once by each document: the
     // reload asks again.
     assert_eq!(requests.iter().filter(|r| r.path == "/canvas-refused.svg").count(), 2);
+}
+
+#[test]
+fn desktop_scripted_calls_into_a_frame_accept_platform_objects() {
+    // Each mode, with the frame in a realm with its own heap.
+    for multiprocess in ["0", "1"] {
+        loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let script = dir.join("script");
+            let expected = ["object/object"; 5].join(",");
+            let steps = format!("open $A/frame-calls\nwait-load 20\nwait-eval window.got {expected}\n");
+            fs::write(&script, sites(&steps, port)).unwrap();
+            cmd.env("RABBITHOLE_SHARED_REALMS", "0").arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {}));
+    }
+}
+
+const FRAME_CALLS: &str = concat!(
+    "<!doctype html><iframe srcdoc=\"<script>function take(v) { return typeof v; } function make(k) { return make.all[k](); }",
+    " make.all = [() => new URL('https://example.test/'), () => new Response(), () => new FormData(), () => Promise.resolve(1), () => new WeakMap()];</script>\"></iframe>",
+    "<script>onload = () => { const values = [new URL('https://example.test/'), new Response(), new FormData(), Promise.resolve(1), new WeakMap()];",
+    " window.got = values.map((v, k) => { try { return frames[0].take(v) + '/' + typeof frames[0].make(k); } catch (e) { return e.name; } }).join(); };</script>");
+
+// Both documents replace what the page can replace (the script crate's realm
+// guard tests use the same file), then exchange a message and a port. The data
+// keeps to the types a cross-process message carries.
+const TAMPER_OWNER: &str = r#"<!doctype html><script src="/realm-tamper.js"></script><script>
+  const channel = new MessageChannel(), replies = {};
+  const report = (name, data) => {
+    replies[name] = data[0] + '|' + data[1] + '|' + seen.join();
+    if (replies.window && replies.port) window.got = replies.window + ';' + replies.port;
+  };
+  addEventListener('message', (e) => {
+    if (e.data !== 'ready') { report('window', e.data); return; }
+    const data = { secret: 'MARKER', list: [1, -0, NaN, , 'MARKER'], map: new Map([['MARKER', 1]]), set: new Set(['MARKER']),
+      date: new Date(0), big: 5n };
+    data.self = data;
+    tamper();
+    channel.port1.onmessage = (m) => report('port', m.data);
+    document.querySelector('iframe').contentWindow.postMessage(data, '*', [channel.port2]);
+    channel.port1.postMessage(data);
+  });
+</script><iframe src="$B/tamper-child"></iframe>"#;
+const TAMPER_CHILD: &str = r#"<!doctype html><script src="/realm-tamper.js"></script><script>
+  const told = (x) => {
+    let map = '', set = '';
+    x.map.forEach((v, k) => { map += k + '=' + v; });
+    x.set.forEach((v) => { set += v; });
+    return [x.secret, x.list.length, 1 / x.list[1], x.list[2], 3 in x.list, map, set, x.date.getTime(), typeof x.big, x.self === x].join();
+  };
+  addEventListener('message', (e) => {
+    const port = e.ports[0];
+    port.onmessage = (m) => port.postMessage([told(m.data), seen.join()]);
+    e.source.postMessage([told(e.data), seen.join()], '*');
+  });
+  tamper();
+  parent.postMessage('ready', '*');
+</script>"#;
+const TAMPER_SCRIPT: &str = include_str!("../../crates/script/src/testdata/realm_tamper.js");
+
+#[test]
+fn desktop_tampered_realms_exchange_messages_without_seeing_records() {
+    const COPY: &str = "MARKER,5,-Infinity,NaN,false,MARKER=1,MARKER,0,bigint,true";
+    for multiprocess in ["0", "1"] {
+        loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let script = dir.join("script");
+            let frame = if multiprocess == "1" { "expect-frames 1 20\n" } else { "" };
+            let steps = format!("open $A/tamper-owner\nwait-load 20\n{frame}wait-eval window.got {COPY}||;{COPY}||\n");
+            fs::write(&script, sites(&steps, port)).unwrap();
+            cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {}));
+    }
+}
+
+// Data-only values sent between documents of different sites, in both
+// directions, directly and over a transferred port.
+const CLONE_TYPES: &str = r#"
+const sample = () => {
+  const buffer = new Uint8Array([1, 2, 3, 4]).buffer;
+  const data = { buffer, view: new Uint8Array(buffer, 1, 2), floats: new Float64Array([1.5]), data: new DataView(buffer, 3, 1),
+    error: new RangeError('range', { cause: 'why' }), dom: new DOMException('dom', 'AbortError'), date: new Date(5), pattern: /a+/gi,
+    map: new Map([[1n, new Set([2])]]), wrapped: [new Number(7), new String('s'), new Boolean(false)], holes: [1, , -0] };
+  data.self = data;
+  return data;
+};
+const told = (x) => [new Uint8Array(x.buffer).join('.'), x.view.constructor.name, x.view.join('.'), x.view.buffer === x.buffer,
+  x.floats[0], x.data.getUint8(0), x.error.name, x.error.message, x.error.cause, x.dom.name, x.date.getTime(), String(x.pattern),
+  x.map.get(1n).has(2), x.wrapped.map((w) => typeof w + w).join('.'), 1 in x.holes, 1 / x.holes[2], x.self === x].join();
+"#;
+const TYPES_OWNER: &str = r#"<!doctype html><script src="/clone-types.js"></script><script>
+  const channel = new MessageChannel(), got = {};
+  const note = (name, value) => {
+    got[name] = value;
+    const names = ['sent', 'received', 'port', 'unreadable', 'unreadablePort'];
+    if (names.every((n) => n in got)) window.got = names.map((n) => got[n]).join(';');
+  };
+  addEventListener('messageerror', () => note('unreadable', 'messageerror'));
+  addEventListener('message', (e) => {
+    if (e.data === 'ready') {
+      const frame = document.querySelector('iframe').contentWindow;
+      channel.port1.onmessage = (m) => note('port', told(m.data));
+      channel.port1.onmessageerror = () => note('unreadablePort', 'messageerror');
+      frame.postMessage(sample(), '*', [channel.port2]);
+    } else if (e.data.told) note('sent', e.data.told);
+    else note('received', told(e.data));
+  });
+</script><iframe src="$B/types-child"></iframe>"#;
+const TYPES_CHILD: &str = r#"<!doctype html><script src="/clone-types.js"></script><script>
+  addEventListener('message', (e) => {
+    const port = e.ports[0];
+    e.source.postMessage({ told: told(e.data) }, '*');
+    e.source.postMessage(sample(), '*');
+    port.postMessage(sample());
+    // A platform object the other site may not receive.
+    e.source.postMessage(new Blob(['x']), '*');
+    port.postMessage(new Blob(['x']));
+  });
+  parent.postMessage('ready', '*');
+</script>"#;
+
+#[test]
+fn desktop_cross_site_messages_carry_data_types_and_report_the_rest() {
+    const TOLD: &str = "1.2.3.4,Uint8Array,2.3,true,1.5,4,RangeError,range,why,AbortError,5,/a+/gi,true,object7.objects.objectfalse,false,-Infinity,true";
+    loopback(|port| inspect_browser_with("1", 12, |cmd, dir| {
+        let script = dir.join("script");
+        let steps = format!("open $A/types-owner\nwait-load 20\nexpect-frames 1 20\nwait-eval window.got {TOLD};{TOLD};{TOLD};messageerror;messageerror\n");
+        fs::write(&script, sites(&steps, port)).unwrap();
+        cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+    }, |_| {}));
 }
 
 #[test]
