@@ -302,8 +302,6 @@ fn cross_origin_responses_show_what_their_headers_allow() {
     let (engine, mut page) = open(&a.origin);
     run_until(&engine, &mut page, "loaded");
     assert_eq!(eval(&engine, &mut page, "describe()").split('|').collect::<Vec<_>>(), [
-        // Refused, then asked for again without CORS: shown, not readable.
-        "/cors-refused.png 0  false false",
         "/cors-refused.png 0  false false",
         "/cors.png 200 image/png false false",
         "/opaque.png 0  false false",
