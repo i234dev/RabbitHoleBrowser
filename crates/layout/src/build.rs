@@ -257,7 +257,7 @@ impl<'a> Builder<'a> {
         self.counters.borrow_mut().enter();
         self.apply_counters(Some(node), Some(which), &style);
         let built = self.build_pseudo_box(node, which, in_table_row, style, items);
-        self.counters.borrow_mut().leave();
+        self.leave_element();
         built
     }
 
@@ -622,7 +622,7 @@ impl<'a> Builder<'a> {
                     if cs.display == Display::TableColumn {
                         self.counters.borrow_mut().enter();
                         self.apply_counters(Some(c), None, cs);
-                        self.counters.borrow_mut().leave();
+                        self.leave_element();
                         let mut col = LayoutBox::new(BoxKind::Block, Some(c), Rc::new(without_box_edges(cs)));
                         col.formatting = Formatting::None;
                         b.children.push(col);
@@ -630,7 +630,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        self.counters.borrow_mut().leave();
+        self.leave_element();
         out.push(b);
     }
 
@@ -675,6 +675,13 @@ impl<'a> Builder<'a> {
         self.finish_element(node, prepared, children, out);
     }
 
+    /// Leave the counter (and quote) scope of an element.
+    fn leave_element(&self) {
+        if let Some(depth) = self.counters.borrow_mut().leave() {
+            self.quotes.borrow_mut().depth = depth;
+        }
+    }
+
     #[inline(never)]
     fn prepare_element(&self, node: NodeId, style: &Rc<ComputedStyle>, out: &mut Vec<LayoutBox>) -> Option<PreparedElement<'a>> {
         let doc = self.doc();
@@ -686,10 +693,14 @@ impl<'a> Builder<'a> {
         } else {
             self.counters.borrow_mut().enter();
         }
+        if style.contain_style {
+            let depth = self.quotes.borrow().depth;
+            self.counters.borrow_mut().scope_quotes(depth);
+        }
         self.apply_counters(Some(node), None, &style);
         let prepared = self.prepare_element_inner(node, style, out);
         if prepared.is_none() {
-            self.counters.borrow_mut().leave();
+            self.leave_element();
         }
         prepared
     }
@@ -955,7 +966,7 @@ impl<'a> Builder<'a> {
         let doc = self.doc();
         let PreparedElement { tag, style, kind, no_generated, .. } = prepared;
         let after = if no_generated { None } else { self.build_pseudo(node, PseudoElement::After, kind == BoxKind::TableRow) };
-        self.counters.borrow_mut().leave();
+        self.leave_element();
         let PendingBox { layout: mut b, mut leading } = self.pending.borrow_mut().pop().expect("prepared box");
         if !leading.is_empty() {
             leading.append(&mut children);

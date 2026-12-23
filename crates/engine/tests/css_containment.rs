@@ -38,3 +38,12 @@ fn inline_size_containment_applies_to_replaced_elements_in_every_writing_mode() 
     );
     assert_eq!(eval(&e, &mut page, SIZES), "0x150 0x100 300x0 300x0");
 }
+
+#[test]
+fn style_containment_scopes_the_quote_depth() {
+    let (e, mut page) = load(
+        "<!doctype html><style>div { quotes: 'A' 'Z' '1' '9'; font: 20px/1 monospace; width: max-content } div::before, span::before { content: open-quote } div::after { content: close-quote } span { contain: style }</style>\
+         <div id=a><span></span></div><div id=b>A1Z</div><style>#b::before, #b::after { content: none }</style>",
+    );
+    assert_eq!(eval(&e, &mut page, "a.offsetWidth === b.offsetWidth ? 'same' : a.offsetWidth + ' ' + b.offsetWidth"), "same");
+}

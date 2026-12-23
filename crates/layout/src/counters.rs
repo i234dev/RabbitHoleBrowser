@@ -33,6 +33,7 @@ struct Frame {
     barrier: Option<usize>,
     /// Arena length after the element's own operations.
     mark: usize,
+    quote_depth: Option<usize>,
 }
 
 /// The CSS counters in effect, tracked in tree order while the box tree is
@@ -60,7 +61,7 @@ impl PartialEq for Counters {
 
 impl Counters {
     pub fn new() -> Self {
-        Counters { insts: Vec::new(), frames: vec![Frame { set: Vec::new(), sibling: None, contained: false, barrier: None, mark: 0 }] }
+        Counters { insts: Vec::new(), frames: vec![Frame { set: Vec::new(), sibling: None, contained: false, barrier: None, mark: 0, quote_depth: None }] }
     }
 
     /// Enter an element: its set is its parent's plus the counters its
@@ -82,7 +83,7 @@ impl Counters {
             }
         }
         let len = self.insts.len();
-        self.frames.push(Frame { set, sibling: None, contained: false, barrier: None, mark: len });
+        self.frames.push(Frame { set, sibling: None, contained: false, barrier: None, mark: len, quote_depth: None });
     }
 
     /// Enter a style-contained element (CSS Contain 2 §3.3): once its own
@@ -105,14 +106,26 @@ impl Counters {
         }
     }
 
-    pub fn leave(&mut self) {
+    /// The quote depth to return to when the current element is left: its
+    /// quotes are scoped to it (CSS Contain 2 §3.4).
+    pub fn scope_quotes(&mut self, depth: usize) {
+        if let Some(f) = self.frames.last_mut() {
+            f.quote_depth = Some(depth);
+        }
+    }
+
+    /// Returns the quote depth [`Self::scope_quotes`] recorded.
+    pub fn leave(&mut self) -> Option<usize> {
+        let mut quote_depth = None;
         if self.frames.len() > 1 {
             let f = self.frames.pop().expect("frame");
+            quote_depth = f.quote_depth;
             self.insts.truncate(f.mark);
             if let Some(p) = self.frames.last_mut() {
                 p.sibling = Some(f.set);
             }
         }
+        quote_depth
     }
 
     fn top(&self) -> &Frame {
