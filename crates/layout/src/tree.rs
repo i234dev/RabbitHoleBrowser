@@ -386,6 +386,23 @@ pub(crate) enum TablePaint {
     ColumnBackgrounds(Vec<TableColumnBackground>),
 }
 
+/// The columns a multi-column container filled.
+#[derive(Clone, Debug, Default)]
+pub struct ColumnRows {
+    /// The distance between the starts of two columns.
+    pub step: f32,
+    /// Each row of columns: its top and how many columns it holds.
+    pub rows: Box<[(f32, u32)]>,
+}
+
+impl ColumnRows {
+    /// Where each column starts, from the start of the first one.
+    pub fn offsets(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
+        let first = self.rows.first().map_or(0.0, |r| r.0);
+        self.rows.iter().flat_map(move |&(top, used)| (0..used).map(move |i| (i as f32 * self.step, top - first)))
+    }
+}
+
 #[derive(Debug)]
 pub struct LayoutBox {
     pub kind: BoxKind,
@@ -577,7 +594,7 @@ pub struct LayoutBox {
     pub(crate) column_groups: Option<Box<crate::multicol::ColumnGroups>>,
     /// The columns a multi-column container filled and the distance between
     /// their starts (its `::column`s).
-    pub columns: (u32, f32),
+    pub columns: ColumnRows,
 }
 
 /// Orientation of a writing-mode wrapper's contents relative to the space
@@ -681,7 +698,7 @@ impl LayoutBox {
             wm_background: None,
             col_pieces: None,
             column_groups: None,
-            columns: (0, 0.0),
+            columns: ColumnRows::default(),
             col_rules: None,
         }
     }

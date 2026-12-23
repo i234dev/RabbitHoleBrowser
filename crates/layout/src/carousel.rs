@@ -40,14 +40,14 @@ impl Builder<'_> {
     pub(crate) fn add_carousel_boxes(&self, node: NodeId, out: &mut Vec<LayoutBox>, at: usize) {
         let Some(styles) = self.ctx.styles.carousel.get(&node) else { return };
         let Some(own) = self.ctx.styles.get(node) else { return };
-        // Only scroll containers have them (§3).
-        let root = self.ctx.doc.html_element() == Some(node);
-        if own.display == Display::Contents || !(root || crate::flex::is_scroll_container(own)) {
+        if own.display == Display::Contents {
             return;
         }
+        // Only a scroll container has a marker group (§3.2).
+        let scrolls = self.ctx.doc.html_element() == Some(node) || crate::flex::is_scroll_container(own);
         let mut before = Vec::new();
         let mut after = None;
-        if let (Some(group), Some(first)) = (&styles.group, marker_group_position(own)) {
+        if let (Some(group), Some(first), true) = (&styles.group, marker_group_position(own), scrolls) {
             let mut markers = Vec::new();
             self.own_column_markers(node, &mut markers);
             let (absolute, fixed) = contains_positioned(own);

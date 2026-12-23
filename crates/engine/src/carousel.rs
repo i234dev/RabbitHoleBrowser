@@ -133,14 +133,21 @@ impl Engine {
                 continue;
             }
             let Some(b) = page.layout.box_of(&page.doc, node) else { continue };
-            let (count, step) = b.columns;
+            let columns: Vec<(f32, f32)> = b.columns.offsets().collect();
+            let count = columns.len() as u32;
             if count == 0 {
                 continue;
             }
-            let offset = self.element_scroll(page, node).map_or(0.0, |s| s.0 .0.abs());
-            let max = self.element_scroll(page, node).map_or(0.0, |s| (s.1 .0 - b.padding_rect().w).max(0.0));
+            let offset = self.element_scroll(page, node).map_or((0.0, 0.0), |s| (s.0 .0.abs(), s.0 .1));
+            let port = b.padding_rect();
+            let max = self.element_scroll(page, node).map_or((0.0, 0.0), |s| ((s.1 .0 - port.w).max(0.0), (s.1 .1 - port.h).max(0.0)));
             // (At the end of the scroll range the last column is current.)
-            let at = if max > 0.0 && offset >= max - 0.5 { count - 1 } else { ((offset / step.max(1.0)).round() as u32).min(count - 1) };
+            let at = if (max.0 > 0.0 || max.1 > 0.0) && offset.0 >= max.0 - 0.5 && offset.1 >= max.1 - 0.5 {
+                count - 1
+            } else {
+                let distance = |c: (f32, f32)| (c.0.min(max.0) - offset.0).abs() + (c.1.min(max.1) - offset.1).abs();
+                (0..count).min_by(|&i, &j| distance(columns[i as usize]).total_cmp(&distance(columns[j as usize]))).unwrap_or(0)
+            };
             out.insert(node, (count, at));
         }
         out
@@ -176,12 +183,20 @@ impl Engine {
             }
             CarouselPart::ColumnMarker => {
                 let Some(b) = page.layout.box_of(&page.doc, node) else { return true };
-                let step = b.columns.1.max(1.0);
+                let columns = b.columns.clone();
                 let Some(s) = self.carousel_scroller(page, node) else { return true };
-                self.set_element_scroll(page, node, (column as f32 * step).clamp(s.x.0, s.x.1), s.offset.1);
+                let Some((x, y)) = columns.offsets().nth(column as usize) else { return true };
+                let next_row = columns.offsets().map(|c| c.1).find(|&top| top > y + 0.5).unwrap_or(f32::INFINITY);
+                self.set_element_scroll(page, node, x.clamp(s.x.0, s.x.1), y.clamp(s.y.0, s.y.1));
+                self.flush_layout(page);
                 // Sequential navigation goes on from the column's start.
+                let Some(now) = self.carousel_scroller(page, node) else { return true };
                 let first = page.doc.descendants(node).find(|&n| {
-                    matches!(page.doc.node(n).data, rabbithole_dom::NodeData::Element(_)) && page.layout.box_of(&page.doc, n).is_some_and(|b| ((b.rect.x - s.port.x + s.offset.0) / step).floor() >= column as f32)
+                    matches!(page.doc.node(n).data, rabbithole_dom::NodeData::Element(_))
+                        && page.layout.box_of(&page.doc, n).is_some_and(|b| {
+                            let (cx, cy) = (b.rect.x - now.port.x + now.offset.0, b.rect.y - now.port.y + now.offset.1);
+                            cy >= next_row - 0.5 || (cy >= y - 0.5 && cx >= x - 0.5)
+                        })
                 });
                 if let Some(first) = first {
                     self.start_focus_before(page, first);

@@ -846,6 +846,11 @@ impl DeclList {
                 return;
             }
         }
+        // Setting line-clamp replaces what its longhands said (CSS Overflow 4 §4).
+        if name == "line-clamp" || name == "-webkit-line-clamp" {
+            self.items.retain(|(n, _, i)| (*i && !important) || n == &name
+                || !matches!(n.as_str(), "line-clamp" | "-webkit-line-clamp" | "max-lines" | "continue" | "block-ellipsis"));
+        }
         if name == "marker" {
             for longhand in rabbithole_style::cascade::MARKER_LONGHANDS {
                 self.items.push((longhand.into(), value.clone(), important));

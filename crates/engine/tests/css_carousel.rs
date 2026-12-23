@@ -29,6 +29,15 @@ fn carousel_properties_and_selectors_parse() {
 }
 
 #[test]
+fn setting_line_clamp_again_resets_its_longhands() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const d = document.getElementById('t'), v = () => getComputedStyle(d)['-webkit-line-clamp']; \
+        const set = () => { d.style['-webkit-line-clamp'] = '1'; return v() }; \
+        const out = [set()]; d.style['continue'] = 'discard'; out.push(v(), set(), d.style.cssText); out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "1||1|-webkit-line-clamp: 1;");
+}
+
+#[test]
 fn scroll_markers_and_buttons_generate_boxes_with_states() {
     let (e, mut page) = load(
         "<!doctype html><style>body { margin: 0 } #s { width: 100px; height: 100px; overflow: auto; scroll-marker-group: after } \

@@ -507,7 +507,7 @@
     if (v !== '') {
       const name = canonicalPropertyName(p);
       const same = st.decls.filter(([k]) => k === name);
-      if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name)) {
+      if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name) && name !== 'line-clamp' && name !== '-webkit-line-clamp') {
         if (!!same[0][3] !== keyword) same[0][3] = keyword;
         return;
       }
