@@ -314,9 +314,14 @@ pub(crate) fn install(realm: &mut Realm) {
     let decode_blob = realm.new_native_function("deserializeBlob", 4, crate::fetch::deserialize_blob);
     let encode_bytes = realm.new_native_function("serializeBytes", 1, serialize_bytes);
     let decode_bytes = realm.new_native_function("deserializeBytes", 1, deserialize_bytes);
+    let encode_record = realm.new_native_function("encodeRecord", 1, encode_record);
+    let decode_record = realm.new_native_function("decodeRecord", 1, decode_record);
+    let brand = realm.new_native_function("brandOf", 1, brand_of);
+    let decode_byte_list = realm.new_native_function("deserializeByteList", 1, deserialize_byte_list);
     let args = [
         Value::Object(post), Value::Object(info), Value::str(&namespace), Value::Object(encode_blob), Value::Object(decode_blob),
-        Value::Object(encode_bytes), Value::Object(decode_bytes),
+        Value::Object(encode_bytes), Value::Object(decode_bytes), Value::Object(encode_record), Value::Object(decode_record),
+        Value::Object(brand), Value::Object(decode_byte_list),
     ];
     match realm.call(factory, Value::Undefined, &args) {
         Ok(api) if api.is_object() => {
@@ -633,6 +638,63 @@ fn reply_value(realm: &mut Realm, id: u64, r: Option<crate::FrameReply>) -> JsRe
 
 /// `post(targetId, serializedData, targetOrigin)`.
 /// Base64 of an ArrayBuffer's bytes: far smaller and faster to parse than a JSON array of numbers.
+fn encode_record(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    Ok(Value::String(rabbithole_js::builtins::json::encode_record(realm, &arg(args, 0))?))
+}
+
+fn decode_record(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(V::String(text)) = args.first().map(Value::v) else { return Err(realm.throw_type_error("Invalid serialized record")); };
+    rabbithole_js::builtins::json::decode_record(realm, &text)
+}
+
+/// The kind of object structured cloning is looking at, from its internal
+/// slots. Nothing a script defines on the object changes the answer.
+fn brand_of(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    use rabbithole_js::ObjectKind as K;
+    let Some(mut id) = args.first().and_then(Value::as_object) else { return Ok(Value::str("Object")) };
+    if realm.obj(id).class_name() == Some("DOMException") {
+        return Ok(Value::str("DOMException"));
+    }
+    let mut proxied = false;
+    while let K::Proxy { target, revoked: false, .. } = &realm.obj(id).kind {
+        id = *target;
+        proxied = true;
+    }
+    let name = match &realm.obj(id).kind {
+        K::Array { .. } => "Array",
+        _ if proxied => "Object",
+        K::Boolean(_) => "Boolean",
+        K::Number(_) => "Number",
+        K::String(_) => "String",
+        K::BigInt(_) => "BigInt",
+        K::Date(_) => "Date",
+        K::RegExp(_) => "RegExp",
+        K::Map(_) => "Map",
+        K::Set(_) => "Set",
+        K::Error => "Error",
+        K::ArrayBuffer(buffer) if buffer.block.is_none() => "ArrayBuffer",
+        K::DataView(_) => "DataView",
+        K::TypedArray(view) => return Ok(Value::str(view.kind.name())),
+        _ => "Object",
+    };
+    Ok(Value::str(name))
+}
+
+/// An ArrayBuffer from a decoded list of bytes.
+fn deserialize_byte_list(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(list) = args.first().and_then(Value::as_object) else { return Err(realm.throw_type_error("Invalid serialized bytes")); };
+    let length = match &realm.obj(list).kind {
+        rabbithole_js::ObjectKind::Array { length, .. } => *length,
+        _ => return Err(realm.throw_type_error("Invalid serialized bytes")),
+    };
+    let mut bytes = Vec::with_capacity(length as usize);
+    for i in 0..length {
+        let item = realm.get_own_property(list, &rabbithole_js::PropertyKey::index(i)).map(|p| p.value);
+        bytes.push(item.and_then(|v| v.as_number()).unwrap_or(0.0) as i64 as u8);
+    }
+    Ok(crate::fetch::make_array_buffer(realm, bytes))
+}
+
 fn serialize_bytes(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let bytes = crate::fetch::buffer_source_bytes(realm, &args.first().cloned().unwrap_or(Value::Undefined), "Failed to serialize an ArrayBuffer")?;
     Ok(Value::str(&rabbithole_net::transport::base64_encode(&bytes)))

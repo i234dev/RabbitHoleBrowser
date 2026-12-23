@@ -8,7 +8,7 @@
   // Internal state keys shared by the realms of the agent (see agentSymbol).
   // (Loaded lazily, after __rhNative left the global: the bindings carry it.)
   const agentSymbol = (name) => (bindings.N && bindings.N.agentSymbol) ? bindings.N.agentSymbol(name) : Symbol(name);
-  const { g, N, EventTarget, Symbol, Map, defineProperty, cloneCodec, stringify, parse } = bindings;
+  const { g, N, EventTarget, Symbol, Map, defineProperty, cloneCodec, stringify, parse, mapGet, mapSet, mapForEach, setForEach, structuredCopy } = bindings;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -30,7 +30,7 @@
   }
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
   // Own data properties without invoking setters inherited from Object.prototype.
-  const append = (a, v) => defineProperty(a, a.length, { value: v, writable: true, enumerable: true, configurable: true });
+  const append = (a, v) => defineProperty(a, a.length, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
   const lengths = (C, table) => { for (const k of Object.keys(table)) defineProperty(C.prototype[k], 'length', { value: table[k], configurable: true }); };
   // [EnforceRange] unsigned long.
   function enforceRange(v, what) {
@@ -220,8 +220,14 @@
       }])),
     };
   }
-  function encodeStores(stores, names = stores.keys()) {
-    return Array.from(names, (name) => [stringify(name), cloneCodec.serialize(stores.get(name))]);
+  // Stored data is encoded and decoded without any function a page can
+  // replace: it never holds the encoded form.
+  function encodeStores(stores, names) {
+    const out = [];
+    const add = (name) => append(out, [stringify(name), cloneCodec.serialize(mapGet(stores, name))]);
+    if (names === undefined) mapForEach(stores, (_, name) => add(name));
+    else setForEach(names, add);
+    return out;
   }
   N.listenIdb((connection, oldVersion, newVersion) => {
     const db = connections.get(connection);
@@ -237,7 +243,7 @@
       db.dispatchEvent(new g.IDBVersionChangeEvent('versionchange', { oldVersion, newVersion }));
     }
   });
-  const deepCopy = (v) => g.structuredClone(v);
+  const deepCopy = (v) => structuredCopy(v);
   // Structured clone with the transaction inactive, as the spec requires.
   function cloneInactive(tx, v) {
     const st = tx[S];
@@ -668,10 +674,18 @@
     let upgradeStores;
     try {
       if (status === 'upgrade') {
-        upgradeStores = new Map(records.map(([key, data]) => [parse(key), cloneCodec.deserialize(data)]));
-        db[S].metadata = new Map(Array.from(upgradeStores, ([key, store]) => [key, storeSchema(store)]));
+        upgradeStores = new Map();
+        const metadata = new Map();
+        for (let i = 0; i < records.length; i++) {
+          const name = parse(records[i][0]), store = cloneCodec.deserialize(records[i][1]);
+          mapSet(upgradeStores, name, store);
+          mapSet(metadata, name, storeSchema(store));
+        }
+        db[S].metadata = metadata;
       } else {
-        db[S].metadata = new Map(records.map(([key, data]) => [parse(key), storeSchema(cloneCodec.deserialize(data))]));
+        const metadata = new Map();
+        for (let i = 0; i < records.length; i++) mapSet(metadata, parse(records[i][0]), storeSchema(cloneCodec.deserialize(records[i][1])));
+        db[S].metadata = metadata;
       }
     } catch (error) {
       db.close();

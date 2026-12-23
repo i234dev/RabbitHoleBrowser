@@ -975,20 +975,38 @@
   // peer realm, ('worker', id) or ('client', id), which relays the other end.
   const swClone = g.__rhClone, swBridges = new Map();
   let swBridgeNext = 0, swBridgePrefix = null;
-  const swPost = (kind, id, msg) => N.swPostMessage(kind, id, JSON.stringify(msg));
+  // Packets and envelopes hold the encoded form of messages: they are only
+  // handled with functions bound before any page script.
+  const swUncurry = Function.prototype.bind.bind(Function.prototype.call);
+  const swMapGet = swUncurry(Map.prototype.get), swMapSet = swUncurry(Map.prototype.set), swShift = swUncurry(Array.prototype.shift);
+  const swDefine = Object.defineProperty;
+  const swAppend = (a, value) => swDefine(a, a.length, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+  const swPost = (kind, id, msg) => N.swPostMessage(kind, id, swClone.encodeRecord(msg));
   // The end that created a bridge is its originator ('o'), the end made from
   // the incoming id the receiver ('i'): both ends may share one realm when a
   // worker posts to itself, so lookups use the sender's end to pick the other.
   function swBridge(port, b, kind, id, origin) {
-    swBridges.set(`${origin ? 'o' : 'i'}:${b}`, port);
+    swMapSet(swBridges, `${origin ? 'o' : 'i'}:${b}`, port);
     swClone.forwardPort(port, packet => swPost(kind, id, { t: 'port', b, o: origin, d: packet.d, ports: swOutgoing(kind, id, packet.ports) }));
   }
   function swOutgoing(kind, id, ports) {
     if (swBridgePrefix === null) { const s = swSnapshot(); swBridgePrefix = s.worker !== null ? `w${s.worker}` : `c${s.client}`; }
-    return Array.from(ports || []).map(p => { const b = `${swBridgePrefix}.${swBridgeNext++}`; swBridge(p, b, kind, id, true); return b; });
+    const out = [];
+    for (let i = 0; ports && i < ports.length; i++) {
+      const b = `${swBridgePrefix}.${swBridgeNext++}`;
+      swBridge(ports[i], b, kind, id, true);
+      swAppend(out, b);
+    }
+    return out;
   }
   function swIncoming(kind, id, bridges) {
-    return (bridges || []).map(b => { const ch = new g.MessageChannel(); swBridge(ch.port2, b, kind, id, false); return ch.port1; });
+    const out = [];
+    for (let i = 0; bridges && i < bridges.length; i++) {
+      const ch = swClone.newChannel();
+      swBridge(ch.port2, bridges[i], kind, id, false);
+      swAppend(out, ch.port1);
+    }
+    return out;
   }
   // Serialize before any side effect: DataCloneError leaves ports untouched.
   function swSend(kind, id, message, transfer) {
@@ -996,7 +1014,7 @@
     return swPost(kind, id, { t: 'msg', d: packet.d, ports: swOutgoing(kind, id, packet.ports) });
   }
   function swPortMessage(m, kind, id) {
-    const p = swBridges.get(`${m.o ? 'i' : 'o'}:${m.b}`);
+    const p = swMapGet(swBridges, `${m.o ? 'i' : 'o'}:${m.b}`);
     if (!p) return;
     const ports = swIncoming(kind, id, m.ports);
     swClone.enqueuePeer(p, { d: m.d, ports });
@@ -1100,19 +1118,21 @@
   Object.defineProperty(ServiceWorkerContainer.prototype, 'onmessage', { get: swOnMessage.get, set: Object.getOwnPropertyDescriptor({ set onmessage(v) { swOnMessage.set.call(this, v); this.startMessages(); } }, 'onmessage').set, configurable: true, enumerable: true });
   for (const [n, C] of [['ServiceWorker', ServiceWorker], ['ServiceWorkerRegistration', ServiceWorkerRegistration], ['ServiceWorkerContainer', ServiceWorkerContainer], ['NavigationPreloadManager', NavigationPreloadManager]]) define(n, C);
   let readyResolve;
-  const swContainer = make(ServiceWorkerContainer, { ready: new Promise(resolve => { readyResolve = resolve; }), settled: false, enabled: false, queue: [], scheduled: false });
+  const swContainer = make(ServiceWorkerContainer, { ready: new Promise(resolve => { readyResolve = resolve; }), settled: false, enabled: false });
+  // The client message queue holds encoded messages.
+  const swQueue = [];
+  let swScheduled = false;
   // The client message queue is enabled by startMessages(), by setting
   // onmessage, or once the document has finished parsing (worker clients
   // have no document and start enabled).
   const swMessagesEnabled = () => swContainer[S].enabled || !g.document || g.document.readyState !== 'loading';
   function swFlushMessages() {
-    const st = swContainer[S];
-    if (st.scheduled || !st.queue.length || !swMessagesEnabled()) return;
-    st.scheduled = true;
+    if (swScheduled || !swQueue.length || !swMessagesEnabled()) return;
+    swScheduled = true;
     setTimeout(() => {
-      st.scheduled = false;
-      if (!st.queue.length || !swMessagesEnabled()) return;
-      const { m, source } = st.queue.shift();
+      swScheduled = false;
+      if (!swQueue.length || !swMessagesEnabled()) return;
+      const entry = swShift(swQueue), m = entry.m, source = entry.source;
       const worker = swWorker(source), origin = new URL(worker.scriptURL || swBase()).origin;
       let data, ports, ok = true;
       try { ports = swIncoming('worker', source, m.ports); data = swClone.deserialize(m.d, ports); } catch (e) { ok = false; }
@@ -1142,10 +1162,10 @@
       } else if (e.kind === 'controller') swContainer.dispatchEvent(new Event('controllerchange'));
       else if (e.kind === 'message') {
         let m;
-        try { m = JSON.parse(e.message); } catch (_) { continue; }
+        try { m = swClone.decodeRecord(e.message); } catch (_) { continue; }
         // Port traffic is not gated by the client message queue.
         if (m.t === 'port') swPortMessage(m, 'worker', e.id);
-        else { swContainer[S].queue.push({ m, source: e.id }); swFlushMessages(); }
+        else { swAppend(swQueue, { __proto__: null, m, source: e.id }); swFlushMessages(); }
       }
     }
     swReady();

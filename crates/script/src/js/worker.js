@@ -133,28 +133,42 @@
   Object.defineProperty(g, 'isSecureContext', { get: { 'get isSecureContext'() { return true; } }['get isSecureContext'], configurable: true });
 
   // ---- message routing (ids: see workers.rs)
+  // Packets and envelopes hold the encoded form of messages: nothing here
+  // calls a function a script of the worker can replace.
+  const uncurry = Function.prototype.bind.bind(Function.prototype.call);
+  const defineSlot = Object.defineProperty;
+  const append = (a, value) => defineSlot(a, a.length, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+  const mapGet = uncurry(Map.prototype.get), mapSet = uncurry(Map.prototype.set);
+  const dispatchEvent = uncurry(g.EventTarget.prototype.dispatchEvent);
+  const MessageEventC = g.MessageEvent, MessageChannelC = g.MessageChannel;
+  const port1 = uncurry(Object.getOwnPropertyDescriptor(MessageChannelC.prototype, 'port1').get);
+  const port2 = uncurry(Object.getOwnPropertyDescriptor(MessageChannelC.prototype, 'port2').get);
+  const emit = (type, init) => dispatchEvent(g, N.trustEvent(new MessageEventC(type, init)));
   const bridges = new Map();
   let nextBridge = 0;
-  const post = (msg) => N.workerPost(JSON.stringify(msg));
+  const post = (msg) => N.workerPost(C.encodeRecord(msg));
   // A local MessagePort bridged to the owner's realm under id `b`.
   function bridge(port, b) {
-    bridges.set(b, port);
+    mapSet(bridges, b, port);
     C.forwardPort(port, packet => post({ t: 'port', b, ...workerPacket(packet) }));
   }
   function workerPacket(packet) {
-    const ports = packet.ports.map(port => {
+    const ports = [];
+    for (let i = 0; i < packet.ports.length; i++) {
       const b = 'w' + info.id + '.' + nextBridge++;
-      bridge(port, b);
-      return b;
-    });
+      bridge(packet.ports[i], b);
+      append(ports, b);
+    }
     return { d: packet.d, ports };
   }
   function incomingPorts(ids) {
-    return (ids || []).map((b) => {
-      const ch = new g.MessageChannel();
-      bridge(ch.port2, b);
-      return ch.port1;
-    });
+    const ports = [];
+    for (let i = 0; ids && i < ids.length; i++) {
+      const ch = new MessageChannelC();
+      bridge(port2(ch), ids[i]);
+      append(ports, port1(ch));
+    }
+    return ports;
   }
 
   const scope = {
@@ -216,9 +230,9 @@
 
   N.registerProto('__worker_receive', function receive(text) {
     let m;
-    try { m = JSON.parse(text); } catch (e) { return; }
+    try { m = C.decodeRecord(text); } catch (e) { return; }
     if (m.t === 'port') {
-      const p = bridges.get(m.b);
+      const p = mapGet(bridges, m.b);
       if (p) {
         const ports = incomingPorts(m.ports);
         C.enqueuePeer(p, { d: m.d, ports });
@@ -227,16 +241,17 @@
     }
     if (m.t === 'bc') { C.broadcastFromOwner(m); return; }
     if (m.t === 'connect') {
-      const ch = new g.MessageChannel();
-      bridge(ch.port2, m.b);
-      g.dispatchEvent(N.trustEvent(new g.MessageEvent('connect', { data: '', ports: [ch.port1], source: ch.port1 })));
+      const ch = new MessageChannelC();
+      bridge(port2(ch), m.b);
+      const port = port1(ch);
+      emit('connect', { __proto__: null, data: '', ports: [port], source: port });
       return;
     }
     if (m.t === 'msg') {
       let data;
       const ports = incomingPorts(m.ports);
-      try { data = C.deserialize(m.d, ports); } catch (e) { g.dispatchEvent(new g.MessageEvent('messageerror', {})); return; }
-      g.dispatchEvent(N.trustEvent(new g.MessageEvent('message', { data, ports })));
+      try { data = C.deserialize(m.d, ports); } catch (e) { dispatchEvent(g, new MessageEventC('messageerror', {})); return; }
+      emit('message', { __proto__: null, data, ports });
     }
   });
 })();

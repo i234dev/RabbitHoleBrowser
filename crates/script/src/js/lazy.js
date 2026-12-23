@@ -5,7 +5,13 @@
   'use strict';
   const g = globalThis, N = g.__rhNative;
   const { defineProperty, getOwnPropertyDescriptor, create } = Object;
+  const uncurry = Function.prototype.bind.bind(Function.prototype.call);
   const bindings = {
+    // For modules that handle the encoded form of messages: they run after
+    // page scripts, so they cannot look these up themselves.
+    mapGet: uncurry(Map.prototype.get), mapSet: uncurry(Map.prototype.set),
+    mapForEach: uncurry(Map.prototype.forEach), setForEach: uncurry(Set.prototype.forEach),
+    structuredCopy: g.structuredClone,
     g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set,
     defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
     setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,

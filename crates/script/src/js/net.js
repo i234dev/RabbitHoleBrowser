@@ -522,7 +522,7 @@
         const reason = signal.reason;
         let serializedReason;
         try {
-          serializedReason = JSON.stringify(reason instanceof g.DOMException ? { kind:'exception', name:reason.name, message:reason.message } : { kind:'clone', value:cloneCodec.serialize(reason) });
+          serializedReason = cloneCodec.encodeRecord(reason instanceof g.DOMException ? { kind: 'exception', name: `${reason.name}`, message: `${reason.message}` } : { kind: 'clone', value: cloneCodec.serialize(reason) });
         } catch (_) { serializedReason = '{"kind":"exception","name":"AbortError","message":"Fetch aborted"}'; }
         if (!N.cancelFetch(nativePromise, serializedReason)) return;
         done = true;

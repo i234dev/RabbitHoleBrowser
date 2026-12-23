@@ -15,6 +15,7 @@
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const S = Symbol('navigation');
+  const copy = g.structuredClone;
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
   const make = (C, st) => { const o = Object.create(C.prototype); hidden(o, S, st); return o; };
@@ -32,7 +33,7 @@
     get id() { return this[S].id; }
     get index() { return entries.indexOf(this); }
     get sameDocument() { return true; }
-    getState() { return this[S].navState === undefined ? undefined : g.structuredClone(this[S].navState); }
+    getState() { return this[S].navState === undefined ? undefined : copy(this[S].navState); }
   }
   tag(NavigationHistoryEntry, 'NavigationHistoryEntry');
   N.installHandlers(NavigationHistoryEntry.prototype, ['dispose']);
@@ -115,7 +116,7 @@
     get id() { return this[S].entry ? this[S].entry.id : ''; }
     get index() { return this[S].entry ? this[S].entry.index : -1; }
     get sameDocument() { return this[S].sameDocument; }
-    getState() { return this[S].state === undefined ? undefined : g.structuredClone(this[S].state); }
+    getState() { return this[S].state === undefined ? undefined : copy(this[S].state); }
   }
   tag(NavigationDestination, 'NavigationDestination');
   class NavigationTransition {
@@ -185,7 +186,7 @@
     constructor() { super(); ILLEGAL(); }
     entries() { return entries.slice(); }
     get currentEntry() { return entries[index]; }
-    updateCurrentEntry(options = {}) { if (!('state' in options)) throw new TypeError("Failed to execute 'updateCurrentEntry' on 'Navigation': required member state is undefined."); const from = entries[index]; from[S].navState = g.structuredClone(options.state); this.dispatchEvent(new NavigationCurrentEntryChangeEvent('currententrychange', { from, navigationType: null })); }
+    updateCurrentEntry(options = {}) { if (!('state' in options)) throw new TypeError("Failed to execute 'updateCurrentEntry' on 'Navigation': required member state is undefined."); const from = entries[index]; from[S].navState = copy(options.state); this.dispatchEvent(new NavigationCurrentEntryChangeEvent('currententrychange', { from, navigationType: null })); }
     get transition() { return transition; }
     get activation() { return activation; }
     get canGoBack() { return index > 0; }
@@ -250,7 +251,7 @@
       if (commitSameDoc) {
         // Same-document commit through history.
         if (type === 'replace') H.replaceState.call(hist, null, '', url); else if (type === 'push') H.pushState.call(hist, null, '', url);
-        if (state !== undefined) entries[index][S].navState = g.structuredClone(state);
+        if (state !== undefined) entries[index][S].navState = copy(state);
       }
       resolveCommit(entries[index]);
       Promise.all(ev[S].handlers.map((h) => { try { return h(); } catch (e) { return Promise.reject(e); } })).then(() => {
