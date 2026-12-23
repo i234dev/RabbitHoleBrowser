@@ -151,7 +151,7 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.80)
+## Status (v0.2.81)
 
 This release adds the view transition pseudo-element tree and its painting,
 `baseline-shift`, `initial-letter`, `text-box-trim`, `baseline-source`,
