@@ -419,6 +419,10 @@ impl LocalStorage {
         for line in text.lines() {
             let mut parts = line.splitn(3, '\t');
             if let (Some(origin), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next()) {
+                // "null" is no origin: such an area is neither read nor written back.
+                if origin == "null" {
+                    continue;
+                }
                 self.data.entry(origin.to_string()).or_default().insert(unescape(key), unescape(value));
             }
         }
@@ -770,6 +774,7 @@ impl HostEnv for EngineEnv<'_> {
     fn document_is_interactive(&self) -> bool { self.page.script.waiting_for_load }
     fn security_origin(&self) -> String { crate::frames::serialize_origin(&crate::frames::page_origin(self.page)) }
     fn opaque_origin(&self) -> bool { self.page.frame_origin_sandboxed }
+    fn storage_denied(&self) -> bool { crate::frames::storage_origin(self.page).is_none() }
     fn sandbox_flags(&self) -> u32 { self.page.frame_sandbox_flags }
     fn frame_cross_origin(&mut self, id: u64) -> bool {
         id != self.page.frame_id && self.scriptable_frame_page_exists(id) && self.scriptable_frame_page(id).is_none()
@@ -1527,10 +1532,11 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.loader.fetcher.store_script_cookie(&self.page.url, value);
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
+        let origin = crate::frames::storage_origin(self.page)?;
         if local {
-            self.engine.local_storage.lock().unwrap().get(&self.page.url.origin(), key)
+            self.engine.local_storage.lock().unwrap().get(&origin, key)
         } else {
-            self.session_area().get(key).cloned()
+            self.session_area(origin).get(key).cloned()
         }
     }
 
@@ -1539,14 +1545,15 @@ impl HostEnv for EngineEnv<'_> {
         (usage, STORAGE_QUOTA * 2)
     }
     fn storage_set(&mut self, local: bool, key: &str, value: Option<&str>) {
+        let Some(origin) = crate::frames::storage_origin(self.page) else { return };
         let old = self.storage_get(local, key);
         if old.as_deref() == value {
             return;
         }
         if local {
-            self.engine.local_storage.lock().unwrap().set(&self.page.url.origin(), key, value);
+            self.engine.local_storage.lock().unwrap().set(&origin, key, value);
         } else {
-            let area = self.session_area();
+            let area = self.session_area(origin);
             match value {
                 Some(v) => {
                     area.insert(key.to_string(), v.to_string());
@@ -1559,10 +1566,11 @@ impl HostEnv for EngineEnv<'_> {
         self.notify_storage(local, Some(key.to_string()), old, value.map(str::to_string));
     }
     fn storage_exceeds_quota(&mut self, local: bool, key: &str, value: &str) -> bool {
+        let Some(origin) = crate::frames::storage_origin(self.page) else { return false };
         if local {
-            self.engine.local_storage.lock().unwrap().exceeds_quota(&self.page.url.origin(), key, value)
+            self.engine.local_storage.lock().unwrap().exceeds_quota(&origin, key, value)
         } else {
-            storage_exceeds(Some(self.session_area()), key, value)
+            storage_exceeds(Some(self.session_area(origin)), key, value)
         }
     }
     fn storage_clear(&mut self, local: bool) {
@@ -1570,22 +1578,23 @@ impl HostEnv for EngineEnv<'_> {
         if keys.is_empty() {
             return;
         }
+        let Some(origin) = crate::frames::storage_origin(self.page) else { return };
         if local {
-            let origin = self.page.url.origin();
             let mut store = self.engine.local_storage.lock().unwrap();
             for k in &keys {
                 store.set(&origin, k, None);
             }
         } else {
-            self.session_area().clear();
+            self.session_area(origin).clear();
         }
         self.notify_storage(local, None, None, None);
     }
     fn storage_keys(&mut self, local: bool) -> Vec<String> {
+        let Some(origin) = crate::frames::storage_origin(self.page) else { return Vec::new() };
         if local {
-            self.engine.local_storage.lock().unwrap().keys(&self.page.url.origin())
+            self.engine.local_storage.lock().unwrap().keys(&origin)
         } else {
-            self.session_area().keys().cloned().collect()
+            self.session_area(origin).keys().cloned().collect()
         }
     }
     fn log(&mut self, level: &str, msg: &str) {
@@ -2273,8 +2282,7 @@ impl HostEnv for EngineEnv<'_> {
 impl EngineEnv<'_> {
     /// This document's session storage area: its top-level browsing
     /// context's, for its origin.
-    fn session_area(&mut self) -> &mut HashMap<String, String> {
-        let origin = self.page.url.origin();
+    fn session_area(&mut self, origin: String) -> &mut HashMap<String, String> {
         let top: &mut Page = match crate::frames::ancestors().last() {
             // SAFETY: ancestor pages stay live while their child's script
             // runs (see `frames::ancestor_page`); the borrow ends with this
@@ -2292,7 +2300,8 @@ impl EngineEnv<'_> {
         if self.page.frames.children.is_empty() && crate::frames::ancestors().is_empty() {
             return;
         }
-        let notice = crate::frames::StorageNotice { from: self.page.frame_id, origin: self.page.url.origin(), local, key, old, new, url: self.page.url.to_string() };
+        let Some(origin) = crate::frames::storage_origin(self.page) else { return };
+        let notice = crate::frames::StorageNotice { from: self.page.frame_id, origin, local, key, old, new, url: self.page.url.to_string() };
         self.engine.frames.borrow_mut().storage.push(notice);
         crate::frames::set_mail_pending();
     }

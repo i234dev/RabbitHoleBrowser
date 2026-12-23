@@ -1275,7 +1275,16 @@ struct StorageRef {
     local: bool,
 }
 
+/// A document with an opaque origin has no storage area.
+fn require_storage_access(realm: &mut Realm) -> JsResult<()> {
+    if with_env(|env| env.storage_denied()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "Access is denied for this document."));
+    }
+    Ok(())
+}
+
 fn storage_target(realm: &mut Realm, args: &[Value]) -> JsResult<bool> {
+    require_storage_access(realm)?;
     match (arg(args, 0)).v() {
         V::Object(o) => match realm.host_data::<StorageRef>(o) {
             Some(r) => Ok(r.local),
@@ -1286,6 +1295,7 @@ fn storage_target(realm: &mut Realm, args: &[Value]) -> JsResult<bool> {
 }
 
 fn storage_this(realm: &mut Realm, this: &Value) -> JsResult<bool> {
+    require_storage_access(realm)?;
     match host_obj(realm, this) {
         Some(o) => match realm.host_data::<StorageRef>(o) {
             Some(r) => Ok(r.local),
@@ -1741,7 +1751,7 @@ fn replaceable_value(realm: &mut Realm, name: &str, value: Value) {
 /// A read-only attribute of the global object holding a fixed value: an
 /// accessor, as Web IDL defines attributes (scripts read its getter).
 /// `localStorage` and `sessionStorage`: the getter throws a SecurityError
-/// in a document whose origin is opaque (sandbox without allow-same-origin).
+/// in a document whose origin is opaque.
 fn storage_accessor(realm: &mut Realm, name: &str, value: Value) {
     let g = realm.global();
     let get = realm.new_native_function_full(&format!("get {name}"), 0, win_storage_getter, None, vec![value], false);
@@ -1749,9 +1759,7 @@ fn storage_accessor(realm: &mut Realm, name: &str, value: Value) {
 }
 
 fn win_storage_getter(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    if with_env(|env| env.opaque_origin()) {
-        return Err(crate::misc::dom_exception(realm, "SecurityError", "Access is denied for this document."));
-    }
+    require_storage_access(realm)?;
     Ok(native_captures(realm).into_iter().next().unwrap_or(Value::Undefined))
 }
 

@@ -829,6 +829,20 @@ pub(crate) fn page_origin(page: &Page) -> String {
     origin_of(page)
 }
 
+/// The key of the `localStorage` and `sessionStorage` area of a document,
+/// `None` for an opaque origin. `file:` documents have no tuple origin:
+/// they, and the documents that inherit theirs, share one named area.
+pub(crate) fn storage_origin(page: &Page) -> Option<String> {
+    if page.frame_origin_sandboxed {
+        return None;
+    }
+    let origin = origin_of(page);
+    if !is_opaque_origin(&origin) {
+        return Some(origin);
+    }
+    (origin == "null" && page.file_origin).then(|| "file://".to_string())
+}
+
 /// The opaque origin of a sandboxed document. It is only equal to itself
 /// (and to the documents that inherit it), never to a tuple origin or to
 /// another opaque one; `serialize_origin` turns it into `"null"`.
@@ -1948,7 +1962,7 @@ impl Engine {
         let origin_sandboxed = !escapes && (page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin"));
         let hidden = !popup && (page.frame_hidden || rect.is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -2505,7 +2519,7 @@ impl Engine {
         let origin_sandboxed = !escapes && (sandbox.opaque || page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin"));
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, inherit_origin, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, inherit_origin, origin_sandboxed), file_origin: inherit_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -3185,6 +3199,8 @@ pub(crate) struct FrameContext {
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     pub origin_sandboxed: bool,
+    /// The inherited origin is a `file:` document's.
+    pub file_origin: bool,
     /// `rabbithole_script::SANDBOX_*` bits.
     pub sandbox_flags: u32,
     pub hidden: bool,
@@ -3344,7 +3360,7 @@ fn target_origin_ok(target: &Page, m: &FrameMessage) -> bool {
 /// the changed area: same origin, not the one that changed it.
 fn storage_in_tree(engine: &Engine, page: &mut Page, n: &StorageNotice) -> ScriptOutcome {
     let mut out = ScriptOutcome::default();
-    if page.frame_id != n.from && page.url.origin() == n.origin {
+    if page.frame_id != n.from && storage_origin(page).as_ref() == Some(&n.origin) {
         if let Some(mut host) = page.script.host.take() {
             {
                 let mut env = EngineEnv { engine, page };

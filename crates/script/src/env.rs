@@ -74,6 +74,8 @@ pub trait HostEnv {
     /// The document has an opaque origin because a sandbox without
     /// `allow-same-origin` applies: no storage, cookies or `document.domain`.
     fn opaque_origin(&self) -> bool { false }
+    /// The document has no `localStorage` or `sessionStorage` area.
+    fn storage_denied(&self) -> bool { self.opaque_origin() }
     /// Frame `id` exists with a document this realm may not access.
     fn frame_cross_origin(&mut self, _id: u64) -> bool { false }
     /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).

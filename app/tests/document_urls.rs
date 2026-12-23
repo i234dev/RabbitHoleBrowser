@@ -1,4 +1,4 @@
-//! The tab's address through the real UI, with one
+//! The tab's address and each origin's storage through the real UI, with one
 //! process and with renderer processes. Loopback only.
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
@@ -102,6 +102,22 @@ expect-eval 1 1\n\
 expect-url http://127.0.0.1:{port}/app\n"));
 }
 
+/// An about:blank child shares its creator's storage area, which another
+/// origin of the same site does not see.
+fn storage(multiprocess: &str) {
+    let port = serve();
+    let other = serve();
+    session(multiprocess, &format!("open http://127.0.0.1:{port}/app\n\
+wait-load 20\n\
+expect-eval (kid().localStorage.setItem('k', 'first'), localStorage.getItem('k')) first\n\
+open http://127.0.0.1:{other}/app\n\
+wait-load 20\n\
+expect-eval String(kid().localStorage.getItem('k')) null\n\
+open http://127.0.0.1:{port}/app\n\
+wait-load 20\n\
+expect-eval kid().localStorage.getItem('k') first\n"));
+}
+
 #[test]
 fn single_process_address_follows_only_permitted_url_changes() {
     address("0");
@@ -110,6 +126,16 @@ fn single_process_address_follows_only_permitted_url_changes() {
 #[test]
 fn renderer_process_address_follows_only_permitted_url_changes() {
     address("1");
+}
+
+#[test]
+fn single_process_storage_areas_follow_origins() {
+    storage("0");
+}
+
+#[test]
+fn renderer_process_storage_areas_follow_origins() {
+    storage("1");
 }
 
 /// A URL change made while the page loads reaches the tab: the committed
@@ -130,6 +156,26 @@ expect-url http://127.0.0.1:{port}/head-moved\n");
     ].concat());
 }
 
+/// `file:` documents share a storage area, also across tabs (and so, with
+/// renderer processes, through the browser's store).
+fn file_storage(multiprocess: &str) {
+    let dir = scratch_dir("document-urls-file");
+    for name in ["a.html", "b.html"] {
+        fs::write(dir.0.join(name), "<!doctype html><title>file</title>").unwrap();
+    }
+    let at = |name: &str| {
+        let p = dir.0.join(name).to_string_lossy().replace('\\', "/");
+        format!("file://{}{p}", if p.starts_with('/') { "" } else { "/" })
+    };
+    let (a, b) = (at("a.html"), at("b.html"));
+    session_in(&dir.0, multiprocess, &format!("open {a}\n\
+wait-load 20\n\
+expect-eval (localStorage.setItem('k', 'kept'), localStorage.getItem('k')) kept\n\
+newtab {b}\n\
+wait-load 20\n\
+expect-eval localStorage.getItem('k') kept\n"));
+}
+
 #[test]
 fn single_process_address_follows_url_changes_made_while_loading() {
     while_loading("0");
@@ -138,4 +184,14 @@ fn single_process_address_follows_url_changes_made_while_loading() {
 #[test]
 fn renderer_process_address_follows_url_changes_made_while_loading() {
     while_loading("1");
+}
+
+#[test]
+fn single_process_file_documents_keep_their_storage() {
+    file_storage("0");
+}
+
+#[test]
+fn renderer_process_file_documents_keep_their_storage() {
+    file_storage("1");
 }

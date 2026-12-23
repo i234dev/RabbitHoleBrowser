@@ -1,4 +1,5 @@
-//! The URL a document may take without navigating. Loopback servers only.
+//! The URL a document may take without navigating, and the storage
+//! area of each origin. Loopback servers only.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -6,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::net::Url;
-use rabbithole_engine::{Engine, Page, Viewport};
+use rabbithole_engine::{Engine, LocalStorage, Page, Viewport};
 
 const VIEWPORT: Viewport = Viewport { width: 640.0, height: 480.0 };
 
@@ -207,4 +208,92 @@ fn requests_after_a_refused_url_change_keep_the_documents_origin() {
         assert!(!head.contains("/bank"), "{head}");
         assert!(head.contains("sec-fetch-site: same-site"), "{head}");
     }
+}
+
+/// Read one key of both areas in the window `w`.
+const READ: &str = "const read = w => { try { return w.localStorage.getItem('k') + '/' + w.sessionStorage.getItem('k'); } catch (e) { return e.name; } };";
+
+#[test]
+fn inherited_documents_share_their_creators_storage_area() {
+    let mut engine = engine();
+    let body = r#"<iframe id=blank></iframe><iframe id=doc srcdoc="<iframe></iframe>"></iframe>"#;
+    let mut a = page(&mut engine, "http://a.example.test/", body);
+    wait(&engine, &mut a, "document.getElementById('doc').contentDocument.querySelector('iframe') !== null && document.getElementById('doc').contentDocument.querySelector('iframe').contentDocument !== null");
+    eval(&engine, &mut a, &format!(r#"{READ}
+        window.blank = document.getElementById('blank').contentWindow;
+        window.doc = document.getElementById('doc').contentWindow;
+        window.nested = doc.document.querySelector('iframe').contentWindow;
+        window.events = [];
+        for (const [name, w] of [['blank', blank], ['doc', doc], ['nested', nested]])
+            w.addEventListener('storage', e => events.push(name + ':' + e.key + '=' + e.newValue + '@' + e.url));
+        localStorage.setItem('k', 'a'); sessionStorage.setItem('k', 's');
+        window.got = [read(blank), read(doc), read(nested)].join();"#));
+    assert_eq!(eval(&engine, &mut a, "got"), "a/s,a/s,a/s");
+    wait(&engine, &mut a, "events.length === 6");
+    assert_eq!(eval(&engine, &mut a, "events.filter(e => e.endsWith('@http://a.example.test/')).length"), "6");
+
+    // Another origin's inherited documents see none of it, and the reverse.
+    let mut b = page(&mut engine, "http://b.example.test/", "<iframe></iframe>");
+    let got = eval(&engine, &mut b, &format!("{READ} const w = document.querySelector('iframe').contentWindow; const first = read(w); w.localStorage.setItem('k', 'b'); first + ' ' + localStorage.getItem('k')"));
+    assert_eq!(got, "null/null b");
+    assert_eq!(eval(&engine, &mut a, "blank.localStorage.getItem('k')"), "a");
+}
+
+#[test]
+fn documents_with_an_opaque_origin_have_no_storage_area() {
+    let mut engine = engine();
+    let probe = "(() => ['localStorage', 'sessionStorage'].map(area => { try { window[area]; return 'open'; } catch (e) { return e.name; } }).join())()";
+    for at in ["data:text/html,x", "about:blank"] {
+        let mut top = page(&mut engine, at, "");
+        assert_eq!(eval(&engine, &mut top, probe), "SecurityError,SecurityError", "{at}");
+    }
+    let report = "parent.postMessage(['localStorage','sessionStorage'].map(a => { try { self[a]; return 'open'; } catch (e) { return e.name; } }).join(), '*')";
+    let body = format!("<script>window.got = []; onmessage = e => got.push(e.data);</script>
+        <iframe src=\"data:text/html,<script>{}</script>\"></iframe>
+        <iframe sandbox=allow-scripts srcdoc=\"<script>{}</script>\"></iframe>", report.replace("=>", "=%3E"), report);
+    let mut a = page(&mut engine, "http://a.example.test/", &body);
+    wait(&engine, &mut a, "got.length === 2");
+    assert_eq!(eval(&engine, &mut a, "got.join(' ')"), "SecurityError,SecurityError SecurityError,SecurityError");
+}
+
+#[test]
+fn file_documents_keep_a_storage_area_of_their_own() {
+    let mut engine = engine();
+    let mut first = page(&mut engine, "file:///dir/a.html", "<script>localStorage.setItem('k', 'f'); window.got = null; onmessage = e => got = e.data;</script><iframe srcdoc=\"<script>parent.postMessage(localStorage.getItem('k'), '*')</script>\"></iframe>");
+    wait(&engine, &mut first, "got !== null");
+    assert_eq!(eval(&engine, &mut first, "got"), "f");
+    let mut second = page(&mut engine, "file:///dir/b.html", "");
+    assert_eq!(eval(&engine, &mut second, "localStorage.getItem('k')"), "f");
+    let storage = engine.local_storage.lock().unwrap().entries("file://");
+    assert_eq!(storage, [("k".to_string(), "f".to_string())]);
+}
+
+#[test]
+fn a_stored_null_area_is_neither_read_nor_written_back() {
+    let path = std::env::temp_dir().join(format!("rh-null-area-{}.txt", std::process::id()));
+    std::fs::write(&path, "null\tk\told\nhttp://a.example.test\tk\tkept\n").unwrap();
+    let mut storage = LocalStorage::load(path.clone());
+    assert_eq!(storage.entries("null"), []);
+    storage.set("http://a.example.test", "more", Some("1"));
+    storage.save().unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("kept") && !saved.contains("null\t"), "{saved}");
+    let snapshot = path.with_extension("snapshot");
+    std::fs::write(&snapshot, "null\tk\told\n").unwrap();
+    storage.restore_snapshot(&snapshot).unwrap();
+    assert_eq!(storage.origins(), Vec::<String>::new());
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&snapshot);
+}
+
+#[test]
+fn a_sandboxed_document_has_no_storage_estimate_of_its_url() {
+    let (own, _) = serve(|path| match path {
+        "/app" => ("text/html", "<!doctype html><body><script>window.got = null; onmessage = e => got = e.data; localStorage.setItem('k', 'vvvv');</script><iframe sandbox=allow-scripts src=/child></iframe>".to_string()),
+        _ => ("text/html", "<script>navigator.storage.estimate().then(e => 'usage ' + (e.usage > 0), e => e.name).then(r => parent.postMessage(r, '*'))</script>".to_string()),
+    });
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "window.got !== null");
+    assert_eq!(eval(&engine, &mut page, "got"), "TypeError");
 }
