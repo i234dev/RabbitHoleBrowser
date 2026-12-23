@@ -148,6 +148,8 @@ struct Caches {
 /// The fetcher checks a CORS request hop by hop and keeps the CORS headers
 /// to itself: what it answered is what was granted.
 fn image_access(response: &Response, urls: &[Url], cors: Option<(String, bool, bool)>) -> Arc<ImageAccess> {
+    // (Status 0 is an opaque answer, which grants nothing.)
+    let cors = cors.map(|(origin, credentials, granted)| (origin, credentials, granted && response.status != 0));
     // Only `data:` and `blob:` are nobody's: a `file:` or any other URL
     // has an opaque origin, which no document shares.
     let origins: Vec<String> = urls.iter().chain([&response.url]).filter(|u| !matches!(u.scheme.as_str(), "data" | "blob")).map(Url::origin).collect();
