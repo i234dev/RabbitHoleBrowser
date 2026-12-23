@@ -60,6 +60,8 @@ pub struct IncrementalState {
     /// Some element was styled as a query container: layout measures them
     /// for container queries and `cq*` units.
     pub(crate) has_containers: bool,
+    /// Some element is `content-visibility: auto`.
+    pub(crate) has_content_auto: bool,
     /// Revision of this document view and the shared host catalog.
     fonts_seen: Option<(u64, u64)>,
     /// `@font-face` rules seen by the styles (count, hash), to load fonts
@@ -1118,6 +1120,7 @@ impl Engine {
         self.flush_style(page);
         self.restore_reattached_images(page);
         page.incr.has_containers |= rabbithole_style::take_containers_seen();
+        page.incr.has_content_auto |= rabbithole_style::take_content_auto_seen();
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, incr, .. } = page;
         // Inputs changed outside the style system: images, background
@@ -1403,6 +1406,7 @@ impl Engine {
     /// Rebuild the display list if layout or paint inputs changed.
     pub fn flush_display_list(&self, page: &mut Page) {
         self.flush_layout(page);
+        self.update_content_relevancy(page);
         self.scroll_anchoring(page);
         self.resnap_after_layout(page);
         if page.incr.dl_dirty {

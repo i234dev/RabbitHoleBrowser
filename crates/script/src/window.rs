@@ -146,6 +146,7 @@ fn scroll_to_fragment(frag: &str) {
         let doc = env.doc();
         let target = doc.element_by_id(frag);
         if let Some(t) = target {
+            env.reveal_skipped(t);
             env.ensure_layout();
             if let Some(r) = env.node_rect(t) {
                 env.set_scroll(0.0, r.y.max(0.0));

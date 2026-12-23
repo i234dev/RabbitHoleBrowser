@@ -317,6 +317,9 @@ pub trait HostEnv {
     /// destination meanwhile, so the later boxes are scrolled by where the
     /// earlier ones end up, and they start moving at the end.
     fn scroll_preview(&mut self, _on: bool) {}
+    /// `node` is about to be scrolled to: `content-visibility: auto`
+    /// ancestors stop skipping it.
+    fn reveal_skipped(&mut self, _node: NodeId) {}
     /// Synchronous resource fetch (same cookie jar / caches as the page).
     fn fetch(&mut self, req: Request) -> Result<Response, String>;
     /// [`Self::fetch`] as the environment that made this one: HTML has the

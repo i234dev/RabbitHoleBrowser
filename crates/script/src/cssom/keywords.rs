@@ -245,7 +245,9 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             if wrap == "nowrap" { dir.into() } else if dir == "row" { wrap } else { format!("{dir} {wrap}") }
         }
         "contain" => {
-            let (size, layout, style, paint) = (s.contain_size, s.contain_layout, s.contain_style, s.contain_paint);
+            // (Not the containment `content-visibility` applies.)
+            let own = |flag: bool, bit: u8| flag && s.cv_contain & bit == 0;
+            let (size, layout, style, paint) = (own(s.contain_size, 4), own(s.contain_layout, 2), own(s.contain_style, 8), own(s.contain_paint, 1));
             if size && layout && style && paint { "strict".into() }
             else if !size && !s.contain_inline_size && layout && style && paint { "content".into() }
             else {

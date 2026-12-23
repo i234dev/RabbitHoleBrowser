@@ -918,6 +918,15 @@ impl EngineEnv<'_> {
         fetcher
     }
 
+    /// Layout for a geometry query on `node`, which lays skipped contents
+    /// out when it is in them.
+    fn layout_for_geometry(&mut self, node: NodeId) {
+        self.ensure_layout();
+        if self.page.incr.has_content_auto && self.page.client_rect_of(node).is_none() {
+            self.engine.lay_out_skipped(self.page, node);
+        }
+    }
+
     /// A frame is as large as its owner's layout makes it: bring that up to
     /// date, then take the frame's content box as the viewport.
     fn sync_frame_viewport(&mut self) {
@@ -1393,9 +1402,13 @@ impl HostEnv for EngineEnv<'_> {
                 eprintln!("[layout] forced restyle+layout {:?}", t.elapsed());
             }
         }
+        // A selection or focus change makes elements relevant at once.
+        if self.page.incr.has_content_auto && self.engine.content_relevancy_stale(self.page) {
+            self.engine.update_content_relevancy(self.page);
+        }
     }
     fn node_rect(&mut self, node: NodeId) -> Option<Rect> {
-        self.ensure_layout();
+        self.layout_for_geometry(node);
         let r = self.page.layout_rect_of(node);
         // A box broken across columns has its unfragmented size here.
         r.map(|r| self.page.layout.unfragmented_rect(&self.page.doc, node).unwrap_or(r))
@@ -1499,11 +1512,11 @@ impl HostEnv for EngineEnv<'_> {
         self.with_frame_layout(frame, |page| Some(page.range_client_rects(start, end))).unwrap_or_default()
     }
     fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
-        self.ensure_layout();
+        self.layout_for_geometry(node);
         self.page.client_rects_of(node)
     }
     fn node_client_rect(&mut self, node: NodeId) -> Option<Rect> {
-        self.ensure_layout();
+        self.layout_for_geometry(node);
         self.page.client_rect_of(node)
     }
     fn elements_from_point(&mut self, x: f32, y: f32) -> Option<Vec<NodeId>> {
@@ -1752,6 +1765,12 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn set_scroll_relative(&mut self, by: bool) {
         self.page.scroll_by = by;
+    }
+    fn reveal_skipped(&mut self, node: NodeId) {
+        if self.page.incr.has_content_auto {
+            self.ensure_layout();
+            self.engine.reveal_skipped(self.page, node);
+        }
     }
     fn scroll_preview(&mut self, on: bool) {
         if on {
@@ -2667,6 +2686,7 @@ impl HostEnv for EngineEnv<'_> {
             None
         };
         rabbithole_css::MatchState {
+            content_relevant: state.content_relevant.clone(),
             focused, focus_visible: state.focus_visible && state.focused == focused, active: state.active,
             hovered: state.hovered, target_id: state.target_id.clone(), ..Default::default()
         }
@@ -3174,6 +3194,11 @@ impl Engine {
         if page.autofocus_due() {
             out.merge(self.flush_document_autofocus(page));
         }
+        // Relevancy is determined as the rendering updates.
+        if self.content_relevancy_stale(page) && self.update_content_relevancy(page) {
+            self.rebuild_display_list(page);
+        }
+        out.merge(self.fire_content_visibility_events(page));
         let Some(mut host) = page.script.host.take() else {
             return out;
         };
@@ -3641,6 +3666,18 @@ impl Engine {
             }
         }
         self.dispatch_dom_event(page, target, event_type, init)
+    }
+
+    /// The queued `contentvisibilityautostatechange` events.
+    fn fire_content_visibility_events(&self, page: &mut Page) -> ScriptOutcome {
+        let mut out = ScriptOutcome::default();
+        for (node, skipped) in std::mem::take(&mut page.content.events) {
+            if page.doc.is_connected(node) {
+                let init = EventInit { bubbles: false, cancelable: false, detail: Some(EventDetail::ContentVisibility { skipped }) };
+                out.merge(self.dispatch_dom_event(page, node, "contentvisibilityautostatechange", init));
+            }
+        }
+        out
     }
 
     fn dispatch_dom_event(&self, page: &mut Page, target: NodeId, event_type: &str, init: EventInit) -> ScriptOutcome {
@@ -4204,7 +4241,7 @@ impl Page {
             due = Some(due.map_or(at, |d| d.min(at)));
         }
         if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
-            || self.script.focus_fixup_pending.is_some() || self.autofocus_due() {
+            || self.script.focus_fixup_pending.is_some() || self.autofocus_due() || !self.content.events.is_empty() {
             due = Some(0.0);
         }
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {

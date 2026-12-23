@@ -50,10 +50,43 @@ fn content_visibility_animates_as_visible_next_to_hidden() {
 }
 
 #[test]
+fn content_visibility_auto_skips_only_what_is_far_from_the_viewport() {
+    let (e, mut page) = load(
+        "<!doctype html><style>.t { content-visibility: auto; contain-intrinsic-size: 10px 20px; width: 10px } i { display: block; height: 10px } #gap { height: 5000px }</style>\
+         <div class=t id=near><i></i></div><div id=gap></div><div class=t id=far><i tabindex=0>x</i></div>",
+    );
+    let js = "const h = () => [near, far].map(x => x.getBoundingClientRect().height).join();\
+        const out = [h(), getComputedStyle(far).contentVisibility, getComputedStyle(far).contain, '[' + far.innerText + ']'];\
+        getSelection().selectAllChildren(far); out.push(h()); getSelection().empty(); out.push(h());\
+        far.firstElementChild.focus({preventScroll: true}); out.push(document.activeElement === far.firstElementChild, h()); out.join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "10,20 auto none [] 10,10 10,20 true 10,10");
+}
+
+#[test]
+fn a_skipped_element_is_revealed_to_be_scrolled_to() {
+    let (e, mut page) = load(
+        "<!doctype html><style>.t { content-visibility: auto; contain-intrinsic-size: 10px 20px } #gap { height: 5000px } #end { height: 3000px }</style>\
+         <div id=gap></div><div class=t><div style='height: 100px'></div><p id=p style='margin:0; height: 10px'></p></div><div id=end></div>",
+    );
+    let js = "document.getElementById('p').scrollIntoView(); String(document.scrollingElement.scrollTop)";
+    assert_eq!(eval(&e, &mut page, js), "5108");
+}
+
+#[test]
 fn style_containment_scopes_the_quote_depth() {
     let (e, mut page) = load(
         "<!doctype html><style>div { quotes: 'A' 'Z' '1' '9'; font: 20px/1 monospace; width: max-content } div::before, span::before { content: open-quote } div::after { content: close-quote } span { contain: style }</style>\
          <div id=a><span></span></div><div id=b>A1Z</div><style>#b::before, #b::after { content: none }</style>",
     );
     assert_eq!(eval(&e, &mut page, "a.offsetWidth === b.offsetWidth ? 'same' : a.offsetWidth + ' ' + b.offsetWidth"), "same");
+}
+
+#[test]
+fn skipped_contents_have_geometry_when_asked_and_no_inner_text() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0 } .a { content-visibility: auto } .t { width: 12px; height: 34px }</style>\
+         <div style='height: 3000px'></div><div class=a><div class=a><div class=t id=one></div></div></div><div id=h style='content-visibility: hidden'>no</div><span id=i style='content-visibility: hidden'>yes</span>",
+    );
+    let js = "const r = one.getBoundingClientRect(); [r.width, r.y, one.getBoundingClientRect().height, h.innerText + '.', i.innerText].join()";
+    assert_eq!(eval(&e, &mut page, js), "12,3000,34,.,yes");
 }

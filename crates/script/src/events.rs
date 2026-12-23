@@ -206,6 +206,9 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             let related = wrap_opt(realm, 0, *related);
             realm.define_property(id, "relatedTarget", related, ACC);
         }
+        Some(EventDetail::ContentVisibility { skipped }) => {
+            realm.define_property(id, "skipped", Value::Bool(*skipped), ACC);
+        }
         Some(EventDetail::Animation { name, elapsed, pseudo, transition }) => {
             // (Read by the prototype getters of AnimationEvent / TransitionEvent.)
             realm.define_property(id, if *transition { "__propertyName" } else { "__animationName" }, Value::str(name), HIDDEN);
@@ -1509,6 +1512,7 @@ fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
             }
         }
         Some(EventDetail::Pointer(_)) => "PointerEvent",
+        Some(EventDetail::ContentVisibility { .. }) => "ContentVisibilityAutoStateChangeEvent",
         Some(EventDetail::Touch(_)) => "TouchEvent",
         Some(EventDetail::Wheel { .. }) => "WheelEvent",
         Some(EventDetail::Key { .. }) => "KeyboardEvent",

@@ -325,6 +325,8 @@ pub enum EventDetail {
     Key { key: String, code: String, ctrl: bool, shift: bool, alt: bool, meta: bool, repeat: bool },
     Input { data: Option<String>, input_type: String, is_composing: bool, target_range: Option<(rabbithole_dom::BoundaryPoint, rabbithole_dom::BoundaryPoint)> },
     Focus { related: Option<NodeId> },
+    /// `contentvisibilityautostatechange`.
+    ContentVisibility { skipped: bool },
     /// `transition*` (TransitionEvent: `name` = propertyName) or
     /// `animation*` (AnimationEvent: `name` = animationName) events.
     Animation { name: String, elapsed: f32, pseudo: String, transition: bool },

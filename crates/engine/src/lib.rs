@@ -11,6 +11,7 @@ pub mod animations;
 pub mod census;
 pub mod memreport;
 pub mod consent;
+mod content_visibility;
 mod cosmetic;
 pub mod diff;
 mod editing;
@@ -2862,6 +2863,8 @@ pub struct Page {
     /// The scroll anchor selected in the last clean layout (CSS Scroll
     /// Anchoring), invalidated when the page scrolls.
     pub(crate) scroll_anchor: Option<rabbithole_layout::ScrollAnchor>,
+    /// `content-visibility: auto` relevancy.
+    pub(crate) content: content_visibility::ContentRelevancy,
     /// The scroll anchors of scrolled element scroll containers.
     pub(crate) element_anchors: Vec<(NodeId, rabbithole_layout::ScrollAnchor)>,
     /// Image loading after the first layout (lazy, srcset, scripts).
@@ -3402,6 +3405,7 @@ impl Engine {
             scroll_animation_due: 0.0,
             scroll_anchor: None,
             element_anchors: Vec::new(),
+            content: Default::default(),
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
             cosmetic_rescan: false,
@@ -3773,6 +3777,10 @@ impl Engine {
         // far from the viewport may be near it now: run the clock again.
         if page.image_state.animation_parked {
             page.image_state.next_frame = Some(std::time::Instant::now());
+        }
+        // Scrolling brings skipped contents into range.
+        if page.incr.layout_current() && !page.doc.has_mutations() && self.update_content_relevancy(page) {
+            self.rebuild_display_list(page);
         }
     }
 
@@ -5182,7 +5190,7 @@ impl Page {
                 let mut cur = self.doc.flat_parent(node);
                 let mut rect = None;
                 while let Some(parent) = cur {
-                    if self.styles.get(parent).is_some_and(|s| s.display == rabbithole_style::Display::None || s.content_visibility_hidden) {
+                    if self.styles.get(parent).is_some_and(|s| s.display == rabbithole_style::Display::None || s.content_visibility_hidden && !s.content_visibility_auto) {
                         return None;
                     }
                     if rect.is_none() && self.styles.get(parent).is_some_and(|s| s.display == rabbithole_style::Display::Contents) {

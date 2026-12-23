@@ -1924,6 +1924,7 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         _ => {}
     }
     with_scroll_behavior(behavior, || {
+        with_env(|env| env.reveal_skipped(n.node));
         with_env(|env| env.scroll_preview(true));
         scroll_into_view(n, &block, &inline, ancestors);
         with_env(|env| env.scroll_preview(false));
@@ -2253,7 +2254,7 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
             if *last != node || style.display == Display::None || style.visibility != Visibility::Visible {
                 return false;
             }
-            if ancestors.iter().any(|(_, s)| s.display == Display::None || s.content_visibility_hidden) {
+            if ancestors.iter().any(|(_, s)| s.display == Display::None || s.content_visibility_hidden && !s.content_visibility_auto) {
                 return false;
             }
             let doc = env.doc();
@@ -2272,7 +2273,7 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
         let mut ancestor = env.doc().flat_parent(node);
         while let Some(parent) = ancestor {
             if parent == Document::ROOT { return true; }
-            if env.computed_style(parent).is_some_and(|style| style.display == Display::None || style.content_visibility_hidden) {
+            if env.computed_style(parent).is_some_and(|style| style.display == Display::None || style.content_visibility_hidden && !style.content_visibility_auto) {
                 return false;
             }
             let doc = env.doc();
@@ -4065,7 +4066,7 @@ pub(crate) const EVENT_HANDLER_NAMES: &[&str] = &[
     "pointerout", "pointerenter", "pointerleave", "pointercancel", "drag", "dragstart", "dragend", "dragover", "dragenter", "dragleave", "drop",
     "animationstart", "animationend", "animationiteration", "transitionend", "transitionstart", "select", "invalid", "toggle", "play", "pause",
     "ended", "canplay", "loadeddata", "loadedmetadata", "timeupdate", "volumechange", "cut", "copy", "paste", "beforeinput", "compositionstart",
-    "compositionend", "auxclick", "search",
+    "compositionend", "auxclick", "search", "contentvisibilityautostatechange",
 ];
 
 pub(crate) fn install(realm: &mut Realm) {

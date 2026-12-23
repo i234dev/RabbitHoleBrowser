@@ -33,7 +33,7 @@ pub use rabbithole_css::{Declaration, MatchState, MediaEnv, PseudoElement, Style
 use rabbithole_dom::{Document, NodeId};
 use std::collections::HashMap;
 
-pub use props::misc::take_containers_seen;
+pub use props::misc::{take_containers_seen, take_content_auto_seen};
 
 /// Let `@supports` (parsed by `rabbithole_css`) check declarations
 /// against the property grammars of this crate.

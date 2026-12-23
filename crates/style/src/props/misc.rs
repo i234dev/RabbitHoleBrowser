@@ -366,6 +366,37 @@ pub(crate) fn apply_animation_names(name: &str, comps: &[&[Token]], style: &mut 
 }
 
 rabbithole_tls::thread_local! {
+    static CONTENT_AUTO_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether some element was styled `content-visibility: auto` since the
+/// last call (the engine then tracks relevancy after layout).
+pub fn take_content_auto_seen() -> bool {
+    CONTENT_AUTO_SEEN.with(|c| c.replace(false))
+}
+
+/// The containment of a `content-visibility: auto` element (CSS Contain 2
+/// §4): layout, style and paint, plus size while it skips its contents.
+/// `cv_contain` records the bits `contain` itself does not have.
+pub(crate) fn apply_content_auto(style: &mut ComputedStyle, skipped: bool) {
+    let mut add = 0u8;
+    for (bit, flag) in [(1, &mut style.contain_paint), (2, &mut style.contain_layout), (8, &mut style.contain_style)] {
+        if !*flag {
+            *flag = true;
+            add |= bit;
+        }
+    }
+    if skipped {
+        style.content_visibility_hidden = true;
+        if !style.contain_size {
+            style.contain_size = true;
+            add |= 4;
+        }
+    }
+    style.cv_contain |= add;
+}
+
+rabbithole_tls::thread_local! {
     static CONTAINERS_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -635,6 +666,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             if let Some(kw) = values::ident(c0).filter(|k| comps.len() == 1 && matches!(k.as_str(), "visible" | "auto" | "hidden")) {
                 style.content_visibility_hidden = kw == "hidden";
                 style.content_visibility_auto = kw == "auto";
+                if kw == "auto" {
+                    CONTENT_AUTO_SEEN.with(|c| c.set(true));
+                }
                 if kw == "hidden" {
                     style.cv_contain |= (!style.contain_paint as u8) | ((!style.contain_layout as u8) << 1) | ((!style.contain_size as u8) << 2);
                     style.contain_paint = true;

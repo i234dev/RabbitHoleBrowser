@@ -1095,6 +1095,33 @@ pub(crate) fn compute_element<'a>(
     matched: &mut Vec<Matched<'a>>,
     memo: Option<&mut Option<VarsMemo>>,
 ) -> ElementOut {
+    let mut out = compute_element_shared(doc, node, parent, parent_vars, root_font_size, cx, decls, share, candidates, matched, memo);
+    // (Outside the shared cache: relevancy is per element.)
+    if out.style.content_visibility_auto {
+        use crate::computed::Display as D;
+        let boxed = !matches!(out.style.display, D::None | D::Contents | D::Inline | D::Table | D::TableRow | D::TableRowGroup | D::TableHeaderGroup | D::TableFooterGroup | D::TableColumn | D::TableColumnGroup);
+        if boxed {
+            let skipped = !cx.opts.state.content_relevant.contains(&node);
+            crate::props::misc::apply_content_auto(Rc::make_mut(&mut out.style), skipped);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_element_shared<'a>(
+    doc: &Document,
+    node: NodeId,
+    parent: &Rc<ComputedStyle>,
+    parent_vars: &Rc<Vars>,
+    root_font_size: f32,
+    cx: &MatchCtx<'a, '_, '_>,
+    decls: &mut DeclCache,
+    share: Option<&mut ShareCache>,
+    candidates: &mut Vec<usize>,
+    matched: &mut Vec<Matched<'a>>,
+    memo: Option<&mut Option<VarsMemo>>,
+) -> ElementOut {
     let (env, opts, scopes) = (cx.env, cx.opts, cx.scopes);
     let mut rules: Vec<(usize, u32)> = Vec::new();
     let mut need_attrs = false;

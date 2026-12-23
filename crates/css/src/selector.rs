@@ -1984,6 +1984,9 @@ pub struct MatchState {
     /// Query containers measured by the last layout (`@container`, `cq*`
     /// units).
     pub containers: std::sync::Arc<std::collections::HashMap<NodeId, crate::container::ContainerInfo>>,
+    /// The `content-visibility: auto` elements that are relevant to the
+    /// user (CSS Contain 2 §4.1); the others skip their contents.
+    pub content_relevant: std::sync::Arc<std::collections::HashSet<NodeId>>,
     /// The scoping root `:scope` matches: the element `querySelector(All)`,
     /// `matches` or `closest` was called on. None: the root element.
     pub scope: Option<NodeId>,

@@ -582,7 +582,7 @@ impl Page {
         let doc = &self.doc;
         let Some(style) = self.styles.get(n) else { return false };
         let focusable = is_focusable(doc, n)
-            || doc.has_default_details_summary(n) && !style.content_visibility_hidden && !doc.is_inert(n);
+            || doc.has_default_details_summary(n) && !(style.content_visibility_hidden && !style.content_visibility_auto) && !doc.is_inert(n);
         focusable && style.display != Display::Contents && self.focus_target_is_rendered(n)
     }
 
@@ -609,7 +609,7 @@ impl Page {
             if parent == Document::ROOT {
                 return true;
             }
-            if self.styles.get(parent).is_some_and(|s| s.display == Display::None || s.content_visibility_hidden) {
+            if self.styles.get(parent).is_some_and(|s| s.display == Display::None || s.content_visibility_hidden && !s.content_visibility_auto) {
                 return false;
             }
             if doc.is_element(parent, "details") && doc.attr(parent, "open").is_none() {

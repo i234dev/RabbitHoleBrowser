@@ -2014,6 +2014,14 @@ impl StyleEngine {
                 }
             }
         }
+        // `content-visibility: auto` elements that start or stop skipping.
+        if old_state.content_relevant != new_state.content_relevant {
+            for &n in old_state.content_relevant.symmetric_difference(&new_state.content_relevant) {
+                if n < doc.nodes.len() && doc.is_connected(n) {
+                    m.mark(n, N_SUBTREE);
+                }
+            }
+        }
         if old_state.containers != new_state.containers {
             // Query containers were (re)measured: container queries and
             // `cq*` units resolve against ancestors, so only the subtrees of

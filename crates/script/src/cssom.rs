@@ -4098,7 +4098,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         }
         "display" => computed_display(s),
         "overlay" => if s.overlay { "auto" } else { "none" }.into(),
-        "content-visibility" => if s.content_visibility_hidden { "hidden" } else if s.content_visibility_auto { "auto" } else { "visible" }.into(),
+        "content-visibility" => if s.content_visibility_auto { "auto" } else if s.content_visibility_hidden { "hidden" } else { "visible" }.into(),
         "container-type" => rabbithole_style::props::misc::container_type_anchored_css(s.container_size, s.container_inline, s.container_scroll_state, s.container_anchored),
         "container-name" => rabbithole_style::props::misc::container_names_css(s.container_names.as_deref()),
         "container" => {
