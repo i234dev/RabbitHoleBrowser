@@ -1909,9 +1909,10 @@ impl Loader {
 
     /// The origin its CORS image requests are made for.
     fn client_origin(&self) -> Option<String> {
-        // (The same value its requests carry: a sandboxed document's, too.)
-        if let Some(client @ Initiator::Opaque(_)) = &self.client {
-            return client.origin();
+        // (The same value its requests carry, whenever it is named: not the
+        // URL or base URL that stands as their referrer.)
+        if let Some(origin) = self.client.as_ref().and_then(Initiator::origin) {
+            return Some(origin);
         }
         self.origin.clone().or_else(|| self.initiator.as_ref().map(Url::origin))
     }
