@@ -56,11 +56,31 @@ impl WebGlStore {
             record.dirty = false;
             record.sync(surface);
             record.ctx.drop_deferred_presentation();
-        } else if let Some(rgba) = record.ctx.take_deferred_presentation() {
-            record.copy_pixels(&rgba, surface);
+        } else {
+            let taken = if canvas2d::may_allocate() {
+                record.ctx.take_deferred_presentation()
+            } else {
+                record.ctx.drop_deferred_presentation();
+                blank(surface);
+                None
+            };
+            match taken {
+                Some(Ok(rgba)) => {
+                    record.copy_pixels(&rgba, surface);
+                }
+                Some(Err(_)) => blank(surface),
+                None => {}
+            }
         }
         record.visibility.read |= page_read;
     }
+}
+
+/// What a surface is left with when its picture could not be allocated.
+fn blank(surface: &mut Surface) {
+    (surface.width, surface.height) = (0, 0);
+    surface.rgba = Vec::new();
+    surface.recharge();
 }
 
 pub(crate) struct DrawingContext {
@@ -147,9 +167,7 @@ impl DrawingContext {
         surface.height = h;
         surface.rgba.clear();
         if !canvas2d::may_allocate() || surface.rgba.try_reserve_exact(rgba.len()).is_err() {
-            (surface.width, surface.height) = (0, 0);
-            surface.rgba = Vec::new();
-            surface.recharge();
+            blank(surface);
             return false;
         }
         surface.rgba.extend_from_slice(rgba);

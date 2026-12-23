@@ -153,7 +153,7 @@ fn a_mix_of_deferred_and_forced_draws_equals_drawing_at_once() {
                 now.ctx.present_drawing_buffer();
                 later.ctx.present_drawing_buffer();
                 if drew {
-                    let seen = later.ctx.take_deferred_presentation().or(planes);
+                    let seen = later.ctx.take_deferred_presentation().map(Result::unwrap).or(planes);
                     assert_eq!(seen, Some(presented), "seed {seed}");
                 }
                 defer = b & 3 != 0;
@@ -179,7 +179,7 @@ fn a_presented_frame_is_replayed_over_a_cleared_buffer() {
     assert!(later.ctx.read_pixels(0, 0, 16, 16).unwrap().iter().all(|&b| b == 0));
     later.tint([0., 0., 1., 1.]);
     later.draw();
-    assert_eq!(later.ctx.take_deferred_presentation(), Some(first));
+    assert_eq!(later.ctx.take_deferred_presentation().map(Result::unwrap), Some(first));
     assert!(!later.ctx.has_deferred_presentation());
     assert_eq!(later.ctx.deferred_commands(), 1, "the frame being drawn is untouched");
     // Presenting a frame that drew nothing keeps the earlier picture.
@@ -188,7 +188,7 @@ fn a_presented_frame_is_replayed_over_a_cleared_buffer() {
     now.ctx.present_drawing_buffer();
     now.tint([0., 0., 1., 1.]);
     now.draw();
-    assert_eq!(later.ctx.take_deferred_presentation(), Some(now.pixels()));
+    assert_eq!(later.ctx.take_deferred_presentation().map(Result::unwrap), Some(now.pixels()));
 }
 
 #[test]

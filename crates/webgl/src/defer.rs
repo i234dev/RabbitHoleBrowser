@@ -150,28 +150,32 @@ impl Context {
         }
     }
     /// Rasterises the deferred picture: RGBA8 rows like `framebuffer_rgba`.
-    /// The drawing buffer is not touched.
-    pub fn take_deferred_presentation(&mut self) -> Option<Vec<u8>> {
+    /// The drawing buffer is not touched. Without the memory for the planes
+    /// the picture is drawn on, it is lost and the error says so.
+    pub fn take_deferred_presentation(&mut self) -> Option<Result<Vec<u8>>> {
         if self.deferral.presented.is_empty() {
             return None;
         }
         let list = std::mem::take(&mut self.deferral.presented);
         let n = self.width as usize * self.height as usize;
-        let mut rgba = vec![0; n * 4];
+        let planes = filled(n * 4, 0u8).and_then(|rgba| Ok((rgba, filled(n, 1.)?, filled(self.stencil.len(), 0u8)?)));
+        let (mut rgba, depth, stencil) = match planes {
+            Ok(planes) => planes,
+            Err(error) => return Some(Err(error)),
+        };
         if !self.alpha_channel {
             for pixel in rgba.chunks_exact_mut(4) {
                 pixel[3] = 255;
             }
         }
         let rgba = std::mem::replace(&mut self.rgba, rgba);
-        let depth = std::mem::replace(&mut self.depth, vec![1.; n]);
-        let cleared = vec![0; self.stencil.len()];
-        let stencil = std::mem::replace(&mut self.stencil, cleared);
+        let depth = std::mem::replace(&mut self.depth, depth);
+        let stencil = std::mem::replace(&mut self.stencil, stencil);
         self.replay(list);
         let out = std::mem::replace(&mut self.rgba, rgba);
         self.depth = depth;
         self.stencil = stencil;
-        Some(out)
+        Some(Ok(out))
     }
     /// Runs `list` on this context's planes.
     fn replay(&mut self, list: Vec<Deferred>) {
