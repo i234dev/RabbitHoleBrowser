@@ -368,9 +368,6 @@ impl Page {
 #[derive(Clone)]
 pub struct Loader {
     pub fetcher: Fetcher,
-    /// Subresource fetches not yet reported to the page's Resource Timing
-    /// (filled by `fetcher.timing`, drained by the script tick).
-    pub resource_timings: Arc<Mutex<Vec<rabbithole_net::TimingEvent>>>,
     pub load_images: bool,
     pub load_stylesheets: bool,
     pub load_fonts: bool,
@@ -421,6 +418,9 @@ pub struct ScriptSource {
     pub is_async: bool,
     /// Captured when the parser prepares this script for fetching.
     pub render_blocking: bool,
+    /// The element's CORS setting (`None` without `crossorigin`, else
+    /// whether it is `use-credentials`); module scripts always have one.
+    pub cors: Option<bool>,
     /// An external script already fetched, including an empty response.
     pub fetched: bool,
     /// An external script whose fetch failed (network error or HTTP
@@ -574,6 +574,7 @@ impl Loader {
     /// This loader for the requests of `page`, as far as `file:` goes.
     pub(crate) fn for_files_of(&self, page: &Page) -> Loader {
         let mut loader = self.clone();
+        report_timings_to(&mut loader.fetcher, &page.resource_timings);
         loader.fetcher.local_files = page.local_files;
         loader
     }
@@ -637,6 +638,35 @@ pub fn sri_allows(metadata: &str, crossorigin: Option<&str>, url: &Url, origin: 
 pub(crate) struct CssRequest {
     url: Url,
     render_blocking: bool,
+}
+
+/// One document's subresource fetches not yet reported to its Resource
+/// Timing: filled by the fetchers bound to the document, drained by its
+/// script tick, and gone with it. A fetcher bound to no document reports
+/// nothing.
+pub type ResourceTimings = Arc<Mutex<Vec<rabbithole_net::TimingEvent>>>;
+
+/// Make `fetcher` report its requests to the document owning `queue`.
+pub(crate) fn report_timings_to(fetcher: &mut Fetcher, queue: &ResourceTimings) {
+    let queue = queue.clone();
+    // One append per subresource fetch; fetch()/XHR (reported by
+    // script) and navigations are skipped.
+    fetcher.timing = Some(rabbithole_net::TimingObserver(Arc::new(move |event: rabbithole_net::TimingEvent| {
+        if !event.beacon && matches!(event.dest, rabbithole_net::Destination::Empty | rabbithole_net::Destination::Document | rabbithole_net::Destination::SharedWorker) {
+            return;
+        }
+        // Downloads never create a new frame document or a timing
+        // entry, even when the response arrives before the load task.
+        if matches!(event.dest, Destination::IFrame | Destination::Frame)
+            && is_download(event.content_disposition.as_deref(), &event.content_type) {
+            return;
+        }
+        let mut queue = queue.lock().unwrap();
+        if queue.len() >= 1024 {
+            queue.remove(0);
+        }
+        queue.push(event);
+    })));
 }
 
 /// CSS Values 4 §4.5.2: an empty CSS URL is invalid. The generic URL
@@ -743,6 +773,18 @@ pub struct LoadedPage {
     pub permissions_policy: Option<String>,
     /// The response's `Reporting-Endpoints` (name, absolute URL).
     pub reporting_endpoints: Vec<(String, String)>,
+    /// The Resource Timing records of this document's own requests.
+    pub resource_timings: ResourceTimings,
+}
+
+impl LoadedPage {
+    /// `loader` for requests made in this document's name after loading
+    /// (deferred script downloads).
+    pub fn bind_loader(&self, loader: &Loader) -> Loader {
+        let mut loader = loader.clone();
+        report_timings_to(&mut loader.fetcher, &self.resource_timings);
+        loader
+    }
 }
 
 const MAX_IMPORT_DEPTH: usize = 4;
@@ -781,30 +823,8 @@ pub fn is_displayable(content_type: &str) -> bool {
 
 impl Default for Loader {
     fn default() -> Self {
-        let resource_timings: Arc<Mutex<Vec<rabbithole_net::TimingEvent>>> = Arc::default();
-        let queue = resource_timings.clone();
-        let mut fetcher = Fetcher::default();
-        // One append per subresource fetch; fetch()/XHR (reported by
-        // script) and navigations are skipped.
-        fetcher.timing = Some(rabbithole_net::TimingObserver(Arc::new(move |event: rabbithole_net::TimingEvent| {
-            if !event.beacon && matches!(event.dest, rabbithole_net::Destination::Empty | rabbithole_net::Destination::Document | rabbithole_net::Destination::SharedWorker) {
-                return;
-            }
-            // Downloads never create a new frame document or a timing
-            // entry, even when the response arrives before the load task.
-            if matches!(event.dest, Destination::IFrame | Destination::Frame)
-                && is_download(event.content_disposition.as_deref(), &event.content_type) {
-                return;
-            }
-            let mut queue = queue.lock().unwrap();
-            if queue.len() >= 1024 {
-                queue.remove(0);
-            }
-            queue.push(event);
-        })));
         Loader {
-            fetcher,
-            resource_timings,
+            fetcher: Fetcher::default(),
             load_images: true,
             load_stylesheets: true,
             load_fonts: true,
@@ -1001,6 +1021,9 @@ impl Loader {
             "about" | "rabbithole" => self.fetcher.local_files,
             _ => false,
         };
+        // The requests made while loading belong to the new document.
+        let resource_timings = ResourceTimings::default();
+        report_timings_to(&mut fetcher, &resource_timings);
         let bound = Loader {
             fetcher,
             initiator,
@@ -1011,6 +1034,7 @@ impl Loader {
         };
         let local = matches!(url.scheme.as_str(), "about" | "data" | "blob");
         let mut loaded = bound.load_bound_document(doc, url, fallback_base, viewport);
+        loaded.resource_timings = resource_timings;
         // Documents with a local scheme (about:srcdoc, data:) keep the
         // policy they inherited for their own scripts' requests too.
         if local {
@@ -1128,6 +1152,7 @@ impl Loader {
             x_frame_options: None,
             permissions_policy: None,
             reporting_endpoints: Vec::new(),
+            resource_timings: ResourceTimings::default(),
         }
     }
 
@@ -2123,8 +2148,8 @@ impl Loader {
             if (!include_async && script.is_async) || script.fetched || script.failed || !script.source.is_empty() {
                 continue;
             }
-            let index = *indices.entry((url, script.script_encoding)).or_insert_with(|| {
-                requests.push(self.script_request(url.clone(), page_url, script.script_encoding, script.render_blocking));
+            let index = *indices.entry((url, script.script_encoding, script.cors)).or_insert_with(|| {
+                requests.push(self.script_request(url.clone(), page_url, script));
                 requests.len() - 1
             });
             external.push((i, index));
@@ -2142,16 +2167,23 @@ impl Loader {
         }
     }
 
-    fn script_request(&self, url: Url, initiator: &Url, encoding: Option<&str>, render_blocking: bool) -> Request {
+    fn script_request(&self, url: Url, initiator: &Url, script: &ScriptSource) -> Request {
         let policy = self.subresource_policy(&url);
-        Request::get(url).with_dest(Destination::Script).with_script_encoding(encoding).with_render_blocking(render_blocking)
-            .with_referer(initiator.clone()).with_referrer_policy(policy)
+        let request = Request::get(url).with_dest(Destination::Script).with_script_encoding(script.script_encoding)
+            .with_render_blocking(script.render_blocking).with_referer(initiator.clone()).with_referrer_policy(policy);
+        match script.cors {
+            Some(use_credentials) => {
+                let origin = self.client_origin().unwrap_or_else(|| initiator.origin());
+                request.with_element_cors(&origin, use_credentials)
+            }
+            None => request,
+        }
     }
 
-    fn fetch_async_script(&self, url: Url, initiator: &Url, encoding: Option<&str>, render_blocking: bool) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
+    fn fetch_async_script(&self, url: Url, initiator: &Url, script: &ScriptSource) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = MAX_SCRIPT_BYTES;
-        fetcher.request_async(self.script_request(url, initiator, encoding, render_blocking))
+        fetcher.request_async(self.script_request(url, initiator, script))
     }
 
     /// The document's scripts in order; inline ones with their source,
@@ -2191,6 +2223,7 @@ impl Loader {
                 is_async: el.attr("async").is_some(),
                 render_blocking: rabbithole_script::element_render_blocking(doc, n,
                     !is_module && el.attr("async").is_none() && el.attr("defer").is_none()),
+                cors: el.attr("crossorigin").map(|v| v.eq_ignore_ascii_case("use-credentials")).or(is_module.then_some(false)),
                 fetched: false,
                 failed: false,
             });
@@ -2355,6 +2388,8 @@ pub struct Page {
     pub permissions_policy: Option<String>,
     /// The response's `Reporting-Endpoints` (name, absolute URL).
     pub reporting_endpoints: Vec<(String, String)>,
+    /// The Resource Timing records of this document's own requests.
+    pub resource_timings: ResourceTimings,
     /// Document-local web-font aliases/fallback over the Engine's shared store.
     pub fonts: Rc<FontContext>,
     pub url: Url,
@@ -2729,6 +2764,7 @@ impl Engine {
             return false;
         }
         let mut fetcher = self.loader.fetcher.clone();
+        report_timings_to(&mut fetcher, &page.resource_timings);
         fetcher.local_files = page.local_files;
         fetcher.max_body = 4 * 1024 * 1024;
         let policy = page.referrer_policy;
@@ -2789,8 +2825,8 @@ impl Engine {
             also.extend(page.resources.requested.iter().cloned());
             let registered = page.incr.registered_faces();
             // (The cache is shared with other documents: see `may_use`.)
-            let bound = if self.loader.fetcher.net.access().is_some() { Some(self.loader.bound_to(page)) } else { (!page.local_files).then(|| self.loader.for_files_of(page)) };
-            let loader = bound.as_ref().unwrap_or(&self.loader);
+            let bound = if self.loader.fetcher.net.access().is_some() { self.loader.bound_to(page) } else { self.loader.for_files_of(page) };
+            let loader = &bound;
             let (mut loaded, fetch) = loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
             // `font-display: fallback` / `optional` past their swap period.
             loaded.retain(|f| !page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
@@ -2909,6 +2945,7 @@ impl Engine {
             csp_headers: loaded.csp_headers,
             permissions_policy: loaded.permissions_policy,
             reporting_endpoints: loaded.reporting_endpoints,
+            resource_timings: loaded.resource_timings,
             fonts,
             url: loaded.url,
             base_url: loaded.base_url,
@@ -3169,7 +3206,7 @@ impl Engine {
     pub fn rebuild_display_list(&self, page: &mut Page) {
         let vt_paint = self.vt_paint(page);
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, url, frame_origin, referrer_policy, svg_filters, anim, .. } = page;
+        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, url, frame_origin, referrer_policy, svg_filters, anim, resource_timings, .. } = page;
         let ctx = LayoutContext {
             doc,
             styles,
@@ -3187,7 +3224,7 @@ impl Engine {
         svg_selection::update(doc, styles, incr, images, highlights.as_ref().and_then(|h| h.selection.as_ref()));
         let filters = svg_filters::Resolver {
             loader: &self.loader, page_url: url, inherited_origin: frame_origin.as_deref(),
-            document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters,
+            document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters, timings: resource_timings,
         };
         // With a compositor: simple elements whose transform / opacity
         // animate become runs it can move without a repaint.
@@ -3209,7 +3246,7 @@ impl Engine {
     /// `hidden` elements, `root` being the root element.
     pub(crate) fn vt_snapshots(&self, page: &mut Page, root: NodeId, hidden: &HashSet<NodeId>, hidden_backdrops: &HashSet<NodeId>, nodes: &[(NodeId, bool)]) -> Vec<Option<rabbithole_layout::view_transition::VtSnapshot>> {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, url, frame_origin, referrer_policy, svg_filters, base_url: page_base, frame_depth, .. } = page;
+        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, url, frame_origin, referrer_policy, svg_filters, base_url: page_base, frame_depth, resource_timings, .. } = page;
         let ctx = LayoutContext {
             doc,
             styles,
@@ -3223,7 +3260,7 @@ impl Engine {
         };
         let filters = svg_filters::Resolver {
             loader: &self.loader, page_url: url, inherited_origin: frame_origin.as_deref(),
-            document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters,
+            document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters, timings: resource_timings,
         };
         let vt = rabbithole_layout::view_transition::VtPaint { root_style: layout.root.style.clone(), root_node: root, groups: Vec::new(), hidden: hidden.clone(), hidden_backdrops: hidden_backdrops.clone(), opaque_canvas: *frame_depth == 0 };
         nodes.iter().map(|&(n, backdrop)| if backdrop {
@@ -3607,10 +3644,10 @@ impl rabbithole_gfx::image::VectorRender for SvgImageRender {
 /// Roots using filters are added to `filtered` (they are rasterized again
 /// when their content changes).
 fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId]>) {
-    let Page { doc, styles, images, incr, url, base_url, frame_origin, referrer_policy, svg_filters, .. } = page;
+    let Page { doc, styles, images, incr, url, base_url, frame_origin, referrer_policy, svg_filters, resource_timings, .. } = page;
     let filters = svg_filters::Resolver {
         loader, page_url: url, inherited_origin: frame_origin.as_deref(), document: url,
-        base: base_url, referrer_policy: *referrer_policy, cache: svg_filters,
+        base: base_url, referrer_policy: *referrer_policy, cache: svg_filters, timings: resource_timings,
     };
     let (rendered, trees, pending) = (&mut incr.inline_svgs, &mut incr.svg_trees, &mut incr.pending_svgs);
     let mut roots = Vec::new();

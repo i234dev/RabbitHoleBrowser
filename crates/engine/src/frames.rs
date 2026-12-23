@@ -2247,7 +2247,9 @@ impl Engine {
                 i = index;
             }
             let now = self.start.elapsed().as_secs_f64() * 1000.0 + 0.5;
-            let run = page.frames.children[i].page.as_ref().map(|child| child.next_script_due().map(|d| d <= now).unwrap_or(false) || !child.frames.children.is_empty()).unwrap_or(false);
+            let run = page.frames.children[i].page.as_ref().map(|child| child.next_script_due().map(|d| d <= now).unwrap_or(false) || !child.frames.children.is_empty()
+                // Its Resource Timing records are delivered by its own tick.
+                || (child.script.host.is_some() && !child.resource_timings.lock().unwrap().is_empty())).unwrap_or(false);
             if run {
                 if let Some(o) = self.with_child(page, i, |child| self.tick(child)) {
                     let Some(index) = page.frames.index_after_callback(i, id) else { continue };
@@ -2937,7 +2939,10 @@ impl Engine {
             }
             return;
         }
+        // Only the navigation its container starts (the `src` attribute)
+        // is in the container's Resource Timing, not one made later.
         let mut loader = self.loader.for_files_of(page);
+        loader.fetcher.timing = None;
         let Some(frame) = page.frame_mut(node) else { return };
         if !allowed || sandbox.forms_disabled && req.method != "GET"
             || self.requires_remote_frame(&req.url) && !remote::allowed_remote_payload(&req) {

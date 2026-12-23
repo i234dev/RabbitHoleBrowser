@@ -3,7 +3,9 @@
 // engine's records. Only one connection phase is modelled: its marks
 // equal fetchStart. Detailed timing needs a same-origin response or a
 // passing Timing-Allow-Origin; status and content type need a
-// CORS-same-origin response.
+// CORS-same-origin response. The engine applies both rules to its records
+// before they reach this file; for fetch() and XMLHttpRequest they are
+// applied here to the response the page already has.
 (function (rt, exports) {
   'use strict';
   const { g, N, S, perf, nativeNow, entry, PerformanceResourceTiming, parseServerTiming, observers, deliver, setTimeout, buffer, size, setOn, dropped } = rt;
@@ -11,9 +13,9 @@
 
   const pageOrigin = () => { try { return g.location.origin; } catch (e) { return 'null'; } };
   const sameOrigin = (name, url) => { try { const own = pageOrigin(); return new URLC(name).origin === own && new URLC(url || name).origin === own; } catch (e) { return false; } };
-  function timingAllowed(name, url, tao, crossOriginRedirect) {
+  function timingAllowed(name, url, tao) {
     // (Only the final response's Timing-Allow-Origin is known here.)
-    if (!crossOriginRedirect && sameOrigin(name, url)) return true;
+    if (sameOrigin(name, url)) return true;
     if (tao == null) return false;
     const own = pageOrigin();
     return String(tao).split(',').some((v) => { v = v.trim(); return v === '*' || v === own; });
@@ -71,18 +73,17 @@
     }, 0);
   }
 
+  // `r` holds only what the page may see (see `visible`).
   function add(name, initiatorType, start, responseStart, end, r) {
-    const allowed = timingAllowed(name, r.url, r.tao, r.crossOriginRedirect);
-    const exposed = !r.crossOriginRedirect && (r.responseType === 'cors' || (r.responseType === 'basic' && sameOrigin(name, r.url)));
     const f = { name, entryType: 'resource', startTime: start, duration: end - start, initiatorType, deliveryType: '', nextHopProtocol: '',
       workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: start, domainLookupStart: 0, domainLookupEnd: 0, connectStart: 0, connectEnd: 0,
       secureConnectionStart: 0, requestStart: 0, finalResponseHeadersStart: 0, firstInterimResponseStart: 0, responseStart: 0, responseEnd: end,
-      transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, responseStatus: exposed ? r.status || 0 : 0,
-      renderBlockingStatus: r.renderBlocking ? 'blocking' : 'non-blocking', contentType: exposed ? minimizeMIME(r.contentType) : '', contentEncoding: '', serverTiming: null };
-    if (allowed && r.status) {
+      transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, responseStatus: r.status || 0,
+      renderBlockingStatus: r.renderBlocking ? 'blocking' : 'non-blocking', contentType: minimizeMIME(r.contentType), contentEncoding: '', serverTiming: null };
+    if (r.detailed) {
       const bytes = r.size > 0 ? r.size : 0;
       Object.assign(f, { nextHopProtocol: 'http/1.1', domainLookupStart: start, domainLookupEnd: start, connectStart: start, connectEnd: start,
-        secureConnectionStart: /^https:/.test(r.url || name) ? start : 0, requestStart: start, finalResponseHeadersStart: responseStart,
+        secureConnectionStart: /^https:/.test(name) ? start : 0, requestStart: start, finalResponseHeadersStart: responseStart,
         responseStart, encodedBodySize: bytes, decodedBodySize: bytes, transferSize: bytes + 300,
         contentEncoding: /^(gzip|deflate|br|zstd|dcb|dcz)$/.test(r.contentEncoding || '') ? r.contentEncoding : '' });
       if (r.serverTiming) f.serverTiming = parseServerTiming(r.serverTiming);
@@ -94,6 +95,14 @@
     if (!secondary.length && buffer().length >= size()) setWanted(wanted());
   }
 
+  // What the entry of a fetch() or XMLHttpRequest response may show.
+  function visible(name, r) {
+    const exposed = r.responseType === 'cors' || (r.responseType === 'basic' && sameOrigin(name, r.url));
+    return { status: exposed ? r.status : 0, contentType: exposed ? r.contentType : '',
+      detailed: !!r.status && timingAllowed(name, r.url, r.tao), redirected: r.redirected,
+      size: r.size, contentEncoding: r.contentEncoding, serverTiming: r.serverTiming };
+  }
+
   const contentLength = (v) => (v == null || v === '' ? 0 : +v);
   const essence = (v) => (v ? String(v).split(';')[0].trim().toLowerCase() : '');
 
@@ -101,31 +110,30 @@
   exports.records = function (list) {
     if (!on && !wanted()) return;
     const now = nativeNow();
-    for (const r of list) {
-      if (/^(data|blob|about):/.test(r.name)) continue;
+    // (An index loop: no page-replaceable iterator.)
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
       const start = Math.max(0, Math.min(r.startTime, now)), response = Math.max(start, Math.min(r.responseStart, now));
-      add(r.name, r.initiatorType, start, response, response,
-        { url: r.url, status: r.status, renderBlocking: r.renderBlocking, responseType: r.responseType, redirected: r.redirected, contentType: r.contentType,
-          contentEncoding: r.contentEncoding, size: r.contentLength, tao: r.timingAllowOrigin, crossOriginRedirect: r.crossOriginRedirect });
+      add(r.name, r.initiatorType, start, response, response, r);
     }
   };
   // fetch() settled (`r` null for a network error).
   exports.fetched = function (url, start, r) {
     if (!on && !wanted()) return;
     const t = nativeNow();
-    if (!r) { add(url, 'fetch', start, t, t, { status: 0, responseType: 'error' }); return; }
+    if (!r) { add(url, 'fetch', start, t, t, { status: 0 }); return; }
     const h = r.headers;
-    add(url, 'fetch', start, t, t, { url: r.url || url, status: r.status, responseType: r.type, redirected: r.redirected && !(N.isInterceptedResponse && N.isInterceptedResponse(r)),
-      contentType: essence(h.get('content-type')), contentEncoding: h.get('content-encoding'), size: contentLength(h.get('content-length')), tao: h.get('timing-allow-origin'), serverTiming: h.get('server-timing') });
+    add(url, 'fetch', start, t, t, visible(url, { url: r.url || url, status: r.status, responseType: r.type, redirected: r.redirected && !(N.isInterceptedResponse && N.isInterceptedResponse(r)),
+      contentType: essence(h.get('content-type')), contentEncoding: h.get('content-encoding'), size: contentLength(h.get('content-length')), tao: h.get('timing-allow-origin'), serverTiming: h.get('server-timing') }));
   };
   exports.xhrDone = function (url, start, xhr) {
     if (!on && !wanted()) return;
     const t = nativeNow();
     const ok = xhr.status !== 0;
     const header = (n) => (ok ? xhr.getResponseHeader(n) : null);
-    add(url, 'xmlhttprequest', start, t, t, { url: xhr.responseURL || url, status: xhr.status, responseType: ok ? (timingAllowed(url, xhr.responseURL) ? 'basic' : 'cors') : 'error',
+    add(url, 'xmlhttprequest', start, t, t, visible(url, { url: xhr.responseURL || url, status: xhr.status, responseType: ok ? (timingAllowed(url, xhr.responseURL) ? 'basic' : 'cors') : 'error',
       redirected: !!xhr.responseURL && xhr.responseURL !== url, contentType: essence(header('content-type')), contentEncoding: header('content-encoding'),
-      size: contentLength(header('content-length')), tao: header('timing-allow-origin'), serverTiming: header('server-timing') });
+      size: contentLength(header('content-length')), tao: header('timing-allow-origin'), serverTiming: header('server-timing') }));
   };
   // Something that may make new entries visible again.
   exports.wake = function () { setWanted(true); };

@@ -279,7 +279,7 @@ fn empty_css_imports_do_not_request_the_document() {
     let vp = Viewport { width: 800.0, height: 600.0 };
     let loaded = engine.loader.load(&format!("{origin}/"), vp).unwrap();
     // Check actual fetches before the page drains its resource timing queue.
-    let requests: Vec<_> = engine.loader.resource_timings.lock().unwrap().iter()
+    let requests: Vec<_> = loaded.resource_timings.lock().unwrap().iter()
         .filter(|e| e.dest == rabbithole_engine::net::Destination::Style)
         .map(|e| e.request_url.to_string())
         .collect();
@@ -335,7 +335,7 @@ fn nested_css_fade_fetches_only_selected_images_and_paints_their_blend() {
     let mut engine = Engine::new_bundled_fonts_only();
     let vp = Viewport { width: 80.0, height: 40.0 };
     let loaded = engine.loader.load(&format!("{origin}/"), vp).unwrap();
-    let mut images: Vec<_> = engine.loader.resource_timings.lock().unwrap().iter()
+    let mut images: Vec<_> = loaded.resource_timings.lock().unwrap().iter()
         .map(|e| e.request_url.to_string())
         .filter(|url| url.ends_with(".png"))
         .collect();
