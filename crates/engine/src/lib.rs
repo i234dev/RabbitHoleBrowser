@@ -434,6 +434,8 @@ pub struct Loader {
     pub device_pixel_ratio: f32,
     /// Page whose subresources are being fetched (referer / Sec-Fetch-Site).
     pub initiator: Option<Url>,
+    /// The Resource Timing records of the document the requests are for.
+    timings: Option<ResourceTimings>,
     /// That page's origin, serialized, when bound to one (an opaque origin
     /// is `null`, and a sandboxed document's is not its URL's).
     origin: Option<String>,
@@ -633,10 +635,39 @@ impl Loader {
         url.scheme != "file" || self.fetcher.local_files != LocalFiles::Refused
     }
 
+    /// Report this loader's requests to the document owning `queue`.
+    fn report_to(&mut self, queue: &ResourceTimings) {
+        report_timings_to(&mut self.fetcher, queue);
+        self.timings = Some(queue.clone());
+    }
+
+    /// Note what the style sheet fetched from `url` (with the CORS setting
+    /// `cors`) asks for, if the document may not read it: those requests get
+    /// no Resource Timing entry. Called before any of them is made.
+    fn note_sheet_requests(&self, url: &Url, cors: Option<bool>, sheet: &CssSheet, caches: &Caches, depth: usize) {
+        let Some(timings) = &self.timings else { return };
+        let hidden = timings.lock().unwrap().unreadable.contains(&url.without_fragment().to_string());
+        if sheet.failed || !hidden && sheet.readable_by(url, cors, &self.css_origin(), self.fetcher.local_files != LocalFiles::Refused) {
+            return;
+        }
+        // Every string or url() of the sheet may name a request.
+        for token in rabbithole_css::Tokenizer::tokenize(&sheet.text) {
+            let (rabbithole_css::Token::Url(reference) | rabbithole_css::Token::String(reference)) = token else { continue };
+            let Some(target) = css_import_url(url, &reference).filter(|u| u.scheme != "data") else { continue };
+            let new = timings.lock().unwrap().unreadable.insert(target.without_fragment().to_string());
+            // A sheet it imports may be cached from an earlier document.
+            if new && depth < MAX_IMPORT_DEPTH {
+                if let Some(child) = caches.css.get(&css_key(&target, None, "")) {
+                    self.note_sheet_requests(&target, None, child, caches, depth + 1);
+                }
+            }
+        }
+    }
+
     /// This loader for the requests of `page`: who they are for and `file:`.
     pub(crate) fn for_files_of(&self, page: &Page) -> Loader {
         let mut loader = self.clone();
-        report_timings_to(&mut loader.fetcher, &page.resource_timings);
+        loader.report_to(&page.resource_timings);
         loader.fetcher.local_files = page_files(page.local_files);
         loader.origin = Some(frames::serialize_origin(&frames::page_origin(page)));
         loader.client = Some(page.client());
@@ -695,7 +726,48 @@ pub(crate) struct CssRequest {
 /// Timing: filled by the fetchers bound to the document, drained by its
 /// script tick, and gone with it. A fetcher bound to no document reports
 /// nothing.
-pub type ResourceTimings = Arc<Mutex<Vec<rabbithole_net::TimingEvent>>>;
+pub type ResourceTimings = Arc<Mutex<TimingQueue>>;
+
+/// A document's pending timing records (dereferences to them) and which of
+/// its requests it may not know of.
+#[derive(Default)]
+pub struct TimingQueue {
+    events: Vec<rabbithole_net::TimingEvent>,
+    /// URLs named by style sheets the document may not read.
+    unreadable: HashSet<String>,
+    /// Those among them that an element of the document asked for itself.
+    own: HashSet<String>,
+}
+
+impl std::ops::Deref for TimingQueue {
+    type Target = Vec<rabbithole_net::TimingEvent>;
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
+
+impl std::ops::DerefMut for TimingQueue {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.events
+    }
+}
+
+impl TimingQueue {
+    /// Note that an element of the document asks for `url`.
+    pub(crate) fn asked_by_element(&mut self, url: &Url) {
+        self.own.insert(url.without_fragment().to_string());
+    }
+
+    /// Whether a request is one only an unreadable style sheet made (CSS
+    /// images, fonts and `@import`: the document learns nothing of them).
+    fn hidden(&self, url: &Url, dest: Destination) -> bool {
+        if !matches!(dest, Destination::Image | Destination::Font | Destination::Style) {
+            return false;
+        }
+        let url = url.without_fragment().to_string();
+        self.unreadable.contains(&url) && !self.own.contains(&url)
+    }
+}
 
 /// Make `fetcher` report its requests to the document owning `queue`.
 pub(crate) fn report_timings_to(fetcher: &mut Fetcher, queue: &ResourceTimings) {
@@ -713,6 +785,9 @@ pub(crate) fn report_timings_to(fetcher: &mut Fetcher, queue: &ResourceTimings) 
             return;
         }
         let mut queue = queue.lock().unwrap();
+        if queue.hidden(&event.request_url, event.dest) {
+            return;
+        }
         if queue.len() >= 1024 {
             queue.remove(0);
         }
@@ -833,7 +908,7 @@ impl LoadedPage {
     /// (deferred script downloads).
     pub fn bind_loader(&self, loader: &Loader) -> Loader {
         let mut loader = loader.clone();
-        report_timings_to(&mut loader.fetcher, &self.resource_timings);
+        loader.report_to(&self.resource_timings);
         loader
     }
 }
@@ -885,6 +960,7 @@ impl Default for Loader {
             max_fonts: 24,
             device_pixel_ratio: 1.0,
             initiator: None,
+            timings: None,
             origin: None,
             sandbox: Default::default(),
             client: None,
@@ -1081,6 +1157,7 @@ impl Loader {
         report_timings_to(&mut fetcher, &resource_timings);
         let bound = Loader {
             fetcher,
+            timings: Some(resource_timings.clone()),
             initiator,
             origin: None,
             // An about: document's requests are its creator's.
@@ -1417,7 +1494,14 @@ impl Loader {
                 })),
                 Src::Link(url, media, cors) => {
                     let key = css_key(url, *cors, &css_origin);
-                    let entry = self.caches.lock().unwrap().css.get(&key).cloned();
+                    let entry = {
+                        let caches = self.caches.lock().unwrap();
+                        let entry = caches.css.get(&key).cloned();
+                        if let Some(sheet) = &entry {
+                            self.note_sheet_requests(url, *cors, sheet, &caches, 0);
+                        }
+                        entry
+                    };
                     let mut text = entry.as_ref().and_then(|sheet| sheet.applicable(quirks, &css_origin));
                     // Subresource Integrity.
                     if let (Some(sheet), Some(meta)) = (entry.filter(|sheet| !sheet.failed && text.is_some()), elem.and_then(|n| link_integrity.get(&n))) {
@@ -1569,6 +1653,7 @@ impl Loader {
                     CssSheet { text: Arc::from(""), failed: true, wrong_type: false, access: ImageAccess { origins: vec!["null".into()], cors: None }, raw: None }
                 }
             };
+            self.note_sheet_requests(u, cors, &sheet, &caches, 0);
             caches.css.insert(key, Arc::new(sheet));
         }
     }
@@ -1658,6 +1743,9 @@ impl Loader {
             let Some(url) = base.join(&choice.url) else { continue };
             if url.scheme == "javascript" || !self.may_use(&url) {
                 continue;
+            }
+            if let Some(timings) = &self.timings {
+                timings.lock().unwrap().asked_by_element(&url);
             }
             wanted.push((n, url, choice.density));
             // Where the rest are is only known after layout: the engine

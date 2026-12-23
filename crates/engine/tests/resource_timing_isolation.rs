@@ -433,3 +433,68 @@ fn a_frame_navigation_a_service_worker_answers_is_the_containers() {
     run_until(&engine, &mut page, "performance.getEntriesByType('resource').length === 2");
     assert_eq!(eval(&engine, &mut page, "describe()"), "/framed 0  false false|/framed 200 text/html true false");
 }
+
+#[test]
+fn requests_of_unreadable_stylesheets_have_no_entries() {
+    let (a, b) = (Server::start(), Server::start());
+    // Everything one sheet can ask for, under a prefix that names the sheet.
+    let sheet = |p: &str| format!(
+        "@import '{p}-imported.css'; @font-face {{ font-family: {p_name}; src: url({p}.woff) }} \
+         #{p_name} {{ font-family: {p_name}; background-image: url({p}-bg.png); cursor: url({p}-cursor.png), auto; mask-image: url({p}-mask.png) }} \
+         #{p_name} li {{ list-style-image: image-set('{p}-marker.png' 1x) }}",
+        p_name = p.trim_start_matches('/'));
+    let serve = |server: &Server, p: &str, cors: bool| {
+        let css = |body: String| if cors { reply("text/css", body).with("Access-Control-Allow-Origin", "*") } else { reply("text/css", body) };
+        let name = p.trim_start_matches('/');
+        server.route(&format!("{p}.css"), css(sheet(p)));
+        server.route(&format!("{p}-imported.css"), css(format!("#{name}-i {{ background-image: url({p}-inner.png) }}")));
+        server.route(&format!("{p}.woff"), reply("font/woff", "not a font").with("Access-Control-Allow-Origin", "*"));
+        for image in ["bg", "cursor", "mask", "marker", "inner"] {
+            server.route(&format!("{p}-{image}.png"), png());
+        }
+    };
+    serve(&b, "/closed", false);
+    serve(&b, "/later", false);
+    serve(&b, "/open", true);
+    serve(&a, "/own", false);
+    // The document asks for one of the unreadable sheet's pictures itself.
+    b.route("/shared.png", png());
+    b.route("/sharing.css", reply("text/css", "#shared { background-image: url(/shared.png) }"));
+    let boxes: String = ["closed", "later", "open", "own"].iter()
+        .map(|n| format!("<div id={n}>text<ul><li>item</li></ul></div><div id={n}-i>x</div>")).collect();
+    a.page("/", &format!(
+        r#"<!doctype html><style>div {{ width: 20px; height: 20px }}</style>
+        <link rel=stylesheet href="{b}/closed.css"><link rel=stylesheet href="{b}/sharing.css">
+        <link rel=stylesheet crossorigin href="{b}/open.css"><link rel=stylesheet href="/own.css">
+        <body>{boxes}<div id=shared></div><img src="{b}/shared.png">
+        <script>onload = () => {{ const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '{b}/later.css';
+            l.onload = () => window.added = true; document.head.appendChild(l); }};</script>"#, b = b.origin));
+    let (engine, mut page) = open(&a.origin);
+    // (Cursors and markers are only fetched in some states; an entry for one
+    // of an unreadable sheet would still fail the comparison below.)
+    let kept = |origin: &str, p: &str| [".css", "-imported.css", ".woff", "-bg.png", "-mask.png", "-inner.png"]
+        .map(|suffix| format!("{origin}{p}{suffix}"));
+    let mut expected: Vec<String> = kept(&a.origin, "/own").into_iter().chain(kept(&b.origin, "/open")).collect();
+    // (An `@import` is fetched without CORS, so the sheet another origin's
+    // sheet imports is unreadable even where its parent is not.)
+    expected.retain(|name| !name.ends_with("/open-inner.png"));
+    expected.extend(["/closed.css", "/later.css", "/sharing.css", "/shared.png"].map(|p| format!("{}{p}", b.origin)));
+    expected.sort();
+    // Every file asked for, then the entries of those the page may know of.
+    let requested = |server: &Server, p: &str| kept("", p).iter().skip(1).all(|path| server.requested(path));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(requested(&b, "/closed") && requested(&b, "/later") && requested(&b, "/open") && requested(&a, "/own")) {
+        assert!(Instant::now() < deadline, "{:?} {:?}", a.seen.lock().unwrap(), b.seen.lock().unwrap());
+        let _ = engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let names = "performance.getEntriesByType('resource').map(e => e.name).filter(n => !/(open|own)-(marker|cursor)/.test(n)).sort().join(' ')";
+    run_until(&engine, &mut page, "window.added");
+    // Fonts and images of the added sheet arrive after its load event.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while eval(&engine, &mut page, names) != expected.join(" ") && Instant::now() < deadline {
+        let _ = engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(eval(&engine, &mut page, names), expected.join(" "));
+}
