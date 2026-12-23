@@ -2762,7 +2762,9 @@ impl StyleEngine {
                 if let [first, blend] = st.animations.as_slice() {
                     if blend.name == "-ua-mix-blend-mode-plus-lighter" {
                         let blend = crate::Animation { name: blend.name.clone(), ..first.clone() };
-                        Rc::make_mut(&mut st).animations[1] = blend;
+                        let st = Rc::make_mut(&mut st);
+                        st.animations[1] = blend;
+                        st.animation_timing_shared = true;
                     }
                 }
                 st

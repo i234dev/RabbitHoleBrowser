@@ -370,8 +370,9 @@ impl Engine {
 
     /// The style of a pseudo-element of the active transition (see
     /// `rabbithole_css::selector::vt_pseudo`): the group of the name it
-    /// selects (the first one for `*`), `None` when no transition runs. A
-    /// part the running transition does not have has no styles of its own.
+    /// selects (the first one for `*`), `None` when no transition runs or
+    /// captured the name. A part it does not have for a captured name (no
+    /// old or new image) has no styles.
     pub(crate) fn vt_pseudo_style(&self, page: &Page, selector: u16) -> Option<Rc<rabbithole_style::ComputedStyle>> {
         let r = page.anim.vt.as_ref()?.running.as_ref()?;
         let d = vt_pseudo(selector);
@@ -379,8 +380,10 @@ impl Engine {
             VtKind::Root => None,
             _ => r.groups.iter().find(|g| d.name.as_deref().map_or(true, |n| n == g.name)).map(|g| g.name.as_str()),
         };
-        let part = (d.kind == VtKind::Root || name.is_some()).then(|| page.styles.vt.get(&atom(d.kind, name)).cloned().flatten()).flatten();
-        Some(part.unwrap_or_else(|| Rc::new(rabbithole_style::ComputedStyle::initial())))
+        if d.kind != VtKind::Root && name.is_none() {
+            return None;
+        }
+        Some(page.styles.vt.get(&atom(d.kind, name)).cloned().flatten().unwrap_or_else(|| Rc::new(rabbithole_style::ComputedStyle::initial())))
     }
 
     /// Give the parts of the tree their current styles: the rules, the

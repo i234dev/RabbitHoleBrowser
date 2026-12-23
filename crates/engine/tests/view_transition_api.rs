@@ -640,3 +640,16 @@ fn a_group_with_one_state_has_no_animation_of_its_own() {
     "#);
     assert_eq!(r, "none -ua-view-transition-fade-out none");
 }
+
+#[test]
+fn a_part_of_the_running_transition_reads_its_inherited_timing_once() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition();
+        t.ready.then(() => {
+            const cs = getComputedStyle(document.documentElement, '::view-transition-old(card)');
+            window.result = [cs.animationName, cs.animationDuration, cs.animationPlayState].join(' ');
+        });
+    "#);
+    assert_eq!(r, "-ua-view-transition-fade-out, -ua-mix-blend-mode-plus-lighter 0.25s running");
+}

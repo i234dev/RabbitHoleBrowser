@@ -4578,6 +4578,7 @@ fn animation_name_css(name: &str) -> String {
 fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
     let secs = |v: f32| format!("{}s", (v * 1000.0).round() / 1000.0);
     let list = |items: Vec<String>, empty: &str| if items.is_empty() { empty.to_string() } else { items.join(", ") };
+    let timed = &s.animations[..if s.animation_timing_shared { 1 } else { s.animations.len() }];
     Some(match prop {
         "transition-property" => list(s.transitions.iter().map(|t| t.property.clone()).collect(), "all"),
         "transition-behavior" => list(s.transitions.iter().map(|t| if t.allow_discrete { "allow-discrete".into() } else { "normal".into() }).collect(), "normal"),
@@ -4586,13 +4587,13 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
         "transition-timing-function" => list(s.transitions.iter().map(|t| t.timing.clone()).collect(), "ease"),
         "animation-composition" => list(s.animation_composition.as_deref().unwrap_or_default().iter().map(|op| op.css().to_string()).collect(), "replace"),
         "animation-name" => list(s.animations.iter().map(|a| if a.name.is_empty() { "none".to_string() } else { animation_name_css(&a.name) }).collect(), "none"),
-        "animation-duration" => list(s.animations.iter().map(|a| secs(a.duration)).collect(), "0s"),
-        "animation-delay" => list(s.animations.iter().map(|a| secs(a.delay)).collect(), "0s"),
-        "animation-timing-function" => list(s.animations.iter().map(|a| a.timing.clone()).collect(), "ease"),
-        "animation-iteration-count" => list(s.animations.iter().map(|a| a.iterations.map(|n| format!("{n}")).unwrap_or_else(|| "infinite".into())).collect(), "1"),
-        "animation-direction" => list(s.animations.iter().map(|a| a.direction.clone()).collect(), "normal"),
-        "animation-fill-mode" => list(s.animations.iter().map(|a| a.fill_mode.clone()).collect(), "none"),
-        "animation-play-state" => list(s.animations.iter().map(|a| if a.paused { "paused" } else { "running" }.to_string()).collect(), "running"),
+        "animation-duration" => list(timed.iter().map(|a| secs(a.duration)).collect(), "0s"),
+        "animation-delay" => list(timed.iter().map(|a| secs(a.delay)).collect(), "0s"),
+        "animation-timing-function" => list(timed.iter().map(|a| a.timing.clone()).collect(), "ease"),
+        "animation-iteration-count" => list(timed.iter().map(|a| a.iterations.map(|n| format!("{n}")).unwrap_or_else(|| "infinite".into())).collect(), "1"),
+        "animation-direction" => list(timed.iter().map(|a| a.direction.clone()).collect(), "normal"),
+        "animation-fill-mode" => list(timed.iter().map(|a| a.fill_mode.clone()).collect(), "none"),
+        "animation-play-state" => list(timed.iter().map(|a| if a.paused { "paused" } else { "running" }.to_string()).collect(), "running"),
         // Shorthands: the values that differ from the initial ones.
         "transition" => list(s.transitions.iter().map(|t| {
             let mut parts: Vec<String> = Vec::new();

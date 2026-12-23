@@ -3257,6 +3257,9 @@ pub struct ComputedStyle {
     pub interpolate_size_keywords: bool,
     pub transitions: Vec<Transition>,
     pub animations: Vec<Animation>,
+    /// One value of each timing longhand serves all of `animations` (a view
+    /// transition image and its blend animation).
+    pub animation_timing_shared: bool,
     pub animation_composition: Option<std::rc::Rc<[AnimationComposition]>>,
     /// Scroll-driven animation properties (`None` = all initial); see
     /// `props::timeline`.
@@ -3595,6 +3598,7 @@ impl ComputedStyle {
             interpolate_size_keywords: false,
             transitions: Vec::new(),
             animations: Vec::new(),
+            animation_timing_shared: false,
             animation_composition: None,
             timelines: None,
             scroll_margin_top: 0.0,

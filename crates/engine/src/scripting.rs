@@ -1619,10 +1619,12 @@ impl HostEnv for EngineEnv<'_> {
                 se.highlight_computed(&page.doc, &opts, &page.styles, node, pseudo)
             }
             ViewTransition(atom) => {
-                let page = &*self.page;
-                if page.doc.html_element() != Some(node) {
+                if self.page.doc.html_element() != Some(node) {
                     return None;
                 }
+                // (A restyle since the last frame may have replaced them.)
+                self.engine.vt_update_styles(self.page);
+                let page = &*self.page;
                 if let Some(active) = self.engine.vt_pseudo_style(page, atom) {
                     return Some(active);
                 }
