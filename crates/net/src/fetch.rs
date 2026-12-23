@@ -1554,8 +1554,6 @@ struct Hop {
     content_length: Option<u64>,
     h1_framing: Option<Framing>,
     body_abort: Option<BodyAbort>,
-    /// Answered from the HTTP cache.
-    cached: bool,
 }
 
 /// Outcome of the redirect loop.
@@ -2049,7 +2047,7 @@ impl Fetcher {
             return match store.find(method, &key) {
                 Some(r) => {
                     let len = r.body.len() as u64;
-                    Ok(Hop { status: r.status, reason: Some(r.reason), headers: r.headers, body: Box::new(std::io::Cursor::new(r.body)), content_length: Some(len), h1_framing: None, body_abort: None, cached: false })
+                    Ok(Hop { status: r.status, reason: Some(r.reason), headers: r.headers, body: Box::new(std::io::Cursor::new(r.body)), content_length: Some(len), h1_framing: None, body_abort: None })
                 }
                 None => Err(FetchError::Io(format!("replay: no recorded response for {method} {key}"))),
             };
@@ -2163,7 +2161,7 @@ impl Fetcher {
             Some(store) => Box::new(crate::rec::RecordTee::new(body, store, method, &url.without_fragment().to_string(), resp.status, &resp.reason, &resp.headers)),
             None => body,
         };
-        Ok(Hop { status: resp.status, reason: Some(resp.reason), headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort, cached: false })
+        Ok(Hop { status: resp.status, reason: Some(resp.reason), headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort })
     }
 
     fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority) {
@@ -2415,14 +2413,7 @@ impl Fetcher {
                 }
             }
             if tainting == ResponseType::Cors {
-                let allowed = |headers: &[(String, String)]| cors::cors_check(headers, &origin_value, req.credentials == CredentialsMode::Include);
-                // A script's stored answer may be the one to a request without
-                // CORS (or of another origin): ask the server for this one, as
-                // Chrome does. (For pictures it keeps what it has.)
-                if hop.cached && req.dest == Destination::Script && allowed(&hop.headers).is_err() {
-                    hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, CacheMode::Reload, true, cancellable, req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref())?;
-                }
-                allowed(&hop.headers).map_err(FetchError::Cors)?;
+                cors::cors_check(&hop.headers, &origin_value, req.credentials == CredentialsMode::Include).map_err(FetchError::Cors)?;
             }
             if self.timing.is_some() {
                 let values: Vec<&str> = hop.headers.iter().filter(|(k, _)| k == "timing-allow-origin").map(|(_, v)| v.as_str()).collect();
@@ -2794,7 +2785,7 @@ fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (Stri
 
 fn hop_from_entry(e: &CacheEntry) -> Hop {
     let len = e.body.len() as u64;
-    Hop { status: e.status, reason: None, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None, cached: true }
+    Hop { status: e.status, reason: None, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None }
 }
 
 /// `AsRef<[u8]>` over shared bytes (cache bodies are not copied).

@@ -231,22 +231,36 @@ fn imports_of_a_module_with_credentials_send_them_too() {
     assert!(head_of(&far, "/m.js?exact&child").contains("cookie:"));
 }
 
-/// A CORS load after a no-CORS load of the same cacheable URL gets an answer
-/// that allows it, from a server that only says so when asked with an Origin.
+/// A CORS load after a no-CORS load of the same cacheable URL goes by the
+/// ordinary HTTP cache, as in Chrome: the stored answer serves it unless its
+/// `Vary` says it was for another request.
 #[test]
-fn a_cached_response_without_cors_headers_is_requested_again() {
-    for vary in ["", "Vary: Origin\r\n"] {
+fn a_cors_load_after_a_no_cors_one_goes_by_the_stored_answer() {
+    // (server, requests in all, "ran failed")
+    for (vary, always, requests, outcome) in [
+        // Stored without the header: refused, without asking again.
+        (false, false, 1, "1 1"),
+        // `Vary: Origin`: asked again, and allowed.
+        (true, false, 2, "2 0"),
+        // Stored with the header: used without asking.
+        (false, true, 1, "2 0"),
+    ] {
         let far = serve(move |_, head| {
-            let allow = if head.contains("\norigin: ") { "Access-Control-Allow-Origin: *\r\n" } else { "" };
-            ("text/javascript", format!("Cache-Control: max-age=600\r\n{vary}{allow}"), "(window.ran = window.ran || []).push(1);".into())
+            let allow = if always || head.contains("\norigin: ") { "Access-Control-Allow-Origin: *\r\n" } else { "" };
+            let vary = if vary { "Vary: Origin\r\n" } else { "" };
+            ("text/javascript", format!("Cache-Control: max-age=600\r\n{vary}{allow}"), "window.ran++;".into())
         });
         let base = far.origin.clone();
-        let page_server = own(format!("<!doctype html><body><script>window.failed = 0;</script><script src='{base}/lib.js'></script>\
-            <script>{{ const s = document.createElement('script'); s.crossOrigin = ''; s.src = '{base}/lib.js'; s.onerror = () => failed++; document.body.append(s); }}</script>"));
+        let page_server = own(format!("<!doctype html><body><script>window.ran = 0; window.failed = 0; \
+            function add(cors) {{ const s = document.createElement('script'); if (cors) s.crossOrigin = ''; s.src = '{base}/lib.js'; \
+            s.onerror = () => failed++; document.body.append(s); }} add(false);</script>"));
         let mut engine = engine();
         let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
-        wait(&engine, &mut page, "ran.length + failed === 2");
-        assert_eq!(eval(&engine, &mut page, "failed"), "0", "{vary:?}");
+        wait(&engine, &mut page, "ran === 1");
+        eval(&engine, &mut page, "add(true)");
+        wait(&engine, &mut page, "ran + failed === 2");
+        assert_eq!(eval(&engine, &mut page, "ran + ' ' + failed"), outcome, "vary={vary} always={always}");
+        assert_eq!(far.seen.lock().unwrap().len(), requests, "vary={vary} always={always}");
     }
 }
 
