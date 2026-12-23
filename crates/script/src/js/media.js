@@ -206,7 +206,14 @@
         if (el.localName === 'video' && s.status && s.status.hasVideo) {
           const r = N.mediaFrame(s.id, el);
           if (STATS) { stat.frames++; stat.frameMs += performance.now() - c; if (r === true) stat.hits++; }
-          if (r === 2) { off = true; s.waits = PICTURE_POLLS; } else if (r) { s.frames = (s.frames || 0) + 1; s.pictures = true; } else if (!s.pictures) s.waits++;
+          if (r === 2) { off = true; s.waits = PICTURE_POLLS; } else if (r) {
+            s.frames = (s.frames || 0) + 1;
+            const first = !s.pictures;
+            s.pictures = true;
+            // (What waited for the first picture does not wait for the next
+            // poll too. A seek is left to the polls.)
+            if (first && !s.seeking) update(el, s);
+          } else if (!s.pictures) s.waits++;
           if (hidden) off = true;
           if (off && s.readyState >= HAVE_FUTURE_DATA && parkable(el, s)) {
             const now = performance.now();

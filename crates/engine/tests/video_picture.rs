@@ -175,3 +175,17 @@ fn a_load_that_starts_over_takes_the_picture_away() {
     shows("v.src = '/v.webm'", true);
     shows("v.src = '/none.webm'", false);
 }
+
+/// The data is announced in the poll that takes the first picture: a page
+/// never sees a picture it can draw on a video that has none yet.
+#[test]
+fn a_video_has_data_as_soon_as_the_page_holds_its_picture() {
+    let cases = "held: () => new Promise(resolve => { \
+        const v = document.createElement('video'); v.muted = true; v.preload = 'auto'; \
+        const real = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'readyState').get; \
+        Object.defineProperty(v, 'readyState', { get: () => 4 }); \
+        let early = 0; \
+        const timer = setInterval(() => { if (!drawn(v)) return; if (real.call(v) < 2) early++; else { clearInterval(timer); resolve(early); } }, 2); \
+        v.src = '/v.webm'; })";
+    assert_eq!(run(cases, false, Duration::ZERO).0, "held:0");
+}
