@@ -1403,6 +1403,11 @@ impl Worker {
                 self.settle_pending = Some(SettlePending { since: t, request: t.elapsed() });
             }
             ToContent::MemReport(label) => self.mem_report(label),
+            ToContent::ForgetStorage => {
+                for store in [&self.engine.local_storage, &self.engine.session_storage] {
+                    if let Ok(mut store) = store.lock() { store.forget(); }
+                }
+            }
             ToContent::Resize(view) => self.resize(view),
             ToContent::SetActive(active) => {
                 self.active = active;

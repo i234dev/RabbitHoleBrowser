@@ -109,3 +109,21 @@ fn session_storage_events_stay_in_their_tab() {
     }
     assert_eq!(eval(&engine, &mut a, "got.join()"), "local:m");
 }
+
+#[test]
+fn many_origins_share_one_tabs_limit() {
+    let mut engine = engine();
+    // Each origin may hold 5 MiB characters and the tab 25 MiB.
+    let fill = "try { sessionStorage.setItem('k', 'x'.repeat(5 * 1024 * 1024 - 100)); 'stored' } catch (e) { e.name }";
+    for n in 0..5 {
+        let mut page = page(&mut engine, &format!("http://o{n}.example.test/"), "<p>");
+        assert_eq!(eval(&engine, &mut page, fill), "stored", "origin {n}");
+    }
+    let mut sixth = page(&mut engine, "http://o5.example.test/", "<p>");
+    assert_eq!(eval(&engine, &mut sixth, fill), "QuotaExceededError");
+    assert_eq!(eval(&engine, &mut sixth, "sessionStorage.setItem('small', 's'); 'stored'"), "stored");
+    let mut first = page(&mut engine, "http://o0.example.test/", "<p>");
+    eval(&engine, &mut first, "sessionStorage.clear()");
+    let mut sixth = page(&mut engine, "http://o5.example.test/", "<p>");
+    assert_eq!(eval(&engine, &mut sixth, fill), "stored", "cleared room is free again");
+}

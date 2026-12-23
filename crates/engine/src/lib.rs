@@ -79,7 +79,7 @@ pub use rabbithole_script::js::heap::{defer_teardown, take_teardown_stats, teard
 pub use images::{choose_candidate, eval_sizes, media_matches, parse_srcset, select_image, ImageChoice, ImageInfo, SrcCandidate};
 pub use rabbithole_script::{IdbChange, IdbChangeReply, IdbStoreUpdate, StorageBroker};
 pub use storage_broker::FileStorageBroker;
-pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState};
+pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState, SESSION_TAB_QUOTA};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -2942,7 +2942,7 @@ impl Engine {
             aux_windows: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
-            session_storage: Arc::default(),
+            session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
@@ -2972,7 +2972,7 @@ impl Engine {
             aux_windows: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
-            session_storage: Arc::default(),
+            session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,

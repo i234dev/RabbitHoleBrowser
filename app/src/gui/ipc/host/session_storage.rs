@@ -56,7 +56,9 @@ impl Leaving {
 /// The one place that decides whose area a tab's renderer may reach: the
 /// origins it may use for `localStorage`.
 fn may_use(_entry: &TabEntry, origin: &str, scope: &Scope) -> bool {
-    policy::allow_storage_origin(origin, scope)
+    // One spelling per origin, so that a renderer cannot multiply areas.
+    let canonical = origin == "file://" || Url::parse_absolute(origin).is_some_and(|url| url.origin() == origin);
+    canonical && policy::allow_storage_origin(origin, scope)
 }
 
 pub(super) fn serve(process: &Process, scope: &Scope, tab: u64, epoch: u64, call: RpcCall) -> RpcReply {
@@ -90,6 +92,10 @@ pub(super) fn serve(process: &Process, scope: &Scope, tab: u64, epoch: u64, call
                 process.refuse("session storage", "an origin of another site");
             }
             RpcReply::None
+        }
+        RpcCall::SessionFits { origin, key, cost } => {
+            let fits = may_use(&entry, &origin, scope) && !lock(&entry.session_storage).over_session_limit(&origin, &key, cost as usize);
+            RpcReply::Bool(fits)
         }
         _ => RpcReply::None,
     }

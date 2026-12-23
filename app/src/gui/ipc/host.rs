@@ -2595,7 +2595,7 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
             }
             RpcReply::None
         }
-        call @ (RpcCall::SessionLoad { .. } | RpcCall::SessionSet { .. } | RpcCall::SessionClear { .. }) => {
+        call @ (RpcCall::SessionLoad { .. } | RpcCall::SessionSet { .. } | RpcCall::SessionClear { .. } | RpcCall::SessionFits { .. }) => {
             session_storage::serve(process, &scope, tab, epoch, call)
         }
         RpcCall::IdbLoad { origin } => {
@@ -3825,6 +3825,16 @@ pub(crate) mod tests {
         assert!(load(4, 1, 1, "null").is_empty());
         assert!(load(5, 3, 1, own).is_empty(), "a tab this process does not show");
         assert!(load(6, 1, 2, own).is_empty(), "an epoch this process does not show");
+        for (id, spelled) in [(20, "http://127.0.0.1:1/"), (21, "HTTP://127.0.0.1:1"), (22, "http://user@127.0.0.1:1")] {
+            area(0).lock().unwrap().set(spelled, "k", Some("other spelling"));
+            assert!(load(id, 1, 1, spelled).is_empty(), "{spelled}");
+        }
+        let fits = |id: u64, cost: u64| match call(id, 1, 1, RpcCall::SessionFits { origin: own.into(), key: "k".into(), cost }) {
+            RpcReply::Bool(fits) => fits,
+            other => panic!("{other:?}"),
+        };
+        assert!(fits(23, 100));
+        assert!(!fits(24, rabbithole_engine::SESSION_TAB_QUOTA as u64 + 1));
         let send = |tab: u64, call: RpcCall| raw.send(&ToBrowser::Call { id: 0, tab, epoch: 1, call });
         let set = |origin: &str, key: &str, value: &str| RpcCall::SessionSet { origin: origin.into(), key: key.into(), value: Some(value.into()) };
         send(1, set(foreign, "planted", "x"));
@@ -4555,7 +4565,7 @@ pub(crate) mod tests {
             binding: None,
             host: None,
             loader: Mutex::new(Loader::new()),
-            session_storage: Arc::default(),
+            session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
             next_download_id: Arc::new(AtomicU64::new(1)),
             settings: Mutex::new(ContentSettings::new(true, true, false)),
             busy: Arc::new(AtomicU64::new(0)),
@@ -6012,7 +6022,7 @@ pub(crate) mod tests {
             binding: None,
             host: None,
             loader: Mutex::new(cfg.loader.clone()),
-            session_storage: Arc::default(),
+            session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
             next_download_id: cfg.next_download_id.clone(),
             settings: Mutex::new(cfg.settings.clone()),
             busy: Arc::new(AtomicU64::new(0)),

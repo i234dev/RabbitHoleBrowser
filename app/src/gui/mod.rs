@@ -613,6 +613,10 @@ impl App {
         } else {
             local.clear_all();
         }
+        // Renderers ask again for what they had cached.
+        for tab in &self.tabs {
+            tab.send(ToContent::ForgetStorage);
+        }
         let local_saved = local.save();
         for area in self.browsing_contexts.sessions() {
             let Ok(mut area) = area.lock() else { continue };

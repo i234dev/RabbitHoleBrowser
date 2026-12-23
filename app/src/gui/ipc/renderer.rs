@@ -482,6 +482,10 @@ impl StorageBroker for RemoteSessionStorage {
     fn local_clear(&self, origin: &str) {
         self.rpc.notify(self.tab, self.epoch, RpcCall::SessionClear { origin: origin.to_string() });
     }
+    fn local_over_limit(&self, origin: &str, key: &str, cost: usize) -> bool {
+        let call = RpcCall::SessionFits { origin: origin.to_string(), key: key.to_string(), cost: cost as u64 };
+        matches!(self.rpc.call(self.tab, self.epoch, call), RpcReply::Bool(false))
+    }
     // Session storage has no databases.
     fn idb_load(&self, _origin: &str) -> Vec<(String, Vec<u8>)> {
         Vec::new()

@@ -1979,7 +1979,7 @@ impl Engine {
         // its origin; one without starts empty.
         let copy = match (opener, storage_origin(page)) {
             (Some(_), Some(origin)) => self.session_storage_of(page.frame_id).lock().unwrap().copy_origin(&origin),
-            _ => Default::default(),
+            _ => self.session_storage.lock().unwrap().empty_session(),
         };
         let mut reg = self.frames.borrow_mut();
         reg.aux_sessions.insert(id, std::sync::Arc::new(std::sync::Mutex::new(copy)));

@@ -354,6 +354,45 @@ fn storage_exceeds(area: Option<&HashMap<String, String>>, key: &str, value: &st
 
 /// Origin-scoped `localStorage`, shared by all pages of an engine and
 /// optionally persisted to a file.
+/// What one tab's `sessionStorage` may hold over all origins, and all tabs
+/// together, in UTF-16 units; each entry also counts [`SESSION_ENTRY_COST`].
+pub const SESSION_TAB_QUOTA: usize = 25 * 1024 * 1024;
+const SESSION_TOTAL_QUOTA: usize = 100 * 1024 * 1024;
+const SESSION_ENTRY_COST: usize = 32;
+
+/// What one entry counts against the session limits.
+fn session_cost(key: &str, value: &str) -> usize {
+    storage_units(key) + storage_units(value) + SESSION_ENTRY_COST
+}
+
+/// The share of a tab's session store in the limits over all origins.
+#[derive(Default)]
+struct SessionBudget {
+    used: usize,
+    /// Shared by every session store that counts towards the same total.
+    total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SessionBudget {
+    fn change(&mut self, from: usize, to: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.used = self.used + to - from;
+        self.total.fetch_add(to, Relaxed);
+        self.total.fetch_sub(from, Relaxed);
+    }
+
+    fn over(&self, from: usize, to: usize) -> bool {
+        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        to > from && (self.used + to - from > SESSION_TAB_QUOTA || total + to - from > SESSION_TOTAL_QUOTA)
+    }
+}
+
+impl Drop for SessionBudget {
+    fn drop(&mut self) {
+        self.change(self.used, 0);
+    }
+}
+
 #[derive(Default)]
 pub struct LocalStorage {
     data: HashMap<String, HashMap<String, String>>,
@@ -363,20 +402,64 @@ pub struct LocalStorage {
     /// on first access and every change is written through.
     broker: Option<std::sync::Arc<dyn rabbithole_script::StorageBroker>>,
     loaded: std::collections::HashSet<String>,
+    /// Set for a `sessionStorage` store: the limits over all its origins.
+    budget: Option<SessionBudget>,
 }
 
 impl LocalStorage {
-    /// An unshared in-memory area holding what `origin`'s holds now: what a
-    /// window opened with an opener starts its `sessionStorage` with.
-    pub fn copy_origin(&mut self, origin: &str) -> LocalStorage {
-        self.ensure(origin);
-        let data = self.data.get_key_value(origin).map(|(o, area)| (o.clone(), area.clone())).into_iter().collect();
-        LocalStorage { data, ..Default::default() }
+    /// An empty `sessionStorage` store. Stores given the same `total` share
+    /// the limit over all of them.
+    pub fn session(total: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> LocalStorage {
+        LocalStorage { budget: Some(SessionBudget { used: 0, total }), ..Default::default() }
     }
 
-    /// An unshared in-memory copy of every area held here (a duplicated tab).
+    /// Another, empty session store under the same total limit.
+    pub fn empty_session(&self) -> LocalStorage {
+        LocalStorage::session(self.budget.as_ref().map(|budget| budget.total.clone()).unwrap_or_default())
+    }
+
+    /// An unshared session store holding what `origin`'s area holds now: what a
+    /// window opened with an opener starts with.
+    pub fn copy_origin(&mut self, origin: &str) -> LocalStorage {
+        self.ensure(origin);
+        let mut copy = self.empty_session();
+        if let Some(area) = self.data.get(origin) {
+            for (key, value) in area {
+                copy.set(origin, key, Some(value));
+            }
+        }
+        copy
+    }
+
+    /// An unshared copy of every area of this session store (a duplicated tab).
     pub fn copy_all(&self) -> LocalStorage {
-        LocalStorage { data: self.data.clone(), ..Default::default() }
+        let mut copy = self.empty_session();
+        for (origin, area) in &self.data {
+            for (key, value) in area {
+                copy.set(origin, key, Some(value));
+            }
+        }
+        copy
+    }
+
+    /// Drop what a brokered store has cached, so that it asks the browser
+    /// again (browsing data was cleared there). Other stores keep their data.
+    pub fn forget(&mut self) {
+        if self.broker.is_some() {
+            self.data.clear();
+            self.loaded.clear();
+        }
+    }
+
+    /// Whether an entry counting `cost` under `key` would take this store, or
+    /// all session stores together, past their limit.
+    pub fn over_session_limit(&mut self, origin: &str, key: &str, cost: usize) -> bool {
+        self.ensure(origin);
+        if let Some(broker) = &self.broker {
+            return broker.local_over_limit(origin, key, cost);
+        }
+        let old = self.data.get(origin).and_then(|area| area.get(key)).map_or(0, |value| session_cost(key, value));
+        self.budget.as_ref().is_some_and(|budget| budget.over(old, cost))
     }
 
     /// Storage with no file access: data comes from and goes to `broker`,
@@ -487,14 +570,19 @@ impl LocalStorage {
         if let Some(broker) = &self.broker {
             broker.local_set(origin, key, value);
         }
-        let m = self.data.entry(origin.to_string()).or_default();
-        match value {
-            Some(v) => {
-                m.insert(key.to_string(), v.to_string());
-            }
+        let old = match value {
+            Some(v) => self.data.entry(origin.to_string()).or_default().insert(key.to_string(), v.to_string()),
             None => {
-                m.remove(key);
+                let old = self.data.get_mut(origin).and_then(|area| area.remove(key));
+                // No empty areas stay behind.
+                if self.data.get(origin).is_some_and(HashMap::is_empty) {
+                    self.data.remove(origin);
+                }
+                old
             }
+        };
+        if let Some(budget) = &mut self.budget {
+            budget.change(old.map_or(0, |old| session_cost(key, &old)), value.map_or(0, |v| session_cost(key, v)));
         }
         self.dirty = true;
     }
@@ -516,6 +604,7 @@ impl LocalStorage {
     pub fn exceeds_quota(&mut self, origin: &str, key: &str, value: &str) -> bool {
         self.ensure(origin);
         storage_exceeds(self.data.get(origin), key, value)
+            || (self.budget.is_some() || self.broker.is_some()) && self.over_session_limit(origin, key, session_cost(key, value))
     }
 
     pub fn clear_origin(&mut self, origin: &str) {
@@ -523,7 +612,10 @@ impl LocalStorage {
             broker.local_clear(origin);
             self.loaded.insert(origin.to_string());
         }
-        self.data.remove(origin);
+        let removed = self.data.remove(origin);
+        if let (Some(budget), Some(area)) = (&mut self.budget, removed) {
+            budget.change(area.iter().map(|(key, value)| session_cost(key, value)).sum(), 0);
+        }
         self.dirty = true;
     }
 
@@ -542,7 +634,48 @@ impl LocalStorage {
             }
         }
         self.data.clear();
+        if let Some(budget) = &mut self.budget {
+            budget.change(budget.used, 0);
+        }
         self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod session_store_tests {
+    use super::*;
+
+    #[test]
+    fn all_session_stores_together_have_a_limit() {
+        let total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut one = LocalStorage::session(total.clone());
+        let mut two = LocalStorage::session(total.clone());
+        // As if other tabs held all but 100 units.
+        total.store(SESSION_TOTAL_QUOTA - 100, std::sync::atomic::Ordering::Relaxed);
+        assert!(!one.exceeds_quota("o", "k", "v"));
+        one.set("o", "k", Some(&"v".repeat(60)));
+        assert!(two.exceeds_quota("o", "k", "v"), "the other store sees what the first took");
+        assert!(!one.exceeds_quota("o", "k", "shorter"), "replacing with less always fits");
+        drop(one);
+        assert!(!two.exceeds_quota("o", "k", "v"), "a closed tab gives its share back");
+    }
+
+    #[test]
+    fn emptied_and_copied_areas_keep_the_count() {
+        let total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let used = || total.load(std::sync::atomic::Ordering::Relaxed);
+        let mut store = LocalStorage::session(total.clone());
+        store.set("a", "k", Some("vv"));
+        store.set("b", "k", Some("v"));
+        store.set("c", "gone", None);
+        let both = used();
+        let copy = store.copy_all();
+        assert_eq!(used(), 2 * both);
+        drop(copy);
+        store.set("a", "k", None);
+        store.clear_origin("b");
+        assert_eq!(used(), 0);
+        assert!(store.data.is_empty(), "no empty maps stay");
     }
 }
 

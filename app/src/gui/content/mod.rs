@@ -210,6 +210,8 @@ pub enum ToContent {
     TraverseSameDocument(Url),
     /// Cancel the load in progress.
     Stop,
+    /// Browsing data was cleared: drop what this document cached of it.
+    ForgetStorage,
     /// The UI leaves fullscreen (Back, system gesture): the page's
     /// fullscreen elements are unfullscreened and `fullscreenchange` fires.
     ExitFullscreen,

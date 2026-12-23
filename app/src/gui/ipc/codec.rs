@@ -1419,6 +1419,7 @@ impl Encode for ToContent {
             ToContent::LoadHtml { html, url, push_history } => { w.tag(3); html.encode(w); url.encode(w); push_history.encode(w); }
             ToContent::TraverseSameDocument(url) => { w.tag(4); url.encode(w); }
             ToContent::Stop => w.tag(5),
+            ToContent::ForgetStorage => w.tag(49),
             ToContent::ExitFullscreen => w.tag(39),
             ToContent::TrimMemory => w.tag(6),
             ToContent::Settle => w.tag(7),
@@ -1536,6 +1537,7 @@ impl Decode for ToContent {
             3 => ToContent::LoadHtml { html: String::decode(r)?, url: Url::decode(r)?, push_history: bool::decode(r)? },
             4 => ToContent::TraverseSameDocument(Url::decode(r)?),
             5 => ToContent::Stop,
+            49 => ToContent::ForgetStorage,
             6 => ToContent::TrimMemory,
             7 => ToContent::Settle,
             8 => ToContent::MemReport(known(&MEM_LABELS, &String::decode(r)?)),
@@ -1818,7 +1820,7 @@ mod tests {
             T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::Eval(_) => 25,
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
-            T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
+            T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
@@ -1833,7 +1835,7 @@ mod tests {
             #[cfg(test)] T::TestIdle { .. } => 252,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 49 } else { 43 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 50 } else { 44 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1924,6 +1926,7 @@ mod tests {
             T::FrameGrant(rabbithole_engine::ALL_FEATURES),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::RemoteFullscreen { id: 8, navigation: 12, on: true },
+            T::ForgetStorage,
         ]
     }
 

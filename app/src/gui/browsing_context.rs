@@ -2,7 +2,7 @@
 //! A reservation stays tied to a UI creation request; closed contexts never
 //! reopen and commands queued before attachment preserve source order.
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc::Sender};
 use rabbithole_engine::net::{Initiator, Request, Url};
 use rabbithole_engine::script::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
@@ -107,7 +107,7 @@ struct Record {
 }
 struct Pending { bytes:usize, owner:Option<(u64,u64)> }
 #[derive(Default)]
-struct State { next:u64, opaque:u64, ticket:u64, pending_bytes:usize, pending_commands:usize, creations:usize, records:BTreeMap<u64,Record>, sessions:BTreeMap<u64,Session>, seeds:BTreeMap<u64,LocalStorage> }
+struct State { next:u64, opaque:u64, ticket:u64, pending_bytes:usize, pending_commands:usize, creations:usize, records:BTreeMap<u64,Record>, sessions:BTreeMap<u64,Session>, seeds:BTreeMap<u64,LocalStorage>, session_total:Arc<AtomicUsize> }
 pub struct BrowsingContexts { state: Mutex<State>, sink: Sink, nonce: u64 }
 impl BrowsingContexts {
     pub fn new(sink: Sink) -> Arc<Self> {
@@ -136,7 +136,10 @@ impl BrowsingContexts {
         Some(WindowBinding {backend:Backend::Local(self.clone()),id,initial_blank:true,tab,epoch})
     }
     /// The `sessionStorage` of `tab`, created empty when it has none.
-    pub fn session(&self,tab:u64)->Session{self.state.lock().unwrap().sessions.entry(tab).or_default().clone()}
+    pub fn session(&self,tab:u64)->Session{
+        let mut s=self.state.lock().unwrap();let total=s.session_total.clone();
+        s.sessions.entry(tab).or_insert_with(||Arc::new(Mutex::new(LocalStorage::session(total)))).clone()
+    }
     pub fn sessions(&self)->Vec<Session>{self.state.lock().unwrap().sessions.values().cloned().collect()}
     /// The tab closed.
     pub fn end_session(&self,tab:u64){self.state.lock().unwrap().sessions.remove(&tab);}
@@ -335,14 +338,16 @@ impl WindowHost for RendererWindowHost {
         }
         s.creations+=1;
         // With an opener the new tab starts with a copy of this tab's area for
-        // the opener's origin, taken now: later writes stay apart.
-        if !request.noopener{
-            let origin=if source_info.file_origin{"file://"}else{source_origin.as_str()};
-            if let Some(area)=s.sessions.get(&owner.0).filter(|_|origin!="null"){
-                let copy=area.lock().unwrap().copy_origin(origin);s.seeds.insert(id,copy);
-            }
+        // the opener's origin, taken now: later writes stay apart. It is made
+        // without holding the registry.
+        let origin=if source_info.file_origin{"file://".to_string()}else{source_origin};
+        let area=s.sessions.get(&owner.0).filter(|_|!request.noopener&&origin!="null").cloned();
+        drop(s);
+        if let Some(area)=area{
+            let copy=area.lock().unwrap_or_else(|poisoned|poisoned.into_inner()).copy_origin(&origin);
+            self.registry.state.lock().unwrap().seeds.insert(id,copy);
         }
-        drop(s);(self.registry.sink)(owner.0,owner.1,FromContent::OpenContext(id));Some(id)
+        (self.registry.sink)(owner.0,owner.1,FromContent::OpenContext(id));Some(id)
     }
     fn info(&self,id:u64)->Option<WindowInfo>{let s=self.registry.state.lock().unwrap();if !self.valid(&s,self.id){return None;}s.records.get(&id).map(|r|r.info.clone())}
     fn navigate(&self,source:u64,target:u64,url:Url,replace:bool)->bool{let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source){return false;}BrowsingContexts::navigate_locked(&mut s,source,target,url,replace,false,None)}
