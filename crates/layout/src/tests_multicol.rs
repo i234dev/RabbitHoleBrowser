@@ -1518,12 +1518,12 @@ fn a_flex_item_grows_by_the_repeated_decorations() {
 #[test]
 fn wrapped_rows_of_columns_carry_both_gap_decorations() {
     // CSS Gaps 1 §3: column rules break at the row gaps, row rules run
-    // across the column gaps.
-    let fx = Fx::new(r#"<div id=mc style="columns:2; width:210px; column-height:40px; column-wrap:wrap; column-gap:10px; row-gap:10px; column-rule:2px solid; row-rule:2px solid">
+    // across the column gaps, inset from their own ends.
+    let fx = Fx::new(r#"<div id=mc style="columns:2; width:210px; column-height:40px; column-wrap:wrap; column-gap:10px; row-gap:10px; column-rule:2px solid; row-rule:2px solid; row-rule-inset:5px">
         <div style="height:40px"></div><div style="height:40px"></div><div style="height:40px"></div><div style="height:40px"></div></div>"#);
     let tree = fx.layout();
     let rules: Vec<_> = fx.find(&tree, "mc").col_rules.as_deref().unwrap().iter().map(|r| r.rect).collect();
-    assert_eq!(rules, [Rect::new(104.0, 0.0, 2.0, 40.0), Rect::new(104.0, 50.0, 2.0, 40.0), Rect::new(0.0, 44.0, 210.0, 2.0)]);
+    assert_eq!(rules, [Rect::new(104.0, 0.0, 2.0, 40.0), Rect::new(104.0, 50.0, 2.0, 40.0), Rect::new(5.0, 44.0, 200.0, 2.0)]);
 }
 
 #[test]
