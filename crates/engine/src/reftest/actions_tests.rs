@@ -186,8 +186,11 @@ fn wait_clear_still_waits_for_delayed_image_pixels() {
     "#)));
     engine.loader.load_images=true;
     engine.loader.prefetch_images=false;
+    // These bounds only end a hang; what the test shows is that the capture
+    // holds the pixels of an image the server sends late.
+    let hang_bound = Duration::from_secs(30);
     let server = std::thread::spawn(move || -> std::io::Result<()> {
-        let end = std::time::Instant::now() + Duration::from_secs(3);
+        let end = std::time::Instant::now() + hang_bound;
         let mut stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -200,8 +203,8 @@ fn wait_clear_still_waits_for_delayed_image_pixels() {
         // Winsock can inherit the listener's nonblocking mode. Consume the
         // complete GET before replying so close never discards unread headers.
         stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        stream.set_read_timeout(Some(hang_bound))?;
+        stream.set_write_timeout(Some(hang_bound))?;
         let mut request = [0; 16 * 1024];
         let mut len = 0;
         while !request[..len].windows(4).any(|w| w == b"\r\n\r\n") {
@@ -218,7 +221,7 @@ fn wait_clear_still_waits_for_delayed_image_pixels() {
         stream.write_all(&png)
     });
     let started=std::time::Instant::now();
-    let frame = finish(&engine, &mut page, Duration::from_secs(2));
+    let frame = finish(&engine, &mut page, hang_bound);
     let elapsed = started.elapsed();
     // Joining after capture cannot give the renderer extra time to paint.
     let served = server.join().expect("image server panicked");

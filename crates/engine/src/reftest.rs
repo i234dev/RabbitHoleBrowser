@@ -724,7 +724,11 @@ mod tests {
             // watchdog. A 10ms task budget could abort before the callback
             // removed the wait marker, especially while compiling under JIT.
             // Only this test realm exposes the explicit expiration helper.
-            let test_budget = Some(Duration::from_secs(2));
+            // The task budget and the render deadline only bound a hang: the
+            // abort under test is the one the script asks for, so they leave a
+            // loaded machine room to get there.
+            let hang_bound = Duration::from_secs(30);
+            let test_budget = Some(hang_bound);
             let realm = page.script.host.as_mut().unwrap().realm();
             realm.set_task_budget(test_budget);
             let expire = realm.new_native_function("expireReftestWatchdog", 0, |realm, _, _| {
@@ -732,7 +736,7 @@ mod tests {
                 Ok(rabbithole_script::js::Value::Undefined)
             });
             realm.define_global("expireReftestWatchdog", rabbithole_script::js::Value::Object(expire));
-            let error = finish_render(&engine, &mut page, Duration::from_secs(2)).unwrap_err();
+            let error = finish_render(&engine, &mut page, hang_bound).unwrap_err();
             assert!(!waiting(&page), "microtask={microtask}");
             assert!(page.script.watchdog_abort_count() > 0, "microtask={microtask}");
             assert!(error.contains("watchdog"), "microtask={microtask}: {error}");

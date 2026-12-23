@@ -2,12 +2,7 @@
 //! the prioritized task scheduler, Web Locks, Storage Buckets, Badging, Web
 //! Share, Screen Wake Lock and Notification.
 
-use crate::tests::{run, setup};
-use std::sync::Mutex;
-
-/// The permission store is process-wide: tests that read or set the
-/// screen-wake-lock decision take turns.
-static WAKE_LOCK_PERMISSION: Mutex<()> = Mutex::new(());
+use crate::tests::{permission_turn, run, setup};
 
 /// Run a page script, then drain the timers and jobs it left due.
 fn logs_of(src: &str) -> Vec<String> {
@@ -146,7 +141,7 @@ fn storage_buckets_open_list_and_delete() {
 
 #[test]
 fn badging_share_and_wake_lock_follow_their_specifications() {
-    let _turn = WAKE_LOCK_PERMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = permission_turn();
     let out = logs_of(
         r#"
         (async () => {
@@ -176,8 +171,8 @@ fn badging_share_and_wake_lock_follow_their_specifications() {
 
 #[test]
 fn permission_decisions_reach_the_permissions_api_and_wake_lock() {
-    let _turn = WAKE_LOCK_PERMISSION.lock().unwrap_or_else(|e| e.into_inner());
-    crate::set_permission_override("screen-wake-lock", "granted");
+    let mut turn = permission_turn();
+    turn.decide("screen-wake-lock", "granted");
     let out = logs_of(
         r#"
         (async () => {
@@ -193,7 +188,6 @@ fn permission_decisions_reach_the_permissions_api_and_wake_lock() {
         })().catch((e) => console.log('ERR ' + e));
         "#,
     );
-    crate::set_permission_override("screen-wake-lock", "");
     assert_eq!(out[0], "granted screen true [\"\",\"en\",\"de-Latn-DE-1996\",\"\",\"\",\"\",\"\"] 0");
     assert_eq!(out[1], "true,false, TypeError false denied");
 }
