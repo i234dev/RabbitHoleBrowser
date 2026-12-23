@@ -268,3 +268,17 @@ fn a_sandboxed_frame_without_a_url_keeps_its_creator_and_gets_no_origin() {
         assert_eq!(client.creator().map(|url| url.host.as_str()), Some("a.test"), "{frame}: {client:?}");
     }
 }
+
+#[test]
+fn the_reader_view_acts_for_the_articles_origin_and_unknown_about_pages_for_nobody() {
+    let client = |url: &str| {
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.load_html("<p>x</p>", Url::parse(url).unwrap(), VIEW).client()
+    };
+    assert_eq!(client("about:reader?url=https%3A%2F%2Fa.test%2Fstory%3Fq%3D1"), Initiator::of(&Url::parse("https://a.test/").unwrap()));
+    assert_eq!(client("about:reader"), Initiator::default());
+    assert_eq!(client("about:whatever"), Initiator::default());
+    for own in ["about:home", "about:history", "about:settings", "rabbithole://settings"] {
+        assert_eq!(client(own), Initiator::Browser, "{own}");
+    }
+}

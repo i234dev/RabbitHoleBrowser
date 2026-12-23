@@ -3556,6 +3556,10 @@ impl Page {
             return self.opaque_client();
         }
         let top = self.frame_depth == 0 && self.frame_origin.is_none();
+        // The reader view shows an article: it acts for the article's origin.
+        if self.url.scheme == "about" && self.url.path == "reader" {
+            return reader_source(&self.url).map_or_else(Initiator::default, |source| Initiator::of(&source));
+        }
         if top && Initiator::is_browser_page(&self.url) {
             return Initiator::Browser;
         }
@@ -3760,6 +3764,12 @@ pub fn plain_init(cancelable: bool) -> EventInit {
 
 #[allow(dead_code)]
 fn _unused(_: &RefCell<()>) {}
+
+/// The web page an `about:reader?url=...` address shows.
+fn reader_source(url: &Url) -> Option<Url> {
+    let value = url.query.as_deref()?.split('&').find_map(|pair| pair.strip_prefix("url="))?;
+    Url::parse_absolute(&rabbithole_net::url::percent_decode(value)).filter(Url::is_http)
+}
 
 impl EngineEnv<'_> {
     /// A script's request is made for this document: a referrer (a module's
