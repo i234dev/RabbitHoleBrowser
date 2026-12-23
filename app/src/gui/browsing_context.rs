@@ -338,7 +338,15 @@ impl WindowHost for RendererWindowHost {
         s.creations+=1;
         drop(s);(self.registry.sink)(owner.0,owner.1,FromContent::OpenContext(id));Some(id)
     }
-    fn info(&self,id:u64)->Option<WindowInfo>{let s=self.registry.state.lock().unwrap();if !self.valid(&s,self.id){return None;}s.records.get(&id).map(|r|r.info.clone())}
+    fn info(&self,id:u64)->Option<WindowInfo>{
+        let s=self.registry.state.lock().unwrap();if !self.valid(&s,self.id){return None;}
+        let own=s.records.get(&self.id)?;let r=s.records.get(&id)?;
+        // Only its own group (closed members too, `closed` stays readable), and of another origin only that and the opener.
+        if id!=self.id&&r.group!=own.group{return None;}
+        let mut info=r.info.clone();
+        if id!=self.id&&info.origin_key!=own.info.origin_key{info.url=BrowsingContexts::blank();info.base_url=BrowsingContexts::blank();info.origin="null".into();info.origin_key=String::new();info.name=String::new();}
+        Some(info)
+    }
     fn navigate(&self,source:u64,target:u64,url:Url,replace:bool)->bool{let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source){return false;}BrowsingContexts::navigate_locked(&mut s,source,target,url,replace,false,None)}
     fn focus(&self,source:u64,target:u64)->bool{
         let owner={let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source)||!BrowsingContexts::related(&s,source,target){return false;}let r=s.records.get_mut(&target).unwrap();r.focus_when_attached=true;if r.focus_notified{return true;}let owner=r.owner.filter(|_|r.ready);r.focus_notified=owner.is_some();owner};
@@ -487,6 +495,21 @@ mod tests {
         child.context().host.document_changed(child.id,url("https://two.example.test/"),"https://two.example.test".into());
         assert!(registry.acknowledge(child.id,2,1,ticket));
         assert!(!registry.allow_javascript(child.id,2,1,ticket));
+    }
+    #[test]
+    fn a_window_of_another_origin_says_only_whether_it_is_closed_and_who_opened_it(){
+        let registry=registry();let parent=parent(&registry);let host=parent.context().host;
+        let child=host.open(request(parent.id,"https://one.example.test","named")).unwrap();
+        registry.popup_binding(child,2,1).unwrap().context().host.document_changed(child,url("https://two.example.test/secret?token=1"),"https://two.example.test".into());
+        let stranger=registry.reserve_tab(9,1);
+        let seen=host.info(child).unwrap();
+        assert_eq!((seen.url.to_string(),seen.origin.as_str(),seen.origin_key.as_str(),seen.name.as_str()),("about:blank".to_string(),"null","",""));
+        assert_eq!((seen.opener,seen.closed),(Some(parent.id),false));
+        assert!(stranger.context().host.info(parent.id).is_none(),"an unrelated window");
+        assert!(host.info(stranger.id).is_none());
+        assert!(host.close(parent.id,child));
+        assert!(host.info(child).unwrap().closed,"a closed window of the group stays readable");
+        assert_eq!(host.info(parent.id).unwrap().url,url("https://one.example.test/page"));
     }
     #[test]
     fn a_blank_document_comes_only_from_the_command_that_carried_it(){
