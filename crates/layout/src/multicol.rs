@@ -186,6 +186,32 @@ impl LayoutBox {
     }
 }
 
+/// The cells of a table row in a column flow are parallel flows, like
+/// the items of a flex line (CSS Fragmentation 3 §4). A row holding part
+/// of a cell that spans rows stays whole.
+pub(crate) fn record_cell_flows(row: &mut LayoutBox, in_columns: bool) {
+    row.column_groups = None;
+    let cells = |c: &&LayoutBox| c.flow == Flow::InFlow && c.kind == BoxKind::TableCell;
+    if !in_columns || row.children.iter().filter(cells).nth(1).is_none()
+        || !row.children.iter().all(|c| c.flow == Flow::Absolute || (cells(&c) && !c.clamped && c.rect.bottom() <= row.rect.bottom() + EPS))
+    {
+        return;
+    }
+    let mut order: Vec<FlexMember> = Vec::with_capacity(row.children.len());
+    order.extend(row.children.iter().enumerate().filter(|(_, c)| c.flow == Flow::Absolute).map(|(i, _)| FlexMember::new(i, false, None)));
+    let start = order.len();
+    for (i, cell) in row.children.iter().enumerate().filter(|(_, c)| cells(c)) {
+        // The room a cell has beyond its content: a break inside it can
+        // use that before the row grows.
+        let used = cell.lines.iter().map(|l| l.rect.bottom())
+            .chain(cell.children.iter().filter(|c| c.flow == Flow::InFlow).map(|c| c.margin_rect().bottom()))
+            .fold(cell.content_rect.y, f32::max);
+        order.push(FlexMember::new(i, order.len() == start, Some((cell.content_rect.bottom() - used).max(0.0))));
+    }
+    let lines = FlexRow::new((0.0, row.rect.h), row, &order[start..]);
+    FlexBreaks::default().store(row, Vec::new(), order, vec![lines]);
+}
+
 /// Rows of a nested multi-column container or horizontal grid lanes.
 /// Each has (top, height) in the enclosing flow. The container either
 /// fits at the current position or starts at the next fragmentainer.
@@ -477,6 +503,7 @@ fn table_part(c: &LayoutBox) -> bool {
     match c.kind {
         BoxKind::Block if c.formatting == Formatting::TableWrapper || is_row_group(c) => stacked_children(c),
         BoxKind::Table => c.table_paint.is_none() && stacked_children(c),
+        BoxKind::TableRow if c.flex_order().is_some() => true,
         BoxKind::TableRow => {
             let mut cells = c.children.iter().filter(|i| i.flow == Flow::InFlow && i.kind == BoxKind::TableCell);
             match (cells.next(), cells.next()) {

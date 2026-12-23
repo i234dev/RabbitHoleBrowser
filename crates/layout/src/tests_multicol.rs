@@ -1401,3 +1401,18 @@ fn rows_of_column_height_keep_it_after_forced_breaks() {
     let tree = fx.layout();
     assert_eq!(fx.rect(&tree, "mc").h, 50.0);
 }
+
+#[test]
+fn the_cells_of_a_table_row_break_as_parallel_flows() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:70px; column-fill:auto">
+        <div style="display:table; border-spacing:0"><div style="display:table-row">
+            <div id=a style="display:table-cell; width:40px; padding:0"><div style="height:100px"></div></div>
+            <div id=b style="display:table-cell; width:40px; padding:0"><div style="height:50px"></div></div>
+        </div></div></div>"#);
+    let tree = fx.layout();
+    for id in ["a", "b"] {
+        let pieces = fx.pieces(&tree, id);
+        assert_eq!(pieces.len(), 2, "{id}: {pieces:?}");
+        assert_eq!((pieces[0].y, pieces[0].h, pieces[1].y, pieces[1].h), (0.0, 70.0, 0.0, 30.0), "{id}");
+    }
+}

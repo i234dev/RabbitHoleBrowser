@@ -1187,6 +1187,9 @@ impl<'a> Layouter<'a> {
             row.content_rect = row.rect;
             row.margin = Edges::all(0.0);
             row.rel_applied = (0.0, 0.0);
+            if self.in_column_flow || row.column_groups.is_some() {
+                crate::multicol::record_cell_flows(row, self.in_column_flow);
+            }
         }
         // Row groups span their rows.
         let mut cursor = grid_top;
