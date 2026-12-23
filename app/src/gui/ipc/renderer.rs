@@ -1711,6 +1711,7 @@ impl Proc {
     /// channel itself when no tab is left (EOF ends `run`).
     fn tab_ended(&self, tab: u64, epoch: u64) {
         lock(&self.tabs).remove(&(tab, epoch));
+        self.out.send(&ToBrowser::Unloaded { tab, epoch });
     }
 
     fn to_tab(&self, tab: u64, epoch: u64, msg: ToContent) {
@@ -1728,6 +1729,9 @@ impl Proc {
                 }
             }
             let _ = ctx.inbox.send(Inbox::Ui(msg));
+        } else if matches!(msg, ToContent::Shutdown) {
+            // Its thread ended before: nothing is left to wait for.
+            self.out.send(&ToBrowser::Unloaded { tab, epoch });
         }
     }
 }

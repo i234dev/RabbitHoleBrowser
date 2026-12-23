@@ -433,6 +433,9 @@ struct Process {
     storage: FileStorageBroker,
     cache_storage: rabbithole_engine::script::CacheStorage,
     flush_pending: AtomicBool,
+    /// Tabs told to shut down whose documents may still be leaving: their
+    /// `pagehide` and `unload` handlers may write `sessionStorage`.
+    leaving: session_storage::Leaving,
     /// Requests and WebSockets in flight, by the renderer's id.
     streams: Mutex<HashMap<u64, Arc<NetStream>>>,
     /// Streams, WebSockets and file reads running (see [`MAX_STREAMS`]).
@@ -992,6 +995,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         storage: FileStorageBroker::shared(config.local_storage.clone(), config.indexed_db.clone()),
         cache_storage: config.cache_storage.clone(),
         flush_pending: AtomicBool::new(false),
+        leaving: Default::default(),
         streams: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
         refused: Mutex::new(HashSet::new()),
@@ -1234,6 +1238,9 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
             ToContent::Settings(settings) => ToContent::Settings(frame_gate::settings_for_site(settings, process.key.as_deref())),
             other => other,
         };
+        if shutdown {
+            process.leaving.begin(tab, epoch, &entry);
+        }
         process.send(&ToRenderer::ToTab { tab, epoch, msg });
         if shutdown {
             shut = true;
@@ -1241,9 +1248,12 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
         }
     }
     if !shut {
+        process.leaving.begin(tab, epoch, &entry);
         process.send(&ToRenderer::ToTab { tab, epoch, msg: ToContent::Shutdown });
     }
-    if !host.finish_tab(&process, tab, epoch) {
+    let last = host.finish_tab(&process, tab, epoch);
+    process.leaving.wait(tab, epoch);
+    if !last {
         return;
     }
     process.shutting_down.store(true, Ordering::SeqCst);
@@ -1304,6 +1314,7 @@ fn reader_loop(process: Arc<Process>) {
     // The process may still be referenced by network workers. Release its
     // transaction slots as soon as the last inbound RPC has been handled.
     process.storage.release_idb_transactions();
+    process.leaving.channel_closed();
     let _ = process.out.send(None);
     if let Some(audio) = lock(&process.audio).take() {
         audio.close();
@@ -1656,6 +1667,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 }
             }
         }
+        ToBrowser::Unloaded { tab, epoch } => process.leaving.end(tab, epoch),
         ToBrowser::Busy { tab, epoch, since_ms_ago } => {
             if let Some(entry) = process.entry(tab, epoch) {
                 let since = since_ms_ago.map_or(0, |ago| now_ms().saturating_sub(ago).max(1));
@@ -3553,6 +3565,7 @@ pub(crate) mod tests {
             storage: FileStorageBroker::shared(cfg.local_storage.clone(), cfg.indexed_db.clone()),
             cache_storage: cfg.cache_storage.clone(),
             flush_pending: AtomicBool::new(false),
+            leaving: Default::default(),
             streams: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
             refused: Mutex::new(HashSet::new()),

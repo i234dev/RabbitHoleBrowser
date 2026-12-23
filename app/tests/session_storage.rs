@@ -42,6 +42,10 @@ fn serve() -> u16 {
                     _ => None,
                 };
                 let body = match target {
+                    // Writes only while it is being left, to an area it never read.
+                    "/leave" => "<!doctype html><title>leave</title><script>\
+addEventListener('pagehide', () => sessionStorage.setItem('hidden', 'h'));\
+addEventListener('unload', () => sessionStorage.setItem('unloaded', 'u'));</script>".to_string(),
                     "/away" => format!("<!doctype html><title>away</title><script>window.seen = String(sessionStorage.getItem('k')); \
 sessionStorage.setItem('k', 'other'); setTimeout(() => location.href = 'http://127.0.0.1:{port}/p?returned', 1500)</script>"),
                     _ => PAGE.to_string(),
@@ -208,6 +212,27 @@ expect-eval String(window.atLoad) null\n"));
             assert!(!bytes.windows(19).any(|w| w == b"only-in-memory-7f3a"), "{} holds session storage", path.display());
         }
     }
+}
+
+/// What a document stores while it is being left is there when the tab comes
+/// back, also when another site took its renderer's place.
+fn kept_while_leaving(multiprocess: &str) {
+    let port = serve();
+    session(multiprocess, &format!("open http://127.0.0.1:{port}/leave\nwait-load 20\n\
+open http://localhost:{port}/p?other\nwait-eval location.search ?other\nwait-load 20\n\
+open http://127.0.0.1:{port}/p?back\nwait-eval location.search ?back\nwait-load 20\n\
+wait-eval String(sessionStorage.getItem('hidden')) h\n\
+wait-eval String(sessionStorage.getItem('unloaded')) u\n"));
+}
+
+#[test]
+fn what_a_page_stores_while_leaving_is_kept() {
+    kept_while_leaving("0");
+}
+
+#[test]
+fn what_a_page_stores_while_leaving_is_kept_across_renderers() {
+    kept_while_leaving("1");
 }
 
 #[test]

@@ -257,6 +257,8 @@ pub enum ToBrowser {
     /// the browser granted this tab (`BUFFER_TILES`), the rest are colours
     /// or `Unchanged`.
     TileFrame { tab: u64, epoch: u64, meta: Vec<u8> },
+    /// The tab's document is gone: it has run what it runs on leaving.
+    Unloaded { tab: u64, epoch: u64 },
     /// The tab's busy state changed: None idle, else how long ago the
     /// current task started.
     Busy { tab: u64, epoch: u64, since_ms_ago: Option<u64> },
@@ -559,6 +561,7 @@ impl Encode for ToBrowser {
                 write_tile_frame_message(w, *tab, *epoch, |w| w.bytes(meta));
             }
             ToBrowser::Busy { tab, epoch, since_ms_ago } => { w.tag(2); tab.encode(w); epoch.encode(w); since_ms_ago.encode(w); }
+            ToBrowser::Unloaded { tab, epoch } => { w.tag(24); tab.encode(w); epoch.encode(w); }
             ToBrowser::Call { id, tab, epoch, call } => { w.tag(3); id.encode(w); tab.encode(w); epoch.encode(w); call.encode(w); }
             ToBrowser::Download { tab, epoch, request } => { w.tag(4); tab.encode(w); epoch.encode(w); request.encode(w); }
             ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => {
@@ -650,6 +653,7 @@ impl ToBrowser {
             0 => ToBrowser::FromTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: FromContent::decode_message(r, allow_inline_frame)? },
             1 => ToBrowser::Frame { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)?, buffer_len: u64::decode(r)?, meta: r.byte_vec()? },
             2 => ToBrowser::Busy { tab: u64::decode(r)?, epoch: u64::decode(r)?, since_ms_ago: Option::<u64>::decode(r)? },
+            24 => ToBrowser::Unloaded { tab: u64::decode(r)?, epoch: u64::decode(r)? },
             3 => ToBrowser::Call { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, call: RpcCall::decode(r)? },
             4 => ToBrowser::Download { tab: u64::decode(r)?, epoch: u64::decode(r)?, request: Request::decode(r)? },
             5 => ToBrowser::NetStart { id: u64::decode(r)?, req: Request::decode(r)?, cancellable: bool::decode(r)?, has_redirect_check: bool::decode(r)? },
