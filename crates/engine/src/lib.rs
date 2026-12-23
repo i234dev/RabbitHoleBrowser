@@ -4687,13 +4687,15 @@ fn rebase_rules(rules: Vec<Rule>, base: &str) -> Vec<Rule> {
             let mut i = 0;
             while i < d.value.len() {
                 match &d.value[i] {
-                    Token::Url(u) => {
+                    // (An empty or fragment-only URL stays as written,
+                    // local to the document: CSS Values 4 §4.5.1.1.)
+                    Token::Url(u) if !u.is_empty() && !u.starts_with('#') => {
                         if let Some(abs) = resolve_url(base, u) {
                             d.value[i] = Token::Url(abs);
                         }
                     }
                     Token::Function(f) if f.eq_ignore_ascii_case("url") => {
-                        if let Some(Token::String(s)) = d.value.get(i + 1) {
+                        if let Some(Token::String(s)) = d.value.get(i + 1).filter(|t| !matches!(t, Token::String(s) if s.is_empty() || s.starts_with('#'))) {
                             if let Some(abs) = resolve_url(base, s) {
                                 d.value[i + 1] = Token::String(abs);
                             }
