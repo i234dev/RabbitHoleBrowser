@@ -145,6 +145,12 @@ pub struct ActiveInfo {
 pub struct Context {
     /// (unit, target slot, complete) of the textures the current draw samples; empty outside draws.
     complete_cache: Vec<(u32, usize, bool)>,
+    /// Vertex shader runs so far (tests count work with it).
+    vertex_runs: u64,
+    /// Shades vertices as a shader that carries state must: every index, on
+    /// the calling thread. The reference of the tests.
+    #[cfg(test)]
+    serial_vertices: bool,
     width: u32,
     height: u32,
     rgba: Vec<u8>,
@@ -259,6 +265,9 @@ impl Context {
         let n = dimensions(width, height)?;
         Ok(Self {
             complete_cache: Vec::new(),
+            vertex_runs: 0,
+            #[cfg(test)]
+            serial_vertices: false,
             width,
             height,
             rgba: filled(n * 4, 0)?,
@@ -899,6 +908,7 @@ impl Context {
         let mut e = program::link(vertex, fragment, &p.bindings, &mut self.next_location, max_varyings)?;
         e.feedback = program::feedback_layout(&e, &p.feedback.0)?;
         e.feedback_mode = p.feedback.1;
+        e.independent_vertices = e.computes_independent_vertices();
         if e.feedback_mode == 0x8C8D && e.feedback.len() > 4 {
             return Err("too many separate transform feedback varyings".into());
         }

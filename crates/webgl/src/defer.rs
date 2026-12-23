@@ -260,6 +260,9 @@ impl Context {
             .collect();
         Context {
             complete_cache: Vec::new(),
+            vertex_runs: 0,
+            #[cfg(test)]
+            serial_vertices: self.serial_vertices,
             width: self.width,
             height: self.height,
             rgba: Vec::new(),

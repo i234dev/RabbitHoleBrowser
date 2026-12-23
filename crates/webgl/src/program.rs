@@ -140,6 +140,22 @@ pub(crate) struct Executable {
     pub point_coord: Option<u32>,
     pub vertex_id: Option<u32>,
     pub instance_id: Option<u32>,
+    /// Each vertex's outputs depend on its inputs alone (nothing is carried
+    /// in memory from the vertex before), so vertices may be shaded once per
+    /// index, in any order and on any thread.
+    pub independent_vertices: bool,
+}
+
+impl Executable {
+    /// What [`Executable::independent_vertices`] must hold, from the outputs
+    /// read now (the captured ones included).
+    pub fn computes_independent_vertices(&self) -> bool {
+        let at = self.position as usize;
+        let mut outputs: Vec<usize> = (at..at + 4).chain(self.point_size.map(|a| a as usize)).collect();
+        self.varyings.iter().for_each(|v| outputs.extend(v.vs as usize..(v.vs + v.cells) as usize));
+        self.feedback.iter().for_each(|v| outputs.extend(v.addr as usize..(v.addr + v.cells) as usize));
+        !glsl::carried::carries_state(&self.vertex.program, &outputs)
+    }
 }
 
 pub(crate) fn gl_kind(t: &Type) -> u32 {
@@ -502,9 +518,12 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
     }
     let b = |c: &Compiled, n: &str| c.builtins.iter().find(|x| x.0 == n).map(|x| x.1);
     let bu = |c: &Compiled, n: &str| c.builtins.iter().find(|x| x.0 == n && x.3).map(|x| x.1);
-    Ok(Executable {
-        position: b(&vertex, "gl_Position").unwrap_or(0),
-        point_size: bu(&vertex, "gl_PointSize"),
+    let position = b(&vertex, "gl_Position").unwrap_or(0);
+    let point_size = bu(&vertex, "gl_PointSize");
+    let mut executable = Executable {
+        independent_vertices: false,
+        position,
+        point_size,
         color,
         extra_outputs,
         output_kinds,
@@ -523,7 +542,9 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
         feedback: Vec::new(),
         feedback_mode: 0x8C8C,
         locations,
-    })
+    };
+    executable.independent_vertices = executable.computes_independent_vertices();
+    Ok(executable)
 }
 
 fn precision_matters(t: &Type) -> bool {
