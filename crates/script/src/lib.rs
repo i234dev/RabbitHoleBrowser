@@ -80,7 +80,7 @@ mod shadow;
 mod templates;
 mod window;
 mod navapi;
-pub use navapi::set_permission_override;
+pub use navapi::{set_permission_override, POLICY_FEATURES};
 mod csp;
 mod reporting;
 mod windows;

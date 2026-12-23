@@ -1275,6 +1275,8 @@ impl Worker {
                 self.apply_outcome(out);
             }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::FrameGrant(features) => self.engine.set_remote_grant(features),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteSiblings { origin, peers } => self.engine.set_remote_siblings(origin, peers),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteMessage { message, origin } => {

@@ -1469,6 +1469,8 @@ impl Encode for ToContent {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::FrameGrant(features) => { w.tag(47); features.encode(w); }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::Throttle(on) => { w.tag(42); on.encode(w); }
             ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => {
                 w.tag(43);
@@ -1601,6 +1603,12 @@ impl Decode for ToContent {
                 origin: super::embedding::read_origin(r)?,
                 peers: super::embedding::read_siblings(r)?,
             },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            47 => {
+                let features = u64::decode(r)?;
+                if features & !rabbithole_engine::ALL_FEATURES != 0 { return Err(WireError::Invalid("frame features")); }
+                ToContent::FrameGrant(features)
+            }
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1795,6 +1803,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteSiblings { .. } => 46,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FrameGrant(_) => 47,
             T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
             #[cfg(test)] T::RepaintEveryScroll => 255,
@@ -1802,7 +1811,7 @@ mod tests {
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 47 } else { 43 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 48 } else { 43 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1889,6 +1898,8 @@ mod tests {
                     rabbithole_engine::RemoteSibling { token: 23, name: "other".into() },
                 ],
             },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            T::FrameGrant(rabbithole_engine::ALL_FEATURES),
         ]
     }
 
@@ -2002,7 +2013,7 @@ mod tests {
                 icons: vec![IconCandidate { url: url("https://example.test/i.png"), size: Some(192) }, IconCandidate { url: url("https://example.test/j.png"), size: None }],
             }),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-            F::RemoteFrames(super::super::embedding::Snapshot { revision: 17, frames: Vec::new() }),
+            F::RemoteFrames(super::super::embedding::Snapshot { revision: 17, sender: Default::default(), frames: Vec::new() }),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             F::RemoteMessage(remote_message()),
             F::PressRejected,

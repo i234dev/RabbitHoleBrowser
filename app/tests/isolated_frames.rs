@@ -808,6 +808,11 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             parent.postMessage('landed','$A');
             </script>"#.into(),
         "/again" => AGAIN.into(),
+        path if path.starts_with("/policy-") => {
+            let (extra, body) = policy_route(path).unwrap();
+            headers = extra;
+            body
+        }
         "/xfo" => {
             headers = "X-Frame-Options: DENY\r\n";
             DENIED.into()
@@ -832,6 +837,38 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     };
     let (body, headers) = (sites(&body, port), sites(headers, port));
     write!(stream, "HTTP/1.1 {status}\r\n{content_type}Cache-Control: no-store\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+/// Tells the top which features it may use, under the path's name.
+const POLICY_PROBE: &str = r#"<!doctype html><body><script>
+var may = ['camera', 'autoplay', 'fullscreen', 'microphone'].filter(f => document.permissionsPolicy.allowsFeature(f));
+top.postMessage(location.pathname.slice('/policy-'.length) + ':' + may.join('+'), '*');
+</script>"#;
+
+const POLICY_OWNER: &str = r#"<!doctype html><script>
+window.reports = [];
+addEventListener('message', e => {
+    reports.push(e.data);
+    // Only once its report is in may the frame leave.
+    if (e.data.startsWith('move:')) e.source.postMessage('go', '*');
+});
+</script><body>"#;
+
+fn policy_route(path: &str) -> Option<(&'static str, String)> {
+    let probe = |extra: &str| Some(("", format!("{POLICY_PROBE}{extra}")));
+    match path.strip_prefix("/policy-")? {
+        "owner" => Some(("", format!(r#"{POLICY_OWNER}
+            <iframe allow="camera; autoplay" allowfullscreen src="$B/policy-yes"></iframe>
+            <iframe src="$B/policy-no"></iframe>
+            <iframe id="move" allow="camera; microphone" src="$B/policy-move"></iframe>
+            <iframe allow="camera *; fullscreen *" src="$B/policy-mid"></iframe>"#))),
+        // The owner's own header turns a delegated feature off.
+        "disabled" => Some(("Permissions-Policy: camera=()\r\n", format!(r#"{POLICY_OWNER}
+            <iframe allow="camera; autoplay" src="$B/policy-header"></iframe>"#))),
+        "move" => probe("<script>addEventListener('message', () => { location.href = '$C/policy-moved'; });</script>"),
+        "mid" => probe(r#"<iframe allow="camera; autoplay; microphone" src="$C/policy-leaf"></iframe><iframe src="$C/policy-bare"></iframe>"#),
+        _ => probe(""),
+    }
 }
 
 fn video_document(clip: &str, mime: &str) -> String {
@@ -1960,4 +1997,22 @@ fn desktop_pointer_reaches_hidden_frames_unless_they_ignore_it() {
 fn desktop_pointer_outside_a_clipped_frame_goes_to_the_owner() {
     check_input_routing(&["clip-path-circle", "clip-path-inset", "rounded-overflow-wrapper", "iframe-border-radius",
         "overflow-clip-partial", "transform-translate", "clip-path-circle0", "clip-path-inset50", "opacity0-clip-circle"]);
+}
+
+/// The browser decides what a frame in another process may use: delegated or
+/// not, turned off by the owner's header, after a navigation to another site,
+/// and level by level.
+#[test]
+fn desktop_isolated_frames_get_only_the_delegated_permissions() {
+    let script = r#"open $A/policy-owner
+wait-load 20
+wait-eval window.reports.length 7
+expect-frames 6
+expect-eval window.reports.sort().join() bare:,leaf:camera,mid:camera+fullscreen,move:camera+microphone,moved:,no:,yes:camera+autoplay+fullscreen
+open $A/policy-disabled
+wait-load 20
+wait-eval window.reports.length 1
+expect-frames 1
+expect-eval window.reports.join() header:autoplay"#;
+    loopback_session(script, 12, |_| {});
 }

@@ -1913,8 +1913,10 @@ impl HostEnv for EngineEnv<'_> {
         }
     }
     fn permissions_policy_allows(&mut self, feature: &str, default_self: bool) -> bool {
-        use crate::permissions_policy::{container_allows, header_allows};
-        if self.engine.has_remote_parent() { return true; }
+        use crate::permissions_policy::{header_allows, step_allows};
+        // Under a parent in another process the browser says what this
+        // renderer's root got; nothing until it does.
+        if self.engine.has_remote_parent() && !self.engine.remote_grant(feature) { return false; }
         let own = crate::frames::policy_origin(self.page);
         // The document's own header, then for each container up the tree its
         // `allow` attribute and the parent's header (for the child's origin).
@@ -1926,11 +1928,8 @@ impl HostEnv for EngineEnv<'_> {
             let Some(node) = parent.frames.children.iter().find(|c| c.id == page.frame_id).map(|c| c.node) else { return false };
             let (parent_origin, child_origin) = (crate::frames::policy_origin(parent), crate::frames::policy_origin(page));
             let declared = crate::frames::declared_frame_origin(parent, node);
-            ok = ok
-                // The parent's header restricts only what it declares: with
-                // nothing declared, the `allow` attribute may delegate.
-                && header_allows(parent.permissions_policy.as_deref(), feature, &child_origin, &parent_origin, false)
-                && container_allows(parent.doc.attr(node, "allow").as_deref(), feature, &parent_origin, &child_origin, &declared, default_self);
+            ok = ok && step_allows(feature, default_self, parent.permissions_policy.as_deref(), &parent_origin,
+                parent.doc.attr(node, "allow").as_deref(), parent.doc.attr(node, "allowfullscreen").is_some(), &declared, &child_origin);
             if !ok { return false; }
             child = parent;
         }

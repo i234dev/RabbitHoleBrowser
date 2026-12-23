@@ -1043,7 +1043,7 @@ mod tests {
             window: None, site: Some("https://child.test".into()),
             embedding: Some(Embedding {
                 name: "child".into(), partition: 3, ancestors: vec!["https://parent.test".into()],
-                scripts_disabled: true, forms_disabled: false, frame_policy: vec!["frame-src 'self'".into()],
+                scripts_disabled: true, forms_disabled: false, frame_policy: vec!["frame-src 'self'".into()], delegation: Default::default(),
             }),
         };
         let ToRenderer::StartTab { tab: 4, epoch: 9, window: None, site, embedding: Some(embedding), .. } =
@@ -1281,6 +1281,7 @@ mod tests {
             forms_disabled: false,
             origin_sandboxed: false,
             frame_policy: Vec::new(),
+            containers: Vec::new(),
         };
         let placement = RemoteFrame {
             id: 12,
@@ -1291,7 +1292,7 @@ mod tests {
         };
         let envelope = ToBrowser::FromTab {
             tab: 4, epoch: 9,
-            msg: FromContent::RemoteFrames(Snapshot { revision: 23, frames: vec![navigation, placement] }),
+            msg: FromContent::RemoteFrames(Snapshot { revision: 23, sender: Default::default(), frames: vec![navigation, placement] }),
         };
         let ToBrowser::FromTab { tab: 4, epoch: 9, msg: FromContent::RemoteFrames(snapshot) } =
             complete_message(&envelope, decode_renderer_envelope)

@@ -16,7 +16,7 @@ use placeholder::{load_failure, Stopped};
 
 use super::App;
 use super::content::{ContentConfig, ContentHandle, Frame, FromContent, PageState, ToContent, ViewSize};
-use super::ipc::{embedding::{self, Embedding, Snapshot}, sites};
+use super::ipc::{embedding::{self, Delegation, Embedding, Snapshot}, sites};
 use rabbithole_engine::{LocalStorage, RemoteFrame, RemoteMessage};
 use rabbithole_engine::net::{CookieJar, NetContext, Request, Url};
 use rabbithole_engine::script::{CacheStorage, IndexedDbRegistry};
@@ -150,6 +150,9 @@ impl FrameLoad {
 struct Node {
     owner: Route,
     spec: RemoteFrame,
+    /// What the next document of this frame may be delegated: the browser's
+    /// record of the owner, and the frame elements as the owner reports them.
+    delegation: Delegation,
     /// Keep a tombstone after a denial, crash or failed bind. A repaint may
     /// update geometry but must never trigger another POST or restart loop.
     document: Option<Document>,
@@ -412,6 +415,7 @@ impl Tree {
             scripts_disabled: spec.scripts_disabled,
             forms_disabled: spec.forms_disabled,
             frame_policy: spec.frame_policy.clone(),
+            delegation: self.nodes[pos].delegation.clone(),
         };
         // Keep the number of live frame documents within the budget: release
         // the farthest frames the user has not touched before starting this one.
@@ -529,6 +533,13 @@ impl Tree {
         for route in removed { self.detach(route); }
 
         for mut frame in snapshot.frames {
+            // One element per document of the owner's renderer on the chain,
+            // or the report delegates nothing.
+            let containers = std::mem::take(&mut frame.containers);
+            let delegation = Delegation {
+                owner: snapshot.sender.clone(),
+                containers: if containers.len() + inherited.len() == frame.ancestors.len() { containers } else { Vec::new() },
+            };
             frame.scripts_disabled |= scripts_disabled;
             frame.forms_disabled |= forms_disabled;
             // A warped frame's clip is the bounding box of its transformed box: it is
@@ -544,6 +555,7 @@ impl Tree {
                     self.stop(app, idx, pos);
                     continue;
                 }
+                self.nodes[pos].delegation = delegation;
                 let spec = &mut self.nodes[pos].spec;
                 spec.rect = frame.rect;
                 spec.clip = frame.clip;
@@ -571,7 +583,7 @@ impl Tree {
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
             let pos = self.nodes.len();
-            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false });
+            self.nodes.push(Node { owner, spec: frame, delegation, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false });
             self.launch(app, idx, pos, request.unwrap(), 0);
         }
     }
@@ -1075,7 +1087,7 @@ impl Tree {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: false, anchor: RemoteAnchor::Document,
             rect, clip: rect, interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false,
+            forms_disabled: false, origin_sandboxed: false, containers: Vec::new(),
         };
         let document = Document {
             handle, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), frame: None,
@@ -1083,7 +1095,7 @@ impl Tree {
             first_url: Some(url), started: Instant::now(),
         };
         let owner = Route { tab: 1, epoch: 2 };
-        let node = Node { owner, spec, document: Some(document), load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false };
+        let node = Node { owner, spec, delegation: Delegation::default(), document: Some(document), load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false };
         Tree { nodes: vec![node], ..Tree::default() }
     }
 }
@@ -1182,9 +1194,9 @@ mod tests {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url)), placement_only: true, anchor, rect, clip: rect,
             interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false,
+            forms_disabled: false, origin_sandboxed: false, containers: Vec::new(),
         };
-        Node { owner, spec, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
+        Node { owner, spec, delegation: Default::default(), document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
     }
 
     #[test]

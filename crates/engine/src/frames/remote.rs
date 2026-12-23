@@ -1,6 +1,7 @@
 //! A remote frame has a WindowProxy and a layout box here, but no Page,
 //! script realm or raster. Only the browser can connect two renderers.
 use super::*;
+use crate::permissions_policy::{FeatureSet, FrameContainer, MAX_ALLOW, MAX_PERMISSIONS_HEADER};
 use std::cell::{Cell, RefCell};
 
 /// Browser stopped a local frame GET before fetching the cross-site hop.
@@ -278,6 +279,9 @@ pub struct RemoteFrame {
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     pub origin_sandboxed: bool,
+    /// The frame elements from this one up to the owner's root, nearest
+    /// first: the browser decides the permissions policy from them.
+    pub containers: Vec<FrameContainer>,
 }
 
 /// The child addresses an ancestor with (0, 0). In an ancestor's renderer,
@@ -372,6 +376,8 @@ struct RemoteParent {
     scripts_disabled: bool,
     forms_disabled: bool,
     origin_sandboxed: bool,
+    /// The policy features the browser gave this renderer's root.
+    granted: Cell<FeatureSet>,
     // These are synthetic entries in this renderer's own frame registry.
     root: Cell<u64>,
     proxies: RefCell<Vec<u64>>,
@@ -487,12 +493,26 @@ impl Engine {
             siblings: RefCell::default(),
             name: String::new(),
             ancestors, scripts_disabled, forms_disabled: false, origin_sandboxed,
-            root: Cell::new(0), proxies: RefCell::default(),
+            granted: Cell::new(0), root: Cell::new(0), proxies: RefCell::default(),
         });
         if scripts_disabled {
             self.loader.load_scripts = false;
             self.scripting = false;
         }
+    }
+
+    /// The browser's answer to what this embedded document may use; it
+    /// arrives before the document's response.
+    pub fn set_remote_grant(&self, granted: FeatureSet) {
+        if let Some(parent) = self.frame_isolation.as_ref().and_then(|state| state.parent.as_ref()) {
+            parent.granted.set(granted);
+        }
+    }
+
+    pub(crate) fn remote_grant(&self, feature: &str) -> bool {
+        let parent = self.frame_isolation.as_ref().and_then(|state| state.parent.as_ref());
+        crate::permissions_policy::feature_bit(feature)
+            .is_some_and(|(bit, _)| parent.is_some_and(|parent| parent.granted.get() & bit != 0))
     }
 
     /// Set the embedded root's initial window.name before loading its scripts.
@@ -813,7 +833,7 @@ impl Page {
 
     fn collect_root_frames(&self, compositor: bool) -> Vec<RemoteFrame> {
         let mut frames = Vec::new();
-        self.collect_remote_frames(&mut frames, (0.0, 0.0), None, true, compositor);
+        self.collect_remote_frames(&mut frames, (0.0, 0.0), None, true, compositor, &[]);
         frames
     }
 
@@ -847,7 +867,7 @@ impl Page {
         false
     }
 
-    fn collect_remote_frames(&self, out: &mut Vec<RemoteFrame>, origin: (f32, f32), inherited: Option<(Rect, RemoteAnchor)>, interactive: bool, compositor: bool) {
+    fn collect_remote_frames(&self, out: &mut Vec<RemoteFrame>, origin: (f32, f32), inherited: Option<(Rect, RemoteAnchor)>, interactive: bool, compositor: bool, outer: &[FrameContainer]) {
         for frame in &self.frames.children {
             if !self.doc.is_connected(frame.node) { continue; }
             if frame.remote.is_none() && frame.page.as_ref().is_none_or(|p| p.frames.children.is_empty()) {
@@ -876,13 +896,33 @@ impl Page {
                     frame_policy: remote.frame_policy.clone(),
                     rect, clip, anchor, interactive, warped, ancestors: ancestor_origins_of(self),
                     scripts_disabled: remote.scripts_disabled, forms_disabled: remote.forms_disabled, origin_sandboxed: remote.origin_sandboxed,
+                    containers: self.frame_containers(frame.node, outer),
                 });
             } else if let Some(local) = &frame.page {
                 // Only the renderer root's scroll is controlled by the
                 // compositor. Inner scroll offsets stay in the document.
-                local.collect_remote_frames(out, (rect.x, rect.y), Some((clip, anchor)), interactive, false);
+                local.collect_remote_frames(out, (rect.x, rect.y), Some((clip, anchor)), interactive, false, &self.frame_containers(frame.node, outer));
             }
         }
+    }
+
+    /// The frame element at `node`, then `outer`, the elements above this
+    /// document. Too long to report means nothing is delegated.
+    fn frame_containers(&self, node: NodeId, outer: &[FrameContainer]) -> Vec<FrameContainer> {
+        let header = self.permissions_policy.clone();
+        if header.as_ref().is_some_and(|h| h.len() > MAX_PERMISSIONS_HEADER) { return Vec::new(); }
+        let allow = self.doc.attr(node, "allow");
+        let long = allow.as_ref().is_some_and(|a| a.len() > MAX_ALLOW);
+        let declared = declared_frame_origin(self, node);
+        let tuple = declared.len() <= 2048 && (declared.starts_with("https://") || declared.starts_with("http://"));
+        let mut out = vec![FrameContainer {
+            allow: if long { Some(String::new()) } else { allow.map(|a| a.to_string()) },
+            allowfullscreen: !long && self.doc.attr(node, "allowfullscreen").is_some(),
+            declared_origin: if tuple { declared } else { "null".into() },
+            header,
+        }];
+        out.extend_from_slice(outer);
+        out
     }
 
     // Follow the same clips and inverse transforms as normal hit testing.

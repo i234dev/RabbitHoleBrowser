@@ -174,6 +174,10 @@ pub struct KeyInput {
 pub enum ToContent {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteLoaded { id: u64, navigation: u64, document: u64 },
+    /// The browser's answer to which policy features this embedded document
+    /// got from the frames above; sent before its response.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    FrameGrant(rabbithole_engine::FeatureSet),
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
