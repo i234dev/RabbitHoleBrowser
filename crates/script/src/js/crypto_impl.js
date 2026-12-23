@@ -1447,7 +1447,7 @@
   // -------------------------------------------------------- serialization
   const isRsa = (name) => name === 'RSA-OAEP' || name === 'RSA-PSS' || name === 'RSASSA-PKCS1-v1_5';
   const isOkp = (name) => name === 'Ed25519' || name === 'Ed448' || name === 'X25519' || name === 'X448';
-  const isPq = (name) => name[0] === 'M' && name[1] === 'L' && name[2] === '-';
+  const isPq = (name) => name[0] === 'M' && name[1] === 'L';
   function serialize(r) {
     let raw = r.raw, kind = 'bytes';
     const name = r.algorithm.name;
