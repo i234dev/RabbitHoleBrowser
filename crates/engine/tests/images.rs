@@ -363,7 +363,7 @@ mod image_preload {
 
     #[derive(Default)]
     struct Broker {
-        requests: Mutex<Vec<(String, Destination, Option<Url>)>>,
+        requests: Mutex<Vec<(String, Destination, Option<Url>, rabbithole_engine::net::Initiator)>>,
         blocked: Mutex<Vec<String>>,
         gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         burst: Option<(mpsc::Sender<()>, Mutex<bool>, Condvar)>,
@@ -375,7 +375,7 @@ mod image_preload {
                 return Err(FetchError::Http(404));
             }
             let initiator = req.referer.as_ref();
-            self.requests.lock().unwrap().push((req.url.to_string(), req.dest, initiator.cloned()));
+            self.requests.lock().unwrap().push((req.url.to_string(), req.dest, initiator.cloned(), req.client().clone()));
             if let Some((started, open, signal)) = &self.burst {
                 started.send(()).unwrap();
                 let (_guard, wait) = signal.wait_timeout_while(open.lock().unwrap(), Duration::from_secs(10), |open| !*open).unwrap();
