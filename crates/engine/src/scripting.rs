@@ -1915,7 +1915,7 @@ impl HostEnv for EngineEnv<'_> {
     fn permissions_policy_allows(&mut self, feature: &str, default_self: bool) -> bool {
         use crate::permissions_policy::{container_allows, header_allows};
         if self.engine.has_remote_parent() { return true; }
-        let own = crate::frames::page_origin(self.page);
+        let own = crate::frames::policy_origin(self.page);
         // The document's own header, then for each container up the tree its
         // `allow` attribute and the parent's header (for the child's origin).
         let mut ok = header_allows(self.page.permissions_policy.as_deref(), feature, &own, &own, default_self);
@@ -1924,10 +1924,13 @@ impl HostEnv for EngineEnv<'_> {
             // SAFETY: live while this frame runs (see `frames::ancestor_page`).
             let (parent, page) = unsafe { (&*parent, &*child) };
             let Some(node) = parent.frames.children.iter().find(|c| c.id == page.frame_id).map(|c| c.node) else { return false };
-            let (parent_origin, child_origin) = (crate::frames::page_origin(parent), crate::frames::page_origin(page));
+            let (parent_origin, child_origin) = (crate::frames::policy_origin(parent), crate::frames::policy_origin(page));
+            let declared = crate::frames::declared_frame_origin(parent, node);
             ok = ok
-                && header_allows(parent.permissions_policy.as_deref(), feature, &child_origin, &parent_origin, default_self)
-                && container_allows(parent.doc.attr(node, "allow").as_deref(), feature, &parent_origin, &child_origin, default_self);
+                // The parent's header restricts only what it declares: with
+                // nothing declared, the `allow` attribute may delegate.
+                && header_allows(parent.permissions_policy.as_deref(), feature, &child_origin, &parent_origin, false)
+                && container_allows(parent.doc.attr(node, "allow").as_deref(), feature, &parent_origin, &child_origin, &declared, default_self);
             if !ok { return false; }
             child = parent;
         }

@@ -829,6 +829,27 @@ pub(crate) fn page_origin(page: &Page) -> String {
     origin_of(page)
 }
 
+/// The origin a permissions policy compares: an opaque one that has no
+/// identity of its own yet gets the document's.
+pub(crate) fn policy_origin(page: &Page) -> String {
+    let origin = origin_of(page);
+    if origin == "null" { opaque_origin_of(page.frame_id) } else { origin }
+}
+
+/// The origin the frame element at `node` names for its document (`'src'` in
+/// its `allow` attribute): that of `src` against the parent's base URL, the
+/// parent's own for `srcdoc`, `about:blank` and no `src`, opaque ("null")
+/// when sandboxed into one and for URLs that have none.
+pub(crate) fn declared_frame_origin(parent: &Page, node: NodeId) -> String {
+    if parent.frame_origin_sandboxed || lacks_frame_sandbox_permission(&parent.doc, node, "allow-same-origin") {
+        return "null".to_string();
+    }
+    match frame_source(&parent.doc, node, &parent.base_url) {
+        FrameSource::Url(url) if url.scheme != "about" => url.origin(),
+        _ => policy_origin(parent),
+    }
+}
+
 /// The opaque origin of a sandboxed document. It is only equal to itself
 /// (and to the documents that inherit it), never to a tuple origin or to
 /// another opaque one; `serialize_origin` turns it into `"null"`.
