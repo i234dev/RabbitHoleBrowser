@@ -1222,6 +1222,40 @@ impl HostEnv for EngineEnv<'_> {
         }
         LinkedSheet::Text(sheet.applicable(doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks, &origin).unwrap_or_else(|| "".into()))
     }
+    fn imported_sheet(&mut self, frame: Option<u64>, node: NodeId, url: &str) -> rabbithole_script::LinkedSheet {
+        use rabbithole_script::LinkedSheet;
+        let loader = &self.engine.loader;
+        let (load_stylesheets, caches) = (loader.load_stylesheets, loader.caches.clone());
+        let page = match frame {
+            None => &*self.page,
+            Some(id) => match self.scriptable_frame_page(id) {
+                Some(page) => &*page,
+                None => return LinkedSheet::NotLoaded,
+            },
+        };
+        let Some(url) = Url::parse_absolute(url) else { return LinkedSheet::NotLoaded };
+        let origin = crate::frames::serialize_origin(&crate::frames::page_origin(page));
+        // Imports are requested without CORS, so no answer opens the sheet of
+        // another origin. That is told without a look at the cache, which
+        // would tell what other pages have loaded.
+        if !matches!(url.scheme.as_str(), "data" | "file") && url.origin() != origin {
+            return LinkedSheet::NotReadable;
+        }
+        if page.doc.blocked_sheets.contains(&node) || url.scheme == "file" && !page.local_files {
+            return LinkedSheet::NotLoaded;
+        }
+        if !load_stylesheets {
+            return LinkedSheet::Text("".into());
+        }
+        let sheet = caches.lock().unwrap().css.get(&crate::css_key(&url, None, "")).cloned();
+        match sheet {
+            None => LinkedSheet::NotLoaded,
+            Some(sheet) if sheet.failed => LinkedSheet::Text("".into()),
+            // (A redirect may have left the origin.)
+            Some(sheet) if !sheet.readable_by(&url, None, &origin, page.local_files) => LinkedSheet::NotReadable,
+            Some(sheet) => LinkedSheet::Text(sheet.applicable(page.doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks, &origin).unwrap_or_else(|| "".into())),
+        }
+    }
     fn opaque_origin(&self) -> bool { self.page.frame_origin_sandboxed }
     fn author_scripts_disabled(&self) -> bool { self.page.frame_scripts_disabled }
     fn storage_denied(&self) -> bool { crate::frames::storage_origin(self.page).is_none() }

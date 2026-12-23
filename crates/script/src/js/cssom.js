@@ -1833,6 +1833,9 @@
   const linkOwners = new WeakMap();
   const linkOwner = Function.call.bind(WeakMap.prototype.get);
   const setLinkOwner = Function.call.bind(WeakMap.prototype.set);
+  // The same for the sheet of an @import rule: its URL and the element whose
+  // sheet imports it, at whatever depth.
+  const imports = new WeakMap();
 
   // The style sheet of an @import rule (CSSOM): loaded when first read,
   // none when its supports() condition is false.
@@ -1854,18 +1857,29 @@
       get mediaList() { return rule.media; },
       adopters: new Set(), loaded: false, imported: true,
     });
+    const outer = linkOwner(imports, st.sheet);
+    setLinkOwner(imports, child, { __proto__: null, href, data: false, owner: outer ? outer.owner : linkOwner(linkOwners, st.sheet) || parent.owner });
     return (st.childSheet = child);
   }
 
-  // Parses a sheet's rules on first use. A linked sheet's rules exist here
+  // Parses a sheet's rules on first use. A linked or imported sheet's rules exist here
   // only if the host, asked on every access, says its document may read
   // them; it throws the SecurityError otherwise.
   function ensureLoaded(sheet) {
     const st = sheet[S];
     const link = linkOwner(linkOwners, sheet);
-    let text = link === undefined ? null : N.linkedSheetText(link, !st.loaded);
+    const imported = linkOwner(imports, sheet);
+    let text = null;
+    if (link !== undefined) text = N.linkedSheetText(link, !st.loaded);
+    else if (imported !== undefined && !(imported.data && st.loaded)) {
+      const href = imported.href;
+      text = N.importedSheetText(imported.owner, href, !st.loaded);
+      // What a data: URL holds is open to every document for good: its
+      // (maybe very long) address is not taken apart again.
+      imported.data = text !== null && href[0] === 'd' && href[1] === 'a' && href[2] === 't' && href[3] === 'a' && href[4] === ':';
+    }
     if (st.loaded) return;
-    if (link === undefined) text = st.source || '';
+    if (link === undefined && imported === undefined) text = st.source || '';
     else if (text === null) return; // No sheet now: nothing to read yet.
     st.loaded = true;
     st.rules = parseList(text, sheet, null);

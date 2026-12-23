@@ -467,3 +467,75 @@ fn faces_that_differ_in_their_source_stay_apart() {
     until(&e, &mut page, "document.readyState === 'complete'");
     assert_eq!(eval(&e, &mut page, "var a = Array.from(document.fonts); a.length + ' ' + (a[0] !== a[1]) + ' ' + (Array.from(document.fonts)[1] === a[1])"), "2 true true");
 }
+
+/// Walks from an element's sheet through the `@import` rule that comes first
+/// in each sheet, `depth` times.
+const IMPORTS: &str = "function imported(id, depth) { var s = document.getElementById(id).sheet; while (depth--) s = s.cssRules[0].styleSheet; return s; }
+function text(s) { try { return Array.from(s.cssRules).map(r => r.cssText).join(' ') || 'empty'; } catch (e) { return e.name; } } 'ok'";
+
+#[test]
+fn imported_sheets_follow_the_rule_of_linked_ones() {
+    let s = serve(page_with(
+        "<style id=samesite>@import url('{b}/secret.css');</style><style id=crosssite>@import url('{c}/secret.css');</style>
+<style id=cors>@import url('{b}/any.css');</style>
+<style id=away>@import url('/to?{b}/secret.css?away');</style><style id=back>@import url('{b}/to?{a}/own.css?back');</style>
+<style id=own>@import url('/own.css');</style><style id=data>@import url('data:text/css,.data%7B%7D');</style>
+<link rel=stylesheet id=viaown href='/importer.css?{c}/secret.css'>
+<link rel=stylesheet id=nested href='/importer.css?/importer.css?{b}/secret.css'>
+<link rel=stylesheet id=deep href='/importer.css?/importer.css?/own.css'>
+<link rel=stylesheet id=closed href='{c}/importer.css?{a}/own.css'>
+<style id=unfetched>@import url('{c}/never.css') supports(display: grid) print and (width: 1px);</style>",
+    ));
+    let (e, mut page) = load(&format!("{}/page", s.a));
+    until(&e, &mut page, "document.readyState === 'complete'");
+    assert_eq!(eval(&e, &mut page, IMPORTS), "ok");
+    let requests = s.hits.lock().unwrap().len();
+    // (An import asks without CORS: permission in the answer changes nothing.)
+    for (id, depth) in [("samesite", 1), ("crosssite", 1), ("cors", 1), ("away", 1), ("back", 1), ("viaown", 1), ("nested", 2), ("unfetched", 1)] {
+        assert_eq!(eval(&e, &mut page, &format!("every(imported('{id}', {depth}))")), REFUSED, "{id}");
+        // The import rule and its sheet name each other, and nothing else
+        // on either side leads to the rules.
+        assert_eq!(eval(&e, &mut page, &format!("var c = imported('{id}', {depth}), p = imported('{id}', {depth} - 1); [c.ownerNode === null, c.ownerRule === p.cssRules[0], c.parentStyleSheet === p, c.ownerRule.styleSheet === c, every(c.ownerRule.parentStyleSheet.cssRules[0].styleSheet) === every(c)].join()")), "true,true,true,true,true", "{id}");
+        assert!(!eval(&e, &mut page, &format!("text(p) + c.ownerRule.cssText")).contains("TOKEN"), "{id}");
+    }
+    assert_eq!(eval(&e, &mut page, "text(imported('own', 1))"), ".own { color: red; }");
+    assert_eq!(eval(&e, &mut page, "text(imported('data', 1))"), ".data { }");
+    assert_eq!(eval(&e, &mut page, "text(imported('deep', 2))"), ".own { color: red; }");
+    assert_eq!(eval(&e, &mut page, "text(document.getElementById('closed').sheet)"), "SecurityError");
+    assert_eq!(eval(&e, &mut page, "var o = imported('own', 1); o.insertRule('.n{}', 1); o.deleteRule(0); text(o)"), ".n { }");
+    // The rules are applied all the same, and reading asks no server.
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('t')).marginLeft"), "7px");
+    assert_eq!(s.hits.lock().unwrap().len(), requests, "{:?}", s.hits.lock().unwrap());
+}
+
+#[test]
+fn a_sandboxed_document_reads_only_data_imports() {
+    let s = serve(page_with(
+        "<script>onmessage = e => log.push(e.data)</script><iframe sandbox=allow-scripts srcdoc=\"<style id=data>@import url(data:text/css,.data%7B%7D);</style><style id=own>@import url({a}/own.css);</style>
+<script>onload = () => { var r = id => { try { return document.getElementById(id).sheet.cssRules[0].styleSheet.cssRules.length + '' } catch (e) { return e.name } };
+parent.postMessage([r('data'), r('data'), r('own')].join(), '*') }</script>\"></iframe>",
+    ));
+    let (e, mut page) = load(&format!("{}/page", s.a));
+    until(&e, &mut page, "log.length === 1");
+    assert_eq!(eval(&e, &mut page, "log[0]"), "1,1,SecurityError");
+}
+
+#[test]
+fn page_tampering_does_not_open_an_imported_sheet() {
+    let s = serve(page_with("<style id=a>@import url('{b}/secret.css');</style><link rel=stylesheet id=b href='/importer.css?/to?{c}/secret.css'><link rel=stylesheet id=plain href='/own.css'>"));
+    let (e, mut page) = load(&format!("{}/page", s.a));
+    until(&e, &mut page, "document.readyState === 'complete'");
+    assert_eq!(eval(&e, &mut page, IMPORTS), "ok");
+    assert_eq!(eval(&e, &mut page, "var sheets = [imported('a', 1), imported('b', 1)], seen = [], get = WeakMap.prototype.get; WeakMap.prototype.get = function (k) { seen.push(k); return get.call(this, k); };
+        window.URL = function () { return { href: '/own.css', origin: location.origin }; };
+        var sym = s => s[Object.getOwnPropertySymbols(s)[0]];
+        for (const s of sheets) { sym(s).href = '/own.css'; sym(s).loaded = false; sym(s).owner = document.getElementById('plain'); sym(s).constructed = true; } 'ok'"), "ok");
+    for i in 0..2 {
+        assert_eq!(eval(&e, &mut page, &format!("every(sheets[{i}])")), REFUSED, "{i}");
+        assert_eq!(eval(&e, &mut page, &format!("sym(sheets[{i}]).loaded = true; every(sheets[{i}])")), REFUSED, "{i}");
+    }
+    // A sheet made with a replaced `URL` is judged by the address that gave,
+    // so it is not the one the rule names.
+    assert_eq!(eval(&e, &mut page, "seen.filter(k => k instanceof CSSStyleSheet).length + ''"), "0");
+    assert_eq!(eval(&e, &mut page, "var r = document.getElementById('a').sheet.cssRules[0]; sym(r).childSheet = undefined; text(r.styleSheet).indexOf('TOKEN')"), "-1");
+}

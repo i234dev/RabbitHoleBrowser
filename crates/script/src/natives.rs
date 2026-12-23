@@ -260,9 +260,28 @@ fn linked_sheet_loaded(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRes
 /// the element's document may read the sheet's rules; else its text if
 /// `wantText`, and `true` if not. Null while there is no sheet.
 fn linked_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let sheet = linked_sheet(realm, &arg(args, 0))?;
+    sheet_text(realm, sheet, &arg(args, 1))
+}
+
+/// `importedSheetText(ownerElement, url, wantText)`: the same for the sheet
+/// at `url` that the sheet of `ownerElement` imports, directly or not.
+fn imported_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let owner = arg(args, 0);
+    if matches!(owner, Value::Undefined | Value::Null) {
+        return Ok(Value::Null);
+    }
+    let url = arg_str(realm, args, 1)?;
+    let n = target_node(realm, &owner)?;
+    let frame = frame_id_of(n.doc);
+    let sheet = if n.doc == 0 || frame.is_some() { with_env(|env| env.imported_sheet(frame, n.node, &url)) } else { crate::env::LinkedSheet::NotLoaded };
+    sheet_text(realm, sheet, &arg(args, 2))
+}
+
+fn sheet_text(realm: &mut Realm, sheet: crate::env::LinkedSheet, want: &Value) -> JsResult<Value> {
     use crate::env::LinkedSheet;
-    match linked_sheet(realm, &arg(args, 0))? {
-        LinkedSheet::Text(text) => Ok(if realm.to_boolean(&arg(args, 1)) { Value::str(&text) } else { Value::Bool(true) }),
+    match sheet {
+        LinkedSheet::Text(text) => Ok(if realm.to_boolean(want) { Value::str(&text) } else { Value::Bool(true) }),
         LinkedSheet::NotReadable => Err(crate::misc::dom_exception(realm, "SecurityError", "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules")),
         LinkedSheet::NotLoaded => Ok(Value::Null),
     }
@@ -1184,6 +1203,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "sheetRefused", 1, sheet_refused);
     realm.define_method(o, "linkedSheetLoaded", 1, linked_sheet_loaded);
     realm.define_method(o, "linkedSheetText", 2, linked_sheet_text);
+    realm.define_method(o, "importedSheetText", 3, imported_sheet_text);
     realm.define_method(o, "isShadowRoot", 1, is_shadow_root);
     realm.define_method(o, "internalsShadowRoot", 1, crate::shadow::internals_shadow_root);
     realm.define_method(o, "nodeKey", 1, node_key);
