@@ -254,7 +254,9 @@
         return { __proto__: null, t: 'port', id, i: mapGet(ports, v) };
       }
       if (transferableFor(v)) throw cloneError(tagName(v));
-      if (tag === 'Unclonable') throw cloneError(tagName(v));
+      // The standard's serialization refuses these. A scripted call or property
+      // access (`windows`) is not one, and hands them over as plain objects.
+      if (tag === 'Unclonable' && !windows) throw cloneError(tagName(v));
       for (let i = 0; i < unclonable.length; i++) if (inherits(unclonable[i], v)) throw cloneError(tagName(v));
       const props = [];
       const keys = keysOf(v);
@@ -462,6 +464,8 @@
     };
     function updateHistory(replace, args) {
       if (!sameOrigin(id)) throw new DOMException('Cannot access a cross-origin History', 'SecurityError');
+      // The state is serialized; the title and URL arguments are strings.
+      for (let i = 1; i < args.length && i < 3; i++) if (args[i] !== undefined && args[i] !== null) args[i] = `${args[i]}`;
       info(id, 'history', replace, serialize(args));
     }
     const history = {
