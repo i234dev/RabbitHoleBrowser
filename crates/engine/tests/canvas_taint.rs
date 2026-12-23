@@ -1375,7 +1375,9 @@ const DEFERRED: &str = r#"
   const green = d => { for (let i = 0; i < 20 * 10 * 4; i += 4) if (d[i] !== 0 || d[i + 1] !== 255 || d[i + 2] !== 0 || d[i + 3] !== 255) return 'pixel-' + d.slice(i, i + 4).join('-'); return 'green'; };
   const drawn = from => { const x = canvas().getContext('2d'); x.drawImage(from, 0, 0); return green(x.getImageData(0, 0, 20, 10).data); };
   const ways = {
-    readPixels: () => { const p = new Uint8Array(20 * 10 * 4); gl.readPixels(0, 0, 20, 10, gl.RGBA, gl.UNSIGNED_BYTE, p); return green(p); },
+    // (The presented frame has left the drawing buffer: draw it again, from
+    // the texture as it was uploaded.)
+    readPixels: () => { gl.clear(gl.COLOR_BUFFER_BIT); gl.drawArrays(gl.TRIANGLES, 0, 3); const p = new Uint8Array(20 * 10 * 4); gl.readPixels(0, 0, 20, 10, gl.RGBA, gl.UNSIGNED_BYTE, p); return green(p); },
     getImageData: () => drawn(c),
     toDataURL: async () => drawn(await image(c.toDataURL())),
     toBlob: async () => drawn(await createImageBitmap(await new Promise(r => c.toBlob(r)))),
