@@ -281,7 +281,10 @@ fn a_page_that_keeps_making_canvases_stays_flat() {
     // (Holding no more than this of what was made: the rest was given back.)
     assert!(peak <= hard, "{peak} MiB held");
     let made = 3 * PER_KIND as u64 * 16;
-    assert!(requests >= made / hard - 1, "{requests} collections asked for at the growth step");
+    // (The test switch collects before every allocation: no step is reached.)
+    if std::env::var_os("RH_CANVAS_COLLECT").is_none() {
+        assert!(requests >= made / hard - 1, "{requests} collections asked for at the growth step");
+    }
     if std::env::var_os("RH_GC_STRESS").is_none() {
         assert!(peak <= 224, "{peak} MiB held");
     }
