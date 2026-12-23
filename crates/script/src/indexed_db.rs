@@ -1047,3 +1047,20 @@ mod tests {
         assert!(Arc::ptr_eq(&pinned, &updated));
     }
 }
+
+/// idbSplice(list, start, deleteCount[, item]): changes one of the module's own
+/// record lists without consulting anything the page can replace.
+pub(crate) fn splice(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let done = match args.first().and_then(Value::as_object) {
+        Some(list) => {
+            let at = realm.to_number(args.get(1).cloned().unwrap_or(Value::Undefined))? as usize;
+            let count = realm.to_number(args.get(2).cloned().unwrap_or(Value::Undefined))? as usize;
+            rabbithole_js::builtins::array::splice_dense(realm, list, at, count, args.get(3..).unwrap_or_default())
+        }
+        None => false,
+    };
+    if !done {
+        return Err(realm.throw_type_error("Invalid record list"));
+    }
+    Ok(Value::Undefined)
+}

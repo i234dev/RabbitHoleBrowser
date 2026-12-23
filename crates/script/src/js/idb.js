@@ -8,7 +8,7 @@
   // Internal state keys shared by the realms of the agent (see agentSymbol).
   // (Loaded lazily, after __rhNative left the global: the bindings carry it.)
   const agentSymbol = (name) => (bindings.N && bindings.N.agentSymbol) ? bindings.N.agentSymbol(name) : Symbol(name);
-  const { g, N, EventTarget, Symbol, Map, defineProperty, cloneCodec, stringify, parse } = bindings;
+  const { g, N, EventTarget, Symbol, Map, defineProperty, cloneCodec, stringify, parse, mapGet, mapSet, mapForEach, setForEach, structuredCopy } = bindings;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -30,7 +30,7 @@
   }
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
   // Own data properties without invoking setters inherited from Object.prototype.
-  const append = (a, v) => defineProperty(a, a.length, { value: v, writable: true, enumerable: true, configurable: true });
+  const append = (a, v) => defineProperty(a, a.length, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
   const lengths = (C, table) => { for (const k of Object.keys(table)) defineProperty(C.prototype[k], 'length', { value: table[k], configurable: true }); };
   // [EnforceRange] unsigned long.
   function enforceRange(v, what) {
@@ -220,8 +220,14 @@
       }])),
     };
   }
-  function encodeStores(stores, names = stores.keys()) {
-    return Array.from(names, (name) => [stringify(name), cloneCodec.serialize(stores.get(name))]);
+  // Stored data is encoded and decoded without any function a page can
+  // replace: it never holds the encoded form.
+  function encodeStores(stores, names) {
+    const out = [];
+    const add = (name) => append(out, [stringify(name), cloneCodec.serialize(mapGet(stores, name))]);
+    if (names === undefined) mapForEach(stores, (_, name) => add(name));
+    else setForEach(names, add);
+    return out;
   }
   N.listenIdb((connection, oldVersion, newVersion) => {
     const db = connections.get(connection);
@@ -237,7 +243,7 @@
       db.dispatchEvent(new g.IDBVersionChangeEvent('versionchange', { oldVersion, newVersion }));
     }
   });
-  const deepCopy = (v) => g.structuredClone(v);
+  const deepCopy = (v) => structuredCopy(v);
   // Structured clone with the transaction inactive, as the spec requires.
   function cloneInactive(tx, v) {
     const st = tx[S];
@@ -277,10 +283,36 @@
     for (const e of entries) {
       let i = lowerBoundIdx(idx.records, e.key);
       while (i < idx.records.length && cmp(idx.records[i].key, e.key) === 0 && cmp(idx.records[i].primaryKey, e.primaryKey) < 0) i++;
-      idx.records.splice(i, 0, e);
+      insertAt(idx.records, i, e);
     }
   }
-  function indexRemovePrimary(idx, primaryKey) { idx.records = idx.records.filter((r) => cmp(r.primaryKey, primaryKey) !== 0); }
+  // Stored records never pass through a page's array methods: lists are read
+  // by index and changed by a native splice.
+  const insertAt = (list, at, item) => N.idbSplice(list, at, 0, item);
+  // Removes, a run at a time, the items `test` accepts.
+  function removeWhere(list, test) {
+    let end = list.length;
+    for (let i = end - 1; i >= 0; i--) {
+      if (test(list[i])) continue;
+      if (end > i + 1) N.idbSplice(list, i + 1, end - i - 1);
+      end = i;
+    }
+    if (end > 0) N.idbSplice(list, 0, end);
+  }
+  // The entries of one record. Every entry is looked at, so numbers and
+  // strings, which are equal only when identical, are compared in place.
+  function indexRemovePrimary(idx, primaryKey) {
+    const list = idx.records, plain = typeof primaryKey !== 'object';
+    for (let i = list.length - 1; i >= 0; i--) {
+      const key = list[i].primaryKey;
+      if (plain ? key === primaryKey : cmp(key, primaryKey) === 0) N.idbSplice(list, i, 1);
+    }
+  }
+  function copyRange(list, from, to) {
+    const out = [];
+    for (let i = from; i < to && i < list.length; i++) append(out, list[i]);
+    return out;
+  }
 
   // ---------------------------------------------------------- requests
   class IDBRequest extends EventTarget {
@@ -668,10 +700,18 @@
     let upgradeStores;
     try {
       if (status === 'upgrade') {
-        upgradeStores = new Map(records.map(([key, data]) => [parse(key), cloneCodec.deserialize(data)]));
-        db[S].metadata = new Map(Array.from(upgradeStores, ([key, store]) => [key, storeSchema(store)]));
+        upgradeStores = new Map();
+        const metadata = new Map();
+        for (let i = 0; i < records.length; i++) {
+          const name = parse(records[i][0]), store = cloneCodec.deserialize(records[i][1]);
+          mapSet(upgradeStores, name, store);
+          mapSet(metadata, name, storeSchema(store));
+        }
+        db[S].metadata = metadata;
       } else {
-        db[S].metadata = new Map(records.map(([key, data]) => [parse(key), storeSchema(cloneCodec.deserialize(data))]));
+        const metadata = new Map();
+        for (let i = 0; i < records.length; i++) mapSet(metadata, parse(records[i][0]), storeSchema(cloneCodec.deserialize(records[i][1])));
+        db[S].metadata = metadata;
       }
     } catch (error) {
       db.close();
@@ -784,13 +824,16 @@
     let l = list;
     if (direction === 'nextunique' || direction === 'prevunique') {
       const out = [];
-      for (const e of l) if (!out.length || cmp(out[out.length - 1].key, e.key) !== 0) out.push(e);
+      for (let i = 0; i < l.length; i++) if (!out.length || cmp(out[out.length - 1].key, l[i].key) !== 0) append(out, l[i]);
       l = out;
     }
-    return direction === 'prev' || direction === 'prevunique' ? l.slice().reverse() : l;
+    if (direction !== 'prev' && direction !== 'prevunique') return l;
+    const reversed = [];
+    for (let i = l.length - 1; i >= 0; i--) append(reversed, l[i]);
+    return reversed;
   }
   function recordsIn(list, r, field = 'key') {
-    if (!r) return list.slice();
+    if (!r) return copyRange(list, 0, list.length);
     const st = r[S];
     let i = st.lower === undefined ? 0 : lowerBoundIdx(list, st.lower, field);
     const out = [];
@@ -798,21 +841,34 @@
       const k = list[i][field];
       if (st.lower !== undefined && st.lowerOpen && cmp(k, st.lower) === 0) continue;
       if (st.upper !== undefined) { const c = cmp(k, st.upper); if (c > 0 || (c === 0 && st.upperOpen)) break; }
-      out.push(list[i]);
+      append(out, list[i]);
     }
     return out;
   }
   // The generator's current number after `key` was used; past 2^53 it can no longer
   // produce keys (2^53 + 1 is not representable, so it is marked with Infinity).
   const nextGenerated = (key) => (key >= 9007199254740992 ? Infinity : key + 1);
+  const within = (st, k) => {
+    if (st.lower !== undefined) { const c = cmp(k, st.lower); if (c < 0 || (c === 0 && st.lowerOpen)) return false; }
+    if (st.upper !== undefined) { const c = cmp(k, st.upper); if (c > 0 || (c === 0 && st.upperOpen)) return false; }
+    return true;
+  };
+  // The records are sorted by key, so the deleted ones are one slice of them.
+  // An index is sorted by its own key: it takes one pass.
   function deleteRange(store, r) {
-    const s = storeData(store);
-    const matches = recordsIn(s.records, r);
-    for (const rec of matches) {
-      s.records.splice(s.records.indexOf(rec), 1);
-      for (const idx of activeIndexes(s)) indexRemovePrimary(idx, rec.key);
+    const s = storeData(store), st = r[S], list = s.records;
+    let start = st.lower === undefined ? 0 : lowerBoundIdx(list, st.lower);
+    if (st.lowerOpen && start < list.length && st.lower !== undefined && cmp(list[start].key, st.lower) === 0) start++;
+    let end = st.upper === undefined ? list.length : lowerBoundIdx(list, st.upper);
+    if (!st.upperOpen && end < list.length && st.upper !== undefined && cmp(list[end].key, st.upper) === 0) end++;
+    if (end <= start) return;
+    const only = end - start === 1 ? list[start] : undefined;
+    N.idbSplice(list, start, end - start);
+    for (const idx of activeIndexes(s)) {
+      if (only) indexRemovePrimary(idx, only.key);
+      else removeWhere(idx.records, (e) => within(st, e.primaryKey));
     }
-    if (matches.length) markStoreDirty(store);
+    markStoreDirty(store);
   }
   // `value` is already a clone. `key` is undefined when the key generator has to supply it.
   function putRecord(store, value, key, noOverwrite) {
@@ -838,7 +894,7 @@
       }
     }
     if (exists) { s.records[i] = { key, value }; for (const idx of activeIndexes(s)) indexRemovePrimary(idx, key); }
-    else s.records.splice(i, 0, { key, value });
+    else insertAt(s.records, i, { key, value });
     for (const [idx, entries] of indexes) indexInsert(idx, entries);
     s.gen = generator;
     markStoreDirty(store);
@@ -920,9 +976,9 @@
     }
     get(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('get', query, (s, r) => { const rec = recordsIn(s.records, r)[0]; return rec ? deepCopy(rec.value) : undefined; }, true); }
     getKey(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('getKey', query, (s, r) => { const rec = recordsIn(s.records, r)[0]; return rec ? rec.key : undefined; }, true); }
-    getAll(query, count) { const a = getAllArgs(query, count); return this._read('getAll', a.query, (s, r) => limit(ordered(recordsIn(s.records, r), a.direction), a.count).map((x) => deepCopy(x.value))); }
-    getAllKeys(query, count) { const a = getAllArgs(query, count); return this._read('getAllKeys', a.query, (s, r) => limit(ordered(recordsIn(s.records, r), a.direction), a.count).map((x) => x.key)); }
-    getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, r) => limit(ordered(recordsIn(s.records, r), a.direction), a.count).map((x) => make(IDBRecord, { key: x.key, primaryKey: x.key, value: deepCopy(x.value) }))); }
+    getAll(query, count) { const a = getAllArgs(query, count); return this._read('getAll', a.query, (s, r) => mapList(limit(ordered(recordsIn(s.records, r), a.direction), a.count), (x) => deepCopy(x.value))); }
+    getAllKeys(query, count) { const a = getAllArgs(query, count); return this._read('getAllKeys', a.query, (s, r) => mapList(limit(ordered(recordsIn(s.records, r), a.direction), a.count), (x) => x.key)); }
+    getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, r) => mapList(limit(ordered(recordsIn(s.records, r), a.direction), a.count), (x) => make(IDBRecord, { key: x.key, primaryKey: x.key, value: deepCopy(x.value) }))); }
     count(query) { return this._read('count', query, (s, r) => recordsIn(s.records, r).length); }
     _read(what, query, fn, needKey) {
       storeMetadata(this);
@@ -962,7 +1018,8 @@
       const handle = storeIndex(this, name, idx);
       // The index is populated once the requests queued before it have run.
       schedule(this[S].tx, null, () => {
-        for (const rec of s.records) {
+        for (let n = 0; n < s.records.length; n++) {
+        const rec = s.records[n];
           const entries = indexEntries(idx, rec.value, rec.key);
           if (idx.unique) for (const e of entries) {
             const j = lowerBoundIdx(idx.records, e.key);
@@ -992,7 +1049,13 @@
     }
   }
   tag(IDBObjectStore, 'IDBObjectStore');
-  const limit = (l, count) => (count === undefined || count === 0 ? l : l.slice(0, count >>> 0));
+  // Stored records never pass through a page's array methods.
+  const mapList = (list, convert) => {
+    const out = [];
+    for (let i = 0; i < list.length; i++) append(out, convert(list[i]));
+    return out;
+  };
+  const limit = (l, count) => (count === undefined || count === 0 ? l : copyRange(l, 0, count >>> 0));
 
   class IDBIndex {
     constructor() { ILLEGAL(); }
@@ -1019,9 +1082,9 @@
     get unique() { return this[S].record.unique; }
     get(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('get', query, (s, idx, r) => { const e = recordsIn(idx.records, r)[0]; if (!e) return undefined; const rec = s.records[lowerBoundIdx(s.records, e.primaryKey)]; return deepCopy(rec.value); }, true); }
     getKey(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('getKey', query, (s, idx, r) => { const e = recordsIn(idx.records, r)[0]; return e ? e.primaryKey : undefined; }, true); }
-    getAll(query, count) { const a = getAllArgs(query, count); return this._read('getAll', a.query, (s, idx, r) => limit(ordered(recordsIn(idx.records, r), a.direction), a.count).map((e) => deepCopy(s.records[lowerBoundIdx(s.records, e.primaryKey)].value))); }
-    getAllKeys(query, count) { const a = getAllArgs(query, count); return this._read('getAllKeys', a.query, (s, idx, r) => limit(ordered(recordsIn(idx.records, r), a.direction), a.count).map((e) => e.primaryKey)); }
-    getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, idx, r) => limit(ordered(recordsIn(idx.records, r), a.direction), a.count).map((e) => make(IDBRecord, { key: e.key, primaryKey: e.primaryKey, value: deepCopy(s.records[lowerBoundIdx(s.records, e.primaryKey)].value) }))); }
+    getAll(query, count) { const a = getAllArgs(query, count); return this._read('getAll', a.query, (s, idx, r) => mapList(limit(ordered(recordsIn(idx.records, r), a.direction), a.count), (e) => deepCopy(s.records[lowerBoundIdx(s.records, e.primaryKey)].value))); }
+    getAllKeys(query, count) { const a = getAllArgs(query, count); return this._read('getAllKeys', a.query, (s, idx, r) => mapList(limit(ordered(recordsIn(idx.records, r), a.direction), a.count), (e) => e.primaryKey)); }
+    getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, idx, r) => mapList(limit(ordered(recordsIn(idx.records, r), a.direction), a.count), (e) => make(IDBRecord, { key: e.key, primaryKey: e.primaryKey, value: deepCopy(s.records[lowerBoundIdx(s.records, e.primaryKey)].value) }))); }
     count(query) { return this._read('count', query, (s, idx, r) => recordsIn(idx.records, r).length); }
     _read(what, query, fn, needKey) {
       const store = this[S].store, tx = store[S].tx;
