@@ -716,3 +716,20 @@ fn an_image_the_transition_lacks_is_styled_by_the_rules_alone() {
     "#);
     assert_eq!(r, "rgb(0, 0, 255) none");
 }
+
+#[test]
+fn an_escaped_star_names_a_group_and_is_not_the_wildcard() {
+    let (e, mut page) = load(
+        "<!doctype html><style>#a { view-transition-name: card; }
+        ::view-transition-group(*) { outline-color: rgb(1, 2, 3); }
+        ::view-transition-group(\\*) { outline-color: rgb(4, 5, 6); }</style><div id=a></div>",
+    );
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition();
+        t.ready.then(() => {
+            const color = (name) => getComputedStyle(document.documentElement, `::view-transition-group(${name})`).outlineColor;
+            window.result = [color('card'), color('\\*')].join(' ');
+        });
+    "#);
+    assert_eq!(r, "rgb(1, 2, 3) rgb(4, 5, 6)");
+}

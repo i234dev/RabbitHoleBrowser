@@ -5561,7 +5561,8 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     // CSSOM `getComputedStyle`: only an argument starting with a colon is
     // a pseudo-element selector; any other is ignored.
     let text = if matches!(arg(args, 1).v(), V::Null | V::Undefined) { String::new() } else { arg_str(realm, args, 1)? };
-    let text = if text.starts_with(':') { unescape_pseudo(&text) } else { String::new() };
+    let written = text;
+    let text = if written.starts_with(':') { unescape_pseudo(&written) } else { String::new() };
     let lower = text.to_ascii_lowercase();
     let pseudo = match lower.as_str() {
         "" => None,
@@ -5577,7 +5578,10 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
         "::search-text" => Some(PseudoElement::SearchText),
         "::spelling-error" => Some(PseudoElement::SpellingError),
         "::grammar-error" => Some(PseudoElement::GrammarError),
-        name if name.starts_with("::view-transition") => rabbithole_css::selector::parse_view_transition_pseudo(&text),
+        name if name.starts_with("::view-transition") => {
+            // (As written: an escaped `*` is a name, not the wildcard.)
+            rabbithole_css::selector::parse_view_transition_pseudo(&written)
+        }
         name => highlight_pseudo_name(name).map(|n| PseudoElement::Highlight(rabbithole_css::selector::highlight_atom(&n))),
     };
     // A pseudo-element argument this engine does not know has no style.
