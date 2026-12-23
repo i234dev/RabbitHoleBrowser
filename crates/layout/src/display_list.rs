@@ -2829,7 +2829,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if let Some(p) = b.col_pieces.as_deref().filter(|_| self.piece_geom.is_none()) {
             // Broken across columns: each fragment is a slice of the
             // unfragmented box (`box-decoration-break: slice`).
-            for piece in &p.pieces {
+            for (index, piece) in p.pieces.iter().enumerate() {
                 if let Some(node) = in_flow_block {
                     self.record_inline_shadow_hosts(piece.rect, node, &[]);
                 }
@@ -2852,7 +2852,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     };
                     (border, inset(p.border, p.padding), inset(p.border, p.content))
                 } else {
-                    let clip = Rect::new(piece.rect.x - 1.0e4, piece.rect.y, piece.rect.w + 2.0e4, piece.rect.h);
+                    // The box's own start and end are not cuts: its shadows
+                    // spill past them.
+                    let shadowed = !b.style.box_shadow.is_empty();
+                    let above = if shadowed && index == 0 { 1.0e4 } else { 0.0 };
+                    let below = if shadowed && index + 1 == p.pieces.len() { 1.0e4 } else { 0.0 };
+                    let clip = Rect::new(piece.rect.x - 1.0e4, piece.rect.y - above, piece.rect.w + 2.0e4, piece.rect.h + above + below);
                     self.list.push(DisplayItem::PushClip(clip));
                     (p.border, p.padding, p.content)
                 };
@@ -4031,6 +4036,26 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.list.push(DisplayItem::PopLayer(opacity));
     }
 
+    /// The box shadows of an inline box fragment. `cut` names the broken
+    /// (left, right) sides of a sliced one: its shadows are those of a box
+    /// that goes on past them, cut off there (`box-decoration-break: slice`).
+    fn paint_fragment_shadows(&mut self, geom: &BoxGeometry, shadows: &[Shadow], cut: Option<(bool, bool)>, inset: bool) {
+        let Some((left, right)) = cut else {
+            background::paint_box_shadows(self.list, geom, shadows, inset);
+            return;
+        };
+        let reach = shadows.iter().map(|s| s.x.abs() + s.y.abs() + s.spread.abs() + 2.0 * s.blur).fold(1.0, f32::max);
+        let (before, after) = (if left { 2.0 * reach } else { 0.0 }, if right { 2.0 * reach } else { 0.0 });
+        let widen = |r: Rect| Rect::new(r.x - before, r.y, r.w + before + after, r.h);
+        let longer = BoxGeometry { border: widen(geom.border), padding: widen(geom.padding), ..*geom };
+        let b = geom.border;
+        let from = if left { b.x } else { b.x - 1.0e4 };
+        let to = if right { b.right() } else { b.right() + 1.0e4 };
+        self.list.push(DisplayItem::PushClip(Rect::new(from, b.y - 1.0e4, to - from, b.h + 2.0e4)));
+        background::paint_box_shadows(self.list, &longer, shadows, inset);
+        self.list.push(DisplayItem::PopClip);
+    }
+
     fn paint_lines_only(&mut self, b: &'t LayoutBox) {
         for (index, line) in b.lines.iter().enumerate() {
             if !self.visible(&line.rect) && !line.rect.is_empty() && line.fragments.iter().all(|f| !self.visible(&f.rect)) {
@@ -4079,7 +4104,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                             scrolled: None,
                         };
                         let vp = Rect::new(self.ctx.page_scroll.0, self.ctx.page_scroll.1, self.ctx.viewport_width, self.ctx.viewport_height);
-                        background::paint_box_shadows(self.list, &geom, &style.box_shadow, false);
+                        let cut = (!style.box_shadow.is_empty() && !(*left_edge && *right_edge)).then_some((!*left_edge, !*right_edge));
+                        self.paint_fragment_shadows(&geom, &style.box_shadow, cut, false);
                         if shaped {
                             let path = rabbithole_style::shapes::corner_shaped_path(f.rect, shaped_radii, style.corner_shape);
                             self.list.push(DisplayItem::PushClipPath {
@@ -4101,7 +4127,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         } else {
                             background::paint_backgrounds(self.list, &geom, style, self.ctx.background_images, vp);
                         }
-                        background::paint_box_shadows(self.list, &geom, &style.box_shadow, true);
+                        self.paint_fragment_shadows(&geom, &style.box_shadow, cut, true);
                         if style.has_visible_border() {
                             let bs = style.border_style;
                             let bc = style.border_color;

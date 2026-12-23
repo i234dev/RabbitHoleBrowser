@@ -272,3 +272,16 @@ fn box_shadows_of_sharp_holes_and_empty_boxes() {
     assert_eq!(rgb(&e, &p, 21, 21), GREEN);
     assert_eq!(rgb(&e, &p, 50, 200), GREEN);
 }
+
+#[test]
+fn sliced_box_shadow_spills_past_the_last_column_fragment() {
+    let mut e = engine(false);
+    let p = load(
+        &mut e,
+        r#"<!doctype html><style>body { margin: 0 }</style><div style="margin:50px; columns:3; column-fill:auto; gap:20px; width:340px; height:100px">
+        <div style="box-shadow:5px 5px black; height:300px"></div></div>"#,
+    );
+    assert_eq!(rgb(&e, &p, 340, 152), BLACK);
+    // The first column's bottom is a cut: no shadow below it.
+    assert_eq!(rgb(&e, &p, 100, 152), WHITE);
+}
