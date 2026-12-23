@@ -146,7 +146,9 @@ struct Caches {
 /// Who may read the pixels of an image `response` that came through `urls`,
 /// asked for with the CORS request (`Origin`, credentials) `cors`.
 fn image_access(response: &Response, urls: &[Url], cors: Option<(String, bool)>) -> Arc<ImageAccess> {
-    let origins: Vec<String> = urls.iter().chain([&response.url]).filter(|u| u.is_http()).map(Url::origin).collect();
+    // Only `data:` and `blob:` are nobody's: a `file:` or any other URL
+    // has an opaque origin, which no document shares.
+    let origins: Vec<String> = urls.iter().chain([&response.url]).filter(|u| !matches!(u.scheme.as_str(), "data" | "blob")).map(Url::origin).collect();
     let cors = cors.map(|(origin, credentials)| {
         let granted = rabbithole_net::cors::cors_check(&response.headers, &origin, credentials).is_ok();
         (origin, credentials, granted)
@@ -380,6 +382,9 @@ pub struct Loader {
     pub device_pixel_ratio: f32,
     /// Page whose subresources are being fetched (referer / Sec-Fetch-Site).
     pub initiator: Option<Url>,
+    /// That page's origin, serialized, when bound to one (an opaque origin
+    /// is `null`, and a sandboxed document's is not its URL's).
+    origin: Option<String>,
     /// That page's referrer policy (`None`: the default policy).
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
     /// Policies of its elements' `referrerpolicy` attributes, by URL.
@@ -564,7 +569,7 @@ impl Loader {
     /// new document binds its own).
     pub(crate) fn bound_to_frames_of(&self, page: &Page) -> Loader {
         let initiator = page.srcdoc.as_ref().map(|s| s.fallback_base.clone()).unwrap_or_else(|| page.location_url());
-        Loader { initiator: Some(initiator), referrer_policy: Some(page.referrer_policy), element_referrer_policies: Arc::default(), ..self.clone() }
+        Loader { initiator: Some(initiator), origin: Some(frames::serialize_origin(&frames::page_origin(page))), referrer_policy: Some(page.referrer_policy), element_referrer_policies: Arc::default(), ..self.clone() }
     }
 
     /// Bind to `page` for its subresource requests.
@@ -574,6 +579,7 @@ impl Loader {
         let initiator = page.srcdoc.as_ref().map(|s| s.fallback_base.clone()).unwrap_or_else(|| page.location_url());
         Loader {
             initiator: Some(initiator),
+            origin: Some(frames::serialize_origin(&frames::page_origin(page))),
             referrer_policy: Some(page.referrer_policy),
             element_referrer_policies: Arc::new(element_referrer_policies(&page.doc, &page.base_url)),
             ..self.clone()
@@ -792,6 +798,7 @@ impl Default for Loader {
             max_fonts: 24,
             device_pixel_ratio: 1.0,
             initiator: None,
+            origin: None,
             referrer_policy: None,
             element_referrer_policies: Arc::default(),
             prefetch_images: true,
@@ -868,7 +875,7 @@ impl Loader {
         // Subresources follow the response's Referrer-Policy (a <meta
         // name=referrer> found while loading overrides it).
         let header_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
-        let bound = Loader { initiator: Some(resp.url.clone()), referrer_policy: header_policy, element_referrer_policies: Arc::default(), ..self.clone() };
+        let bound = Loader { initiator: Some(resp.url.clone()), origin: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), ..self.clone() };
         bound.load_response_bound(resp, viewport)
     }
 
@@ -972,6 +979,7 @@ impl Loader {
         let initiator = if srcdoc && fallback_base.as_ref().is_some_and(|b| b.is_http()) { fallback_base.clone() } else { Some(url.clone()) };
         let bound = Loader {
             initiator,
+            origin: None,
             referrer_policy: document_referrer_policy(&doc).or(inherited),
             element_referrer_policies: Arc::new(element_referrer_policies(&doc, &base)),
             ..self.clone()
@@ -1539,8 +1547,13 @@ impl Loader {
     }
 
     pub(crate) fn needs_cors_request(&self, image: Option<&Image>, cors: Option<bool>) -> bool {
-        let (Some(access), Some(credentials), Some(initiator)) = (image.and_then(|i| i.access.as_ref()), cors, self.initiator.as_ref()) else { return false };
-        access.needs_cors_request(&initiator.origin(), credentials)
+        let (Some(access), Some(credentials), Some(origin)) = (image.and_then(|i| i.access.as_ref()), cors, self.client_origin()) else { return false };
+        access.needs_cors_request(&origin, credentials)
+    }
+
+    /// The origin its CORS image requests are made for.
+    fn client_origin(&self) -> Option<String> {
+        self.origin.clone().or_else(|| self.initiator.as_ref().map(Url::origin))
     }
 
     /// A display variant `new` replaced `old` in a page: when the shared
@@ -1629,7 +1642,7 @@ impl Loader {
         let t0 = std::time::Instant::now();
         let on_worker = worker_hints.is_some() && to_fetch.len() == 1;
         // The `Origin` of the CORS requests among them.
-        let client = self.initiator.as_ref().filter(|u| u.is_http()).map(Url::origin);
+        let client = self.client_origin();
         let requests: Vec<(Request, Option<(String, bool)>)> = to_fetch.iter().map(|url| {
             let mut request = Request::get(url.clone()).with_dest(Destination::Image).with_referrer_policy(self.subresource_policy(url));
             request.referer = self.initiator.clone();

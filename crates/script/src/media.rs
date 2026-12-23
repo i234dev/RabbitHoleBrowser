@@ -312,7 +312,7 @@ impl ByteFetcher for NetFetcher {
         let (resp, urls) = self.fetcher.request_stream_with_url_list(&req).map_err(|e| e.to_string())?;
         // HTML "origin-clean": one response of another origin without CORS
         // approval, and the pictures cannot be read back.
-        let cross_origin = urls.iter().chain([&resp.url]).any(|u| u.is_http() && (self.origin == "null" || u.origin() != self.origin));
+        let cross_origin = urls.iter().chain([&resp.url]).any(|u| !matches!(u.scheme.as_str(), "data" | "blob") && (self.origin == "null" || u.origin() != self.origin));
         if cross_origin && !self.credentials.is_some_and(|c| rabbithole_net::cors::cors_check(&resp.headers, &self.origin, c).is_ok()) {
             self.unreadable.store(true, Ordering::Relaxed);
         }

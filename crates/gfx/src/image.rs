@@ -50,9 +50,9 @@ pub struct Image {
 /// HTML "origin-clean" for the response an image was decoded from.
 #[derive(Debug)]
 pub struct ImageAccess {
-    /// The origin of every HTTP(S) URL of the response: the request's,
-    /// each redirect target and the final one. Empty for a resource no
-    /// server had a part in (`data:`, `blob:`), which every document may
+    /// The origin of every URL of the response: the request's, each
+    /// redirect target and the final one (`null`: opaque, such as
+    /// `file:`). Empty for a resource no server had a part in (`data:`, `blob:`), which every document may
     /// read.
     pub origins: Vec<String>,
     /// The CORS request it answered: (`Origin` sent, with credentials), and

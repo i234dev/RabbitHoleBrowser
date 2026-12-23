@@ -999,7 +999,8 @@
     if (isA(image, HTMLImageElement) || isA(image, HTMLVideoElement)) {
       return N.imageReadable(image, image.getAttribute('crossorigin'));
     }
-    return true;
+    // Pixels the script brought itself; anything else is unknown.
+    return image instanceof ImageData || image instanceof g.Blob;
   }
   // The color space of a CanvasImageSource's pixels.
   function sourceSpace(image) {
@@ -1285,8 +1286,7 @@
     if (rw === 0 || rh === 0) return Promise.reject(domError(`The resize ${rw === 0 ? 'width' : 'height'} is 0.`, 'InvalidStateError'));
     if (source instanceof ImageBitmap && source[S].closed) return Promise.reject(domError('The image source is detached.', 'InvalidStateError'));
     if (source === null || source === undefined || typeof source !== 'object') return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'."));
-    const build = (px, space) => {
-      const clean = source instanceof g.Blob || source instanceof ImageData || sourceOriginClean(source);
+    const build = (px, space, clean) => {
       let [sx, sy, sw, sh] = crop || [0, 0, px.width, px.height];
       if (sw < 0) { sx += sw; sw = -sw; }
       if (sh < 0) { sy += sh; sh = -sh; }
@@ -1333,7 +1333,12 @@
       } finally { N.canvasFree(id); }
     };
     return new Promise((resolve, reject) => {
-      const finish = (px, space) => setTimeout(() => { try { resolve(build(px, space)); } catch (e) { reject(e); } }, 0);
+      // (The answer belongs to the pixels taken now: the source may show
+      // something else when the bitmap is made.)
+      const finish = (px, space) => {
+        const clean = sourceOriginClean(source);
+        setTimeout(() => { try { resolve(build(px, space, clean)); } catch (e) { reject(e); } }, 0);
+      };
       try {
         if (source instanceof g.Blob) {
           source.arrayBuffer().then((buf) => {

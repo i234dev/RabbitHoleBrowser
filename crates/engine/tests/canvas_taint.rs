@@ -92,10 +92,15 @@ fn run(cases: &str) -> String {
             _ => missing(),
         }
     });
+    collect(&format!("{origin}/"))
+}
+
+/// Loads `url` and waits for its `done`; returns `out` sorted.
+fn collect(url: &str) -> String {
     let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
     engine.scripting = true;
     engine.loader.load_scripts = true;
-    let mut page = engine.load(&format!("{origin}/"), rabbithole_engine::Viewport { width: 640.0, height: 480.0 }).unwrap();
+    let mut page = engine.load(url, rabbithole_engine::Viewport { width: 640.0, height: 480.0 }).unwrap();
     let end = Instant::now() + Duration::from_secs(20);
     while engine.eval_in_page(&mut page, "done") != "true" {
         assert!(Instant::now() < end, "did not finish: {} {:?}", engine.eval_in_page(&mut page, "out.join(' ')"), page.take_console());
@@ -279,6 +284,12 @@ fn video_frames_and_posters_follow_their_responses() {
         "own:read plain:no redirected:no denied:no blob:read");
 }
 
+/// Per source: the frame's image drawn by the parent and by the frame, the
+/// parent's image drawn by the frame, then each one's canvas by the other.
+/// (Elements and canvases of another realm are not canvas sources here yet:
+/// every cross-realm read is refused as a whole.)
+const FRAME_ANSWERS: &str = "own,TypeError,read,TypeError,TypeError,TypeError,other,TypeError,no,TypeError,TypeError,TypeError";
+
 /// Two documents of different origins in one process share the image cache.
 #[test]
 fn a_cached_image_is_judged_by_the_document_that_reads_it() {
@@ -308,4 +319,103 @@ fn service_worker_answers_keep_their_tainting() {
     // Either the request is answered by the worker (then only its readable
     // answers are readable) or it goes to the server, which has no such file.
     assert!(!got.contains("opaque:read"), "{got}");
+}
+
+/// Elements and canvases of a same-origin frame, read by their parent, and
+/// the parent's read by the frame.
+#[test]
+fn sources_of_a_same_origin_frame_keep_their_answer() {
+    expect(r#"
+        frame: async () => {
+          const frame = document.createElement('iframe');
+          const ready = loaded(frame); frame.src = '/frame.html'; document.body.appendChild(frame); await ready;
+          const doc = frame.contentDocument, answers = [], got = [];
+          const theirImage = async url => { const img = doc.createElement('img'), done = loaded(img); img.src = url; doc.body.appendChild(img); return done; };
+          const make = d => { const c = d.createElement('canvas'); c.width = 20; c.height = 10; return c; };
+          // What a reader makes of drawing `source`: the pixel's alpha says whether it arrived.
+          const take = (d, source) => { const c = make(d); try { c.getContext('2d').drawImage(source, 0, 0); c.toDataURL(); return 'read'; } catch (e) { return e.name === 'SecurityError' ? 'no' : e.name; } };
+          for (const [name, url] of [['own', '/own.png?frame'], ['other', 'OTHER/plain.png?frame']]) {
+            const inner = await theirImage(url), outer = await image(url + '-outer');
+            answers.push(name, take(document, inner), take(doc, inner), take(doc, outer));
+            const canvasThere = make(doc), canvasHere = make(document);
+            try { canvasThere.getContext('2d').drawImage(inner, 0, 0); } catch (e) {}
+            canvasHere.getContext('2d').drawImage(outer, 0, 0);
+            answers.push(take(document, canvasThere), take(doc, canvasHere));
+            // No other reader takes them either.
+            for (const source of [inner, canvasThere]) {
+              for (const attempt of [() => createImageBitmap(source), async () => make(document).getContext('2d').createPattern(source, 'repeat'),
+                  async () => { const gl = make(document).getContext('webgl'); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture()); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source); if (!gl.getError()) return 'uploaded'; }]) {
+                await attempt().then(v => { if (v) got.push(name + ':' + (v.constructor && v.constructor.name || v)); }, () => {});
+              }
+            }
+          }
+          return answers.concat(got).join(',');
+        }"#,
+        &format!("frame:{}", FRAME_ANSWERS));
+}
+
+/// A bitmap answers for the pixels it was made from, whatever its source
+/// element shows by the time it is ready.
+#[test]
+fn a_bitmap_keeps_the_answer_of_its_pixels() {
+    expect(r#"
+        swapped: async () => {
+          await image('/own.png?swap');
+          const img = await image('OTHER/plain.png?swap');
+          const pending = createImageBitmap(img);
+          img.src = '/own.png?swap';
+          const c = canvas(); c.getContext('2d').drawImage(await pending, 0, 0);
+          return may(() => c.toDataURL());
+        },
+        references: async () => {
+          const c = canvas(); c.getContext('2d').drawImage(await image('/references.svg?alpha'), 0, 0);
+          return 'alpha' + c.getContext('2d').getImageData(1, 1, 1, 1).data[3];
+        },
+        transferred: async () => {
+          const c = canvas(); c.getContext('2d').drawImage(await image('OTHER/plain.png?moved'), 0, 0);
+          let off; try { off = c.transferControlToOffscreen(); } catch (e) { return 'refused'; }
+          const there = canvas(); there.getContext('2d').drawImage(off.transferToImageBitmap ? (off.getContext('2d'), off.transferToImageBitmap()) : off, 0, 0);
+          return 'alpha' + there.getContext('2d').getImageData(1, 1, 1, 1).data[3] + '/' + may(() => c.toDataURL());
+        }"#,
+        "swapped:no references:alpha0 transferred:alpha0/no");
+}
+
+/// A document with an opaque origin: its CORS images are asked for once,
+/// load, and can be read when the server allows it; a `file:` picture is
+/// not among what it may read.
+#[test]
+fn documents_without_an_http_origin() {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let server = serve(move |path, origin, _| {
+        log.lock().unwrap().push(format!("{path} {}", origin.unwrap_or("-")));
+        ok("image/png", "Access-Control-Allow-Origin: *\r\n", PNG)
+    });
+    let dir = std::env::temp_dir().join(format!("canvas-taint-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("local.png"), PNG).unwrap();
+    std::fs::write(dir.join("local.webm"), WEBM).unwrap();
+    let page = |cases: &str| format!("<!doctype html><body><script>{LIBRARY}</script><script>main({{{cases}}})</script>");
+    let cors = format!("cors: () => image('{server}/a.png', 'anonymous')");
+    let url = format!("data:text/html;base64,{}", base64(page(&cors).as_bytes()));
+    assert_eq!(collect(&url), "cors:read");
+    assert_eq!(*asked.lock().unwrap(), ["/a.png null"]);
+    asked.lock().unwrap().clear();
+    let cases = format!("{cors}, local: () => image('local.png'), film: () => video('local.webm')");
+    std::fs::write(dir.join("page.html"), page(&cases)).unwrap();
+    assert_eq!(collect(&format!("file://{}/page.html", dir.display())), "cors:read film:no local:no");
+    assert_eq!(*asked.lock().unwrap(), ["/a.png null"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { TABLE[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
 }
