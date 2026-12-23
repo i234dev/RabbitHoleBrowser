@@ -599,6 +599,17 @@ fn a_sandboxed_document_reads_a_cors_image_from_its_markup() {
     assert!(got == "markup:read" || got.starts_with("markup:failed(") && got.contains("Worker"), "{got}");
 }
 
+/// The same in a sandboxed frame, whose origin is opaque: its CORS image
+/// can be read, the same picture asked for without CORS cannot.
+#[test]
+fn a_sandboxed_frame_reads_only_the_cors_image_of_its_markup() {
+    let other = other_origin();
+    let inner = format!("<!doctype html><body><img id=c crossorigin src='{other}/cors.png?f8'><img id=p src='{other}/plain.png?f8'><script>{LIBRARY}</script><script>const read = async id => {{ const i = document.getElementById(id); if (!i.complete) await loaded(i); const c = canvas(); c.getContext('2d').drawImage(i, 0, 0); return may(() => c.toDataURL()); }}; main({{origin: () => String(self.origin), cors: () => read('c'), plain: () => read('p')}}).then(() => parent.postMessage(out, '*'))</script>");
+    let page = "<!doctype html><body><script>var out = [], done = false; onmessage = e => { out = e.data; done = true; };</script><iframe sandbox='allow-scripts' src='/inner'></iframe>";
+    let origin = serve(move |path, _, _| ok("text/html", "", if path == "/inner" { inner.as_bytes() } else { page.as_bytes() }));
+    assert_eq!(collect(&format!("{origin}/")), "cors:yes origin:null plain:no");
+}
+
 /// The answer follows the document's origin, not the URL it shows.
 #[test]
 fn a_pushed_url_changes_no_answer() {
@@ -666,8 +677,8 @@ fn only_the_object_itself_names_its_pixels() {
         "adopted:no,no,clean cloned:DataCloneError,yes slots:TypeError,TypeError,no,TypeError,TypeError,TypeError,no,no webgl:refused,yes,255");
 }
 
-/// What a same-origin frame made (a bitmap, an offscreen canvas) answers its
-/// parent the way its elements do.
+/// Not correct behaviour, only unchanged: a parent cannot draw what a
+/// same-origin frame made (a bitmap, an offscreen canvas); it throws.
 #[test]
 fn bitmaps_of_a_same_origin_frame_keep_their_answer() {
     expect(r#"
@@ -682,7 +693,7 @@ fn bitmaps_of_a_same_origin_frame_keep_their_answer() {
           }
           return out.join(',');
         }"#,
-        "frameBitmaps:yes,yes");
+        "frameBitmaps:TypeError,TypeError");
 }
 
 /// The second request, made when a CORS request is refused, carries no

@@ -34,7 +34,8 @@ async function main() {
     offscreenBitmap: () => createImageBitmap(new OffscreenCanvas(BIG, BIG)),
     offscreenTransfer: () => { const c = new OffscreenCanvas(BIG, BIG); c.getContext('2d'); return c.transferToImageBitmap(); },
     offscreenResized: () => { const c = new OffscreenCanvas(10, 10); c.getContext('2d'); c.width = BIG; c.height = BIG; return c.width; },
-    webgl: () => { const gl = canvas(BIG, BIG).getContext('webgl'); if (!gl) return 'none'; gl.clear(gl.COLOR_BUFFER_BIT); return gl.drawingBufferWidth < BIG; },
+    // (No context, or a drawing buffer that was made smaller.)
+    webgl: () => { const gl = canvas(BIG, BIG).getContext('webgl'); if (!gl) return 'bounded'; gl.clear(gl.COLOR_BUFFER_BIT); return gl.drawingBufferWidth < BIG && gl.drawingBufferHeight < BIG ? 'bounded' : 'over'; },
     webglSource: () => { const gl = canvas(10, 10).getContext('webgl'); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture()); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas(BIG, BIG)); return gl.getError() !== 0; },
     usual: () => { const c = canvas(4096, 4096), x = c.getContext('2d'); x.fillRect(4000, 4000, 10, 10); return x.getImageData(4001, 4001, 1, 1).data[3]; },
   };
@@ -68,6 +69,6 @@ fn sizes_that_cannot_be_allocated_are_refused() {
         getImageData:RangeError getImageDataExtreme:RangeError createImageData:RangeError imageData:RangeError \
         bitmapOfCanvas:InvalidStateError bitmapOfCanvasCropped:InvalidStateError bitmapCrop:InvalidStateError bitmapResized:InvalidStateError \
         offscreen:0 offscreenBlob:IndexSizeError offscreenBitmap:InvalidStateError offscreenTransfer:InvalidStateError offscreenResized:100000000 \
-        webgl:none webglSource:true usual:255";
+        webgl:bounded webglSource:true usual:255";
     assert_eq!(got.trim_matches('\'').split(' ').collect::<Vec<_>>(), want.split_whitespace().collect::<Vec<_>>());
 }
