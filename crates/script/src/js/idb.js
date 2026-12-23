@@ -299,7 +299,15 @@
     }
     if (end > 0) N.idbSplice(list, 0, end);
   }
-  function indexRemovePrimary(idx, primaryKey) { removeWhere(idx.records, (e) => cmp(e.primaryKey, primaryKey) === 0); }
+  // The entries of one record. Every entry is looked at, so numbers and
+  // strings, which are equal only when identical, are compared in place.
+  function indexRemovePrimary(idx, primaryKey) {
+    const list = idx.records, plain = typeof primaryKey !== 'object';
+    for (let i = list.length - 1; i >= 0; i--) {
+      const key = list[i].primaryKey;
+      if (plain ? key === primaryKey : cmp(key, primaryKey) === 0) N.idbSplice(list, i, 1);
+    }
+  }
   function copyRange(list, from, to) {
     const out = [];
     for (let i = from; i < to && i < list.length; i++) append(out, list[i]);
@@ -854,8 +862,12 @@
     let end = st.upper === undefined ? list.length : lowerBoundIdx(list, st.upper);
     if (!st.upperOpen && end < list.length && st.upper !== undefined && cmp(list[end].key, st.upper) === 0) end++;
     if (end <= start) return;
+    const only = end - start === 1 ? list[start] : undefined;
     N.idbSplice(list, start, end - start);
-    for (const idx of activeIndexes(s)) removeWhere(idx.records, (e) => within(st, e.primaryKey));
+    for (const idx of activeIndexes(s)) {
+      if (only) indexRemovePrimary(idx, only.key);
+      else removeWhere(idx.records, (e) => within(st, e.primaryKey));
+    }
     markStoreDirty(store);
   }
   // `value` is already a clone. `key` is undefined when the key generator has to supply it.
