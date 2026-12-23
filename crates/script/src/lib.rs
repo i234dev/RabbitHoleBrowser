@@ -1870,7 +1870,7 @@ impl ScriptHost {
     pub fn csp_blocks_script(&mut self, env: &mut dyn HostEnv, node: NodeId, url: Option<&Url>, source: &str) -> bool {
         let n = NodeRef { doc: 0, node };
         self.enter(env, |realm| match url {
-            Some(url) => crate::csp::blocks_script_element(realm, n, url, true, false),
+            Some(url) => crate::csp::blocks_script_element(realm, n, url, true, None),
             None => crate::csp::blocks_inline_script(realm, n, source, true),
         })
     }
@@ -1888,7 +1888,7 @@ impl ScriptHost {
     /// e.g. `img-src`) at the element; returns whether a policy blocks it.
     pub fn csp_report_url(&mut self, env: &mut dyn HostEnv, effective: &str, node: NodeId, url: &Url) -> bool {
         let n = NodeRef { doc: 0, node };
-        self.enter(env, |realm| crate::csp::blocks(realm, effective, url, false, Some(n)))
+        self.enter(env, |realm| crate::csp::blocks(realm, effective, url, None, Some(n)))
     }
 
     /// Report the Content Security Policy violations of a stylesheet:

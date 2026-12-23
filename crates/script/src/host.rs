@@ -1760,6 +1760,13 @@ pub(crate) fn log(level: &str, msg: &str) {
     with_env(|env| env.log(level, msg));
 }
 
+/// Note why a request failed, for whoever reads the console. Script is only
+/// told that it failed: the reason can name where a redirect led or quote
+/// the headers of another origin.
+pub(crate) fn log_network_failure(what: &str, detail: &str) {
+    log("warn", &format!("Failed to load {what}: {detail}"));
+}
+
 /// Report an uncaught exception.
 pub(crate) fn report_error(realm: &mut Realm, e: &Value, context: &str) {
     // "Report the exception": an ErrorEvent at the global (which logs it

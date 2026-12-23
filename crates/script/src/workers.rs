@@ -603,7 +603,7 @@ impl ScriptHost {
         // creator governs the worker script request, data: and blob: URLs
         // included.
         let (creator_csp, blocked) = self.enter(env, |realm| {
-            let blocked = crate::csp::blocks(realm, "worker-src", &u, false, None);
+            let blocked = crate::csp::blocks(realm, "worker-src", &u, None, None);
             (crate::csp::policies(), blocked)
         });
         if blocked {
