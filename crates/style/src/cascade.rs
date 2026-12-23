@@ -7095,6 +7095,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
         // Only the CSS-wide keywords (and `var()`, above) are values of `all`.
         return Some(false);
     }
+    if name == "border-shape" {
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        return Some(props::clip_path::parse_border_shape(&values::components(value), &ctx).is_some());
+    }
     if matches!(name, "clip-path" | "-webkit-clip-path") && wide_keyword(value).is_none() {
         // (Kept as tokens for the SVG renderer too: validate here.)
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };

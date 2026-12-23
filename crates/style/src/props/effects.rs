@@ -776,11 +776,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "clip-path" | "-webkit-clip-path" => super::clip_path::apply(comps, style, ctx),
         "border-shape" => {
-            // A single shape (the two-shape form is not supported).
-            match super::clip_path::parse_shape_value(comps, ctx, ShapeBox::HalfBorder) {
-                Some(None) => style.border_shape = None,
-                Some(Some(cp @ ClipPath::Shape(..))) => style.border_shape = Some(std::sync::Arc::new(cp)),
-                _ => {}
+            if let Some(v) = super::clip_path::parse_border_shape(comps, ctx) {
+                style.border_shape = v.map(std::sync::Arc::new);
             }
         }
         "corner-shape" => {

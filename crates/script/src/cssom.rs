@@ -1741,7 +1741,7 @@ fn checked_property(name: &str) -> bool {
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
         || transforms::handles(name) || timeline::handles(name) || trigger::is_property(name) || gaps::handles(name) || scroll_edge_property(name)
         || matches!(name, "scroll-axis-lock" | "scroll-marker-group" | "scroll-target-group")
-        || matches!(name, "font-palette" | "dynamic-range-limit" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name) || fragmentation_property(name) || page_break_longhand(name).is_some()
+        || matches!(name, "font-palette" | "dynamic-range-limit" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "border-shape" | "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name) || fragmentation_property(name) || page_break_longhand(name).is_some()
 }
 
 /// One `contain-intrinsic-*` value at the start of `parts`
@@ -2406,10 +2406,11 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         if wide || substituted { return Some(tokens_to_css(tokens)); }
         return value;
     }
-    if matches!(name, "shape-outside" | "shape-margin" | "clip-path") {
+    if matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "border-shape") {
         if rabbithole_style::cascade::supports_declaration(name,tokens) == Some(false) { return None; }
         if name == "shape-outside" { return Some(shapes::specified(tokens,"margin-box")); }
         if name == "clip-path" { return Some(shapes::specified(tokens,"border-box")); }
+        if name == "border-shape" { return Some(shapes::border_specified(tokens)); }
     }
     if rabbithole_style::props::motion::property(name) {
         if rabbithole_style::cascade::supports_declaration(name,tokens) != Some(true) { return None; }
@@ -4511,6 +4512,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "filter" => effects::filters(&s.filters),
         "backdrop-filter" => effects::filters(&s.backdrop_filters),
         "box-shadow" => effects::shadows(&s.box_shadow, true),
+        "border-shape" => shapes::border_computed(s.border_shape.as_deref()),
         "clip-path" => match s.clip_path.as_deref() {
             Some(rabbithole_style::ClipPath::Url(id)) if id.contains(':') => format!("url(\"{id}\")"),
             Some(rabbithole_style::ClipPath::Url(id)) => format!("url(\"#{id}\")"),
@@ -5165,6 +5167,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "border-right-color",
     "border-right-style",
     "border-right-width",
+    "border-shape",
     "border-spacing",
     "border-start-end-radius",
     "border-start-start-radius",

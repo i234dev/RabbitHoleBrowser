@@ -160,6 +160,34 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
     }
 }
 
+/// The specified `border-shape`: each shape with the box written after it.
+pub(super) fn border_specified(tokens: &[Token]) -> String {
+    let parts = components(tokens);
+    let is_shape = |c: &[Token]| matches!(c.first(), Some(Token::Function(_)));
+    if !parts.iter().any(|c| is_shape(c)) {
+        return tokens_to_css(tokens);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for part in parts {
+        out.push(if is_shape(part) { specified(part, "") } else { tokens_to_css(part) });
+    }
+    out.join(" ")
+}
+
+/// The computed `border-shape`: default boxes are left out, and two equal
+/// shapes in equal boxes are one.
+pub(super) fn border_computed(value: Option<&rabbithole_style::BorderShape>) -> String {
+    let Some(v) = value else { return "none".into() };
+    match &v.inner {
+        Some(inner) if *inner != v.outer => format!(
+            "{} {}",
+            computed(Some(&v.outer), v.explicit_at[0], ShapeBox::Border),
+            computed(Some(inner), v.explicit_at[1], ShapeBox::Padding)
+        ),
+        _ => computed(Some(&v.outer), v.explicit_at[0], ShapeBox::HalfBorder),
+    }
+}
+
 /// `shape()` arguments in canonical form: single spaces, without the
 /// defaults (`nonzero`, an arc's `ccw`, `small` and `rotate 0deg`).
 fn shape_arguments(args: &[&[Token]]) -> String {

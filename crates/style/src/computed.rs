@@ -2286,6 +2286,18 @@ pub enum ShapeBox {
     View,
 }
 
+/// `border-shape` (CSS Borders 4 §"border-shape"): with one shape the
+/// border is stroked along it; with two, the border fills the area between
+/// them and the background stays inside the second.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BorderShape {
+    /// The shape and its reference box ([`ClipPath::Shape`]).
+    pub outer: ClipPath,
+    pub inner: Option<ClipPath>,
+    /// Whether the outer and inner shape wrote their `at` position.
+    pub explicit_at: [bool; 2],
+}
+
 /// `<shape-radius>` of `circle()` / `ellipse()`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ShapeRadius {
@@ -2998,9 +3010,8 @@ pub struct ComputedStyle {
     /// Names of the properties declared `!important` for an element with
     /// animations (they do not override them); `None` otherwise.
     pub important: Option<std::rc::Rc<Vec<String>>>,
-    /// `border-shape` with a single shape: the box's background and border
-    /// are clipped to it (`None` = `none`).
-    pub border_shape: Option<std::sync::Arc<ClipPath>>,
+    /// `border-shape` (`None` = `none`).
+    pub border_shape: Option<std::sync::Arc<BorderShape>>,
     /// `corner-shape` (top-left, top-right, bottom-right, bottom-left).
     pub corner_shape: [CornerShape; 4],
     /// Legacy `clip: rect(top, right, bottom, left)` offsets from the
@@ -4298,7 +4309,12 @@ fn zoom_shape(clip: &mut Option<std::sync::Arc<ClipPath>>, ratio: f32) {
     let Some(clip) = clip else { return };
     // A reference or an SVG path contains no computed CSS lengths.
     if matches!(**clip, ClipPath::Url(_) | ClipPath::Box(_) | ClipPath::Shape(BasicShape::Path { .. }, _)) { return; }
-    let ClipPath::Shape(shape, _) = std::sync::Arc::make_mut(clip) else { return };
+    zoom_clip(std::sync::Arc::make_mut(clip), ratio);
+}
+
+fn zoom_clip(clip: &mut ClipPath, ratio: f32) {
+    let ClipPath::Shape(shape, _) = clip else { return };
+    if matches!(shape, BasicShape::Path { .. }) { return; }
     let length = |v: &mut Length| zoom_length(v, ratio);
     let pair = |p: &mut (Length, Length)| zoom_pair(p, ratio);
     let radius = |r: &mut ShapeRadius| if let ShapeRadius::Len(v) = r { length(v); };
@@ -4355,8 +4371,15 @@ fn zoom_explicit_lengths(s: &mut ComputedStyle, ratio: f32) {
     for layer in s.background_layers.iter_mut().chain(s.mask_layers.iter_mut()) {
         zoom_image(&mut layer.image, ratio);
     }
-    for shape in [&mut s.clip_path, &mut s.shape_outside, &mut s.border_shape] {
+    for shape in [&mut s.clip_path, &mut s.shape_outside] {
         zoom_shape(shape, ratio);
+    }
+    if let Some(shape) = s.border_shape.as_mut() {
+        let shape = std::sync::Arc::make_mut(shape);
+        zoom_clip(&mut shape.outer, ratio);
+        if let Some(inner) = shape.inner.as_mut() {
+            zoom_clip(inner, ratio);
+        }
     }
     if let Some(m) = s.motion.as_mut() {
         zoom_shape(&mut m.path, ratio);

@@ -61,6 +61,40 @@ pub fn parse_shape_value(comps: &[&[Token]], ctx: &LengthContext, default: Shape
     }
 }
 
+/// `none | [ <basic-shape> <geometry-box>? ]{1,2}` (`border-shape`).
+/// `Some(None)` = `none`; `None` = invalid. A lone shape is relative to the
+/// `half-border-box`; of two, the first to the `border-box` and the second
+/// to the `padding-box`.
+pub fn parse_border_shape(comps: &[&[Token]], ctx: &LengthContext) -> Option<Option<BorderShape>> {
+    if let [c] = comps {
+        if values::is_ident(c, "none") {
+            return Some(None);
+        }
+    }
+    let mut shapes = Vec::new();
+    let mut rest = comps;
+    while let [c, tail @ ..] = rest {
+        super::fn_name(c)?;
+        let shape = parse_basic_shape(c, ctx)?;
+        let explicit = inner_comps(c).iter().any(|c| values::is_ident(c, "at"));
+        let reference = tail.first().and_then(|c| values::ident(c)).and_then(|k| shape_box(&k));
+        rest = if reference.is_some() { &tail[1..] } else { tail };
+        shapes.push((shape, reference, explicit));
+    }
+    let mut shapes = shapes.into_iter();
+    let (first, second) = (shapes.next()?, shapes.next());
+    if shapes.next().is_some() {
+        return None;
+    }
+    let default = if second.is_some() { ShapeBox::Border } else { ShapeBox::HalfBorder };
+    let explicit_at = [first.2, second.as_ref().is_some_and(|s| s.2)];
+    Some(Some(BorderShape {
+        outer: ClipPath::Shape(first.0, first.1.unwrap_or(default)),
+        inner: second.map(|(s, b, _)| ClipPath::Shape(s, b.unwrap_or(ShapeBox::Padding))),
+        explicit_at,
+    }))
+}
+
 /// Legacy `clip`: `auto` (`Some(None)`) or `rect()` with comma or space
 /// separated offsets, each a length or `auto`; `None` = invalid.
 pub fn parse_clip_rect(comps: &[&[Token]], ctx: &LengthContext) -> Option<Option<[Length; 4]>> {

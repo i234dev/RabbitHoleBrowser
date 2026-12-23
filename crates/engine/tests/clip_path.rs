@@ -25,6 +25,7 @@ fn rgb(e: &Engine, page: &Page, x: u32, y: u32) -> (u8, u8, u8) {
 
 const GREEN: (u8, u8, u8) = (0, 128, 0);
 const WHITE: (u8, u8, u8) = (255, 255, 255);
+const BLACK: (u8, u8, u8) = (0, 0, 0);
 
 fn page(e: &mut Engine, clip: &str) -> Page {
     load(e, &format!("<!doctype html><style>body {{ margin: 0 }} #t {{ width: 200px; height: 100px; padding: 10px; border: 10px solid green; background: green; clip-path: {clip} }}</style><div id=t></div>"))
@@ -237,4 +238,23 @@ fn inherited_clips_and_gradient_stops_follow_the_child_zoom() {
     assert_eq!(rgb(&e, &p, 60, 50), (255, 0, 0));
     let hits = e.eval_in_page(&mut p, "[24,48,60].map(x => document.elementFromPoint(x, 50).id).join('/')");
     assert_eq!(hits.trim_matches(['"', '\'']), "outer/inner/inner");
+}
+
+#[test]
+fn border_shape_paints_the_border_along_one_shape_or_between_two() {
+    let mut e = engine(true);
+    let mut p = load(
+        &mut e,
+        r#"<!doctype html><style>body { margin: 0 } div { width: 80px; height: 80px; background: green }
+        #a { border: 20px solid black; border-shape: inset(0) }
+        #b { width: 120px; height: 120px; border-color: black; border-shape: inset(0) inset(30px) }</style><div id=a></div><div id=b></div>"#,
+    );
+    // One shape: a 20px stroke centred on the half-border box.
+    assert_eq!(rgb(&e, &p, 5, 60), BLACK);
+    assert_eq!(rgb(&e, &p, 25, 60), GREEN);
+    // Two shapes: the area between them, with the background inside the second.
+    assert_eq!(rgb(&e, &p, 15, 180), BLACK);
+    assert_eq!(rgb(&e, &p, 60, 180), GREEN);
+    let js = "const d = document.getElementById('b'); d.style.borderShape = 'circle() border-box circle() padding-box'; getComputedStyle(d).borderShape";
+    assert_eq!(e.eval_in_page(&mut p, js).trim_matches('\''), "circle() circle()");
 }

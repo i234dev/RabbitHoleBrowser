@@ -1013,8 +1013,11 @@ fn legacy_clip_rect() {
 
 #[test]
 fn border_shape_and_corner_shape() {
-    assert!(matches!(one("border-shape: circle(50%) padding-box").border_shape.as_deref(), Some(ClipPath::Shape(BasicShape::Circle { .. }, ShapeBox::Padding))));
-    assert!(matches!(one("border-shape: circle(50%)").border_shape.as_deref(), Some(ClipPath::Shape(_, ShapeBox::HalfBorder))));
+    let shape = |css: &str| one(css).border_shape.map(|s| (*s).clone());
+    assert!(matches!(shape("border-shape: circle(50%) padding-box"), Some(BorderShape { outer: ClipPath::Shape(BasicShape::Circle { .. }, ShapeBox::Padding), inner: None, .. })));
+    assert!(matches!(shape("border-shape: circle(50%)"), Some(BorderShape { outer: ClipPath::Shape(_, ShapeBox::HalfBorder), inner: None, .. })));
+    assert!(matches!(shape("border-shape: circle() inset(2px)"), Some(BorderShape { outer: ClipPath::Shape(_, ShapeBox::Border), inner: Some(ClipPath::Shape(_, ShapeBox::Padding)), .. })));
+    assert_eq!(shape("border-shape: circle() padding-box margin-box"), None);
     assert_eq!(one("border-shape: none").border_shape, None);
     assert_eq!(one("corner-shape: bevel").corner_shape, [CornerShape::Bevel; 4]);
     assert_eq!(

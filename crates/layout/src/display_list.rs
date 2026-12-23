@@ -2925,10 +2925,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         };
         let vp = Rect::new(self.ctx.page_scroll.0, self.ctx.page_scroll.1, self.ctx.viewport_width, self.ctx.viewport_height);
         let widget = crate::widgets::widget(b, self.ctx);
-        background::paint_box_shadows(self.list, &geom, &style.box_shadow, false);
-        // `border-shape` / `corner-shape`: the background and border are
-        // clipped to the shape (the border is not drawn along it).
-        let shaped = self.push_border_shape(b, shaped_radii, true);
+        // With `border-shape`, shadows follow the edges of the shaped border.
+        let shape_geom = style.border_shape.as_deref().and_then(|s| Self::border_shape_geometry(b, s, &geom));
+        background::paint_box_shadows(self.list, shape_geom.as_ref().unwrap_or(&geom), &style.box_shadow, false);
+        // `corner-shape`: the background and border are clipped to the
+        // shape. `border-shape`: the background is, and the border follows.
+        let mut shaped = self.push_border_shape(b, shaped_radii, true);
         // A border along shaped corners. An opaque one is painted first, as
         // the whole shape, with the backgrounds over it inside its inner
         // edge (no background shows through the antialiased edges).
@@ -3006,7 +3008,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if border_first {
             self.list.push(DisplayItem::PopClip);
         }
-        background::paint_box_shadows(self.list, &geom, &style.box_shadow, true);
+        background::paint_box_shadows(self.list, shape_geom.as_ref().unwrap_or(&geom), &style.box_shadow, true);
+        if shaped && style.border_shape.is_some() {
+            self.list.push(DisplayItem::PopClip);
+            shaped = false;
+        }
         // A border image replaces the border styles (CSS Backgrounds 3 §6).
         let border_image = style.border_image.as_deref().is_some_and(|bi| {
             crate::border_image::paint_border_image(self.list, &geom, bi, self.ctx.background_images, style)
@@ -3015,6 +3021,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if !border_first {
                 self.paint_shaped_border(b, sb);
             }
+        } else if let Some(shape) = style.border_shape.as_deref().filter(|_| !border_image) {
+            self.paint_border_shape(b, shape);
         } else if style.has_visible_border() && !border_image
             && !(b.has_straight_table_border() && (Self::table_border_layer(b) || b.projected_table_border))
         {
@@ -3219,7 +3227,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// `border-shape`.
     fn push_border_shape(&mut self, b: &LayoutBox, radii: Radii, corners: bool) -> bool {
         let style = &b.style;
-        let path = match style.border_shape.as_deref() {
+        // The background and the contents stay inside the inner shape.
+        let border_shape = style.border_shape.as_deref().map(|s| s.inner.as_ref().unwrap_or(&s.outer));
+        let path = match border_shape {
             Some(rabbithole_style::ClipPath::Shape(shape, which)) => {
                 let (r, _) = crate::clip_path::reference_box(b, *which);
                 rabbithole_style::shapes::basic_shape_path(shape, r)
@@ -3234,7 +3244,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let anchor = Point::new(b.rect.x, b.rect.y);
         // Circles and ellipses clip like `clip-path` ones (rounded-box
         // coverage).
-        let rounded = match style.border_shape.as_deref() {
+        let rounded = match border_shape {
             Some(rabbithole_style::ClipPath::Shape(shape @ (rabbithole_style::BasicShape::Circle { .. } | rabbithole_style::BasicShape::Ellipse { .. }), which)) => {
                 rabbithole_style::shapes::basic_shape_rounded(shape, crate::clip_path::reference_box(b, *which).0)
             }
@@ -3242,6 +3252,87 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         };
         self.list.push(DisplayItem::PushClipPath { bounds, clip: PaintClip::path(path.0, path.1, rounded), anchor });
         true
+    }
+
+    /// The boxes that stand for a `border-shape` when painting shadows: the
+    /// outer and inner edge of its border. `None` unless both edges are
+    /// rounded rectangles or ellipses.
+    fn border_shape_geometry(b: &LayoutBox, shape: &rabbithole_style::BorderShape, geom: &BoxGeometry) -> Option<BoxGeometry> {
+        let (outer, radii) = Self::border_shape_edge(b, shape)?;
+        let inner = match &shape.inner {
+            Some(rabbithole_style::ClipPath::Shape(s, which)) => rabbithole_style::shapes::basic_shape_rounded(s, crate::clip_path::reference_box(b, *which).0)?.0,
+            Some(_) => return None,
+            None => {
+                let w = Self::border_shape_side(b).map_or(0.0, |(w, _)| w);
+                Rect::new(outer.x + w, outer.y + w, (outer.w - 2.0 * w).max(0.0), (outer.h - 2.0 * w).max(0.0))
+            }
+        };
+        Some(BoxGeometry {
+            border: outer,
+            padding: inner,
+            content: inner,
+            radii,
+            border_width: rabbithole_style::Edges {
+                top: (inner.y - outer.y).max(0.0),
+                right: (outer.right() - inner.right()).max(0.0),
+                bottom: (outer.bottom() - inner.bottom()).max(0.0),
+                left: (inner.x - outer.x).max(0.0),
+            },
+            scrolled: geom.scrolled,
+        })
+    }
+
+    /// The outer edge of a `border-shape`'s border, when it is a rounded
+    /// rectangle or an ellipse: the outer shape, or a lone shape grown by
+    /// half the stroke.
+    fn border_shape_edge(b: &LayoutBox, shape: &rabbithole_style::BorderShape) -> Option<(Rect, Radii)> {
+        let rabbithole_style::ClipPath::Shape(s, which) = &shape.outer else { return None };
+        let (r, radii) = rabbithole_style::shapes::basic_shape_rounded(s, crate::clip_path::reference_box(b, *which).0)?;
+        if shape.inner.is_some() {
+            return Some((r, radii));
+        }
+        let half = Self::border_shape_side(b).map_or(0.0, |(w, _)| w / 2.0);
+        let grow = |v: f32| if v > 0.0 { v + half } else { 0.0 };
+        Some((Rect::new(r.x - half, r.y - half, r.w + 2.0 * half, r.h + 2.0 * half), radii.map(|(x, y)| (grow(x), grow(y)))))
+    }
+
+    /// The width and color a lone `border-shape` is stroked with: those of
+    /// the first side that has a visible border (from the top, clockwise).
+    fn border_shape_side(b: &LayoutBox) -> Option<(f32, Color)> {
+        let (bw, bs, bc) = (b.style.border_width, b.style.border_style, b.style.border_color);
+        [(bw.top, bs.top, bc.top), (bw.right, bs.right, bc.right), (bw.bottom, bs.bottom, bc.bottom), (bw.left, bs.left, bc.left)]
+            .into_iter()
+            .find(|(w, s, _)| *w > 0.0 && s.is_visible())
+            .map(|(w, _, c)| (w, c))
+    }
+
+    /// Paint the border of a `border-shape`: the area between two shapes
+    /// (in the top border color, whatever its style), or a stroke along one.
+    fn paint_border_shape(&mut self, b: &LayoutBox, shape: &rabbithole_style::BorderShape) {
+        let path = |clip: &rabbithole_style::ClipPath| match clip {
+            rabbithole_style::ClipPath::Shape(s, which) => Some(rabbithole_style::shapes::basic_shape_path(s, crate::clip_path::reference_box(b, *which).0).0),
+            _ => None,
+        };
+        let Some(mut outer) = path(&shape.outer) else { return };
+        let (ring, rule, color) = if let Some(inner) = shape.inner.as_ref() {
+            let Some(inner) = path(inner) else { return };
+            outer.extend(inner);
+            (outer, FillRule::EvenOdd, b.style.border_color.top)
+        } else {
+            let Some((width, color)) = Self::border_shape_side(b) else { return };
+            let flat = rabbithole_gfx::path::flatten(&outer, &rabbithole_gfx::IDENTITY, 0.1);
+            let stroke = rabbithole_gfx::StrokeStyle { width, miter_limit: 1000.0, ..Default::default() };
+            let outline = rabbithole_gfx::stroke::stroke_polylines(&flat, &stroke);
+            (outline.contours.iter().flat_map(|c| Self::polygon_path(&c.points)).collect(), FillRule::NonZero, color)
+        };
+        if color.is_transparent() {
+            return;
+        }
+        let flat = rabbithole_gfx::path::flatten(&ring, &rabbithole_gfx::IDENTITY, 0.25);
+        let Some(bounds) = rabbithole_gfx::path::polylines_bounds(&flat) else { return };
+        self.list.push(DisplayItem::PushClipPath { bounds, clip: PaintClip::path(ring, rule, None), anchor: Point::new(b.rect.x, b.rect.y) });
+        self.list.push(DisplayItem::Rect { rect: bounds, color, radius: 0.0 });
+        self.list.push(DisplayItem::PopClip);
     }
 
     fn paint_outline(&mut self, b: &LayoutBox) {
@@ -3264,12 +3355,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let s = &b.style;
         let w = s.outline_width;
         let off = s.used_outline_offset();
-        let r = outline_rect(rect, w, off);
+        // An outline follows a rounded `border-shape`.
+        let edge = s.border_shape.as_deref().and_then(|shape| Self::border_shape_edge(b, shape));
+        let r = outline_rect(edge.map_or(rect, |e| e.0), w, off);
         if !self.visible(&r) {
             return;
         }
         let color = s.outline_color.unwrap_or(if s.outline_auto { s.accent_color.unwrap_or(s.color) } else { s.color });
-        let radii = box_radii(b);
+        let radii = edge.map_or_else(|| box_radii(b), |e| e.1);
         let g = |r: f32| (r + off + w).max(0.0);
         let grown: Radii = [(g(radii[0].0), g(radii[0].1)), (g(radii[1].0), g(radii[1].1)), (g(radii[2].0), g(radii[2].1)), (g(radii[3].0), g(radii[3].1))];
         let has_radius = radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0);
