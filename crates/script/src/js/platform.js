@@ -966,7 +966,11 @@
   const swWorkers = new Map(), swRegistrations = new Map(), swPending = new Map(), swEventTasks = [];
   const swSnapshot = () => N.swSnapshot();
   const swRegData = (id) => swSnapshot().registrations.find(r => r.id === id);
-  const swWorkerData = (id) => swSnapshot().workers.find(w => w.id === id);
+  const swWorkerData = (id) => {
+    const workers = swSnapshot().workers;
+    for (let i = 0; i < workers.length; i++) if (workers[i].id === id) return workers[i];
+    return undefined;
+  };
   const swBase = () => g.document ? g.document.baseURI : g.location.href;
   const swError = (name, message) => name === 'TypeError' ? new TypeError(message) : domError(message, name);
   // Messages between clients and service worker realms are structured
@@ -980,6 +984,13 @@
   const swUncurry = Function.prototype.bind.bind(Function.prototype.call);
   const swMapGet = swUncurry(Map.prototype.get), swMapSet = swUncurry(Map.prototype.set), swShift = swUncurry(Array.prototype.shift);
   const swDefine = Object.defineProperty;
+  // Messages are delivered with the interfaces and methods bound at startup:
+  // a page's replacements never see a queued record.
+  const swMapHas = swUncurry(Map.prototype.has), swMapDelete = swUncurry(Map.prototype.delete);
+  const swDispatch = swUncurry(g.EventTarget.prototype.dispatchEvent);
+  const SwEvent = g.Event, SwMessageEvent = g.MessageEvent, SwURL = g.URL;
+  const swOrigin = swUncurry(Object.getOwnPropertyDescriptor(SwURL.prototype, 'origin').get);
+  const swFreeze = Object.freeze;
   const swAppend = (a, value) => swDefine(a, a.length, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
   const swPost = (kind, id, msg) => N.swPostMessage(kind, id, swClone.encodeRecord(msg));
   // The end that created a bridge is its originator ('o'), the end made from
@@ -1033,8 +1044,8 @@
   N.installHandlers(ServiceWorker.prototype, ['statechange', 'error']);
   const swWorker = id => {
     if (id === null || id === undefined) return null;
-    if (!swWorkers.has(id)) swWorkers.set(id, make(ServiceWorker, { id }));
-    return swWorkers.get(id);
+    if (!swMapHas(swWorkers, id)) swMapSet(swWorkers, id, make(ServiceWorker, { id }));
+    return swMapGet(swWorkers, id);
   };
   // WebIDL: a promise-returning operation called on the wrong object, or
   // with too few arguments, rejects with a TypeError.
@@ -1065,7 +1076,7 @@
         const cache = options.updateViaCache === undefined ? 'imports' : `${options.updateViaCache}`;
         if (!['imports', 'all', 'none'].includes(cache)) throw new TypeError('Invalid updateViaCache value.');
         const id = N.swRegister(script.href, scope.href, cache, !!update, type === 'module');
-        swPending.set(id, { resolve, reject });
+        swMapSet(swPending, id, { __proto__: null, resolve, reject });
       } catch (e) { reject(e); }
     });
   }
@@ -1090,8 +1101,8 @@
   N.installHandlers(ServiceWorkerRegistration.prototype, ['updatefound']);
   const swRegistration = id => {
     if (id === null || id === undefined) return null;
-    if (!swRegistrations.has(id)) swRegistrations.set(id, make(ServiceWorkerRegistration, { id, preload: make(NavigationPreloadManager, { registration: id }) }));
-    return swRegistrations.get(id);
+    if (!swMapHas(swRegistrations, id)) swMapSet(swRegistrations, id, make(ServiceWorkerRegistration, { id, preload: make(NavigationPreloadManager, { registration: id }) }));
+    return swMapGet(swRegistrations, id);
   };
   class ServiceWorkerContainer extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
@@ -1133,11 +1144,12 @@
       swScheduled = false;
       if (!swQueue.length || !swMessagesEnabled()) return;
       const entry = swShift(swQueue), m = entry.m, source = entry.source;
-      const worker = swWorker(source), origin = new URL(worker.scriptURL || swBase()).origin;
+      const worker = swWorker(source), found = swWorkerData(source);
+      const origin = swOrigin(new SwURL((found && found.script) || swBase()));
       let data, ports, ok = true;
       try { ports = swIncoming('worker', source, m.ports); data = swClone.deserialize(m.d, ports); } catch (e) { ok = false; }
-      if (ok) swContainer.dispatchEvent(new g.MessageEvent('message', { data, origin, lastEventId: '', source: worker, ports: Object.freeze(ports) }));
-      else swContainer.dispatchEvent(new g.MessageEvent('messageerror', { origin, source: worker }));
+      if (ok) swDispatch(swContainer, new SwMessageEvent('message', { __proto__: null, data, origin, lastEventId: '', source: worker, ports: swFreeze(ports) }));
+      else swDispatch(swContainer, new SwMessageEvent('messageerror', { __proto__: null, origin, source: worker }));
       swFlushMessages();
     }, 0);
   }
@@ -1148,18 +1160,20 @@
     if (id !== null) { swContainer[S].settled = true; readyResolve(swRegistration(id)); }
   }
   N.registerProto('__sw_notify', function () {
-    for (const e of N.swTakeEvents()) {
+    const events = N.swTakeEvents();
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i];
       if (e.kind === 'resolve' || e.kind === 'reject') {
-        const p = swPending.get(e.id);
-        if (p) { swPending.delete(e.id); e.kind === 'resolve' ? p.resolve(swRegistration(e.value)) : p.reject(swError(e.name, e.message)); }
+        const p = swMapGet(swPending, e.id);
+        if (p) { swMapDelete(swPending, e.id); e.kind === 'resolve' ? p.resolve(swRegistration(e.value)) : p.reject(swError(e.name, e.message)); }
       } else if (e.kind === 'updatefound') {
-        const r = swRegistrations.get(e.id);
+        const r = swMapGet(swRegistrations, e.id);
         // The host drains the complete register() microtask checkpoint before
         // these tasks, and dispatches them before starting install.
-        if (r) swEventTasks.push(() => r.dispatchEvent(new Event('updatefound')));
+        if (r) swAppend(swEventTasks, () => swDispatch(r, new SwEvent('updatefound')));
       } else if (e.kind === 'state') {
-        const w = swWorkers.get(e.id); if (w) w.dispatchEvent(new Event('statechange'));
-      } else if (e.kind === 'controller') swContainer.dispatchEvent(new Event('controllerchange'));
+        const w = swMapGet(swWorkers, e.id); if (w) swDispatch(w, new SwEvent('statechange'));
+      } else if (e.kind === 'controller') swDispatch(swContainer, new SwEvent('controllerchange'));
       else if (e.kind === 'message') {
         let m;
         try { m = swClone.decodeRecord(e.message); } catch (_) { continue; }
@@ -1171,8 +1185,7 @@
     swReady();
   });
   N.registerProto('__sw_notify_events', function () {
-    const tasks = swEventTasks.splice(0);
-    for (const task of tasks) task();
+    for (let count = swEventTasks.length; count > 0; count--) swShift(swEventTasks)();
   });
   setNav('serviceWorker', swContainer);
   hidden(g, '__rhSW', { registration: swRegistration, worker: swWorker, send: swSend, incoming: swIncoming, portMessage: swPortMessage, clone: swClone });
