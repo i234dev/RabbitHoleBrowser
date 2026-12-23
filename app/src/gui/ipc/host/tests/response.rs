@@ -186,6 +186,26 @@ fn no_cors_requests_lose_the_headers_a_page_cannot_set() {
 }
 
 #[test]
+fn cross_origin_fonts_need_the_servers_permission() {
+    let r = Rig::new();
+    let (own, other) = (r.own.clone(), r.other.clone());
+    let font = |url: String| r.request(&url, Destination::Font);
+    for path in ["font", "font-wrong"] {
+        let result = r.fetch(font(format!("{other}/{path}")));
+        assert!(result.is_err(), "{path}: {:?}", result.map(|x| x.1));
+    }
+    let result = r.fetch(font(format!("{own}away/font")));
+    assert!(result.is_err(), "after a redirect: {:?}", result.map(|x| x.1));
+    for url in [format!("{other}/font-star"), format!("{other}/font-own"), format!("{own}font"), format!("{own}away/font-star")] {
+        assert_eq!(r.fetch(font(url.clone())).unwrap_or_else(|e| panic!("{url}: {e}")).1, b"wOF2font");
+    }
+    // A sandboxed document loading from its own server, as the engine allows.
+    let mut sandboxed = font(format!("{own}font"));
+    sandboxed = sandboxed.from_client(Initiator::Opaque(Some(u(&own))));
+    assert_eq!(r.fetch(sandboxed).expect("own server").1, b"wOF2font");
+}
+
+#[test]
 fn a_cross_origin_answer_outside_cors_carries_only_what_the_loaders_read() {
     let r = Rig::new();
     let (own, other) = (r.own.clone(), r.other.clone());
@@ -250,4 +270,60 @@ fn no_forged_combination_reads_another_origin() {
     }
     assert!(wrong.is_empty(), "{} combinations, first: {:#?}", wrong.len(), &wrong[..wrong.len().min(12)]);
     assert!(pictures > 0, "element loads still work");
+}
+
+#[test]
+fn a_page_uses_a_cross_origin_font_only_with_permission_in_both_modes() {
+    const FONT: &[u8] = include_bytes!("../../../../../../assets/fonts/DejaVuSansMono.ttf");
+    let other = serve_conn(|head, mut stream| {
+        let extra = if path_of(&head) == "/allowed" { "Access-Control-Allow-Origin: *\r\n" } else { "" };
+        respond(&mut stream, "font/ttf", extra, FONT);
+    });
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let record = asked.clone();
+    let port = serve_conn(move |head, mut stream| {
+        let path = path_of(&head);
+        record.lock().unwrap().push(path.clone());
+        if path == "/local" {
+            return respond(&mut stream, "font/ttf", "", FONT);
+        }
+        if let Some(target) = [("/moved", "plain"), ("/shared", "allowed")].iter().find(|(from, _)| *from == path).map(|(_, to)| to) {
+            return redirect(&mut stream, "", &format!("http://localhost:{other}/{target}"));
+        }
+        let mut page = String::from("<!doctype html><body>");
+        for (family, url) in [("plain", format!("http://localhost:{other}/plain")), ("allowed", format!("http://localhost:{other}/allowed")), ("moved", "/moved".into()), ("shared", "/shared".into()), ("local", "/local".into())] {
+            page += &format!("<style>@font-face{{font-family:{family};src:url({url}) format('truetype')}}</style><p><span style='font:40px {family}'>iiiiiiiiii</span></p>");
+        }
+        respond(&mut stream, "text/html", "", page.as_bytes());
+    });
+    let url = format!("http://127.0.0.1:{port}/");
+    // Ten narrow letters are wide only in the monospaced face.
+    let used = "[...document.querySelectorAll('span')].map((s,i)=>'plain,allowed,moved,shared,local'.split(',')[i]+'='+(s.getBoundingClientRect().width>200)).join()";
+    let settled = |handle: &ContentHandle, rx: &Received| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !eval(handle, rx, used).contains("allowed=true") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        eprintln!("fonts: asked {:?} widths {}", asked.lock().unwrap(), eval(handle, rx, "[...document.querySelectorAll('span')].map(s=>s.getBoundingClientRect().width).join()"));
+        eval(handle, rx, used)
+    };
+
+    let (cfg, _jar) = cfg_with_jar();
+    let (sink, rx) = sink();
+    let thread = ContentHandle::spawn(1, 1, cfg.clone(), sink);
+    assert!(thread.renderer_pid().is_none());
+    thread.send(ToContent::SetActive(true));
+    navigate(&thread, &url);
+    let in_thread = settled(&thread, &rx);
+
+    let t = TestHost::new(ProcessModel::Site, 12);
+    let (handle, rx) = t.spawn_with(1, 1, Some(KEY_127), cfg);
+    navigate(&handle, &url);
+    let in_process = settled(&handle, &rx);
+
+    eprintln!("fonts: thread {in_thread}; process {in_process}");
+    for seen in [&in_thread, &in_process] {
+        assert_eq!(seen.trim_matches('\''), "plain=false,allowed=true,moved=false,shared=true,local=true");
+    }
 }

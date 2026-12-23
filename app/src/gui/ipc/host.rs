@@ -2266,6 +2266,12 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         return;
     }
+    if !response::cors_allows(&plan.request, &response) {
+        if let Some(abort) = lock(&stream.abort).take() {
+            abort();
+        }
+        return fail(FetchError::Cors("a cross-origin font needs the server's permission".into()));
+    }
     let scope = OrbScope { tab: tab.as_ref().map(|t| (t.tab, t.epoch)), credentials: plan.credentials };
     let check = orb_gate(process, stream, scope, &plan.request, &mut response);
     // Admission and parsing may have outlived their initiating document.

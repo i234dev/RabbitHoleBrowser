@@ -54,6 +54,20 @@ pub(super) fn limit_request(req: &mut Request) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Fonts are CORS loads even without a mode (CSS Fonts 4, 4.9).
+pub(super) fn cors_allows(req: &Request, response: &BrokeredResponse) -> bool {
+    if req.mode.is_some() || req.dest != Destination::Font {
+        return true;
+    }
+    // A sandboxed document may still load from the server it came from.
+    let home = req.client().creator().map(Url::origin);
+    if !leaves(home.as_deref(), response) {
+        return true;
+    }
+    // Which credentials the font needs stays with the loader.
+    [req.client().origin(), home].into_iter().any(|origin| cors::cors_check(&response.headers, origin.as_deref().unwrap_or("null"), false).is_ok())
+}
+
 /// The headers that cross. Cookies are the browser's alone.
 pub(super) fn trim_headers(req: &Request, response: &mut BrokeredResponse) {
     response.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("set-cookie") && !name.eq_ignore_ascii_case("set-cookie2"));
