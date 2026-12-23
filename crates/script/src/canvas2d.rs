@@ -32,7 +32,7 @@ pub struct Surface {
     /// is empty when that size cannot be allocated.
     pub(crate) attr: (u32, u32),
     /// The realm (serial) that made the canvas.
-    owner: u64,
+    pub(crate) owner: u64,
     /// The pixels' share of that realm's budget (not for a `<canvas>`).
     charge: Option<Charge>,
     /// HTML "origin-clean" is false. Only ever set; [`Surface::reset`],
@@ -389,10 +389,22 @@ fn fonts() -> Rc<FontContext> {
 }
 
 pub(crate) fn store<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
-    let st = state();
-    let mut st = st.borrow_mut();
-    st.canvases.reap();
-    f(&mut st.canvases)
+    CANVASES.with(|st| {
+        let mut st = st.borrow_mut();
+        st.reap();
+        f(&mut st)
+    })
+}
+
+/// Free the surfaces whose canvases have been collected.
+pub(crate) fn reap() {
+    store(|_| ());
+}
+
+rabbithole_tls::thread_local! {
+    /// One store for all the realms of a thread, with ids that are unique in
+    /// it: a canvas adopted into another realm's document keeps its surface.
+    static CANVASES: RefCell<CanvasStore> = RefCell::new(CanvasStore::default());
 }
 
 fn dnum(realm: &mut Realm, v: &Value, k: &str) -> JsResult<f64> {

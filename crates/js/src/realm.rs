@@ -1134,8 +1134,13 @@ impl Realm {
         self.obj(obj).props.get(&key).and_then(|p| p.value.as_object())
     }
 
-    /// Give `obj` its slot (once), holding `data` for as long as `obj` lives.
-    pub fn set_slot(&mut self, obj: ObjectId, data: Box<dyn Any>) -> ObjectId {
+    /// Give `obj` its slot, holding `data` for as long as `obj` lives. An
+    /// object is given one only once: None, and `data` is dropped, when it
+    /// has a slot already.
+    pub fn set_slot(&mut self, obj: ObjectId, data: Box<dyn Any>) -> Option<ObjectId> {
+        if self.slot(obj).is_some() {
+            return None;
+        }
         let key = match self.slot_key {
             Some(key) => key,
             None => {
@@ -1146,7 +1151,7 @@ impl Realm {
         let holder = self.new_object_with_proto(None);
         self.set_host_data(holder, data);
         self.obj_mut(obj).props.insert(PropertyKey::Symbol(key), Property::data(Value::Object(holder), 0));
-        holder
+        Some(holder)
     }
 
     pub fn is_private_symbol(&self, sym: SymbolId) -> bool {

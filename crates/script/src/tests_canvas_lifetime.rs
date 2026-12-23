@@ -3,7 +3,7 @@ use crate::tests::{run, setup};
 use crate::ScriptHost;
 
 fn pixel_bytes(host: &ScriptHost) -> usize {
-    host.state.borrow().canvases.surfaces.values().map(|s| s.rgba.len()).sum()
+    crate::canvas2d::store(|st| st.surfaces.values().filter(|s| s.owner == host.serial).map(|s| s.rgba.len()).sum())
 }
 
 #[test]

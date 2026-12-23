@@ -740,6 +740,43 @@ fn a_transfer_from_a_webgl_canvas_leaves_it_blank() {
         "blank:255,255,0,0,0,0 resized:8,6,8,6,8,8");
 }
 
+/// A canvas adopted into the document of another realm keeps its pixels and
+/// their answer; the slot it has is never replaced by another. (A method
+/// borrowed from the other realm fails with a TypeError, as it did before.)
+#[test]
+fn a_canvas_adopted_into_a_frame_keeps_its_surface() {
+    expect(r#"
+        moved: async () => {
+          const frame = document.createElement('iframe');
+          const ready = loaded(frame); frame.src = '/frame.html'; document.body.appendChild(frame); await ready;
+          const doc = frame.contentDocument, W = frame.contentWindow;
+          const own = canvas(), ownContext = own.getContext('2d'); ownContext.fillRect(0, 0, 20, 10);
+          const theirs = canvas(); theirs.getContext('2d').drawImage(await image('OTHER/plain.png?moved'), 0, 0);
+          doc.body.appendChild(doc.adoptNode(own)); doc.body.appendChild(doc.adoptNode(theirs));
+          const answer = f => { try { return String(f()); } catch (e) { return e.name; } };
+          const alpha = c => { const d = canvas(); d.getContext('2d').drawImage(c, 0, 0); return d.getContext('2d').getImageData(1, 1, 1, 1).data[3]; };
+          // And one made there, adopted here.
+          const born = doc.createElement('canvas'); born.width = 20; born.height = 10; doc.body.appendChild(born);
+          born.getContext('2d').fillRect(0, 0, 20, 10);
+          document.body.appendChild(document.adoptNode(born));
+          return [
+            answer(() => born.getContext('2d').getImageData(1, 1, 1, 1).data[3]),
+            answer(() => alpha(born)),
+            answer(() => HTMLCanvasElement.prototype.toDataURL.call(born).length > 22),
+            answer(() => W.HTMLCanvasElement.prototype.toDataURL.call(born).length > 22),
+            answer(() => born.getContext('2d').getImageData(1, 1, 1, 1).data[3]),
+            answer(() => ownContext.getImageData(1, 1, 1, 1).data[3]),
+            answer(() => own.toDataURL().length > 22),
+            answer(() => W.HTMLCanvasElement.prototype.toDataURL.call(own).length > 22),
+            answer(() => alpha(own)),
+            answer(() => theirs.toDataURL()),
+            answer(() => W.HTMLCanvasElement.prototype.toDataURL.call(theirs)),
+            answer(() => alpha(theirs)),
+          ].join(',');
+        }"#,
+        "moved:255,255,TypeError,true,255,255,true,TypeError,255,SecurityError,TypeError,SecurityError");
+}
+
 /// Texture uploads of every kind of source, whole (WebGL 1 and 2) and cropped
 /// (only WebGL 2 has the parameters), by the pixels that arrive: each channel
 /// of the pixel read as 1 (bright) or 0. The pictures are red, green / blue,

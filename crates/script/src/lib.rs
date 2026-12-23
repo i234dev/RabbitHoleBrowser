@@ -745,7 +745,6 @@ impl ScriptHost {
             blob_urls: HashMap::default(),
             sockets: Default::default(),
             media: Default::default(),
-            canvases: Default::default(),
             workers: Default::default(),
             worker_info: worker.clone(),
             worker_csp: None,
@@ -1954,12 +1953,14 @@ impl ScriptHost {
     /// Force a garbage collection.
     pub fn gc(&mut self) {
         self.agent.realm_mut().gc();
+        canvas2d::reap();
     }
 
     /// Garbage collector work in idle time (no script running) until
     /// `deadline`; returns whether collector work remains (see
     /// `Realm::gc_idle`).
     pub fn gc_idle(&mut self, deadline: std::time::Instant) -> bool {
+        canvas2d::reap();
         self.agent.realm_mut().gc_idle(deadline)
     }
 
@@ -2030,5 +2031,6 @@ impl Drop for ScriptHost {
         }
         drop(self.state.borrow_mut().indexed_db.take());
         service_worker::drop_context(&self.state.borrow().service_worker);
+        canvas2d::reap();
     }
 }

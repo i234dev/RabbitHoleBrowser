@@ -121,12 +121,14 @@ fn object(realm: &Realm, v: &Value) -> Option<ObjectId> {
 fn held<'a>(realm: &'a Realm, v: &Value) -> Option<&'a Held> {
     let holder = realm.slot(object(realm, v)?)?;
     let held = realm.host_data::<Held>(holder)?;
-    let owner = match held {
-        Held::Canvas { realm, .. } => *realm,
-        Held::Bitmap(b) => b.realm,
-        Held::Pattern(_) => serial(),
+    let ours = match held {
+        // (The realm that made it, and the realm whose document a `<canvas>`
+        // has been adopted into.)
+        Held::Canvas { realm: maker, .. } => *maker == serial() || element(realm, v).is_some(),
+        Held::Bitmap(b) => b.realm == serial(),
+        Held::Pattern(_) => true,
     };
-    (owner == serial()).then_some(held)
+    ours.then_some(held)
 }
 
 fn held_mut<'a>(realm: &'a mut Realm, v: &Value) -> Option<&'a mut Held> {
@@ -220,7 +222,11 @@ fn canvas_of(realm: &mut Realm, v: &Value) -> Option<u32> {
     };
     let Some(n) = canvas_element(realm, v) else { return id };
     let (w, h) = attribute_size(n);
-    let Some(id) = id else { return Some(new_canvas(realm, v.as_object()?, w, h)) };
+    let Some(id) = id else {
+        // (An object holds one thing for good.)
+        let obj = v.as_object().filter(|&o| realm.slot(o).is_none())?;
+        return Some(new_canvas(realm, obj, w, h));
+    };
     // (A WebGL drawing buffer is resized by its context.)
     let stale = store(|st| !st.webgl.contexts.contains_key(&id) && st.surfaces.get(&id).is_some_and(|s| s.attr != (w, h)));
     if stale {
