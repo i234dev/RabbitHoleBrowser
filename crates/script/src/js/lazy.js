@@ -94,7 +94,7 @@
   // HTMLCanvasElement members, createImageBitmap and the clone codec
   // entries are installed now and load the module when used.
   const canvas = register('canvas', 'CanvasRenderingContext2D OffscreenCanvasRenderingContext2D OffscreenCanvas CanvasGradient CanvasPattern Path2D ImageData ImageBitmap ImageBitmapRenderingContext TextMetrics',
-    'svgPathPolys measureText canvasMarkDirty canvasSurface canvasSourcePixels canvasSourceClean');
+    'svgPathPolys measureText canvasMarkDirty canvasRefresh');
   const canvasHooks = () => canvas().__hooks;
   const invoke = Reflect.apply;
   const CE = g.HTMLCanvasElement;

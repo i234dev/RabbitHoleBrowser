@@ -155,7 +155,7 @@ fn limits(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
 }
 
 fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = number(realm, args, 0)? as u32;
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let w = (number(realm, args, 1)? as u32).max(1);
     let h = (number(realm, args, 2)? as u32).max(1);
     let alpha = realm.to_boolean(&arg(args, 3));
@@ -205,7 +205,7 @@ pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
 }
 
 fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = number(realm, args, 0)? as u32;
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let w = number(realm, args, 1)? as u32;
     let h = number(realm, args, 2)? as u32;
     Ok(response(
@@ -215,7 +215,7 @@ fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 fn lose(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = number(realm, args, 0)? as u32;
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     canvas2d::store(|store| {
         store.webgl.contexts.remove(&id);
         if let Some(surface) = store.surfaces.get_mut(&id) {
@@ -228,7 +228,7 @@ fn lose(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 fn discard(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = number(realm, args, 0)? as u32;
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let result = canvas2d::store(|store| {
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
         let (w, h) = record.ctx.dimensions();
@@ -1156,7 +1156,7 @@ impl Command {
 }
 
 fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = number(realm, args, 0)? as u32;
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let op = arg_str(realm, args, 1)?;
     let Some(command) = Command::parse(realm, &op, args)? else {
         return Ok(response(realm, Err(INVALID_OPERATION)));
