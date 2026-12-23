@@ -218,6 +218,11 @@ pub struct StyledTree {
     pub(crate) keyframes: HashMap<NodeId, HashMap<String, Keyframes>>,
     /// Computed font size of the root element (px).
     pub root_font_size: f32,
+    /// The pseudo-elements of the active view transition, by the atom of
+    /// their canonical selector; the engine keeps them.
+    pub vt: HashMap<u16, Option<Rc<ComputedStyle>>>,
+    /// The user-agent `@keyframes` of that transition.
+    pub vt_keyframes: HashMap<String, Rc<[(Vec<f32>, Vec<Declaration>)]>>,
 }
 
 impl StyledTree {
@@ -233,6 +238,9 @@ impl StyledTree {
         mut scope: Option<NodeId>,
         name: &str,
     ) -> Option<(Option<NodeId>, &[(Vec<f32>, Vec<Declaration>)])> {
+        if let Some(frames) = (!self.vt_keyframes.is_empty()).then(|| self.vt_keyframes.get(name)).flatten() {
+            return Some((None, frames.as_ref()));
+        }
         loop {
             let root = scope.unwrap_or(Document::ROOT);
             if let Some(frames) = self.keyframes.get(&root).and_then(|rules| rules.get(name)) {
@@ -246,6 +254,9 @@ impl StyledTree {
     /// The `@keyframes` frames [`StyledTree::keyframes_for`] finds, shared: an
     /// animation keeps them to notice that its rule changed.
     pub fn keyframes_shared(&self, doc: &Document, scope: Option<NodeId>, name: &str) -> Option<Rc<[(Vec<f32>, Vec<Declaration>)]>> {
+        if let Some(frames) = self.vt_keyframes.get(name) {
+            return Some(frames.clone());
+        }
         let (definition, _) = self.keyframes_for(doc, scope, name)?;
         self.keyframes.get(&definition.unwrap_or(Document::ROOT))?.get(name).map(|k| k.frames.clone())
     }
@@ -264,6 +275,7 @@ impl StyledTree {
             PseudoElement::Marker => &self.marker,
             PseudoElement::FirstLetter => &self.first_letter,
             PseudoElement::FirstLine => &self.first_line,
+            PseudoElement::ViewTransition(a) => return self.vt.get(&a).and_then(|s| s.as_ref()),
             _ => return None,
         };
         v.get(id).and_then(|s| s.as_ref())
@@ -279,6 +291,7 @@ impl StyledTree {
             PseudoElement::Marker | PseudoElement::Backdrop => &self.marker,
             PseudoElement::FirstLetter => &self.first_letter,
             PseudoElement::FirstLine => &self.first_line,
+            PseudoElement::ViewTransition(a) => return self.vt.get(&a),
             _ => return None,
         };
         v.get(id)
@@ -291,6 +304,7 @@ impl StyledTree {
             PseudoElement::Marker | PseudoElement::Backdrop => &mut self.marker,
             PseudoElement::FirstLetter => &mut self.first_letter,
             PseudoElement::FirstLine => &mut self.first_line,
+            PseudoElement::ViewTransition(a) => return self.vt.get_mut(&a),
             _ => return None,
         };
         v.get_mut(id)
@@ -317,6 +331,8 @@ impl StyledTree {
             color_profiles: Vec::new(),
             keyframes: HashMap::new(),
             root_font_size: 16.0,
+            vt: HashMap::new(),
+            vt_keyframes: HashMap::new(),
         }
     }
 }

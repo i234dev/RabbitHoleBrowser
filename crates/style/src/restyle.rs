@@ -2659,7 +2659,7 @@ impl StyleEngine {
     /// tree-scoped (CSS View Transitions 2 §tree-scoped names). An element
     /// of a shadow tree has one only through a `::part()` rule of the
     /// document.
-    pub fn document_view_transition_name(&self, doc: &Document, state: &MatchState, node: NodeId) -> bool {
+    pub fn document_view_transition_declares(&self, doc: &Document, state: &MatchState, node: NodeId, property: &str) -> bool {
         let Some(root) = doc.containing_shadow_root(node) else { return true };
         let Some(host) = doc.shadow_host(root).filter(|&h| doc.containing_shadow_root(h).is_none()) else { return false };
         if doc.element(node).is_none_or(|e| e.attr("part").is_none()) {
@@ -2669,7 +2669,7 @@ impl StyleEngine {
         let index = self.index.for_scope(None);
         index.part.iter().any(|&i| {
             let r = &index.rules[i];
-            r.decls.iter().any(|d| d.name.eq_ignore_ascii_case("view-transition-name")) && rabbithole_css::selector::matches_part(&matcher, &r.selector, doc, node, host, false)
+            r.decls.iter().any(|d| d.name.eq_ignore_ascii_case(property)) && rabbithole_css::selector::matches_part(&matcher, &r.selector, doc, node, host, false)
         })
     }
 
@@ -2698,8 +2698,7 @@ impl StyleEngine {
                 _ => false,
             };
             match crate::cascade::pseudo_style_authored(doc, root, parent, &vars, tree.root_font_size, &cx, &accept, extra, true) {
-                Some((mut st, _, authored)) => {
-                    st.vt_author_box = authored.iter().any(|n| matches!(n.as_str(), "width" | "height" | "transform" | "translate" | "rotate" | "scale" | "transform-origin" | "top" | "left" | "right" | "bottom" | "inset" | "inset-block" | "inset-inline" | "inset-block-start" | "inset-block-end" | "inset-inline-start" | "inset-inline-end" | "position" | "margin" | "margin-top" | "margin-left" | "margin-right" | "margin-bottom" | "box-sizing" | "padding" | "border-width" | "writing-mode" | "direction"));
+                Some((mut st, _, _)) => {
                     // Font metrics and the text color follow the originating element.
                     st.font_size = origin.font_size;
                     st.line_height = origin.line_height;
@@ -2709,11 +2708,26 @@ impl StyleEngine {
                 None => Rc::new(parent.clone()),
             }
         };
-        let decl = |n: &str, v: String| rabbithole_css::Declaration { name: n.to_string(), value: vec![rabbithole_css::Token::Ident(v)], important: false };
+        let names = |list: &[&str]| {
+            let mut value = Vec::new();
+            for name in list {
+                if !value.is_empty() {
+                    value.extend([rabbithole_css::Token::Comma, rabbithole_css::Token::Whitespace]);
+                }
+                value.push(rabbithole_css::Token::Ident(name.to_string()));
+            }
+            rabbithole_css::Declaration { name: "animation-name".into(), value, important: false }
+        };
         let top = part(&origin, VtKind::Root, "", &[], false, &[]);
         let mut out: Vec<crate::VtGroupStyles> = Vec::with_capacity(groups.len());
         for g in groups {
-            let mut anim = vec![decl("animation-name", format!("-ua-view-transition-group-anim-{}", g.name))];
+            // (The group moves only between two states: CSS View Transitions 1
+            // §update pseudo-element styles.)
+            let both = g.old.is_some() && g.new.is_some();
+            let mut anim = Vec::new();
+            if both {
+                anim.push(names(&[&format!("-ua-view-transition-group-anim-{}", g.name)]));
+            }
             if let Some(((w, h), m)) = g.geometry {
                 use rabbithole_css::{Declaration, Tokenizer};
                 let tokens = |css: String| Tokenizer::tokenize(&css);
@@ -2742,8 +2756,20 @@ impl StyleEngine {
                 pair = Rc::new(st);
             }
             let only = g.old.is_some() != g.new.is_some();
-            let old = g.old.as_ref().map(|c| part(&pair, VtKind::Old, &g.name, c, only, &[decl("animation-name", "-ua-view-transition-fade-out".into())]));
-            let new = g.new.as_ref().map(|c| part(&pair, VtKind::New, &g.name, c, only, &[decl("animation-name", "-ua-view-transition-fade-in".into())]));
+            let fade = |name: &str| if both { names(&[name, "-ua-mix-blend-mode-plus-lighter"]) } else { names(&[name]) };
+            // (The blend animation runs with the fade's inherited timing.)
+            let timed = |mut st: Rc<ComputedStyle>| {
+                if let [first, blend] = st.animations.as_slice() {
+                    if blend.name == "-ua-mix-blend-mode-plus-lighter" {
+                        let blend = crate::Animation { name: blend.name.clone(), ..first.clone() };
+                        Rc::make_mut(&mut st).animations[1] = blend;
+                    }
+                }
+                st
+            };
+            let old = g.old.as_ref().map(|_| part(&pair, VtKind::Old, &g.name, &g.group_classes, only, &[fade("-ua-view-transition-fade-out")]));
+            let new = g.new.as_ref().map(|_| part(&pair, VtKind::New, &g.name, &g.group_classes, only, &[fade("-ua-view-transition-fade-in")]));
+            let (old, new) = (old.map(timed), new.map(timed));
             out.push(crate::VtGroupStyles { group, pair, old, new, children });
         }
         Some(crate::VtStyles { root: top, groups: out })

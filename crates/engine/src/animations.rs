@@ -3931,6 +3931,12 @@ fn is_pseudo(key: NodeId) -> bool {
     key_pseudo(key).is_some()
 }
 
+/// A part of the view transition tree: its styles come from the transition,
+/// not from restyles.
+fn is_view_transition(key: NodeId) -> bool {
+    matches!(key_pseudo(key), Some(rabbithole_css::PseudoElement::ViewTransition(_)))
+}
+
 /// The style a target key names.
 pub(crate) fn style_of_key(tree: &rabbithole_style::StyledTree, key: NodeId) -> Option<&Rc<ComputedStyle>> {
     tree_style(tree, key)
@@ -4036,7 +4042,7 @@ impl Engine {
             // up animations on elements styled for the first time. (Changed
             // elements are handled with the changes below.)
             let changed: std::collections::HashSet<NodeId> = changes.iter().map(|c| c.0).collect();
-            let nodes: Vec<NodeId> = page.anim.base.keys().copied().filter(|n| !changed.contains(n)).collect();
+            let nodes: Vec<NodeId> = page.anim.base.keys().copied().filter(|n| !changed.contains(n) && !is_view_transition(*n)).collect();
             for n in nodes {
                 match style_of(page, n).cloned() {
                     Some(s) => {
@@ -4547,6 +4553,26 @@ impl Engine {
         }
     }
 
+    /// Whether a CSS animation of the view transition tree has yet to end
+    /// (running or paused).
+    pub(crate) fn view_transition_animating(&self, page: &Page) -> bool {
+        page.anim.animations.iter().any(|a| !a.finished && is_view_transition(a.node))
+    }
+
+    /// Remove the view transition tree: its effects end with it.
+    pub(crate) fn drop_view_transition_styles(&self, page: &mut Page) {
+        if let Some(html) = page.doc.html_element() {
+            let atoms: Vec<u16> = page.styles.vt.keys().copied().collect();
+            for atom in atoms {
+                if let Some(key) = rabbithole_script::pseudo_key(html, Some(rabbithole_css::PseudoElement::ViewTransition(atom))) {
+                    self.cancel_effects(page, key, false);
+                }
+            }
+        }
+        page.styles.vt.clear();
+        page.styles.vt_keyframes.clear();
+    }
+
     fn cancel_effects(&self, page: &mut Page, node: NodeId, events: bool) {
         let now = now_ms(self);
         let a = &mut page.anim;
@@ -4674,6 +4700,14 @@ impl Engine {
             }
         }
         let changed = style_of(page, node).map(|s| **s != style).unwrap_or(true);
+        if changed && is_view_transition(node) {
+            // No box of the layout: only the painted tree follows.
+            if let Some(slot) = style_slot(page, node) {
+                *slot = Some(Rc::new(style));
+                page.incr.dl_dirty = true;
+            }
+            return true;
+        }
         if changed {
             page.styles.any_position_area |= style.needs_anchor_layout();
             page.styles.any_motion_path |= style.has_motion_path();

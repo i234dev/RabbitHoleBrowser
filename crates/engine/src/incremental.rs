@@ -964,6 +964,8 @@ impl Engine {
         if anim_full || !anim_changes.is_empty() || page.anim.has_removed_targets(&page.doc) {
             self.animations_after_style(page, anim_changes, anim_full);
         }
+        // (The view transition tree follows the rules as they change.)
+        self.vt_update_styles(page);
         if !restyled_bases.is_empty() && !anim_full {
             self.refresh_animation_bases(page, &restyled_bases);
         }

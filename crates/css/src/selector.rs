@@ -341,6 +341,33 @@ pub fn vt_atom(p: VtPseudo) -> u16 {
 }
 
 /// The description behind a [`PseudoElement::ViewTransition`] atom.
+pub fn vt_pseudo_text(atom: u16) -> &'static str {
+    static TEXTS: std::sync::Mutex<Vec<(u16, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut texts = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = texts.iter().find(|t| t.0 == atom) {
+        return t.1;
+    }
+    let d = vt_pseudo(atom);
+    let part = match d.kind {
+        VtKind::Root => "",
+        VtKind::Group => "-group",
+        VtKind::Children => "-group-children",
+        VtKind::ImagePair => "-image-pair",
+        VtKind::Old => "-old",
+        VtKind::New => "-new",
+    };
+    let mut text = format!("::view-transition{part}");
+    if d.kind != VtKind::Root {
+        let name = d.name.as_deref().map_or_else(|| "*".into(), crate::media::escape_ident);
+        text.push_str(&format!("({name})"));
+    }
+    // (Atoms are never freed, so neither are their texts.)
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    texts.push((atom, text));
+    text
+}
+
+/// The description behind a [`PseudoElement::ViewTransition`] atom.
 pub fn vt_pseudo(atom: u16) -> VtPseudo {
     let all = VT_PSEUDOS.lock().unwrap_or_else(|e| e.into_inner());
     all.get(atom as usize).cloned().unwrap_or(VtPseudo { kind: VtKind::Root, name: None, classes: Vec::new(), only_child: false })

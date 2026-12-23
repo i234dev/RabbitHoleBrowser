@@ -188,7 +188,7 @@ fn pseudo_elements_have_user_agent_styles_without_a_transition() {
         log.push(cs('::view-transition-group(foo)').borderRadius, cs('::view-transition-group(foo)').animationDuration, cs('::view-transition-image-pair(foo)').animationDuration);
         window.result = log.join(' ');
     "#);
-    assert_eq!(r, "fixed 0px absolute 0.25s absolute 3px 3s 3s");
+    assert_eq!(r, "absolute 0px absolute 0.25s absolute 3px 3s 3s");
 }
 
 fn paint(e: &Engine, page: &mut Page) -> rabbithole_engine::gfx::Canvas {
@@ -411,8 +411,10 @@ fn painted(html: &str, update: &str) -> impl Fn(usize, usize) -> u32 {
 }
 
 /// Old images held at their first frame over a pink background.
+// (A transition ends with its last animation: one that never moves holds it.)
 const HELD: &str = "body { margin: 0; background: white }
-  html::view-transition { background: rgb(255, 192, 203) }
+  @keyframes held { to { visibility: visible } }
+  html::view-transition { background: rgb(255, 192, 203); animation: held 300s }
   html::view-transition-group(*) { animation-duration: 300s; }
   html::view-transition-group(root) { animation: unset; opacity: 0; }
   html::view-transition-old(*) { animation: unset; opacity: 1 }
@@ -606,4 +608,35 @@ fn filters_of_the_pseudo_elements_apply_to_what_they_paint() {
     "#);
     assert_eq!(r, "ready");
     assert_eq!(pixel(&e, &mut page, 50, 50), [0, 255, 255]);
+}
+
+#[test]
+fn the_tree_is_animated_by_real_animations_scripts_can_hold() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition();
+        const root = document.documentElement;
+        t.finished.then(() => { window.result = 'finished early'; });
+        t.ready.then(() => {
+            const all = document.getAnimations();
+            const of = (p) => all.filter((a) => a.effect.pseudoElement === p).map((a) => a.animationName).sort().join('+');
+            const log = [all.every((a) => a.effect.target === root), of('::view-transition-group(card)'), of('::view-transition-old(card)')];
+            for (const a of all) { a.pause(); a.currentTime = 100; }
+            const own = root.animate({ opacity: [0.5, 0.5] }, { duration: 100000, pseudoElement: '::view-transition-new(card)' });
+            log.push(getComputedStyle(root, '::view-transition-new(card)').opacity, document.getAnimations().includes(own));
+            setTimeout(() => { window.result = log.join(' '); }, 400);
+        });
+    "#);
+    assert_eq!(r, "true -ua-view-transition-group-anim-card -ua-mix-blend-mode-plus-lighter+-ua-view-transition-fade-out 0.5 true");
+}
+
+#[test]
+fn a_group_with_one_state_has_no_animation_of_its_own() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const cs = (p) => getComputedStyle(document.documentElement, p).animationName;
+        const t = document.startViewTransition(() => document.getElementById('a').remove());
+        t.ready.then(() => { window.result = [cs('::view-transition-group(card)'), cs('::view-transition-old(card)'), cs('::view-transition-new(card)')].join(' '); });
+    "#);
+    assert_eq!(r, "none -ua-view-transition-fade-out none");
 }

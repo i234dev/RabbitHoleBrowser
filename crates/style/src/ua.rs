@@ -218,7 +218,7 @@ noscript { display: inline; }
 
 /* ---- view transitions (CSS View Transitions 1 §6) ---- */
 :root { view-transition-name: root; }
-:root::view-transition { position: fixed; inset: 0; display: block; }
+:root::view-transition { position: absolute; inset: 0; display: block; }
 :root::view-transition-group(*) {
   position: absolute; top: 0; left: 0; display: block;
   animation-duration: 0.25s; animation-fill-mode: both;

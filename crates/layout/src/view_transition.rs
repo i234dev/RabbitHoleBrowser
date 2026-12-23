@@ -36,20 +36,11 @@ pub struct VtGroupPaint {
     pub children: Option<Rc<ComputedStyle>>,
     pub old: Option<Rc<ComputedStyle>>,
     pub new: Option<Rc<ComputedStyle>>,
-    /// The group's box size and its transform to the viewport (the UA
-    /// animation's current values).
-    /// (`None`: the group's own `width`, `height` and `transform` apply.)
-    pub size: Option<(f32, f32)>,
-    pub matrix: Option<Matrix>,
     pub old_snapshot: Option<Rc<VtSnapshot>>,
     /// The element whose live painting is the new image.
     pub new_node: Option<NodeId>,
     /// The new image is the `::backdrop` of `new_node`, not the element.
     pub new_backdrop: bool,
-    /// The animated `opacity` of the old and new images, where an animation
-    /// controls it (else the computed `opacity` applies).
-    pub old_opacity: Option<f32>,
-    pub new_opacity: Option<f32>,
 }
 
 /// The pseudo-element tree to paint over the page.
@@ -99,10 +90,9 @@ fn extras(s: &ComputedStyle, base: f32) -> (f32, f32, f32, f32) {
 /// The absolutely positioned box of `s` in the containing block `cb` (CSS
 /// 2.1 §10.3.7, §10.6.4 without auto margins): the used size (`auto` fills
 /// the containing block, or follows `aspect`, the height over the width of
-/// the content box, for the height) at the `inset-*` offsets (the start
-/// edges when both are `auto`). `size` replaces the style's `width` and
-/// `height` (an animation controls them).
-pub fn abs_box(s: &ComputedStyle, cb: Rect, aspect: Option<f32>, size: Option<(f32, f32)>) -> VtBox {
+/// the content box, from the other size) at the `inset-*` offsets (the start
+/// edges when both are `auto`).
+pub fn abs_box(s: &ComputedStyle, cb: Rect, aspect: Option<f32>) -> VtBox {
     let (l, r) = (s.inset.left.resolve(cb.w), s.inset.right.resolve(cb.w));
     let (t, b) = (s.inset.top.resolve(cb.h), s.inset.bottom.resolve(cb.h));
     let m = |v: Length| v.resolve(cb.w).unwrap_or(0.0);
@@ -110,11 +100,14 @@ pub fn abs_box(s: &ComputedStyle, cb: Rect, aspect: Option<f32>, size: Option<(f
     let (el, et, er, eb) = extras(s, cb.w);
     let border_box = s.box_sizing == BoxSizing::BorderBox;
     let outer = |specified: f32, e: f32| if border_box { specified.max(e) } else { specified + e };
-    let w = match size.map(|s| s.0).or_else(|| s.width.resolve(cb.w)) {
-        Some(v) => outer(v, el + er),
-        None => (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr).max(el + er),
+    let height = s.height.resolve(cb.h);
+    let w = match (s.width.resolve(cb.w), aspect.filter(|a| *a > 0.0), height) {
+        (Some(v), ..) => outer(v, el + er),
+        // (A vertical writing mode sizes a replaced box by its height.)
+        (None, Some(a), Some(h)) => (outer(h, et + eb) - et - eb) / a + el + er,
+        _ => (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr).max(el + er),
     };
-    let h = match size.map(|s| s.1).or_else(|| s.height.resolve(cb.h)) {
+    let h = match height {
         Some(v) => outer(v, et + eb),
         None => match aspect {
             Some(a) => (w - el - er) * a + et + eb,
@@ -210,7 +203,7 @@ pub(crate) fn overlay(vt: &VtPaint, viewport: (f32, f32), decorate: &mut BoxPain
     }
     let vp = Rect::new(0.0, 0.0, viewport.0, viewport.1);
     out.push(DisplayItem::PushFixed);
-    let root = abs_box(s, vp, None, None);
+    let root = abs_box(s, vp, None);
     let mut tree = decorate(s, root.border);
     for i in 0..vt.groups.len() {
         if vt.groups[i].parent.is_none() {
@@ -229,12 +222,12 @@ fn group(out: &mut Vec<DisplayItem>, groups: &[VtGroupPaint], i: usize, root: Re
         return;
     }
     // Where `left` / `top` / ... put the box; its transform applies there.
-    let placed = abs_box(s, root, None, g.size).border;
+    let placed = abs_box(s, root, None).border;
     let local = Rect::new(0.0, 0.0, placed.w, placed.h);
     let mut inner = decorate(s, local);
     pair(&mut inner, g, padding_box(s, local), decorate, capture);
     if let Some(c) = g.children.as_ref().filter(|c| c.display != Display::None) {
-        let rect = abs_box(c, padding_box(s, local), None, None).border;
+        let rect = abs_box(c, padding_box(s, local), None).border;
         let cb = padding_box(c, rect);
         let mut nested = Vec::new();
         for j in i + 1..groups.len() {
@@ -254,8 +247,7 @@ fn group(out: &mut Vec<DisplayItem>, groups: &[VtGroupPaint], i: usize, root: Re
     if inner.is_empty() {
         return;
     }
-    // (The author's transform where no animation moves the group.)
-    let matrix = g.matrix.unwrap_or_else(|| own_transform(s, local));
+    let matrix = own_transform(s, local);
     out.push(DisplayItem::PushTransform(rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, placed.x, placed.y], matrix)));
     // The group is its own stacking context: its opacity and blend apply to all of it.
     layered(out, s, s.opacity, s.mix_blend_mode, inner);
@@ -267,25 +259,25 @@ fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, decorate: &mu
     if s.display == Display::None {
         return;
     }
-    let rect = abs_box(s, group, None, None).border;
+    let rect = abs_box(s, group, None).border;
     let mut inner = decorate(s, rect);
     let cb = padding_box(s, rect);
     // An image that is not shown takes no part: the other one then paints
     // plainly (blending a single image with nothing changes no pixel).
-    let shown = |style: &Option<Rc<ComputedStyle>>, animated: Option<f32>| {
-        style.as_ref().is_some_and(|st| st.display != Display::None && st.visibility == Visibility::Visible && animated.unwrap_or(st.opacity) > 0.0)
+    let shown = |style: &Option<Rc<ComputedStyle>>| {
+        style.as_ref().is_some_and(|st| st.display != Display::None && st.visibility == Visibility::Visible && st.opacity > 0.0)
     };
-    let (old_shown, new_shown) = (shown(&g.old, g.old_opacity) && g.old_snapshot.is_some(), shown(&g.new, g.new_opacity) && g.new_node.is_some());
+    let (old_shown, new_shown) = (shown(&g.old) && g.old_snapshot.is_some(), shown(&g.new) && g.new_node.is_some());
     let alone = old_shown != new_shown;
     let mut backdrop = false;
     if let (true, Some(style), Some(snap)) = (old_shown, g.old.as_ref(), g.old_snapshot.as_ref()) {
         backdrop |= snap.backdrop;
-        image(&mut inner, style, g.old_opacity, snap, cb, decorate, alone);
+        image(&mut inner, style, snap, cb, decorate, alone);
     }
     if let (true, Some(style), Some(node)) = (new_shown, g.new.as_ref(), g.new_node) {
         if let Some(snap) = capture(node, g.new_backdrop) {
             backdrop |= snap.backdrop;
-            image(&mut inner, style, g.new_opacity, &snap, cb, decorate, alone);
+            image(&mut inner, style, &snap, cb, decorate, alone);
         }
     }
     if inner.is_empty() {
@@ -299,12 +291,12 @@ fn pair(out: &mut Vec<DisplayItem>, g: &VtGroupPaint, group: Rect, decorate: &mu
 /// An old or new image: the snapshot scaled to the content box the style
 /// gives (by default the width of the pair and the height of the
 /// snapshot's aspect ratio).
-fn image(out: &mut Vec<DisplayItem>, s: &Rc<ComputedStyle>, animated: Option<f32>, snap: &VtSnapshot, pair: Rect, decorate: &mut BoxPainter, alone: bool) {
+fn image(out: &mut Vec<DisplayItem>, s: &Rc<ComputedStyle>, snap: &VtSnapshot, pair: Rect, decorate: &mut BoxPainter, alone: bool) {
     if s.display == Display::None {
         return;
     }
     let aspect = if snap.rect.w > 0.0 { snap.rect.h / snap.rect.w } else { 0.0 };
-    let boxed = abs_box(s, pair, Some(aspect), None);
+    let boxed = abs_box(s, pair, Some(aspect));
     let rect = boxed.content;
     let mut inner = decorate(s, boxed.border);
     if s.visibility == Visibility::Visible && snap.rect.w > 0.0 && snap.rect.h > 0.0 && rect.w > 0.0 && rect.h > 0.0 {
@@ -323,7 +315,7 @@ fn image(out: &mut Vec<DisplayItem>, s: &Rc<ComputedStyle>, animated: Option<f32
         }
     }
     // (A snapshot that filters its backdrop already holds the result of the page below.)
-    layered(out, s, animated.unwrap_or(s.opacity), if snap.backdrop || alone { 0 } else { s.mix_blend_mode }, transformed(s, boxed.border, inner));
+    layered(out, s, s.opacity, if snap.backdrop || alone { 0 } else { s.mix_blend_mode }, transformed(s, boxed.border, inner));
 }
 
 /// Where the snapshot lands in the image box `rect` under `object-fit`,

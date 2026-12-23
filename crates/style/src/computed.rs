@@ -3212,9 +3212,6 @@ pub struct ComputedStyle {
     /// `object-view-box` (CSS Images 5): the part of the image shown, as
     /// insets (top, right, bottom, left) from its natural edges.
     pub object_view_box: Option<[Length; 4]>,
-    /// A view transition group whose box or placement an author rule sets
-    /// (not only the user-agent ones).
-    pub vt_author_box: bool,
     /// Specified ratio terms, including zero, retained for computed style.
     pub aspect_ratio_terms: Option<(f32, f32)>,
     /// `aspect-ratio: auto <ratio>`: a replaced element's natural ratio
@@ -3575,7 +3572,6 @@ impl ComputedStyle {
             font_features: None,
             font_variation_settings: Vec::new(),
             object_view_box: None,
-            vt_author_box: false,
             object_fit: ObjectFit::Fill,
             object_position: (Length::Percent(50.0), Length::Percent(50.0)),
             aspect_ratio_terms: None,

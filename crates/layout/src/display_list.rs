@@ -928,7 +928,7 @@ pub fn capture_backdrop_snapshot(tree: &LayoutTree, ctx: &LayoutContext, filter_
         return None;
     }
     let style = crate::pseudo_style(ctx.styles, n, rabbithole_css::PseudoElement::Marker).filter(|s| s.display != rabbithole_style::Display::None)?;
-    let rect = crate::view_transition::abs_box(&style, Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height), None, None).border;
+    let rect = crate::view_transition::abs_box(&style, Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height), None).border;
     let items = paint_detached_box(ctx, filter_resources, &style, rect);
     Some(crate::view_transition::VtSnapshot { rect, items, backdrop: false })
 }
@@ -2253,7 +2253,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if visible && !self.vt_hidden_backdrops.is_some_and(|h| h.contains(&node)) {
                 // The backdrop is a positioned box (UA: `inset: 0`) the
                 // author may size.
-                let rect = crate::view_transition::abs_box(&bs, vp, None, None).border;
+                let rect = crate::view_transition::abs_box(&bs, vp, None).border;
                 let mut items = paint_detached_box(self.ctx, self.filter_resources, &bs, rect);
                 let opacity = paint_effects(&bs).0;
                 if opacity < 1.0 && !items.is_empty() {
