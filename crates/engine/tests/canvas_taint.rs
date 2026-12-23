@@ -202,7 +202,8 @@ function video(url, crossOrigin) {
   v.muted = true; v.loop = true; v.width = 20; v.height = 10;
   return new Promise((resolve, reject) => {
     v.onerror = () => reject(new Error('media error'));
-    v.requestVideoFrameCallback(() => resolve(v));
+    // (Stopped at that frame: a loop starting over has none for a moment.)
+    v.requestVideoFrameCallback(() => { v.pause(); resolve(v); });
     v.src = url;
     document.body.appendChild(v);
     v.play();
