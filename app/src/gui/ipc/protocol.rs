@@ -258,6 +258,8 @@ pub enum ToBrowser {
     /// the browser granted this tab (`BUFFER_TILES`), the rest are colours
     /// or `Unchanged`.
     TileFrame { tab: u64, epoch: u64, meta: Vec<u8> },
+    /// The tab's document is gone: it has run what it runs on leaving.
+    Unloaded { tab: u64, epoch: u64 },
     /// The tab's busy state changed: None idle, else how long ago the
     /// current task started.
     Busy { tab: u64, epoch: u64, since_ms_ago: Option<u64> },
@@ -384,6 +386,12 @@ pub enum RpcCall {
     AudioOpen,
     /// Close audio stream `stream`.
     AudioClose { stream: u32 },
+    // `sessionStorage` of the calling tab
+    SessionLoad { origin: String },
+    SessionSet { origin: String, key: String, value: Option<String> },
+    SessionClear { origin: String },
+    /// Whether an entry of `cost` units still fits the session limits.
+    SessionRoom { origin: String, growth: u64 },
 }
 
 /// Answers to calls that expect one.
@@ -556,6 +564,7 @@ impl Encode for ToBrowser {
                 write_tile_frame_message(w, *tab, *epoch, |w| w.bytes(meta));
             }
             ToBrowser::Busy { tab, epoch, since_ms_ago } => { w.tag(2); tab.encode(w); epoch.encode(w); since_ms_ago.encode(w); }
+            ToBrowser::Unloaded { tab, epoch } => { w.tag(24); tab.encode(w); epoch.encode(w); }
             ToBrowser::Call { id, tab, epoch, call } => { w.tag(3); id.encode(w); tab.encode(w); epoch.encode(w); call.encode(w); }
             ToBrowser::Download { tab, epoch, request } => { w.tag(4); tab.encode(w); epoch.encode(w); request.encode(w); }
             ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => {
@@ -647,6 +656,7 @@ impl ToBrowser {
             0 => ToBrowser::FromTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: FromContent::decode_message(r, allow_inline_frame)? },
             1 => ToBrowser::Frame { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)?, buffer_len: u64::decode(r)?, meta: r.byte_vec()? },
             2 => ToBrowser::Busy { tab: u64::decode(r)?, epoch: u64::decode(r)?, since_ms_ago: Option::<u64>::decode(r)? },
+            24 => ToBrowser::Unloaded { tab: u64::decode(r)?, epoch: u64::decode(r)? },
             3 => ToBrowser::Call { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, call: RpcCall::decode(r)? },
             4 => ToBrowser::Download { tab: u64::decode(r)?, epoch: u64::decode(r)?, request: Request::decode(r)? },
             5 => ToBrowser::NetStart { id: u64::decode(r)?, req: Request::decode(r)?, cancellable: bool::decode(r)?, has_redirect_check: bool::decode(r)? },
@@ -744,6 +754,10 @@ impl Encode for RpcCall {
             RpcCall::Cache { origin, call } => { w.tag(27); origin.encode(w); call.encode(w); }
             RpcCall::AudioOpen => w.tag(24),
             RpcCall::AudioClose { stream } => { w.tag(25); stream.encode(w); }
+            RpcCall::SessionLoad { origin } => { w.tag(28); origin.encode(w); }
+            RpcCall::SessionSet { origin, key, value } => { w.tag(29); origin.encode(w); key.encode(w); value.encode(w); }
+            RpcCall::SessionClear { origin } => { w.tag(30); origin.encode(w); }
+            RpcCall::SessionRoom { origin, growth } => { w.tag(31); origin.encode(w); growth.encode(w); }
         }
     }
 }
@@ -782,6 +796,10 @@ impl Decode for RpcCall {
             23 => RpcCall::IdbDelete { origin: String::decode(r)?, name: String::decode(r)? },
             24 => RpcCall::AudioOpen,
             25 => RpcCall::AudioClose { stream: u32::decode(r)? },
+            28 => RpcCall::SessionLoad { origin: String::decode(r)? },
+            29 => RpcCall::SessionSet { origin: String::decode(r)?, key: String::decode(r)?, value: Option::<String>::decode(r)? },
+            30 => RpcCall::SessionClear { origin: String::decode(r)? },
+            31 => RpcCall::SessionRoom { origin: String::decode(r)?, growth: u64::decode(r)? },
             26 => RpcCall::IdbChange { origin: String::decode(r)?, name: String::decode(r)?,
                 revision: u64::decode(r)?, change: IdbChange::decode(r)? },
             27 => RpcCall::Cache { origin: cache::origin(r)?, call: CacheCall::decode(r)? },
@@ -1460,6 +1478,11 @@ mod tests {
             RpcCall::LocalLoad { origin: "https://a.example.test".into() },
             RpcCall::LocalSet { origin: "o".into(), key: "k".into(), value: Some("v".into()) },
             RpcCall::LocalSet { origin: "o".into(), key: "k".into(), value: None },
+            RpcCall::SessionLoad { origin: "https://a.example.test".into() },
+            RpcCall::SessionSet { origin: "o".into(), key: "k".into(), value: Some("v".into()) },
+            RpcCall::SessionSet { origin: "o".into(), key: "k".into(), value: None },
+            RpcCall::SessionClear { origin: "o".into() },
+            RpcCall::SessionRoom { origin: "o".into(), growth: 40 },
             RpcCall::LocalClear { origin: "o".into() },
             RpcCall::IdbLoad { origin: "o".into() },
             RpcCall::IdbSave { origin: "o".into(), name: "\"db\"".into(), snapshot: vec![1, 2, 3] },

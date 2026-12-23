@@ -127,7 +127,6 @@ impl DocumentState {
 
     /// May the renderer act for `origin`: the committed document's, or one of
     /// a site its process is for.
-    // The storage code to come calls it too.
     pub(super) fn may_use_origin(&self, origin: &str, scope: &Scope) -> bool {
         origin != "null"
             && (!self.opaque && self.committed.as_ref().is_some_and(|c| c.origin() == origin)

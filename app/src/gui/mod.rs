@@ -661,7 +661,20 @@ impl App {
         } else {
             local.clear_all();
         }
+        // Renderers ask again for what they had cached.
+        for tab in &self.tabs {
+            tab.send(ToContent::ForgetStorage);
+        }
         let local_saved = local.save();
+        for area in self.browsing_contexts.sessions() {
+            let Ok(mut area) = area.lock() else { continue };
+            match host {
+                Some(_) => for origin in area.origins() {
+                    if Url::parse(&origin).is_some_and(|url| Some(url.host.as_str()) == host) { area.clear_origin(&origin); }
+                },
+                None => area.clear_all(),
+            }
+        }
         db_saved.and(caches_saved).and(local_saved)
     }
 
@@ -1005,6 +1018,7 @@ impl App {
             loader: self.engine.loader.clone(),
             settings: self.content_settings(),
             local_storage: self.engine.local_storage.clone(),
+            session_storage: self.browsing_contexts.session(tab_id),
             indexed_db: self.engine.indexed_db.clone(),
             cache_storage: self.engine.service_workers.cache_storage(),
             next_download_id: self.next_download_id.clone(),
@@ -1468,6 +1482,7 @@ impl App {
         self.scrollbar_drag = None;
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
+        self.browsing_contexts.end_session(tab.id);
         self.closed.push(ClosedTab { history: tab.history_strings(), sources: tab.sources.clone(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
         self.session_dirty = true;
         if self.tabs.is_empty() {
@@ -1609,7 +1624,14 @@ impl App {
         let st = SessionTab { history: t.history_strings(), sources: t.sources.clone(), index: t.index, pinned: false, title: t.title.clone() };
         let at = (idx + 1).max(self.first_unpinned());
         let hint = t.history.get(t.index).cloned();
+        let source = self.browsing_contexts.session(t.id);
         let new = self.insert_tab_for(at, hint.as_ref());
+        // A duplicate starts with a copy of the session it was made from,
+        // before its document runs.
+        let copy = source.lock().map(|area| area.copy_all()).unwrap_or_default();
+        if let Ok(mut area) = self.browsing_contexts.session(self.tabs[new].id).lock() {
+            *area = copy;
+        }
         self.restore_tab_state(new, &st);
         self.activate_tab(new);
     }

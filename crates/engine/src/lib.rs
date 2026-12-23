@@ -79,7 +79,7 @@ pub use rabbithole_script::js::heap::{defer_teardown, take_teardown_stats, teard
 pub use images::{choose_candidate, eval_sizes, media_matches, parse_srcset, select_image, ImageChoice, ImageInfo, SrcCandidate};
 pub use rabbithole_script::{IdbChange, IdbChangeReply, IdbStoreUpdate, StorageBroker};
 pub use storage_broker::FileStorageBroker;
-pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState};
+pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState, SessionTotal, SessionWriter, SESSION_TAB_QUOTA};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -2697,6 +2697,10 @@ pub struct Engine {
     /// Origin-scoped `localStorage` shared by all pages (and by engines on
     /// other threads via [`Engine::share_local_storage`]).
     pub local_storage: Arc<Mutex<LocalStorage>>,
+    /// `sessionStorage` of the browsing context this engine shows: it outlives
+    /// every document. An embedder with tabs gives each tab its own (see
+    /// [`Engine::share_session_storage`]); nothing of it is written to disk.
+    pub session_storage: Arc<Mutex<LocalStorage>>,
     /// Monotonic clock origin for timers / `performance.now()`.
     pub start: std::time::Instant,
     /// Device pixels per CSS pixel (see [`Engine::set_device_pixel_ratio`]).
@@ -2978,6 +2982,7 @@ impl Engine {
             aux_windows: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
+            session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
@@ -3007,6 +3012,7 @@ impl Engine {
             aux_windows: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
+            session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
@@ -3053,6 +3059,12 @@ impl Engine {
     /// e.g. one per browser tab, then see the same data and file).
     pub fn share_local_storage(&mut self, storage: Arc<Mutex<LocalStorage>>) {
         self.local_storage = storage;
+    }
+
+    /// Keep `sessionStorage` in `storage`, which the embedder holds for the
+    /// tab this engine shows a document of.
+    pub fn share_session_storage(&mut self, storage: Arc<Mutex<LocalStorage>>) {
+        self.session_storage = storage;
     }
 
     /// Synchronous convenience: load + build.

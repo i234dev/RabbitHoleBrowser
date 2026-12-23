@@ -19,6 +19,7 @@
 //! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
 //! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
 //! wait-eval JS EXPECTED    (poll a read-only expression for up to 20 seconds)
+//! wait-tabs N              (wait up to 20 seconds for N open tabs)
 //! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
@@ -324,6 +325,16 @@ impl Session {
                 self.pump(Duration::from_millis(300));
                 Ok(String::new())
             }
+            "duplicate-tab" => {
+                self.app.duplicate_tab(self.app.active);
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
+            "reopen-tab" => {
+                self.app.reopen_closed_tab();
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
             "tab" => {
                 let n: usize = arg.parse().map_err(|_| "tab needs an index".to_string())?;
                 if n >= self.app.tabs.len() {
@@ -468,8 +479,11 @@ impl Session {
                     Err(format!("url is {url}"))
                 }
             }
-            "expect-tabs" => {
-                let n: usize = arg.parse().map_err(|_| "expect-tabs needs a number".to_string())?;
+            "expect-tabs" | "wait-tabs" => {
+                let n: usize = arg.parse().map_err(|_| format!("{cmd} needs a number"))?;
+                if cmd == "wait-tabs" {
+                    self.pump_until(Duration::from_secs(20), |s| s.app.tabs.len() == n);
+                }
                 if self.app.tabs.len() == n {
                     Ok(String::new())
                 } else {
@@ -1308,6 +1322,67 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         s.pump(Duration::from_millis(300));
         assert_eq!(s.active_pid().unwrap(), opener_pid, "an about:blank popup stays in its opener's process");
         assert_eq!(s.stats.crashes, 0);
+        s.finish();
+    }
+
+    /// `sessionStorage` is only ever in memory: a window that saves its
+    /// session, or a private one, writes none of it under the profile, and
+    /// drops it when its last tab closes.
+    #[test]
+    fn session_storage_stays_in_memory_and_ends_with_the_last_tab() {
+        const SECRET: &str = "only-in-memory-7f3a";
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let server = Server::start();
+        let p = server.port;
+        for private in [false, true] {
+            let mut s = Session::new(None, false).unwrap();
+            // The window that restores at the next start, or a private one.
+            s.app.options = GuiOptions { private, new_window: private, from_page: None };
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\n\
+expect-eval (sessionStorage.setItem('k','{SECRET}'),sessionStorage.getItem('k')) {SECRET}\n\
+open http://127.0.0.1:{p}/b\nwait-load 20\nexpect-eval sessionStorage.getItem('k') {SECRET}")), 0);
+            s.app.save_session();
+            let profile = s.app.profile.dir.clone();
+            assert_eq!(s.app.profile.session_path().exists(), !private, "private={private}");
+            let mut left = vec![profile];
+            while let Some(path) = left.pop() {
+                if path.is_dir() {
+                    left.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()), "private={private}: {} holds it", path.display());
+                }
+            }
+            let area = s.app.browsing_contexts.session(s.app.tabs[s.app.active].id);
+            assert_eq!(s.run_script("close-tab"), 0);
+            assert!(!s.app.browsing_contexts.sessions().iter().any(|kept| Arc::ptr_eq(kept, &area)), "private={private}");
+            s.finish();
+        }
+    }
+
+    /// The area is the tab's: a discarded tab, a crashed document and a new
+    /// renderer find it, and clearing browsing data takes it from the
+    /// document on screen too.
+    #[test]
+    fn session_storage_outlives_discard_and_crash_and_is_cleared_with_site_data() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\n\
+expect-eval (sessionStorage.setItem('k','v'),localStorage.setItem('k','l'),sessionStorage.getItem('k')) v")), 0);
+        let idx = s.app.active;
+        s.app.discard_tab(idx);
+        assert!(s.app.tabs[idx].content.is_none());
+        s.app.wake_tab(idx, true);
+        assert_eq!(s.run_script("wait-load 20\nexpect-eval sessionStorage.getItem('k') v"), 0);
+        s.app.send_active(ToContent::Crash);
+        let id = s.app.tabs[idx].id;
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.crashed.contains(&id)), "no crash report");
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/b\nwait-load 20\nexpect-eval sessionStorage.getItem('k') v")), 0);
+        // Both areas were read above, so the renderer holds copies of them.
+        assert_eq!(s.run_script("expect-eval localStorage.getItem('k') l"), 0);
+        s.app.clear_profile_storage(None).unwrap();
+        assert_eq!(s.run_script("wait-eval String(sessionStorage.getItem('k')) null\nwait-eval String(localStorage.getItem('k')) null"), 0);
         s.finish();
     }
 }

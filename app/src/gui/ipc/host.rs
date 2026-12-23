@@ -75,6 +75,7 @@ mod admission;
 mod frame_gate;
 mod local_file;
 mod response;
+mod session_storage;
 use admission::{Choice, Slot};
 
 // On Windows the session driver cannot tee the renderers' stderr. Count
@@ -302,6 +303,8 @@ struct TabEntry {
     binding: Option<WindowBinding>,
     host: Option<Arc<dyn WindowHost>>,
     loader: Mutex<Loader>,
+    /// The tab's `sessionStorage`, which the UI holds beyond this process.
+    session_storage: Arc<Mutex<LocalStorage>>,
     next_download_id: Arc<AtomicU64>,
     settings: Mutex<ContentSettings>,
     busy: Arc<AtomicU64>,
@@ -434,6 +437,9 @@ struct Process {
     storage: FileStorageBroker,
     cache_storage: rabbithole_engine::script::CacheStorage,
     flush_pending: AtomicBool,
+    /// Tabs told to shut down whose documents may still be leaving: their
+    /// `pagehide` and `unload` handlers may write `sessionStorage`.
+    leaving: session_storage::Leaving,
     /// Requests and WebSockets in flight, by the renderer's id.
     streams: Mutex<HashMap<u64, Arc<NetStream>>>,
     /// Streams, WebSockets and file reads running (see [`MAX_STREAMS`]).
@@ -840,6 +846,7 @@ impl Host {
             host: binding.as_ref().map(|b| b.context().host),
             binding,
             loader: Mutex::new(config.loader.clone()),
+            session_storage: config.session_storage.clone(),
             next_download_id: config.next_download_id.clone(),
             settings: Mutex::new(config.settings.clone()),
             busy,
@@ -993,6 +1000,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         storage: FileStorageBroker::shared(config.local_storage.clone(), config.indexed_db.clone()),
         cache_storage: config.cache_storage.clone(),
         flush_pending: AtomicBool::new(false),
+        leaving: Default::default(),
         streams: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
         refused: Mutex::new(HashSet::new()),
@@ -1236,6 +1244,9 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
             ToContent::Settings(settings) => ToContent::Settings(frame_gate::settings_for_site(settings, process.key.as_deref())),
             other => other,
         };
+        if shutdown {
+            process.leaving.begin(tab, epoch, &entry);
+        }
         process.send(&ToRenderer::ToTab { tab, epoch, msg });
         if shutdown {
             shut = true;
@@ -1243,9 +1254,12 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
         }
     }
     if !shut {
+        process.leaving.begin(tab, epoch, &entry);
         process.send(&ToRenderer::ToTab { tab, epoch, msg: ToContent::Shutdown });
     }
-    if !host.finish_tab(&process, tab, epoch) {
+    let last = host.finish_tab(&process, tab, epoch);
+    process.leaving.wait(tab, epoch);
+    if !last {
         return;
     }
     process.shutting_down.store(true, Ordering::SeqCst);
@@ -1306,6 +1320,7 @@ fn reader_loop(process: Arc<Process>) {
     // The process may still be referenced by network workers. Release its
     // transaction slots as soon as the last inbound RPC has been handled.
     process.storage.release_idb_transactions();
+    process.leaving.channel_closed();
     let _ = process.out.send(None);
     if let Some(audio) = lock(&process.audio).take() {
         audio.close();
@@ -1695,6 +1710,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 }
             }
         }
+        ToBrowser::Unloaded { tab, epoch } => process.leaving.end(tab, epoch),
         ToBrowser::Busy { tab, epoch, since_ms_ago } => {
             if let Some(entry) = process.entry(tab, epoch) {
                 let since = since_ms_ago.map_or(0, |ago| now_ms().saturating_sub(ago).max(1));
@@ -2651,6 +2667,9 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
             }
             RpcReply::None
         }
+        call @ (RpcCall::SessionLoad { .. } | RpcCall::SessionSet { .. } | RpcCall::SessionClear { .. } | RpcCall::SessionRoom { .. }) => {
+            session_storage::serve(process, &scope, tab, epoch, call)
+        }
         RpcCall::IdbLoad { origin } => {
             if !policy::allow_storage_origin(&origin, &scope) {
                 process.refuse("storage", "an origin of another site");
@@ -2836,6 +2855,7 @@ pub(crate) mod tests {
             loader: Loader::new(),
             settings: ContentSettings::new(true, true, false),
             local_storage: Arc::new(Mutex::new(rabbithole_engine::LocalStorage::default())),
+            session_storage: Default::default(),
             indexed_db: Default::default(),
             cache_storage: Default::default(),
             next_download_id: Arc::new(AtomicU64::new(1)),
@@ -3626,6 +3646,7 @@ pub(crate) mod tests {
             storage: FileStorageBroker::shared(cfg.local_storage.clone(), cfg.indexed_db.clone()),
             cache_storage: cfg.cache_storage.clone(),
             flush_pending: AtomicBool::new(false),
+            leaving: Default::default(),
             streams: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
             refused: Mutex::new(HashSet::new()),
@@ -3851,6 +3872,72 @@ pub(crate) mod tests {
         let other = Raw::new(end);
         assert!(matches!(other.call(1, find(own)), RpcReply::Cache(CacheReply::Denied)));
         assert!(matches!(other.call(2, find(foreign)), RpcReply::Cache(CacheReply::Id(None))));
+    }
+
+    #[test]
+    fn session_storage_is_the_calling_tabs_for_the_processs_own_origins() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let tabs = [add_tab(&process, 1, 1), add_tab(&process, 2, 1)];
+        let raw = Raw::new(end);
+        let (own, foreign) = ("http://127.0.0.1:1", "http://localhost:1");
+        let area = |tab: usize| tabs[tab].session_storage.clone();
+        area(0).lock().unwrap().set(foreign, "theirs", Some("secret"));
+        area(0).lock().unwrap().set(own, "mine", Some("first"));
+        area(1).lock().unwrap().set(own, "mine", Some("second"));
+        let call = |id: u64, tab: u64, epoch: u64, call: RpcCall| {
+            raw.send(&ToBrowser::Call { id, tab, epoch, call });
+            loop {
+                match raw.next(Duration::from_secs(10)) {
+                    Some(ToRenderer::Reply { id: got, payload }) if got == id => return payload,
+                    Some(_) => {}
+                    None => panic!("no reply to call {id}"),
+                }
+            }
+        };
+        let load = |id: u64, tab: u64, epoch: u64, origin: &str| match call(id, tab, epoch, RpcCall::SessionLoad { origin: origin.into() }) {
+            RpcReply::Entries(entries) => entries.into_iter().map(|(_, value)| value).collect::<Vec<_>>(),
+            RpcReply::None => Vec::new(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(load(1, 1, 1, own), ["first"]);
+        assert_eq!(load(2, 2, 1, own), ["second"]);
+        assert!(load(3, 1, 1, foreign).is_empty(), "an origin of another site");
+        assert!(load(4, 1, 1, "null").is_empty());
+        assert!(load(5, 3, 1, own).is_empty(), "a tab this process does not show");
+        assert!(load(6, 1, 2, own).is_empty(), "an epoch this process does not show");
+        for (id, spelled) in [(20, "http://127.0.0.1:1/"), (21, "HTTP://127.0.0.1:1"), (22, "http://user@127.0.0.1:1")] {
+            area(0).lock().unwrap().set(spelled, "k", Some("other spelling"));
+            assert!(load(id, 1, 1, spelled).is_empty(), "{spelled}");
+        }
+        let room = |id: u64, origin: &str, growth: u64| match call(id, 1, 1, RpcCall::SessionRoom { origin: origin.into(), growth }) {
+            RpcReply::Id(room) => room,
+            other => panic!("{other:?}"),
+        };
+        assert!(room(23, own, 100).is_some_and(|room| room >= 100));
+        assert_eq!(room(24, own, rabbithole_engine::SESSION_TAB_QUOTA as u64 + 1), None);
+        assert_eq!(room(25, foreign, 1), None);
+        let send = |tab: u64, call: RpcCall| raw.send(&ToBrowser::Call { id: 0, tab, epoch: 1, call });
+        let set = |origin: &str, key: &str, value: &str| RpcCall::SessionSet { origin: origin.into(), key: key.into(), value: Some(value.into()) };
+        send(1, set(foreign, "planted", "x"));
+        send(1, set(own, "written", "y"));
+        send(1, set(own, "huge", &"v".repeat(policy::MAX_STORAGE_VALUE + 1)));
+        // Two values of 3 MiB characters do not both fit in the 5 MiB area.
+        send(2, set(own, "big", &"b".repeat(3 * 1024 * 1024)));
+        send(2, set(own, "more", &"m".repeat(3 * 1024 * 1024)));
+        send(1, RpcCall::SessionClear { origin: foreign.into() });
+        // In order: once this answers, the writes above were handled.
+        assert_eq!(load(7, 1, 1, own).len(), 2);
+        let (first, second) = (area(0), area(1));
+        let (mut first, mut second) = (first.lock().unwrap(), second.lock().unwrap());
+        assert_eq!(first.get(own, "written").as_deref(), Some("y"));
+        assert_eq!(first.get(own, "huge"), None, "over the size bound");
+        assert_eq!(first.get(foreign, "planted"), None);
+        assert_eq!(first.get(foreign, "theirs").as_deref(), Some("secret"), "a foreign clear changes nothing");
+        assert_eq!(second.get(own, "written"), None, "the other tab's area");
+        assert!(second.get(own, "big").is_some());
+        assert_eq!(second.get(own, "more"), None, "over the quota");
+        assert_eq!(cfg.local_storage.lock().unwrap().get(own, "written"), None, "not localStorage");
     }
 
     #[test]
@@ -4560,6 +4647,7 @@ pub(crate) mod tests {
             binding: None,
             host: None,
             loader: Mutex::new(Loader::new()),
+            session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
             next_download_id: Arc::new(AtomicU64::new(1)),
             settings: Mutex::new(ContentSettings::new(true, true, false)),
             busy: Arc::new(AtomicU64::new(0)),
@@ -6017,6 +6105,7 @@ pub(crate) mod tests {
             binding: None,
             host: None,
             loader: Mutex::new(cfg.loader.clone()),
+            session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
             next_download_id: cfg.next_download_id.clone(),
             settings: Mutex::new(cfg.settings.clone()),
             busy: Arc::new(AtomicU64::new(0)),

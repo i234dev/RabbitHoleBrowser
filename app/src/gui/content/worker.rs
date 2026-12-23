@@ -628,6 +628,7 @@ impl Worker {
         engine.loader.defer_scripts = true;
         engine.console_to_stderr = config.console_to_stderr;
         engine.share_local_storage(config.local_storage.clone());
+        engine.share_session_storage(config.session_storage.clone());
         engine.indexed_db = config.indexed_db.clone();
         if let Err(error) = engine.service_workers.configure_cache_storage(config.cache_storage.clone()) {
             eprintln!("RabbitHole tab Cache Storage: {error}");
@@ -1408,6 +1409,11 @@ impl Worker {
                 self.settle_pending = Some(SettlePending { since: t, request: t.elapsed() });
             }
             ToContent::MemReport(label) => self.mem_report(label),
+            ToContent::ForgetStorage => {
+                for store in [&self.engine.local_storage, &self.engine.session_storage] {
+                    if let Ok(mut store) = store.lock() { store.forget(); }
+                }
+            }
             ToContent::Resize(view) => self.resize(view),
             ToContent::SetActive(active) => {
                 self.active = active;
