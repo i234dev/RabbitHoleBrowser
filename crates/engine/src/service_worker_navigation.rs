@@ -75,6 +75,7 @@ pub(crate) fn load(engine: &mut Engine, url: Url, viewport: Viewport) -> Result<
         (navigation, env.console)
     };
     let Some(navigation) = navigation else { return Ok(None) };
+    engine.loader.retry_failed_images();
     let loaded = engine.loader.load_response(navigation.response, viewport);
     let mut page = engine.build_page_unscripted(loaded, viewport);
     page.script.service_worker_client = Some(navigation.client);

@@ -2,6 +2,8 @@
 //! that may read the response they came from (HTML "origin-clean", Fetch
 //! response tainting). Each case loads a source and tries to read it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::io::{BufRead as _, Write as _};
 use std::time::{Duration, Instant};
 
@@ -1196,4 +1198,52 @@ fn an_image_data_without_its_buffer_is_not_cloned() {
         _ => missing(),
     });
     assert_eq!(collect(&format!("{origin}/")), "DataCloneError [object Object]");
+}
+
+/// An image that could not be fetched is asked for again by the next load of
+/// a document, not by the layouts of this one. One that could not be decoded
+/// is not.
+#[test]
+fn a_reload_asks_again_for_an_image_that_could_not_be_fetched() {
+    let granted = Arc::new(AtomicBool::new(false));
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (grant, log) = (granted.clone(), asked.clone());
+    let other = serve(move |path, _, _| {
+        log.lock().unwrap().push(path.to_string());
+        let grant = grant.load(Ordering::SeqCst);
+        match path {
+            "/cors.png" => ok("image/png", if grant { "Access-Control-Allow-Origin: *\r\n" } else { "" }, PNG),
+            "/late.png" if grant => ok("image/png", "", PNG),
+            "/broken.png" => ok("image/png", "", b"no image"),
+            _ => missing(),
+        }
+    });
+    let page = format!("<!doctype html><img id=a crossorigin src='{other}/cors.png'><img id=b src='{other}/late.png'><img id=c src='{other}/broken.png'>");
+    let origin = serve(move |_, _, _| ok("text/html", "", page.as_bytes()));
+    let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    let mut load = |granted_now: bool, widths: &str| {
+        granted.store(granted_now, Ordering::SeqCst);
+        let mut page = engine.load(&format!("{origin}/"), rabbithole_engine::Viewport { width: 640.0, height: 480.0 }).unwrap();
+        let read = "[...document.images].map(i => i.complete && i.naturalWidth > 0 ? 1 : 0).join('')";
+        let complete = "[...document.images].every(i => i.complete)";
+        let end = Instant::now() + Duration::from_secs(20);
+        while engine.eval_in_page(&mut page, complete) != "true" {
+            assert!(Instant::now() < end, "images did not finish");
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for i in 0..5 {
+            engine.eval_in_page(&mut page, &format!("document.body.style.width = '{}px'; document.body.appendChild(document.createElement('p'))", 300 + i));
+            engine.tick(&mut page);
+        }
+        assert_eq!(engine.eval_in_page(&mut page, read), format!("'{widths}'"));
+        let mut seen = std::mem::take(&mut *asked.lock().unwrap());
+        seen.sort();
+        seen.join(" ")
+    };
+    assert_eq!(load(false, "000"), "/broken.png /cors.png /late.png");
+    // Refused again: asked again, once.
+    assert_eq!(load(false, "000"), "/cors.png /late.png");
+    assert_eq!(load(true, "110"), "/cors.png /late.png");
 }

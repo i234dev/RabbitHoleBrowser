@@ -862,7 +862,9 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             headers = "Access-Control-Allow-Origin: $A\r\n";
             CANVAS_PICTURE.into()
         }
+        // Refused the first time it is asked for, approved after that.
         "/canvas-refused.svg" => {
+            if seen.lock().unwrap().iter().filter(|r| r.path == path).count() > 1 { headers = "Access-Control-Allow-Origin: $A\r\n"; }
             content_type = "Content-Type: image/svg+xml\r\n";
             CANVAS_PICTURE.into()
         }
@@ -1184,11 +1186,15 @@ fn desktop_cors_images_keep_their_answer_across_processes() {
     let script = r#"open $A/canvas-owner
 wait-load 20
 wait-eval window.answers read/error
-expect-eval window.answers read/error"#;
+wait 1
+reload
+wait-load 20
+wait-eval window.answers read/read"#;
     let (report, _, requests) = loopback_session(script, 12, |_| {});
     assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
-    // The refused one is a load error: nothing is asked for again.
-    assert_eq!(requests.iter().filter(|r| r.path == "/canvas-refused.svg").count(), 1);
+    // The refused one is a load error, asked for once by each document: the
+    // reload asks again.
+    assert_eq!(requests.iter().filter(|r| r.path == "/canvas-refused.svg").count(), 2);
 }
 
 #[test]

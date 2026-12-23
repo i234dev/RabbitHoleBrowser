@@ -132,6 +132,8 @@ pub fn spawn(job: LoadJob, deliver: impl Fn(LoadResult) + Send + 'static, downlo
 }
 
 fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEvent)) {
+    // (A navigation or a reload asks again for what could not be fetched.)
+    job.loader.retry_failed_images();
     let result = match job.response {
         Some(response) => {
             if rabbithole_engine::is_download(response.header("content-disposition"), &response.content_type) {
