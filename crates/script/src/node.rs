@@ -2110,7 +2110,7 @@ pub(crate) fn node_base_url(n: NodeRef) -> rabbithole_net::Url {
     }
     let url = rabbithole_net::Url::parse_absolute(&crate::document::document_url(n.doc)).unwrap_or_else(base_url);
     with_doc(n.doc, |doc| {
-        let fallback = if url.scheme == "about" && matches!(url.path.as_str(), "blank" | "srcdoc") {
+        let fallback = if url.is_inherited_document() {
             doc.fallback_base.as_deref().and_then(rabbithole_net::Url::parse_absolute).unwrap_or(url)
         } else {
             url

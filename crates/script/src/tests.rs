@@ -107,24 +107,26 @@ impl HostEnv for MockEnv {
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         (!self.no_media_fetcher).then(|| self.net.clone().unwrap_or_else(rabbithole_net::Fetcher::isolated))
     }
-    fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
-        let f = self.net.as_ref()?;
-        Some(rabbithole_net::WebSocket::connect(f, &url, &protocols, &rabbithole_net::Initiator::of(&self.url), None))
-    }
     fn client(&mut self) -> rabbithole_net::Initiator {
         self.client.clone().unwrap_or_else(|| rabbithole_net::Initiator::of(&self.url))
     }
-    fn open_websocket_for(&mut self, _url: Url, _protocols: Vec<String>, client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
-        self.opened_for = Some(client.clone());
-        None
+    fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        let client = self.client();
+        self.open_websocket_for(url, protocols, &client)
     }
-    fn open_event_source_for(&mut self, _url: Url, _with_credentials: bool, client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
+    fn open_websocket_for(&mut self, url: Url, protocols: Vec<String>, client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
         self.opened_for = Some(client.clone());
-        None
+        let f = self.net.as_ref()?;
+        Some(rabbithole_net::WebSocket::connect(f, &url, &protocols, client, None))
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
+        let client = self.client();
+        self.open_event_source_for(url, with_credentials, &client)
+    }
+    fn open_event_source_for(&mut self, url: Url, with_credentials: bool, client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
+        self.opened_for = Some(client.clone());
         let f = self.net.as_ref()?;
-        Some(rabbithole_net::EventSource::connect(f, &url, with_credentials, Some(&self.url), &rabbithole_net::Initiator::of(&self.url), None))
+        Some(rabbithole_net::EventSource::connect(f, &url, with_credentials, Some(&self.url), client, None))
     }
     fn document_url(&self) -> Url {
         self.url.clone()
@@ -253,7 +255,7 @@ impl HostEnv for MockEnv {
         }
         Ok(())
     }
-    fn open_window(&mut self, url: Url) {
+    fn open_window(&mut self, url: Url, _: bool) {
         self.opened.push(url.to_string());
     }
     fn focus_node(&mut self, node: Option<NodeId>) {

@@ -757,12 +757,19 @@ impl<S: Eq + std::hash::Hash> MediaRanges<S> {
         {
             return check(MediaRequest::Other);
         }
-        let (Some(init), Some(target)) = (match meta.client { Initiator::Page(u) => Some(u), _ => None }, meta.url_list.last()) else {
+        // An opaque document is known by the URL it descends from, which is
+        // never an origin's key; one without such a URL gets no grant.
+        let client = match meta.client {
+            Initiator::Page(url) => Some(url.origin()),
+            Initiator::Opaque(Some(creator)) => Some(format!("opaque {creator}")),
+            _ => None,
+        };
+        let (Some(client), Some(target)) = (client, meta.url_list.last()) else {
             return check(MediaRequest::Other);
         };
         let key = MediaResource {
             scope,
-            origin: init.origin(),
+            origin: client,
             destination: meta.dest.as_str(),
             requested: req.url.without_fragment(),
             final_url: target.without_fragment(),
@@ -1215,6 +1222,31 @@ mod tests {
         // A new refused start must not leave the previous grant active.
         blocked(run(1, req(0), first, "\"a\"", b"<html>not media!"));
         blocked(tail());
+    }
+
+    #[test]
+    fn an_opaque_document_seeks_only_what_it_or_its_creators_url_started() {
+        let ranges = MediaRanges::<u8>::default();
+        let list = [u("https://b.test/movie")];
+        let run = |scope, client: &Initiator, offset: u64, range, bytes: &[u8]| {
+            let req = Request::get(list[0].clone()).with_dest(Video).with_header("Range", &format!("bytes={offset}-"));
+            let headers = hdrs(&[("Content-Type", "application/octet-stream"), ("Content-Range", range), ("ETag", "\"a\"")]);
+            let meta = Meta { mode: None, dest: Video, client, url_list: &list, status: 206, headers: &headers };
+            ranges.gate(scope, &req, &meta, Box::new(io::Cursor::new(bytes.to_vec()))).map(drop)
+        };
+        let movie = b"\0\0\0\x10ftypisom\0\0\0\0";
+        let (first, next) = ("bytes 0-15/20", "bytes 16-19/20");
+        let frame = Initiator::Opaque(Some(u("https://a.test/frame")));
+        let other = Initiator::Opaque(Some(u("https://a.test/other")));
+        let page = Initiator::of(&u("https://a.test/"));
+        run(1, &frame, 0, first, movie).unwrap();
+        run(1, &frame, 16, next, b"tail").unwrap();
+        assert!(run(1, &other, 16, next, b"tail").is_err(), "another creator");
+        assert!(run(2, &frame, 16, next, b"tail").is_err(), "another tab");
+        assert!(run(1, &page, 16, next, b"tail").is_err(), "a document with an origin");
+        assert!(run(1, &Initiator::default(), 16, next, b"tail").is_err(), "nobody");
+        run(1, &Initiator::default(), 0, first, movie).unwrap();
+        assert!(run(1, &Initiator::default(), 16, next, b"tail").is_err(), "nobody is never a key");
     }
 
     #[test]

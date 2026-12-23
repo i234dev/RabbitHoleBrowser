@@ -3,6 +3,7 @@
 //! downloads report their progress to the UI and can be paused and resumed
 //! (HTTP byte ranges) or saved to a location the user picks.
 
+use crate::profile::EntrySource;
 use crate::gui::downloads::unique_path;
 use rabbithole_engine::net::{Request, Response, StreamedResponse, Url};
 use rabbithole_engine::{Loaded, LoadedPage, Loader, ScriptSource, Viewport};
@@ -85,7 +86,7 @@ pub enum DownloadEvent {
     /// Where should this file go? The loader waits for the answer
     /// (`None` = cancel).
     Ask { url: String, suggested: PathBuf, reply: Sender<Option<PathBuf>> },
-    Started { id: u64, url: String, filename: String, path: PathBuf, total: Option<u64>, resumable: bool, control: DownloadControl },
+    Started { id: u64, url: String, filename: String, path: PathBuf, total: Option<u64>, resumable: bool, control: DownloadControl, source: EntrySource },
     Progress { id: u64, done: u64, total: Option<u64> },
     /// Stopped by a pause request; `done` bytes are on disk.
     Paused { id: u64, done: u64 },
@@ -174,16 +175,16 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
             return;
         }
         let id = job.downloads.next_id.fetch_add(1, Ordering::SeqCst);
-        save_stream(stream, id, None, &job.downloads, &downloads);
+        save_stream(stream, EntrySource::of(&job.request), id, None, &job.downloads, &downloads);
     }
 }
 
 /// Save a response the browser process already has (a navigation it decided
 /// is a download), on a new thread: the body is read from `stream`, nothing
 /// is requested again.
-pub fn spawn_save_stream(stream: StreamedResponse, prefs: DownloadPrefs, events: impl Fn(DownloadEvent) + Send + Sync + 'static) {
+pub fn spawn_save_stream(stream: StreamedResponse, source: EntrySource, prefs: DownloadPrefs, events: impl Fn(DownloadEvent) + Send + Sync + 'static) {
     let id = prefs.next_id.fetch_add(1, Ordering::SeqCst);
-    let _ = std::thread::Builder::new().name("rabbithole-download".into()).spawn(move || save_stream(stream, id, None, &prefs, &events));
+    let _ = std::thread::Builder::new().name("rabbithole-download".into()).spawn(move || save_stream(stream, source, id, None, &prefs, &events));
 }
 
 /// Download `request` directly (save link / image as, retry), on a new
@@ -191,7 +192,7 @@ pub fn spawn_save_stream(stream: StreamedResponse, prefs: DownloadPrefs, events:
 pub fn spawn_download(loader: Loader, request: Request, prefs: DownloadPrefs, events: impl Fn(DownloadEvent) + Send + Sync + 'static) -> u64 {
     let id = prefs.next_id.fetch_add(1, Ordering::SeqCst);
     let _ = std::thread::Builder::new().name("rabbithole-download".into()).spawn(move || match loader.fetcher.request_stream(&request) {
-        Ok(stream) if stream.status < 400 => save_stream(stream, id, None, &prefs, &events),
+        Ok(stream) if stream.status < 400 => save_stream(stream, EntrySource::of(&request), id, None, &prefs, &events),
         Ok(stream) => {
             events(DownloadEvent::Started {
                 id,
@@ -201,12 +202,13 @@ pub fn spawn_download(loader: Loader, request: Request, prefs: DownloadPrefs, ev
                 total: None,
                 resumable: false,
                 control: DownloadControl::default(),
+                source: EntrySource::of(&request),
             });
             events(DownloadEvent::Done { id, error: Some(format!("HTTP error {}", stream.status)) });
         }
         Err(e) => {
             let name = request.url.path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("download").to_string();
-            events(DownloadEvent::Started { id, url: request.url.to_string(), filename: name.clone(), path: prefs.dir.join(name), total: None, resumable: false, control: DownloadControl::default() });
+            events(DownloadEvent::Started { id, url: request.url.to_string(), filename: name.clone(), path: prefs.dir.join(name), total: None, resumable: false, control: DownloadControl::default(), source: EntrySource::of(&request) });
             events(DownloadEvent::Done { id, error: Some(e.to_string()) });
         }
     });
@@ -215,10 +217,10 @@ pub fn spawn_download(loader: Loader, request: Request, prefs: DownloadPrefs, ev
 
 /// Continue a paused download at `path` from its current size with a
 /// `Range` request (starts over when the server ignores the range).
-pub fn spawn_resume(loader: Loader, url: Url, path: PathBuf, id: u64, control: DownloadControl, events: impl Fn(DownloadEvent) + Send + Sync + 'static) {
+pub fn spawn_resume(loader: Loader, url: Url, source: EntrySource, path: PathBuf, id: u64, control: DownloadControl, events: impl Fn(DownloadEvent) + Send + Sync + 'static) {
     let _ = std::thread::Builder::new().name("rabbithole-download".into()).spawn(move || {
         let offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let req = Request::get(url).from_client(rabbithole_engine::net::Initiator::Browser).with_header("Range", &format!("bytes={offset}-")).with_cache_mode(rabbithole_engine::net::CacheMode::NoStore);
+        let req = source.request(url).with_header("Range", &format!("bytes={offset}-")).with_cache_mode(rabbithole_engine::net::CacheMode::NoStore);
         match loader.fetcher.request_stream(&req) {
             Ok(stream) if stream.status == 206 || stream.status == 200 => {
                 let append = stream.status == 206 && content_range_start(stream.header("content-range")) == Some(offset);
@@ -243,7 +245,7 @@ pub fn is_resumable(stream: &StreamedResponse) -> bool {
     stream.header("accept-ranges").map(|v| v.to_ascii_lowercase().contains("bytes")).unwrap_or(false) && stream.content_length.is_some() && stream.header("content-encoding").is_none_or(|e| e.trim().eq_ignore_ascii_case("identity"))
 }
 
-fn save_stream(stream: StreamedResponse, id: u64, path: Option<PathBuf>, prefs: &DownloadPrefs, events: &dyn Fn(DownloadEvent)) {
+fn save_stream(stream: StreamedResponse, source: EntrySource, id: u64, path: Option<PathBuf>, prefs: &DownloadPrefs, events: &dyn Fn(DownloadEvent)) {
     let filename = stream.suggested_filename();
     let _ = std::fs::create_dir_all(&prefs.dir);
     let mut path = path.unwrap_or_else(|| unique_path(&prefs.dir, &filename));
@@ -265,6 +267,7 @@ fn save_stream(stream: StreamedResponse, id: u64, path: Option<PathBuf>, prefs: 
         total,
         resumable: is_resumable(&stream),
         control: control.clone(),
+        source,
     });
     write_body(stream, &path, 0, total, id, &control, events);
 }
@@ -400,7 +403,7 @@ mod tests {
         let control = control.unwrap();
         control.pause.store(false, Ordering::SeqCst);
         let path = path.unwrap();
-        spawn_resume(loader, url, path.clone(), 1, control, move |e| {
+        spawn_resume(loader, url, EntrySource::default(), path.clone(), 1, control, move |e| {
             let _ = tx.send(e);
         });
         loop {

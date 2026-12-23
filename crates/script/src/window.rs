@@ -324,7 +324,7 @@ fn loc_reload(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
     let u = current_url();
     // Reloading an about:blank document (an iframe's initial one, whose
     // own navigation may still be pending, e.g. lazy loading) leaves it.
-    if u.scheme == "about" && u.path == "blank" {
+    if u.is_blank_document() {
         return Ok(Value::Undefined);
     }
     with_env(|env| env.reload_document(u));
@@ -1242,7 +1242,7 @@ fn win_is_secure(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Valu
     let url = current_url();
     // about:blank and about:srcdoc documents are as secure as the origin
     // they inherit from their creator.
-    if url.scheme == "about" && matches!(url.pathname().as_str(), "blank" | "srcdoc") {
+    if url.is_inherited_document() {
         let origin = with_env(|env| env.security_origin());
         return Ok(Value::Bool(Url::parse_absolute(&origin).is_some_and(|o| crate::service_worker::trustworthy(&o))));
     }

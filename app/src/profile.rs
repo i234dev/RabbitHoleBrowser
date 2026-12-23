@@ -1,7 +1,7 @@
 //! The user profile directory: cookies, history, bookmarks, session and
 //! per-host zoom live here as small text files.
 
-use rabbithole_engine::net::CookieJar;
+use rabbithole_engine::net::{cors::referrer_for, CookieJar, Initiator, Request, Url};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -225,6 +225,63 @@ pub struct SessionTab {
     pub index: usize,
     pub pinned: bool,
     pub title: String,
+    /// Who asked for each entry of `history`; a missing one is the browser's.
+    pub sources: Vec<EntrySource>,
+}
+
+/// Who asked for a history entry and the referrer that was sent, kept for
+/// back, forward, reload and restore.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntrySource {
+    pub client: Initiator,
+    pub referrer: Option<Url>,
+}
+
+impl Default for EntrySource {
+    fn default() -> EntrySource {
+        EntrySource { client: Initiator::Browser, referrer: None }
+    }
+}
+
+impl EntrySource {
+    pub fn of(request: &Request) -> EntrySource {
+        let referrer = request.referer.as_ref()
+            .and_then(|from| referrer_for(from, &request.url, request.referrer_policy))
+            .and_then(|sent| Url::parse_absolute(&sent));
+        EntrySource { client: request.client().clone(), referrer }
+    }
+
+    /// The request that loads `url` again.
+    pub fn request(&self, url: Url) -> Request {
+        let mut request = Request::get(url);
+        if let Some(referrer) = &self.referrer {
+            request = request.with_referer(referrer.clone());
+        }
+        request.from_client(self.client.clone())
+    }
+
+    pub(crate) fn save(&self) -> String {
+        let (kind, url) = match &self.client {
+            Initiator::Browser => ("b", None),
+            Initiator::Page(url) => ("p", Some(url)),
+            Initiator::Opaque(url) => ("o", url.as_ref()),
+        };
+        let field = |url: Option<&Url>| url.map(|u| clean_field(&u.to_string())).unwrap_or_default();
+        format!("from\t{kind}\t{}\t{}\n", field(url), field(self.referrer.as_ref()))
+    }
+
+    /// Parse the fields of a `from` line; anything unreadable is opaque.
+    pub(crate) fn load(fields: &str) -> EntrySource {
+        let mut f = fields.split('\t');
+        let (kind, url, referrer) = (f.next(), f.next().and_then(Url::parse_absolute), f.next().and_then(Url::parse_absolute));
+        let client = match (kind, url) {
+            (Some("b"), _) => Initiator::Browser,
+            (Some("p"), Some(url)) => Initiator::of(&url),
+            (Some("o"), url) => Initiator::Opaque(url),
+            _ => Initiator::default(),
+        };
+        EntrySource { client, referrer }
+    }
 }
 
 #[cfg(test)]
@@ -250,7 +307,7 @@ fn clean_field(s: &str) -> String {
 impl Session {
     /// A session of plain URLs (one entry each).
     pub fn from_urls(urls: &[&str], active: usize) -> Session {
-        Session { tabs: urls.iter().map(|u| SessionTab { history: vec![u.to_string()], index: 0, pinned: false, title: String::new() }).collect(), active }
+        Session { tabs: urls.iter().map(|u| SessionTab { history: vec![u.to_string()], index: 0, pinned: false, title: String::new(), ..Default::default() }).collect(), active }
     }
 
     /// The current URL of every tab.
@@ -267,10 +324,13 @@ impl Session {
         let mut out = format!("session\t2\nactive\t{}\n", self.active);
         for t in &self.tabs {
             out.push_str(&format!("tab\t{}\t{}\t{}\n", t.index, t.pinned as u8, clean_field(&t.title)));
-            for u in &t.history {
+            for (i, u) in t.history.iter().enumerate() {
                 out.push_str("url\t");
                 out.push_str(&clean_field(u));
                 out.push('\n');
+                if let Some(source) = t.sources.get(i).filter(|s| **s != EntrySource::default()) {
+                    out.push_str(&source.save());
+                }
             }
         }
         out
@@ -288,9 +348,15 @@ impl Session {
                     let index = f.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
                     let pinned = f.next().map(|x| x.trim() == "1").unwrap_or(false);
                     let title = f.next().unwrap_or("").trim().to_string();
-                    s.tabs.push(SessionTab { history: Vec::new(), index, pinned, title });
+                    s.tabs.push(SessionTab { history: Vec::new(), index, pinned, title, sources: Vec::new() });
                 } else if !rest.trim().is_empty() {
-                    s.tabs.push(SessionTab { history: vec![rest.trim().to_string()], index: 0, pinned: false, title: String::new() });
+                    s.tabs.push(SessionTab { history: vec![rest.trim().to_string()], ..Default::default() });
+                }
+            } else if let Some(fields) = line.strip_prefix("from\t") {
+                // Of the `url` line before it.
+                if let Some(t) = s.tabs.last_mut().filter(|t| !t.history.is_empty()) {
+                    t.sources.resize(t.history.len(), EntrySource::default());
+                    t.sources[t.history.len() - 1] = EntrySource::load(fields);
                 }
             } else if let Some(u) = line.strip_prefix("url\t") {
                 if let Some(t) = s.tabs.last_mut() {
@@ -520,6 +586,27 @@ mod tests {
         assert!(owner.dir.is_dir());
         let jar = p.load_cookies();
         assert!(jar.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_keeps_who_asked_for_each_entry() {
+        let url = |u: &str| Url::parse_absolute(u).unwrap();
+        let page = EntrySource { client: Initiator::of(&url("https://from.example/")), referrer: Some(url("https://from.example/")) };
+        let opaque = EntrySource { client: Initiator::default(), referrer: None };
+        let mut s = Session::from_urls(&["https://typed.example/"], 0);
+        s.tabs[0].history.extend(["https://linked.example/".into(), "https://opaque.example/".into()]);
+        s.tabs[0].sources = vec![EntrySource::default(), page.clone(), opaque.clone()];
+        let text = s.serialize();
+        assert_eq!(text.lines().filter(|l| l.starts_with("from\t")).count(), 2);
+        assert_eq!(Session::parse(&text).tabs[0].sources, s.tabs[0].sources);
+        // A file from before these lines: every entry was the user's.
+        let old: String = text.lines().filter(|l| !l.starts_with("from\t")).map(|l| format!("{l}\n")).collect();
+        assert!(Session::parse(&old).tabs[0].sources.iter().all(|s| *s == EntrySource::default()));
+        // A damaged line is nobody's.
+        for damaged in ["from\tx\t\t", "from\tp\tnot a url\t", "from\t"] {
+            let s = Session::parse(&format!("session\t2\ntab\t0\t0\t\nurl\thttps://a.example/\n{damaged}\n"));
+            assert_eq!(s.tabs[0].sources, [opaque.clone()], "{damaged:?}");
+        }
     }
 
     #[test]

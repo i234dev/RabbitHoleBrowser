@@ -1766,7 +1766,7 @@ impl Fetcher {
             }
             "data" => fetch_data(url),
             "about" => {
-                if url.path == "blank" || url.path.is_empty() {
+                if url.is_blank_document() {
                     Ok(Response {
                         url: url.clone(),
                         via: Vec::new(),
@@ -2539,8 +2539,8 @@ impl Fetcher {
     /// The same URL listed several times (a font shared by several
     /// `@font-face` rules, an image used twice…) is fetched once.
     pub fn fetch_many_for(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>) -> Vec<Result<Response, FetchError>> {
-        // Without a referrer the caller is the operator, not a page.
-        let client = initiator.map_or(Initiator::Browser, Initiator::of);
+        // Without a referrer nobody is named: never the user's own request.
+        let client = initiator.map_or_else(Initiator::default, Initiator::of);
         self.fetch_many_with_policy(urls, parallelism, dest, initiator, &client, &|_| ReferrerPolicy::default())
     }
 

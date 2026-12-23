@@ -132,20 +132,20 @@ impl WorkerEnv<'_> {
         if !self.detached {
             return None;
         }
-        let fetcher = self.outer.detached_fetcher()?;
-        // A navigation the worker passes on keeps who started it.
-        if req.mode != Some(rabbithole_net::RequestMode::Navigate) {
-            req.set_client(rabbithole_net::Initiator::of(&self.url));
-        }
-        Some(fetcher)
+        self.name_client(req);
+        self.outer.detached_fetcher()
     }
 }
 
 impl WorkerEnv<'_> {
-    /// A `data:` worker is an opaque client of its own, one that descends
+    /// A service worker's client is its own, whatever document runs it. A
+    /// `data:` worker is an opaque client of its own, one that descends
     /// from the web page running it (which decides what counts as mixed
     /// content). Any other worker shares its owner's.
     fn own_client(&mut self) -> Option<rabbithole_net::Initiator> {
+        if self.detached {
+            return Some(rabbithole_net::Initiator::of(&self.url));
+        }
         if self.url.scheme != "data" {
             return None;
         }
@@ -154,6 +154,10 @@ impl WorkerEnv<'_> {
     }
 
     fn name_client(&mut self, req: &mut Request) {
+        // A navigation a service worker passes on keeps who started it.
+        if self.detached && req.mode == Some(rabbithole_net::RequestMode::Navigate) {
+            return;
+        }
         if let Some(client) = self.own_client() {
             req.set_client(client);
         }
@@ -169,9 +173,6 @@ impl HostEnv for WorkerEnv<'_> {
     }
     fn service_worker_scope(&self) -> Option<crate::ServiceWorkerScope> { self.service_worker.clone() }
     fn client(&mut self) -> rabbithole_net::Initiator {
-        if self.detached {
-            return rabbithole_net::Initiator::of(&self.url);
-        }
         match self.own_client() {
             Some(client) => client,
             None => self.outer.client(),
@@ -312,7 +313,7 @@ impl HostEnv for WorkerEnv<'_> {
     fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         self.outer.random_bytes(buf)
     }
-    fn open_window(&mut self, _url: Url) {}
+    fn open_window(&mut self, _url: Url, _: bool) {}
     fn focus_node(&mut self, _node: Option<NodeId>) {}
     fn submit_form(&mut self, _form: NodeId, _submitter: Option<NodeId>) {}
     fn font_context(&mut self) -> Option<Rc<rabbithole_gfx::FontContext>> {
@@ -950,5 +951,22 @@ mod client_tests {
         assert!(worker.open_event_source(socket, false).is_none());
         drop(worker);
         assert_eq!(outer.opened_for, Some(Initiator::Opaque(Some(parent))));
+    }
+
+    /// Nor does a service worker without a fetcher of its own ask as the
+    /// document that runs it.
+    #[test]
+    fn a_service_workers_client_is_its_own_without_a_fetcher() {
+        let mut outer = MockEnv::new("");
+        outer.url = Url::parse_absolute("https://page.test/").unwrap();
+        let mut doc = rabbithole_html::parse("");
+        let url = Url::parse_absolute("https://worker.test/sw.js").unwrap();
+        let mut worker = WorkerEnv { outer: &mut outer, doc: &mut doc, url: url.clone(), errors: Default::default(), service_worker: None, detached: true };
+        let mut request = Request::get(Url::parse_absolute("https://worker.test/data").unwrap());
+        assert!(worker.detached(&mut request).is_none());
+        assert_eq!(request.client(), &Initiator::of(&url));
+        assert!(worker.open_websocket(Url::parse_absolute("wss://worker.test/").unwrap(), Vec::new()).is_none());
+        drop(worker);
+        assert_eq!(outer.opened_for, Some(Initiator::of(&url)));
     }
 }
