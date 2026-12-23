@@ -457,16 +457,11 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
         Some(running.unwrap_or_else(|| csp::Location { file: csp::source_file_of(&document_url.to_string()), line: 0, column: 0 }))
     };
     let init = Value::Object(realm.new_object());
-    let strip = |u: &Url| {
-        let mut u = u.without_fragment();
-        u.username.clear();
-        u.password.clear();
-        u.to_string()
-    };
+    let document_uri = stripped(&document_url).to_string();
     let fields: [(&str, Value); 14] = [
         ("bubbles", Value::Bool(true)),
         ("composed", Value::Bool(true)),
-        ("documentURI", Value::str(&strip(&document_url))),
+        ("documentURI", Value::str(&document_uri)),
         ("referrer", Value::str("")),
         ("blockedURI", Value::str(blocked_uri)),
         ("violatedDirective", Value::str(&violation.effective_directive)),
@@ -493,7 +488,6 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
             crate::host::report_error(realm, &e, "securitypolicyviolation");
         }
     }
-    let document_uri = strip(&document_url);
     // The Reporting API: the report reaches this global's observers, and
     // (from a window) the endpoint a `report-to` directive names.
     let status = if document_url.is_http() { 200 } else { 0 };
@@ -503,6 +497,25 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
         return;
     }
     send_reports(violation, &document_uri, blocked_uri, sample, at.as_ref());
+}
+
+/// CSP3 "strip URL for use in reports", for an HTTP(S) document URL.
+fn stripped(url: &Url) -> Url {
+    let mut url = url.without_fragment();
+    url.username.clear();
+    url.password.clear();
+    url
+}
+
+/// A background report POST from the document at `document_url`, referred
+/// by it as its referrer policy says.
+fn report_request(document_url: &Url, endpoint: Url, content_type: &str, body: String, mode: rabbithole_net::RequestMode) -> rabbithole_net::Request {
+    let mut request = rabbithole_net::Request::post(endpoint, rabbithole_net::Body { content_type: content_type.into(), data: body.into_bytes() })
+        .with_referer(stripped(document_url))
+        .with_referrer_policy(crate::window::request_referrer_policy())
+        .with_mode(mode, rabbithole_net::CredentialsMode::SameOrigin);
+    request.dest = rabbithole_net::Destination::Empty;
+    request
 }
 
 /// Deliver a violation report to the `Reporting-Endpoints` endpoint named by
@@ -517,11 +530,8 @@ fn send_report_to(violation: &Violation, document_url: &Url, document_uri: &str,
     let Some(url) = Url::parse_absolute(&endpoint).filter(|u| u.is_http() || u.scheme == "https") else { return true };
     let user_agent = with_env(|env| env.user_agent());
     let payload = rabbithole_net::reporting::report_delivery_json("csp-violation", 0, document_uri, &user_agent, body);
-    let mut request = rabbithole_net::Request::post(url, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
-        .with_referer(document_url.clone())
-        .with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+    let mut request = report_request(document_url, url, "application/reports+json", payload, rabbithole_net::RequestMode::Cors);
     request.redirect = rabbithole_net::RedirectMode::Error;
-    request.dest = rabbithole_net::Destination::Empty;
     let _ = with_env(|env| env.fetch_background(request));
     true
 }
@@ -538,11 +548,7 @@ fn send_reports(violation: &Violation, document_uri: &str, blocked_uri: &str, sa
     let body = csp::csp_report_body_at(violation, document_uri, blocked_uri, sample, status, at);
     for endpoint in endpoints {
         let Some(url) = document_url.join(endpoint).filter(|u| u.is_http()) else { continue };
-        let request = rabbithole_net::Request::post(url, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
-            .with_referer(document_url.clone())
-            .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin);
-        let mut request = request.refusing_redirects();
-        request.dest = rabbithole_net::Destination::Empty;
+        let request = report_request(&document_url, url, "application/csp-report", body.clone(), rabbithole_net::RequestMode::NoCors).refusing_redirects();
         let _ = with_env(|env| env.fetch_background(request));
     }
 }
