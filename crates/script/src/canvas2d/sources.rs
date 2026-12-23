@@ -177,11 +177,11 @@ fn attribute_size(n: NodeRef) -> (u32, u32) {
 /// Where no collection is possible (a native such as `Array.prototype.map`
 /// is running the caller) the budget gives way until the operation is
 /// accounted for: a later safe point collects, and allocation stays fallible.
-pub(crate) fn make_room(realm: &mut Realm, bytes: u64, except: Option<u32>, held: &[Value]) {
+pub(crate) fn make_room(realm: &mut Realm, bytes: u64, except: Option<u32>, held: &[Value]) -> Room {
     let owner = serial();
     // (What a `<canvas>` holds is not freed by collecting.)
     if except.is_some_and(|id| !store(|st| st.is_budgeted(id))) {
-        return;
+        return Room;
     }
     let collections = realm.gc_pacing_report()[3];
     let (short, pressure) = store(|st| {
@@ -194,6 +194,18 @@ pub(crate) fn make_room(realm: &mut Realm, bytes: u64, except: Option<u32>, held
     } else if pressure > 0 {
         // (Done in slices at the script's next safe points.)
         realm.request_collection();
+    }
+    Room
+}
+
+/// Held by the operation [`make_room`] was asked for: a budget that gave way
+/// for it holds again when it ends, however it ends.
+#[must_use]
+pub(crate) struct Room;
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        store(|st| st.set_lenient(false));
     }
 }
 
@@ -235,9 +247,7 @@ pub(crate) fn account(realm: &mut Realm, before: u64) {
 fn new_canvas(realm: &mut Realm, obj: ObjectId, w: u32, h: u32) -> u32 {
     let owner = serial();
     let budgeted = canvas_element(realm, &Value::Object(obj)).is_none();
-    if budgeted || collect_always() {
-        make_room(realm, super::byte_len(w, h), None, &[Value::Object(obj)]);
-    }
+    let _room = (budgeted || collect_always()).then(|| make_room(realm, super::byte_len(w, h), None, &[Value::Object(obj)]));
     let before = charged();
     let (id, surface_life) = store(|st| {
         let surface = st.canvas_surface(owner, budgeted, w, h);
@@ -508,7 +518,7 @@ fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = surface_id(realm, &arg(args, 0))?;
     let attributes = canvas_element(realm, &arg(args, 0)).map(attribute_size);
     let Some((w, h)) = given.or(attributes).or_else(|| store(|st| st.surfaces.get(&id).map(|s| s.attr))) else { return Ok(Value::Undefined) };
-    make_room(realm, super::byte_len(w, h), Some(id), &[arg(args, 0)]);
+    let _room = make_room(realm, super::byte_len(w, h), Some(id), &[arg(args, 0)]);
     let before = charged();
     if store(|st| st.webgl.contexts.contains_key(&id)) {
         crate::webgl::resize_surface(id, w, h).map_err(|_| realm.throw_range_error("Canvas drawing buffer is too large"))?;
@@ -689,7 +699,7 @@ fn pattern_new(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let shape = Pixels { rgba: Rc::default(), width: pixels.width, height: pixels.height, space: pixels.space, tainted: pixels.tainted, page: pixels.page };
     if let Some(obj) = object(realm, &arg(args, 0)).filter(|o| realm.slot(*o).is_none()) {
         let owner = serial();
-        make_room(realm, pixels.rgba.len() as u64, None, args);
+        let _room = make_room(realm, pixels.rgba.len() as u64, None, args);
         let before = charged();
         let Some(charge) = store(|st| st.charge(owner, pixels.rgba.len() as u64)) else { return Ok(Value::Null) };
         account(realm, before);
@@ -714,7 +724,7 @@ pub(crate) fn pattern_pixels(realm: &Realm, v: &Value) -> Option<(u32, u32, Rc<V
 fn hold_bitmap(realm: &mut Realm, target: &Value, pixels: Pixels, premultiply: bool, held: &[Value]) -> bool {
     let Some(obj) = object(realm, target).filter(|o| realm.slot(*o).is_none()) else { return true };
     let owner = serial();
-    make_room(realm, pixels.rgba.len() as u64, None, held);
+    let _room = make_room(realm, pixels.rgba.len() as u64, None, held);
     let before = charged();
     let Some(charge) = store(|st| st.charge(owner, pixels.rgba.len() as u64)) else { return false };
     account(realm, before);
@@ -834,7 +844,7 @@ fn bitmap_from(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     }
     // (Nor has one for which the realm has no room left.)
     let owner = serial();
-    make_room(realm, pixels.rgba.len() as u64, None, args);
+    let _room = make_room(realm, pixels.rgba.len() as u64, None, args);
     if store(|st| pixels.rgba.len() as u64 > st.room(owner, None)) {
         return Ok(Value::Bool(false));
     }

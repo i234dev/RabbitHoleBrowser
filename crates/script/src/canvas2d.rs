@@ -1638,3 +1638,24 @@ mod allocation_tests {
         assert_eq!(zeroed_bytes(usize::MAX), None);
     }
 }
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_budget_that_gave_way_holds_again_when_the_operation_ends() {
+        let owner = u64::MAX;
+        store(|st| {
+            let whole = st.room(owner, None);
+            st.set_lenient(true);
+            assert_eq!(st.room(owner, None), whole * 2);
+        });
+        let operation = || -> Result<(), ()> {
+            let _room = sources::Room;
+            Err(())
+        };
+        assert!(operation().is_err());
+        store(|st| assert_eq!(st.room(owner, None), budget()));
+    }
+}

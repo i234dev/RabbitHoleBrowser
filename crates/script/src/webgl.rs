@@ -174,7 +174,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let version = number(realm, args, 5)? as u32;
     let depth = realm.to_boolean(&arg(args, 6));
     let stencil = realm.to_boolean(&arg(args, 7));
-    canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
+    let _room = canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
     let before = canvas2d::charged();
     let result = match version {
         1 => Context::new(w, h),
@@ -231,7 +231,7 @@ fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let w = number(realm, args, 1)? as u32;
     let h = number(realm, args, 2)? as u32;
-    canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
+    let _room = canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
     let before = canvas2d::charged();
     let result = resize_surface(id, w, h).map(|_| Reply::Void);
     canvas2d::account(realm, before);
