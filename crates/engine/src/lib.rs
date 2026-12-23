@@ -169,10 +169,11 @@ pub(crate) struct CssSheet {
 
 impl CssSheet {
     /// The text a document applies. A wrong Content-Type is ignored, except
-    /// in quirks mode for a same-origin response (HTML §4.2.4 "link type
-    /// stylesheet", fetch and process the linked resource).
+    /// in quirks mode for a response whose URL has the document's origin,
+    /// wherever it was redirected from (HTML "link type stylesheet", fetch
+    /// and process the linked resource).
     pub(crate) fn applicable(&self, quirks: bool, origin: &str) -> Option<Arc<str>> {
-        (!self.wrong_type || quirks && self.access.readable_by(origin, None)).then(|| self.text.clone())
+        (!self.wrong_type || quirks && self.access.origins.last().is_some_and(|url| url == origin)).then(|| self.text.clone())
     }
 
     /// Whether a document of `origin` may read the rules of this sheet,
