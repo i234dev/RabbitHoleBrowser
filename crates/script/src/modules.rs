@@ -449,7 +449,9 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
         r
     } else {
         let (request, guard) = import_request(realm, referrer, &url, kind, nonce.as_deref());
-        ImportResponse::new(with_env(|env| env.fetch(request)), guard)
+        // What `import()` asks for is the realm's own request.
+        let dynamic = realm.is_dynamic_module_load();
+        ImportResponse::new(with_env(|env| if dynamic { env.fetch(request) } else { env.fetch_as_creator(request) }), guard)
     };
     // Content Security Policy after a redirect: the redirect targets in
     // violation are reported, else the final URL is checked (with the
@@ -696,7 +698,8 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
             }
         }
         let (request, guard) = import_request(realm, &referrer, &url, ModuleKind::JavaScript, nonce.as_deref());
-        if let Some(rx) = with_env(|env| env.fetch_background(request)) {
+        let dynamic = realm.is_dynamic_module_load();
+        if let Some(rx) = with_env(|env| if dynamic { env.fetch_background(request) } else { env.fetch_background_as_creator(request) }) {
             state().borrow_mut().modules.prefetch.in_flight.insert(key, PendingImport { rx, guard });
         }
     }
