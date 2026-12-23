@@ -475,3 +475,37 @@ fn a_failed_clone_leaves_streams_unlocked() {
     "#);
     assert_eq!(out, ["left locked: "]);
 }
+
+/// Cache.put gives up on a body as soon as it is larger than the cache budget.
+#[test]
+fn cache_put_stops_reading_at_the_storage_budget() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut env = MockEnv::new("<body></body>");
+    env.url = rabbithole_net::Url::parse_absolute(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    env.net = Some(rabbithole_net::Fetcher::isolated());
+    let mut host = ScriptHost::new(&mut env);
+    // A body that never ends, until the reader goes away.
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut line = Vec::new();
+        while line != b"\r\n" {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).unwrap_or(0) == 0 { return; }
+        }
+        let chunk = [b'x'; 65536];
+        let mut written = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n");
+        while written.is_ok() {
+            written = socket.write_all(&chunk);
+        }
+    });
+    run(&mut env, &mut host, r#"
+      (async () => {
+        const cache = await caches.open('budget');
+        await cache.put('/endless', await fetch('/endless'));
+        console.log('case stored');
+      })().catch((e) => console.log('case', e.name));
+    "#);
+    assert_eq!(until_logs(&mut env, &mut host, 1, "case "), ["case QuotaExceededError"]);
+}
