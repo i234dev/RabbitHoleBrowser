@@ -277,16 +277,23 @@ fn keccak_digest(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value>
     Ok(make_array_buffer(realm, out))
 }
 
-/// cryptoKmac(level, key, data, outputBytes, customization)
+/// cryptoKmac(level, key, data, outputBytes, customization): the MAC. With a
+/// signature as a sixth argument, whether it is that MAC.
 fn kmac(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let level = realm.to_number(arg(args, 0))? as u32;
     let name = if level == 128 { "KMAC128" } else { "KMAC256" };
-    let usage = if realm.to_boolean(&arg(args, 5)) { "verify" } else { "sign" };
+    let usage = if args.len() > 5 { "verify" } else { "sign" };
     let key = keys::secret(realm, &arg(args, 1), name, &[usage])?;
     let data = bytes_at(realm, args, 2)?;
     let len = length_at(realm, args, 3)?;
     let custom = bytes_at(realm, args, 4)?;
-    Ok(make_array_buffer(realm, keccak::kmac(level, &key, &data, len, &custom)))
+    let mac = keccak::kmac(level, &key, &data, len, &custom);
+    if args.len() > 5 {
+        let signature = bytes_at(realm, args, 5)?;
+        let difference = mac.iter().zip(&signature).fold(0, |all, (a, b)| all | (a ^ b));
+        return Ok(Value::Bool(signature.len() == mac.len() && difference == 0));
+    }
+    Ok(make_array_buffer(realm, mac))
 }
 
 fn aes_ocb(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {

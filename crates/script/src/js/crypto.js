@@ -77,11 +77,13 @@
   tag(CryptoKey, 'CryptoKey');
   const keysOf = Object.keys;
   function copyAlgorithm(a) {
+    // Members are defined, not assigned: no accessor of the page's takes part.
     const out = {};
     const names = keysOf(a);
     for (let i = 0; i < names.length; i++) {
       const v = a[names[i]];
-      out[names[i]] = isBytes(v) ? I.copyOf(v) : v && typeof v === 'object' ? copyAlgorithm(v) : v;
+      const value = isBytes(v) ? I.copyOf(v) : v && typeof v === 'object' ? copyAlgorithm(v) : v;
+      defineData(out, names[i], { __proto__: null, value, writable: true, enumerable: true, configurable: true });
     }
     return out;
   }
@@ -115,7 +117,7 @@
     }
     remember(key, {
       __proto__: null, type: r.type, extractable, algorithm: r.algorithm, usages: r.usages, raw,
-      state: N.keyState(extractable, r.usages),
+      state: N.keyState(extractable, r.usages, r.algorithm.name),
       algorithmObject: copyAlgorithm(r.algorithm), usagesObject: freeze(copyList(r.usages)),
     });
     return key;

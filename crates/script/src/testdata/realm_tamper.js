@@ -60,7 +60,7 @@ function tamper() {
     ArrayBuffer.prototype, DataView.prototype, EventTarget.prototype, MessageEvent.prototype, Blob.prototype,
     MessagePort.prototype, BroadcastChannel.prototype, DOMException.prototype, protoOf([][Symbol.iterator]()),
     protoOf(new Map()[Symbol.iterator]()), protoOf(new Set()[Symbol.iterator]())];
-  const skip = ['constructor', 'prototype', 'name', 'length', 'caller', 'callee', 'arguments', 'postMessage'];
+  const skip = ['constructor', 'prototype', 'name', 'caller', 'callee', 'arguments', 'postMessage'];
   // `instanceof` answers come from the constructors' own Symbol.hasInstance.
   const hasInstance = Function.prototype[Symbol.hasInstance];
   const branded = [Uint8Array, ArrayBuffer, Object, Array, Map, Set, Promise, Error, Date, Blob, MessageEvent, DOMException, MessagePort];
@@ -85,7 +85,7 @@ function tamper() {
   }
   const members = ['t', 'v', 'd', 'id', 'k', 'b', 'x', 'm', 'w', 'h', 'raw', 'kind', 'ports', 'state', 'secret', 'seed',
     'handle', 'point', 'algorithmObject', 'usagesObject', 'platform', 'transferables', 'cryptoKey', 'offscreen',
-    'windowMessageTransfer', 'encodeRecord', 'then', 'toJSON', 'response', 'record', 'entries'];
+    'windowMessageTransfer', 'encodeRecord', 'then', 'toJSON', 'response', 'record', 'entries', 'name', 'namedCurve', 'hash', 'length'];
   for (let i = 0; i < members.length; i++) {
     const key = members[i];
     if (descriptor(Object.prototype, key)) continue;

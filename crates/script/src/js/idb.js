@@ -288,7 +288,7 @@
   }
   function indexRemovePrimary(idx, primaryKey) {
     const out = [];
-    for (let i = 0; i < idx.records.length; i++) if (cmp(idx.records[i].primaryKey, primaryKey) !== 0) out[out.length] = idx.records[i];
+    for (let i = 0; i < idx.records.length; i++) if (cmp(idx.records[i].primaryKey, primaryKey) !== 0) append(out, idx.records[i]);
     idx.records = out;
   }
   // Stored records never pass through a page's array methods: these use
@@ -297,16 +297,9 @@
     for (let i = list.length; i > at; i--) list[i] = list[i - 1];
     list[at] = item;
   }
-  function removeItem(list, item) {
-    let at = 0;
-    while (at < list.length && list[at] !== item) at++;
-    if (at === list.length) return;
-    for (; at + 1 < list.length; at++) list[at] = list[at + 1];
-    list.length = at;
-  }
   function copyRange(list, from, to) {
     const out = [];
-    for (let i = from; i < to && i < list.length; i++) out[out.length] = list[i];
+    for (let i = from; i < to && i < list.length; i++) append(out, list[i]);
     return out;
   }
 
@@ -820,12 +813,12 @@
     let l = list;
     if (direction === 'nextunique' || direction === 'prevunique') {
       const out = [];
-      for (let i = 0; i < l.length; i++) if (!out.length || cmp(out[out.length - 1].key, l[i].key) !== 0) out[out.length] = l[i];
+      for (let i = 0; i < l.length; i++) if (!out.length || cmp(out[out.length - 1].key, l[i].key) !== 0) append(out, l[i]);
       l = out;
     }
     if (direction !== 'prev' && direction !== 'prevunique') return l;
     const reversed = [];
-    for (let i = l.length - 1; i >= 0; i--) reversed[reversed.length] = l[i];
+    for (let i = l.length - 1; i >= 0; i--) append(reversed, l[i]);
     return reversed;
   }
   function recordsIn(list, r, field = 'key') {
@@ -837,22 +830,31 @@
       const k = list[i][field];
       if (st.lower !== undefined && st.lowerOpen && cmp(k, st.lower) === 0) continue;
       if (st.upper !== undefined) { const c = cmp(k, st.upper); if (c > 0 || (c === 0 && st.upperOpen)) break; }
-      out[out.length] = list[i];
+      append(out, list[i]);
     }
     return out;
   }
   // The generator's current number after `key` was used; past 2^53 it can no longer
   // produce keys (2^53 + 1 is not representable, so it is marked with Infinity).
   const nextGenerated = (key) => (key >= 9007199254740992 ? Infinity : key + 1);
+  const within = (st, k) => {
+    if (st.lower !== undefined) { const c = cmp(k, st.lower); if (c < 0 || (c === 0 && st.lowerOpen)) return false; }
+    if (st.upper !== undefined) { const c = cmp(k, st.upper); if (c > 0 || (c === 0 && st.upperOpen)) return false; }
+    return true;
+  };
+  // One pass over the records, then one over each index.
   function deleteRange(store, r) {
-    const s = storeData(store);
-    const matches = recordsIn(s.records, r);
-    for (let n = 0; n < matches.length; n++) {
-      const rec = matches[n];
-      removeItem(s.records, rec);
-      for (const idx of activeIndexes(s)) indexRemovePrimary(idx, rec.key);
+    const s = storeData(store), st = r[S];
+    const kept = [];
+    for (let i = 0; i < s.records.length; i++) if (!within(st, s.records[i].key)) append(kept, s.records[i]);
+    if (kept.length === s.records.length) return;
+    s.records = kept;
+    for (const idx of activeIndexes(s)) {
+      const entries = [];
+      for (let i = 0; i < idx.records.length; i++) if (!within(st, idx.records[i].primaryKey)) append(entries, idx.records[i]);
+      idx.records = entries;
     }
-    if (matches.length) markStoreDirty(store);
+    markStoreDirty(store);
   }
   // `value` is already a clone. `key` is undefined when the key generator has to supply it.
   function putRecord(store, value, key, noOverwrite) {
@@ -1036,7 +1038,7 @@
   // Stored records never pass through a page's array methods.
   const mapList = (list, convert) => {
     const out = [];
-    for (let i = 0; i < list.length; i++) out[i] = convert(list[i]);
+    for (let i = 0; i < list.length; i++) append(out, convert(list[i]));
     return out;
   };
   const limit = (l, count) => (count === undefined || count === 0 ? l : copyRange(l, 0, count >>> 0));

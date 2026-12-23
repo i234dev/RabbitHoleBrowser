@@ -13,6 +13,7 @@ use ring::hmac;
 struct KeyState {
     extractable: bool,
     usages: Vec<String>,
+    algorithm: String,
 }
 
 /// What a sealed key may be used for.
@@ -210,13 +211,21 @@ fn carry(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     Ok(value)
 }
 
-/// keyState(extractable, usages)
+/// keyState(extractable, usages, algorithmName)
 fn state(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let extractable = realm.to_boolean(&arg(args, 0));
     let usages = strings(realm, arg(args, 1))?;
+    let algorithm = arg_str(realm, args, 2)?;
     let id = realm.new_object_with_proto(None);
-    realm.set_host_data(id, Box::new(KeyState { extractable, usages }));
+    realm.set_host_data(id, Box::new(KeyState { extractable, usages, algorithm }));
     Ok(Value::Object(id))
+}
+
+/// keyName(state): the name of the key's algorithm.
+fn name(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let id = object(realm, args)?;
+    let name = realm.host_data::<KeyState>(id).map(|k| k.algorithm.clone()).unwrap_or_default();
+    Ok(Value::str(&name))
 }
 
 /// keyUsages(state): a new list of the usages of a key.
@@ -443,7 +452,8 @@ pub(super) fn install(realm: &mut Realm, internals: ObjectId) {
     realm.define_method(internals, "keyTruncate", 2, truncate);
     realm.define_method(internals, "keyIsZero", 1, is_zero);
     realm.define_method(internals, "keyCarry", 2, carry);
-    realm.define_method(internals, "keyState", 2, state);
+    realm.define_method(internals, "keyState", 3, state);
+    realm.define_method(internals, "keyName", 1, name);
     realm.define_method(internals, "keyUsages", 1, usages);
     realm.define_method(internals, "keyExtractable", 1, extractable);
     realm.define_method(internals, "keyAllows", 2, allows);

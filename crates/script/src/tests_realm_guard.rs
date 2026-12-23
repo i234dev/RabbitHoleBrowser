@@ -387,3 +387,48 @@ fn cache_put_stops_reading_at_the_storage_budget() {
     "#);
     assert_eq!(until_logs(&mut env, &mut host, 1, "case "), ["case QuotaExceededError"]);
 }
+
+/// A cloned key's algorithm does not pass through the page's accessors.
+#[test]
+fn tampered_realm_cloned_key_algorithms() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, TAMPER);
+    run(&mut env, &mut host, r#"
+      const subtle = crypto.subtle, clone = structuredClone;
+      (async () => {
+        const hmac = await subtle.generateKey({ name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign']);
+        const ec = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+        const aes = await subtle.generateKey({ name: 'AES-GCM', length: 128 }, false, ['encrypt']);
+        tamper();
+        const results = [];
+        for (const key of [hmac, ec.privateKey, ec.publicKey, aes]) {
+          const a = clone(key).algorithm;
+          results.push([a.name, a.hash && a.hash.name, a.namedCurve, a.length].join(' '));
+        }
+        console.log('case', results.join());
+      })().catch((e) => console.log('case', e.name, e.message));
+    "#);
+    assert_eq!(until_logs(&mut env, &mut host, 1, "case "), ["case HMAC SHA-256  256,ECDSA  P-256 ,ECDSA  P-256 ,AES-GCM   128"]);
+}
+
+/// KMAC verification does not hand the page the MAC it compares with.
+#[test]
+fn tampered_realm_kmac_verification() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, TAMPER);
+    run(&mut env, &mut host, r#"
+      const subtle = crypto.subtle, data = new Uint8Array([1, 2, 3]), algorithm = { name: 'KMAC256', outputLength: 256 };
+      (async () => {
+        const key = await subtle.generateKey({ name: 'KMAC256' }, false, ['sign', 'verify']);
+        const mac = new Uint8Array(await subtle.sign(algorithm, key, data));
+        const expected = Array.from(mac).join() + ',';
+        tamper();
+        const forged = new Uint8Array(32);
+        const results = [await subtle.verify(algorithm, key, forged, data), await subtle.verify(algorithm, key, new Uint8Array(31), data)];
+        const leaked = grabbed.includes(expected);
+        results.push(await subtle.verify(algorithm, key, mac, data));
+        console.log('case', results.join(), 'leaked=' + leaked);
+      })().catch((e) => console.log('case', e.name, e.message));
+    "#);
+    assert_eq!(until_logs(&mut env, &mut host, 1, "case "), ["case false,false,true leaked=false"]);
+}

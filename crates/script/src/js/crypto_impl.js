@@ -592,15 +592,14 @@
         return key('secret', { name, length }, bytes);
       },
       exportKey: (format, r) => exportOct(format, r, false, jwkName),
-      sign(a, r, data, verifying) {
+      sign(a, r, data) {
         if (a.outputLength % 8) throw notSupported('KMAC output lengths must be a multiple of 8 bits');
-        return new Uint8Array(N.cryptoKmac(level, r.raw, data, a.outputLength / 8, a.customization || null, verifying === true));
+        return new Uint8Array(N.cryptoKmac(level, r.raw, data, a.outputLength / 8, a.customization || null));
       },
+      // The comparison is native: the correct MAC never reaches script.
       verify(a, r, sig, data) {
-        const mac = ALG[name].sign(a, r, data, true);
-        let diff = mac.length ^ sig.length;
-        for (let i = 0; i < min(mac.length, sig.length); i++) diff |= mac[i] ^ sig[i];
-        return diff === 0;
+        if (a.outputLength % 8) throw notSupported('KMAC output lengths must be a multiple of 8 bits');
+        return N.cryptoKmac(level, r.raw, data, a.outputLength / 8, a.customization || null, sig);
       },
       keyLength: (a) => a.length === undefined ? level : a.length,
     };
@@ -1580,7 +1579,8 @@
   const isOkp = (name) => name === 'Ed25519' || name === 'Ed448' || name === 'X25519' || name === 'X448';
   const isPq = (name) => name[0] === 'M' && name[1] === 'L';
   const plain = (object) => {
-    const out = {};
+    // No prototype: an accessor of the page's takes no part in the copy.
+    const out = { __proto__: null };
     const names = keysOf(object);
     for (let i = 0; i < names.length; i++) out[names[i]] = object[names[i]];
     return out;
@@ -1601,6 +1601,7 @@
     else if ((name === 'ECDH' || name === 'ECDSA') && r.type === 'private') { raw = N.keyCarry(r.raw.handle, true); kind = 'ec'; }
     else if (r.type === 'private' && name !== 'HMAC' && (isOkp(name) || isPq(name))) { raw = isOkp(name) ? r.raw.secret : r.raw.seed; kind = 'seed'; }
     const algorithm = plain(r.algorithm);
+    algorithm.name = N.keyName(r.state);
     if (algorithm.publicExponent) algorithm.publicExponent = listOf(algorithm.publicExponent);
     // What the key may do is read from its native state.
     return { __proto__: null, type: r.type, extractable: N.keyExtractable(r.state), usages: N.keyUsages(r.state), algorithm, kind, raw: isUint8Array(raw) ? listOf(raw) : raw };
