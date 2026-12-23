@@ -1708,6 +1708,7 @@ impl Engine {
                 if frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node) {
                     loader.load_scripts = false;
                 }
+                loader.opaque_document = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
                 let dest = frame_destination(&page.doc, node, self.frame_isolation.is_some());
                 let worker_allowed = frame_service_worker_allowed(page.frame_origin_sandboxed, &page.doc, node)
                     && (self.frame_isolation.is_none() || loader.load_scripts);

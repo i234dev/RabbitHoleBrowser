@@ -383,6 +383,9 @@ pub struct Loader {
     /// That page's origin, serialized, when bound to one (an opaque origin
     /// is `null`, and a sandboxed document's is not its URL's).
     origin: Option<String>,
+    /// Loading a sandboxed frame's document, whose origin is opaque before
+    /// there is a page to ask: its markup's CORS images are asked for so.
+    pub(crate) opaque_document: bool,
     /// That page's referrer policy (`None`: the default policy).
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
     /// Policies of its elements' `referrerpolicy` attributes, by URL.
@@ -813,6 +816,7 @@ impl Default for Loader {
             device_pixel_ratio: 1.0,
             initiator: None,
             origin: None,
+            opaque_document: false,
             referrer_policy: None,
             element_referrer_policies: Arc::default(),
             prefetch_images: true,
@@ -1585,6 +1589,9 @@ impl Loader {
 
     /// The origin its CORS image requests are made for.
     fn client_origin(&self) -> Option<String> {
+        if self.opaque_document {
+            return Some("null".into());
+        }
         self.origin.clone().or_else(|| self.initiator.as_ref().map(Url::origin))
     }
 
