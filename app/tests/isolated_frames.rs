@@ -1787,6 +1787,9 @@ const REFERRER_OWNER: &str = r#"<!doctype html>
 <iframe name=f3 src="$B/ref-blank"></iframe><iframe name=f4 src="$B/ref-blank"></iframe>
 <iframe name=f5 src="$B/ref-blank"></iframe><iframe name=f6 src="$B/ref-blank"></iframe>
 <iframe id=s7></iframe><iframe id=s8></iframe>
+<iframe name=f9 src="$B/ref-blank"></iframe><iframe name=f10 src="$B/ref-blank"></iframe>
+<a id=a9 target=f9 href="$B/ref-hit-9" referrerpolicy=same-origin>9</a>
+<a id=a10 target=f10 href="$B/ref-hit-10" referrerpolicy=strict-origin-when-cross-origin>10</a>
 <a id=a1 target=f1 href="$B/ref-hit-1">1</a>
 <a id=a2 target=f2 href="$B/ref-hit-2" referrerpolicy=unsafe-url>2</a>
 <a id=a3 target=f3 href="$B/ref-hit-3" referrerpolicy=no-referrer>3</a>
@@ -1797,7 +1800,7 @@ const hits = new Set();
 addEventListener('message', e => { hits.add(e.data); window.hits = hits.size; });
 onload = () => {
     history.pushState(null, '', '/ref-pushed?t=1');
-    for (const a of [a1, a2, a3, a4, a5]) a.click();
+    for (const a of [a1, a2, a3, a4, a5, a9, a10]) a.click();
     frames['f6'].location = location.origin + '/ref-hit-6';
     s7.src = '$B/ref-self?7';
     s8.src = '$B/ref-self?8';
@@ -1807,7 +1810,7 @@ onload = () => {
 fn check_frame_referrers(multiprocess: &str) {
     let (report, port, requests) = loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
         let script = dir.join("script");
-        fs::write(&script, sites("open $A/ref-owner\nwait-load 20\nwait-eval window.hits===8 true\n", port)).unwrap();
+        fs::write(&script, sites("open $A/ref-owner\nwait-load 20\nwait-eval window.hits===10 true\n", port)).unwrap();
         cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
     }, |_| {}));
     assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
@@ -1820,8 +1823,11 @@ fn check_frame_referrers(multiprocess: &str) {
     let expected = [
         Some(format!("{a}/")), Some(unsafe_url(current.clone(), &a)), None, Some(format!("{a}/")), Some(current.clone()), Some(current.clone()),
         Some(unsafe_url(format!("{b}/ref-self-pushed?7"), &b)), None,
+        // To another site: nothing for `same-origin`, the origin for the
+        // default policy written out.
+        None, Some(format!("{a}/")),
     ];
-    let sent: Vec<_> = (1..=8).map(|n| {
+    let sent: Vec<_> = (1..=10).map(|n| {
         let path = format!("/ref-hit-{n}");
         requests.iter().find(|r| r.path == path).and_then(|r| r.referer.clone())
     }).collect();
