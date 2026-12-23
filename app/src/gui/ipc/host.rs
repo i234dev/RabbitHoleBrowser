@@ -1463,7 +1463,8 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 FromContent::Committed { url, source, opaque, .. } => {
                     let mut document = lock(&entry.document);
                     if entry.embedded.is_some() {
-                        document.committed_embedded(url);
+                        document.committed_embedded(url, *opaque);
+                        *opaque = document.opaque;
                     } else if let Some(known) = document.commit(url, *opaque, &scope) {
                         *source = known;
                         *opaque = document.opaque;

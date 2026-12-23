@@ -283,7 +283,11 @@ impl Boundary {
     pub(super) fn approve_delivery(&self, url: &Url, headers: &[(String, String)], tab: Option<&super::TabEntryRef>) -> Result<Option<FeatureSet>, FetchError> {
         let Some(entry) = tab.filter(|_| self.main).map(|t| &t.entry) else { return Ok(None) };
         match &entry.embedded {
-            Some(child) => child.approve(url, headers).map(Some),
+            Some(child) => {
+                let features = child.approve(url, headers)?;
+                lock(&entry.document).delivered(url, rabbithole_engine::response_is_opaque(headers, url));
+                Ok(Some(features))
+            }
             None => {
                 lock(&entry.policy).delivered(url, headers);
                 lock(&entry.document).delivered(url, rabbithole_engine::response_is_opaque(headers, url));

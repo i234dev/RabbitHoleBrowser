@@ -72,6 +72,15 @@ impl DocumentState {
         self.may_use_origin(&url.origin(), scope) || (scope.restrict && scope.hosts(url))
     }
 
+    /// Whether the document that commits now has an opaque origin: when the
+    /// renderer says so (`claimed`) or the response it was given does. One that
+    /// nothing was `asked` or delivered for descends from the document before
+    /// it, so the renderer cannot take back what a response said.
+    fn settle_opaque(&mut self, claimed: bool, asked: bool) {
+        let delivered = self.delivered.take().map(|(_, opaque)| opaque);
+        self.opaque = claimed || delivered.unwrap_or(!asked && self.opaque);
+    }
+
     /// Who the committed document at `url` is.
     fn client_of(&self, url: &Url) -> Initiator {
         let client = Initiator::of(url);
@@ -191,15 +200,16 @@ impl DocumentState {
 
     /// The renderer reports `url` committed: who asked for it, by the
     /// browser's record, or None when the tab was never given that address.
-    /// `opaque`: the renderer says its origin is, which the response it was
-    /// given can only add to.
+    /// `opaque`: the renderer says its origin is (see [`Self::settle_opaque`]).
     pub(super) fn commit(&mut self, url: &Url, opaque: bool, scope: &Scope) -> Option<EntrySource> {
         if !self.may_show(url, scope) {
             return None;
         }
         let issued = self.issued.take_if(|r| same_target(&r.url, url));
         let fetched = self.loading.take().filter(|r| same_target(self.delivered.as_ref().map_or(&r.url, |(url, _)| url), url));
-        let source = match fetched.or(issued) {
+        let request = fetched.or(issued);
+        let asked = request.is_some();
+        let source = match request {
             Some(request) => EntrySource::of(&request),
             // Nothing was asked for: the same document keeps its source, any
             // other descends from the one before it and is never the user's.
@@ -210,14 +220,15 @@ impl DocumentState {
             }
             .unwrap_or(EntrySource { client: Initiator::default(), referrer: None }),
         };
-        self.opaque = opaque || self.delivered.take().is_some_and(|(_, opaque)| opaque);
+        self.settle_opaque(opaque, asked);
         self.committed = Some(url.clone());
         self.source = Some(source.clone());
         Some(source)
     }
 
     /// An embedded document's commit, approved elsewhere.
-    pub(super) fn committed_embedded(&mut self, url: &Url) {
+    pub(super) fn committed_embedded(&mut self, url: &Url, opaque: bool) {
+        self.settle_opaque(opaque, false);
         self.committed = Some(url.clone());
     }
 
@@ -286,11 +297,31 @@ mod tests {
             assert_eq!(state.may_use_origin("https://a.test", &elsewhere), !opaque, "{headers:?}");
             let asked = state.rebuild(&Request::get(url("https://a.test/next")).from_client(Initiator::of(&page)), &elsewhere);
             assert_eq!(matches!(asked.client(), Initiator::Opaque(Some(_))), opaque, "{headers:?}: {:?}", asked.client());
+            // Committing it again without a new load, or a blank document
+            // after it, takes nothing back.
+            for again in [page.clone(), url("about:blank"), page.clone()] {
+                if state.commit(&again, false, &Scope::new(vec!["https://a.test".into()], true)).is_some() {
+                    assert_eq!(state.opaque, opaque, "{headers:?}: {again}");
+                }
+            }
             // The next document is judged by its own response.
             state.sent(&ToContent::Navigate { request: Request::get(page.clone()).from_client(Initiator::Browser), push_history: true });
             state.delivered(&page, false);
             state.commit(&page, false, &elsewhere).expect("issued");
             assert!(!state.opaque);
+        }
+    }
+
+    #[test]
+    fn a_frames_response_decides_like_a_pages() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let scope = Scope::new(vec!["https://b.test".into()], true);
+        let frame = url("https://a.test/frame");
+        let mut state = DocumentState::default();
+        for (delivered, claimed, opaque) in [(Some(true), false, true), (None, false, true), (Some(false), false, false), (None, true, true)] {
+            if let Some(opaque) = delivered { state.delivered(&frame, opaque); }
+            state.committed_embedded(&frame, claimed);
+            assert_eq!((state.opaque, state.may_use_origin("https://a.test", &scope)), (opaque, !opaque), "{delivered:?} {claimed}");
         }
     }
 
@@ -303,7 +334,7 @@ mod tests {
         assert!(!state.may_use_origin("https://b.test", &web), "nothing committed, foreign");
         assert!(state.may_use_origin("https://a.test", &web), "nothing committed, own site");
         assert!(!state.may_use_origin("https://a.test", &none));
-        state.committed_embedded(&url("https://doc.test/page"));
+        state.committed_embedded(&url("https://doc.test/page"), false);
         for (origin, scope, may) in [
             ("https://doc.test", &web, true),
             ("https://doc.test", &none, true),
