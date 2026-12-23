@@ -171,7 +171,8 @@ fn canvas_uses_svg_coordinates_for_the_whole_image_and_source_rectangles() {
 fn canvas_defaults_to_the_density_corrected_size_but_crops_raster_pixels() {
     let mut engine = Engine::new_bundled_fonts_only();
     engine.set_device_pixel_ratio(2.0);
-    let html = r#"<img id=i style="width:7px" srcset="blue_40x20.png 2x">"#;
+    // (blue_40x20.png as a data: URL: a canvas may not read a file: image.)
+    let html = r#"<img id=i style="width:7px" srcset="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAI0lEQVR4nGNgYPg/QGjU4lGLRy0etXjU4lGLRy0etXjEWAwAQ+AdDhn7GVoAAAAASUVORK5CYII= 2x">"#;
     let mut page = engine.load_html(html, base(), VP);
     settle(&engine, &mut page);
     let got = engine.eval_in_page(&mut page, r#"(() => {

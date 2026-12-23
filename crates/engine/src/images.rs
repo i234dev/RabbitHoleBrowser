@@ -702,6 +702,8 @@ struct DetachedImage {
     source: Arc<rabbithole_gfx::image::ImageSource>,
     natural: (u32, u32),
     decoded: std::sync::Weak<Image>,
+    /// The response's answer to who may read the pixels.
+    access: Option<Arc<rabbithole_gfx::ImageAccess>>,
 }
 
 /// Per-page image bookkeeping (lives in [`Page`]).
@@ -1020,6 +1022,7 @@ impl Page {
             source: source.clone(),
             natural: (img.natural_width, img.natural_height),
             decoded: Arc::downgrade(img),
+            access: img.access.clone(),
         });
         self.images.remove(&n);
     }
@@ -1047,7 +1050,10 @@ impl Page {
                 }
             }
             full.map(|img| Arc::new((**img).clone().with_natural_size(saved.natural.0, saved.natural.1)))
-        }).or_else(|| saved.source.decode(saved.natural.0, saved.natural.1).map(Arc::new));
+        }).or_else(|| saved.source.decode(saved.natural.0, saved.natural.1).map(|image| match &saved.access {
+            Some(access) => image.with_access(access.clone()),
+            None => image,
+        }).map(Arc::new));
         if let Some(img) = decoded {
             self.images.insert(n, img);
             self.image_state.detached.remove(&n);
