@@ -1946,7 +1946,6 @@ mod tests {
             T::Throttle(true),
             T::Touch { seq: 7, phase: TouchPhase::Start, id: 2, x: 1.5, y: 2.5, mods: mods(), cancelable: true },
             T::TouchPointerCancel { id: 2, mods: mods() },
-            T::ScrollHeld(true),
             T::Compositor(true),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::RemoteSiblings {
@@ -1963,6 +1962,7 @@ mod tests {
             T::ForgetStorage,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::FormRefused(RefusedForm { source: 3, by: vec![0, 2], url: url("https://a.test/send") }),
+            T::ScrollHeld(true),
         ]
     }
 
