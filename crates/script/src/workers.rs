@@ -219,6 +219,12 @@ impl HostEnv for WorkerEnv<'_> {
         crate::exclude_from_watchdog(started.elapsed());
         response
     }
+    fn fetch_as_creator(&mut self, req: Request) -> Result<Response, String> {
+        if self.detached { self.fetch(req) } else { self.outer.fetch(req) }
+    }
+    fn fetch_background_as_creator(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+        if self.detached { self.fetch_background(req) } else { self.outer.fetch_background(req) }
+    }
     fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         let Some(fetcher) = self.detached(&mut req) else { self.name_client(&mut req); return self.outer.fetch_background(req) };
         if !req.url.is_http() {

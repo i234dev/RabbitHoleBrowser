@@ -521,6 +521,9 @@ pub struct ScriptSource {
     /// The element's CORS setting (`None` without `crossorigin`, else
     /// whether it is `use-credentials`); module scripts always have one.
     pub cors: Option<bool>,
+    /// An external script's response was opaque (see `Response::opaque`):
+    /// its errors are muted.
+    pub opaque: bool,
     /// An external script already fetched, including an empty response.
     pub fetched: bool,
     /// An external script whose fetch failed (network error or HTTP
@@ -538,6 +541,7 @@ impl ScriptSource {
 
     fn finish_fetch(&mut self, result: &Result<Response, FetchError>) {
         self.fetched = true;
+        self.opaque = result.as_ref().is_ok_and(|resp| resp.opaque);
         match result {
             Ok(resp) if resp.status < 400 && !self.is_module => {
                 self.source = rabbithole_net::decode_script(&resp.body, resp.charset.as_deref(), self.script_encoding);
@@ -921,10 +925,11 @@ pub(crate) fn page_csp(page: &Page) -> Vec<rabbithole_net::csp::Policy> {
 /// only applies to the nodes the parser created after it.
 pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>, usize, Option<NodeId>) {
     use rabbithole_net::csp::parse_header;
-    // An about:srcdoc document's 'self' is its creator's URL.
-    // About:blank documents in frames get theirs too (their base URL).
+    // A blank or srcdoc document's 'self' is its origin, or (sandboxed into
+    // an opaque one) its creator's URL, as the policy it inherits has it.
+    let own = crate::frames::inherited_url(page);
     let blank_base = (page.url.is_blank_document() && page.base_url.is_http()).then_some(&page.base_url);
-    let self_url = page.srcdoc.as_ref().map_or(blank_base.unwrap_or(&page.url), |s| &s.fallback_base);
+    let self_url = own.as_ref().unwrap_or_else(|| page.srcdoc.as_ref().map_or(blank_base.unwrap_or(&page.url), |s| &s.fallback_base));
     let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
     let header_len = out.len();
     let mut first_meta = None;
@@ -2519,13 +2524,11 @@ impl Loader {
         let policy = self.subresource_policy(&url);
         let request = self.claim(Request::get(url).with_dest(Destination::Script).with_script_encoding(script.script_encoding)
             .with_render_blocking(script.render_blocking).with_referer(initiator.clone()).with_referrer_policy(policy));
-        match script.cors {
-            Some(use_credentials) => {
-                let origin = self.client_origin().unwrap_or_else(|| initiator.origin());
-                request.with_element_cors(&origin, use_credentials)
-            }
-            None => request,
+        let mut request = request;
+        if let Some(use_credentials) = script.cors {
+            request.cors_from(use_credentials);
         }
+        request
     }
 
     fn fetch_async_script(&self, url: Url, initiator: &Url, script: &ScriptSource) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
@@ -2572,6 +2575,7 @@ impl Loader {
                 render_blocking: rabbithole_script::element_render_blocking(doc, n,
                     !is_module && el.attr("async").is_none() && el.attr("defer").is_none()),
                 cors: el.attr("crossorigin").map(|v| v.eq_ignore_ascii_case("use-credentials")).or(is_module.then_some(false)),
+                opaque: false,
                 fetched: false,
                 failed: false,
             });

@@ -943,6 +943,12 @@ impl ScriptHost {
         realm
     }
 
+    /// The module script at `url` was requested with
+    /// `crossorigin=use-credentials`: so are its imports.
+    pub fn include_module_credentials(&mut self, url: &str) {
+        self.state.borrow_mut().modules.include_credentials.insert(url.to_string());
+    }
+
     /// Evaluate a fetched module after the caller has checked the script's
     /// policy. Imports in this realm share the entry's record.
     pub fn run_external_module(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
@@ -957,16 +963,31 @@ impl ScriptHost {
     /// resolved through the document's import maps) and evaluated; pending
     /// jobs are drained afterwards.
     pub fn run_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, is_module: bool) -> Result<(), String> {
-        self.own_realm().begin_task_with(script_budget(source.len()));
         if is_module {
+            self.own_realm().begin_task_with(script_budget(source.len()));
             return self.enter(env, |realm| modules::run_module_script(realm, source, url, false));
         }
+        self.run_classic_script(env, source, url, false)
+    }
+
+    /// [`ScriptHost::run_script`] for a classic script whose errors are muted
+    /// (see [`mutes_errors`]).
+    pub fn run_muted_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
+        self.run_classic_script(env, source, url, true)
+    }
+
+    fn run_classic_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, muted: bool) -> Result<(), String> {
+        self.own_realm().begin_task_with(script_budget(source.len()));
         self.enter(env, |realm| {
             let r = realm.exec(source, url);
             shadow::flush(realm);
             match r {
                 Ok(_) => Ok(()),
                 Err(e) => {
+                    if muted {
+                        host::report_muted_error(realm, &e);
+                        return Err("Script error.".into());
+                    }
                     let msg = realm.error_to_string(&e);
                     host::report_error(realm, &e, url);
                     Err(msg)

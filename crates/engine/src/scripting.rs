@@ -1476,12 +1476,12 @@ impl HostEnv for EngineEnv<'_> {
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         Some(self.page_fetcher())
     }
+    fn client(&mut self) -> Initiator {
+        self.page.client()
+    }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
         let client = self.page.client();
         self.open_websocket_for(url, protocols, &client)
-    }
-    fn client(&mut self) -> Initiator {
-        self.page.client()
     }
     fn open_websocket_for(&mut self, url: Url, protocols: Vec<String>, client: &Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
         Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, client, None))
@@ -1650,10 +1650,12 @@ impl HostEnv for EngineEnv<'_> {
         self.navigate_form_request(form, submitter, request);
     }
     fn cookies(&mut self) -> String {
-        self.engine.loader.fetcher.script_cookies(&self.page.url)
+        let url = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.script_cookies(url.as_ref().unwrap_or(&self.page.url))
     }
     fn set_cookie(&mut self, value: &str) {
-        self.engine.loader.fetcher.store_script_cookie(&self.page.url, value);
+        let url = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.store_script_cookie(url.as_ref().unwrap_or(&self.page.url), value);
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
         let origin = crate::frames::storage_origin(self.page)?;
@@ -2661,7 +2663,12 @@ impl Engine {
                 }
             }
             if script.is_module && script.url.is_some() {
+                if script.cors == Some(true) {
+                    host.include_module_credentials(&name);
+                }
                 let _ = host.run_external_module(env, &script.source, &name);
+            } else if !script.is_module && script.opaque {
+                let _ = host.run_muted_script(env, &script.source, &name);
             } else {
                 let _ = host.run_script(env, &script.source, &name, script.is_module);
             }

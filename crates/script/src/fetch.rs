@@ -3271,6 +3271,7 @@ pub(crate) fn blob_entry(url: &str, requester: &str) -> Option<rabbithole_net::R
     let (content_type, charset) = rabbithole_net::parse_content_type(&ty);
     Some(rabbithole_net::Response {
         url: u,
+        opaque: false,
         status: 200,
         content_type,
         charset,
