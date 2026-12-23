@@ -1225,7 +1225,7 @@
   // --------------------------------------------------------------- methods
   const toBuffer = (v) => isUint8Array(v) ? ab(v) : v;
   function settle(value, map) {
-    if (value !== null && typeof value === 'object' && value.pending !== undefined && !isUint8Array(value)) return then(value.pending, map);
+    if (value !== null && typeof value === 'object' && !isUint8Array(value) && value.pending !== undefined) return then(value.pending, map);
     return map(value);
   }
   const algorithmOf = (name) => {
@@ -1278,6 +1278,23 @@
     return { __jwk: true, value: jwk };
   }
 
+  // The text of an exported JsonWebKey, written from its own members: no
+  // toJSON of the page's runs over key material.
+  function jwkText(jwk) {
+    const quote = (v) => typeof v === 'string' ? jsonStringify(v) : v ? 'true' : 'false';
+    const names = keysOf(jwk);
+    let out = '';
+    for (let i = 0; i < names.length; i++) {
+      const value = jwk[names[i]];
+      let text = '';
+      if (typeof value === 'object') {
+        for (let j = 0; j < value.length; j++) text += (j ? ',' : '') + quote(value[j]);
+        text = '[' + text + ']';
+      } else text = quote(value);
+      out += (i ? ',' : '') + jsonStringify(names[i]) + ':' + text;
+    }
+    return '{' + out + '}';
+  }
   const ARITY = { encrypt: 3, decrypt: 3, sign: 3, verify: 4, digest: 2, generateKey: 3, deriveKey: 5, deriveBits: 2,
     importKey: 5, exportKey: 2, wrapKey: 4, unwrapKey: 7, encapsulateKey: 5, encapsulateBits: 2, decapsulateKey: 6,
     decapsulateBits: 3, getPublicKey: 2 };
@@ -1343,7 +1360,7 @@
       try { a = normalize(wrapAlgorithm, 'wrapKey'); } catch (e) { a = normalize(wrapAlgorithm, 'encrypt'); wrap = false; }
       checkKeyFor(record(wrappingKey), a.name, 'wrapKey');
       const exported = exportOp(format, k);
-      const bytes = format === 'jwk' ? encodeText(jsonStringify(exported)) : new Uint8Array(exported);
+      const bytes = format === 'jwk' ? encodeText(jwkText(exported)) : new Uint8Array(exported);
       const handler = ALG[a.name];
       return toBuffer(wrap ? handler.wrap(a, record(wrappingKey), bytes) : handler.encrypt(a, record(wrappingKey), bytes, true));
     },

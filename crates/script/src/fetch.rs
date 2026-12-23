@@ -1066,6 +1066,8 @@ pub(crate) fn response_record(realm: &mut Realm, value: &Value) -> Option<Respon
     Some(ResponseRecord { url, status, status_text, ty, redirected, headers })
 }
 
+const CACHE_QUOTA: &str = "Cache entry exceeds the storage quota";
+
 /// What Cache.put stores for one Response, read from the object's slots. A
 /// script only ever holds it as an opaque object.
 pub(crate) struct CacheCapture {
@@ -1350,7 +1352,7 @@ fn run_fetch_read_jobs_once(realm: &mut Realm, mut patience: std::time::Duration
                     if let Some(reader) = take_network_body_reader(realm, pending.owner) {
                         reader.cancel();
                     }
-                    Err("Cache entry exceeds the storage quota".to_string())
+                    Err(CACHE_QUOTA.to_string())
                 }
                 Ok(bytes) if !bytes.is_empty() => {
                     capture.body.extend_from_slice(&bytes);
@@ -1376,7 +1378,11 @@ fn run_fetch_read_jobs_once(realm: &mut Realm, mut patience: std::time::Duration
                     let _ = realm.call(pending.resolve.clone(), Value::Undefined, &[capture]);
                 }
                 Err(message) => {
-                    let error = realm.throw_type_error(&message);
+                    let error = if message == CACHE_QUOTA {
+                        crate::misc::dom_exception(realm, "QuotaExceededError", &message)
+                    } else {
+                        realm.throw_type_error(&message)
+                    };
                     let _ = realm.call(pending.reject.clone(), Value::Undefined, &[error]);
                 }
             }
