@@ -459,6 +459,32 @@ pub fn interpolate(a: &Mat4, b: &Mat4, t: f32) -> Option<Mat4> {
     Some(recompose(&d))
 }
 
+/// Accumulate `b` onto `a` by decomposition (CSS Transforms 2
+/// §accumulation): translations, skews and perspective distances from the
+/// identity add, scales add their distance from one and the rotations
+/// compose. `None` when either cannot be decomposed.
+pub fn accumulate(a: &Mat4, b: &Mat4) -> Option<Mat4> {
+    let da = decompose(a)?;
+    let db = decompose(b)?;
+    let add = |x: [f64; 3], y: [f64; 3], one: f64| [x[0] + y[0] - one, x[1] + y[1] - one, x[2] + y[2] - one];
+    let [ax, ay, az, aw] = da.quaternion;
+    let [bx, by, bz, bw] = db.quaternion;
+    let (p, q) = (da.perspective, db.perspective);
+    let d = Decomposed {
+        translate: add(da.translate, db.translate, 0.0),
+        scale: add(da.scale, db.scale, 1.0),
+        skew: add(da.skew, db.skew, 0.0),
+        perspective: [p[0] + q[0], p[1] + q[1], p[2] + q[2], p[3] + q[3] - 1.0],
+        quaternion: [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ],
+    };
+    Some(recompose(&d))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

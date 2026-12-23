@@ -2201,7 +2201,7 @@ fn non_negative(l: Length) -> Length {
 }
 
 fn lerp_radii(a: &[(Length, Length); 4], b: &[(Length, Length); 4], t: f32) -> Option<[(Length, Length); 4]> {
-    let corner = |i: usize| lerp_pair(&a[i], &b[i], t).map(|(x, y)| (non_negative(x), non_negative(y)));
+    let corner = |i: usize| Some((non_negative(lerp_keeping_percent(&a[i].0, &b[i].0, t)?), non_negative(lerp_keeping_percent(&a[i].1, &b[i].1, t)?)));
     Some([corner(0)?, corner(1)?, corner(2)?, corner(3)?])
 }
 
@@ -2663,16 +2663,21 @@ fn lerp_rotation(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp
     };
     let r = rabbithole_gfx::mat4::slerp(q(aa, ang_a), q(ab, ang_b), t as f64);
     let w = r[3].clamp(-1.0, 1.0);
-    let ang = 2.0 * w.acos();
     let s = (1.0 - w * w).sqrt();
-    let axis = if s < 1e-9 { [0.0, 0.0, 1.0] } else { [r[0] / s, r[1] / s, r[2] / s] };
+    // (A whole turn held in an `f32` is off by about 2e-7 rad: snap such
+    // noise, so that an identity or a rotation about z stays 2D.)
+    if s < 1e-6 {
+        return Some(TransformOp::Rotate3d(0.0, 0.0, 1.0, 0.0));
+    }
+    let ang = 2.0 * w.acos();
+    let axis = [r[0] / s, r[1] / s, r[2] / s].map(|v| if v.abs() < 1e-6 { 0.0 } else { v });
     Some(TransformOp::Rotate3d(axis[0] as f32, axis[1] as f32, axis[2] as f32, ang as f32))
 }
 
 fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
     use TransformOp::*;
     Some(match (a, b) {
-        (Translate(ax, ay), Translate(bx, by)) => Translate(lerp_lp(ax, bx, t)?, lerp_lp(ay, by, t)?),
+        (Translate(ax, ay), Translate(bx, by)) => Translate(lerp_keeping_percent(ax, bx, t)?, lerp_keeping_percent(ay, by, t)?),
         (Scale(ax, ay), Scale(bx, by)) => Scale(lerp(*ax, *bx, t), lerp(*ay, *by, t)),
         (Rotate(x), Rotate(y)) => Rotate(lerp(*x, *y, t)),
         (Skew(ax, ay), Skew(bx, by)) => Skew(lerp(*ax, *bx, t), lerp(*ay, *by, t)),
@@ -2684,9 +2689,10 @@ fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
             }
             Matrix(lerp_matrix(*m, *n, t))
         }
+        (Matrix3d(_), Matrix3d(_) | Matrix(_)) | (Matrix(_), Matrix3d(_)) => return lerp_as_matrix(std::slice::from_ref(a), std::slice::from_ref(b), t),
         (Translate(ax, ay) | Translate3d(ax, ay, _), Translate(bx, by) | Translate3d(bx, by, _)) => {
             let z = |o: &TransformOp| if let Translate3d(_, _, z) = o { *z } else { 0.0 };
-            Translate3d(lerp_lp(ax, bx, t)?, lerp_lp(ay, by, t)?, lerp(z(a), z(b), t))
+            Translate3d(lerp_keeping_percent(ax, bx, t)?, lerp_keeping_percent(ay, by, t)?, lerp(z(a), z(b), t))
         }
         (Scale(ax, ay) | Scale3d(ax, ay, _), Scale(bx, by) | Scale3d(bx, by, _)) => {
             let z = |o: &TransformOp| if let Scale3d(_, _, z) = o { *z } else { 1.0 };
@@ -2700,6 +2706,15 @@ fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
             Perspective((v > 0.0).then(|| 1.0 / v))
         }
         _ => return None,
+    })
+}
+
+/// A length-percentage whose pixel part vanishes stays a percentage, so
+/// that the computed `0%` of an endpoint is kept.
+fn lerp_keeping_percent(a: &Length, b: &Length, t: f32) -> Option<Length> {
+    Some(match lerp_lp(a, b, t)? {
+        Length::Calc(px, p) if px == 0.0 && [a, b].iter().any(|l| matches!(l, Length::Percent(v) if *v != 0.0)) => Length::Percent(p),
+        other => other,
     })
 }
 
@@ -2804,29 +2819,39 @@ fn accumulate_filters(x: &[FilterOp], y: &[FilterOp]) -> Option<Vec<FilterOp>> {
 
 /// Interpolate two transform lists (CSS Transforms 2 §interpolation):
 /// lists of the same functions pairwise (the shorter padded with
-/// identities), anything else as decomposed 2D matrices.
+/// Transform lists interpolate function by function, the shorter one
+/// padded with identity functions; from the first pair that does not match
+/// on, the rest of both lists is interpolated as one matrix each (CSS
+/// Transforms 1 §10).
 fn lerp_transforms(x: &[TransformOp], y: &[TransformOp], t: f32) -> Option<Vec<TransformOp>> {
-    let n = x.len().max(y.len());
-    let pad = |l: &[TransformOp], other: &[TransformOp]| -> Vec<TransformOp> {
-        let mut v = l.to_vec();
-        v.extend(other[l.len().min(other.len())..].iter().map(identity_of));
-        v
-    };
-    let (px, py) = (pad(x, y), pad(y, x));
-    if px.len() == n && py.len() == n {
-        let ops: Option<Vec<TransformOp>> = px.iter().zip(py.iter()).map(|(p, q)| lerp_op(p, q, t)).collect();
-        if let Some(ops) = ops {
-            return Some(ops);
+    let (px, py) = (pad_transforms(x, y), pad_transforms(y, x));
+    let mut out = Vec::with_capacity(px.len());
+    for (i, (p, q)) in px.iter().zip(py.iter()).enumerate() {
+        match lerp_op(p, q, t) {
+            Some(op) => out.push(op),
+            None => {
+                out.push(lerp_as_matrix(&px[i..], &py[i..], t)?);
+                break;
+            }
         }
     }
+    Some(out)
+}
+
+/// `l` extended with identity functions of the kinds `other` has beyond it.
+fn pad_transforms(l: &[TransformOp], other: &[TransformOp]) -> Vec<TransformOp> {
+    let mut v = l.to_vec();
+    v.extend(other[l.len().min(other.len())..].iter().map(identity_of));
+    v
+}
+
+/// Two function lists interpolated as the decomposition of their product
+/// matrices (2D when both are 2D).
+fn lerp_as_matrix(x: &[TransformOp], y: &[TransformOp], t: f32) -> Option<TransformOp> {
     if !x.iter().chain(y.iter()).all(TransformOp::is_2d) {
         let ma = matrix3d_of(x)?;
         let mb = matrix3d_of(y)?;
-        let m = rabbithole_gfx::mat4::interpolate(&ma, &mb, t)?;
-        if rabbithole_gfx::mat4::is_2d(&m) {
-            return Some(vec![TransformOp::Matrix(rabbithole_gfx::mat4::flatten_2d(&m))]);
-        }
-        return Some(vec![TransformOp::Matrix3d(Box::new(rabbithole_gfx::mat4::to_css(&m)))]);
+        return Some(op_of_matrix3d(rabbithole_gfx::mat4::interpolate(&ma, &mb, t)?));
     }
     let ma = matrix_of(x)?;
     let mb = matrix_of(y)?;
@@ -2834,7 +2859,15 @@ fn lerp_transforms(x: &[TransformOp], y: &[TransformOp], t: f32) -> Option<Vec<T
     if matrix_is_singular(&ma) || matrix_is_singular(&mb) {
         return None;
     }
-    Some(vec![TransformOp::Matrix(lerp_matrix(ma, mb, t))])
+    Some(TransformOp::Matrix(lerp_matrix(ma, mb, t)))
+}
+
+fn op_of_matrix3d(m: rabbithole_gfx::mat4::Mat4) -> TransformOp {
+    if rabbithole_gfx::mat4::is_2d(&m) {
+        TransformOp::Matrix(rabbithole_gfx::mat4::flatten_2d(&m))
+    } else {
+        TransformOp::Matrix3d(Box::new(rabbithole_gfx::mat4::to_css(&m)))
+    }
 }
 
 /// The 3D matrix of a transform list (None when it needs the box size).
@@ -2853,42 +2886,34 @@ fn matrix_of(ops: &[TransformOp]) -> Option<[f32; 6]> {
     Some(rabbithole_style::transform_matrix(ops, 0.0, 0.0, 0.0))
 }
 
-/// Decomposed 2D matrix: translate, scale, angle (degrees), 2x2 rest.
+/// Decomposed 2D matrix: translate, rotate(angle) × [1 skew; 0 1] ×
+/// scale (the 2D case of CSS Transforms 2 §decomposing a 3D matrix).
 struct Decomposed2d {
     translate: [f64; 2],
     scale: [f64; 2],
+    /// degrees
     angle: f64,
-    m: [f64; 4],
+    skew: f64,
 }
 
 fn decompose_2d(m: [f32; 6]) -> Decomposed2d {
-    let (mut r0x, mut r0y, mut r1x, mut r1y) = (m[0] as f64, m[1] as f64, m[2] as f64, m[3] as f64);
-    let mut scale = [(r0x * r0x + r0y * r0y).sqrt(), (r1x * r1x + r1y * r1y).sqrt()];
-    if r0x * r1y - r0y * r1x < 0.0 {
-        if r0x < r1y {
-            scale[0] = -scale[0];
-        } else {
-            scale[1] = -scale[1];
-        }
+    let [a, b, c, d] = [m[0], m[1], m[2], m[3]].map(f64::from);
+    // A reflection flips the axis whose diagonal entry is the smaller.
+    let reflected = a * d - b * c < 0.0;
+    let (flip_x, flip_y) = (reflected && a < d, reflected && a >= d);
+    let mut sx = a.hypot(b);
+    if flip_x {
+        sx = -sx;
     }
-    if scale[0] != 0.0 {
-        r0x /= scale[0];
-        r0y /= scale[0];
+    let (ux, uy) = if sx != 0.0 { (a / sx, b / sx) } else { (1.0, 0.0) };
+    let shear = ux * c + uy * d;
+    let (vx, vy) = (c - ux * shear, d - uy * shear);
+    let mut sy = vx.hypot(vy);
+    if flip_y {
+        sy = -sy;
     }
-    if scale[1] != 0.0 {
-        r1x /= scale[1];
-        r1y /= scale[1];
-    }
-    let angle = r0y.atan2(r0x);
-    if angle != 0.0 {
-        let (sn, cs) = (-r0y, r0x);
-        let (m11, m12, m21, m22) = (r0x, r0y, r1x, r1y);
-        r0x = cs * m11 + sn * m21;
-        r0y = cs * m12 + sn * m22;
-        r1x = -sn * m11 + cs * m21;
-        r1y = -sn * m12 + cs * m22;
-    }
-    Decomposed2d { translate: [m[4] as f64, m[5] as f64], scale, angle: angle.to_degrees(), m: [r0x, r0y, r1x, r1y] }
+    let skew = if sy != 0.0 { shear / sy } else { 0.0 };
+    Decomposed2d { translate: [m[4] as f64, m[5] as f64], scale: [sx, sy], angle: uy.atan2(ux).to_degrees(), skew }
 }
 
 fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
@@ -2898,12 +2923,6 @@ fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
         da.angle += if da.angle < 0.0 { 180.0 } else { -180.0 };
     }
     // Don't rotate the long way around.
-    if da.angle == 0.0 {
-        da.angle = 360.0;
-    }
-    if db.angle == 0.0 {
-        db.angle = 360.0;
-    }
     if (da.angle - db.angle).abs() > 180.0 {
         if da.angle > db.angle {
             da.angle -= 360.0;
@@ -2916,18 +2935,13 @@ fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
     let tr = [l(da.translate[0], db.translate[0]), l(da.translate[1], db.translate[1])];
     let sc = [l(da.scale[0], db.scale[0]), l(da.scale[1], db.scale[1])];
     let angle = l(da.angle, db.angle).to_radians();
-    let mm = [l(da.m[0], db.m[0]), l(da.m[1], db.m[1]), l(da.m[2], db.m[2]), l(da.m[3], db.m[3])];
-    recompose_2d(tr, sc, angle, mm)
+    recompose_2d(tr, sc, angle, l(da.skew, db.skew))
 }
 
-/// Recompose a decomposed 2D matrix: rotate × m, then scale the rows.
-fn recompose_2d(tr: [f64; 2], sc: [f64; 2], angle: f64, mm: [f64; 4]) -> [f32; 6] {
-    let (c, s) = (angle.cos(), angle.sin());
-    let r0x = c * mm[0] + s * mm[2];
-    let r0y = c * mm[1] + s * mm[3];
-    let r1x = -s * mm[0] + c * mm[2];
-    let r1y = -s * mm[1] + c * mm[3];
-    [(r0x * sc[0]) as f32, (r0y * sc[0]) as f32, (r1x * sc[1]) as f32, (r1y * sc[1]) as f32, tr[0] as f32, tr[1] as f32]
+/// Recompose a decomposed 2D matrix: rotate × skew × scale.
+fn recompose_2d(tr: [f64; 2], sc: [f64; 2], angle: f64, skew: f64) -> [f32; 6] {
+    let (s, c) = angle.sin_cos();
+    [(c * sc[0]) as f32, (s * sc[0]) as f32, ((c * skew - s) * sc[1]) as f32, ((s * skew + c) * sc[1]) as f32, tr[0] as f32, tr[1] as f32]
 }
 
 /// CSS Color 4 §12.1: legacy sRGB colors interpolate in premultiplied
@@ -3088,7 +3102,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             }
         }
         (Val::MotionPosition(MotionPosition::Coordinates(x,y)), Val::MotionPosition(MotionPosition::Coordinates(u,v))) =>
-            lerp_pair(&(*x,*y),&(*u,*v),t).map(|(x,y)| Val::MotionPosition(MotionPosition::Coordinates(x,y))).unwrap_or_else(discrete),
+            lerp_keeping_percent(x,u,t).zip(lerp_keeping_percent(y,v,t)).map(|(x,y)| Val::MotionPosition(MotionPosition::Coordinates(x,y))).unwrap_or_else(discrete),
         (Val::MotionRotation(a), Val::MotionRotation(b)) if a.follows_path == b.follows_path =>
             Val::MotionRotation(MotionRotation { follows_path: a.follows_path, degrees: lerp(a.degrees,b.degrees,t) }),
         (Val::Custom(x), Val::Custom(y)) => custom::interpolate(x, y, t).unwrap_or_else(discrete),
@@ -5518,21 +5532,24 @@ fn rendered(page: &Page, node: NodeId) -> bool {
 fn accumulate_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
         (Val::Custom(x), Val::Custom(y)) => custom::add(x, y, true).unwrap_or_else(|| v.clone()),
-        // (Pairwise, the shorter list padded with identity functions; lists
-        // that do not match function by function accumulate as matrices.)
+        // (Pairwise, the shorter list padded with identity functions; from
+        // the first pair that does not match on, the rest of both lists
+        // accumulates as one matrix each.)
         (Val::T(a), Val::T(b)) if !a.is_empty() && !b.is_empty() => {
-            let n = a.len().max(b.len());
-            let pad = |l: &[TransformOp], other: &[TransformOp]| -> Vec<TransformOp> {
-                let mut v = l.to_vec();
-                v.extend(other[l.len().min(other.len())..].iter().map(identity_of));
-                v
-            };
-            let (pa, pb) = (pad(a, b), pad(b, a));
-            let pairwise = if pa.len() == n && pb.len() == n { pa.iter().zip(&pb).map(|(x, y)| accumulate_transform(x, y)).collect::<Option<Vec<_>>>() } else { None };
-            match pairwise {
-                Some(list) => Val::T(list),
-                None => accumulate_matrices(a, b).unwrap_or_else(|| add_values(under, v)),
+            let (pa, pb) = (pad_transforms(a, b), pad_transforms(b, a));
+            let mut out = Vec::with_capacity(pa.len());
+            for (i, (x, y)) in pa.iter().zip(&pb).enumerate() {
+                if let Some(op) = accumulate_transform(x, y) {
+                    out.push(op);
+                    continue;
+                }
+                match accumulate_matrices(&pa[i..], &pb[i..]) {
+                    Some(op) => out.push(op),
+                    None => return add_values(under, v),
+                }
+                break;
             }
+            Val::T(out)
         }
         (Val::Sh(a), Val::Sh(b)) => accumulate_shadows(a, b).map(Val::Sh).unwrap_or_else(|| v.clone()),
         (Val::Fl(a), Val::Fl(b)) => accumulate_filters(a, b).map(Val::Fl).unwrap_or_else(|| v.clone()),
@@ -5541,17 +5558,17 @@ fn accumulate_values(under: &Val, v: &Val) -> Val {
 }
 
 /// Transform lists that do not match function by function accumulated as
-/// 2D matrices (CSS Transforms 1 §accumulation of matrices): the
-/// decomposed translations add, scales add their distance from one, the
-/// angles add. A singular matrix cannot be decomposed: the effect value
-/// replaces the underlying one. `None` when a list needs the box size or
-/// is 3D.
-fn accumulate_matrices(a: &[TransformOp], b: &[TransformOp]) -> Option<Val> {
+/// matrices (CSS Transforms 2 §accumulation of matrices): the decomposed
+/// translations and skews add, scales add their distance from one, the
+/// rotations compose. A singular matrix cannot be decomposed: the effect
+/// value replaces the underlying one. `None` when a list needs the box size.
+fn accumulate_matrices(a: &[TransformOp], b: &[TransformOp]) -> Option<TransformOp> {
     if !a.iter().chain(b.iter()).all(TransformOp::is_2d) {
-        return None;
+        let (ma, mb) = (matrix3d_of(a)?, matrix3d_of(b)?);
+        return Some(op_of_matrix3d(rabbithole_gfx::mat4::accumulate(&ma, &mb).unwrap_or(mb)));
     }
     let (ma, mb) = (matrix_of(a)?, matrix_of(b)?);
-    Some(Val::T(vec![TransformOp::Matrix(accumulate_matrix_2d(ma, mb).unwrap_or(mb))]))
+    Some(TransformOp::Matrix(accumulate_matrix_2d(ma, mb).unwrap_or(mb)))
 }
 
 fn accumulate_matrix_2d(a: [f32; 6], b: [f32; 6]) -> Option<[f32; 6]> {
@@ -5561,8 +5578,7 @@ fn accumulate_matrix_2d(a: [f32; 6], b: [f32; 6]) -> Option<[f32; 6]> {
     let (da, db) = (decompose_2d(a), decompose_2d(b));
     let tr = [da.translate[0] + db.translate[0], da.translate[1] + db.translate[1]];
     let sc = [da.scale[0] + db.scale[0] - 1.0, da.scale[1] + db.scale[1] - 1.0];
-    let mm = [da.m[0] + db.m[0] - 1.0, da.m[1] + db.m[1], da.m[2] + db.m[2], da.m[3] + db.m[3] - 1.0];
-    Some(recompose_2d(tr, sc, (da.angle + db.angle).to_radians(), mm))
+    Some(recompose_2d(tr, sc, (da.angle + db.angle).to_radians(), da.skew + db.skew))
 }
 
 fn matrix_is_singular(m: &[f32; 6]) -> bool {
@@ -5612,6 +5628,12 @@ fn accumulate_transform(a: &TransformOp, b: &TransformOp) -> Option<TransformOp>
         (Skew(x, y), Skew(u, v)) => Skew(x + u, y + v),
         (SkewX(x), SkewX(u)) => SkewX(x + u),
         (SkewY(y), SkewY(v)) => SkewY(y + v),
+        // (Perspective accumulates its inverse distances; `none` is 0.)
+        (Perspective(x), Perspective(y)) => {
+            let inv = |d: &Option<f32>| d.map_or(0.0, |d| 1.0 / d.max(1.0));
+            let v = inv(x) + inv(y);
+            Perspective((v > 0.0).then(|| 1.0 / v))
+        }
         _ => return None,
     })
 }
@@ -6512,6 +6534,42 @@ mod tests {
         let Val::T(out) = accumulate_values(&Val::T(invertible.to_vec()), &Val::T(singular.to_vec())) else { panic!() };
         assert_eq!(matrix_of(&out).unwrap(), [1.0, 1.0, 0.0, 0.0, 0.0, 100.0]);
         assert!(lerp_transforms(&invertible, &singular, 0.5).is_none());
+    }
+
+    #[test]
+    fn matrices_decompose_with_a_skew_factor() {
+        // (CSS Transforms 2 §decomposing: the shear of matrix(7, 0, 1, 1) is
+        // a skew of 1 over scales 7 and 1.)
+        let m = lerp_matrix([1.0, 0.0, 0.0, 7.0, 0.0, 0.0], [7.0, 0.0, 1.0, 1.0, 0.0, 0.0], 0.5);
+        for (got, want) in m.iter().zip([4.0, 0.0, 2.0, 4.0, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-4, "{m:?}");
+        }
+        // skewX(45deg) accumulated with skewY(45deg).
+        let m = accumulate_matrix_2d([1.0, 0.0, 1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
+        for (got, want) in m.iter().zip([1.0, 1.0, 0.5, 1.5, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-4, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn transform_lists_keep_their_matching_prefix() {
+        let px = |v| Length::Px(v);
+        let turn = std::f32::consts::TAU;
+        let a = [TransformOp::Rotate(0.0), TransformOp::Scale(1.0, 1.0)];
+        let b = [TransformOp::Rotate(2.0 * turn), TransformOp::Translate(px(0.0), px(0.0)), TransformOp::Scale(2.0, 1.0)];
+        let out = lerp_transforms(&a, &b, 0.25).unwrap();
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(matches!(out[0], TransformOp::Rotate(r) if (r - turn / 2.0).abs() < 1e-5), "{out:?}");
+        assert!(matches!(out[1], TransformOp::Matrix(m) if (m[0] - 1.25).abs() < 1e-5), "{out:?}");
+        // Perspective accumulates inverse distances.
+        let p = |d| TransformOp::Perspective(Some(d));
+        let Some(TransformOp::Perspective(Some(d))) = accumulate_transform(&p(10.0), &p(10.0)) else { panic!() };
+        assert!((d - 5.0).abs() < 1e-5);
+        // rotateY(360deg) → rotateX(720deg) is the identity, and 2D.
+        let t = lerp_rotation(&TransformOp::Rotate3d(0.0, 1.0, 0.0, turn), &TransformOp::Rotate3d(1.0, 0.0, 0.0, 2.0 * turn), 0.5).unwrap();
+        assert!(t.is_2d(), "{t:?}");
+        // `none` → a percentage keeps the percentage at the start.
+        assert_eq!(lerp_keeping_percent(&px(0.0), &Length::Percent(80.0), 0.0), Some(Length::Percent(0.0)));
     }
 
     #[test]
