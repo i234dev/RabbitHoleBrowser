@@ -535,6 +535,31 @@ impl Request {
         self.headers.push((name.into(), RequestHeaderValue::from_bytes(value)));
         self
     }
+
+    /// Make this element's request (an image, a video) a CORS request of
+    /// `origin`, the requesting document's own, serialized: every response,
+    /// redirects included, has to allow it. `credentials`: the element's
+    /// `crossorigin` is `use-credentials`. No effect on a non-HTTP URL.
+    pub fn cors_from(&mut self, origin: &str, credentials: bool) {
+        if !self.url.is_http() {
+            return;
+        }
+        self.mode = Some(RequestMode::Cors);
+        self.credentials = if credentials { CredentialsMode::Include } else { CredentialsMode::SameOrigin };
+        match Url::parse_absolute(origin) {
+            Some(url) => self.initiator = Some(url),
+            // An opaque origin: `Origin: null`, no cookies unless asked.
+            None => self.opaque_client = true,
+        }
+    }
+
+    /// The same element's request without CORS, for a resource that refused
+    /// it: the response is opaque to scripts.
+    pub fn without_cors(mut self) -> Request {
+        self.mode = None;
+        self
+    }
+
     /// Script (Fetch API) semantics with this mode and credentials.
     pub fn with_mode(mut self, mode: RequestMode, credentials: CredentialsMode) -> Request {
         self.mode = Some(mode);

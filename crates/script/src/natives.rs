@@ -598,41 +598,6 @@ fn set_canvas_image(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     Ok(Value::Undefined)
 }
 
-/// `imageReadable(img or video, crossorigin)`: whether the pixels of
-/// `imagePixels` may be read back; `crossorigin` is the attribute's value.
-fn image_readable(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Bool(false)) };
-    let credentials = match arg(args, 1) {
-        Value::Undefined | Value::Null => None,
-        value => Some(realm.to_string(value)?.to_rust_string().eq_ignore_ascii_case("use-credentials")),
-    };
-    let readable = crate::media::video_readable(n.node) && with_env(|env| env.image_readable(n.node, credentials));
-    Ok(Value::Bool(readable))
-}
-
-/// `imagePixels(img)` returns a pixel snapshot and its intrinsic geometry.
-/// A vector's raster size is a decoding detail, independent of its viewport.
-fn image_pixels(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Null) };
-    if n.doc != 0 {
-        return Ok(Value::Null);
-    }
-    // (Second argument: honor `image-orientation: none`, for canvas
-    // drawing from same-origin images.)
-    let honor_orientation = arg(args, 1).truthy();
-    match with_env(|env| env.canvas_image(n.node, honor_orientation)) {
-        Some(img) => {
-            let ab = crate::fetch::make_array_buffer(realm, img.pixels().to_vec());
-            Ok(object_from(realm, vec![
-                ("width", Value::Number(img.width as f64)), ("height", Value::Number(img.height as f64)),
-                ("naturalWidth", Value::Number(img.natural_width as f64)), ("naturalHeight", Value::Number(img.natural_height as f64)),
-                ("vector", Value::Bool(img.vector.is_some())), ("data", ab),
-            ]))
-        }
-        None => Ok(Value::Null),
-    }
-}
-
 /// `agentSymbol(name)`: the symbol `name` shared by the agent's realms
 /// (a new symbol in a realm outside a page agent, such as a worker's).
 fn agent_symbol(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1078,8 +1043,6 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
     realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);
-    realm.define_method(o, "imagePixels", 1, image_pixels);
-    realm.define_method(o, "imageReadable", 1, image_readable);
     realm.define_method(o, "installHandlers", 2, install_handlers);
     realm.define_method(o, "reflect", 5, crate::reflect::reflect_native);
     realm.define_method(o, "reflectAll", 0, crate::reflect::reflect_all);

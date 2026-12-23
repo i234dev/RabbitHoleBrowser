@@ -23,6 +23,21 @@ fn sites(template: &str, port: u16) -> String {
         .replace("$C", &format!("http://next.localhost:{port}"))
 }
 
+const CANVAS_PICTURE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='20' height='10'/></svg>";
+
+const CANVAS_OWNER: &str = r#"<!doctype html><script>
+const read = src => new Promise(done => {
+    const img = new Image(); img.crossOrigin = 'anonymous';
+    img.onerror = () => done('error');
+    img.onload = () => {
+        const c = document.createElement('canvas'); c.getContext('2d').drawImage(img, 0, 0);
+        try { c.toDataURL(); done('read'); } catch (e) { done(e.name); }
+    };
+    img.src = src;
+});
+Promise.all([read('$B/canvas-granted.svg'), read('$B/canvas-refused.svg')]).then(a => window.answers = a.join('/'));
+</script>"#;
+
 // Only fixed status codes leave either realm. Never include generated
 // bytes or UUIDs in the session driver, postMessage payloads or diagnostics.
 const RANDOM_PROBE: &str = r#"<!doctype html><script>
@@ -846,6 +861,17 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         }
         "/landing" => LANDING.into(),
         "/verify" => "<!doctype html><title>verify</title>".into(),
+        "/canvas-owner" => CANVAS_OWNER.into(),
+        // Another origin's picture, with and without CORS approval.
+        "/canvas-granted.svg" => {
+            content_type = "Content-Type: image/svg+xml\r\n";
+            headers = "Access-Control-Allow-Origin: $A\r\n";
+            CANVAS_PICTURE.into()
+        }
+        "/canvas-refused.svg" => {
+            content_type = "Content-Type: image/svg+xml\r\n";
+            CANVAS_PICTURE.into()
+        }
         _ => {
             status = "404 Not Found";
             String::new()
@@ -1217,6 +1243,20 @@ fn check_frame_channels(multiprocess: &str) {
         assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
         report
     });
+}
+
+/// The renderer asks the browser process for its images: a CORS request
+/// granted or refused there keeps its answer on the way back.
+#[test]
+fn desktop_cors_images_keep_their_answer_across_processes() {
+    let script = r#"open $A/canvas-owner
+wait-load 20
+wait-eval window.answers read/SecurityError
+expect-eval window.answers read/SecurityError"#;
+    let (report, _, requests) = loopback_session(script, 12, |_| {});
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    // The refused one is asked for again, without CORS, to be shown.
+    assert_eq!(requests.iter().filter(|r| r.path == "/canvas-refused.svg").count(), 2);
 }
 
 #[test]

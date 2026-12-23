@@ -157,7 +157,6 @@
   }
   tag(CanvasPattern, 'CanvasPattern');
   const F64 = (a) => new Float64Array(a);
-  const imageSize = Symbol('canvas image dimensions');
   function paintOf(style, solid) {
     if (style instanceof CanvasGradient) {
       const st = style[S];
@@ -177,7 +176,7 @@
         const [a,b,c,d,e,f] = matrix || [1,0,0,1,0,0];
         matrix = [a*sx, b*sx, c*sy, d*sy, e, f];
       }
-      return { kind: 'pattern', width: st.src.width, height: st.src.height, data: st.src.data, repetition: st.repetition, matrix: matrix ? F64(matrix) : null };
+      return { kind: 'pattern', pattern: style, repetition: st.repetition, matrix: matrix ? F64(matrix) : null };
     }
     return { kind: 'solid', color: F64(solid) };
   }
@@ -534,28 +533,32 @@
   tag(ImageData, 'ImageData');
 
   // ------------------------------------------------------------- surfaces
-  // A surface: { id (native), width, height, owner, ctx }.
+  // A surface: the script-side state of the bitmap the native side holds for
+  // `owner` (a canvas element or OffscreenCanvas): { width, height, owner,
+  // ctx }. Pixels are named by the owner object and never come here.
   // `el`: the owner is a <canvas> element (shown on the page), decided
   // once instead of an instanceof check per drawing operation.
-  function newSurface(w, h, owner) { return { id: N.canvasNew(w, h), width: w, height: h, owner, el: isA(owner, HTMLCanvasElement), ctx: null }; }
+  function newSurface(w, h, owner) { N.canvasAttach(owner, w, h); return { width: w, height: h, owner, el: false, ctx: null, generation: 0 }; }
   const surfaces = new WeakMap();
   function surfaceOf(canvas) {
     let s = surfaces.get(canvas);
     const w = canvas.width >>> 0, h = canvas.height >>> 0;
-    if (!s) { s = newSurface(w, h, canvas); surfaces.set(canvas, s); }
-    else if (s.width !== w || s.height !== h) {
+    const generation = N.canvasSync(canvas);
+    if (!s) { s = { width: w, height: h, owner: canvas, el: true, ctx: null, generation }; surfaces.set(canvas, s); }
+    else if (s.width !== w || s.height !== h || s.generation !== generation) {
       // Resizing a canvas clears it and resets the context.
-      s.width = w; s.height = h;
+      s.width = w; s.height = h; s.generation = generation;
       if (s.mode === 'webgl') N.resizeWebGLSurface(s, w, h);
-      else {
-        N.canvasResize(s.id, w, h);
-        if (s.ctx) resetState(s.ctx);
-      }
+      else if (s.ctx && s.mode === '2d') resetState(s.ctx);
       markDirty(s);
     }
     return s;
   }
-  const pixelsOf = (s) => (!s.lost && s.width && s.height ? new Uint8ClampedArray(N.canvasGetImageData(s.id, 0, 0, s.width, s.height)) : new Uint8ClampedArray(0));
+  // A new bitmap of the surface's size, outside of a resize.
+  function clearSurface(s) {
+    N.canvasResize(s.owner, s.width, s.height);
+    if (s.el) s.generation = N.canvasSync(s.owner);
+  }
   const pendingFlush = new Set();
   let flushQueued = false;
   function markDirty(s) {
@@ -572,7 +575,7 @@
   function flushCanvases() {
     flushQueued = false;
     for (const s of pendingFlush) if (ownerConnected(s.owner)) {
-      N.canvasPresent(s.id, s.owner, s.colorSpace);
+      N.canvasPresent(s.owner);
       if (s.mode === 'webgl') N.webglSurfacePresented(s);
     }
     pendingFlush.clear();
@@ -581,7 +584,7 @@
   // Internal shared surface hooks: WebGL presents actual pixels through
   // the same canvas pipeline, including drawImage and PNG/JPEG encoding.
   define('canvasMarkDirty', markDirty);
-  define('canvasSurface', surfaceOf);
+  define('canvasRefresh', (canvas) => { surfaceOf(canvas); });
 
   // ------------------------------------------------ CanvasRenderingContext2D
   const DEFAULT_STATE = () => ({ fillStyle: '#000000', fill: [0, 0, 0, 1], strokeStyle: '#000000', stroke: [0, 0, 0, 1], globalAlpha: 1, globalCompositeOperation: 'source-over', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, lineDash: [], lineDashOffset: 0, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadow: [0, 0, 0, 0], shadowOffsetX: 0, shadowOffsetY: 0, filter: 'none', imageSmoothingEnabled: true, imageSmoothingQuality: 'low', lang: 'inherit', m: [1, 0, 0, 1, 0, 0], clip: null });
@@ -613,7 +616,7 @@
       this[S].state = s;
       releaseClip(this, old);
     }
-    reset() { const sf = surf(this); N.canvasResize(sf.id, sf.width, sf.height); resetState(this); markDirty(sf); }
+    reset() { const sf = surf(this); clearSurface(sf); resetState(this); markDirty(sf); }
     isContextLost() { return false; }
     // (scale, rotate and translate transform directly, not through the
     // public operation and its checks.)
@@ -638,19 +641,19 @@
     fill(a, b) {
       const [path, rule] = a instanceof Path2D ? [a, b] : [null, a];
       const st = this[S].state, sf = surf(this);
-      N.canvasFill(sf.id, opsOf(this, path), rule === 'evenodd' ? 'evenodd' : 'nonzero', paintOf(st.fillStyle, st.fill), F64(st.m), params(this));
+      N.canvasFill(sf.owner, opsOf(this, path), rule === 'evenodd' ? 'evenodd' : 'nonzero', paintOf(st.fillStyle, st.fill), F64(st.m), params(this));
       markDirty(sf);
     }
     stroke(path) {
       const st = this[S].state, sf = surf(this);
-      N.canvasStroke(sf.id, opsOf(this, path instanceof Path2D ? path : null), strokeSpec(st), paintOf(st.strokeStyle, st.stroke), F64(st.m), params(this));
+      N.canvasStroke(sf.owner, opsOf(this, path instanceof Path2D ? path : null), strokeSpec(st), paintOf(st.strokeStyle, st.stroke), F64(st.m), params(this));
       markDirty(sf);
     }
     clip(a, b) {
       const [path, rule] = a instanceof Path2D ? [a, b] : [null, a];
       const sf = surf(this);
       const old = this[S].state.clip;
-      this[S].state.clip = N.canvasClip(sf.id, opsOf(this, path), rule === 'evenodd' ? 'evenodd' : 'nonzero', old);
+      this[S].state.clip = N.canvasClip(sf.owner, opsOf(this, path), rule === 'evenodd' ? 'evenodd' : 'nonzero', old);
       releaseClip(this, old);
     }
     isPointInPath(a, b, c, d) {
@@ -667,21 +670,21 @@
       if (!ok4(x, y, w, h)) return;
       const p = newPathState(() => this[S].state.m); P.rect(p, +x, +y, +w, +h);
       const st = this[S].state, sf = surf(this);
-      N.canvasFill(sf.id, F64(p.ops), 'nonzero', paintOf(st.fillStyle, st.fill), F64(st.m), params(this));
+      N.canvasFill(sf.owner, F64(p.ops), 'nonzero', paintOf(st.fillStyle, st.fill), F64(st.m), params(this));
       markDirty(sf);
     }
     strokeRect(x, y, w, h) {
       if (!ok4(x, y, w, h)) return;
       const p = newPathState(() => this[S].state.m); P.rect(p, +x, +y, +w, +h);
       const st = this[S].state, sf = surf(this);
-      N.canvasStroke(sf.id, F64(p.ops), strokeSpec(st), paintOf(st.strokeStyle, st.stroke), F64(st.m), params(this));
+      N.canvasStroke(sf.owner, F64(p.ops), strokeSpec(st), paintOf(st.strokeStyle, st.stroke), F64(st.m), params(this));
       markDirty(sf);
     }
     clearRect(x, y, w, h) {
       if (!ok4(x, y, w, h)) return;
       const p = newPathState(() => this[S].state.m); P.rect(p, +x, +y, +w, +h);
       const sf = surf(this);
-      N.canvasClear(sf.id, F64(p.ops), { clip: this[S].state.clip });
+      N.canvasClear(sf.owner, F64(p.ops), { clip: this[S].state.clip });
       markDirty(sf);
     }
     createImageData(a, b, settings) {
@@ -699,24 +702,25 @@
       if (sw < 0) { sx += sw; sw = -sw; }
       if (sh < 0) { sy += sh; sh = -sh; }
       const sf = surf(this), space = colorSpaceOf(settings, surfaceSpace(sf), 'ImageDataSettings');
-      const raw = new Uint8ClampedArray(N.canvasGetImageData(sf.id, sx, sy, sw, sh));
-      return new ImageData(convertPixels(raw, surfaceSpace(sf), space), sw, sh, { colorSpace: space });
+      const data = N.canvasGetImageData(sf.owner, sx, sy, sw, sh, space);
+      if (data === false) throw tainted('getImageData');
+      return new ImageData(new Uint8ClampedArray(data), sw, sh, { colorSpace: space });
     }
     putImageData(img, dx, dy, dirtyX = 0, dirtyY = 0, dirtyW = img.width, dirtyH = img.height) {
       if (!(img instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
       if (dirtyW < 0) { dirtyX += dirtyW; dirtyW = -dirtyW; }
       if (dirtyH < 0) { dirtyY += dirtyH; dirtyH = -dirtyH; }
       const sf = surf(this);
-      N.canvasPutImageData(sf.id, convertPixels(img.data, img.colorSpace, surfaceSpace(sf)), img.width, img.height, dx | 0, dy | 0, dirtyX | 0, dirtyY | 0, dirtyW | 0, dirtyH | 0);
+      N.canvasPutImageData(sf.owner, convertPixels(img.data, img.colorSpace, surfaceSpace(sf)), img.width, img.height, dx | 0, dy | 0, dirtyX | 0, dirtyY | 0, dirtyW | 0, dirtyH | 0);
       markDirty(sf);
     }
     drawImage(image, ...a) {
-      const src = sourcePixels(image, true);
+      const src = sourceInfo(image);
       if (!src) return;
       // SVG source rectangles use the intrinsic viewport. A raster with
       // a density descriptor uses pixel coordinates for an explicit crop
       // and the density-corrected size for the default destination.
-      const size = src[imageSize];
+      const size = src.naturalWidth === undefined || isA(image, HTMLVideoElement) ? null : { width: src.naturalWidth, height: src.naturalHeight, vector: src.vector };
       const width = size?.vector ? size.width : src.width;
       const height = size?.vector ? size.height : src.height;
       let sx = 0, sy = 0, sw = width, sh = height, dx, dy, dw, dh;
@@ -742,9 +746,7 @@
         sx *= rx; sw *= rx; sy *= ry; sh *= ry;
       }
       const st = this[S].state, sf = surf(this);
-      if (!sourceOriginClean(image)) sf.originClean = false;
-      const srcData = convertPixels(src.data, sourceSpace(image), surfaceSpace(sf));
-      N.canvasDrawImage(sf.id, srcData, src.width, src.height, F64([sx, sy, sw, sh]), F64([dx, dy, dw, dh]), F64(st.m), params(this), st.imageSmoothingEnabled);
+      N.canvasDrawImage(sf.owner, image, F64([sx, sy, sw, sh]), F64([dx, dy, dw, dh]), F64(st.m), params(this), st.imageSmoothingEnabled);
       markDirty(sf);
     }
     createLinearGradient(x0, y0, x1, y1) { if (!ok(x0, y0, x1, y1)) throw new TypeError("Failed to execute 'createLinearGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'linear', x0: +x0, y0: +y0, x1: +x1, y1: +y1, stops: [], noContext: !this[S].el }); return gr; }
@@ -753,15 +755,15 @@
     createPattern(image, repetition) {
       // A canvas with no pixels cannot be a pattern source.
       if ((isA(image, HTMLCanvasElement) || image instanceof OffscreenCanvas) && (!image.width || !image.height)) throw domError("Failed to execute 'createPattern': The image argument is a canvas element with a width or height of 0.", 'InvalidStateError');
-      const src = sourcePixels(image, true);
-      if (!src) return null;
+      if (!sourceInfo(image)) return null;
       repetition = repetition === null || repetition === '' ? 'repeat' : String(repetition);
       if (!['repeat', 'repeat-x', 'repeat-y', 'no-repeat'].includes(repetition)) throw new SyntaxError(`Failed to execute 'createPattern': The provided type ('${repetition}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.`);
       const p = Object.create(CanvasPattern.prototype);
-      const data = convertPixels(src.data, sourceSpace(image), surfaceSpace(surf(this)));
-      const size = src[imageSize];
-      const vectorScale = size?.vector ? [size.width / src.width, size.height / src.height] : null;
-      hidden(p, S, { src: { width: src.width, height: src.height, data: data === src.data ? new Uint8ClampedArray(src.data) : data }, repetition, matrix: null, vectorScale, originClean: sourceOriginClean(image) });
+      // (The pixels and their origin are taken now, after the conversions.)
+      const src = N.canvasPatternNew(p, image, surf(this).owner);
+      if (!src) return null;
+      const vectorScale = src.vector ? [src.naturalWidth / src.width, src.naturalHeight / src.height] : null;
+      hidden(p, S, { repetition, matrix: null, vectorScale });
       return p;
     }
     fillText(text, x, y, maxWidth) { drawText(this, text, x, y, maxWidth, false); }
@@ -790,7 +792,7 @@
   // Free a clip mask once neither the state nor the save stack uses it.
   function releaseClip(ctx, id) {
     if (id === null || ctx[S].state.clip === id || ctx[S].stack.some((s) => s.clip === id)) return;
-    N.canvasFreeClip(surf(ctx).id, id);
+    N.canvasFreeClip(surf(ctx).owner, id);
   }
   // Horizontal offset of the text start from x for textAlign.
   function alignOffset(st, width) {
@@ -917,7 +919,7 @@
     }
     const tx = x - alignOffset(st, r.width), ty = y + baselineOffset(st.textBaseline, r);
     const paint = stroke ? paintOf(st.strokeStyle, st.stroke) : paintOf(st.fillStyle, st.fill);
-    N.canvasFillText(sf.id, text, tx, ty, st.font, paint, F64(m), params(ctx), stroke ? st.lineWidth : 0, sp[0], sp[1], st.fontKerning === 'none' ? 1 : 0);
+    N.canvasFillText(sf.owner, text, tx, ty, st.font, paint, F64(m), params(ctx), stroke ? st.lineWidth : 0, sp[0], sp[1], st.fontKerning === 'none' ? 1 : 0);
     markDirty(sf);
   }
   // Serialized fonts by source text; false: the size is relative.
@@ -979,7 +981,7 @@
         } else if (v instanceof CanvasGradient || v instanceof CanvasPattern) {
           st[k] = v;
           // An origin-unclean pattern taints the canvas.
-          if (v instanceof CanvasPattern && v[S].originClean === false) surf(this).originClean = false;
+          if (v instanceof CanvasPattern) N.canvasTaint(surf(this).owner, v);
           return;
         }
         const e = contextColor(this, v);
@@ -988,74 +990,35 @@
       configurable: true, enumerable: true,
     });
   }
-  // HTML "origin-clean": whether a CanvasImageSource's pixels may be read
-  // back by this origin. The host decides for images and videos, from the
-  // responses the pixels came from (ask once they are loaded); canvases and
-  // bitmaps carry their flag.
-  function sourceOriginClean(image) {
-    if (isA(image, HTMLCanvasElement)) return surfaceOf(image).originClean !== false;
-    if (image instanceof OffscreenCanvas) return image[S].surface.originClean !== false;
-    if (image instanceof ImageBitmap) return image[S].originClean !== false;
-    if (isA(image, HTMLImageElement) || isA(image, HTMLVideoElement)) {
-      return N.imageReadable(image, image.getAttribute('crossorigin'));
-    }
-    // Pixels the script brought itself; anything else is unknown.
-    return image instanceof ImageData || image instanceof g.Blob;
-  }
-  // The color space of a CanvasImageSource's pixels.
-  function sourceSpace(image) {
-    if (isA(image, HTMLCanvasElement)) return surfaceSpace(surfaceOf(image));
-    if (image instanceof OffscreenCanvas) return surfaceSpace(image[S].surface);
-    if (image instanceof ImageBitmap) return image[S].colorSpace || 'srgb';
-    if (image instanceof ImageData) return image.colorSpace;
-    return 'srgb';
-  }
+  const tainted = (what) => domError(`Failed to execute '${what}': Tainted canvases may not be exported.`, 'SecurityError');
   function checkReadable(surface, what) {
-    if (surface && surface.originClean === false) throw domError(`Failed to execute '${what}': Tainted canvases may not be exported.`, 'SecurityError');
+    if (surface && !N.canvasOriginClean(surface.owner)) throw tainted(what);
   }
-  // Pixels of a CanvasImageSource: { width, height, data }.
-  // (`forDrawing`: drawImage and createPattern draw a same-origin image
-  // as stored under `image-orientation: none`.)
-  // Box-filters a raster (an SVG image drawn at device resolution) to its natural size,
-  // which is the size texture uploads see.
-  function resampled(p, w, h) {
-    const src = new Uint8Array(p.data), out = new Uint8ClampedArray(w * h * 4);
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const x0 = Math.floor(x * p.width / w), x1 = Math.max(x0 + 1, Math.floor((x + 1) * p.width / w));
-      const y0 = Math.floor(y * p.height / h), y1 = Math.max(y0 + 1, Math.floor((y + 1) * p.height / h));
-      const sum = [0, 0, 0, 0]; let n = 0;
-      for (let sy = y0; sy < y1; sy++) for (let sx = x0; sx < x1; sx++) { const i = (sy * p.width + sx) * 4; for (let k = 0; k < 4; k++) sum[k] += src[i + k]; n++; }
-      for (let k = 0; k < 4; k++) out[(y * w + x) * 4 + k] = Math.round(sum[k] / n);
-    }
-    return { width: w, height: h, data: out };
+  const SOURCE_TYPES = "The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.";
+  // What the native side says of a CanvasImageSource it has no pixels of.
+  function sourceError(answer) {
+    if (answer === false) return new TypeError(SOURCE_TYPES);
+    if (answer === 'closed') return domError('The image source is detached.', 'InvalidStateError');
+    return null;
   }
-  function sourcePixels(image, forDrawing) {
-    if (isA(image, HTMLCanvasElement)) { const s = surfaceOf(image); if (s.lost) throw domError('The WebGL drawing buffer is lost.', 'InvalidStateError'); return s.width && s.height ? { width: s.width, height: s.height, data: pixelsOf(s) } : null; }
-    if (image instanceof OffscreenCanvas) { const s = image[S].surface; if (s.lost) throw domError('The WebGL drawing buffer is lost.', 'InvalidStateError'); return s.width && s.height ? { width: s.width, height: s.height, data: pixelsOf(s) } : null; }
-    if (image instanceof ImageBitmap) { if (image[S].closed) throw domError('The image source is detached.', 'InvalidStateError'); return image[S]; }
-    if (image instanceof ImageData) return { width: image.width, height: image.height, data: image.data };
-    if (isA(image, HTMLImageElement) || isA(image, g.SVGImageElement)) {
-      const p = N.imagePixels(image, !!forDrawing && isA(image, HTMLImageElement) && sourceOriginClean(image));
-      if (!p) { if (image.complete && image.naturalWidth === 0 && image.getAttribute('src')) throw domError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The HTMLImageElement provided is in the 'broken' state.", 'InvalidStateError'); return null; }
-      if (forDrawing) {
-        return { width: p.width, height: p.height, data: new Uint8ClampedArray(p.data),
-          [imageSize]: { width: p.naturalWidth, height: p.naturalHeight, vector: p.vector } };
-      }
-      const nw = image.naturalWidth | 0, nh = image.naturalHeight | 0;
-      if (nw > 0 && nh > 0 && (p.width !== nw || p.height !== nh)) return resampled(p, nw, nh);
-      return { width: p.width, height: p.height, data: new Uint8ClampedArray(p.data) };
+  // The sizes of a CanvasImageSource (its pixels stay native), or null when
+  // there is nothing to draw.
+  function sourceInfo(image) {
+    if (isA(image, HTMLCanvasElement) || image instanceof OffscreenCanvas) {
+      const s = isA(image, HTMLCanvasElement) ? surfaceOf(image) : image[S]?.surface;
+      if (s?.lost) throw domError('The WebGL drawing buffer is lost.', 'InvalidStateError');
     }
-    if (isA(image, HTMLVideoElement)) {
-      // The current frame, once one is available (HAVE_CURRENT_DATA).
-      if (image.readyState < 2) return null;
-      const p = N.imagePixels(image, false);
-      return p && p.width && p.height ? { width: p.width, height: p.height, data: new Uint8ClampedArray(p.data) } : null;
+    // (A video has a current frame from HAVE_CURRENT_DATA on.)
+    if (isA(image, HTMLVideoElement) && image.readyState < 2) return null;
+    const info = N.canvasSourceInfo(image, true);
+    if (typeof info === 'object') {
+      if (info) return info;
+      if (isA(image, HTMLImageElement) && image.complete && image.naturalWidth === 0 && image.getAttribute('src')) throw domError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The HTMLImageElement provided is in the 'broken' state.", 'InvalidStateError');
+      return null;
     }
-    throw new TypeError("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
+    throw sourceError(info);
   }
 
-  define('canvasSourcePixels', sourcePixels);
-  define('canvasSourceClean', sourceOriginClean);
   hooks.checkCapture = (canvas) => checkReadable(surfaceOf(canvas), 'captureStream');
 
   class TextMetrics { constructor() { ILLEGAL(); } }
@@ -1067,7 +1030,12 @@
 
   const b64 = (bytes) => { let s = ''; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)); return g.btoa(s); };
   const mimeOf = (type) => (String(type || '').toLowerCase() === 'image/jpeg' ? 'image/jpeg' : 'image/png');
-  function encode(s, type, quality) { const b = s.width && s.height && !s.lost ? N.canvasEncode(s.id, mimeOf(type), quality === undefined ? 0.92 : +quality) : null; return b ? new Uint8Array(b) : null; }
+  function encode(s, type, quality, what) {
+    const q = quality === undefined ? 0.92 : +quality;
+    const b = s.lost ? null : N.canvasEncode(s.owner, mimeOf(type), q);
+    if (b === false) throw tainted(what);
+    return b ? new Uint8Array(b) : null;
+  }
 
   // -------------------------------------------------------- HTMLCanvasElement
   const contexts = new WeakMap();
@@ -1075,6 +1043,7 @@
     const ctx = Object.create(C.prototype);
     const colorSpace = colorSpaceOf(attrs, 'srgb', 'CanvasRenderingContext2DSettings');
     surface.colorSpace = colorSpace;
+    N.canvasColorSpace(surface.owner, colorSpace);
     hidden(ctx, S, { canvas: owner, el: isA(owner, HTMLCanvasElement), surface, attrs: { alpha: attrs.alpha !== false, colorSpace, desynchronized: !!attrs.desynchronized, willReadFrequently: !!attrs.willReadFrequently, colorType: 'unorm8' } });
     resetState(ctx);
     surface.ctx = ctx;
@@ -1124,7 +1093,7 @@
       // A 2D bitmap is cleared and its context reset even when the
       // size does not change (a new size is applied, lazily, by
       // surfaceOf()).
-      N.canvasResize(surface.id, surface.width, surface.height);
+      clearSurface(surface);
       if (surface.ctx) resetState(surface.ctx);
       markDirty(surface);
     }
@@ -1132,13 +1101,13 @@
   hooks.toDataURL = function toDataURL(type, quality) {
     const s = surfaceOf(this);
     checkReadable(s, 'toDataURL');
-    const bytes = encode(s, type, quality);
+    const bytes = encode(s, type, quality, 'toDataURL');
     return bytes ? `data:${mimeOf(type)};base64,${b64(bytes)}` : 'data:,';
   };
   hooks.toBlob = function toBlob(cb, type, quality) {
     if (typeof cb !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': The callback provided as parameter 1 is not a function.");
     checkReadable(surfaceOf(this), 'toBlob');
-    const bytes = encode(surfaceOf(this), type, quality);
+    const bytes = encode(surfaceOf(this), type, quality, 'toBlob');
     const blob = bytes ? new g.Blob([bytes], { type: mimeOf(type) }) : null;
     setTimeout(() => cb(blob), 0);
   };
@@ -1155,9 +1124,14 @@
       clone.offscreen.add(this);
     }
     get width() { return this[S].surface.width; }
-    set width(v) { requireAttached(this); const s = this[S].surface; s.width = v >>> 0; if (!['webgl', 'webgl2'].includes(this[S].type)) N.canvasResize(s.id, s.width, s.height); if (['webgl', 'webgl2'].includes(this[S].type)) N.resizeWebGLSurface(s, s.width, s.height); else if (this[S].ctx && this[S].type === '2d') resetState(this[S].ctx); }
+    set width(v) { requireAttached(this); const s = this[S].surface; s.width = v >>> 0; this.#resized(s); }
     get height() { return this[S].surface.height; }
-    set height(v) { requireAttached(this); const s = this[S].surface; s.height = v >>> 0; if (!['webgl', 'webgl2'].includes(this[S].type)) N.canvasResize(s.id, s.width, s.height); if (['webgl', 'webgl2'].includes(this[S].type)) N.resizeWebGLSurface(s, s.width, s.height); else if (this[S].ctx && this[S].type === '2d') resetState(this[S].ctx); }
+    set height(v) { requireAttached(this); const s = this[S].surface; s.height = v >>> 0; this.#resized(s); }
+    #resized(s) {
+      if (['webgl', 'webgl2'].includes(this[S].type)) { N.resizeWebGLSurface(s, s.width, s.height); return; }
+      N.canvasResize(s.owner, s.width, s.height);
+      if (this[S].ctx && this[S].type === '2d') resetState(this[S].ctx);
+    }
     getContext(type, attrs = {}) {
       requireAttached(this);
       type = String(type);
@@ -1168,11 +1142,11 @@
       if (type === 'webgl' || type === 'webgl2') { const c = N.makeWebGLContext(this, this[S].surface, attrs === null ? {} : attrs, type === 'webgl2' ? 2 : 1); if (c) { this[S].ctx = c; this[S].type = type; } return c; }
       return null;
     }
-    transferToImageBitmap() { requireAttached(this); const s = this[S].surface; const bm = makeBitmap(s.width, s.height, pixelsOf(s)); bm[S].originClean = s.originClean !== false; bm[S].colorSpace = surfaceSpace(s); N.canvasResize(s.id, s.width, s.height); return bm; }
+    transferToImageBitmap() { requireAttached(this); const bm = newBitmap(); if (N.canvasBitmapFrom(bm, this) === false) throw domError('The ImageBitmap could not be allocated.', 'InvalidStateError'); return bm; }
     convertToBlob(options = {}) {
       if (this[S].detached) return Promise.reject(domError('The OffscreenCanvas has been transferred.', 'InvalidStateError'));
-      if (this[S].surface.originClean === false) return Promise.reject(domError("Failed to execute 'convertToBlob' on 'OffscreenCanvas': Tainted OffscreenCanvas may not be exported.", 'SecurityError'));
-      const bytes = encode(this[S].surface, options.type, options.quality);
+      let bytes;
+      try { bytes = encode(this[S].surface, options.type, options.quality, 'convertToBlob'); } catch (e) { return Promise.reject(e); }
       return bytes ? Promise.resolve(new g.Blob([bytes], { type: mimeOf(options.type) })) : Promise.reject(domError('The image is empty.', 'IndexSizeError'));
     }
   }
@@ -1183,7 +1157,7 @@
   };
   clone.detachCanvas = canvas => {
     const state = canvas[S];
-    N.canvasFree(state.surface.id);
+    N.canvasFree(canvas);
     state.surface.width = state.surface.height = 0;
     state.detached = true;
   };
@@ -1197,11 +1171,14 @@
     }, {
       kind: 'ImageBitmap',
       encode: (v) => {
-        if (!(v instanceof ImageBitmap)) return null;
-        if (v[S].closed) throw domError('An ImageBitmap is detached and could not be cloned.', 'DataCloneError');
-        return { w: v[S].width, h: v[S].height, d: Array.from(v[S].data), cs: v[S].colorSpace || 'srgb', clean: v[S].originClean !== false };
+        // (One that is not origin-clean is not serializable.)
+        const r = N.canvasBitmapClone(v);
+        if (r === null) return null;
+        if (r === 'closed') throw domError('An ImageBitmap is detached and could not be cloned.', 'DataCloneError');
+        if (r === 'tainted') throw domError('An ImageBitmap that is not origin-clean could not be cloned.', 'DataCloneError');
+        return { w: r.width, h: r.height, d: Array.from(new Uint8ClampedArray(r.data)), cs: r.colorSpace };
       },
-      decode: (r) => { const bm = makeBitmap(r.w, r.h, new Uint8ClampedArray(r.d)); bm[S].colorSpace = r.cs; bm[S].originClean = r.clean; return bm; },
+      decode: (r) => { const bm = newBitmap(); N.canvasBitmapNew(bm, { width: r.w, height: r.h, data: new Uint8ClampedArray(r.d), colorSpace: r.cs }, null, null, null, false, true, false); return bm; },
     }];
   tag(OffscreenCanvas, 'OffscreenCanvas');
   N.installHandlers(OffscreenCanvas.prototype, ['contextlost', 'contextrestored']);
@@ -1253,12 +1230,18 @@
   // ------------------------------------------------------------ ImageBitmap
   class ImageBitmap {
     constructor() { ILLEGAL(); }
-    get width() { return this[S].closed ? 0 : this[S].width; }
-    get height() { return this[S].closed ? 0 : this[S].height; }
-    close() { this[S].closed = true; this[S].data = new Uint8ClampedArray(0); }
+    get width() { return bitmapSize(this)[0]; }
+    get height() { return bitmapSize(this)[1]; }
+    close() { if (!N.canvasBitmapClose(this)) throw new TypeError('Illegal invocation'); }
   }
   tag(ImageBitmap, 'ImageBitmap');
-  function makeBitmap(w, h, data) { const b = Object.create(ImageBitmap.prototype); hidden(b, S, { width: w, height: h, data, closed: false }); return b; }
+  function bitmapSize(bm) {
+    const size = N.canvasBitmapSize(bm);
+    if (!size) throw new TypeError('Illegal invocation');
+    return size;
+  }
+  // (Its pixels are attached natively.)
+  const newBitmap = () => Object.create(ImageBitmap.prototype);
   // createImageBitmap(image[, sx, sy, sw, sh][, options]) (HTML §8.10):
   // argument errors reject at once; the bitmap is cropped (negative sizes
   // flip the rect), resized, optionally flipped and resolved in a task.
@@ -1284,78 +1267,36 @@
     const rh = opt.resizeHeight === undefined ? undefined : Number(opt.resizeHeight) >>> 0;
     if (crop && (crop[2] === 0 || crop[3] === 0)) return Promise.reject(new RangeError(`The crop rect ${crop[2] === 0 ? 'width' : 'height'} is 0.`));
     if (rw === 0 || rh === 0) return Promise.reject(domError(`The resize ${rw === 0 ? 'width' : 'height'} is 0.`, 'InvalidStateError'));
-    if (source instanceof ImageBitmap && source[S].closed) return Promise.reject(domError('The image source is detached.', 'InvalidStateError'));
+    if (N.canvasBitmapSize(source)?.[2]) return Promise.reject(domError('The image source is detached.', 'InvalidStateError'));
     if (source === null || source === undefined || typeof source !== 'object') return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'."));
-    const build = (px, space, clean) => {
-      let [sx, sy, sw, sh] = crop || [0, 0, px.width, px.height];
-      if (sw < 0) { sx += sw; sw = -sw; }
-      if (sh < 0) { sy += sh; sh = -sh; }
-      if (sw * sh * 4 > 0x7fffffff) throw domError('The ImageBitmap could not be allocated.', 'InvalidStateError');
-      // Output size: both resize sizes, or one with the crop's aspect ratio.
-      let ow = sw, oh = sh;
-      if (rw !== undefined && rh !== undefined) { ow = rw; oh = rh; }
-      else if (rw !== undefined) { ow = rw; oh = Math.ceil(sh * rw / sw); }
-      else if (rh !== undefined) { oh = rh; ow = Math.ceil(sw * rh / sh); }
-      if (ow * oh * 4 > 0x7fffffff) throw domError('The ImageBitmap could not be allocated.', 'InvalidStateError');
-      if (ow === sw && oh === sh) {
-        // Unscaled: copy the pixels exactly, so colors of transparent pixels survive.
-        const data = new Uint8ClampedArray(ow * oh * 4), src = px.data;
-        for (let y = 0; y < oh; y++) {
-          const iy = sy + (orientation === 'flipY' ? oh - 1 - y : y); if (iy < 0 || iy >= px.height) continue;
-          for (let x = 0; x < ow; x++) {
-            const ix = sx + x; if (ix < 0 || ix >= px.width) continue;
-            const from = (iy * px.width + ix) * 4, to = (y * ow + x) * 4;
-            data[to] = src[from]; data[to + 1] = src[from + 1]; data[to + 2] = src[from + 2]; data[to + 3] = src[from + 3];
-          }
-        }
-        const bm = makeBitmap(ow, oh, data);
-        bm[S].originClean = clean;
-        bm[S].colorSpace = space;
-        bm[S].premultiplyAlpha = premultiply;
-        return bm;
-      }
-      const id = N.canvasNew(ow, oh);
-      try {
-        // Pixels outside the source are transparent black.
-        const m = orientation === 'flipY' ? [1, 0, 0, -1, 0, oh] : [1, 0, 0, 1, 0, 0];
-        const ix0 = Math.max(0, sx), iy0 = Math.max(0, sy), ix1 = Math.min(px.width, sx + sw), iy1 = Math.min(px.height, sy + sh);
-        if (ix1 > ix0 && iy1 > iy0) {
-          const fx = ow / sw, fy = oh / sh;
-          const dr = [(ix0 - sx) * fx, (iy0 - sy) * fy, (ix1 - ix0) * fx, (iy1 - iy0) * fy];
-          N.canvasDrawImage(id, px.data, px.width, px.height, F64([ix0, iy0, ix1 - ix0, iy1 - iy0]), F64(dr), F64(m), { alpha: 1, op: 'source-over', clip: null, shadowColor: null, shadowBlur: 0, shadowOffsetX: 0, shadowOffsetY: 0 }, quality !== 'pixelated');
-        }
-        const data = new Uint8ClampedArray(N.canvasGetImageData(id, 0, 0, ow, oh));
-        const bm = makeBitmap(ow, oh, data);
-        bm[S].originClean = clean;
-        bm[S].colorSpace = space;
-        bm[S].premultiplyAlpha = premultiply;
-        return bm;
-      } finally { N.canvasFree(id); }
-    };
+    // (Checked here for the crop, natively for the output.)
+    if (crop && Math.abs(crop[2] * crop[3]) * 4 > 0x7fffffff) return Promise.reject(domError('The ImageBitmap could not be allocated.', 'InvalidStateError'));
     return new Promise((resolve, reject) => {
-      // (The answer belongs to the pixels taken now: the source may show
-      // something else when the bitmap is made.)
-      const finish = (px, space) => {
-        const clean = sourceOriginClean(source);
-        setTimeout(() => { try { resolve(build(px, space, clean)); } catch (e) { reject(e); } }, 0);
+      // The pixels and their origin are taken during this call.
+      const take = (from) => {
+        if (isA(from, HTMLCanvasElement)) surfaceOf(from);
+        const bm = newBitmap();
+        const answer = isA(from, HTMLVideoElement) && from.readyState < 2 ? null
+          : N.canvasBitmapNew(bm, from, crop ? F64(crop) : null, rw ?? null, rh ?? null, orientation === 'flipY', quality !== 'pixelated', premultiply === 'premultiply');
+        if (answer === true) setTimeout(() => resolve(bm), 0);
+        else if (answer === 'allocation') reject(domError('The ImageBitmap could not be allocated.', 'InvalidStateError'));
+        else reject(sourceError(answer) || domError('The source image could not be decoded.', 'InvalidStateError'));
       };
       try {
         if (source instanceof g.Blob) {
           source.arrayBuffer().then((buf) => {
             const d = N.decodeImage(new Uint8Array(buf));
             if (!d) { reject(domError('The source image could not be decoded.', 'InvalidStateError')); return; }
-            finish({ width: d.width, height: d.height, data: new Uint8ClampedArray(d.data) }, 'srgb');
+            try { take({ width: d.width, height: d.height, data: new Uint8ClampedArray(d.data) }); } catch (e) { reject(e); }
           }, reject);
           return;
         }
         if (isA(source, HTMLImageElement) && !source.complete) {
-          source.addEventListener('load', () => { try { finish(sourcePixels(source), 'srgb'); } catch (e) { reject(e); } }, { once: true });
+          source.addEventListener('load', () => { try { take(source); } catch (e) { reject(e); } }, { once: true });
           source.addEventListener('error', () => reject(domError('The image element contains no image data.', 'InvalidStateError')), { once: true });
           return;
         }
-        const px = sourcePixels(source);
-        if (!px) { reject(domError('The source image could not be decoded.', 'InvalidStateError')); return; }
-        finish(px, sourceSpace(source));
+        take(source);
       } catch (e) { reject(e); }
     });
   };
@@ -1363,15 +1304,19 @@
     constructor() { ILLEGAL(); }
     get canvas() { return this[S].canvas; }
     transferFromImageBitmap(bm) {
-      const isEl = isA(this[S].canvas, HTMLCanvasElement);
-      if (bm === null) { const s = isEl ? surfaceOf(this[S].canvas) : this[S].surface; s.originClean = true; N.canvasResize(s.id, s.width, s.height); markDirty(s); return; }
-      if (bm[S].closed) throw domError("Failed to execute 'transferFromImageBitmap': The input ImageBitmap has been detached", 'InvalidStateError');
-      if (isEl) { this[S].canvas.width = bm.width; this[S].canvas.height = bm.height; }
-      const t = isEl ? surfaceOf(this[S].canvas) : this[S].surface;
-      N.canvasPutImageData(t.id, bm[S].data, bm.width, bm.height, 0, 0, 0, 0, bm.width, bm.height);
-      // The bitmap's origin goes with its pixels.
-      t.originClean = bm[S].originClean !== false;
-      bm.close();
+      const canvas = this[S].canvas;
+      const isEl = isA(canvas, HTMLCanvasElement);
+      if (bm !== null) {
+        const [w, h, closed] = bitmapSize(bm);
+        if (closed) throw domError("Failed to execute 'transferFromImageBitmap': The input ImageBitmap has been detached", 'InvalidStateError');
+        if (isEl) { canvas.width = w; canvas.height = h; }
+      }
+      const t = isEl ? surfaceOf(canvas) : this[S].surface;
+      // The native bitmap is replaced whole: size, pixels and origin.
+      const size = bm === null ? null : bitmapSize(bm);
+      if (N.canvasBitmapTransfer(t.owner, bm) !== true) throw new TypeError("Failed to execute 'transferFromImageBitmap': parameter 1 is not of type 'ImageBitmap'.");
+      if (isEl) t.generation = N.canvasSync(t.owner);
+      else if (size) { t.width = size[0]; t.height = size[1]; }
       markDirty(t);
     }
   }

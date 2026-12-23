@@ -12,6 +12,15 @@ type Reply = (&'static str, String, Vec<u8>);
 
 /// Serves `route(path, Origin header)`: status, extra headers, body.
 fn serve(route: impl Fn(&str, Option<&str>, &str) -> Reply + Send + Sync + 'static) -> String {
+    serve_headers(move |path, header, own| route(path, header("origin"), own))
+}
+
+/// The same, with the path and the `Cookie` header.
+fn serve_cookies(route: impl Fn(&str, &str) -> Reply + Send + Sync + 'static) -> String {
+    serve_headers(move |path, header, _| route(path, header("cookie").unwrap_or("")))
+}
+
+fn serve_headers(route: impl for<'a> Fn(&str, &dyn Fn(&str) -> Option<&'a str>, &str) -> Reply + Send + Sync + 'static) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let route = std::sync::Arc::new(route);
@@ -24,16 +33,17 @@ fn serve(route: impl Fn(&str, Option<&str>, &str) -> Reply + Send + Sync + 'stat
                 let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
                 if reader.read_line(&mut first).unwrap_or(0) == 0 { return; }
-                let mut request_origin = None;
+                let mut headers = Vec::new();
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) <= 2 { break; }
                     if let Some((name, value)) = line.split_once(':') {
-                        if name.eq_ignore_ascii_case("origin") { request_origin = Some(value.trim().to_string()); }
+                        headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
                     }
                 }
                 let path = first.split(' ').nth(1).unwrap_or("").to_string();
-                let (status, headers, body) = route(&path, request_origin.as_deref(), &own);
+                let header = |name: &str| headers.iter().find(|h| h.0 == name).map(|h| h.1.as_str());
+                let (status, headers, body) = route(&path, &header, &own);
                 let _ = write!(stream, "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = stream.write_all(&body);
             });
@@ -56,6 +66,7 @@ fn svg(inner: &str) -> Vec<u8> {
 fn other_origin() -> String {
     serve(|path, origin, _| {
         if let Some(to) = path.strip_prefix("/bounce?to=") { return found(to.to_string()); }
+        if let Some(to) = path.strip_prefix("/bare?to=") { return ("302 Found", format!("Location: {to}\r\n"), Vec::new()); }
         let mut cors = "Vary: Origin\r\n".to_string();
         if let Some(origin) = origin {
             if path.starts_with("/cors") { cors += "Access-Control-Allow-Origin: *\r\n"; }
@@ -86,6 +97,7 @@ fn run(cases: &str) -> String {
             "/own.svg" => ok("image/svg+xml", "", &svg("<rect width='20' height='10'/>")),
             "/references.svg" => ok("image/svg+xml", "", &svg(&format!("<image href='{elsewhere}/plain.png' width='20' height='10'/><foreignObject width='20' height='10'><img xmlns='http://www.w3.org/1999/xhtml' src='{elsewhere}/plain.png'/></foreignObject>"))),
             "/away.png" => found(format!("{elsewhere}/plain.png?away")),
+            "/from-worker.png" => found(format!("{elsewhere}/plain.png?from-worker")),
             "/away.webm" => found(format!("{elsewhere}/plain.webm?away")),
             "/back.png" => found(format!("{elsewhere}/bounce?to={own}/own.png?back")),
             "/sw.js" => ok("text/javascript", "", SERVICE_WORKER.replace("OTHER", &elsewhere).as_bytes()),
@@ -100,6 +112,7 @@ fn collect(url: &str) -> String {
     let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
     engine.scripting = true;
     engine.loader.load_scripts = true;
+    engine.loader.fetcher.cookies = Some(std::sync::Arc::new(std::sync::Mutex::new(rabbithole_net::cookies::CookieJar::new())));
     let mut page = engine.load(url, rabbithole_engine::Viewport { width: 640.0, height: 480.0 }).unwrap();
     let end = Instant::now() + Duration::from_secs(20);
     while engine.eval_in_page(&mut page, "done") != "true" {
@@ -316,9 +329,9 @@ fn service_worker_answers_keep_their_tainting() {
         opaque: () => image('/from-worker.png?opaque'),
         cors: () => image('/from-worker.png?cors'),
         basic: () => image('/from-worker.png?basic')"#);
-    // Either the request is answered by the worker (then only its readable
-    // answers are readable) or it goes to the server, which has no such file.
-    assert!(!got.contains("opaque:read"), "{got}");
+    // (The server answers these with a redirect to another origin, so each
+    // image loads, and none is readable unless a worker answered instead.)
+    assert_eq!(got, "basic:no control:ready cors:no opaque:no");
 }
 
 /// Elements and canvases of a same-origin frame, read by their parent, and
@@ -418,4 +431,286 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// A page that goes after the pixels of another origin with everything a
+/// script can replace or reach. `stolen` tells whether an array holds the
+/// red of the cross-origin picture.
+const HOSTILE: &str = r#"
+  const Real = { Array: Uint8ClampedArray, get: WeakMap.prototype.get, set: WeakMap.prototype.set };
+  const red = d => { for (let i = 0; i + 3 < d.length; i += 4) if (d[i] === 255 && d[i + 1] === 0 && d[i + 2] === 0 && d[i + 3] === 255) return true; return false; };
+  /// Whether drawing `source` on a fresh canvas hands its pixels out.
+  const read = source => { try { const c = canvas(); c.getContext('2d').drawImage(source, 0, 0); return red(c.getContext('2d').getImageData(0, 0, 20, 10).data); } catch (e) { return false; } };
+  const exported = c => { try { c.toDataURL(); return true; } catch (e) { return false; } };
+  /// Every object reachable from `root` through own properties and symbols.
+  const walk = root => { const seen = new Set(), todo = [root]; while (todo.length && seen.size < 5000) { const o = todo.pop(); if (o === null || typeof o !== 'object' && typeof o !== 'function' || seen.has(o) || o === window) continue; seen.add(o); if (ArrayBuffer.isView(o)) continue; for (const k of Reflect.ownKeys(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (d && 'value' in d) todo.push(d.value); } } return [...seen]; };
+  const tamper = objects => { for (const o of objects) for (const k of Reflect.ownKeys(o)) if (k === 'originClean') try { o[k] = true; } catch (e) {} return objects.some(o => o instanceof Real.Array && red(o)); };
+"#;
+
+fn safe(name: &str, attack: &str) {
+    let got = run(&format!("{name}: async () => {{ {HOSTILE} {attack} }}"));
+    assert_eq!(got, format!("{name}:safe"));
+}
+
+#[test]
+fn hostile_symbols_reach_no_pixels() {
+    safe("symbols", r#"
+        const bitmap = await createImageBitmap(await image('OTHER/plain.png?f1'));
+        const c = canvas(), context = c.getContext('2d'); context.drawImage(bitmap, 0, 0);
+        const found = walk(bitmap).concat(walk(context), walk(c));
+        const data = tamper(found);
+        return data || read(bitmap) || exported(c) ? 'leak' : 'safe';"#);
+}
+
+#[test]
+fn hostile_globals_see_no_pixels() {
+    safe("globals", r#"
+        const img = await image('OTHER/plain.png?f2');
+        const seen = [];
+        window.Uint8ClampedArray = class extends Real.Array { constructor(...a) { super(...a); seen.push(this); } };
+        const c = canvas(), context = c.getContext('2d');
+        context.drawImage(img, 0, 0);
+        context.createPattern(img, 'repeat'); context.createPattern(c, 'repeat');
+        canvas().getContext('2d').drawImage(c, 0, 0);
+        try { await createImageBitmap(c); } catch (e) {}
+        try { await createImageBitmap(img); } catch (e) {}
+        window.Uint8ClampedArray = Real.Array;
+        return seen.some(red) ? 'leak' : 'safe';"#);
+}
+
+#[test]
+fn hostile_weak_maps_see_no_pixels() {
+    safe("weakmap", r#"
+        const img = await image('OTHER/plain.png?f2w');
+        const seen = [];
+        WeakMap.prototype.get = function (k) { const v = Real.get.call(this, k); if (v) seen.push(v); return v; };
+        WeakMap.prototype.set = function (k, v) { seen.push(v); return Real.set.call(this, k, v); };
+        const c = canvas(); c.getContext('2d').drawImage(img, 0, 0); c.width = c.width + 0; c.getContext('2d').drawImage(img, 0, 0);
+        const first = exported(c);
+        tamper(seen.flatMap(walk));
+        const later = exported(c);
+        WeakMap.prototype.get = Real.get; WeakMap.prototype.set = Real.set;
+        return first || later ? 'leak' : 'safe';"#);
+}
+
+#[test]
+fn hostile_instance_checks_upload_no_pixels() {
+    safe("instanceof", r#"
+        const img = await image('OTHER/plain.png?f2i');
+        let asked = 0;
+        // (Truthful the first time, so the pixels are still read as the image's.)
+        Object.defineProperty(ImageData, Symbol.hasInstance, { value: v => v === img && ++asked > 1, configurable: true });
+        const gl = canvas().getContext('webgl');
+        gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+        try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img); } catch (e) { return e.name === 'SecurityError' ? 'safe' : e.name; }
+        return 'leak';"#);
+}
+
+#[test]
+fn hostile_transfers_relabel_no_pixels() {
+    safe("offscreen", r#"
+        const tainted = await createImageBitmap(await image('OTHER/plain.png?f3'));
+        const clean = await createImageBitmap(new ImageData(1, 1));
+        const off = new OffscreenCanvas(20, 10), context = off.getContext('bitmaprenderer');
+        context.transferFromImageBitmap(tainted);
+        context.transferFromImageBitmap(clean);
+        return read(off) ? 'leak' : 'safe';"#);
+}
+
+#[test]
+fn hostile_size_accessors_relabel_no_pixels() {
+    safe("accessors", r#"
+        const tainted = await createImageBitmap(await image('OTHER/plain.png?f3a'));
+        const clean = await createImageBitmap(new ImageData(1, 1));
+        const c = canvas(), context = c.getContext('bitmaprenderer');
+        Object.defineProperty(c, 'width', { get: () => 20, set() {} });
+        Object.defineProperty(c, 'height', { get: () => 10, set() {} });
+        context.transferFromImageBitmap(tainted);
+        context.transferFromImageBitmap(clean);
+        return exported(c) && read(c) ? 'leak' : 'safe';"#);
+}
+
+/// Page code that runs between taking the pixels and asking where they are
+/// from must not change the answer.
+#[test]
+fn hostile_reentrancy_changes_no_answer() {
+    const SWAP: &str = "const own = location.origin + '/own.png?f4'; await image(own); const img = await image('OTHER/plain.png?f4' + Math.random()); img.getAttribute = function () { this.src = own; return null; };";
+    safe("draw", &format!("{SWAP} const c = canvas(); c.getContext('2d').drawImage(img, 0, 0); return exported(c) && red(c.getContext('2d').getImageData(0, 0, 20, 10).data) ? 'leak' : 'safe';"));
+    safe("pattern", &format!("{SWAP} const c = canvas(), x = c.getContext('2d'); x.fillStyle = x.createPattern(img, 'repeat'); x.fillRect(0, 0, 20, 10); return exported(c) && red(x.getImageData(0, 0, 20, 10).data) ? 'leak' : 'safe';"));
+    safe("bitmap", &format!("{SWAP} return read(await createImageBitmap(img)) ? 'leak' : 'safe';"));
+    safe("texture", &format!("{SWAP} const gl = canvas().getContext('webgl'); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture()); try {{ gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img); }} catch (e) {{ return 'safe'; }} const f = gl.createFramebuffer(), t = gl.getParameter(gl.TEXTURE_BINDING_2D); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); const p = new Uint8Array(20 * 10 * 4); gl.readPixels(0, 0, 20, 10, gl.RGBA, gl.UNSIGNED_BYTE, p); return red(p) ? 'leak' : 'safe';"));
+}
+
+/// A canvas cleared by page code while it is being read gives no pixels of
+/// before the clearing.
+#[test]
+fn hostile_reentrancy_through_a_canvas_leaks_nothing() {
+    safe("canvas", r#"
+        const source = canvas(), renderer = source.getContext('bitmaprenderer');
+        renderer.transferFromImageBitmap(await createImageBitmap(await image('OTHER/plain.png?f4c')));
+        let reads = 0;
+        Object.defineProperty(source, 'width', { get: () => { if (++reads === 2) renderer.transferFromImageBitmap(null); return 20; }, set() {} });
+        const c = canvas();
+        try { c.getContext('2d').drawImage(source, 0, 0); return red(c.getContext('2d').getImageData(0, 0, 20, 10).data) ? 'leak' : 'safe'; } catch (e) { return e.name === 'SecurityError' ? 'safe' : e.name; }"#);
+}
+
+/// An anonymous CORS request of an opaque origin carries no cookies.
+#[test]
+fn anonymous_requests_of_opaque_documents_send_no_cookies() {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    // A sandboxed frame of the server's own site: its cookies are
+    // same-site, and only the CORS credentials mode keeps them home.
+    let inner = format!("<!doctype html><body><script>{LIBRARY}</script><script>main({{control: () => image('/plain.png').then(() => 'ok'), cors: () => image('/cors.png', 'anonymous').then(() => 'ok'), film: () => video('/film.webm', 'anonymous').then(() => 'ok')}}).then(() => parent.postMessage(out, '*'))</script>");
+    let page = "<!doctype html><body><script>var out = [], done = false; onmessage = e => { out = e.data; done = true; };</script><iframe sandbox='allow-scripts' src='/inner'></iframe>";
+    let server = serve_cookies(move |path, cookie| {
+        log.lock().unwrap().push(format!("{path} {cookie}"));
+        if path.ends_with(".webm") { return ok("video/webm", "Access-Control-Allow-Origin: *\r\n", WEBM); }
+        if path.ends_with(".png") { return ok("image/png", "Access-Control-Allow-Origin: *\r\n", PNG); }
+        if path == "/inner" { return ok("text/html", "", inner.as_bytes()); }
+        ok("text/html", "Set-Cookie: seen=1; Path=/\r\n", page.as_bytes())
+    });
+    assert_eq!(collect(&format!("{server}/")), "control:ok cors:ok film:ok");
+    let asked = asked.lock().unwrap().join(", ");
+    assert!(asked.contains("/cors.png") && asked.contains("/film.webm"), "{asked}");
+    // (The control: this frame's cookies do travel with other requests.)
+    assert!(asked.contains("/plain.png seen=1"), "{asked}");
+    assert!(!asked.contains("cors.png seen") && !asked.contains("film.webm seen"), "{asked}");
+}
+
+/// Every response of a CORS request has to allow it, redirects included:
+/// otherwise the picture is shown and not read.
+#[test]
+fn a_redirect_that_grants_nothing_fails_the_cors_request() {
+    expect(r#"
+        bare: () => image('OTHER/bare?to=OTHER/cors.png', 'anonymous'),
+        granted: () => image('OTHER/bounce?to=OTHER/cors.png?g', 'anonymous')"#,
+        "bare:no granted:read");
+}
+
+/// A sandboxed document's markup image, asked for early, can be read when
+/// the server allows its opaque origin.
+#[test]
+fn a_sandboxed_document_reads_a_cors_image_from_its_markup() {
+    let other = other_origin();
+    let page = format!("<!doctype html><body><img id=i crossorigin src='{other}/cors.png?f7'><script>{LIBRARY}</script><script>main({{markup: async () => {{ const i = document.getElementById('i'); if (!i.complete) await loaded(i); return i; }}}})</script>");
+    let origin = serve(move |_, _, _| ok("text/html", "Content-Security-Policy: sandbox allow-scripts\r\n", page.as_bytes()));
+    let got = collect(&format!("{origin}/"));
+    assert!(got == "markup:read" || got.starts_with("markup:failed(") && got.contains("Worker"), "{got}");
+}
+
+/// The same in a sandboxed frame, whose origin is opaque: its CORS image
+/// can be read, the same picture asked for without CORS cannot.
+#[test]
+fn a_sandboxed_frame_reads_only_the_cors_image_of_its_markup() {
+    let other = other_origin();
+    let inner = format!("<!doctype html><body><img id=c crossorigin src='{other}/cors.png?f8'><img id=p src='{other}/plain.png?f8'><script>{LIBRARY}</script><script>const read = async id => {{ const i = document.getElementById(id); if (!i.complete) await loaded(i); const c = canvas(); c.getContext('2d').drawImage(i, 0, 0); return may(() => c.toDataURL()); }}; main({{origin: () => String(self.origin), cors: () => read('c'), plain: () => read('p')}}).then(() => parent.postMessage(out, '*'))</script>");
+    let page = "<!doctype html><body><script>var out = [], done = false; onmessage = e => { out = e.data; done = true; };</script><iframe sandbox='allow-scripts' src='/inner'></iframe>";
+    let origin = serve(move |path, _, _| ok("text/html", "", if path == "/inner" { inner.as_bytes() } else { page.as_bytes() }));
+    assert_eq!(collect(&format!("{origin}/")), "cors:yes origin:null plain:no");
+}
+
+/// The answer follows the document's origin, not the URL it shows.
+#[test]
+fn a_pushed_url_changes_no_answer() {
+    expect(r#"
+        pushed: async () => {
+          await image('/own.png?before-push');
+          try { history.pushState(null, '', 'OTHER/there'); } catch (e) {}
+          const answers = [];
+          for (const url of ['/own.png?after-push', 'OTHER/plain.png?after-push', 'OTHER/cors.png?after-push']) {
+            const img = await image(url), c = canvas(); c.getContext('2d').drawImage(img, 0, 0); answers.push(may(() => c.toDataURL()));
+          }
+          answers.push(await image('OTHER/cors.png?pushed-cors', 'anonymous').then(i => { const c = canvas(); c.getContext('2d').drawImage(i, 0, 0); return may(() => c.toDataURL()); }, () => 'refused'));
+          return answers.join(',');
+        }"#,
+        "pushed:yes,no,no,yes");
+}
+
+/// The origin goes with the object itself, whatever is done to its
+/// prototype; a proxy or an heir of it is not an image source.
+#[test]
+fn only_the_object_itself_names_its_pixels() {
+    expect(r#"
+        slots: async () => {
+          const bitmap = await createImageBitmap(await image('OTHER/plain.png?slot')), out = [];
+          const off = new (class extends OffscreenCanvas {})(20, 10); off.getContext('2d').drawImage(bitmap, 0, 0);
+          const draw = source => { const c = canvas(); try { c.getContext('2d').drawImage(source, 0, 0); } catch (e) { return e.name; } return may(() => c.toDataURL()); };
+          const make = f => { try { f(); return 'made'; } catch (e) { return e.name; } };
+          out.push(make(() => new ImageBitmap()), make(() => Reflect.construct(ImageBitmap, [], Array)));
+          out.push(draw(off), draw(new Proxy(off, {})), draw(Object.create(bitmap)), draw(new Proxy(bitmap, {})));
+          Object.setPrototypeOf(bitmap, {});
+          Object.setPrototypeOf(off, {});
+          out.push(draw(bitmap), draw(off));
+          return out.join(',');
+        },
+        cloned: async () => {
+          const theirs = await createImageBitmap(await image('OTHER/plain.png?clone')), own = await createImageBitmap(await image('/own.png?clone'));
+          let refused; try { structuredClone(theirs); refused = 'cloned'; } catch (e) { refused = e.name; }
+          const c = canvas(); c.getContext('2d').drawImage(structuredClone(own), 0, 0);
+          return refused + ',' + may(() => c.toDataURL());
+        },
+        adopted: async () => {
+          const img = await image('OTHER/plain.png?adopt'), c = canvas(), x = c.getContext('2d'); x.drawImage(img, 0, 0);
+          const other = document.implementation.createHTMLDocument(); other.body.appendChild(other.adoptNode(c));
+          const there = may(() => c.toDataURL());
+          document.body.appendChild(document.adoptNode(c)); c.remove();
+          const fresh = []; for (let i = 0; i < 200; i++) { const n = canvas(); fresh.push(may(() => n.toDataURL())); }
+          return there + ',' + may(() => c.toDataURL()) + ',' + (fresh.every(v => v === 'yes') ? 'clean' : 'dirty');
+        },
+        webgl: async () => {
+          const img = await image('OTHER/plain.png?gl'), flat = canvas(); flat.getContext('2d').drawImage(img, 0, 0);
+          const moved = canvas(); moved.getContext('bitmaprenderer').transferFromImageBitmap(await createImageBitmap(img));
+          const sources = [flat, moved, await createImageBitmap(img)], out = [];
+          const gl = canvas().getContext('webgl2'); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture()); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 20, 10, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          gl.bindTexture(gl.TEXTURE_3D, gl.createTexture()); gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 20, 10, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          for (const s of sources) for (const upload of [
+              () => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, s),
+              () => gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 20, 10, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, s),
+              () => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 20, 10, 1, gl.RGBA, gl.UNSIGNED_BYTE, s)]) {
+            try { upload(); out.push('uploaded'); } catch (e) { out.push(e.name); }
+          }
+          const drawn = canvas().getContext('webgl'); drawn.clearColor(0, 1, 0, 1); drawn.clear(drawn.COLOR_BUFFER_BIT);
+          const c = canvas(); c.getContext('2d').drawImage(drawn.canvas, 0, 0);
+          return (out.every(v => v === 'SecurityError') ? 'refused' : out.join('/')) + ',' + may(() => c.toDataURL()) + ',' + c.getContext('2d').getImageData(1, 1, 1, 1).data[1];
+        }"#,
+        "adopted:no,no,clean cloned:DataCloneError,yes slots:TypeError,TypeError,no,TypeError,TypeError,TypeError,no,no webgl:refused,yes,255");
+}
+
+/// Not correct behaviour, only unchanged: a parent cannot draw what a
+/// same-origin frame made (a bitmap, an offscreen canvas); it throws.
+#[test]
+fn bitmaps_of_a_same_origin_frame_keep_their_answer() {
+    expect(r#"
+        frameBitmaps: async () => {
+          const frame = document.createElement('iframe');
+          const ready = loaded(frame); frame.src = '/frame.html'; document.body.appendChild(frame); await ready;
+          const theirs = frame.contentWindow, out = [];
+          const made = [await theirs.createImageBitmap(new theirs.ImageData(20, 10)), new theirs.OffscreenCanvas(20, 10)];
+          for (const source of made) {
+            const c = canvas();
+            try { c.getContext('2d').drawImage(source, 0, 0); out.push(may(() => c.toDataURL())); } catch (e) { out.push(e.name); }
+          }
+          return out.join(',');
+        }"#,
+        "frameBitmaps:TypeError,TypeError");
+}
+
+/// The second request, made when a CORS request is refused, carries no
+/// cookie and no `Origin`, and what it brings is not read.
+#[test]
+fn a_refused_cors_request_is_retried_without_cookies() {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    // Another origin of the same site (another port): cookies reach it.
+    let other = serve_headers(move |path, header, _| {
+        log.lock().unwrap().push(format!("{path} cookie={} origin={}", header("cookie").unwrap_or("-"), header("origin").map_or("-", |_| "sent")));
+        ok("image/png", "", PNG)
+    });
+    let page = format!("<!doctype html><body><script>{LIBRARY}</script><script>main({{control: () => image('{other}/plain.png').then(() => 'ok'), refused: async () => {{ const i = await image('{other}/refused.png', 'anonymous'), c = canvas(); c.getContext('2d').drawImage(i, 0, 0); return may(() => c.toDataURL()); }}}})</script>");
+    let origin = serve(move |_, _, _| ok("text/html", "Set-Cookie: seen=1; Path=/\r\n", page.as_bytes()));
+    assert_eq!(collect(&format!("{origin}/")), "control:ok refused:no");
+    let asked = asked.lock().unwrap().join(", ");
+    assert!(asked.contains("/plain.png cookie=seen=1"), "{asked}");
+    assert!(asked.contains("/refused.png cookie=- origin=sent, /refused.png cookie=- origin=-"), "{asked}");
 }
