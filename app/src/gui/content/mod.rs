@@ -272,7 +272,8 @@ pub enum ToContent {
     /// Read the manifest and icon links ("Add to home screen").
     ShortcutLinks,
     /// Show the reader view (about:reader?url=source) of the page at `source`.
-    ShowReader { source: Url, push_history: bool },
+    /// `client`: who asked, the user only when the browser's own UI did.
+    ShowReader { source: Url, push_history: bool, client: rabbithole_engine::net::Initiator },
     Settings(ContentSettings),
     /// Render the page to a PDF file.
     PrintPdf(PathBuf),

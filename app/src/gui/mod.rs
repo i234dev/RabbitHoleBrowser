@@ -1729,6 +1729,10 @@ impl App {
         if url.scheme == "about" && url.path == "newtab" {
             return self.navigate_tab(idx, "about:home", push_history);
         }
+        if url.scheme == "about" && url.path == "reader" {
+            self.show_reader_view(idx, &url, push_history, req.client().clone());
+            return;
+        }
         if url.scheme == "about" && url.path != "home" {
             self.show_about_page(idx, &url, push_history);
             return;
@@ -1819,21 +1823,33 @@ impl App {
         }
     }
 
+    /// The reader view `about` names, asked for by `client`. It is extracted
+    /// from the page on its content thread.
+    fn show_reader_view(&mut self, idx: usize, about: &Url, push_history: bool, client: Initiator) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let Some(source) = reader_page::source_of(about, &client) else {
+            self.set_status("This link requires an explicit selection.");
+            return;
+        };
+        // The reader fetches the source: in the source site's renderer.
+        if sites::active() && !self.ensure_process(idx, Some(sites::key_for_url(&source))) {
+            self.set_status(site_navigation::Notice::Full.hint());
+            return;
+        }
+        self.tabs[idx].send(ToContent::ShowReader { source, push_history, client });
+    }
+
     pub(crate) fn show_about_page(&mut self, idx: usize, url: &Url, push_history: bool) {
         self.show_about_page_with(idx, url, push_history, None)
     }
 
     fn show_about_page_with(&mut self, idx: usize, url: &Url, push_history: bool, notice: Option<&str>) {
         if url.path == "reader" {
-            // Extracted from the page on its content thread.
-            if let (true, Some(source)) = (idx < self.tabs.len(), reader_page::source_of(url)) {
-                // The reader fetches the source: in the source site's renderer.
-                if sites::active() && !self.ensure_process(idx, Some(sites::key_for_url(&source))) {
-                    self.set_status(site_navigation::Notice::Full.hint());
-                    return;
-                }
-                self.tabs[idx].send(ToContent::ShowReader { source, push_history });
-            }
+            // Shown again: for whoever asked the first time.
+            let shown = self.tabs.get(idx).filter(|tab| tab.current_url.as_ref() == Some(url)).map(|tab| tab.source_at(tab.index).client);
+            self.show_reader_view(idx, url, push_history, shown.unwrap_or(Initiator::Browser));
             return;
         }
         if url.path == "text" {
