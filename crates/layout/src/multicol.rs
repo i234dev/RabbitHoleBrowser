@@ -595,6 +595,14 @@ struct LineInfo {
     widows: u16,
 }
 
+impl LineInfo {
+    /// Would a break before this line leave fewer lines than `orphans`
+    /// before it or `widows` after it (CSS Fragmentation 3 §3.3)?
+    fn breaks_the_block_badly(self) -> bool {
+        self.idx > 0 && (self.idx < u32::from(self.orphans) || self.count - self.idx < u32::from(self.widows))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Ev {
     /// A fragmentable block container begins (its border edge).
@@ -911,6 +919,8 @@ struct Plan {
     violated: bool,
     /// A break left fewer lines than `orphans` / `widows` asked for.
     orphaned: bool,
+    /// A column ends between two such lines: taller ones avoid it.
+    stretch: bool,
     /// Containers kept whole in their column (`break-inside: avoid` that
     /// fits), by event index.
     locked: Vec<bool>,
@@ -1033,6 +1043,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
     let mut used = 0usize;
     let mut violated = false;
     let mut orphaned = false;
+    let mut stretch = false;
     let mut locked = vec![false; n];
     // Matching container boundary, or the parent of a leaf.
     let mut ends = vec![usize::MAX; n];
@@ -1300,11 +1311,24 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     // along breaks inside the container's padding.)
                     let glue = i > a && matches!(evs[i - 1], Ev::Start { edge: true, .. }) && at_column_top(g, pos[i - 1]);
                     violated |= avoid_before || glue || inside_avoid(evs, a, i);
-                    orphaned |= line.is_some_and(|l| l.idx > 0 && (l.idx < u32::from(l.orphans) || l.count - l.idx < u32::from(l.widows)));
+                    orphaned |= line.is_some_and(LineInfo::breaks_the_block_badly);
                     let target = if skip_short_row(g, t, bt - t) { g.start(g.per_row) } else { g.end(k) };
                     let _ = push(i, t, target, &mut off, &mut struts, &mut pushes, &mut pos);
                 } else if skip_short_row(g, t, bt - t) {
                     let _ = push(i, t, g.start(g.per_row), &mut off, &mut struts, &mut pushes, &mut pos);
+                } else if let Some(l) = line.filter(|l| force_at != i && l.breaks_the_block_badly() && at_column_start(g, t)) {
+                    // The column before ends exactly between two lines
+                    // that `orphans` or `widows` keep together. (Moving
+                    // the whole block is not worth breaking against an
+                    // `avoid`, CSS Fragmentation 3 §4.4.)
+                    let movable = |j: &usize| *j >= a && !evs[a..*j].iter().rev().take_while(|e| matches!(e, Ev::Start { .. })).any(|e| matches!(e, Ev::Start { avoid_before: true, .. }));
+                    if let Some(j) = line_break(evs, &pos, g, a, i, g.col(t) - 1, l).filter(movable) {
+                        shortfall = shortfall.min(bt - t);
+                        backtrack(j, &mut i, &mut off, &offsets, &mut placed, &placed_at, &mut struts, &mut pushes, &mut force_at, &mut pos);
+                        continue;
+                    }
+                    shortfall = shortfall.min((bt - t).max(EPS));
+                    stretch = true;
                 }
                 if force_at == i {
                     force_at = usize::MAX;
@@ -1380,7 +1404,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         i += 1;
     }
     struts.truncate(n);
-    Plan { struts, used, shortfall, off, violated, orphaned, locked }
+    Plan { struts, used, shortfall, off, violated, orphaned, stretch, locked }
 }
 
 /// Does flow position `t` start a column (or the set)?
@@ -2818,9 +2842,9 @@ fn choose_height(evs: &[Ev], clipped: &[bool], a: usize, b: usize, y0: f32, phys
     let mut h = (total / n as f32).max(tallest).max(0.0).min(cap);
     let mut plan = paginate(evs, clipped, a, b, &geom(h), off);
     let mut rounds = 0;
-    // (A break against `break-*: avoid` is also avoided when a taller
-    // column can.)
-    while (plan.used > n || (plan.violated && h < total)) && plan.shortfall.is_finite() && h < cap && rounds < 64 {
+    // (A break against `break-*: avoid`, `orphans` or `widows` is also
+    // avoided when a taller column can.)
+    while (plan.used > n || ((plan.violated || plan.orphaned || plan.stretch) && h < total)) && plan.shortfall.is_finite() && h < cap && rounds < 64 {
         rounds += 1;
         h = (h + plan.shortfall.max(0.05)).min(cap);
         plan = paginate(evs, clipped, a, b, &geom(h), off);

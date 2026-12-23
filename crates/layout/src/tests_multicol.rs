@@ -1427,3 +1427,13 @@ fn what_overflows_a_definite_height_does_not_move_what_follows() {
     let tree = fx.layout();
     assert_eq!(fx.rect(&tree, "n"), Rect::new(0.0, 70.0, 50.0, 20.0));
 }
+
+#[test]
+fn balancing_grows_the_columns_to_honour_widows() {
+    // Four one-line columns would break both paragraphs against their
+    // widows (CSS Fragmentation 3 §4.4).
+    let fx = Fx::new(r#"<div id=mc style="columns:4; width:200px; column-gap:0; widows:2; orphans:1; line-height:20px">
+        <div>x<br>x</div><div>x<br>x</div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "mc").h, 40.0);
+}
