@@ -6073,8 +6073,6 @@ pub(crate) mod tests {
         assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
     }
 
-    /// A frame's process opens a tab only for input just sent to it, one
-    /// each, as the frame's own document.
     #[test]
     fn only_a_press_opens_a_tab_from_a_frames_process() {
         use crate::gui::content::{KeyInput, TouchPhase};
@@ -6117,6 +6115,8 @@ pub(crate) mod tests {
         assert_eq!(opens(vec![key("Enter")]), 1, "Enter");
     }
 
+    /// A frame's process opens a tab only for input just sent to it, one
+    /// each, as the frame's own document.
     #[test]
     fn what_a_frames_process_claims_of_a_new_tab_is_not_taken() {
         let (cfg, _jar) = cfg_with_jar();
