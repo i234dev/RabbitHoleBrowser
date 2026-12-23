@@ -38,7 +38,30 @@ pub(crate) fn referrer_source(document_url: Url) -> Url {
         }
     }
     let moved = crate::host::try_state().and_then(|s| s.try_borrow().ok().and_then(|s| s.location_override.clone()));
-    moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| u.origin() == document_url.origin()).unwrap_or(document_url)
+    moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| can_rewrite_url(&document_url, u)).unwrap_or(document_url)
+}
+
+/// HTML "can have its URL rewritten": whether a document at `document`
+/// may take `target` as its URL without a navigation (`pushState`,
+/// `replaceState`, history traversal).
+pub fn can_rewrite_url(document: &Url, target: &Url) -> bool {
+    if document.scheme != target.scheme || document.username != target.username || document.password != target.password
+        || document.has_host != target.has_host || document.host != target.host || document.port != target.port
+    {
+        return false;
+    }
+    match document.scheme.as_str() {
+        "http" | "https" => true,
+        "file" => document.path == target.path,
+        _ => document.path == target.path && document.query == target.query,
+    }
+}
+
+/// Throw the SecurityError of a history URL change the document may not make.
+fn refuse_url_change(realm: &mut Realm, method: &str, url: &str) -> rabbithole_js::Value {
+    let document = with_env(|env| env.document_url());
+    crate::misc::dom_exception(realm, "SecurityError", &format!(
+        "Failed to execute '{method}' on 'History': A history state object with URL '{url}' cannot be created in a document with URL '{document}'."))
 }
 
 /// A request made by a document without a network URL (about:blank,
@@ -375,10 +398,17 @@ fn hist_update(realm: &mut Realm, args: &[Value], push: bool) -> JsResult<Value>
     let st_val = arg(args, 0);
     let url = arg_str_opt(realm, args, 2)?;
     let current = current_url();
+    let method = if push { "pushState" } else { "replaceState" };
     let target = match url {
-        Some(u) => current.join(&u).unwrap_or(current),
+        Some(u) => match current.join(&u) {
+            Some(target) => target,
+            None => return Err(refuse_url_change(realm, method, &u)),
+        },
         None => current,
     };
+    if !can_rewrite_url(&with_env(|env| env.document_url()), &target) {
+        return Err(refuse_url_change(realm, method, &target.to_string()));
+    }
     let href = target.to_string();
     record_url_change(realm, &href, !push, st_val);
     state().borrow_mut().location_override = Some(href.clone());
@@ -397,6 +427,10 @@ pub(crate) fn history_traverse_native(realm: &mut Realm, _this: Value, args: &[V
     let value = arg(args, 1);
     let url = arg_str(realm, args, 2)?;
     let Some(target) = current_url().join(&url) else { return Ok(Value::Undefined) };
+    // The URL comes from script objects: check it like a new one.
+    if !can_rewrite_url(&with_env(|env| env.document_url()), &target) {
+        return Err(refuse_url_change(realm, "go", &target.to_string()));
+    }
     root_value(realm, &value);
     let href = target.to_string();
     let st = state();

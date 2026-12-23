@@ -1477,6 +1477,9 @@ impl HostEnv for EngineEnv<'_> {
         }
     }
     fn history_url_changed(&mut self, url: &str) {
+        if !Url::parse(url).is_some_and(|url| rabbithole_script::can_rewrite_url(&self.page.url, &url)) {
+            return;
+        }
         self.engine.frames.borrow_mut().history_url_changed(self.page.frame_id, url);
         let current = &self.page.url;
         if current.is_http() {
@@ -3261,7 +3264,7 @@ impl Engine {
     pub fn navigate_fragment(&self, page: &mut Page, url: Url, push: bool, traversal: bool) -> Option<ScriptOutcome> {
         let current = page.location_url();
         if !traversal && current.without_fragment() != url.without_fragment() { return None; }
-        if traversal && current.origin() != url.origin() { return None; }
+        if traversal && !rabbithole_script::can_rewrite_url(&page.url, &url) { return None; }
         let old = current.to_string();
         if self.scripting {
             self.ensure_script_host(page);
@@ -3567,7 +3570,9 @@ impl Page {
     }
 
     pub fn location_url(&self) -> Url {
-        self.script.host.as_ref().and_then(|h| h.location_override()).and_then(|u| Url::parse(&u)).unwrap_or_else(|| self.url.clone())
+        self.script.host.as_ref().and_then(|h| h.location_override()).and_then(|u| Url::parse(&u))
+            .filter(|u| rabbithole_script::can_rewrite_url(&self.url, u))
+            .unwrap_or_else(|| self.url.clone())
     }
 
     /// Same-document URL changes and `history` traversals the page's

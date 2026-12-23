@@ -137,6 +137,7 @@ mod tests_webgl_color_types;
 
 pub use env::{AuxWindowOpen, ScrollBehavior, FormSubmissionValue, HostEnv, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
 pub use windows::PopupGeometry;
+pub use window::can_rewrite_url;
 pub use host::{NodeRef, SessionChange, TargetKey};
 pub use rabbithole_js::exclude_from_watchdog;
 pub use rabbithole_js as js;
@@ -1936,7 +1937,7 @@ impl ScriptHost {
         }
         self.location_override()
             .and_then(|href| rabbithole_net::Url::parse_absolute(&href))
-            .filter(|url| url.origin() == document_url.origin())
+            .filter(|url| can_rewrite_url(&document_url, url))
             .unwrap_or(document_url)
     }
 

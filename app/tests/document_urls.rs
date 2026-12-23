@@ -1,0 +1,141 @@
+//! The tab's address through the real UI, with one
+//! process and with renderer processes. Loopback only.
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[path = "support/scratch.rs"]
+mod scratch;
+use scratch::scratch_dir;
+
+const APP: &str = r#"<!doctype html><title>app</title><body><iframe></iframe><script>
+window.tried = () => ['pushState', 'replaceState'].map(method => {
+  try { history[method](null, '', '$B/elsewhere'); return 'changed'; } catch (e) { return e.name; }
+}).join();
+window.kid = () => document.querySelector('iframe').contentWindow;
+</script>"#;
+
+/// Moves its own URL while it is still being parsed.
+const HEAD: &str = r#"<!doctype html><head><title>head</title><script>history.pushState(null, '', '/head-moved')</script></head><body>"#;
+
+fn serve() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let path = head.split(' ').nth(1).unwrap_or("");
+                if path == "/redirect" {
+                    let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: /head\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
+                let body = if path.starts_with("/head") { HEAD.to_string() } else { APP.replace("$B", &format!("http://localhost:{port}")) };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    port
+}
+
+fn session(multiprocess: &str, script: &str) {
+    session_in(&scratch_dir("document-urls").0, multiprocess, script);
+}
+
+/// A session with the profile in `dir`.
+fn session_in(dir: &Path, multiprocess: &str, script: &str) {
+    let (file, out) = (dir.join("script"), dir.join("out"));
+    fs::write(&file, script).unwrap();
+    let log = File::create(&out).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rabbithole"))
+        .arg("ui-session").arg(&file)
+        .env("RH_MULTIPROCESS", multiprocess)
+        .env("RH_DISK_CACHE", "0")
+        .env("RABBITHOLE_PROFILE", dir.join("profile"))
+        .env("TMPDIR", dir).env("TEMP", dir).env("TMP", dir)
+        .stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log)
+        .spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(150);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() { break status; }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("session timeout\n{}", fs::read_to_string(&out).unwrap());
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "{status}\n{}", fs::read_to_string(&out).unwrap());
+}
+
+// Each `expect-eval 1 1` is a round trip to the document: what it sent
+// before has reached the browser when the answer arrives.
+
+/// A refused history change leaves the tab's address; a permitted one moves it.
+fn address(multiprocess: &str) {
+    let port = serve();
+    session(multiprocess, &format!("open http://127.0.0.1:{port}/app\n\
+wait-load 20\n\
+expect-eval tried() SecurityError,SecurityError\n\
+expect-eval 1 1\n\
+expect-url http://127.0.0.1:{port}/app\n\
+eval history.pushState(null, '', '/moved')\n\
+expect-eval 1 1\n\
+expect-url http://127.0.0.1:{port}/moved\n\
+eval history.back()\n\
+wait-eval location.pathname /app\n\
+expect-eval 1 1\n\
+expect-url http://127.0.0.1:{port}/app\n"));
+}
+
+#[test]
+fn single_process_address_follows_only_permitted_url_changes() {
+    address("0");
+}
+
+#[test]
+fn renderer_process_address_follows_only_permitted_url_changes() {
+    address("1");
+}
+
+/// A URL change made while the page loads reaches the tab: the committed
+/// address is known by then, also after a redirect or a navigation.
+fn while_loading(multiprocess: &str) {
+    let port = serve();
+    let moved = |open: &str| format!("{open}\n\
+wait-load 20\n\
+wait-eval location.pathname /head-moved\n\
+expect-eval 1 1\n\
+expect-url http://127.0.0.1:{port}/head-moved\n");
+    session(multiprocess, &[
+        moved(&format!("open http://127.0.0.1:{port}/head")),
+        format!("open http://127.0.0.1:{port}/app\nwait-load 20\n"),
+        moved(&format!("open http://127.0.0.1:{port}/redirect")),
+        format!("open http://127.0.0.1:{port}/app\nwait-load 20\n"),
+        moved("eval location.assign('/head?again')"),
+    ].concat());
+}
+
+#[test]
+fn single_process_address_follows_url_changes_made_while_loading() {
+    while_loading("0");
+}
+
+#[test]
+fn renderer_process_address_follows_url_changes_made_while_loading() {
+    while_loading("1");
+}
