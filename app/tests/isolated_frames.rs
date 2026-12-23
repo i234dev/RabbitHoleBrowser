@@ -657,6 +657,12 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let mut content_type = "Content-Type: text/html\r\n";
     let body = match path {
         "/ref-owner" => REFERRER_OWNER.replace("$B", &format!("http://localhost:{port}")),
+        "/ref-tab-owner" => format!(r#"<!doctype html><body style="margin:0">
+            <iframe src="http://localhost:{port}/ref-tabframe" style="position:absolute;left:0;top:0;width:400px;height:300px;border:0"></iframe>"#),
+        "/ref-tabframe" => format!(r#"<!doctype html><body style="margin:0">
+            <a target=_blank href="http://localhost:{port}/ref-tab-1" style="display:block;height:30px">no policy</a>
+            <a target=_blank href="http://localhost:{port}/ref-tab-2" rel=noreferrer style="display:block;height:30px">noreferrer</a>
+            <script>history.pushState(null, '', '/ref-tabframe-pushed')</script>"#),
         "/ref-blank" => "<!doctype html><p>blank".into(),
         p if p.starts_with("/ref-self?") => format!(r#"<!doctype html><a id=a href="http://127.0.0.1:{port}/ref-hit-{n}" {attr}>x</a>
             <script>history.pushState(null, '', '/ref-self-pushed?{n}'); a.click()</script>"#,
@@ -1667,6 +1673,30 @@ fn check_frame_referrers(multiprocess: &str) {
         requests.iter().find(|r| r.path == path).and_then(|r| r.referer.clone())
     }).collect();
     assert_eq!(sent, expected, "{report}");
+}
+
+// A tab a frame's link opens after the frame's `pushState`, with and without
+// `rel=noreferrer`.
+fn check_frame_tab_referrers(multiprocess: &str) {
+    let (report, port, requests) = loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+        let script = dir.join("script");
+        let steps = "open $A/ref-tab-owner\nwait-load 20\nwait 2\nclick 20 15\nwait 2\nexpect-tabs 2\ntab 0\nwait 1\nclick 20 45\nwait 2\nexpect-tabs 3\n";
+        fs::write(&script, sites(steps, port)).unwrap();
+        cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+    }, |_| {}));
+    let sent: Vec<_> = ["/ref-tab-1", "/ref-tab-2"].iter()
+        .map(|path| requests.iter().find(|r| r.path == *path).map(|r| r.referer.clone())).collect();
+    assert_eq!(sent, [Some(Some(format!("http://localhost:{port}/ref-tabframe-pushed"))), Some(None)], "{report}");
+}
+
+#[test]
+fn desktop_remote_frame_tab_keeps_the_referrer_of_the_pushed_address() {
+    check_frame_tab_referrers("1");
+}
+
+#[test]
+fn desktop_local_frame_tab_keeps_the_referrer_of_the_pushed_address() {
+    check_frame_tab_referrers("0");
 }
 
 #[test]
