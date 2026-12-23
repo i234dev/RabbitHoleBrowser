@@ -1407,6 +1407,7 @@ impl Engine {
 
     /// Rebuild the display list if layout or paint inputs changed.
     pub fn flush_display_list(&self, page: &mut Page) {
+        self.drop_forced_contents(page);
         self.flush_layout(page);
         self.update_content_relevancy(page);
         self.scroll_anchoring(page);

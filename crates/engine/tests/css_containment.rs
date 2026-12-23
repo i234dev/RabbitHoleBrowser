@@ -267,3 +267,18 @@ fn a_search_picks_up_changes_it_cannot_pin_on_elements() {
         assert_eq!(found, 1);
     }
 }
+
+#[test]
+fn hidden_contents_have_geometry_when_asked_and_are_not_painted() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0 } #o { content-visibility: hidden; width: 100px; height: 100px } .c { height: 20px; margin-left: 5px; width: 30px }</style>\
+         <div id=o><div class=c id=a>one</div><div style='content-visibility: hidden'><div class=c id=b>two</div></div></div><div id=after>after</div>",
+    );
+    let js = "[a.offsetLeft, a.offsetWidth, a.getClientRects().length, b.getBoundingClientRect().height, o.offsetHeight, after.offsetTop].join()";
+    assert_eq!(eval(&e, &mut page, js), "5,30,1,20,100,100");
+    // A change is seen at once.
+    assert_eq!(eval(&e, &mut page, "a.style.width = '40px'; String(a.offsetWidth)"), "40");
+    e.flush_display_list(&mut page);
+    assert_eq!(page.find_text(&page.fonts, "one").len(), 0);
+    assert_eq!(page.find_text(&page.fonts, "after").len(), 1);
+}

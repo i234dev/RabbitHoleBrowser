@@ -322,6 +322,32 @@ impl Engine {
         }
     }
 
+    /// The same for contents hidden by `content-visibility: hidden`: they
+    /// stay laid out, though never painted, until the next frame.
+    pub(crate) fn lay_out_hidden(&self, page: &mut Page, node: NodeId) {
+        let mut added = false;
+        let mut cur = page.doc.flat_parent(node);
+        while let Some(a) = cur {
+            if page.styles.get(a).is_some_and(|s| s.content_visibility_hidden && !s.content_visibility_auto) {
+                added |= page.doc.forced_contents.insert(a);
+            }
+            cur = page.doc.flat_parent(a);
+        }
+        if added {
+            page.incr.invalidate_layout();
+            self.flush_layout(page);
+        }
+    }
+
+    /// Leave hidden contents out again, before anything is painted or
+    /// hit tested.
+    pub(crate) fn drop_forced_contents(&self, page: &mut Page) {
+        if !page.doc.forced_contents.is_empty() {
+            page.doc.forced_contents.clear();
+            page.incr.invalidate_layout();
+        }
+    }
+
     /// [`Page::fragment_scroll`] to a target that may be in skipped contents.
     pub fn fragment_scroll(&self, page: &mut Page, fragment: &str) -> Option<f32> {
         if page.incr.has_content_auto {

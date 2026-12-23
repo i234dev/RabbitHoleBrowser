@@ -667,7 +667,7 @@ impl<'a> Builder<'a> {
         let style = &prepared.style;
         let children = match prepared.tag {
             "input" | "select" | "textarea" => self.build_control_children(node, prepared.tag, style),
-            _ if style.content_visibility_hidden => Vec::new(),
+            _ if style.content_visibility_hidden && !self.ctx.doc.forced_contents.contains(&node) => Vec::new(),
             "img" => self.build_alt_text(style, prepared.image_alt),
             "frameset" => self.build_frameset_children(node, style),
             _ => self.build_children(node, style, prepared.kind == BoxKind::TableRow),
@@ -871,7 +871,7 @@ impl<'a> Builder<'a> {
             "input" => !matches!(input_type(doc, node).as_str(), "checkbox" | "radio"),
             _ => false,
         };
-        let no_generated = no_generated || style.content_visibility_hidden || image_alt.is_some();
+        let no_generated = no_generated || style.content_visibility_hidden && !doc.forced_contents.contains(&node) || image_alt.is_some();
         let marker_box = inside_marker_image.zip(style.list_style_image.as_deref()).map(|((w, h), image)| {
             let mut s = ComputedStyle::inherit_from(&style);
             s.display = Display::Inline;

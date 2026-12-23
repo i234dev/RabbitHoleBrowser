@@ -922,8 +922,9 @@ impl EngineEnv<'_> {
     /// out when it is in them.
     fn layout_for_geometry(&mut self, node: NodeId) {
         self.ensure_layout();
-        if self.page.incr.has_content_auto && self.page.client_rect_of(node).is_none() {
+        if self.page.client_rect_of(node).is_none() {
             self.engine.lay_out_skipped(self.page, node);
+            self.engine.lay_out_hidden(self.page, node);
         }
     }
 
