@@ -220,3 +220,11 @@ fn table_cells_ignore_min_and_max_height() {
         <table><tr><td class=c style='max-height: 5px'>x</td></tr></table>";
     assert_eq!(offsets(html, ".c", "Height"), "20 20");
 }
+
+#[test]
+fn an_empty_cell_does_not_move_the_baseline_of_its_row() {
+    let html = "<!doctype html><style>body { margin: 0 } table { border-spacing: 0 } td { padding: 0; height: 40px; vertical-align: baseline; line-height: 20px }</style>\
+        <table><tr><td class=c><span id=a>x</span></td><td></td></tr></table>";
+    assert_eq!(offsets(html, "#a", "Height"), "20");
+    assert_eq!(offsets(html, ".c", "Height"), "40");
+}

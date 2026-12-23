@@ -52,6 +52,8 @@ struct CellInfo {
 struct MeasuredCell {
     height: f32,
     baseline: f32,
+    /// An empty cell has no baseline to align its row with.
+    no_baseline: bool,
     /// Content with the cell's padding and borders, before any extra
     /// space from a specified minimum height.
     occupied_height: f32,
@@ -989,6 +991,7 @@ impl<'a> Layouter<'a> {
             measured.push(MeasuredCell {
                 height: cell.rect.h,
                 baseline,
+                no_baseline: cell_is_empty(cell) && cell.first_baseline().is_none(),
                 occupied_height: content_height + (cell.rect.h - cell.content_rect.h),
             });
         }
@@ -1012,14 +1015,14 @@ impl<'a> Layouter<'a> {
         }
         let baseline_aligned = |s: &ComputedStyle| !matches!(cell_vertical_align(s), VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom);
         for (i, info) in g.cells.iter().enumerate() {
-            if baseline_aligned(&cell_ref(b, info).style) {
+            if baseline_aligned(&cell_ref(b, info).style) && !measured[i].no_baseline {
                 row_base[info.row] = row_base[info.row].max(measured[i].baseline);
             }
         }
         let mut spanning = Vec::new();
         for (i, info) in g.cells.iter().enumerate() {
             let measurement = &measured[i];
-            let need = if baseline_aligned(&cell_ref(b, info).style) {
+            let need = if baseline_aligned(&cell_ref(b, info).style) && !measurement.no_baseline {
                 row_base[info.row] - measurement.baseline + measurement.height
             } else {
                 measurement.height
@@ -1161,6 +1164,7 @@ impl<'a> Layouter<'a> {
                 VerticalAlign::Top => 0.0,
                 VerticalAlign::Middle => slack / 2.0,
                 VerticalAlign::Bottom => slack,
+                _ if measurement.no_baseline => 0.0,
                 _ => base - measurement.baseline,
             };
             if shift.abs() > 0.001 {
@@ -1200,7 +1204,7 @@ impl<'a> Layouter<'a> {
                 continue;
             };
             let cells = || g.cells.iter().filter(|c| c.row == r).map(|c| cell_ref(b, c));
-            let aligned = cells().any(|c| baseline_aligned(&c.style));
+            let aligned = cells().any(|c| baseline_aligned(&c.style) && !(cell_is_empty(c) && c.first_baseline().is_none()));
             let base = if aligned { Some(row_base[r]) } else { cells().map(|c| c.content_rect.bottom() - row_y[r]).reduce(f32::max) };
             b.flex_baselines[set] = base.map_or(crate::tree::FLEX_BASELINE_UNSET, |base| (row_y[r] + base - b.rect.y).to_bits());
         }
