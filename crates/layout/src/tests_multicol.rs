@@ -1468,3 +1468,49 @@ fn the_last_row_of_a_broken_nested_multicol_keeps_the_full_height() {
     let rules = fx.find(&tree, "inner").col_rules.as_deref().unwrap();
     assert_eq!(rules.iter().map(|r| r.rect.h).collect::<Vec<_>>(), [100.0, 100.0]);
 }
+
+#[test]
+fn cloned_decorations_take_room_in_every_column() {
+    // CSS Fragmentation 3 §5.4: each fragment has its own 10px borders
+    // and 5px padding, so a column holds 70px of the 140px content.
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:100px; column-fill:auto">
+        <div id=c style="box-decoration-break:clone; border:solid; border-width:10px 0; padding:5px 0">
+            <div id=child style="height:140px"></div></div></div>
+        <div id=after></div>"#);
+    let tree = fx.layout();
+    let parts = |id| fx.pieces(&tree, id).iter().map(|r| (r.x, r.y, r.h)).collect::<Vec<_>>();
+    assert_eq!(parts("c"), [(0.0, 0.0, 100.0), (100.0, 0.0, 100.0)]);
+    assert_eq!(parts("child"), [(0.0, 15.0, 70.0), (100.0, 15.0, 70.0)]);
+}
+
+#[test]
+fn lines_break_inside_cloned_decorations() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; line-height:20px">
+        <div id=c style="box-decoration-break:clone; border:solid; border-width:10px 0">
+            x<br>x<br>x<br>x</div></div>"#);
+    let tree = fx.layout();
+    // Two lines in each column, between its own two borders.
+    let parts: Vec<_> = fx.pieces(&tree, "c").iter().map(|r| (r.x, r.y, r.h)).collect();
+    assert_eq!(parts, [(0.0, 0.0, 60.0), (100.0, 0.0, 60.0)]);
+}
+
+#[test]
+fn nothing_is_repeated_for_what_overflows_a_cloning_box() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:100px; column-fill:auto">
+        <div style="box-decoration-break:clone; border:solid; border-width:15px 0; height:70px">
+            <div id=child style="height:185px"></div></div></div>"#);
+    let tree = fx.layout();
+    let parts: Vec<_> = fx.pieces(&tree, "child").iter().map(|r| (r.x, r.y, r.h)).collect();
+    assert_eq!(parts, [(0.0, 15.0, 85.0), (100.0, 0.0, 100.0)]);
+}
+
+#[test]
+fn a_flex_item_grows_by_the_repeated_decorations() {
+    let fx = Fx::new(r#"<div style="columns:4; width:400px; column-gap:0; height:100px; column-fill:auto">
+        <div id=c style="display:flex; border:solid; border-width:10px 0; box-decoration-break:clone">
+            <div id=item style="height:320px; width:5px"></div></div></div>"#);
+    let tree = fx.layout();
+    let parts = |id| fx.pieces(&tree, id).iter().map(|r| (r.y, r.h)).collect::<Vec<_>>();
+    assert_eq!(parts("c"), [(0.0, 100.0); 4]);
+    assert_eq!(parts("item"), [(10.0, 80.0); 4]);
+}

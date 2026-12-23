@@ -2840,14 +2840,30 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     continue;
                 }
                 // (Unclipped across the column: shadows and outsets.)
-                let clip = Rect::new(piece.rect.x - 1.0e4, piece.rect.y, piece.rect.w + 2.0e4, piece.rect.h);
-                self.list.push(DisplayItem::PushClip(clip));
+                let clone = b.style.box_decoration_clone;
+                let geom = if clone {
+                    // Each fragment is a box of its own, with all its
+                    // borders, padding and shadows.
+                    let border = Rect::new(p.border.x, piece.rect.y - piece.dy, p.border.w, piece.rect.h);
+                    let inset = |outer: Rect, inner: Rect| {
+                        let (left, top) = (inner.x - outer.x, inner.y - outer.y);
+                        let (right, bottom) = (outer.right() - inner.right(), outer.bottom() - inner.bottom());
+                        Rect::new(border.x + left, border.y + top, (border.w - left - right).max(0.0), (border.h - top - bottom).max(0.0))
+                    };
+                    (border, inset(p.border, p.padding), inset(p.border, p.content))
+                } else {
+                    let clip = Rect::new(piece.rect.x - 1.0e4, piece.rect.y, piece.rect.w + 2.0e4, piece.rect.h);
+                    self.list.push(DisplayItem::PushClip(clip));
+                    (p.border, p.padding, p.content)
+                };
                 self.list.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, piece.dx, piece.dy]));
-                self.piece_geom = Some((p.border, p.padding, p.content));
+                self.piece_geom = Some(geom);
                 self.paint_background_and_border(b, skip_bg);
                 self.piece_geom = None;
                 self.list.push(DisplayItem::PopTransform);
-                self.list.push(DisplayItem::PopClip);
+                if !clone {
+                    self.list.push(DisplayItem::PopClip);
+                }
             }
             return;
         }
@@ -3237,9 +3253,18 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if matches!(s.display, rabbithole_style::Display::TableColumn | rabbithole_style::Display::TableColumnGroup) {
             return;
         }
+        // Each cloned fragment has an outline of its own.
+        match b.col_pieces.as_deref().filter(|_| s.box_decoration_clone) {
+            Some(p) => p.pieces.iter().for_each(|piece| self.paint_outline_at(b, piece.rect)),
+            None => self.paint_outline_at(b, b.rect),
+        }
+    }
+
+    fn paint_outline_at(&mut self, b: &LayoutBox, rect: Rect) {
+        let s = &b.style;
         let w = s.outline_width;
         let off = s.used_outline_offset();
-        let r = outline_rect(b.rect, w, off);
+        let r = outline_rect(rect, w, off);
         if !self.visible(&r) {
             return;
         }
