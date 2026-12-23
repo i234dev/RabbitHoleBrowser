@@ -107,6 +107,10 @@ document.getElementById('blank').click();\
 document.querySelector('form').submit();\
 fetch('/log', { method: 'POST', mode: 'no-cors', body: 'forbidden ' + out.join(' ') });\
 </script>".into()),
+        "/links" => (policy(query), html, "<!doctype html><body><a id=blank target=_blank href='/probe?popup'>x</a><script>\
+document.getElementById('blank').click();\
+fetch('/log', { method: 'POST', mode: 'no-cors', body: 'links clicked' });\
+</script>".into()),
         "/reloads" => (policy(query), html, "<!doctype html><script>location.reload()</script>".into()),
         "/reloaded" => (policy(query), html, "<!doctype html><script>fetch('/log', { method: 'POST', mode: 'no-cors', body: 'reloaded origin:' + self.origin })</script>".into()),
         _ => (String::new(), "text/plain", String::new()),
@@ -351,6 +355,26 @@ fn what_the_directive_does_not_allow_is_refused() {
     assert!(engine.take_page_navigation(&mut page).is_none(), "a form was submitted");
     assert!(!page_asked(&server, "/probe?popup"), "{:?}", server.asked.lock().unwrap());
     assert!(!page_asked(&server, "/submitted?"), "{:?}", server.asked.lock().unwrap());
+}
+
+/// A scripted click on a `target=_blank` link opens nothing without
+/// allow-popups, and does not navigate the document instead.
+#[test]
+fn a_scripted_link_click_opens_no_window_without_allow_popups() {
+    for (case, opens) in [("scripts", false), ("popups", true)] {
+        let server = serve();
+        let mut engine = engine(&server);
+        let mut page = load(&server, &mut engine, &format!("/links?{case}"));
+        assert_eq!(report(&server, &mut engine, &mut page, "links"), "clicked");
+        if opens {
+            run_until(&mut engine, &mut page, || page_asked(&server, "/probe?popup"));
+        }
+        for _ in 0..200 {
+            assert!(engine.tick(&mut page).navigation.or_else(|| engine.take_page_navigation(&mut page)).is_none(), "{case}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(page_asked(&server, "/probe?popup"), opens, "{case}: {:?}", server.asked.lock().unwrap());
+    }
 }
 
 #[test]
