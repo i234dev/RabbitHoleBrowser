@@ -3766,10 +3766,17 @@ impl AnimationState {
         for style in self.base.values() {
             crate::images::style_image_urls(style, visit);
         }
-        let transitions = self.transitions.iter().flat_map(|t| [&t.from, &t.to]);
-        let css = self.animations.iter().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(_, v)| v));
-        let script = self.script_frames.values().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(_, v)| v));
-        for value in transitions.chain(css).chain(script) {
+        let transitions = self.transitions.iter().flat_map(|t| [(&t.prop, &t.from), (&t.prop, &t.to)]);
+        let css = self.animations.iter().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(p, v)| (p, v)));
+        let script = self.script_frames.values().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(p, v)| (p, v)));
+        for (prop, value) in transitions.chain(css).chain(script) {
+            // (Mask images are asked for, and kept, under names of their own.)
+            if matches!(prop, Prop::MaskImage) {
+                if let Val::Imgs(list) = value {
+                    list.iter().for_each(|i| i.for_each_url(&mut |u| visit(&crate::images::mask_key(u))));
+                }
+                continue;
+            }
             match value {
                 Val::Img(i) => i.for_each_url(visit),
                 Val::Imgs(list) => list.iter().for_each(|i| i.for_each_url(visit)),

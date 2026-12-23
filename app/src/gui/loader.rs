@@ -133,6 +133,8 @@ pub fn spawn(job: LoadJob, deliver: impl Fn(LoadResult) + Send + 'static, downlo
 }
 
 fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEvent)) {
+    // (A navigation or a reload asks again for what could not be fetched.)
+    job.loader.retry_failed_images();
     let result = match job.response {
         Some(response) => {
             if rabbithole_engine::is_download(response.header("content-disposition"), &response.content_type) {
@@ -147,11 +149,11 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
             job.loader.load_request(&job.request, job.viewport)
         }
     };
-    let mut deferred: Option<(Url, Vec<ScriptSource>)> = None;
+    let mut deferred: Option<(Url, Vec<ScriptSource>, Loader)> = None;
     let (outcome, download) = match result {
         Ok(Loaded::Page(p)) => {
             if job.loader.defer_scripts {
-                deferred = Some((p.url.clone(), p.scripts.clone()));
+                deferred = Some((p.url.clone(), p.scripts.clone(), p.bind_loader(&job.loader)));
             }
             (Ok(LoadOutcome::Page(Box::new(p))), None)
         }
@@ -161,8 +163,8 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
         Err(e) => (Err(e.to_string()), None),
     };
     deliver(LoadResult::Loaded(outcome));
-    if let Some((page_url, mut scripts)) = deferred {
-        job.loader.fetch_non_async_script_sources(&page_url, &mut scripts);
+    if let Some((page_url, mut scripts, loader)) = deferred {
+        loader.fetch_non_async_script_sources(&page_url, &mut scripts);
         deliver(LoadResult::Scripts(scripts));
     }
     if let Some(stream) = download {

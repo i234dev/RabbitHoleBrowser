@@ -103,6 +103,22 @@ mod tests {
         Url::parse_absolute(value).unwrap()
     }
 
+    /// What script host requests rely on: one that names nobody is an opaque
+    /// document's, never the browser's or the user's.
+    #[test]
+    fn a_request_without_a_client_is_an_opaque_documents() {
+        let target = url("https://target.test/");
+        let request = Request::get(target.clone());
+        for client in [request.client(), &Initiator::default()] {
+            assert_eq!(*client, Initiator::Opaque(None));
+            assert_ne!(*client, Initiator::Browser);
+            assert_eq!(client.origin().as_deref(), Some("null"));
+            assert_eq!(crate::fetch::fetch_site(client, &target), "cross-site");
+            assert!(!client.is_secure() && !crate::may_load_file(client));
+        }
+        assert_eq!(crate::fetch::fetch_site(&Initiator::Browser, &target), "none");
+    }
+
     #[test]
     fn a_referrer_names_the_initiator_only_while_nothing_else_has() {
         let target = url("https://target.test/");

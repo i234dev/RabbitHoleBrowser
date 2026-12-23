@@ -23,6 +23,21 @@ fn sites(template: &str, port: u16) -> String {
         .replace("$C", &format!("http://next.localhost:{port}"))
 }
 
+const CANVAS_PICTURE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='20' height='10'/></svg>";
+
+const CANVAS_OWNER: &str = r#"<!doctype html><script>
+const read = src => new Promise(done => {
+    const img = new Image(); img.crossOrigin = 'anonymous';
+    img.onerror = () => done('error');
+    img.onload = () => {
+        const c = document.createElement('canvas'); c.getContext('2d').drawImage(img, 0, 0);
+        try { c.toDataURL(); done('read'); } catch (e) { done(e.name); }
+    };
+    img.src = src;
+});
+Promise.all([read('$B/canvas-granted.svg'), read('$B/canvas-refused.svg')]).then(a => window.answers = a.join('/'));
+</script>"#;
+
 // Only fixed status codes leave either realm. Never include generated
 // bytes or UUIDs in the session driver, postMessage payloads or diagnostics.
 const RANDOM_PROBE: &str = r#"<!doctype html><script>
@@ -639,6 +654,26 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let mut content_type = "Content-Type: text/html\r\n";
     let body = match path {
         "/random-owner" => format!("{RANDOM_PROBE}{RANDOM_OWNER}"),
+        "/timing-owner" => format!(r#"<!doctype html>{TIMING_REPORT}<script>
+            addEventListener('message', e => {{ window.child = e.data; }});
+            </script><img src="/timing-own.svg"><img src="/timing-hop"><iframe src="$B/timing-peer"></iframe>"#),
+        "/timing-peer" => format!(r#"<!doctype html>{TIMING_REPORT}<img src="/timing-peer.svg"><script>
+            addEventListener('load', () => parent.postMessage(report(), '$A'));</script>"#),
+        "/timing-own.svg" | "/timing-peer.svg" | "/timing-end.svg" => {
+            content_type = "Content-Type: image/svg+xml\r\n";
+            headers = "Timing-Allow-Origin: *\r\n";
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#.into()
+        }
+        "/timing-hop" => {
+            status = "302 Found";
+            headers = "Location: $B/timing-back\r\nTiming-Allow-Origin: *\r\n";
+            String::new()
+        }
+        "/timing-back" => {
+            status = "302 Found";
+            headers = "Location: $A/timing-end.svg\r\nTiming-Allow-Origin: *\r\n";
+            String::new()
+        }
         "/random-peer" => format!("{RANDOM_PROBE}<body>peer<script>parent.postMessage(window.randomStatus, '$A');</script>"),
         "/dense-owner" => r#"<!doctype html><style>
             body{margin:0}iframe{position:fixed;inset:0;border:0;width:100vw;height:100vh}
@@ -878,6 +913,19 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         }
         "/landing" => LANDING.into(),
         "/verify" => "<!doctype html><title>verify</title>".into(),
+        "/canvas-owner" => CANVAS_OWNER.into(),
+        // Another origin's picture, with and without CORS approval.
+        "/canvas-granted.svg" => {
+            content_type = "Content-Type: image/svg+xml\r\n";
+            headers = "Access-Control-Allow-Origin: $A\r\n";
+            CANVAS_PICTURE.into()
+        }
+        // Refused the first time it is asked for, approved after that.
+        "/canvas-refused.svg" => {
+            if seen.lock().unwrap().iter().filter(|r| r.path == path).count() > 1 { headers = "Access-Control-Allow-Origin: $A\r\n"; }
+            content_type = "Content-Type: image/svg+xml\r\n";
+            CANVAS_PICTURE.into()
+        }
         _ => {
             status = "404 Not Found";
             String::new()
@@ -1297,6 +1345,35 @@ fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
     assert_eq!(one("/verify").cookies, ["network_slot=top", "script_slot=top"]);
 }
 
+/// `path:status:sized` of a document's image entries.
+const TIMING_REPORT: &str = r#"<script>function report() { return performance.getEntriesByType('resource')
+    .filter(e => e.initiatorType === 'img' && !e.name.endsWith('.ico')).map(e => [new URL(e.name).pathname, e.responseStatus, e.transferSize > 0].join(':')).sort().join('|'); }</script>"#;
+
+/// In one process or in site processes, a document's entries hold its own
+/// requests only. The network broker reports no headers of the redirects it
+/// follows, so in site processes a redirect through another origin keeps
+/// its sizes hidden.
+fn check_resource_timing(multiprocess: &str, redirected_sized: bool) {
+    loopback(|port| {
+        let report = inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let script = dir.join("script");
+            let steps = format!("open $A/timing-owner\nwait-load 20\nwait-eval !!window.child true\n\
+                expect-eval report() /timing-hop:0:{redirected_sized}|/timing-own.svg:200:true\n\
+                expect-eval window.child /timing-peer.svg:200:true\n");
+            fs::write(&script, sites(&steps, port)).unwrap();
+            cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {});
+        assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+        report
+    });
+}
+
+#[test]
+fn desktop_resource_timing_stays_with_its_document() {
+    check_resource_timing("1", false);
+    check_resource_timing("0", true);
+}
+
 fn check_frame_channels(multiprocess: &str) {
     loopback(|port| {
         let report = inspect_browser_with(multiprocess, 12, |cmd, dir| {
@@ -1309,6 +1386,24 @@ fn check_frame_channels(multiprocess: &str) {
         assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
         report
     });
+}
+
+/// The renderer asks the browser process for its images: a CORS request
+/// granted or refused there keeps its answer on the way back.
+#[test]
+fn desktop_cors_images_keep_their_answer_across_processes() {
+    let script = r#"open $A/canvas-owner
+wait-load 20
+wait-eval window.answers read/error
+wait 1
+reload
+wait-load 20
+wait-eval window.answers read/read"#;
+    let (report, _, requests) = loopback_session(script, 12, |_| {});
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    // The refused one is a load error, asked for once by each document: the
+    // reload asks again.
+    assert_eq!(requests.iter().filter(|r| r.path == "/canvas-refused.svg").count(), 2);
 }
 
 #[test]

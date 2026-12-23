@@ -434,6 +434,7 @@ impl Encode for WindowInfo {
         self.base_url.encode(w);
         self.origin.encode(w);
         self.origin_key.encode(w);
+        self.file_origin.encode(w);
         self.opener.encode(w);
         self.closed.encode(w);
         self.name.encode(w);
@@ -446,6 +447,7 @@ impl Decode for WindowInfo {
             base_url: Url::decode(r)?,
             origin: String::decode(r)?,
             origin_key: String::decode(r)?,
+            file_origin: bool::decode(r)?,
             opener: Option::<u64>::decode(r)?,
             closed: bool::decode(r)?,
             name: String::decode(r)?,
@@ -473,11 +475,11 @@ impl Decode for CookieContext {
 }
 
 impl Encode for BlankOrigin {
-    fn encode(&self, w: &mut Writer) { self.origin.encode(w); self.key.encode(w); self.base_url.encode(w); }
+    fn encode(&self, w: &mut Writer) { self.origin.encode(w); self.key.encode(w); self.file_origin.encode(w); self.base_url.encode(w); }
 }
 impl Decode for BlankOrigin {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        Ok(BlankOrigin { origin: String::decode(r)?, key: String::decode(r)?, base_url: Url::decode(r)? })
+        Ok(BlankOrigin { origin: String::decode(r)?, key: String::decode(r)?, file_origin: bool::decode(r)?, base_url: Url::decode(r)? })
     }
 }
 
@@ -1868,7 +1870,7 @@ mod tests {
             T::Navigate { request: request(), push_history: true },
             T::ContextNavigate {
                 id: 7, ticket: 9, request: request(), replace: true,
-                blank: Some(BlankOrigin { origin: "https://example.test".into(), key: "k".into(), base_url: url("https://example.test/base") }),
+                blank: Some(BlankOrigin { origin: "https://example.test".into(), key: "k".into(), file_origin: false, base_url: url("https://example.test/base") }),
                 javascript_origin: Some("https://example.test".into()),
             },
             T::ContextMessage { id: 1, ticket: 2, message: WindowMessage { source: 3, data: "{\"a\":1}".into(), origin: "https://example.test".into(), target_origin_key: Some("key".into()) } },

@@ -16,6 +16,8 @@ pub struct WindowInfo {
     /// Security identity. Opaque origins must have unique keys; an initial
     /// about:blank inherits the creator's key as well as its serialized origin.
     pub origin_key: String,
+    /// The origin is a `file:` document's, or was inherited from one.
+    pub file_origin: bool,
     pub opener: Option<u64>,
     pub closed: bool,
     pub name: String,

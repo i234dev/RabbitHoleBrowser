@@ -1062,3 +1062,48 @@ fn controlled_page_xhr_and_dedicated_worker_requests_are_intercepted() {
     assert_eq!(engine.eval_in_page(&mut page, "workerResult"), "'synth-text:*/*|synth-text:*/*|synth-script:1|synth-text:*/*'");
     assert!(!server.requests.lock().unwrap().iter().any(|(path, _)| path.starts_with("/app/synth")), "intercepted requests must not reach the network");
 }
+
+/// A preload manager only reaches registrations of its document's origin,
+/// whatever registration it is made to name.
+#[test]
+fn navigation_preload_is_limited_to_the_documents_origin() {
+    let page = r#"<!doctype html><script>var manager; navigator.serviceWorker.register('sw.js'); navigator.serviceWorker.ready.then(r => manager = r.navigationPreload);</script>"#;
+    let worker = "self.addEventListener('activate', e => e.waitUntil(self.registration.navigationPreload.enable()));";
+    let routes: &[(&str, &str, &str, &[(&str, &str)])] = &[("/index.html", "text/html", page, &[]), ("/sw.js", "text/javascript", worker, &[])];
+    let (a, b) = (Server::new(routes), Server::new(routes));
+    let mut engine = engine();
+    let vp = Viewport { width: 640.0, height: 480.0 };
+    let state = "var state; manager.setHeaderValue('mine').then(() => manager.getState()).then(s => state = s.enabled + ' ' + s.headerValue)";
+    let mut first = engine.load(&format!("{}/index.html", a.origin), vp).unwrap();
+    wait(&engine, &mut first, "typeof manager === 'object'");
+    engine.eval_in_page(&mut first, state);
+    wait(&engine, &mut first, "state === 'true mine'");
+    drop(first);
+    let mut second = engine.load(&format!("{}/index.html", b.origin), vp).unwrap();
+    wait(&engine, &mut second, "typeof manager === 'object'");
+    engine.eval_in_page(&mut second, r#"
+        const slot = Object.getOwnPropertySymbols(manager)[0], own = manager[slot].registration;
+        var reached;
+        (async () => {
+            const names = [];
+            for (let id = 1; id < 40; id++) {
+                if (id === own) continue;
+                manager[slot] = { registration: id };
+                for (const call of [() => manager.getState(), () => manager.setHeaderValue('theirs'), () => manager.disable(), () => manager.enable()]) {
+                    await call().then(() => names.push(id), () => {});
+                }
+            }
+            manager[slot] = { registration: own };
+            reached = names.join();
+        })();
+    "#);
+    wait(&engine, &mut second, "typeof reached === 'string'");
+    assert_eq!(engine.eval_in_page(&mut second, "reached"), "''");
+    engine.eval_in_page(&mut second, state);
+    wait(&engine, &mut second, "state === 'true mine'");
+    drop(second);
+    let mut first = engine.load(&format!("{}/index.html", a.origin), vp).unwrap();
+    wait(&engine, &mut first, "typeof manager === 'object'");
+    engine.eval_in_page(&mut first, "var state; manager.getState().then(s => state = s.enabled + ' ' + s.headerValue)");
+    wait(&engine, &mut first, "state === 'true mine'");
+}

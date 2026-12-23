@@ -73,38 +73,53 @@ fn style_sheet_list_sees_a_link_that_loads_after_the_first_read() {
         ("/inner.css", 200, 200, "#p { border-left: 5px solid red }"),
     ]);
     let (e, mut page) = load_at("<!doctype html><p id=p>x</p>", &format!("http://127.0.0.1:{port}/"));
+    // Run the page until `condition` holds.
+    let until = |page: &mut Page, condition: &str| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while eval(&e, page, &format!("String(!!({condition}))")) != "true" {
+            assert!(std::time::Instant::now() < end, "timed out waiting for {condition}");
+            let _ = e.tick(page);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
     // Read the (empty) list first, then add a link whose response is slow.
+    // It has no sheet before it has loaded.
     let r = eval(
         &e,
         &mut page,
         &format!(
             "const n0 = document.styleSheets.length; \
              const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = 'http://127.0.0.1:{port}/slow.css'; document.head.appendChild(l); \
-             const n1 = document.styleSheets.length; const s = document.styleSheets[0]; \
-             [n0, n1, s === l.sheet, s.cssRules.length, s.cssRules[0].selectorText].join('|')"
+             window.l = l; [n0, document.styleSheets.length, l.sheet === null].join('|')"
         ),
     );
-    assert_eq!(r, "0|1|true|2|#p");
+    assert_eq!(r, "0|0|true");
+    until(&mut page, "l.sheet");
+    let r = eval(&e, &mut page, "const s = document.styleSheets[0]; [document.styleSheets.length, s === l.sheet, s.cssRules.length, s.cssRules[0].selectorText].join('|')");
+    assert_eq!(r, "1|true|2|#p");
     // A 404 link is still a sheet, with no rules, now and later.
     let r = eval(
         &e,
         &mut page,
         &format!(
-            "const g = document.createElement('link'); g.rel = 'stylesheet'; g.href = 'http://127.0.0.1:{port}/gone.css'; document.head.appendChild(g); \
-             [document.styleSheets.length, g.sheet === document.styleSheets[1], g.sheet.cssRules.length, document.styleSheets.length].join('|')"
+            "window.g = document.createElement('link'); g.rel = 'stylesheet'; g.href = 'http://127.0.0.1:{port}/gone.css'; document.head.appendChild(g); 'ok'"
         ),
     );
+    assert_eq!(r, "ok");
+    until(&mut page, "g.sheet");
+    let r = eval(&e, &mut page, "[document.styleSheets.length, g.sheet === document.styleSheets[1], g.sheet.cssRules.length, document.styleSheets.length].join('|')");
     assert_eq!(r, "2|true|0|2");
     // An @import that arrives late: the importing sheet is the same object before and after.
     let r = eval(
         &e,
         &mut page,
         &format!(
-            "const m = document.createElement('link'); m.rel = 'stylesheet'; m.href = 'http://127.0.0.1:{port}/imp.css'; document.head.appendChild(m); \
-             const before = document.styleSheets[2]; const rules = before.cssRules.length; \
-             [document.styleSheets.length, before === m.sheet, rules, before.cssRules[0] instanceof CSSImportRule, before.cssRules[1].selectorText].join('|')"
+            "window.m = document.createElement('link'); m.rel = 'stylesheet'; m.href = 'http://127.0.0.1:{port}/imp.css'; document.head.appendChild(m); 'ok'"
         ),
     );
+    assert_eq!(r, "ok");
+    until(&mut page, "m.sheet");
+    let r = eval(&e, &mut page, "const before = document.styleSheets[2]; const rules = before.cssRules.length; [document.styleSheets.length, before === m.sheet, rules, before.cssRules[0] instanceof CSSImportRule, before.cssRules[1].selectorText].join('|')");
     assert_eq!(r, "3|true|2|true|#p");
 }
 

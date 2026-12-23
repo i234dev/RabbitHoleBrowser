@@ -557,7 +557,7 @@ fn direct_seek_hides_preroll_until_target_or_end() {
 fn a_packet_decoded_across_seek_cannot_advance_the_audio_clock() {
     null_env();
     let shared = Arc::new(Shared::new());
-    let player = Player { shared: shared.clone() };
+    let player = Player { shared: shared.clone(), picture_after: None };
     player.seek(5.0);
     let old = shared.seek_gen.load(Ordering::SeqCst);
     let pcm = Pcm { rate: 48000, channels: 1, samples: vec![0.0; 480] };
@@ -578,7 +578,7 @@ fn a_packet_decoded_across_seek_cannot_advance_the_audio_clock() {
 fn the_copy_path_skips_an_unread_picture_from_before_a_seek() {
     null_env();
     let shared = Arc::new(Shared::new());
-    let player = Player { shared: shared.clone() };
+    let player = Player { shared: shared.clone(), picture_after: None };
     {
         let mut v = shared.video.lock().unwrap();
         v.serial = 1;
@@ -593,7 +593,7 @@ fn the_copy_path_skips_an_unread_picture_from_before_a_seek() {
 fn the_old_end_of_playback_does_not_stop_a_new_seek() {
     null_env();
     let shared = Arc::new(Shared::new());
-    let player = Player { shared: shared.clone() };
+    let player = Player { shared: shared.clone(), picture_after: None };
     player.play();
     player.seek(1.0);
     // The old audio queue was drained just before the seek.
@@ -607,7 +607,7 @@ fn the_old_end_of_playback_does_not_stop_a_new_seek() {
 fn an_old_file_read_cannot_signal_end_of_input_after_a_seek() {
     null_env();
     let shared = Arc::new(Shared::new());
-    let player = Player { shared: shared.clone() };
+    let player = Player { shared: shared.clone(), picture_after: None };
     let old = shared.seek_gen.load(Ordering::SeqCst);
     player.seek(0.0);
     finish_file_input(&shared, old, true);
@@ -660,7 +660,7 @@ fn silent_file_does_not_spend_its_duration_waiting_for_headers() {
 fn a_delayed_picture_cannot_start_the_clock_of_a_new_seek() {
     null_env();
     let shared = Arc::new(Shared::new());
-    let p = Player { shared: shared.clone() };
+    let p = Player { shared: shared.clone(), picture_after: None };
     shared.ctl().file_video = FileVideo::Ready;
     p.play();
     p.seek(3.0);
@@ -686,7 +686,7 @@ fn file_seek_waits_for_both_tracks_in_either_order() {
     null_env();
     for audio_first in [false, true] {
         let shared = Arc::new(Shared::new());
-        let p = Player { shared: shared.clone() };
+        let p = Player { shared: shared.clone(), picture_after: None };
         shared.ctl().file_video = FileVideo::Ready;
         shared.ctl().audio_clock = true;
         p.seek(3.0);
@@ -716,7 +716,7 @@ fn leading_audio_can_unblock_a_file_while_the_decoder_needs_more_packets() {
 
     null_env();
     let shared = Arc::new(Shared::new());
-    let p = Player { shared: shared.clone() };
+    let p = Player { shared: shared.clone(), picture_after: None };
     shared.ctl().file_video = FileVideo::Waiting;
     shared.ctl().audio_clock = true;
     p.play();
@@ -757,7 +757,7 @@ fn buffered_av1_picture_is_presented_while_the_next_packet_is_decoding() {
 
     null_env();
     let shared = Arc::new(Shared::new());
-    let p = Player { shared: shared.clone() };
+    let p = Player { shared: shared.clone(), picture_after: None };
     shared.ctl().file_video = FileVideo::Waiting;
     let (shown, presented) = std::sync::mpsc::channel();
     let watch = shared.clone();
@@ -783,7 +783,7 @@ fn buffered_av1_picture_is_presented_while_the_next_packet_is_decoding() {
 fn paused_seek_restores_readiness_even_if_the_file_reader_is_backpressured() {
     null_env();
     let shared = Arc::new(Shared::new());
-    let p = Player { shared: shared.clone() };
+    let p = Player { shared: shared.clone(), picture_after: None };
     shared.ctl().file_video = FileVideo::Ready;
     shared.status().has_video = true;
     let src = RangedSource::from_bytes(vec![0; 1024], "video/mp4");
@@ -806,7 +806,7 @@ fn paused_seek_restores_readiness_even_if_the_file_reader_is_backpressured() {
 fn a_terminal_file_failure_prevents_restarting_the_sink() {
     null_env();
     let shared = Arc::new(Shared::new());
-    let p = Player { shared: shared.clone() };
+    let p = Player { shared: shared.clone(), picture_after: None };
     shared.ctl().file_video = FileVideo::Waiting;
     p.play();
     shared.fail(ERR_DECODE, "test failure".into());
@@ -819,7 +819,7 @@ fn a_terminal_file_failure_prevents_restarting_the_sink() {
 fn queued_audio_does_not_finish_a_paused_video_seek_without_a_picture() {
     null_env();
     let shared = Arc::new(Shared::new());
-    let p = Player { shared: shared.clone() };
+    let p = Player { shared: shared.clone(), picture_after: None };
     shared.ctl().file_video = FileVideo::Ready;
     shared.ctl().audio_clock = true;
     p.seek(3.0);
