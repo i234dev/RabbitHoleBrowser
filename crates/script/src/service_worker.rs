@@ -262,6 +262,10 @@ pub(crate) fn new_context(env: &mut dyn HostEnv, worker: Option<bool>) -> (Conte
         return (Context { registry: scope.registry, client: None, worker: Some(scope.worker) }, None);
     }
     let registry = env.service_worker_registry().unwrap_or_default();
+    // A document with an opaque origin is no service worker client.
+    if env.opaque_origin() {
+        return (Context { registry: Rc::downgrade(&registry.0), client: None, worker: None }, Some(registry));
+    }
     let url = env.document_url();
     if let Some(client) = env.service_worker_client() {
         if client.0.registry.upgrade().is_some_and(|s| Rc::ptr_eq(&s, &registry.0)) {
@@ -338,6 +342,9 @@ fn register(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let cache = arg_str(realm, args, 2)?;
     let module = realm.to_boolean(&arg(args, 4));
     let update = realm.to_boolean(&arg(args, 3));
+    if with_env(|env| env.opaque_origin()) {
+        return Err(exception(realm, "SecurityError", "Service workers require a non-opaque origin"));
+    }
     let c = context();
     let client = c.client.ok_or_else(|| exception(realm, "InvalidStateError", "Only clients can register service workers"))?;
     let store = registry(realm)?;

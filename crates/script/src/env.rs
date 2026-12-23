@@ -88,6 +88,8 @@ pub trait HostEnv {
     /// The document has an opaque origin because a sandbox without
     /// `allow-same-origin` applies: no storage, cookies or `document.domain`.
     fn opaque_origin(&self) -> bool { false }
+    /// The document's sandbox lets none of its own script run.
+    fn author_scripts_disabled(&self) -> bool { false }
     /// The document has no `localStorage` or `sessionStorage` area.
     fn storage_denied(&self) -> bool { self.opaque_origin() }
     /// The origin as the embedder tells origins apart: unlike

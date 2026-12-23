@@ -2102,6 +2102,9 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
     if n.doc != 0 && crate::host::frame_id_of(n.doc).is_none() {
         return None;
     }
+    if n.doc == 0 && crate::env::with_env(|env| env.author_scripts_disabled()) {
+        return None;
+    }
     let attr = format!("on{ty}");
     let body = with_doc(n.doc, |doc| doc.attr(n.node, &attr).map(|s| s.to_string()))?;
     let cached = state().borrow().inline_handlers.get(&(n, ty.to_string())).cloned();

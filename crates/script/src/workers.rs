@@ -114,6 +114,8 @@ pub(crate) struct WorkerEnv<'a> {
 }
 
 impl HostEnv for WorkerEnv<'_> {
+    fn opaque_origin(&self) -> bool { self.outer.opaque_origin() }
+    fn sandbox_flags(&self) -> u32 { self.outer.sandbox_flags() }
     fn indexed_db_registry(&self) -> Option<crate::IndexedDbRegistry> {
         self.outer.indexed_db_registry()
     }

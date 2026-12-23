@@ -79,7 +79,9 @@ pub(crate) fn load(engine: &mut Engine, url: Url, viewport: Viewport) -> Result<
     let Some(navigation) = navigation else { return Ok(None) };
     let loaded = engine.loader.load_response(navigation.response, viewport);
     let mut page = engine.build_page_unscripted(loaded, viewport);
-    page.script.service_worker_client = Some(navigation.client);
+    if !page.frame_origin_sandboxed {
+        page.script.service_worker_client = Some(navigation.client);
+    }
     page.script.console.extend(console);
     engine.finish_page_load(&mut page);
     // A controlled Window is execution-ready even when its HTML has no script.
@@ -141,7 +143,7 @@ impl Engine {
     }
     /// Bind only after the loader's matching generation becomes the real page.
     pub fn bind_service_worker_navigation_client(&self, page: &mut Page, client: rabbithole_script::ServiceWorkerClient) {
-        if self.frame_isolation.is_some() && page.frame_scripts_disabled { return; }
+        if page.frame_origin_sandboxed || self.frame_isolation.is_some() && page.frame_scripts_disabled { return; }
         page.script.service_worker_client = Some(client);
         // The committed document owns its real client before deferred external
         // scripts arrive. Keep this realm when starting those scripts later.

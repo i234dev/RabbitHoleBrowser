@@ -1740,7 +1740,7 @@ impl Engine {
             "a" | "area" if is_javascript_url(page.doc.attr(a, "href").unwrap_or("")) => {
                 // `javascript:` links run their code in the page.
                 let href = page.doc.attr(a, "href").unwrap_or("").trim().to_string();
-                if self.scripting && !self.csp_blocks_javascript_url(page, a, &href) {
+                if self.scripting && !page.frame_scripts_disabled && !self.csp_blocks_javascript_url(page, a, &href) {
                     let code = rabbithole_net::url::percent_decode(&href["javascript:".len()..]);
                     let (_, o) = self.eval_with_outcome(page, &code);
                     out.merge(o);
@@ -1750,7 +1750,13 @@ impl Engine {
             "a" | "area" => match page.link_of(a).filter(|url| !page.refuses_local(url)) {
                 Some(url) => {
                     let blank = page.doc.attr(a, "target").map(|t| t.eq_ignore_ascii_case("_blank")).unwrap_or(false);
-                    ClickAction::Navigate { url, new_tab: m.ctrl || m.meta || blank }
+                    // `allow-popups` covers what the document asks for, not
+                    // the user's own "open in a new tab".
+                    if blank && !(m.ctrl || m.meta) && page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_POPUPS != 0 {
+                        ClickAction::None
+                    } else {
+                        ClickAction::Navigate { url, new_tab: m.ctrl || m.meta || blank }
+                    }
                 }
                 None => ClickAction::None,
             },
