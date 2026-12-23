@@ -767,7 +767,7 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         }
         "navigate" => {
             let url = realm.to_rust_string(arg(args, 2))?;
-            with_env(|env| env.navigate_frame(id, &url));
+            with_env(|env| env.navigate_frame(id, &url, None));
             Value::Undefined
         }
         "reload" => {

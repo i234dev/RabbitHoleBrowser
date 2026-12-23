@@ -2546,14 +2546,15 @@ fn base_target(doc: &Document) -> Option<String> {
 /// Navigate the browsing context a link's `target` selects (HTML "rules for
 /// choosing a navigable"): the current one, a frame ancestor, a named frame
 /// or popup, or a new popup when the embedder keeps them.
-fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<String>, noopener: bool, noreferrer: bool) {
+fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<String>, noopener: bool, noreferrer: bool,
+    policy: Option<rabbithole_net::ReferrerPolicy>) {
     if with_env(|env| env.refuses_local(&url)) {
         return;
     }
     let name = target.unwrap_or_default();
     let lower = name.to_ascii_lowercase();
     if name.is_empty() || lower == "_self" {
-        crate::window::navigate_to(realm, url, false);
+        crate::window::navigate_link(realm, url, false, policy);
         return;
     }
     if lower == "_parent" || lower == "_top" {
@@ -2564,25 +2565,25 @@ fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<
             id = parent;
             if lower == "_parent" { break; }
         }
-        if id == own { crate::window::navigate_to(realm, url, false); } else { with_env(|env| env.navigate_frame(id, &url.to_string())); }
+        if id == own { crate::window::navigate_link(realm, url, false, policy); } else { with_env(|env| env.navigate_frame(id, &url.to_string(), policy)); }
         return;
     }
     if lower != "_blank" && !noopener {
         if let Some(id) = crate::frames::named_child_target(&name) {
-            with_env(|env| env.navigate_frame(id, &url.to_string()));
+            with_env(|env| env.navigate_frame(id, &url.to_string(), policy));
             return;
         }
     }
-    let request = crate::env::AuxWindowOpen { url: Some(url.clone()), name: name.clone(), noopener, noreferrer, geometry: Default::default() };
+    let request = crate::env::AuxWindowOpen { url: Some(url.clone()), name: name.clone(), noopener, noreferrer, referrer_policy: policy, geometry: Default::default() };
     if with_env(|env| env.open_aux_window(request)).is_some() {
         return;
     }
     // The embedder keeps no popups: stay in this context (an embedder
     // handles user clicks on `_blank` links itself).
     if let Some(id) = (!noopener).then(|| crate::frames::named_child_target(&name)).flatten() {
-        with_env(|env| env.navigate_frame(id, &url.to_string()));
+        with_env(|env| env.navigate_frame(id, &url.to_string(), policy));
     } else {
-        crate::window::navigate_to(realm, url, false);
+        crate::window::navigate_link(realm, url, false, policy);
     }
 }
 
@@ -2665,14 +2666,15 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                 return;
             }
             if let Some(url) = href.and_then(|href| resolve_url(&href)) {
+                // `rel=noreferrer` first, then the `referrerpolicy` attribute.
+                let policy = if noreferrer {
+                    Some(rabbithole_net::ReferrerPolicy::NoReferrer)
+                } else {
+                    with_doc(0, |doc| doc.attr(n.node, "referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse))
+                };
                 // A same-origin download has no target browsing context.
                 // Cross-origin HTTP links keep ordinary navigation handling.
                 if download && url.is_http() && with_env(|env| env.security_origin() == url.origin()) {
-                    let policy = if noreferrer {
-                        Some(rabbithole_net::ReferrerPolicy::NoReferrer)
-                    } else {
-                        with_doc(0, |doc| doc.attr(n.node, "referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse))
-                    };
                     with_env(|env| {
                         if env.has_browsing_context() && env.sandbox_flags() & crate::env::SANDBOX_NO_DOWNLOADS == 0 {
                             let policy = policy.unwrap_or_else(|| env.referrer_policy());
@@ -2681,7 +2683,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                     });
                     return;
                 }
-                follow_hyperlink(realm, url, target, noopener, noreferrer);
+                follow_hyperlink(realm, url, target, noopener, noreferrer, policy);
             }
         }
         Activation::Summary => {

@@ -35,6 +35,8 @@ pub struct AuxWindowOpen {
     pub name: String,
     pub noopener: bool,
     pub noreferrer: bool,
+    /// The policy of the link that asked, over the document's.
+    pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
     /// Size, position and toolbar visibility from the window features.
     pub geometry: crate::windows::PopupGeometry,
 }
@@ -355,6 +357,9 @@ pub trait HostEnv {
     /// resource (the embedder reports it in the console).
     fn refuses_local(&mut self, _url: &Url) -> bool { false }
     fn navigate(&mut self, url: Url, replace: bool);
+    /// `navigate` for a link a script clicked, which may have its own
+    /// referrer policy.
+    fn navigate_link(&mut self, url: Url, replace: bool, _policy: Option<rabbithole_net::ReferrerPolicy>) { self.navigate(url, replace) }
     fn reload_document(&mut self, url: Url) { self.navigate(url, true); }
     fn history_url_changed(&mut self, _url: &str) {}
     /// Update the fully active document's URL after a cross-document
@@ -580,10 +585,11 @@ pub trait HostEnv {
     fn frame_url(&self, _id: u64) -> Option<String> {
         None
     }
-    /// Navigate frame `id` (`frame.location = url`).
-    fn navigate_frame(&mut self, _id: u64, _url: &str) {}
+    /// Navigate frame `id` (`frame.location = url`, or a link naming it
+    /// with `link_policy`; None is the document's policy).
+    fn navigate_frame(&mut self, _id: u64, _url: &str, _link_policy: Option<rabbithole_net::ReferrerPolicy>) {}
     /// Reload the active document of frame `id`.
-    fn reload_frame(&mut self, id: u64, url: &str) { self.navigate_frame(id, url); }
+    fn reload_frame(&mut self, id: u64, url: &str) { self.navigate_frame(id, url, None); }
     /// The frame an `<iframe>` element of this document hosts.
     fn frame_of_element(&self, _node: NodeId) -> Option<u64> {
         None

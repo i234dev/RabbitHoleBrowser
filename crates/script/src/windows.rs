@@ -267,7 +267,7 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
     if !noopener {
         if let Some(target) = crate::frames::named_child_target(&name) {
             if let Some(url) = url {
-                with_env(|env| env.navigate_frame(target, &url.to_string()));
+                with_env(|env| env.navigate_frame(target, &url.to_string(), None));
             }
             return crate::frames::window_for(realm, Some(target));
         }
@@ -285,7 +285,8 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
             }
         }
         if let Some(url) = url {
-            if target == own { crate::window::navigate_to(realm, url, false); } else { with_env(|env| env.navigate_frame(target, &url.to_string())); }
+            let policy = noreferrer.then_some(rabbithole_net::ReferrerPolicy::NoReferrer);
+            if target == own { crate::window::navigate_link(realm, url, false, policy); } else { with_env(|env| env.navigate_frame(target, &url.to_string(), policy)); }
         }
         return crate::frames::window_for(realm, Some(target));
     }
@@ -296,7 +297,7 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
     let Some(context) = context else {
         // An embedder that keeps popups in this agent hands back the new
         // browsing context; otherwise the URL goes to `open_window`.
-        let request = crate::env::AuxWindowOpen { url: url.clone(), name: name.clone(), noopener, noreferrer, geometry: popup_geometry(&features) };
+        let request = crate::env::AuxWindowOpen { url: url.clone(), name: name.clone(), noopener, noreferrer, referrer_policy: None, geometry: popup_geometry(&features) };
         if let Some(id) = with_env(|env| env.open_aux_window(request)) {
             return if noopener { Ok(Value::Null) } else { crate::frames::window_for(realm, Some(id)) };
         }

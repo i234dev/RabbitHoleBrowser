@@ -485,3 +485,49 @@ fn an_automatic_click_on_a_frames_link_opens_no_tab() {
     let paths: Vec<&str> = out.new_windows.iter().map(|r| r.url.path.as_str()).collect();
     assert_eq!(paths, ["/asked"]);
 }
+
+/// Only the referrer follows `history`: a document's requests are made for
+/// the same origin, with the same cookies, before and after `pushState`.
+#[test]
+fn push_state_changes_neither_the_client_nor_the_cookies_of_navigations() {
+    let server = Server::start(|path, port| {
+        let Some(query) = path.strip_prefix("/from?") else { return String::new() };
+        let mut parts = query.split('-');
+        let (act, host, push) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+        let host = if host == "same" { "127.0.0.1" } else { "localhost" };
+        let target = format!("http://{host}:{port}/to/{query}");
+        let push = if push == "pushed" { "history.pushState(null, '', '/elsewhere?x=1');" } else { "" };
+        let act = match act {
+            "link" => "a.click()",
+            "framelink" => "a.target = 'f'; a.click()",
+            "location" => "frames.f.location = a.href",
+            _ => "fm.submit()",
+        };
+        format!("<iframe name=f></iframe><a id=a href='{target}'>x</a><form id=fm method=post target=f action='{target}'><input name=k value=v></form><script>onload = () => {{ {push} {act} }}</script>")
+    });
+    for act in ["link", "framelink", "location", "post"] {
+        for host in ["same", "cross"] {
+            let sent: Vec<_> = ["loaded", "pushed"].into_iter().map(|push| {
+                let mut engine = server.engine();
+                engine.loader.fetcher.cookies.as_ref().unwrap().lock().unwrap().store_from_headers(
+                    &Url::parse(&format!("http://localhost:{}/", server.port)).unwrap(),
+                    &["s=2; SameSite=Strict; Path=/".into(), "l=2; SameSite=Lax; Path=/".into()]);
+                let query = format!("{act}-{host}-{push}");
+                let mut page = engine.load(&server.url(&format!("/from?{query}")), VIEW).unwrap();
+                let path = format!("/to/{query}");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !server.seen.lock().unwrap().iter().any(|s| s.path == path) && Instant::now() < deadline {
+                    let out = engine.tick(&mut page);
+                    if let Some(nav) = engine.take_page_navigation(&mut page).or(out.navigation) {
+                        engine.loader.fetcher.request(&nav.request).expect("navigation");
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let seen = server.saw(&path);
+                (seen.cookie, seen.site, seen.origin)
+            }).collect();
+            assert_eq!(sent[0], sent[1], "{act} to the {host} site");
+            assert_eq!(sent[0].0.contains("s="), host == "same", "{act} to the {host} site: {sent:?}");
+        }
+    }
+}

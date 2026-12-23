@@ -232,12 +232,17 @@ pub(crate) fn navigate_fragment(realm: &mut Realm, old_url: &str, new_url: &str,
 /// realm and its state stay; only the URL, history entry, scroll and
 /// `hashchange` change. Everything else goes to the embedder.
 pub(crate) fn navigate_to(realm: &mut Realm, u: Url, replace: bool) {
+    navigate_link(realm, u, replace, None);
+}
+
+/// `navigate_to` for a link with its own referrer policy.
+pub(crate) fn navigate_link(realm: &mut Realm, u: Url, replace: bool, policy: Option<rabbithole_net::ReferrerPolicy>) {
     let current = current_url();
     if u.fragment.is_some() && u.without_fragment() == current.without_fragment() {
         navigate_fragment_in_script(realm, &current, u, replace);
         return;
     }
-    with_env(|env| env.navigate(u, replace));
+    with_env(|env| env.navigate_link(u, replace, policy));
 }
 
 /// Same-document fragment navigation started by a script: update the

@@ -4638,7 +4638,7 @@ impl Page {
         }
         Some(PendingNavigation {
             reload_srcdoc: false,
-            request: Request::get(target).with_referer(self.url.clone()).from_client(self.client()).with_referrer_policy(self.referrer_policy).with_user_activation(false),
+            request: Request::get(target).with_referer(self.navigation_source_url()).from_client(self.client()).with_referrer_policy(self.referrer_policy).with_user_activation(false),
             replace: true,
         })
     }

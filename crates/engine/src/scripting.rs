@@ -1583,11 +1583,15 @@ impl HostEnv for EngineEnv<'_> {
         }
     }
     fn navigate(&mut self, url: Url, replace: bool) {
+        self.navigate_link(url, replace, None);
+    }
+    fn navigate_link(&mut self, url: Url, replace: bool, policy: Option<ReferrerPolicy>) {
         if self.page.refuses_local(&url) {
             return;
         }
+        let policy = policy.unwrap_or(self.page.referrer_policy);
         self.page.script.pending_navigation = Some(PendingNavigation {
-            request: Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active()),
+            request: Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(policy).with_user_activation(self.page.user_activation_active()),
             replace,
             reload_srcdoc: false,
         });
@@ -1873,7 +1877,7 @@ impl HostEnv for EngineEnv<'_> {
         }
         self.engine.frames.borrow().url(id)
     }
-    fn navigate_frame(&mut self, id: u64, url: &str) {
+    fn navigate_frame(&mut self, id: u64, url: &str, link_policy: Option<ReferrerPolicy>) {
         if self.engine.is_remote_ancestor(id) { return; }
         // A sandbox without allow-top-navigation cannot navigate the top-level page.
         if self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_TOP_NAVIGATION != 0
@@ -1883,17 +1887,17 @@ impl HostEnv for EngineEnv<'_> {
                 return;
             }
             if id == self.page.frame_id {
-                self.navigate(u, false);
+                self.navigate_link(u, false, link_policy);
             } else if self.engine.frames.borrow().is_aux(id) {
-                let policy = self.page.referrer_policy;
-                let referrer = Some(self.page.location_url());
+                let policy = link_policy.unwrap_or(self.page.referrer_policy);
+                let referrer = Some(self.page.navigation_source_url());
                 self.navigate_aux(id, u, referrer, policy);
             } else {
                 let navigation = if u.scheme == "javascript" {
                     FrameNavigation::Navigate(u)
                 } else {
                     let request = Request::get(u).with_referer(self.page.navigation_source_url()).from_client(self.page.client())
-                        .with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active());
+                        .with_referrer_policy(link_policy.unwrap_or(self.page.referrer_policy)).with_user_activation(self.page.user_activation_active());
                     FrameNavigation::Load(Box::new(request))
                 };
                 self.queue_frame_navigation(id, navigation);
@@ -2049,7 +2053,7 @@ impl HostEnv for EngineEnv<'_> {
         let opener = (!request.noopener).then_some(self.page.frame_id);
         let id = self.engine.create_aux_frame(self.page, &name, opener, &request.geometry)?;
         if let Some(url) = request.url {
-            let (referrer, policy) = if request.noreferrer { (None, ReferrerPolicy::NoReferrer) } else { (Some(self.page.location_url()), self.page.referrer_policy) };
+            let (referrer, policy) = if request.noreferrer { (None, ReferrerPolicy::NoReferrer) } else { (Some(self.page.navigation_source_url()), request.referrer_policy.unwrap_or(self.page.referrer_policy)) };
             self.navigate_aux(id, url, referrer, policy);
         }
         Some(id)
@@ -3698,7 +3702,16 @@ impl Page {
         Initiator::Opaque(creator.filter(Url::is_http))
     }
 
-    pub(crate) fn navigation_source_url(&self) -> Url {
+    /// The address a request of this document gives as its referrer. A web
+    /// document's is its current one, so what `history` took out of the
+    /// address is not sent.
+    pub fn navigation_source_url(&self) -> Url {
+        if self.url.is_http() {
+            let current = self.location_url();
+            // `client()` takes the origin from this address.
+            debug_assert_eq!(current.origin(), self.url.origin(), "history cannot change the origin");
+            return current;
+        }
         match &self.srcdoc {
             Some(srcdoc) if !self.url.is_http() && srcdoc.fallback_base.is_http() => srcdoc.fallback_base.clone(),
             _ => self.url.clone(),

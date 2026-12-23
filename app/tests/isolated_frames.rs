@@ -591,6 +591,7 @@ struct Request {
     host: String,
     cookies: Vec<String>,
     range: Option<String>,
+    referer: Option<String>,
 }
 
 // A synthetic response gate. Waiting for the actual request avoids using
@@ -615,7 +616,7 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let Some(start) = lines.next().transpose()? else { return Ok(()) };
     let path = start.split_whitespace().nth(1).unwrap_or("");
     let method = start.split_whitespace().next().unwrap_or("").into();
-    let mut record = Request { method, path: path.into(), host: String::new(), cookies: Vec::new(), range: None };
+    let mut record = Request { method, path: path.into(), host: String::new(), cookies: Vec::new(), range: None, referer: None };
     let mut length: u64 = 0;
     for line in lines {
         let line = line?;
@@ -627,6 +628,8 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             length = value.trim().parse().unwrap_or(0);
         } else if name.eq_ignore_ascii_case("cookie") {
             record.cookies.extend(value.split(';').map(|s| s.trim().to_owned()));
+        } else if name.eq_ignore_ascii_case("referer") {
+            record.referer = Some(value.trim().to_owned());
         } else if name.eq_ignore_ascii_case("range") {
             record.range = Some(value.trim().to_owned());
         }
@@ -653,6 +656,12 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let mut headers = "";
     let mut content_type = "Content-Type: text/html\r\n";
     let body = match path {
+        "/ref-owner" => REFERRER_OWNER.replace("$B", &format!("http://localhost:{port}")),
+        "/ref-blank" => "<!doctype html><p>blank".into(),
+        p if p.starts_with("/ref-self?") => format!(r#"<!doctype html><a id=a href="http://127.0.0.1:{port}/ref-hit-{n}" {attr}>x</a>
+            <script>history.pushState(null, '', '/ref-self-pushed?{n}'); a.click()</script>"#,
+            n = &p[10..], attr = if p.ends_with('7') { "referrerpolicy=unsafe-url" } else { "rel=noreferrer" }),
+        p if p.starts_with("/ref-hit-") => "<!doctype html><script>top.postMessage(location.pathname, '*')</script>".into(),
         "/random-owner" => format!("{RANDOM_PROBE}{RANDOM_OWNER}"),
         "/timing-owner" => format!(r#"<!doctype html>{TIMING_REPORT}<script>
             addEventListener('message', e => {{ window.child = e.data; }});
@@ -1613,6 +1622,61 @@ fn desktop_remote_named_frame_peers_exchange_messages_and_a_port() {
 #[test]
 fn desktop_local_named_frame_peers_exchange_messages_and_a_port() {
     check_named_frame_peers("0");
+}
+
+// Links with their own referrer policy, and `location`, navigating frames
+// of another site after `pushState`; the last two frames follow a link of
+// their own.
+const REFERRER_OWNER: &str = r#"<!doctype html>
+<iframe name=f1 src="$B/ref-blank"></iframe><iframe name=f2 src="$B/ref-blank"></iframe>
+<iframe name=f3 src="$B/ref-blank"></iframe><iframe name=f4 src="$B/ref-blank"></iframe>
+<iframe name=f5 src="$B/ref-blank"></iframe><iframe name=f6 src="$B/ref-blank"></iframe>
+<iframe id=s7></iframe><iframe id=s8></iframe>
+<a id=a1 target=f1 href="$B/ref-hit-1">1</a>
+<a id=a2 target=f2 href="$B/ref-hit-2" referrerpolicy=unsafe-url>2</a>
+<a id=a3 target=f3 href="$B/ref-hit-3" rel=noreferrer>3</a>
+<a id=a4 target=f4 href="/ref-hit-4" referrerpolicy=origin>4</a>
+<a id=a5 target=f5 href="/ref-hit-5">5</a>
+<script>
+const hits = new Set();
+addEventListener('message', e => { hits.add(e.data); window.hits = hits.size; });
+onload = () => {
+    history.pushState(null, '', '/ref-pushed?t=1');
+    for (const a of [a1, a2, a3, a4, a5]) a.click();
+    frames['f6'].location = location.origin + '/ref-hit-6';
+    s7.src = '$B/ref-self?7';
+    s8.src = '$B/ref-self?8';
+};
+</script>"#;
+
+fn check_frame_referrers(multiprocess: &str) {
+    let (report, port, requests) = loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+        let script = dir.join("script");
+        fs::write(&script, sites("open $A/ref-owner\nwait-load 20\nwait-eval window.hits===8 true\n", port)).unwrap();
+        cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+    }, |_| {}));
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    let (a, b) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+    let current = format!("{a}/ref-pushed?t=1");
+    let expected = [
+        Some(format!("{a}/")), Some(current.clone()), None, Some(format!("{a}/")), Some(current.clone()), Some(current),
+        Some(format!("{b}/ref-self-pushed?7")), None,
+    ];
+    let sent: Vec<_> = (1..=8).map(|n| {
+        let path = format!("/ref-hit-{n}");
+        requests.iter().find(|r| r.path == path).and_then(|r| r.referer.clone())
+    }).collect();
+    assert_eq!(sent, expected, "{report}");
+}
+
+#[test]
+fn desktop_remote_frame_navigations_keep_the_referrer_policy() {
+    check_frame_referrers("1");
+}
+
+#[test]
+fn desktop_local_frame_navigations_keep_the_referrer_policy() {
+    check_frame_referrers("0");
 }
 
 fn check_ancestor_messages(multiprocess: &str) {
