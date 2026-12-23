@@ -260,7 +260,12 @@ fn dsa_verify(nid: i32, pk: &[u8], msg: &[u8], sig: &[u8], context: &[u8]) -> bo
 // ---------------------------------------------------------------- bindings
 
 fn bytes(realm: &mut Realm, args: &[Value], i: usize) -> JsResult<Vec<u8>> {
-    super::key_bytes(realm, &arg(args, i))
+    crate::fetch::buffer_source_bytes(realm, &arg(args, i), "WebCrypto")
+}
+
+/// The seed argument of a private operation.
+fn seed_of(realm: &mut Realm, args: &[Value], usages: &[&str], name: &str) -> JsResult<Vec<u8>> {
+    super::keys::secret(realm, &arg(args, 1), name, usages)
 }
 
 fn failed(realm: &mut Realm, what: &str) -> Value {
@@ -275,7 +280,7 @@ fn unknown(realm: &mut Realm) -> Value {
 /// pqPublic(name, seed): the public key of a ML-KEM, hybrid or ML-DSA seed.
 fn public(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
-    let seed = bytes(realm, args, 1)?;
+    let seed = super::keys::material(realm, &arg(args, 1))?;
     let out = if let Some((nid, _, _)) = kem_nid(&name) {
         kem_keypair(nid, &seed).and_then(|k| raw_public(&k))
     } else if let Some(nid) = dsa_nid(&name) {
@@ -289,7 +294,7 @@ fn public(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     Ok(make_array_buffer(realm, out))
 }
 
-/// pqEncaps(name, publicKey): ciphertext || 32-byte shared key.
+/// pqEncaps(name, publicKey): the ciphertext and a handle over the shared key.
 fn encaps(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
     let pk = bytes(realm, args, 1)?;
@@ -300,15 +305,19 @@ fn encaps(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     } else {
         return Err(unknown(realm));
     };
-    let (mut ct, ss) = out.ok_or_else(|| failed(realm, "Encapsulation"))?;
-    ct.extend_from_slice(&ss);
-    Ok(make_array_buffer(realm, ct))
+    let (ct, ss) = out.ok_or_else(|| failed(realm, "Encapsulation"))?;
+    let result = realm.new_object_with_proto(None);
+    let shared = super::keys::handle(realm, ss.to_vec());
+    realm.define_property(result, "sharedKey", shared, rabbithole_js::ENUMERABLE);
+    let ciphertext = make_array_buffer(realm, ct);
+    realm.define_property(result, "ciphertext", ciphertext, rabbithole_js::ENUMERABLE);
+    Ok(Value::Object(result))
 }
 
 /// pqDecaps(name, seed, ciphertext): the shared key.
 fn decaps(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
-    let seed = bytes(realm, args, 1)?;
+    let seed = seed_of(realm, args, &["decapsulateKey", "decapsulateBits"], &name)?;
     let ct = bytes(realm, args, 2)?;
     let out = if let Some((nid, _, ct_len)) = kem_nid(&name) {
         kem_decaps(nid, ct_len, &seed, &ct)
@@ -318,14 +327,15 @@ fn decaps(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         return Err(unknown(realm));
     };
     let ss = out.ok_or_else(|| failed(realm, "Decapsulation"))?;
-    Ok(make_array_buffer(realm, ss))
+    Ok(super::keys::handle(realm, ss.to_vec()))
 }
 
 /// pqSign(name, seed, message, context)
 fn sign(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
     let nid = dsa_nid(&name).ok_or_else(|| unknown(realm))?;
-    let (seed, msg, ctx) = (bytes(realm, args, 1)?, bytes(realm, args, 2)?, bytes(realm, args, 3)?);
+    let seed = seed_of(realm, args, &["sign"], &name)?;
+    let (msg, ctx) = (bytes(realm, args, 2)?, bytes(realm, args, 3)?);
     let sig = dsa_sign(nid, &seed, &msg, &ctx).ok_or_else(|| failed(realm, "Signing"))?;
     Ok(make_array_buffer(realm, sig))
 }

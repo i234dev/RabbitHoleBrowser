@@ -281,7 +281,8 @@ fn keccak_digest(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value>
 fn kmac(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let level = realm.to_number(arg(args, 0))? as u32;
     let name = if level == 128 { "KMAC128" } else { "KMAC256" };
-    let key = keys::secret(realm, &arg(args, 1), name, &["sign", "verify"])?;
+    let usage = if realm.to_boolean(&arg(args, 5)) { "verify" } else { "sign" };
+    let key = keys::secret(realm, &arg(args, 1), name, &[usage])?;
     let data = bytes_at(realm, args, 2)?;
     let len = length_at(realm, args, 3)?;
     let custom = bytes_at(realm, args, 4)?;
@@ -361,15 +362,15 @@ pub(crate) fn install(realm: &mut Realm, internals: ObjectId) {
     pq::install(realm, internals);
     realm.define_method(internals, "cryptoImpl", 0, implementation);
     realm.define_method(internals, "cryptoKeccak", 5, keccak_digest);
-    realm.define_method(internals, "cryptoKmac", 5, kmac);
-    realm.define_method(internals, "aesOcb", 6, aes_ocb);
+    realm.define_method(internals, "cryptoKmac", 6, kmac);
+    realm.define_method(internals, "aesOcb", 7, aes_ocb);
     realm.define_method(internals, "x448", 2, x448);
     realm.define_method(internals, "ed448Public", 1, ed448_public);
     realm.define_method(internals, "ed448Sign", 3, ed448_sign);
     realm.define_method(internals, "ed448Verify", 4, ed448_verify);
     realm.define_method(internals, "argon2", 9, argon2);
-    realm.define_method(internals, "chachaPoly1305", 5, chacha20_poly1305);
-    realm.define_method(internals, "aesGcm", 6, aes_gcm);
+    realm.define_method(internals, "chachaPoly1305", 6, chacha20_poly1305);
+    realm.define_method(internals, "aesGcm", 7, aes_gcm);
     realm.define_method(internals, "ed25519Key", 3, ed_key);
     realm.define_method(internals, "ed25519KeyBytes", 2, ed_key_bytes);
     realm.define_method(internals, "ed25519Sign", 2, ed_sign);
