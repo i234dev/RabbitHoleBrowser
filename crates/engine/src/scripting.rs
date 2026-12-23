@@ -3582,7 +3582,10 @@ impl Page {
     /// An opaque document's client. It keeps the web address it descends
     /// from, for mixed content and the tracker blocker: never an origin.
     fn opaque_client(&self) -> Initiator {
-        Initiator::Opaque(Some(self.navigation_source_url()).filter(Url::is_http))
+        let source = self.navigation_source_url();
+        let inherited = || (self.url.scheme == "about" && self.url.path == "blank").then(|| self.doc.fallback_base.as_deref().and_then(Url::parse_absolute)).flatten();
+        let creator = if source.is_http() { Some(source) } else { inherited() };
+        Initiator::Opaque(creator.filter(Url::is_http))
     }
 
     pub(crate) fn navigation_source_url(&self) -> Url {
