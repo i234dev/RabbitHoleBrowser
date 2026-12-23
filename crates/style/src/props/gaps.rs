@@ -464,6 +464,27 @@ fn set_column_color(style: &mut ComputedStyle, list: Vec<GapEntry<Option<Color>>
     }
 }
 
+/// Keep what a `*-rule-color` value says beyond its sRGB bytes (relative
+/// colors and mixes serialize as `color()`, CSS Color 4 §15).
+pub(crate) fn set_modern_colors(style: &mut ComputedStyle, comps: &[&[Token]], cols: bool, rows: bool) {
+    let modern = parse_list(comps, &|c: &[&[Token]]| match c { [c] => Some(crate::ComputedColor::parse(c)), _ => None })
+        .filter(|list| list.iter().any(|e| match e {
+            GapEntry::One(c) => c.is_some(),
+            GapEntry::Repeat(_, v) => v.iter().any(Option::is_some),
+        }));
+    if modern.is_none() && style.rare.as_ref().is_none_or(|r| r.gaps().is_none()) {
+        return;
+    }
+    let column = column_lists(style).2;
+    let gaps = gaps_mut(style);
+    for (axis, list, set) in [(&mut gaps.column, column, cols), (&mut gaps.row, Vec::new(), rows)] {
+        if set {
+            let list = if list.is_empty() { axis.color.clone() } else { list };
+            axis.modern = modern.clone().map(|m| std::rc::Rc::new((list, m)));
+        }
+    }
+}
+
 fn first<T: Clone>(list: &[GapEntry<T>]) -> Option<T> {
     match list.first()? {
         GapEntry::One(v) => Some(v.clone()),
@@ -568,6 +589,7 @@ fn set(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx
             if rows {
                 gaps_mut(style).row.color = list;
             }
+            set_modern_colors(style, comps, cols, rows);
         }
         Part::Break | Part::Visibility | Part::Overlap => {
             if !single(comps.len()) {
@@ -663,10 +685,10 @@ pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
         if axis != Axis::Column { f(&mut g.row, &src.row); }
     };
     match part {
-        Part::Rule => both(g, &|t, s| { t.width = s.width.clone(); t.style = s.style.clone(); t.color = s.color.clone(); }),
+        Part::Rule => both(g, &|t, s| { t.width = s.width.clone(); t.style = s.style.clone(); t.color = s.color.clone(); t.modern = s.modern.clone(); }),
         Part::Width => both(g, &|t, s| t.width = s.width.clone()),
         Part::Style => both(g, &|t, s| t.style = s.style.clone()),
-        Part::Color => both(g, &|t, s| t.color = s.color.clone()),
+        Part::Color => both(g, &|t, s| { t.color = s.color.clone(); t.modern = s.modern.clone(); }),
         Part::Break => both(g, &|t, s| t.brk = s.brk),
         Part::Visibility => both(g, &|t, s| t.visibility = s.visibility),
         Part::Overlap => g.column_over_row = src.column_over_row,

@@ -3592,3 +3592,12 @@ fn columns_shorthand_rejects_values_outside_its_grammar() {
         d.style.columns = '10em 2 / 50px'; kept.join(',') + '|' + d.style.columns + '|' + CSS.supports('columns', 'none')");
     assert_eq!(got, "|10em 2 / 50px|false");
 }
+
+#[test]
+fn mixed_and_relative_gap_rule_colors_keep_their_color_space() {
+    let (e, mut page) = load("<div id=d></div>");
+    let got = eval(&e, &mut page, "const c = getComputedStyle(d); d.style.columnRuleColor = 'color-mix(in srgb, red 50%, blue 50%)';
+        const a = [c.columnRuleColor]; d.style.rowRuleColor = 'repeat(auto, rgb(from lime r g b))'; a.push(c.rowRuleColor);
+        d.style.columnRuleColor = 'red'; a.push(c.columnRuleColor); a.join('|')");
+    assert_eq!(got, "color(srgb 0.5 0 0.5)|repeat(auto, color(srgb 0 1 0))|rgb(255, 0, 0)");
+}

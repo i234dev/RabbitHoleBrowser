@@ -265,6 +265,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             Some(ColorValue::Color(col)) => {
                 style.column_rule_color = Some(col);
                 style.column_rule_list &= !list_bit(name);
+                super::gaps::set_modern_colors(style, comps, true, false);
             }
             Some(ColorValue::CurrentColor) => {
                 style.column_rule_color = None;

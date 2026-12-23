@@ -1747,6 +1747,9 @@ pub struct GapAxis {
     pub style: Vec<GapEntry<u8>>,
     /// `*-rule-color` (`None` = currentcolor).
     pub color: Vec<GapEntry<Option<Color>>>,
+    /// The colors the list was given in other spaces than sRGB bytes, for
+    /// serialization, with the `color` list they were made from.
+    pub modern: Option<std::rc::Rc<ModernGapColors>>,
     /// `*-rule-break`: 0 `none`, 1 `normal`, 2 `intersection`.
     pub brk: u8,
     /// `*-rule-visibility-items`: 0 `all`, 1 `around`, 2 `between`, 3 `normal`.
@@ -1761,12 +1764,16 @@ impl Default for GapAxis {
             width: vec![GapEntry::One(3.0)],
             style: vec![GapEntry::One(0)],
             color: vec![GapEntry::One(None)],
+            modern: None,
             brk: 1,
             visibility: 3,
             inset: [GapInset::Len(Length::Px(0.0)); 4],
         }
     }
 }
+
+/// See [`GapAxis::modern`].
+pub type ModernGapColors = (Vec<GapEntry<Option<Color>>>, Vec<GapEntry<Option<std::rc::Rc<crate::ComputedColor>>>>);
 
 /// The CSS Gaps 1 properties of a container.
 #[derive(Debug, Clone, PartialEq, Default)]
