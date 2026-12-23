@@ -114,6 +114,13 @@ fn a_stretch_height_fills_a_flex_line() {
 }
 
 #[test]
+fn table_properties_reject_other_values() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "const s = document.getElementById('d').style; [['table-layout', 'none'], ['border-collapse', 'none'], ['border-spacing', '10%'], ['caption-side', 'auto'], ['empty-cells', 'auto']].map(([p, v]) => { s.setProperty(p, v); return s.getPropertyValue(p); }).join('')";
+    assert_eq!(eval(&e, &mut page, js), "");
+}
+
+#[test]
 fn keyword_height_limits_bound_a_definite_height_of_flex_and_grid_containers() {
     let html = "<!doctype html><style>body { margin: 0 } .t > div { height: 25px }</style>\
         <div class=t style='display: flex; height: 0; min-height: max-content'><div></div></div>\

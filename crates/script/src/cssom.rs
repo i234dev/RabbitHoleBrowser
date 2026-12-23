@@ -1848,7 +1848,8 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random-item"))) {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
     }
-    if name == "overlay" && rabbithole_style::cascade::supports_declaration(name, tokens) == Some(false) { return None; }
+    if matches!(name, "overlay" | "table-layout" | "border-collapse" | "border-spacing" | "caption-side" | "empty-cells")
+        && rabbithole_style::cascade::supports_declaration(name, tokens) == Some(false) { return None; }
     if border_image::handles(name) { return border_image::specified(name, tokens); }
     if let Some(v) = background::specified(name, tokens) { return v; }
     if let Some(v) = border_specified(name, tokens) { return v; }
