@@ -130,6 +130,9 @@ struct FetchTask {
     lifetime_done: bool,
     /// The navigation preload request's response, while it is awaited.
     preload: Option<std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>>,
+    /// The requesting document's fetcher, for a request the worker lets
+    /// through. None for a navigation, which its container reports.
+    fetcher: Option<rabbithole_net::Fetcher>,
 }
 struct Client {
     execution_ready: bool,
@@ -467,9 +470,11 @@ fn navigation_preload(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<V
     let id = realm.to_number(arg(args, 0))? as u64;
     let op = arg_str(realm, args, 1)?;
     let value = arg_str(realm, args, 2)?;
+    let origin = with_env(|e| e.security_origin());
     let store = registry(realm)?;
     let mut s = store.borrow_mut();
-    let Some(r) = s.registrations.get_mut(&id) else { return Err(exception(realm, "InvalidStateError", "The registration was unregistered.")) };
+    // Only the registrations of the document's origin are there for it.
+    let Some(r) = s.registrations.get_mut(&id).filter(|r| r.scope.origin() == origin) else { return Err(exception(realm, "InvalidStateError", "The registration was unregistered.")) };
     match op.as_str() {
         "enable" | "disable" => {
             if r.active.is_none() {
@@ -599,6 +604,8 @@ pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Rec
     let c = context();
     if c.worker.is_some() || !request.url.is_http() { return None; }
     let registry = c.registry.upgrade()?;
+    let mut request = request.clone();
+    let fetcher = with_env(|env| env.request_fetcher(&mut request));
     let mut s = registry.borrow_mut();
     let client = c.client?;
     // A worker script request is controlled by the registration whose scope matches its URL, not by its creator.
@@ -611,10 +618,9 @@ pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Rec
     if !matches!(s.workers.get(&worker)?.state, "activating" | "activated") { return None; }
     let id = s.id(); let (tx, rx) = std::sync::mpsc::channel();
     let token = Rc::new(FetchCancellation::default());
-    let mut request = request.clone();
     // Fetch adds a default Accept header before a service worker sees the request.
     if !request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) { request.headers.push(("accept".into(), "*/*".into())); }
-    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None });
+    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None, fetcher });
     Some((rx, token))
 }
 /// A synchronous fetch (importScripts, synchronous XHR, module imports) through the controlling worker: runs the
@@ -805,7 +811,15 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
         }
         if task.fallback && task.result.is_none() && task.network.is_none() {
             task.fallback = false;
-            if let Some(rx) = env.fetch_background(task.request.clone()) { task.network = Some(rx); }
+            // The request stays its document's, whichever one is running.
+            let own = task.fetcher.take().or_else(|| if task.navigation { env.detached_fetcher() } else { None });
+            if let Some(fetcher) = own {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let request = task.request.clone();
+                std::thread::spawn(move || { let _ = tx.send(fetcher.request(&request).map_err(|e| e.to_string())); });
+                task.network = Some(rx);
+            }
+            else if let Some(rx) = env.fetch_background(task.request.clone()) { task.network = Some(rx); }
             else { task.result = Some(env.fetch(task.request.clone()).map(crate::fetch::FetchReply::from)); }
         }
         if let Some(rx) = &task.network {
@@ -1263,7 +1277,7 @@ impl ServiceWorkerNavigationHandle {
                 let mut s = self.registry.0.borrow_mut(); let id = s.id();
                 // The worker sees the navigation URL with its fragment, as the request URL keeps it.
                 let mut request = request; request.url = self.target.clone();
-                s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload });
+                s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload, fetcher: None });
                 Some(NavigationPending::Worker(rx, token))
             } else {
                 match env.fetch_background(request) {

@@ -6734,3 +6734,33 @@ fn indexeddb_transactions_yield_without_nesting_web_timers() {
     }
     assert_eq!(run(&mut env, &mut host, status), ["20 true"]);
 }
+
+#[test]
+fn user_activation_is_answered_by_the_host() {
+    let (mut env, mut host) = setup("<div id=a>A</div><input id=i type=file><video id=v></video><button>Go</button>");
+    // The page's own objects claim an activation that never happened.
+    run(&mut env, &mut host, r#"
+        const ua = navigator.userActivation, proto = Object.getPrototypeOf(ua);
+        for (const s of Object.getOwnPropertySymbols(ua)) ua[s] = { been: true, expiresAt: 1e15 };
+        Object.defineProperty(proto, 'isActive', { get: () => true, configurable: true });
+        Object.defineProperty(proto, 'hasBeenActive', { get: () => true, configurable: true });
+        globalThis.log = [];
+        a.requestFullscreen().then(() => log.push('fullscreen'), e => log.push('fullscreen ' + e.name));
+    "#);
+    run(&mut env, &mut host, "try { i.showPicker(); log.push('picker') } catch (e) { log.push('picker ' + e.name) }");
+    run(&mut env, &mut host, "log.push('copy ' + document.execCommand('copy'), 'audio ' + new AudioContext().state)");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.sort().join())"), vec!["audio suspended,copy false,fullscreen TypeError,picker NotAllowedError"]);
+}
+
+#[test]
+fn a_gesture_activates_whatever_the_page_did_to_its_own_objects() {
+    let (mut env, mut host) = setup("<div id=a>A</div><button>Go</button>");
+    let button = env.doc.find_element("button").unwrap();
+    run(&mut env, &mut host, "const ua = navigator.userActivation; for (const s of Object.getOwnPropertySymbols(ua)) Object.defineProperty(ua, s, { value: Object.freeze({ been: false, expiresAt: 0 }) })");
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, "globalThis.log=[]; a.requestFullscreen().then(()=>log.push('resolved'),e=>log.push('rejected '+e.name))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), vec!["resolved"]);
+    // The request consumed it, and a synthetic event does not give it back.
+    run(&mut env, &mut host, "log=[]; Object.defineProperty(Event.prototype, 'isTrusted', { get: () => true, configurable: true }); document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); document.exitFullscreen(); a.requestFullscreen().then(()=>log.push('resolved'),e=>log.push('rejected '+e.name))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), vec!["rejected TypeError"]);
+}

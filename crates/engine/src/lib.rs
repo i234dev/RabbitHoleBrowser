@@ -118,6 +118,10 @@ pub struct Viewport {
 #[derive(Default)]
 struct Caches {
     images: HashMap<String, Option<Arc<Image>>>,
+    /// The `None` entries of `images` whose request gave no response (a
+    /// network or CORS failure, or an HTTP error): the next navigation asks
+    /// again. What could not be decoded stays.
+    unfetched_images: HashSet<String>,
     /// Insertion order of `images` entries (oldest evicted first).
     image_age: HashMap<String, (u64, std::time::Instant)>,
     image_seq: u64,
@@ -166,6 +170,37 @@ pub(crate) struct CssSheet {
     access: ImageAccess,
     /// The raw body, kept for Subresource Integrity.
     raw: Option<Arc<[u8]>>,
+    /// What the text names, worked out when first needed.
+    requests: std::sync::OnceLock<SheetRequests>,
+}
+
+/// The requests a style sheet's text can lead to.
+#[derive(Default)]
+struct SheetRequests {
+    /// The sheets it imports.
+    imports: Vec<Url>,
+    /// Every URL it names (each string and `url()`), imports included.
+    named: Vec<Url>,
+}
+
+fn sheet_requests(text: &str, base: &Url) -> SheetRequests {
+    let mut requests = SheetRequests::default();
+    let mut importing = false;
+    for token in rabbithole_css::Tokenizer::tokenize(text) {
+        match token {
+            rabbithole_css::Token::AtKeyword(name) => importing = name.eq_ignore_ascii_case("import"),
+            rabbithole_css::Token::Semicolon => importing = false,
+            rabbithole_css::Token::Url(reference) | rabbithole_css::Token::String(reference) => {
+                let Some(target) = css_import_url(base, &reference).filter(|u| u.scheme != "data") else { continue };
+                if std::mem::take(&mut importing) {
+                    requests.imports.push(target.clone());
+                }
+                requests.named.push(target);
+            }
+            _ => {}
+        }
+    }
+    requests
 }
 
 impl CssSheet {
@@ -643,24 +678,65 @@ impl Loader {
 
     /// Note what the style sheet fetched from `url` (with the CORS setting
     /// `cors`) asks for, if the document may not read it: those requests get
-    /// no Resource Timing entry. Called before any of them is made.
-    fn note_sheet_requests(&self, url: &Url, cors: Option<bool>, sheet: &CssSheet, caches: &Caches, depth: usize) {
+    /// no Resource Timing entry. Called before any of them is made. The
+    /// sheets it imports that are cached already (an earlier document may
+    /// have fetched them) are noted too; false while one is still missing.
+    fn note_sheet_requests(&self, url: &Url, cors: Option<bool>, sheet: &Arc<CssSheet>, depth: usize) -> bool {
+        let Some(timings) = &self.timings else { return true };
+        if sheet.failed {
+            return true;
+        }
+        let origin = self.css_origin();
+        let key = css_key(url, cors, &origin);
+        let readable = sheet.readable_by(url, cors, &origin, self.fetcher.local_files != LocalFiles::Refused);
+        let hidden = {
+            let mut queue = timings.lock().unwrap();
+            let hidden = !readable || queue.unreadable.contains(&url.without_fragment().to_string());
+            // The sheets are collected again after many DOM changes.
+            if queue.noted.get(&key).is_some_and(|(seen, was_hidden)| std::ptr::eq(seen.as_ptr(), Arc::as_ptr(sheet)) && (*was_hidden || !hidden)) {
+                return true;
+            }
+            // (Marked first: sheets may import each other.)
+            queue.noted.insert(key.clone(), (Arc::downgrade(sheet), hidden));
+            hidden
+        };
+        let requests = sheet.requests.get_or_init(|| sheet_requests(&sheet.text, url));
+        if hidden {
+            timings.lock().unwrap().unreadable.extend(requests.named.iter().map(|u| u.without_fragment().to_string()));
+        }
+        let complete = self.note_cached_imports(&requests.imports, depth);
+        if !complete {
+            timings.lock().unwrap().noted.remove(&key);
+        }
+        complete
+    }
+
+    /// Note each of the imported sheets `imports` that is cached.
+    fn note_cached_imports(&self, imports: &[Url], depth: usize) -> bool {
+        if depth >= MAX_IMPORT_DEPTH {
+            return true;
+        }
+        let mut complete = true;
+        for url in imports {
+            let child = self.caches.lock().unwrap().css.get(&css_key(url, None, "")).cloned();
+            complete &= child.is_some_and(|child| self.note_sheet_requests(url, None, &child, depth + 1));
+        }
+        complete
+    }
+
+    /// [`Loader::note_sheet_requests`] for the sheets a `<style>` element's
+    /// text imports.
+    fn note_inline_imports(&self, text: &str, base: &Url) {
         let Some(timings) = &self.timings else { return };
-        let hidden = timings.lock().unwrap().unreadable.contains(&url.without_fragment().to_string());
-        if sheet.failed || !hidden && sheet.readable_by(url, cors, &self.css_origin(), self.fetcher.local_files != LocalFiles::Refused) {
+        if !text.contains('@') {
             return;
         }
-        // Every string or url() of the sheet may name a request.
-        for token in rabbithole_css::Tokenizer::tokenize(&sheet.text) {
-            let (rabbithole_css::Token::Url(reference) | rabbithole_css::Token::String(reference)) = token else { continue };
-            let Some(target) = css_import_url(url, &reference).filter(|u| u.scheme != "data") else { continue };
-            let new = timings.lock().unwrap().unreadable.insert(target.without_fragment().to_string());
-            // A sheet it imports may be cached from an earlier document.
-            if new && depth < MAX_IMPORT_DEPTH {
-                if let Some(child) = caches.css.get(&css_key(&target, None, "")) {
-                    self.note_sheet_requests(&target, None, child, caches, depth + 1);
-                }
-            }
+        let key = hash_of(&(text, base.to_string()));
+        if timings.lock().unwrap().noted_inline.contains(&key) {
+            return;
+        }
+        if self.note_cached_imports(&sheet_requests(text, base).imports, 0) {
+            timings.lock().unwrap().noted_inline.insert(key);
         }
     }
 
@@ -737,6 +813,11 @@ pub struct TimingQueue {
     unreadable: HashSet<String>,
     /// Those among them that an element of the document asked for itself.
     own: HashSet<String>,
+    /// The sheets already noted, by cache key: which one, and whether it was
+    /// unreadable.
+    noted: HashMap<String, (std::sync::Weak<CssSheet>, bool)>,
+    /// The `<style>` texts whose imports are all noted.
+    noted_inline: HashSet<u64>,
 }
 
 impl std::ops::Deref for TimingQueue {
@@ -990,6 +1071,7 @@ impl Loader {
             };
             return Ok(self.load_html(html, url, viewport));
         }
+        self.retry_failed_images();
         let resp = self.fetcher.fetch(&url)?;
         let mut page = self.load_response(resp, viewport);
         inherit_fragment(&mut page.url, &url);
@@ -999,6 +1081,9 @@ impl Loader {
     /// Navigate with an arbitrary request (form POST, link with referer).
     /// Distinguishes pages from downloads.
     pub fn load_request(&self, req: &Request, viewport: Viewport) -> Result<Loaded, EngineError> {
+        if !matches!(req.dest, Destination::Frame | Destination::IFrame) {
+            self.retry_failed_images();
+        }
         self.load_request_in_site(req, viewport, None)
     }
 
@@ -1155,17 +1240,28 @@ impl Loader {
         // The requests made while loading belong to the new document.
         let resource_timings = ResourceTimings::default();
         report_timings_to(&mut fetcher, &resource_timings);
+        let client = if self.sandbox.opaque_origin {
+            // An opaque origin makes its markup's requests as such, before
+            // there is a page to ask.
+            let creator = match url.scheme.as_str() {
+                "about" => self.client.as_ref().and_then(Initiator::creator).cloned(),
+                _ => initiator.clone().filter(Url::is_http),
+            };
+            Some(Initiator::Opaque(creator))
+        } else {
+            match url.scheme.as_str() {
+                // An about: document's requests are its creator's.
+                "about" => self.client.clone(),
+                "blob" => Some(Initiator::page(&url.origin()).unwrap_or_default()),
+                _ => None,
+            }
+        };
         let bound = Loader {
             fetcher,
             timings: Some(resource_timings.clone()),
             initiator,
             origin: None,
-            // An about: document's requests are its creator's.
-            client: match url.scheme.as_str() {
-                "about" => self.client.clone(),
-                "blob" => Some(Initiator::page(&url.origin()).unwrap_or_default()),
-                _ => None,
-            },
+            client,
             referrer_policy: document_referrer_policy(&doc).or(inherited),
             element_referrer_policies: Arc::new(element_referrer_policies(&doc, &base)),
             ..self.clone()
@@ -1484,6 +1580,9 @@ impl Loader {
                     continue;
                 }
             }
+            if let Src::Inline(text, _) = &s {
+                self.note_inline_imports(text, base);
+            }
             let parsed = match &s {
                 Src::ScriptFaces(text) => Some(parsed_sheet_cached(text, None, &inline_key, || rabbithole_css::parse_stylesheet(text))),
                 Src::Inline(text, media) => Some(parsed_sheet_cached(text, media.as_deref(), &inline_key, || {
@@ -1494,14 +1593,10 @@ impl Loader {
                 })),
                 Src::Link(url, media, cors) => {
                     let key = css_key(url, *cors, &css_origin);
-                    let entry = {
-                        let caches = self.caches.lock().unwrap();
-                        let entry = caches.css.get(&key).cloned();
-                        if let Some(sheet) = &entry {
-                            self.note_sheet_requests(url, *cors, sheet, &caches, 0);
-                        }
-                        entry
-                    };
+                    let entry = self.caches.lock().unwrap().css.get(&key).cloned();
+                    if let Some(sheet) = &entry {
+                        self.note_sheet_requests(url, *cors, sheet, 0);
+                    }
                     let mut text = entry.as_ref().and_then(|sheet| sheet.applicable(quirks, &css_origin));
                     // Subresource Integrity.
                     if let (Some(sheet), Some(meta)) = (entry.filter(|sheet| !sheet.failed && text.is_some()), elem.and_then(|n| link_integrity.get(&n))) {
@@ -1620,20 +1715,20 @@ impl Loader {
             }
             let mut req = self.claim(req);
             if let Some(credentials) = r.cors {
-                req.cors_from(&origin, credentials);
+                req.cors_from(credentials);
             }
             Some((key, (req, r.cors)))
         }).unzip();
         let (requests, cors): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
         let results = self.fetcher.request_many_with_url_lists(&requests, 6);
-        let mut caches = self.caches.lock().unwrap();
+        let mut arrived = Vec::new();
         for (((key, req), cors), r) in keys.into_iter().zip(&requests).zip(cors).zip(results) {
             let u = &req.url;
             let sheet = match r {
                 // (Status 0 is an opaque answer, which no CORS request accepts.)
                 Ok((resp, urls)) if resp.status < 400 && (cors.is_none() || resp.status != 0) => {
                     let mime = resp.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-                    let raw = caches.css_want_integrity.contains(&key).then(|| Arc::from(resp.body.as_slice()));
+                    let raw = self.caches.lock().unwrap().css_want_integrity.contains(&key).then(|| Arc::from(resp.body.as_slice()));
                     CssSheet {
                         text: Arc::from(rabbithole_net::decode_css(&resp.body, resp.charset.as_deref())),
                         failed: false,
@@ -1641,6 +1736,7 @@ impl Loader {
                         // A CORS request that succeeded was allowed by every hop.
                         access: ImageAccess { origins: response_origins(&resp, &urls), cors: cors.map(|credentials| (origin.clone(), credentials, true)) },
                         raw,
+                        requests: Default::default(),
                     }
                 }
                 other => {
@@ -1650,11 +1746,16 @@ impl Loader {
                             Err(e) => eprintln!("[fetch] css {u}: {e}"),
                         }
                     }
-                    CssSheet { text: Arc::from(""), failed: true, wrong_type: false, access: ImageAccess { origins: vec!["null".into()], cors: None }, raw: None }
+                    CssSheet { text: Arc::from(""), failed: true, wrong_type: false, access: ImageAccess { origins: vec!["null".into()], cors: None }, raw: None, requests: Default::default() }
                 }
             };
-            self.note_sheet_requests(u, cors, &sheet, &caches, 0);
-            caches.css.insert(key, Arc::new(sheet));
+            let sheet = Arc::new(sheet);
+            self.caches.lock().unwrap().css.insert(key.clone(), sheet.clone());
+            arrived.push((u, cors, sheet));
+        }
+        // All are cached before any is noted, as one may import another.
+        for (url, cors, sheet) in arrived {
+            self.note_sheet_requests(url, cors, &sheet, 0);
         }
     }
 
@@ -1789,25 +1890,28 @@ impl Loader {
         }
     }
 
-    /// The origin its CORS image requests are made for.
     fn font_client(&self) -> Initiator {
         self.client.clone().or_else(|| self.initiator.as_ref().map(Initiator::of)).unwrap_or_default()
     }
 
     /// Set who `request` is for, over what its referrer suggests.
     pub(crate) fn claim(&self, mut request: Request) -> Request {
-        if self.sandbox.opaque_origin {
+        match &self.client {
             // There is no page to ask yet: see `Loader::sandbox`.
-            request.set_client(Initiator::Opaque(self.initiator.clone().filter(Url::is_http)));
-        } else if let Some(client) = &self.client {
-            request.set_client(client.clone());
+            client if self.sandbox.opaque_origin && !matches!(client, Some(Initiator::Opaque(_))) => {
+                request.set_client(Initiator::Opaque(self.initiator.clone().filter(Url::is_http)));
+            }
+            Some(client) => request.set_client(client.clone()),
+            None => {}
         }
         request
     }
 
+    /// The origin its CORS image requests are made for.
     fn client_origin(&self) -> Option<String> {
-        if self.sandbox.opaque_origin {
-            return Some("null".into());
+        // (The same value its requests carry: a sandboxed document's, too.)
+        if let Some(client @ Initiator::Opaque(_)) = &self.client {
+            return client.origin();
         }
         self.origin.clone().or_else(|| self.initiator.as_ref().map(Url::origin))
     }
@@ -1911,8 +2015,8 @@ impl Loader {
             }
             request = self.claim(request);
             let cors = cors.zip(client.as_ref()).map(|(credentials, origin)| (origin.clone(), credentials));
-            if let Some((origin, credentials)) = &cors {
-                request.cors_from(origin, *credentials);
+            if let Some((_, credentials)) = &cors {
+                request.cors_from(*credentials);
             }
             (request, cors)
         }).collect();
@@ -1996,6 +2100,11 @@ impl Loader {
         let mut caches = self.caches.lock().unwrap();
         drop(hits);
         for (k, img) in decoded {
+            if img.is_none() && jobs.iter().any(|job| job.0 == k && job.2.is_none()) {
+                caches.unfetched_images.insert(k.clone());
+            } else {
+                caches.unfetched_images.remove(&k);
+            }
             if img.is_none() {
                 let doc_type = jobs.iter().find(|job| job.0 == k).and_then(|job| job.2.as_ref()).map(|r| {
                     let mime = r.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -2024,6 +2133,19 @@ impl Loader {
     /// Entries, bytes, entries only the cache holds, and bytes their eviction can free.
     pub fn image_cache_stats(&self) -> (usize, usize, usize, usize) {
         self.caches.lock().unwrap().image_cache_stats()
+    }
+
+    /// Forget the images that could not be fetched, so that a new document
+    /// asks for them again: a navigation or a reload. (The documents already
+    /// shown keep what they have, and do not ask again for their layouts.)
+    pub fn retry_failed_images(&self) {
+        let mut caches = self.caches.lock().unwrap();
+        for key in std::mem::take(&mut caches.unfetched_images) {
+            if matches!(caches.images.get(&key), Some(None)) {
+                caches.images.remove(&key);
+                caches.image_age.remove(&key);
+            }
+        }
     }
 
     /// Forget every cached image and failed fetch (pages keep the ones

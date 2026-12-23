@@ -7,6 +7,7 @@ use std::io::{BufRead as _, Write as _};
 use std::time::{Duration, Instant};
 
 const WEBM: &[u8] = include_bytes!("../../media/tests/fixtures/red-av1.webm");
+const OTHER: &[u8] = include_bytes!("../../media/tests/fixtures/blue-vp9.webm");
 const TONE: &[u8] = include_bytes!("../../media/tests/fixtures/tone.webm");
 const BLUE: &[u8] = include_bytes!("fixtures/images/blue_40x20.png");
 
@@ -28,6 +29,7 @@ fn serve(page: String) -> String {
                 }
                 let (mime, body) = match first.split(' ').nth(1).unwrap_or("").split('?').next().unwrap_or("") {
                     "/v.webm" => ("video/webm", WEBM),
+                    "/b.webm" => ("video/webm", OTHER),
                     "/tone.webm" => ("video/webm", TONE),
                     "/blue.png" => ("image/png", BLUE),
                     "/none.webm" => ("video/webm", &[][..]),
@@ -174,4 +176,68 @@ fn a_load_that_starts_over_takes_the_picture_away() {
     shows("v.removeAttribute('src'); v.load()", false);
     shows("v.src = '/v.webm'", true);
     shows("v.src = '/none.webm'", false);
+}
+
+/// The data is announced in the poll that takes the first picture: a page
+/// never sees a picture it can draw on a video that has none yet.
+#[test]
+fn a_video_has_data_as_soon_as_the_page_holds_its_picture() {
+    let cases = "held: () => new Promise(resolve => { \
+        const v = document.createElement('video'); v.muted = true; v.preload = 'auto'; \
+        const real = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'readyState').get; \
+        Object.defineProperty(v, 'readyState', { get: () => 4 }); \
+        let early = 0; \
+        const timer = setInterval(() => { if (!drawn(v)) return; if (real.call(v) < 2) early++; else { clearInterval(timer); resolve(early); } }, 2); \
+        v.src = '/v.webm'; })";
+    assert_eq!(run(cases, false, Duration::ZERO).0, "held:0");
+}
+
+/// A load started by an event handler of a video, or its removal, leaves the
+/// polls nothing to say about the old one; and they ask a video nothing
+/// through functions the page can replace.
+#[test]
+fn page_code_between_and_during_polls_leaves_a_video_right() {
+    let cases = r#"
+    changed: () => new Promise(resolve => {
+      const v = document.createElement('video'); v.muted = true; v.preload = 'auto';
+      let switched = false, old = 0, ended = 0;
+      const data = [];
+      v.addEventListener('loadeddata', () => { if (switched) data.push(v.currentSrc.split('/').pop()); });
+      v.addEventListener('ended', () => { if (switched) ended++; });
+      v.addEventListener('loadeddata', () => { switched = true; v.src = '/b.webm'; }, { once: true });
+      const timer = setInterval(() => {
+        if (!switched) return;
+        old += drawn(v);
+        if (!data.length || v.readyState < 4) return;
+        clearInterval(timer);
+        setTimeout(() => resolve([old, data.join(), ended, v.ended, v.error === null].join('/')), 300);
+      }, 2);
+      v.src = '/v.webm';
+    }),
+    replaced: () => new Promise(resolve => {
+      const v = document.createElement('video'); v.muted = true; v.preload = 'auto';
+      let calls = 0;
+      v.hasAttribute = function (name) { calls++; return Element.prototype.hasAttribute.call(this, name); };
+      Object.defineProperty(v, 'localName', { get: () => { calls++; return 'video'; } });
+      v.addEventListener('ended', () => setTimeout(() => resolve(calls), 300), { once: true });
+      v.src = '/v.webm';
+      v.play().catch(() => {});
+    }),
+    removed: () => new Promise(resolve => {
+      const v = document.createElement('video'); v.muted = true; v.preload = 'auto';
+      document.body.appendChild(v);
+      v.addEventListener('loadeddata', () => { v.remove(); setTimeout(() => resolve([v.readyState, v.error === null].join('/')), 300); }, { once: true });
+      v.src = '/v.webm';
+    }),
+    errors: async () => {
+      let errors = 0;
+      addEventListener('error', () => errors++);
+      const report = console.error;
+      console.error = function (...args) { errors++; report.apply(this, args); };
+      await new Promise(r => setTimeout(r, 4000));
+      return errors;
+    },
+"#;
+    let want = "changed:0/b.webm/0/false/true errors:0 removed:4/true replaced:0";
+    assert_eq!(run(cases, false, Duration::ZERO).0, want);
 }

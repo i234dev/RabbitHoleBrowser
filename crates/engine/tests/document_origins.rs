@@ -570,3 +570,60 @@ fn service_worker_imports_keep_the_workers_origin() {
         assert!(head.contains("sec-fetch-site: same-site"), "{path}: {head}");
     }
 }
+
+/// What a service worker lets through stays the request of the document that
+/// made it, whichever document runs the worker: its origin, its referrer and its
+/// resource timing.
+fn pass_through(parent_runs_scripts: bool) {
+    let (other, seen) = serve(|path| match path {
+        // Asks as soon as it is controlled, while the worker is still activating:
+        // the event is dispatched by whichever document runs the worker then.
+        "/frame" => ("text/html", "<!doctype html><body><script>navigator.serviceWorker.oncontrollerchange = () => { \
+            const worker = new Worker('/worker.js'); \
+            Promise.all([fetch('/data'), new Promise(done => worker.onmessage = done)]).then(() => setTimeout(() => \
+                fetch('/report?' + performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).join()), 50)); \
+          }; navigator.serviceWorker.register('/sw.js');</script>".to_string()),
+        "/sw.js" => ("text/javascript", "onactivate = e => e.waitUntil(clients.claim().then(() => new Promise(done => setTimeout(done, 300)))); onfetch = () => {};".to_string()),
+        "/worker.js" => ("text/javascript", "postMessage('up');".to_string()),
+        _ => ("text/plain", String::new()),
+    });
+    let frame = format!("{other}/frame");
+    // The sandboxed sibling says so if it is ever listed one of those requests.
+    let sibling = format!("<script>setInterval(() => {{ if (performance.getEntriesByType('resource').some(e => /data|worker/.test(e.name))) new Image().src = '{other}/listed-by-sibling'; }}, 5);</script>");
+    let script = if parent_runs_scripts { "<script>setInterval(() => {}, 5);</script>" } else { "" };
+    let (own, _) = serve(move |_| ("text/html", format!("<!doctype html><body>{script}<iframe sandbox='allow-scripts' srcdoc=\"{sibling}\"></iframe><iframe src=\"{frame}\"></iframe>")));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    let report = loop {
+        let found = seen.lock().unwrap().iter().find(|(p, _)| p.starts_with("/report?")).map(|(p, _)| p.clone());
+        if let Some(found) = found { break found; }
+        assert!(Instant::now() < end, "no report: {:#?}; console={:?}", seen.lock().unwrap(), page.take_console());
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    for path in ["/data", "/worker.js"] {
+        assert!(report.contains(path), "{report}");
+        let head = requested(&engine, &mut page, &seen, path);
+        assert!(head.contains("sec-fetch-site: same-origin"), "{path}: {head}");
+        assert!(head.contains(&format!("referer: {other}/frame")), "{path}: {head}");
+        assert!(!head.contains("origin: null"), "{path}: {head}");
+    }
+    for _ in 0..100 {
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let top = eval(&engine, &mut page, "performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).join()");
+    assert!(!top.contains("/data") && !top.contains("/worker.js"), "{top}");
+    assert!(!seen.lock().unwrap().iter().any(|(p, _)| p == "/listed-by-sibling"));
+}
+
+#[test]
+fn service_worker_pass_through_requests_stay_their_documents() {
+    pass_through(true);
+}
+
+#[test]
+fn service_worker_pass_through_requests_stay_their_documents_beside_a_sandbox() {
+    pass_through(false);
+}

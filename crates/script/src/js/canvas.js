@@ -18,6 +18,8 @@
   // a page may replace or remove the globals before the first use.
   const { g, N, setTimeout, queueMicrotask, defineProperty, getOwnPropertyDescriptor, Symbol, Map, Set, WeakMap, cloneCodec } = bindings;
   const HTMLCanvasElement = bindings.HTMLCanvasElementC, HTMLImageElement = bindings.HTMLImageElementC, HTMLVideoElement = bindings.HTMLVideoElementC;
+  // Where pixels pass, the constructors as they were at startup.
+  const { create, PixelView: Uint8ClampedArray, ByteView: Uint8Array } = bindings;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => defineProperty(o, k, { value: v, writable: true, configurable: true });
   const hooks = {};
@@ -505,6 +507,14 @@
   const surfaceSpace = (sf) => (sf && sf.colorSpace) || 'srgb';
 
   // ------------------------------------------------------------- ImageData
+  function holdImageData(o, data, width, height, colorSpace, pixelFormat) {
+    hidden(o, S, { data, width, height, colorSpace, pixelFormat });
+    N.canvasImageData(o, data, width, height, colorSpace);
+    return o;
+  }
+  // One around pixels the engine read, `data` being one of its own arrays.
+  // (No `instanceof`: a page can answer for that.)
+  const imageDataOf = (data, width, height, colorSpace) => holdImageData(create(ImageData.prototype), data, width, height, colorSpace, 'rgba-unorm8');
   class ImageData {
     constructor(a, b, c, d) {
       let data, w, h, settings;
@@ -522,9 +532,7 @@
       }
       const o = Object.create(new.target ? new.target.prototype : ImageData.prototype);
       const colorSpace = colorSpaceOf(settings, 'srgb', 'ImageDataSettings');
-      hidden(o, S, { data, width: w, height: h, colorSpace, pixelFormat: (settings && settings.pixelFormat) || 'rgba-unorm8' });
-      N.canvasImageData(o, data, w, h, colorSpace);
-      return o;
+      return holdImageData(o, data, w, h, colorSpace, (settings && settings.pixelFormat) || 'rgba-unorm8');
     }
     get width() { return this[S].width; }
     get height() { return this[S].height; }
@@ -706,7 +714,7 @@
       const sf = surf(this), space = colorSpaceOf(settings, surfaceSpace(sf), 'ImageDataSettings');
       const data = N.canvasGetImageData(sf.owner, sx, sy, sw, sh, space);
       if (data === false) throw tainted('getImageData');
-      return new ImageData(new Uint8ClampedArray(data), sw, sh, { colorSpace: space });
+      return imageDataOf(new Uint8ClampedArray(data), sw, sh, space);
     }
     putImageData(img, dx, dy, dirtyX = 0, dirtyY = 0, dirtyW = img.width, dirtyH = img.height) {
       if (!(img instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
@@ -1166,21 +1174,22 @@
   clone.receiveCanvas = size => new OffscreenCanvas(size[0], size[1]);
   // Serializable ImageData and ImageBitmap (pixels, size, color space,
   // origin-clean flag).
+  // (No function of the page takes part: the records are made and read
+  // natively, and the object's brand is its slot.)
   hooks.platform = [{
       kind: 'ImageData',
-      encode: (v) => (v instanceof ImageData ? { w: v.width, h: v.height, cs: v.colorSpace, d: Array.from(v.data) } : null),
-      decode: (r) => new ImageData(new Uint8ClampedArray(r.d), r.w, r.h, { colorSpace: r.cs }),
+      encode: (v) => N.canvasImageDataClone(v),
+      decode: (r) => imageDataOf(new Uint8ClampedArray(N.canvasRecordBytes(r)), r.w, r.h, r.cs === 'display-p3' ? 'display-p3' : 'srgb'),
     }, {
       kind: 'ImageBitmap',
       encode: (v) => {
         // (One that is not origin-clean is not serializable.)
         const r = N.canvasBitmapClone(v);
-        if (r === null) return null;
         if (r === 'closed') throw domError('An ImageBitmap is detached and could not be cloned.', 'DataCloneError');
         if (r === 'tainted') throw domError('An ImageBitmap that is not origin-clean could not be cloned.', 'DataCloneError');
-        return { w: r.width, h: r.height, d: Array.from(new Uint8ClampedArray(r.data)), cs: r.colorSpace };
+        return r;
       },
-      decode: (r) => { const bm = newBitmap(); N.canvasBitmapNew(bm, new ImageData(new Uint8ClampedArray(r.d), r.w, r.h, { colorSpace: r.cs }), null, null, null, false, true, false); return bm; },
+      decode: (r) => { const bm = newBitmap(); N.canvasBitmapRestore(bm, r); return bm; },
     }];
   tag(OffscreenCanvas, 'OffscreenCanvas');
   N.installHandlers(OffscreenCanvas.prototype, ['contextlost', 'contextrestored']);
@@ -1243,7 +1252,7 @@
     return size;
   }
   // (Its pixels are attached natively.)
-  const newBitmap = () => Object.create(ImageBitmap.prototype);
+  const newBitmap = () => create(ImageBitmap.prototype);
   // createImageBitmap(image[, sx, sy, sw, sh][, options]) (HTML §8.10):
   // argument errors reject at once; the bitmap is cropped (negative sizes
   // flip the rect), resized, optionally flipped and resolved in a task.
@@ -1289,7 +1298,7 @@
           source.arrayBuffer().then((buf) => {
             const d = N.decodeImage(new Uint8Array(buf));
             if (!d) { reject(domError('The source image could not be decoded.', 'InvalidStateError')); return; }
-            try { take(new ImageData(new Uint8ClampedArray(d.data), d.width, d.height)); } catch (e) { reject(e); }
+            try { take(imageDataOf(new Uint8ClampedArray(d.data), d.width, d.height, 'srgb')); } catch (e) { reject(e); }
           }, reject);
           return;
         }

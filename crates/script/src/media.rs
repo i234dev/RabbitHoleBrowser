@@ -330,7 +330,7 @@ impl ByteFetcher for NetFetcher {
             req = req.with_header("Range", &format!("bytes={start}-")).with_header("Accept", "*/*");
         }
         if let Some(credentials) = self.credentials {
-            req.cors_from(&self.origin, credentials);
+            req.cors_from(credentials);
         }
         let origin = self.origin.clone();
         let is_cross = move |u: &rabbithole_net::Url| !matches!(u.scheme.as_str(), "data" | "blob") && (origin == "null" || u.origin() != origin);
