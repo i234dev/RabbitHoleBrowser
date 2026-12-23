@@ -4,8 +4,8 @@
 
 use rabbithole_dom::NodeId;
 use rabbithole_layout::tree::clamp_scroll;
-use rabbithole_script::ScriptOutcome;
 
+use crate::scripting::ScriptOutcome;
 use crate::{Engine, Page};
 
 /// How long a scroller stays still before a scroll without a known end (the
