@@ -691,6 +691,10 @@ struct ImageBatch {
 /// Cancelling the page drops queued completions with the receiver.
 type ImageReady = (String, Option<Arc<Image>>);
 
+/// In tests, a path holding this makes its worker panic.
+#[cfg(test)]
+const PANICS: &str = "panic-in-worker";
+
 /// Workers hold a weak reference only, so dropping the page cancels its
 /// waiting requests. A worker exits as soon as there is no more work.
 #[derive(Default)]
@@ -896,7 +900,14 @@ impl ImageState {
                 // Release the queue lock before any network or decode work.
                 while let Some((url, cors, batch)) = queue.upgrade().and_then(|q| q.lock().unwrap().next()) {
                     let on_url = OnUrl(&queue, url.clone());
-                    let ready = batch.loader.fetch_image_on_worker(&url, cors, &batch.hints);
+                    // (A fetch or decode that panics fails its image; the
+                    // worker keeps its place and goes on with the others.)
+                    let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(test)]
+                        assert!(!url.path.contains(PANICS), "a decoder that panics");
+                        batch.loader.fetch_image_on_worker(&url, cors, &batch.hints)
+                    }))
+                    .unwrap_or_else(|_| (batch.loader.image_key(&url.to_string(), cors), None));
                     drop(on_url);
                     if tx.send(ready).is_err() {
                         break;
@@ -2161,6 +2172,23 @@ mod tests {
         assert_eq!(rx.try_iter().map(|(key, image)| { assert!(image.is_none()); key }).collect::<Vec<_>>(), urls);
         assert!(queue.waiting.is_empty());
         assert_eq!(queue.workers, 0);
+    }
+
+    #[test]
+    fn a_fetch_that_panics_leaves_the_other_images_loading() {
+        let state = ImageState::default();
+        let count = IMAGE_FETCH_LIMIT * 2;
+        let url = |name: String| Url::parse_absolute(&format!("data:,{name}")).unwrap();
+        let urls: Vec<_> = (0..count).map(|i| (url(format!("{PANICS}-{i}")), None)).chain((0..count).map(|i| (url(format!("fine-{i}")), None))).collect();
+        state.enqueue(urls, ImageBatch { loader: crate::Loader::default(), hints: HashMap::new() });
+        for _ in 0..count * 2 {
+            state.rx.recv_timeout(std::time::Duration::from_secs(20)).expect("every image is answered");
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while state.queue.lock().unwrap().workers != 0 {
+            assert!(std::time::Instant::now() < end, "a worker kept its place");
+            std::thread::yield_now();
+        }
     }
 
     #[test]
