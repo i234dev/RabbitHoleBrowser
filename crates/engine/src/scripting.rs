@@ -1632,7 +1632,14 @@ impl HostEnv for EngineEnv<'_> {
                 let opts = rabbithole_style::StyleOptions {
                     state: &page.state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string(),
                 };
-                se.view_transition_computed(&page.doc, &opts, &page.styles, node, atom)
+                let mut style = se.view_transition_computed(&page.doc, &opts, &page.styles, node, atom)?;
+                // While a transition runs, a part it does not have gets no
+                // animation from the user agent.
+                if page.anim.vt.is_some() && style.animations.iter().any(|a| a.name.starts_with("-ua-")) {
+                    let animations = &mut Rc::make_mut(&mut style).animations;
+                    animations.retain(|a| !a.name.starts_with("-ua-"));
+                }
+                Some(style)
             }
             Before | After | Backdrop => styles.pseudo(node, pseudo).cloned().or_else(|| {
                 // No box: the style the rules give it all the same.

@@ -2736,6 +2736,7 @@ impl StyleEngine {
                 anim.push(Declaration { name: "height".into(), value: tokens(format!("{h}px")), important: false });
                 anim.push(Declaration { name: "transform".into(), value: tokens(format!("matrix({}, {}, {}, {}, {}, {})", about[0], about[1], about[2], about[3], about[4], about[5])), important: false });
             }
+            anim.extend(g.copied.iter().map(|&(name, value)| rabbithole_css::Declaration { name: name.into(), value: rabbithole_css::Tokenizer::tokenize(value), important: false }));
             // (A nested group inherits from the box holding it.)
             let above = g.parent.and_then(|p| out.get(p)).and_then(|p| p.children.clone()).unwrap_or_else(|| top.clone());
             let group = part(&above, VtKind::Group, &g.name, &g.group_classes, false, &anim);
@@ -2784,7 +2785,7 @@ impl StyleEngine {
     pub fn view_transition_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, root: NodeId, atom: u16) -> Option<Rc<ComputedStyle>> {
         use rabbithole_css::selector::{vt_pseudo, VtKind};
         let d = vt_pseudo(atom);
-        let spec = crate::VtGroupSpec { name: d.name.clone().unwrap_or_else(|| "*".into()), group_classes: d.classes.clone(), old: Some(d.classes.clone()), new: Some(d.classes.clone()), geometry: None, parent: None, children_box: (d.kind == VtKind::Children).then(|| ([0.0; 4], String::new())) };
+        let spec = crate::VtGroupSpec { name: d.name.clone().unwrap_or_else(|| "*".into()), group_classes: d.classes.clone(), old: Some(d.classes.clone()), new: Some(d.classes.clone()), geometry: None, parent: None, children_box: (d.kind == VtKind::Children).then(|| ([0.0; 4], String::new())), copied: Vec::new() };
         let styles = self.view_transition_styles(doc, opts, tree, root, std::slice::from_ref(&spec))?;
         let g = styles.groups.into_iter().next()?;
         Some(match d.kind {

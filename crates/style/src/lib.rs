@@ -104,6 +104,10 @@ pub struct VtGroupSpec {
     /// left) and the `border-radius` of its element, which the box holding
     /// the nested groups takes.
     pub children_box: Option<([f32; 4], String)>,
+    /// Properties of its element the group takes (`writing-mode`,
+    /// `direction`, `text-orientation`): CSS View Transitions 1
+    /// §capture the image.
+    pub copied: Vec<(&'static str, &'static str)>,
 }
 
 /// The `transform` that gives a group box of size `w` x `h` the transform

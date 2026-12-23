@@ -1070,6 +1070,9 @@ pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<
         };
         p.list.items.clear();
         let start = p.list.items.len();
+        // (The snapshot goes under the mapping of the wrappers around the
+        // element: a reflecting one flips its text back.)
+        p.flipped = tree.box_and_coordinates(ctx.doc, n).and_then(|(_, m)| m).is_some_and(|m| m[0] * m[3] - m[1] * m[2] < 0.0);
         p.paint_stacking_context(b, bounds);
         // (A vertical writing mode's own transform stays.)
         if let Some(inverse) = b.transform_matrix().filter(|_| b.wm_transform.is_none()).and_then(crate::tree::invert_matrix) {

@@ -29,6 +29,7 @@ struct Named {
     parent: Option<String>,
     /// The element's `border-width`s and used `border-radius`es.
     frame: Frame,
+    copied: Vec<(&'static str, &'static str)>,
 }
 
 /// What the box holding nested groups takes of their element.
@@ -46,6 +47,7 @@ pub(crate) struct VtOld {
     snapshot: Rc<VtSnapshot>,
     parent: Option<String>,
     frame: Frame,
+    copied: Vec<(&'static str, &'static str)>,
     matrix: [f32; 6],
     size: (f32, f32),
 }
@@ -226,8 +228,31 @@ impl Named {
             let v: Vec<String> = r.iter().map(|c| format!("{}px", c.1.resolve_or_zero(rect.h))).collect();
             frame.radius = format!("{} / {}", h.join(" "), v.join(" "));
         }
-        Named { node, backdrop, name, classes, parent: None, frame }
+        let copied = page.styles.get(node).filter(|_| !backdrop).map(|s| copied_properties(s)).unwrap_or_default();
+        Named { node, backdrop, name, classes, parent: None, frame, copied }
     }
+}
+
+/// The inherited text flow properties of `s` that differ from the initial
+/// ones: its group takes them.
+fn copied_properties(s: &rabbithole_style::ComputedStyle) -> Vec<(&'static str, &'static str)> {
+    use rabbithole_style::{Direction, TextOrientation, WritingMode};
+    let mut out = Vec::new();
+    match s.writing_mode {
+        WritingMode::HorizontalTb => {}
+        WritingMode::VerticalRl => out.push(("writing-mode", if s.writing_sideways { "sideways-rl" } else { "vertical-rl" })),
+        WritingMode::VerticalLr => out.push(("writing-mode", "vertical-lr")),
+        WritingMode::SidewaysLr => out.push(("writing-mode", "sideways-lr")),
+    }
+    if s.direction == Direction::Rtl {
+        out.push(("direction", "rtl"));
+    }
+    match s.text_orientation {
+        TextOrientation::Mixed => {}
+        TextOrientation::Upright => out.push(("text-orientation", "upright")),
+        TextOrientation::Sideways => out.push(("text-orientation", "sideways")),
+    }
+    out
 }
 
 /// The group each element of `names` nests in, per its `view-transition-group`
@@ -371,8 +396,7 @@ impl Engine {
     /// The style of a pseudo-element of the active transition (see
     /// `rabbithole_css::selector::vt_pseudo`): the group of the name it
     /// selects (the first one for `*`), `None` when no transition runs or
-    /// captured the name. A part it does not have for a captured name (no
-    /// old or new image) has no styles.
+    /// has the part (the rules alone style it then).
     pub(crate) fn vt_pseudo_style(&self, page: &Page, selector: u16) -> Option<Rc<rabbithole_style::ComputedStyle>> {
         let r = page.anim.vt.as_ref()?.running.as_ref()?;
         let d = vt_pseudo(selector);
@@ -383,7 +407,7 @@ impl Engine {
         if d.kind != VtKind::Root && name.is_none() {
             return None;
         }
-        Some(page.styles.vt.get(&atom(d.kind, name)).cloned().flatten().unwrap_or_else(|| Rc::new(rabbithole_style::ComputedStyle::initial())))
+        page.styles.vt.get(&atom(d.kind, name)).cloned().flatten()
     }
 
     /// Give the parts of the tree their current styles: the rules, the
@@ -440,7 +464,7 @@ impl Engine {
         let mut old = Vec::new();
         for (n, snap) in names.iter().zip(snaps) {
             let (Some(snapshot), Some((size, matrix))) = (snap, geometry(page, n)) else { continue };
-            old.push(VtOld { name: n.name.clone(), classes: n.classes.clone(), snapshot: Rc::new(snapshot), parent: n.parent.clone(), frame: n.frame.clone(), matrix, size });
+            old.push(VtOld { name: n.name.clone(), classes: n.classes.clone(), snapshot: Rc::new(snapshot), parent: n.parent.clone(), frame: n.frame.clone(), copied: n.copied.clone(), matrix, size });
         }
         page.anim.vt = Some(Box::new(VtState { old, running: None }));
         Ok(())
@@ -484,6 +508,7 @@ impl Engine {
                 old: g.old.as_ref().map(|o| o.classes.clone()),
                 new: g.new.as_ref().map(|n| n.classes.clone()),
                 geometry: g.geometry,
+                copied: g.new.as_ref().map(|n| n.copied.clone()).or_else(|| g.old.as_ref().map(|o| o.copied.clone())).unwrap_or_default(),
             })
             .collect();
         if vt_styles(page, root, &specs).is_none() {

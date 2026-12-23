@@ -4578,7 +4578,7 @@ fn animation_name_css(name: &str) -> String {
 fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
     let secs = |v: f32| format!("{}s", (v * 1000.0).round() / 1000.0);
     let list = |items: Vec<String>, empty: &str| if items.is_empty() { empty.to_string() } else { items.join(", ") };
-    let timed = &s.animations[..if s.animation_timing_shared { 1 } else { s.animations.len() }];
+    let timed = &s.animations[..if s.animation_timing_shared { s.animations.len().min(1) } else { s.animations.len() }];
     Some(match prop {
         "transition-property" => list(s.transitions.iter().map(|t| t.property.clone()).collect(), "all"),
         "transition-behavior" => list(s.transitions.iter().map(|t| if t.allow_discrete { "allow-discrete".into() } else { "normal".into() }).collect(), "normal"),
