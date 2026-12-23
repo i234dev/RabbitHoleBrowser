@@ -93,6 +93,9 @@ pub trait HostEnv {
     /// The origin as the embedder tells origins apart: unlike
     /// [`HostEnv::security_origin`], two opaque origins may differ.
     fn origin_identity(&self) -> String { self.security_origin() }
+    /// A request made for a service worker, not for this document: it keeps
+    /// the client it names and is listed in no document's resource timing.
+    fn fetch_for_worker(&mut self, req: Request) -> Result<Response, String> { self.fetch(req) }
     /// Frame `id` exists with a document this realm may not access.
     fn frame_cross_origin(&mut self, _id: u64) -> bool { false }
     /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).

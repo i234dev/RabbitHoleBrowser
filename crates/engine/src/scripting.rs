@@ -1433,6 +1433,19 @@ impl HostEnv for EngineEnv<'_> {
         rabbithole_script::exclude_from_watchdog(t.elapsed());
         r
     }
+    fn fetch_for_worker(&mut self, req: Request) -> Result<Response, String> {
+        if !req.url.is_http() && req.url.scheme != "data" {
+            return Err(format!("unsupported scheme {}", req.url.scheme));
+        }
+        // Not this page's fetcher: no local files, no timing observer.
+        let mut fetcher = self.engine.loader.fetcher.clone();
+        fetcher.local_files = crate::page_files(false);
+        fetcher.timing = None;
+        let t = std::time::Instant::now();
+        let r = fetcher.request(&req).map_err(|e| e.to_string());
+        rabbithole_script::exclude_from_watchdog(t.elapsed());
+        r
+    }
     fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         self.stamp_client(&mut req);
         if !req.url.is_http() {
@@ -1597,6 +1610,10 @@ impl HostEnv for EngineEnv<'_> {
             _ => return false,
         };
         let href = url.to_string();
+        // The document keeps its origin, which until now its URL may have given.
+        if page.frame_origin.is_none() && url.origin() != page.url.origin() {
+            page.frame_origin = Some(crate::frames::page_origin(page));
+        }
         page.url = url.clone();
         if url.scheme != "about" {
             page.base_url = url.clone();
