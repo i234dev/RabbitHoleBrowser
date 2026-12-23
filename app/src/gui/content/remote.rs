@@ -22,6 +22,8 @@ struct Placement {
     forms_disabled: bool,
     ancestors: Vec<String>,
     frame_policy: Vec<String>,
+    containers: Vec<rabbithole_engine::FrameContainer>,
+    fullscreen: bool,
 }
 
 impl From<&RemoteFrame> for Placement {
@@ -30,6 +32,7 @@ impl From<&RemoteFrame> for Placement {
             id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip, anchor: frame.anchor,
             interactive: frame.interactive, warped: frame.warped, scripts_disabled: frame.scripts_disabled,
             forms_disabled: frame.forms_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
+            containers: frame.containers.clone(), fullscreen: frame.fullscreen,
         }
     }
 }
@@ -130,7 +133,7 @@ impl Worker {
             }
             self.remote.revision = self.remote.revision.saturating_add(1);
             self.remote.sent = next;
-            self.send(FromContent::RemoteFrames(Snapshot { revision: self.remote.revision, frames }));
+            self.send(FromContent::RemoteFrames(Snapshot { revision: self.remote.revision, sender: Default::default(), frames }));
             // Even a pure clip/placement change needs a matching raster.
             self.dirty = true;
         }

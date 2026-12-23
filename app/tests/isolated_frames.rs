@@ -823,6 +823,12 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             parent.postMessage('landed','$A');
             </script>"#.into(),
         "/again" => AGAIN.into(),
+        path if path.starts_with("/fs-") => fullscreen_route(path).unwrap(),
+        path if path.starts_with("/policy-") => {
+            let (extra, body) = policy_route(path).unwrap();
+            headers = extra;
+            body
+        }
         "/xfo" => {
             headers = "X-Frame-Options: DENY\r\n";
             DENIED.into()
@@ -847,6 +853,68 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     };
     let (body, headers) = (sites(&body, port), sites(headers, port));
     write!(stream, "HTTP/1.1 {status}\r\n{content_type}Cache-Control: no-store\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+/// Tells the top which features it may use, under the path's name.
+const POLICY_PROBE: &str = r#"<!doctype html><body><script>
+var may = ['camera', 'autoplay', 'fullscreen', 'microphone'].filter(f => document.permissionsPolicy.allowsFeature(f));
+top.postMessage(location.pathname.slice('/policy-'.length) + ':' + may.join('+'), '*');
+</script>"#;
+
+const POLICY_OWNER: &str = r#"<!doctype html><script>
+window.reports = [];
+addEventListener('message', e => {
+    reports.push(e.data);
+    // Only once its report is in may the frame leave.
+    if (e.data.startsWith('move:')) e.source.postMessage('go', '*');
+});
+</script><body>"#;
+
+fn policy_route(path: &str) -> Option<(&'static str, String)> {
+    let probe = |extra: &str| Some(("", format!("{POLICY_PROBE}{extra}")));
+    match path.strip_prefix("/policy-")? {
+        "owner" => Some(("", format!(r#"{POLICY_OWNER}
+            <iframe allow="camera; autoplay" allowfullscreen src="$B/policy-yes"></iframe>
+            <iframe src="$B/policy-no"></iframe>
+            <iframe id="move" allow="camera; microphone" src="$B/policy-move"></iframe>
+            <iframe allow="camera *; fullscreen *" src="$B/policy-mid"></iframe>"#))),
+        // The owner's own header turns a delegated feature off.
+        "disabled" => Some(("Permissions-Policy: camera=()\r\n", format!(r#"{POLICY_OWNER}
+            <iframe allow="camera; autoplay" src="$B/policy-header"></iframe>"#))),
+        "move" => probe("<script>addEventListener('message', () => { location.href = '$C/policy-moved'; });</script>"),
+        "mid" => probe(r#"<iframe allow="camera; autoplay; microphone" src="$C/policy-leaf"></iframe><iframe src="$C/policy-bare"></iframe>"#),
+        _ => probe(""),
+    }
+}
+
+/// A framed player: a click asks for fullscreen. Tells the top whether it is
+/// fullscreen, how wide it is, and when it is refused.
+const PLAYER: &str = r#"<!doctype html><body style="margin:0"><button style="display:block;width:300px;height:150px">play</button><script>
+var name = location.pathname.slice('/fs-'.length);
+var tell = (what, value) => top.postMessage([name, what, String(value)], '*');
+document.querySelector('button').addEventListener('click', () => document.documentElement.requestFullscreen().catch(() => {}));
+document.addEventListener('fullscreenchange', () => tell('full', document.fullscreenElement !== null));
+document.addEventListener('fullscreenerror', () => tell('refused', true));
+addEventListener('resize', () => tell('width', innerWidth));
+addEventListener('message', e => { if (e.data === 'move') location.href = '$C/fs-next'; });
+tell('ready', true);
+</script>"#;
+
+const PLAYER_OWNER: &str = r#"<!doctype html><style>body{margin:0}iframe{display:block;width:300px;height:150px;border:0}</style>
+<script>
+window.seen = {};
+addEventListener('message', e => { seen[e.data[0] + '.' + e.data[1]] = e.data[2]; });
+window.full = () => document.fullscreenElement ? document.fullscreenElement.id : 'none';
+</script><body>"#;
+
+fn fullscreen_route(path: &str) -> Option<String> {
+    Some(match path.strip_prefix("/fs-")? {
+        "owner" => format!(r#"{PLAYER_OWNER}<iframe id="granted" allow="autoplay; fullscreen" allowfullscreen src="$B/fs-granted"></iframe>
+            <iframe id="denied" src="$B/fs-denied"></iframe>"#),
+        "nested" => format!(r#"{PLAYER_OWNER}<iframe id="mid" allowfullscreen src="$B/fs-mid"></iframe>"#),
+        "mid" => r#"<!doctype html><body style="margin:0"><iframe allowfullscreen style="border:0;width:300px;height:150px" src="$C/fs-leaf"></iframe>"#.into(),
+        _ => PLAYER.into(),
+    })
 }
 
 fn video_document(clip: &str, mime: &str) -> String {
@@ -1988,4 +2056,67 @@ fn desktop_pointer_reaches_hidden_frames_unless_they_ignore_it() {
 fn desktop_pointer_outside_a_clipped_frame_goes_to_the_owner() {
     check_input_routing(&["clip-path-circle", "clip-path-inset", "rounded-overflow-wrapper", "iframe-border-radius",
         "overflow-clip-partial", "transform-translate", "clip-path-circle0", "clip-path-inset50", "opacity0-clip-circle"]);
+}
+
+/// The browser decides what a frame in another process may use: delegated or
+/// not, turned off by the owner's header, after a navigation to another site,
+/// and level by level.
+#[test]
+fn desktop_isolated_frames_get_only_the_delegated_permissions() {
+    let script = r#"open $A/policy-owner
+wait-load 20
+wait-eval window.reports.length 7
+expect-frames 6
+expect-eval window.reports.sort().join() bare:,leaf:camera,mid:camera+fullscreen,move:camera+microphone,moved:,no:,yes:camera+autoplay+fullscreen
+open $A/policy-disabled
+wait-load 20
+wait-eval window.reports.length 1
+expect-frames 1
+expect-eval window.reports.join() header:autoplay"#;
+    loopback_session(script, 12, |_| {});
+}
+
+/// A player in another process goes fullscreen through the browser: only a
+/// granted one, at every level, and the frame element does not outlive it.
+#[test]
+fn desktop_isolated_frames_fullscreen_only_when_delegated() {
+    let script = r#"open $A/fs-owner
+wait-load 20
+wait-eval window.seen['granted.ready']+window.seen['denied.ready'] truetrue
+expect-frames 2
+shot before
+click 60 225
+wait-eval window.seen['denied.refused'] true
+expect-eval window.full() none
+click 60 75
+wait-eval window.full() granted
+wait-eval window.seen['granted.full'] true
+wait-eval Number(window.seen['granted.width'])===innerWidth true
+key Escape
+wait-eval window.seen['granted.full'] false
+wait-eval window.full() none
+shot again
+click 60 75
+wait-eval window.full()+window.seen['granted.full'] grantedtrue
+eval document.exitFullscreen();true
+wait-eval window.full() none
+wait-eval window.seen['granted.full'] false
+shot third
+click 60 75
+wait-eval window.full()+window.seen['granted.full'] grantedtrue
+eval document.getElementById('granted').contentWindow.postMessage('move','$B');true
+wait-eval window.seen['next.ready'] true
+wait-eval window.full() none
+open $A/fs-nested
+wait-load 20
+wait-eval window.seen['leaf.ready'] true
+expect-frames 2
+shot nested
+click 60 75
+wait-eval window.full() mid
+wait-eval window.seen['leaf.full'] true
+wait-eval Number(window.seen['leaf.width'])===innerWidth true
+eval document.exitFullscreen();true
+wait-eval window.seen['leaf.full'] false"#;
+    loopback_session(script, 12, |_| {});
 }

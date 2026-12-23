@@ -18,6 +18,7 @@ mod permissions_policy;
 pub mod forms;
 pub mod frames;
 mod geometry;
+pub use permissions_policy::{delegated_features, feature_bit, own_features, FeatureSet, FrameContainer, ALL_FEATURES, MAX_ALLOW, MAX_PERMISSIONS_HEADER};
 pub use frames::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 mod home;
 mod service_worker_navigation;
@@ -57,8 +58,7 @@ use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Canvas, Color, FontContext, Image, ImageAccess, Rect};
 use rabbithole_layout::{DisplayList, LayoutContext, LayoutTree, ScrollInfo};
 use rabbithole_layout::tree::clamp_scroll;
-use rabbithole_net::Initiator;
-use rabbithole_net::{decode_text, CredentialsMode, Destination, FetchError, Fetcher, Response, Url};
+use rabbithole_net::{decode_text, CredentialsMode, Destination, FetchError, Fetcher, Initiator, LocalFiles, Response, Url};
 use rabbithole_style::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -571,13 +571,13 @@ impl Loader {
     /// others' fetches; this also keeps them from what a `file:` document
     /// left in the caches shared with them.
     fn may_use(&self, url: &Url) -> bool {
-        url.scheme != "file" || self.fetcher.local_files
+        url.scheme != "file" || self.fetcher.local_files != LocalFiles::Refused
     }
 
     /// This loader for the requests of `page`: who they are for and `file:`.
     pub(crate) fn for_files_of(&self, page: &Page) -> Loader {
         let mut loader = self.clone();
-        loader.fetcher.local_files = page.local_files;
+        loader.fetcher.local_files = page_files(page.local_files);
         loader.client = Some(page.client());
         loader
     }
@@ -604,6 +604,11 @@ impl Loader {
             ..self.for_files_of(page)
         }
     }
+}
+
+/// The mark for the fetches of a document that is or is not local.
+pub(crate) fn page_files(local: bool) -> LocalFiles {
+    if local { LocalFiles::Document } else { LocalFiles::Refused }
 }
 
 /// Subresource Integrity for a stylesheet response (SRI §3.3.5): metadata
@@ -1003,9 +1008,9 @@ impl Loader {
         // document (the operator's own for a top level one), no other is.
         let mut fetcher = self.fetcher.clone();
         fetcher.local_files = match url.scheme.as_str() {
-            "file" => true,
-            "about" | "rabbithole" => self.fetcher.local_files,
-            _ => false,
+            "file" => LocalFiles::Document,
+            "about" | "rabbithole" if self.fetcher.local_files != LocalFiles::Refused => LocalFiles::Document,
+            _ => LocalFiles::Refused,
         };
         let bound = Loader {
             fetcher,
@@ -1123,7 +1128,7 @@ impl Loader {
             url,
             base_url,
             srcdoc: None,
-            local_files: self.fetcher.local_files,
+            local_files: self.fetcher.local_files != LocalFiles::Refused,
             doc,
             title,
             status: 200,
@@ -2758,7 +2763,7 @@ impl Engine {
             return false;
         }
         let mut fetcher = self.loader.fetcher.clone();
-        fetcher.local_files = page.local_files;
+        fetcher.local_files = page_files(page.local_files);
         fetcher.max_body = 4 * 1024 * 1024;
         let policy = page.referrer_policy;
         let results = fetcher.fetch_many_with_policy(&urls, 4, Destination::Style, Some(&page.url), &page.client(), &|_| policy);

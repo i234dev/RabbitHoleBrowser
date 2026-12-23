@@ -331,6 +331,9 @@ struct TabEntry {
     blocked_base: AtomicU64,
     /// The last `PageState` handed to the UI (with the browser's count).
     last_state: Mutex<PageState>,
+    /// The `Permissions-Policy` of this top-level tab's documents, from the
+    /// responses the browser delivered.
+    policy: Mutex<frame_gate::DocumentPolicy>,
 }
 
 impl TabEntry {
@@ -847,6 +850,7 @@ impl Host {
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
             last_state: Mutex::new(PageState::default()),
+            policy: Mutex::default(),
         });
         let start_msg = ToRenderer::StartTab {
             tab,
@@ -1447,7 +1451,18 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     return false;
                 }
             }
+            if let (None, FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {
+                lock(&entry.policy).commit(url);
+            }
             match msg {
+                FromContent::RemoteFrames(mut snapshot) => {
+                    // Who sent it, from the browser's records only.
+                    snapshot.sender = match &entry.embedded {
+                        Some(embedded) => embedded.sender(),
+                        None => lock(&entry.policy).sender(),
+                    };
+                    (entry.sink)(tab, epoch, FromContent::RemoteFrames(snapshot));
+                }
                 FromContent::Frame(frame) => {
                     if sane(&frame) {
                         #[cfg(target_os = "android")]
@@ -1460,6 +1475,12 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 FromContent::State(mut state) => {
                     // The blocker runs here: the count is the browser's.
                     state.blocked = entry.blocked_here();
+                    // So is the permission of an embedded document to cover
+                    // the screen: its renderer only asks.
+                    if entry.embedded.as_ref().is_some_and(|embedded| !embedded.may_fullscreen()) {
+                        state.fullscreen = false;
+                        state.orientation = Default::default();
+                    }
                     *lock(&entry.last_state) = state;
                     (entry.sink)(tab, epoch, FromContent::State(state));
                 }
@@ -2257,9 +2278,17 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     // Authorize a single embedded commit after all response checks, using
     // the original headers even when Fetch would hide them from a renderer.
     let headers = response.raw_head.as_ref().map_or(response.headers.as_slice(), |(_, headers)| headers.as_slice());
-    if let Err(e) = guard.approve_delivery(&response.url, headers, tab.as_deref()) {
-        if let Some(abort) = lock(&stream.abort).take() { abort(); }
-        return fail(e);
+    match guard.approve_delivery(&response.url, headers, tab.as_deref()) {
+        // What the frames above gave this document, before its response:
+        // the renderer's scripts must find it in place.
+        Ok(Some(features)) => if let Some(t) = tab.as_ref() {
+            process.send(&ToRenderer::ToTab { tab: t.tab, epoch: t.epoch, msg: ToContent::FrameGrant(features) });
+        }
+        Ok(None) => {}
+        Err(e) => {
+            if let Some(abort) = lock(&stream.abort).take() { abort(); }
+            return fail(e);
+        }
     }
     use rabbithole_engine::net::ResponseType;
     if response.kind == ResponseType::Opaque {
@@ -4440,8 +4469,12 @@ pub(crate) mod tests {
     }
 
     fn add_tab_with(process: &Arc<Process>, tab: u64, epoch: u64, sink: Sink) -> Arc<TabEntry> {
+        add_entry(process, tab, epoch, sink, None)
+    }
+
+    fn add_entry(process: &Arc<Process>, tab: u64, epoch: u64, sink: Sink, embedded: Option<frame_gate::EmbeddedTab>) -> Arc<TabEntry> {
         let entry = Arc::new(TabEntry {
-            embedded: None,
+            embedded,
             sink,
             binding: None,
             host: None,
@@ -4460,6 +4493,7 @@ pub(crate) mod tests {
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
             last_state: Mutex::new(PageState::default()),
+            policy: Mutex::default(),
         });
         lock(&process.tabs).insert((tab, epoch), entry.clone());
         entry
@@ -5915,6 +5949,7 @@ pub(crate) mod tests {
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
             last_state: Mutex::new(PageState::default()),
+            policy: Mutex::default(),
         });
         entry.begin_navigation(&u(top));
         assert!(process.add_tab(tab, epoch, entry.clone()));
@@ -5974,6 +6009,25 @@ pub(crate) mod tests {
         lock(&entry.settings).block_trackers = false;
         assert!(tab_fetcher.request(&script(&page)).is_ok());
         assert_eq!(entry.blocked_here(), 1);
+    }
+
+    #[test]
+    fn an_embedded_renderer_cannot_claim_fullscreen_it_was_not_given() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (sink, states) = sink();
+        let params = crate::gui::ipc::embedding::Embedding {
+            name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            scripts_disabled: false, forms_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+        };
+        add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
+        let raw = Raw::new(end);
+        let claimed = PageState { editing: true, fullscreen: true, orientation: crate::gui::content::OrientationLock::Landscape, ..PageState::default() };
+        raw.send(&ToBrowser::FromTab { tab: 1, epoch: 1, msg: FromContent::State(claimed) });
+        let Some(FromContent::State(s)) = until(&states, 10, |m| matches!(m, FromContent::State(_))) else { panic!("a state") };
+        assert!(s.editing);
+        assert!(!s.fullscreen);
+        assert_eq!(s.orientation, Default::default());
     }
 
     #[test]

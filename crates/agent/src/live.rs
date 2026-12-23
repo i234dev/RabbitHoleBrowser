@@ -5,8 +5,13 @@
 //! browser can reach 127.0.0.1 (through DNS rebinding it can even read the
 //! replies). So a request needs the random token of the printed URL, and must
 //! name this server as its own host and origin.
+//!
+//! Such a page can also open connections without limit. Those that have not
+//! shown the token share one thread and a few places, the oldest making way for
+//! the newest, so they cannot keep the viewer out.
 
-use std::io::{Read, Write};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,9 +20,17 @@ use std::time::{Duration, Instant};
 /// Request line and headers together.
 const MAX_HEAD: usize = 16 * 1024;
 /// For the whole head, however slowly it arrives.
-const HEAD_TIME: Duration = Duration::from_secs(5);
+const HEAD_TIME: Duration = Duration::from_secs(1);
+/// For what a refused client is still sending.
+const DRAIN_TIME: Duration = Duration::from_secs(1);
 const REPLY_TIME: Duration = Duration::from_secs(10);
-const MAX_CONNECTIONS: usize = 32;
+/// Connections that have not passed the checks.
+const MAX_PENDING: usize = 32;
+/// Replies being written to holders of the token.
+const MAX_SERVING: usize = 16;
+/// Accepted before the pending ones are read again, so that each of them gets
+/// more than one chance before newer ones push it out.
+const ACCEPT_BATCH: usize = MAX_PENDING / 2;
 
 #[derive(Default)]
 struct Shared {
@@ -37,6 +50,7 @@ const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Ra
 <body><div id="c">waiting for the agent…</div><img id="f" alt="">
 <script nonce="NONCE">
 let v=-1;
+document.getElementById('f').onerror=()=>{v=-1};
 async function poll(){try{const r=await fetch('status');if(r.ok){const t=await r.text();const i=t.indexOf('\n');const nv=parseInt(t.slice(0,i));if(nv!==v){v=nv;document.getElementById('c').textContent=t.slice(i+1);document.getElementById('f').src='frame.png?v='+nv;}}}catch(e){}setTimeout(poll,500);}
 poll();
 </script></body></html>"#;
@@ -66,7 +80,16 @@ impl Reply {
     }
 }
 
-/// A connection being served; gives its place back when dropped.
+/// A connection that holds no more than a place in the queue.
+struct Pending {
+    stream: TcpStream,
+    head: Vec<u8>,
+    deadline: Instant,
+    /// Set once refused: how much more input to discard.
+    drain: Option<usize>,
+}
+
+/// A reply being written; gives its place back when dropped.
 struct Slot(Arc<AtomicUsize>);
 
 impl Drop for Slot {
@@ -85,24 +108,7 @@ impl Live {
         let url = format!("{}{}", expected.origin, expected.base);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let s2 = shared.clone();
-        std::thread::spawn(move || {
-            let connections = Arc::new(AtomicUsize::new(0));
-            for stream in l.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                // Only this thread adds, so the limit cannot be overshot.
-                if connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
-                    send(&mut stream, &Reply::refuse("503 Service Unavailable"));
-                    continue;
-                }
-                connections.fetch_add(1, Ordering::SeqCst);
-                let slot = Slot(connections.clone());
-                let (s3, expected) = (s2.clone(), expected.clone());
-                let _ = std::thread::Builder::new().spawn(move || {
-                    let _slot = slot;
-                    serve(stream, &expected, &s3);
-                });
-            }
-        });
+        std::thread::spawn(move || accept(l, expected, s2));
         Ok(Live { shared, url })
     }
 
@@ -123,48 +129,115 @@ fn random_hex() -> Result<String, String> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn serve(mut stream: TcpStream, expected: &Expected, shared: &Mutex<Shared>) {
-    let reply = match read_head(&mut stream) {
-        Ok(Some(head)) => answer(&head, expected, shared),
-        Ok(None) => Reply::refuse("431 Request Header Fields Too Large"),
-        Err(_) => return,
-    };
-    send(&mut stream, &reply);
-    if reply.status != "200 OK" {
-        // Closing with unread input resets the connection, which can lose the reply.
-        drain(&mut stream);
-    }
-}
-
-/// The request head, or `None` if it does not fit in `MAX_HEAD` bytes.
-fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
-    let deadline = Instant::now() + HEAD_TIME;
-    let mut head = Vec::new();
-    let mut chunk = [0; 1024];
-    while head.len() < MAX_HEAD {
-        let room = chunk.len().min(MAX_HEAD - head.len());
-        let n = read_until(stream, &mut chunk[..room], deadline)?;
-        let from = head.len().saturating_sub(3);
-        head.extend_from_slice(&chunk[..n]);
-        let new = &head[from..];
-        if new.windows(4).any(|w| w == b"\r\n\r\n") || new.windows(2).any(|w| w == b"\n\n") {
-            return Ok(Some(head));
+/// Accept connections and read their heads, all on this one thread.
+fn accept(listener: TcpListener, expected: Arc<Expected>, shared: Arc<Mutex<Shared>>) {
+    let serving = Arc::new(AtomicUsize::new(0));
+    let mut pending: VecDeque<Pending> = VecDeque::new();
+    loop {
+        // With nothing to watch, sleep in `accept`; otherwise only look.
+        let _ = listener.set_nonblocking(!pending.is_empty());
+        let mut accepted = 0;
+        while accepted < ACCEPT_BATCH {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    if e.kind() != ErrorKind::WouldBlock {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    break;
+                }
+            };
+            accepted += 1;
+            let _ = listener.set_nonblocking(true);
+            if stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let c = Pending { stream, head: Vec::new(), deadline: Instant::now() + HEAD_TIME, drain: None };
+            // A request that is already here is answered before anything can push it out.
+            if let Some(c) = advance(c, &expected, &shared, &serving) {
+                if pending.len() >= MAX_PENDING {
+                    pending.pop_front();
+                }
+                pending.push_back(c);
+            }
+        }
+        for _ in 0..pending.len() {
+            let Some(c) = pending.pop_front() else { break };
+            if let Some(c) = advance(c, &expected, &shared, &serving) {
+                pending.push_back(c);
+            }
+        }
+        if accepted == 0 && !pending.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
-    Ok(None)
 }
 
-/// One read that cannot outlive `deadline`; the end of the stream is an error.
-fn read_until(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(std::io::ErrorKind::TimedOut.into());
+/// Take in what has arrived, without waiting. `None` when this thread is done
+/// with the connection.
+fn advance(mut c: Pending, expected: &Expected, shared: &Arc<Mutex<Shared>>, serving: &Arc<AtomicUsize>) -> Option<Pending> {
+    if Instant::now() >= c.deadline {
+        return None;
     }
-    stream.set_read_timeout(Some(left))?;
-    match stream.read(buf)? {
-        0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
-        n => Ok(n),
+    let mut chunk = [0; 1024];
+    loop {
+        let room = match c.drain {
+            Some(left) => left,
+            None => MAX_HEAD - c.head.len(),
+        }
+        .min(chunk.len());
+        if room == 0 {
+            return None;
+        }
+        let n = match c.stream.read(&mut chunk[..room]) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => return Some(c),
+            Err(_) => return None,
+        };
+        if let Some(left) = &mut c.drain {
+            *left -= n;
+            continue;
+        }
+        let from = c.head.len().saturating_sub(3);
+        c.head.extend_from_slice(&chunk[..n]);
+        let new = &c.head[from..];
+        let complete = new.windows(4).any(|w| w == b"\r\n\r\n") || new.windows(2).any(|w| w == b"\n\n");
+        let reply = if complete {
+            answer(&c.head, expected, shared)
+        } else if c.head.len() == MAX_HEAD {
+            Reply::refuse("431 Request Header Fields Too Large")
+        } else {
+            continue;
+        };
+        if reply.status != "200 OK" {
+            return Some(refuse(c, &reply));
+        }
+        // Only this thread adds, so the limit cannot be overshot.
+        if serving.load(Ordering::SeqCst) >= MAX_SERVING {
+            return Some(refuse(c, &Reply::refuse("503 Service Unavailable")));
+        }
+        serving.fetch_add(1, Ordering::SeqCst);
+        let slot = Slot(serving.clone());
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _slot = slot;
+            if c.stream.set_nonblocking(false).is_ok() {
+                send(&mut c.stream, &reply);
+            }
+        });
+        return None;
     }
+}
+
+/// Refusals are a few hundred bytes: they fit in the socket's buffer.
+fn refuse(mut c: Pending, reply: &Reply) -> Pending {
+    send(&mut c.stream, reply);
+    // Closing with unread input resets the connection, which can lose the reply.
+    let _ = c.stream.shutdown(Shutdown::Write);
+    c.head = Vec::new();
+    c.drain = Some(4 * MAX_HEAD);
+    c.deadline = Instant::now() + DRAIN_TIME;
+    c
 }
 
 fn answer(head: &[u8], expected: &Expected, shared: &Mutex<Shared>) -> Reply {
@@ -248,17 +321,5 @@ fn send(stream: &mut TcpStream, reply: &Reply) {
                 Ok(n) => part = &part[n..],
             }
         }
-    }
-}
-
-/// Discard a bounded amount of what a refused client is still sending.
-fn drain(stream: &mut TcpStream) {
-    let _ = stream.shutdown(Shutdown::Write);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let mut chunk = [0; 4096];
-    let mut left = 4 * MAX_HEAD;
-    while left > 0 {
-        let Ok(n) = read_until(stream, &mut chunk, deadline) else { return };
-        left = left.saturating_sub(n);
     }
 }

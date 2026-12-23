@@ -13,11 +13,12 @@ fn local_targets_never_reach_the_proxy() {
     isolate_cache();
     let proxy = Forbidden::new();
     let address = format!("http://127.0.0.1:{}", proxy.port());
-    for name in ["HTTP_PROXY", "HTTPS_PROXY"] {
-        std::env::set_var(name, &address);
-    }
+    // In this order: names ignore case on Windows.
     for name in ["http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"] {
         std::env::remove_var(name);
+    }
+    for name in ["HTTP_PROXY", "HTTPS_PROXY"] {
+        std::env::set_var(name, &address);
     }
     std::env::set_var("RH_HOST_RESOLVER_RULES", "MAP inside.example.test 10.0.0.1, MAP outside.example.test 8.8.8.8");
     let policy = AccessPolicy::new(false, false, Vec::new());

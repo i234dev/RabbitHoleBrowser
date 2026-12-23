@@ -3937,7 +3937,16 @@ impl App {
             }
         }
         let (on, orientation) = match self.tabs.get(active) {
-            Some(t) if t.state.fullscreen => (true, t.state.orientation),
+            Some(t) if t.state.fullscreen => {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                let orientation = match t.state.orientation {
+                    content::OrientationLock::None => t.embeds.fullscreen_orientation(),
+                    own => own,
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+                let orientation = t.state.orientation;
+                (true, orientation)
+            }
             _ => (false, content::OrientationLock::None),
         };
         if on == self.page_fullscreen && orientation == self.page_orientation {
