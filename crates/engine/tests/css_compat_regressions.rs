@@ -3485,3 +3485,26 @@ fn a_failed_env_is_invalid_at_computed_value_time() {
     let js = "['a', 'b', 'c', 'd'].map(id => getComputedStyle(document.getElementById(id)).backgroundColor).join('|')";
     assert_eq!(eval(&e, &mut page, js), "rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)|rgb(0, 0, 255)");
 }
+
+#[test]
+fn offset_path_takes_urls_fill_rules_and_canonical_shapes() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); const out = []; \
+        for (const v of ['url(\"#p\")', 'polygon(evenodd round 1px, 1px 2px, 3px 4px)', 'shape(  nonzero from 0px   0px, line  to 10px 10px )', 'path(evenodd, \"M 0 0 H 1\")']) \
+        { t.style.offsetPath = ''; t.style.offsetPath = v; out.push(t.style.offsetPath); } \
+        t.style.offsetPath = 'path(\"M 5 6 H 7\")'; out.push(getComputedStyle(t).offsetPath); \
+        t.style.offset = 'path(\"M 0 0 H 1\") auto 0rad'; out.push(t.style.offset); out.join('|')";
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "url(\"#p\")|polygon(evenodd round 1px, 1px 2px, 3px 4px)|shape(from 0px 0px, line to 10px 10px)||path(\"M 5 6 H 7\")|path(\"M 0 0 H 1\")"
+    );
+}
+
+#[test]
+fn path_commands_of_different_types_do_not_interpolate() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); \
+        const at = (from, to) => { const a = t.animate({offsetPath: [from, to]}, {duration: 100, fill: 'both'}); a.pause(); a.currentTime = 50; const v = getComputedStyle(t).offsetPath; a.cancel(); return v; }; \
+        [at('path(\"M 10 0 H 11\")', 'path(\"M 20 0 V 2\")'), at('path(\"M 0 0 H 10\")', 'path(\"M 10 0 H 20\")'), at('inset(10px)', 'inset(20px round 50%)')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "path(\"M 20 0 V 2\")|path(\"M 5 0 H 15\")|inset(15px round 25%)");
+}

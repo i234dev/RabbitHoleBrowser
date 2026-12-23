@@ -260,10 +260,15 @@ fn ray(parts: &[&[Token]], ctx: &LengthContext) -> Option<(Ray, ShapeBox)> {
 
 fn path(parts: &[&[Token]], ctx: &LengthContext) -> Option<Option<ClipPath>> {
     for part in parts {
-        match super::fn_name(part).as_deref() {
-            Some("url") => return None,
-            Some("path" | "polygon" | "shape") if part.iter().any(|t| matches!(t, Token::Ident(k) if k.eq_ignore_ascii_case("evenodd") || k.eq_ignore_ascii_case("nonzero"))) => return None,
-            _ => {}
+        // (Only `path()` takes no fill rule here: Motion Path 1 §2.1.)
+        if super::fn_name(part).as_deref() == Some("path") && part.iter().any(|t| matches!(t, Token::Ident(k) if k.eq_ignore_ascii_case("evenodd") || k.eq_ignore_ascii_case("nonzero"))) {
+            return None;
+        }
+    }
+    // A `url()` keeps its text; it stands alone.
+    if let [c] = parts {
+        if let Some(url) = crate::cascade::url_of(c) {
+            return Some(Some(ClipPath::Url(url)));
         }
     }
     let path = clip_path::parse_shape_value(parts, ctx, ShapeBox::Border)?;

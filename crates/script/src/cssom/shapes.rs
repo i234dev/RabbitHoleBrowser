@@ -87,6 +87,7 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
                 out
             }
             "rect" | "xywh" => args.iter().map(|a| arg(a)).collect::<Vec<_>>().join(" "),
+            "shape" => shape_arguments(&args),
             "polygon" => {
                 let mut groups = rabbithole_style::values::split_commas(&args);
                 // `nonzero` is the default fill rule.
@@ -157,6 +158,29 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
         (Some(s), _) | (None,Some(s)) => s,
         _ => tokens_to_css(tokens),
     }
+}
+
+/// `shape()` arguments in canonical form: single spaces, without the
+/// defaults (`nonzero`, an arc's `ccw`, `small` and `rotate 0deg`).
+fn shape_arguments(args: &[&[Token]]) -> String {
+    let groups = rabbithole_style::values::split_commas(args);
+    groups.iter().enumerate().map(|(n, group)| {
+        let arc = group.first().is_some_and(|c| ident(c).as_deref() == Some("arc"));
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < group.len() {
+            let word = ident(group[i]);
+            if n == 0 && i == 0 && word.as_deref() == Some("nonzero") {
+            } else if arc && matches!(word.as_deref(), Some("ccw" | "small")) {
+            } else if arc && word.as_deref() == Some("rotate") && matches!(group.get(i + 1), Some([Token::Dimension(v, _)]) if *v == 0.0) {
+                i += 1;
+            } else {
+                out.push(arg(group[i]));
+            }
+            i += 1;
+        }
+        out.join(" ")
+    }).collect::<Vec<_>>().join(", ")
 }
 
 /// SVG path data as the serialization of `path()`: commands as written

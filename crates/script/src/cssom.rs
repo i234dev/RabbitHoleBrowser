@@ -786,7 +786,8 @@ fn offset_shorthand(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     if position != "normal" {
         parts.push(position);
     }
-    let rotate_default = rotate == "auto" || rotate == "auto 0deg";
+    // (`auto` with any zero angle is the initial value.)
+    let rotate_default = rotate == "auto" || rotate.strip_prefix("auto ").is_some_and(|a| a.trim_end_matches(|c: char| c.is_ascii_alphabetic()) == "0");
     if path != "none" || distance != "0px" || !rotate_default {
         parts.push(path);
     }
@@ -4049,13 +4050,17 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "shape-margin" => position_css(&s.shape_margin),
         "offset-path" => match (&s.motion().ray, s.motion().path.as_deref()) {
             (Some(r), Some(rabbithole_style::ClipPath::Box(b))) => shapes::ray(r, *b),
+            (_, Some(rabbithole_style::ClipPath::Url(url))) => format!("url({})", css_string(url)),
+            // (A `path()` as written keeps its `H`, `V`, `S` and `T`.)
+            (_, Some(rabbithole_style::ClipPath::Shape(rabbithole_style::BasicShape::Path { source: Some(data), .. }, rabbithole_style::ShapeBox::Border))) => shapes::computed_path(data),
             _ => shapes::computed(s.motion().path.as_deref(),s.motion().explicit_center,rabbithole_style::ShapeBox::Border),
         },
         "offset-distance" => position_css(&s.motion().distance),
         "offset-rotate" => {
             let v = s.motion().rotate;
             if v.follows_path && v.degrees == 0.0 { "auto".into() }
-            else { format!("{}{}deg", if v.follows_path { "auto " } else { "" }, fmt_num(v.degrees)) }
+            // (Turns and radians round-trip through `f32` with noise.)
+            else { format!("{}{}deg", if v.follows_path { "auto " } else { "" }, fmt_num((v.degrees * 1000.0).round() / 1000.0)) }
         }
         "offset-position" | "offset-anchor" => {
             use rabbithole_style::props::motion::OffsetPosition;

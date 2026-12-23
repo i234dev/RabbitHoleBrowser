@@ -2323,6 +2323,36 @@ fn lerp_command(a: &ShapeCommand, b: &ShapeCommand, t: f32) -> Option<ShapeComma
 
 /// Interpolate two shapes of the same kind (CSS Shapes 1 §4); `None`
 /// when they do not interpolate (the animation is then discrete).
+/// `path()`s interpolate only with the same command types (`H` is not
+/// `L`, nor `S` `C`), whether absolute or relative.
+fn same_path_commands(a: Option<&str>, b: Option<&str>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return true };
+    let (Some(BasicShape::Shape { cmds: x, .. }), Some(BasicShape::Shape { cmds: y, .. })) = (path_data_as_shape(false, a), path_data_as_shape(false, b)) else { return true };
+    let kind = |c: &ShapeCommand| (std::mem::discriminant(c), matches!(c, ShapeCommand::Curve { c2: Some(_), .. } | ShapeCommand::Smooth { c: Some(_), .. }));
+    x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| kind(p) == kind(q))
+}
+
+/// `segments` as path data with the command letters of `written`, so an
+/// interpolated `path()` keeps its `H`, `V`, `S` and `T`.
+fn path_data_with_letters(written: &str, segments: &[rabbithole_gfx::PathSeg]) -> Option<String> {
+    let mut out = String::new();
+    let mut i = 0;
+    rabbithole_gfx::path::visit_svg_path(written, |mut command| {
+        if let Some(segment) = segments.get(i) {
+            command.segment = segment.clone();
+            if let rabbithole_gfx::PathSeg::ArcTo { rotation, .. } = segment {
+                command.rotation_degrees = rotation.to_degrees();
+            }
+            if i > 0 {
+                out.push(' ');
+            }
+            command.append_absolute(&mut out);
+        }
+        i += 1;
+    })?;
+    (i == segments.len()).then_some(out)
+}
+
 fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
     use BasicShape::*;
     let l = |x: &Length, y: &Length| lerp_lp(x, y, t);
@@ -2345,9 +2375,11 @@ fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
             let points: Option<Vec<(Length, Length)>> = ap.iter().zip(bp).map(|(p, q)| lerp_pair(p, q, t)).collect();
             Polygon { evenodd: *ae, points: points?, round: lerp(*ar, *br, t).max(0.0) }
         }
-        (Path { evenodd: ae, path: ap, .. }, Path { evenodd: be, path: bp, .. }) if ae == be && ap.len() == bp.len() => {
+        (Path { evenodd: ae, path: ap, source: asrc }, Path { evenodd: be, path: bp, source: bsrc }) if ae == be && ap.len() == bp.len() && same_path_commands(asrc.as_deref(), bsrc.as_deref()) => {
             let path: Option<Vec<rabbithole_gfx::PathSeg>> = ap.iter().zip(bp).map(|(p, q)| lerp_seg(p, q, t)).collect();
-            Path { evenodd: *ae, path: path?, source: None }
+            let path = path?;
+            let source = asrc.as_deref().and_then(|written| path_data_with_letters(written, &path)).map(Into::into);
+            Path { evenodd: *ae, path, source }
         }
         (Shape { evenodd: ae, from: af, cmds: ac }, Shape { evenodd: be, from: bf, cmds: bc }) if ae == be && ac.len() == bc.len() => {
             let direct: Option<Vec<ShapeCommand>> = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect();
