@@ -359,7 +359,9 @@ impl WindowHost for RendererWindowHost {
         drop(s);
         if let Some(area)=area{
             let copy=area.lock().unwrap_or_else(|poisoned|poisoned.into_inner()).copy_origin(&origin);
-            self.registry.state.lock().unwrap().seeds.insert(id,copy);
+            let mut s=self.registry.state.lock().unwrap();
+            // Closed meanwhile: no tab will come for it.
+            if s.records.get(&id).is_some_and(|record|!record.info.closed){s.seeds.insert(id,copy);}
         }
         (self.registry.sink)(owner.0,owner.1,FromContent::OpenContext(id));Some(id)
     }

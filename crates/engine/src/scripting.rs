@@ -365,7 +365,8 @@ fn session_cost(key: &str, value: &str) -> usize {
     storage_units(key) + storage_units(value) + SESSION_ENTRY_COST
 }
 
-/// The share of a tab's session store in the limits over all origins.
+/// The share of a tab's session store in the limits over all origins. The
+/// overall limit is shared by all tabs, private ones included.
 #[derive(Default)]
 struct SessionBudget {
     used: usize,
