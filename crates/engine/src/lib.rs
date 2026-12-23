@@ -57,7 +57,7 @@ use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Canvas, Color, FontContext, Image, ImageAccess, Rect};
 use rabbithole_layout::{DisplayList, LayoutContext, LayoutTree, ScrollInfo};
 use rabbithole_layout::tree::clamp_scroll;
-use rabbithole_net::{decode_text, CredentialsMode, Destination, FetchError, Fetcher, Response, Url};
+use rabbithole_net::{decode_text, Destination, FetchError, Fetcher, Response, Url};
 use rabbithole_style::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -144,15 +144,13 @@ struct Caches {
 }
 
 /// Who may read the pixels of an image `response` that came through `urls`,
-/// asked for with the CORS request (`Origin`, credentials) `cors`.
-fn image_access(response: &Response, urls: &[Url], cors: Option<(String, bool)>) -> Arc<ImageAccess> {
+/// asked for with the CORS request (origin, credentials, granted) `cors`.
+/// The fetcher checks a CORS request hop by hop and keeps the CORS headers
+/// to itself: what it answered is what was granted.
+fn image_access(response: &Response, urls: &[Url], cors: Option<(String, bool, bool)>) -> Arc<ImageAccess> {
     // Only `data:` and `blob:` are nobody's: a `file:` or any other URL
     // has an opaque origin, which no document shares.
     let origins: Vec<String> = urls.iter().chain([&response.url]).filter(|u| !matches!(u.scheme.as_str(), "data" | "blob")).map(Url::origin).collect();
-    let cors = cors.map(|(origin, credentials)| {
-        let granted = rabbithole_net::cors::cors_check(&response.headers, &origin, credentials).is_ok();
-        (origin, credentials, granted)
-    });
     Arc::new(ImageAccess { origins, cors })
 }
 
@@ -1682,19 +1680,25 @@ impl Loader {
             request.referer = self.initiator.clone();
             let cors = cors.get(&url.to_string()).zip(client.as_ref()).map(|(&credentials, origin)| (origin.clone(), credentials));
             if let Some((origin, credentials)) = &cors {
-                request = request.with_header("Origin", origin);
-                if !credentials {
-                    request.credentials = CredentialsMode::SameOrigin;
-                }
+                request.cors_from(origin, *credentials);
             }
             (request, cors)
         }).collect();
         let (requests, cors): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
-        let results = if on_worker {
+        let mut results = if on_worker {
             vec![fetcher.request_with_url_list(&requests[0])]
         } else {
             fetcher.request_many_with_url_lists(&requests, 8)
         };
+        // A picture the CORS request may not have is still shown, never read.
+        let cors: Vec<Option<(String, bool, bool)>> = results.iter_mut().zip(cors).zip(&requests).map(|((result, cors), request)| {
+            let refused = matches!(result, Err(FetchError::Cors(_)));
+            if refused {
+                *result = fetcher.request_with_url_list(&request.clone().without_cors());
+            }
+            // (A non-HTTP URL makes no CORS request.)
+            cors.map(|(origin, credentials)| (origin, credentials, !refused && request.mode.is_some()))
+        }).collect();
         let (results, access): (Vec<_>, Vec<_>) = results.into_iter().zip(cors).map(|(result, cors)| match result {
             Ok((response, urls)) => {
                 let access = image_access(&response, &urls, cors);

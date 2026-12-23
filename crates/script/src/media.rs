@@ -302,18 +302,21 @@ impl ByteFetcher for NetFetcher {
             req = req.with_header("Range", &format!("bytes={start}-")).with_header("Accept", "*/*");
         }
         if let Some(credentials) = self.credentials {
-            if req.url.is_http() {
-                req = req.with_header("Origin", &self.origin);
-                if !credentials {
-                    req.credentials = rabbithole_net::CredentialsMode::SameOrigin;
-                }
-            }
+            req.cors_from(&self.origin, credentials);
         }
-        let (resp, urls) = self.fetcher.request_stream_with_url_list(&req).map_err(|e| e.to_string())?;
+        let (resp, urls) = match self.fetcher.request_stream_with_url_list(&req) {
+            // It plays all the same, and is never read back.
+            Err(rabbithole_net::FetchError::Cors(_)) => {
+                self.unreadable.store(true, Ordering::Relaxed);
+                self.fetcher.request_stream_with_url_list(&req.clone().without_cors())
+            }
+            answer => answer,
+        }.map_err(|e| e.to_string())?;
         // HTML "origin-clean": one response of another origin without CORS
         // approval, and the pictures cannot be read back.
         let cross_origin = urls.iter().chain([&resp.url]).any(|u| !matches!(u.scheme.as_str(), "data" | "blob") && (self.origin == "null" || u.origin() != self.origin));
-        if cross_origin && !self.credentials.is_some_and(|c| rabbithole_net::cors::cors_check(&resp.headers, &self.origin, c).is_ok()) {
+        // (The fetcher checked a CORS request; status 0 is an opaque answer.)
+        if cross_origin && !(self.credentials.is_some() && req.url.is_http() && resp.status != 0) {
             self.unreadable.store(true, Ordering::Relaxed);
         }
         if resp.status >= 400 {
