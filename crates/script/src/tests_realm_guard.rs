@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 /// one of the replacements receives.
 const TAMPER: &str = r#"
 var seen = [];
+// Every 16 or 32 byte buffer a replacement receives, for tests that learn a
+// secret's value only afterwards.
+var grabbed = [];
 function tamper() {
   const g = globalThis;
   const apply = Reflect.apply, construct = Reflect.construct, ownKeys = Reflect.ownKeys;
@@ -18,14 +21,32 @@ function tamper() {
   const indexOf = uncurry(String.prototype.indexOf);
   const typedLength = uncurry(descriptor(protoOf(Uint8Array.prototype), 'length').get);
   const typedName = uncurry(descriptor(protoOf(Uint8Array.prototype), Symbol.toStringTag).get);
-  const P = Proxy;
+  const P = Proxy, U8 = Uint8Array;
+  const isArray = Array.isArray;
+  const typedBuffer = uncurry(descriptor(protoOf(Uint8Array.prototype), 'buffer').get);
+  const bufferLength = uncurry(descriptor(ArrayBuffer.prototype, 'byteLength').get);
   let busy = false;
   const note = (what) => { seen[seen.length] = what; };
   const look = (what, v) => {
     if (typeof v === 'string') {
       if (indexOf(v, 'MARKER') >= 0 && (indexOf(v, '"t":') >= 0 || indexOf(v, '"d":') >= 0)) note(what + ':text');
     } else if (v !== null && typeof v === 'object') {
-      if (typedName(v) === 'Uint8Array' && typedLength(v) === 16) {
+      let bytes = null;
+      if (typedName(v) === 'Uint8Array') bytes = v;
+      else if (typedName(v) === undefined) { try { bufferLength(v); bytes = new U8(v); } catch (e) {} }
+      if (bytes !== null && (typedLength(bytes) === 16 || typedLength(bytes) === 32)) {
+        let text = '';
+        for (let i = 0; i < typedLength(bytes); i++) text += bytes[i] + ',';
+        grabbed[grabbed.length] = text;
+      }
+      if (isArray(v) && v.length && v[0] !== null && typeof v[0] === 'object') {
+        const first = v[0], message = descriptor(first, 'message');
+        if (descriptor(first, 'kind') && message && typeof message.value === 'string' && indexOf(message.value, 'MARKER') >= 0) note(what + ':event');
+        if (descriptor(first, 'key') && descriptor(first, 'value')) note(what + ':stored');
+      }
+      if (protoOf(v) === null && descriptor(v, 'serialize') && descriptor(v, 'deserialize')) note(what + ':codec');
+      if (bytes !== null && typedLength(bytes) === 16) {
+        v = bytes;
         let sevens = true;
         for (let i = 0; i < 16; i++) if (v[i] !== 7) sevens = false;
         if (sevens) note(what + ':key-bytes');
@@ -50,7 +71,12 @@ function tamper() {
     ArrayBuffer.prototype, DataView.prototype, EventTarget.prototype, MessageEvent.prototype, Blob.prototype,
     MessagePort.prototype, BroadcastChannel.prototype, DOMException.prototype, protoOf([][Symbol.iterator]()),
     protoOf(new Map()[Symbol.iterator]()), protoOf(new Set()[Symbol.iterator]())];
-  const skip = ['constructor', 'prototype', 'name', 'length', 'caller', 'callee', 'arguments', 'postMessage', Symbol.hasInstance];
+  const skip = ['constructor', 'prototype', 'name', 'length', 'caller', 'callee', 'arguments', 'postMessage'];
+  // `instanceof` answers come from the constructors' own Symbol.hasInstance.
+  const hasInstance = Function.prototype[Symbol.hasInstance];
+  const branded = [Uint8Array, ArrayBuffer, Object, Array, Map, Set, Promise, Error, Date, Blob, MessageEvent, DOMException, MessagePort];
+  for (let i = 0; i < branded.length; i++) define(branded[i], Symbol.hasInstance, { value: spy('hasInstance', hasInstance), configurable: true });
+  if (g.TextDecoder) targets.push(TextDecoder.prototype, TextEncoder.prototype);
   const names = [];
   for (let i = 0; i < targets.length; i++) {
     const keys = ownKeys(targets[i]);
@@ -81,7 +107,7 @@ function tamper() {
     });
   }
   const globals = ['Object', 'Array', 'Map', 'Set', 'WeakMap', 'Uint8Array', 'ArrayBuffer', 'MessageEvent',
-    'MessageChannel', 'DOMException', 'Blob', 'Promise', 'String', 'Number', 'Date', 'Error'];
+    'MessageChannel', 'DOMException', 'Blob', 'Promise', 'String', 'Number', 'Date', 'Error', 'TextDecoder', 'TextEncoder', 'URL'];
   for (let i = 0; i < globals.length; i++) {
     const name = globals[i], original = g[name];
     if (!original) continue;
@@ -241,4 +267,211 @@ fn hybrid_kem_keys_survive_cloning() {
         .catch((e) => console.log('case', e.name, e.message));
     "#);
     assert_eq!(until_logs(&mut env, &mut host, 1, "case "), ["case private"]);
+}
+
+/// Derived, unwrapped and encapsulated secrets stay out of the page's realm
+/// unless the page asks for their bytes.
+#[test]
+fn tampered_realm_derived_and_unwrapped_secrets() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, TAMPER);
+    run(&mut env, &mut host, r#"
+      const subtle = crypto.subtle, seven = new Uint8Array(16).fill(7), iv = new Uint8Array(12);
+      const hmac = { name: 'HMAC', hash: 'SHA-256' }, data = new Uint8Array([1, 2, 3]);
+      const hex = (b) => Array.from(new Uint8Array(b)).join() + ',';
+      (async () => {
+        const password = await subtle.importKey('raw', seven, 'PBKDF2', false, ['deriveKey', 'deriveBits']);
+        const material = await subtle.importKey('raw', seven, 'HKDF', false, ['deriveKey', 'deriveBits']);
+        const ec = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveKey', 'deriveBits']);
+        const x = await subtle.generateKey('X25519', false, ['deriveKey', 'deriveBits']);
+        const kem = await subtle.generateKey('ML-KEM-768', false, ['encapsulateKey', 'decapsulateKey', 'decapsulateBits']);
+        const kw = await subtle.generateKey({ name: 'AES-KW', length: 128 }, false, ['wrapKey', 'unwrapKey']);
+        const gcm = await subtle.generateKey({ name: 'AES-GCM', length: 128 }, false, ['wrapKey', 'unwrapKey']);
+        const inner = await subtle.importKey('raw', seven, hmac, true, ['sign']);
+        const wrappedRaw = await subtle.wrapKey('raw', inner, kw, 'AES-KW');
+        const wrappedJwk = await subtle.wrapKey('jwk', inner, gcm, { name: 'AES-GCM', iv });
+        const derivations = [
+          [{ name: 'PBKDF2', hash: 'SHA-256', salt: seven, iterations: 2 }, password],
+          [{ name: 'HKDF', hash: 'SHA-256', salt: seven, info: data }, material],
+          [{ name: 'ECDH', public: ec.publicKey }, ec.privateKey],
+          [{ name: 'X25519', public: x.publicKey }, x.privateKey],
+        ];
+        const secrets = [];
+        for (const [algorithm, base] of derivations) secrets.push(hex(await subtle.deriveBits(algorithm, base, 256)));
+        const { sharedKey, ciphertext } = await subtle.encapsulateKey('ML-KEM-768', kem.publicKey, hmac, true, ['sign']);
+        const decapsulated = hex(await subtle.exportKey('raw', sharedKey));
+        secrets.push(decapsulated);
+        tamper();
+        const keys = [];
+        for (const [algorithm, base] of derivations)
+          keys.push(await subtle.deriveKey(algorithm, base, { ...hmac, length: 256 }, false, ['sign']));
+        keys.push(await subtle.decapsulateKey('ML-KEM-768', kem.privateKey, ciphertext, hmac, false, ['sign']));
+        const fresh = await subtle.encapsulateKey('ML-KEM-768', kem.publicKey, hmac, false, ['sign']);
+        const unwrapped = [
+          await subtle.unwrapKey('raw', wrappedRaw, kw, 'AES-KW', hmac, false, ['sign']),
+          await subtle.unwrapKey('jwk', wrappedJwk, gcm, { name: 'AES-GCM', iv }, hmac, false, ['sign']),
+        ];
+        const during = grabbed.slice(), received = seen.join();
+        secrets.push(hex(await subtle.decapsulateBits('ML-KEM-768', kem.privateKey, fresh.ciphertext)));
+        let leaked = 0, wrong = 0;
+        for (const s of secrets) if (during.includes(s)) leaked++;
+        for (const key of unwrapped)
+          if (hex(await subtle.sign('HMAC', key, data)) !== hex(await subtle.sign('HMAC', inner, data))) wrong++;
+        console.log('case', 'leaked=' + leaked, 'wrong=' + wrong, keys.length + unwrapped.length, 'seen=' + received);
+      })().catch((e) => console.log('case', e.name, e.message));
+    "#);
+    assert_eq!(until_logs(&mut env, &mut host, 1, "case "), ["case leaked=0 wrong=0 7 seen="]);
+}
+
+/// A clone's usages and extractability are the key's own, whatever the page's
+/// methods answer.
+#[test]
+fn tampered_realm_rsa_ec_and_hkdf_keys() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, TAMPER);
+    run(&mut env, &mut host, r#"
+      const subtle = crypto.subtle, clone = structuredClone, seven = new Uint8Array(16).fill(7);
+      const name = (p) => p.then(() => 'allowed', (e) => e.name);
+      (async () => {
+        const rsa = await subtle.generateKey({ name: 'RSA-PSS', modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, false, ['sign', 'verify']);
+        const ec = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+        const hkdf = await subtle.importKey('raw', seven, 'HKDF', false, ['deriveBits']);
+        tamper();
+        const slice = Array.prototype.slice;
+        Array.prototype.slice = function (...args) {
+          return typeof this[0] === 'string' ? ['sign', 'verify', 'deriveKey', 'deriveBits'] : slice.apply(this, args);
+        };
+        const copies = [clone(rsa.privateKey), clone(ec.privateKey), clone(hkdf)];
+        const results = [];
+        for (const key of copies) results.push(key.algorithm.name, key.extractable, [...key.usages].join('+'));
+        results.push(await name(subtle.exportKey('pkcs8', copies[0])), await name(subtle.exportKey('jwk', copies[1])));
+        results.push(await name(subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: seven, info: seven }, copies[2], { name: 'AES-GCM', length: 128 }, false, ['encrypt'])));
+        const signature = await subtle.sign({ name: 'RSA-PSS', saltLength: 32 }, copies[0], seven);
+        results.push(await subtle.verify({ name: 'RSA-PSS', saltLength: 32 }, rsa.publicKey, signature, seven));
+        console.log('case', results.join(), 'seen=' + seen.join());
+      })().catch((e) => console.log('case', e.name, e.message));
+    "#);
+    assert_eq!(until_logs(&mut env, &mut host, 1, "case "), [
+        "case RSA-PSS,false,sign,ECDSA,false,sign,HKDF,false,deriveBits,InvalidAccessError,InvalidAccessError,InvalidAccessError,true seen="
+    ]);
+}
+
+#[test]
+fn tampered_realm_shared_worker_and_notification() {
+    let (mut env, mut host) = setup("<body></body>");
+    let worker = format!(r#"{TAMPER}
+      tamper();
+      onconnect = (c) => {{
+        const port = c.ports[0];
+        port.onmessage = (e) => port.postMessage([e.data, seen.join()]);
+      }};
+    "#);
+    env.fetches.insert("https://example.test/dir/shared.js".into(), (200, "text/javascript".into(), worker));
+    crate::set_permission_override("notifications", "granted");
+    check(&mut env, &mut host, r#"
+      const data = sample(), worker = new SharedWorker('shared.js');
+      tamper();
+      structuredClone = () => 'replaced';
+      worker.port.onmessage = (e) => console.log('case', 'shared', e.data[1] === '' ? describe(e.data[0]) : 'worker saw ' + e.data[1]);
+      worker.port.postMessage(data);
+      console.log('case', 'notification', describe(new Notification('title', { data }).data));
+    "#, &["shared", "notification"]);
+    crate::set_permission_override("notifications", "");
+}
+
+#[test]
+fn tampered_realm_service_worker_messages() {
+    let (mut env, mut host) = setup("<body></body>");
+    let worker = format!(r#"{TAMPER}
+      tamper();
+      onactivate = (e) => e.waitUntil(clients.claim());
+      onmessage = (e) => e.source.postMessage([e.data, seen.join()]);
+    "#);
+    env.fetches.insert("https://example.test/dir/sw.js".into(), (200, "text/javascript".into(), worker));
+    check(&mut env, &mut host, r#"
+      const data = sample();
+      navigator.serviceWorker.onmessage = (e) => console.log('case', 'reply', e.data[1] === '' ? describe(e.data[0]) : 'worker saw ' + e.data[1]);
+      navigator.serviceWorker.register('sw.js').then((r) => {
+        tamper();
+        r.installing.postMessage(data);
+      });
+    "#, &["reply"]);
+}
+
+#[test]
+fn tampered_realm_stored_records() {
+    let (mut env, mut host) = setup("<body></body>");
+    run(&mut env, &mut host, TAMPER);
+    run(&mut env, &mut host, r#"
+      const open = indexedDB.open('records', 1);
+      open.onupgradeneeded = () => {
+        const store = open.result.createObjectStore('s');
+        store.createIndex('i', 'n');
+        store.put({ n: 1, text: 'MARKER' }, 1);
+      };
+      open.onsuccess = () => {
+        tamper();
+        const store = open.result.transaction('s').objectStore('s');
+        const all = store.getAll(), indexed = store.index('i').getAll();
+        indexed.onsuccess = () => console.log('case', all.result[0].text, indexed.result[0].text, 'seen=' + seen.join());
+      };
+    "#);
+    assert_eq!(until_logs(&mut env, &mut host, 1, "case "), ["case MARKER MARKER seen="]);
+}
+
+/// Where crypto is not exposed the codec has no key support: a page property
+/// of that name is not consulted.
+#[test]
+fn tampered_realm_codec_has_no_prototype() {
+    let mut env = MockEnv::new("<body></body>");
+    env.url = rabbithole_net::Url::parse_absolute("http://example.test/dir/page.html").unwrap();
+    let mut host = ScriptHost::new(&mut env);
+    run(&mut env, &mut host, TAMPER);
+    let out = run(&mut env, &mut host, r#"
+      tamper();
+      const copy = structuredClone(sample());
+      console.log(describe(copy), 'seen=' + seen.join());
+    "#);
+    assert_eq!(out, [format!("{DESCRIBED} seen=")]);
+}
+
+#[test]
+fn unserializable_objects_throw_data_clone_error() {
+    let (mut env, mut host) = setup("<body></body>");
+    let out = run(&mut env, &mut host, r#"
+      const values = [Promise.resolve(1), new WeakMap(), new WeakSet(), new Response('x'), new Request('x'), [1][Symbol.iterator](), Object(Symbol())];
+      console.log(values.map((v) => { try { structuredClone(v); return 'cloned'; } catch (e) { return e.name; } }).join());
+      console.log(structuredClone({ a: [new DOMPoint(1, 2)] }).a[0].x);
+    "#);
+    assert_eq!(out, [["DataCloneError"; 7].join(","), "1".to_string()]);
+}
+
+#[test]
+fn quota_exceeded_errors_keep_their_quota_when_cloned() {
+    let (mut env, mut host) = setup("<body></body>");
+    let out = run(&mut env, &mut host, r#"
+      for (const options of [{ quota: 0.1, requested: 1 }, {}]) {
+        const copy = structuredClone(new QuotaExceededError('full', options));
+        console.log(copy instanceof QuotaExceededError, copy.name, copy.message, copy.quota, copy.requested);
+      }
+    "#);
+    assert_eq!(out, ["true QuotaExceededError full 0.1 1", "true QuotaExceededError full null null"]);
+}
+
+/// A message that cannot be encoded leaves a transferred stream where it was.
+#[test]
+fn a_failed_clone_leaves_streams_unlocked() {
+    let (mut env, mut host) = setup("<body></body>");
+    let out = run(&mut env, &mut host, r#"
+      const results = [];
+      for (let depth = 250; depth <= 64000; depth *= 2) {
+        let deep = [];
+        for (let i = 0; i < depth; i++) deep = [deep];
+        const stream = new ReadableStream();
+        try { structuredClone({ deep, stream }, { transfer: [stream] }); }
+        catch (e) { if (stream.locked) results.push(depth + ' ' + e.name + ' locked'); }
+      }
+      console.log('left locked:', results.join());
+    "#);
+    assert_eq!(out, ["left locked: "]);
 }
