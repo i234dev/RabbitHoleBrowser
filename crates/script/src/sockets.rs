@@ -49,7 +49,7 @@ fn ws_open(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
         return Ok(Value::str("Mixed Content: insecure WebSocket blocked"));
     }
     // CSP connect-src (reports a violation; the connection fails).
-    if crate::csp::blocks(realm, "connect-src", &u, false, None) {
+    if crate::csp::blocks(realm, "connect-src", &u, None, None) {
         return Ok(Value::str("Refused to connect: Content Security Policy connect-src"));
     }
     let protos = arg(args, 2);
@@ -61,7 +61,10 @@ fn ws_open(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     }
     match with_env(|env| env.open_websocket(u, protocols)) {
         None => Ok(Value::Null),
-        Some(Err(e)) => Ok(Value::str(&e)),
+        Some(Err(e)) => {
+            crate::host::log_network_failure(&url, &e);
+            Ok(Value::str("connection failed"))
+        }
         Some(Ok(ws)) => Ok(add(realm, Conn::Ws(ws), obj)),
     }
 }
@@ -72,12 +75,15 @@ fn sse_open(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     let url = arg_str(realm, args, 1)?;
     let creds = realm.to_boolean(&arg(args, 2));
     let Some(u) = rabbithole_net::Url::parse_absolute(&url) else { return Ok(Value::str("invalid URL")) };
-    if crate::csp::blocks(realm, "connect-src", &u, false, None) {
+    if crate::csp::blocks(realm, "connect-src", &u, None, None) {
         return Ok(Value::str("Refused to connect: Content Security Policy connect-src"));
     }
     match with_env(|env| env.open_event_source(u, creds)) {
         None => Ok(Value::Null),
-        Some(Err(e)) => Ok(Value::str(&e)),
+        Some(Err(e)) => {
+            crate::host::log_network_failure(&url, &e);
+            Ok(Value::str("connection failed"))
+        }
         Some(Ok(es)) => Ok(add(realm, Conn::Sse(es), obj)),
     }
 }
@@ -184,7 +190,10 @@ pub(crate) fn poll(realm: &mut Realm) -> bool {
                     let ab = crate::fetch::make_array_buffer(realm, b);
                     vec![obj.clone(), Value::str("binary"), ab]
                 }
-                Event::Ws(WsEvent::Error(e)) => vec![obj.clone(), Value::str("error"), Value::str(&e)],
+                Event::Ws(WsEvent::Error(e)) => {
+                    crate::host::log_network_failure("a WebSocket", &e);
+                    vec![obj.clone(), Value::str("error"), Value::str("")]
+                }
                 Event::Ws(WsEvent::Close { code, reason, was_clean }) => {
                     if let Some((_, o)) = with_sockets(|s| s.conns.remove(&id)) {
                         unroot_value(realm, &o);
@@ -199,7 +208,8 @@ pub(crate) fn poll(realm: &mut Realm) -> bool {
                             unroot_value(realm, &o);
                         }
                     }
-                    vec![obj.clone(), Value::str("error"), Value::str(&message), Value::Bool(reconnecting)]
+                    crate::host::log_network_failure("an EventSource", &message);
+                    vec![obj.clone(), Value::str("error"), Value::str(""), Value::Bool(reconnecting)]
                 }
             };
             call_logged(realm, &hook, Value::Undefined, &args, "socket event");

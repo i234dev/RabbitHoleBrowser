@@ -57,18 +57,18 @@ pub(crate) fn would_block_module(realm: &Realm, url: &Url, nonce: Option<&str>) 
 /// Check a module request: script modules as script elements that are not
 /// parser-inserted, with the nonce of the script that imports them; JSON
 /// and CSS modules by their own directive.
-pub(crate) fn blocks_module(realm: &mut Realm, effective: &str, url: &Url, nonce: Option<&str>, redirected: bool) -> bool {
+pub(crate) fn blocks_module(realm: &mut Realm, effective: &str, url: &Url, nonce: Option<&str>, redirected_from: Option<&Url>) -> bool {
     if effective != "script-src-elem" {
-        return blocks(realm, effective, url, redirected, None);
+        return blocks(realm, effective, url, redirected_from, None);
     }
     let policies = policies();
     if policies.is_empty() {
         return false;
     }
-    let violations = csp::check_script_element(&policies, url, nonce, None, false, redirected);
+    let violations = csp::check_script_element(&policies, url, nonce, None, false, redirected_from.is_some());
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
-        report(realm, v, url, None);
+        report(realm, v, redirected_from.unwrap_or(url), None);
     }
     blocked
 }
@@ -77,15 +77,19 @@ pub(crate) fn blocks_module(realm: &mut Realm, effective: &str, url: &Url, nonce
 /// `script-src-elem`), reporting every violation at `target` (an element,
 /// else the document or the worker global). Returns whether an enforced
 /// policy blocks it.
-pub(crate) fn blocks(realm: &mut Realm, effective: &str, url: &Url, redirected: bool, target: Option<NodeRef>) -> bool {
+///
+/// `redirected_from` is the URL first requested when `url` is where a
+/// redirect led: policies match `url`, and reports name the first one
+/// (CSP3 "strip URL for use in reports").
+pub(crate) fn blocks(realm: &mut Realm, effective: &str, url: &Url, redirected_from: Option<&Url>, target: Option<NodeRef>) -> bool {
     let policies = policies();
     if policies.is_empty() {
         return false;
     }
-    let violations = csp::check_url(&policies, effective, url, redirected);
+    let violations = csp::check_url(&policies, effective, url, redirected_from.is_some());
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
-        report(realm, v, url, target);
+        report(realm, v, redirected_from.unwrap_or(url), target);
     }
     blocked
 }
@@ -173,16 +177,16 @@ fn redirect_check_with(policies: Vec<Policy>, kind: RedirectKind) -> Option<(rab
 /// of `url` as a worker-src request of the worker's creator (HTML's
 /// "fetch a module worker script graph" fetches with the outside
 /// settings); violations are queued for the creator. `None` otherwise.
-pub(crate) fn worker_graph_blocks(realm: &Realm, url: &Url, redirected: bool) -> Option<bool> {
+pub(crate) fn worker_graph_blocks(realm: &Realm, url: &Url, redirected_from: Option<&Url>) -> Option<bool> {
     if realm.is_dynamic_module_load() {
         return None;
     }
     let st = crate::host::try_state()?;
     let mut s = st.try_borrow_mut().ok()?;
     let (policies, queue) = s.worker_graph_csp.as_mut()?;
-    let violations = csp::check_url(policies, "worker-src", url, redirected);
+    let violations = csp::check_url(policies, "worker-src", url, redirected_from.is_some());
     let blocked = violations.iter().any(|v| !v.report_only);
-    queue.extend(violations.into_iter().map(|v| (v, url.clone())));
+    queue.extend(violations.into_iter().map(|v| (v, redirected_from.unwrap_or(url).clone())));
     Some(blocked)
 }
 
@@ -234,17 +238,17 @@ fn nonceable_nonce(n: NodeRef) -> Option<String> {
 
 /// Check an external `<script>` element's request for `url` (its nonce
 /// and integrity attributes count, see `csp::check_script_element`).
-pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, parser_inserted: bool, redirected: bool) -> bool {
+pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, parser_inserted: bool, redirected_from: Option<&Url>) -> bool {
     let policies = policies_before(parser_inserted.then_some(n.node));
     if policies.is_empty() {
         return false;
     }
     let nonce = nonceable_nonce(n);
     let integrity = with_doc(n.doc, |doc| doc.attr(n.node, "integrity").map(str::to_owned));
-    let violations = csp::check_script_element(&policies, url, nonce.as_deref(), integrity.as_deref(), parser_inserted, redirected);
+    let violations = csp::check_script_element(&policies, url, nonce.as_deref(), integrity.as_deref(), parser_inserted, redirected_from.is_some());
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
-        report(realm, v, url, Some(n));
+        report(realm, v, redirected_from.unwrap_or(url), Some(n));
     }
     blocked
 }

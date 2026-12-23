@@ -540,7 +540,7 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
         return Err(realm.throw_type_error(&format!("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S), not '{url}'")));
     }
     // connect-src governs beacons; a blocked one is reported and refused.
-    if crate::csp::blocks(realm, "connect-src", &u, false, None) {
+    if crate::csp::blocks(realm, "connect-src", &u, None, None) {
         return Ok(Value::Bool(false));
     }
     // Mixed Content: a secure document cannot beacon to an insecure URL.

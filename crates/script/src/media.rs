@@ -335,7 +335,9 @@ impl ByteFetcher for NetFetcher {
             if is_cross(&req.url) || redirected_cross.load(Ordering::Relaxed) {
                 self.opaque_error.store(true, Ordering::Relaxed);
             }
-            e.to_string()
+            // The page reads this text; the reason goes to the log.
+            eprintln!("[media] {}: {e}", req.url);
+            "Failed to load media".to_string()
         })?;
         // HTML "origin-clean": one response of another origin without CORS
         // approval, and the pictures cannot be read back.
@@ -389,7 +391,7 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
             Some(h) => PlayerSource::Mse(h),
             None => return Ok(Value::str("MediaSource not found")),
         }
-    } else if rabbithole_net::Url::parse_absolute(&url).is_some_and(|u| crate::csp::has_policies() && crate::csp::blocks(realm, "media-src", &u, false, None)) {
+    } else if rabbithole_net::Url::parse_absolute(&url).is_some_and(|u| crate::csp::has_policies() && crate::csp::blocks(realm, "media-src", &u, None, None)) {
         // Content Security Policy (media-src).
         return Ok(Value::str("Refused to load media: Content Security Policy media-src"));
     } else if url.starts_with("blob:") {
