@@ -470,18 +470,6 @@ impl Request {
             render_blocking: false,
         }
     }
-    /// A `crossorigin` element's request made without a CORS mode: a
-    /// cross-origin one names the document's `origin` and sends credentials
-    /// only with `use-credentials`.
-    pub fn with_element_cors(mut self, origin: &str, use_credentials: bool) -> Request {
-        if self.url.is_http() && self.url.origin() != origin {
-            if !use_credentials {
-                self.credentials = CredentialsMode::SameOrigin;
-            }
-            self = self.with_header("Origin", origin);
-        }
-        self
-    }
     /// Fetch Metadata names for destinations without a [`Destination`].
     pub fn with_metadata(mut self, dest: &'static str, mode: Option<&'static str>) -> Request {
         self.metadata_dest = Some(dest);

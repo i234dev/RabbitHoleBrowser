@@ -181,3 +181,52 @@ fn imports_of_an_object_url_worker_are_requests_of_its_origin() {
         assert!(head.contains(&format!("origin: {}", page_server.origin)), "{head}");
     }
 }
+
+#[test]
+fn script_elements_with_cors_run_only_what_is_allowed() {
+    let far = other();
+    let base = far.origin.clone();
+    let cases = [
+        ("", "none&plain", true),
+        ("type=module", "none&module", false),
+        ("type=module", "star&module", true),
+        ("crossorigin", "none&anonymous", false),
+        ("crossorigin", "star&anonymous", true),
+        ("crossorigin=use-credentials", "star&credentials", false),
+        ("crossorigin=use-credentials", "exact&credentials", true),
+    ];
+    let mut body = "<!doctype html><body><script>window.ran = []; window.failed = [];</script>".to_string();
+    for (attr, q, _) in cases {
+        body.push_str(&format!("<script {attr} src='{base}/r.js?{q}&markup' onerror=\"failed.push('{q}&markup')\"></script>"));
+        let attr = match attr { "" => "", "type=module" => "s.type = 'module';", "crossorigin" => "s.crossOrigin = '';", _ => "s.crossOrigin = 'use-credentials';" };
+        body.push_str(&format!("<script>{{ const s = document.createElement('script'); {attr} s.src = '{base}/r.js?{q}&inserted'; s.onerror = () => failed.push('{q}&inserted'); document.body.append(s); }}</script>"));
+    }
+    let page_server = own(body);
+    let mut engine = engine();
+    let mut login = engine.load(&format!("{}/login", page_server.origin), VIEWPORT).unwrap();
+    engine.tick(&mut login);
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, &format!("ran.length + failed.length >= {}", cases.len() * 2));
+    for (_, q, runs) in cases {
+        for how in ["markup", "inserted"] {
+            let key = format!("{q}&{how}");
+            let got = eval(&engine, &mut page, &format!("[ran.includes('{key}'), failed.includes('{key}')].join()"));
+            assert_eq!(got, format!("{runs},{}", !runs), "{key}");
+        }
+    }
+    assert!(head_of(&far, "/r.js?exact&credentials&markup").contains("cookie:"));
+    assert!(!head_of(&far, "/r.js?star&anonymous&markup").contains("cookie:"));
+}
+
+#[test]
+fn imports_of_a_module_with_credentials_send_them_too() {
+    let far = other();
+    let base = far.origin.clone();
+    let page_server = own(format!("<!doctype html><body><script>window.ran = [];</script><script type=module crossorigin=use-credentials src='{base}/parent.js?exact'></script>"));
+    let mut engine = engine();
+    let mut login = engine.load(&format!("{}/login", page_server.origin), VIEWPORT).unwrap();
+    engine.tick(&mut login);
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "ran.length === 1");
+    assert!(head_of(&far, "/m.js?exact&child").contains("cookie:"));
+}

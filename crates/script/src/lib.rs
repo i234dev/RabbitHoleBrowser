@@ -930,6 +930,12 @@ impl ScriptHost {
         realm
     }
 
+    /// The module script at `url` was requested with
+    /// `crossorigin=use-credentials`: so are its imports.
+    pub fn include_module_credentials(&mut self, url: &str) {
+        self.state.borrow_mut().modules.include_credentials.insert(url.to_string());
+    }
+
     /// Evaluate a fetched module after the caller has checked the script's
     /// policy. Imports in this realm share the entry's record.
     pub fn run_external_module(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {

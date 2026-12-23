@@ -2515,13 +2515,11 @@ impl Loader {
         let policy = self.subresource_policy(&url);
         let request = self.claim(Request::get(url).with_dest(Destination::Script).with_script_encoding(script.script_encoding)
             .with_render_blocking(script.render_blocking).with_referer(initiator.clone()).with_referrer_policy(policy));
-        match script.cors {
-            Some(use_credentials) => {
-                let origin = self.client_origin().unwrap_or_else(|| initiator.origin());
-                request.with_element_cors(&origin, use_credentials)
-            }
-            None => request,
+        let mut request = request;
+        if let Some(use_credentials) = script.cors {
+            request.cors_from(use_credentials);
         }
+        request
     }
 
     fn fetch_async_script(&self, url: Url, initiator: &Url, script: &ScriptSource) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {

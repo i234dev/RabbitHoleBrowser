@@ -1294,7 +1294,14 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                     .with_render_blocking(blocking).with_script_encoding(script_encoding).with_referer(referer).with_referrer_policy(policy).with_redirect_check(redirect_check);
                 let cors = with_doc(0, |doc| doc.attr(n.node, "crossorigin").map(|v| v.eq_ignore_ascii_case("use-credentials"))).or(is_module.then_some(false));
                 let req = match cors {
-                    Some(use_credentials) => req.with_element_cors(&with_env(|env| env.security_origin()), use_credentials),
+                    Some(use_credentials) => {
+                        if is_module && use_credentials {
+                            state().borrow_mut().modules.include_credentials.insert(url.to_string());
+                        }
+                        let mut req = req;
+                        req.cors_from(use_credentials);
+                        req
+                    }
                     None => req,
                 };
                 // Like browsers, download injected scripts without blocking the
@@ -1411,7 +1418,9 @@ pub(crate) type ScriptIntegrity = (String, Option<String>);
 fn script_integrity(n: NodeRef) -> Option<ScriptIntegrity> {
     with_doc(n.doc, |doc| {
         let integrity = doc.attr(n.node, "integrity").filter(|v| !v.trim().is_empty())?;
-        Some((integrity.to_owned(), doc.attr(n.node, "crossorigin").map(str::to_owned)))
+        // (A module script is a CORS request with or without the attribute.)
+        let module = doc.attr(n.node, "type").is_some_and(|ty| ty.eq_ignore_ascii_case("module"));
+        Some((integrity.to_owned(), doc.attr(n.node, "crossorigin").map(str::to_owned).or(module.then(String::new))))
     })
 }
 
@@ -1429,17 +1438,9 @@ fn integrity_ok(integrity: Option<&ScriptIntegrity>, resp: &rabbithole_net::Resp
         return true;
     }
     let origin = with_env(|env| env.security_origin());
-    if resp.url.scheme != "data" && resp.url.origin() != origin {
-        let Some(mode) = crossorigin else { return false };
-        let credentials = mode.eq_ignore_ascii_case("use-credentials");
-        let allowed = match resp.header("access-control-allow-origin").map(str::trim) {
-            Some("*") => !credentials,
-            Some(o) => o == origin && (!credentials || resp.header("access-control-allow-credentials").map(str::trim) == Some("true")),
-            None => false,
-        };
-        if !allowed {
-            return false;
-        }
+    // (A CORS request that was not allowed has already failed.)
+    if resp.url.scheme != "data" && resp.url.origin() != origin && crossorigin.is_none() {
+        return false;
     }
     crate::webcrypto::integrity_matches(metadata, &resp.body)
 }

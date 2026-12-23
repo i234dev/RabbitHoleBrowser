@@ -2648,6 +2648,9 @@ impl Engine {
                 }
             }
             if script.is_module && script.url.is_some() {
+                if script.cors == Some(true) {
+                    host.include_module_credentials(&name);
+                }
                 let _ = host.run_external_module(env, &script.source, &name);
             } else {
                 let _ = host.run_script(env, &script.source, &name, script.is_module);
