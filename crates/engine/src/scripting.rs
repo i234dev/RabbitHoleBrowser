@@ -62,6 +62,9 @@ pub struct ScriptState {
     /// `host`'s realm serial (see `ScriptHost::realm_serial`), also while
     /// it runs.
     pub(crate) realm_serial: Option<u64>,
+    /// The address `history` last gave this document, also while the host
+    /// runs.
+    pub(crate) history_url: Option<String>,
     console_busy: bool,
     /// DOM changed by scripts since the last style/layout.
     pub dom_dirty: bool,
@@ -1610,6 +1613,7 @@ impl HostEnv for EngineEnv<'_> {
             return;
         }
         self.engine.frames.borrow_mut().history_url_changed(self.page.frame_id, url);
+        self.page.script.history_url = Some(url.to_string());
         let current = &self.page.url;
         if current.is_http() {
             if let Some(base) = Url::parse(url).filter(|base| {
@@ -1639,6 +1643,7 @@ impl HostEnv for EngineEnv<'_> {
             page.base_url = url.clone();
         }
         page.doc.url = Some(href.clone());
+        page.script.history_url = Some(href.clone());
         if url.is_http() {
             page.frames.set_lazy_history_base(url.clone());
         }
@@ -3705,7 +3710,12 @@ impl Page {
     /// address is not sent.
     pub fn navigation_source_url(&self) -> Url {
         if self.url.is_http() {
-            let current = self.location_url();
+            // The host cannot be asked while the document's scripts run.
+            let current = self.script.host.as_ref().and_then(|h| h.location_override())
+                .or_else(|| self.script.history_url.clone())
+                .and_then(|u| Url::parse(&u))
+                .filter(|u| rabbithole_script::can_rewrite_url(&self.url, u))
+                .unwrap_or_else(|| self.url.clone());
             // `client()` takes the origin from this address.
             debug_assert_eq!(current.origin(), self.url.origin(), "history cannot change the origin");
             return current;
