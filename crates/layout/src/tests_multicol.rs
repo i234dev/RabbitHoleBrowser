@@ -1452,11 +1452,11 @@ fn the_items_of_a_grid_row_break_as_parallel_flows() {
 
 #[test]
 fn what_overflows_a_clamped_height_does_not_move_what_follows() {
-    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:100px; column-fill:auto">
-        <div style="max-height:40px"><div style="height:150px"></div></div>
-        <div id=after style="height:20px"></div></div>"#);
+    let fx = Fx::new(r#"<div style="columns:2; width:100px; height:100px; column-gap:0; column-fill:auto">
+        <div style="max-height:70px"><div style="height:50px"></div><div style="height:80px; overflow:hidden"></div></div>
+        <div id=n style="height:20px"></div></div>"#);
     let tree = fx.layout();
-    assert_eq!(fx.rect(&tree, "after"), Rect::new(0.0, 40.0, 100.0, 20.0));
+    assert_eq!(fx.rect(&tree, "n"), Rect::new(0.0, 70.0, 50.0, 20.0));
 }
 
 #[test]
