@@ -4,6 +4,7 @@
 //! everything, as before.
 
 use crate::url::Url;
+use crate::Initiator;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::RwLock;
 
@@ -122,8 +123,12 @@ pub enum LocalFiles {
 /// itself) may load a `file:` URL, with or without an [`AccessPolicy`]. Web,
 /// `data:`, `blob:` and opaque documents never may. An `about:` initiator passes
 /// here, but [`crate::Fetcher`] also wants [`LocalFiles::Document`] for it.
-pub fn may_load_file(initiator: Option<&Url>) -> bool {
-    initiator.is_none_or(|u| matches!(u.scheme.as_str(), "file" | "about" | "rabbithole"))
+pub fn may_load_file(client: &Initiator) -> bool {
+    match client {
+        Initiator::Browser => true,
+        Initiator::Page(_) => false,
+        Initiator::Opaque(from) => from.as_ref().is_some_and(|u| matches!(u.scheme.as_str(), "file" | "about" | "rabbithole")),
+    }
 }
 
 /// The message for a refused `file:` load, as browsers word it.
@@ -243,10 +248,10 @@ impl AccessPolicy {
         }
     }
 
-    /// Whether `initiator` (none: the operator or the tool itself) may load
+    /// Whether `client` (`Browser`: the operator or the tool itself) may load
     /// a `file:` URL. A web page never can.
-    pub fn check_file_from(&self, initiator: Option<&Url>) -> Result<(), String> {
-        if self.allow_file && may_load_file(initiator) {
+    pub fn check_file_from(&self, client: &Initiator) -> Result<(), String> {
+        if self.allow_file && may_load_file(client) {
             Ok(())
         } else {
             Err(NO_FILES.into())
@@ -355,8 +360,8 @@ mod tests {
     #[test]
     fn web_documents_never_load_files_without_a_policy_either() {
         let target = url("file:///etc/hosts");
-        for ok in [None, Some(url("file:///a.html")), Some(url("about:srcdoc"))] {
-            assert!(may_load_file(ok.as_ref()), "{ok:?}");
+        for ok in [Initiator::Browser, Initiator::of(&url("file:///a.html")), Initiator::of(&url("about:srcdoc"))] {
+            assert!(may_load_file(&ok), "{ok:?}");
         }
         let fetcher = crate::Fetcher::isolated();
         // `about:` passes only with the engine's mark.
@@ -364,13 +369,13 @@ mod tests {
         assert!(fetcher.request(&about).unwrap_err().to_string().contains("Not allowed"));
         let mut local = fetcher.clone();
         local.local_files = LocalFiles::Document;
-        about.initiator = Some(url("about:blank"));
+        about.set_client(Initiator::of(&url("about:blank")));
         assert!(!local.request(&about).map_or_else(|e| e.to_string(), |_| String::new()).contains("Not allowed"));
         for web in ["http://example.test/", "https://example.test/", "data:text/html,a", "blob:http://example.test/1"] {
-            assert!(!may_load_file(Some(&url(web))), "{web}");
+            assert!(!may_load_file(&Initiator::of(&url(web))), "{web}");
             for request in [crate::Request::get(target.clone()).with_referer(url(web)), {
                 let mut r = crate::Request::get(target.clone());
-                r.initiator = Some(url(web));
+                r.set_client(Initiator::of(&url(web)));
                 r
             }] {
                 let refused = |e: crate::fetch::FetchError| assert!(e.to_string().contains("Not allowed to load local resource"), "{web}: {e}");
@@ -381,12 +386,12 @@ mod tests {
         }
         // A sandboxed document, and a fetcher the engine bound to a web page.
         let mut sandboxed = crate::Request::get(target.clone()).with_referer(url("file:///a.html"));
-        sandboxed.opaque_client = true;
+        sandboxed.set_client(Initiator::default());
         assert!(fetcher.request(&sandboxed).unwrap_err().to_string().contains("Not allowed"));
         let mut web = fetcher.clone();
         web.local_files = LocalFiles::Refused;
         assert!(web.fetch(&target).unwrap_err().to_string().contains("Not allowed"));
-        assert!(web.request(&crate::Request::get(target)).unwrap_err().to_string().contains("Not allowed"));
+        assert!(web.request(&crate::Request::get(target).from_client(Initiator::Browser)).unwrap_err().to_string().contains("Not allowed"));
     }
 
     #[test]
@@ -424,14 +429,14 @@ mod tests {
     #[test]
     fn file_urls_need_the_flag_and_a_file_or_operator_initiator() {
         let off = AccessPolicy::new(true, false, Vec::new());
-        assert!(off.check_file_from(None).is_err());
+        assert!(off.check_file_from(&Initiator::Browser).is_err());
         let on = AccessPolicy::new(false, true, Vec::new());
-        on.check_file_from(None).unwrap();
-        on.check_file_from(Some(&url("file:///a.html"))).unwrap();
+        on.check_file_from(&Initiator::Browser).unwrap();
+        on.check_file_from(&Initiator::of(&url("file:///a.html"))).unwrap();
         // An about: document of a file: page; the engine stops those of web pages.
-        on.check_file_from(Some(&url("about:blank"))).unwrap();
+        on.check_file_from(&Initiator::of(&url("about:blank"))).unwrap();
         for web in ["http://example.test/", "https://example.test/", "data:text/html,a", "blob:http://example.test/1"] {
-            assert!(on.check_file_from(Some(&url(web))).is_err(), "{web}");
+            assert!(on.check_file_from(&Initiator::of(&url(web))).is_err(), "{web}");
         }
         on.check_url(&url("file:///etc/hosts")).unwrap();
     }

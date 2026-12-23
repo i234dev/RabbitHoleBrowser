@@ -19,7 +19,7 @@
 //! Only unbound unit test fixtures use `restrict == false`, which applies
 //! the size bounds and the scheme checks but no site checks.
 
-use rabbithole_engine::net::{site_key, CacheMode, CredentialsMode, Request, Url};
+use rabbithole_engine::net::{self, site_key, CacheMode, CredentialsMode, Request, Url};
 
 use super::sites;
 
@@ -106,7 +106,7 @@ fn shape_ok(req: &Request) -> Result<(), Refusal> {
     if req.method.is_empty() || req.method.len() > MAX_METHOD || !req.method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(Refusal("bad method"));
     }
-    if !url_ok(&req.url) || req.referer.as_ref().is_some_and(|u| !url_ok(u)) || req.initiator.as_ref().is_some_and(|u| !url_ok(u)) {
+    if !url_ok(&req.url) || req.referer.as_ref().is_some_and(|u| !url_ok(u)) || req.client().creator().is_some_and(|u| !url_ok(u)) {
         return Err(Refusal("URL too long"));
     }
     if req.headers.len() > MAX_HEADERS {
@@ -140,7 +140,7 @@ fn is_web(url: &Url) -> bool {
 }
 
 /// What the initiator of a request (or a WebSocket) says about it.
-enum Initiator {
+enum Party {
     /// A site of the process.
     Own,
     /// Another site: no credentials.
@@ -149,16 +149,18 @@ enum Initiator {
     Unknown,
 }
 
-fn classify(init: Option<&Url>, scope: &Scope) -> Initiator {
-    match init {
+fn classify(client: &net::Initiator, scope: &Scope) -> Party {
+    // Only the browser starts a load on the user's behalf: a renderer's claim
+    // to be it counts as nothing.
+    match client.creator() {
         Some(i) if is_web(i) => {
             if scope.hosts(i) {
-                Initiator::Own
+                Party::Own
             } else {
-                Initiator::Foreign
+                Party::Foreign
             }
         }
-        _ => Initiator::Unknown,
+        _ => Party::Unknown,
     }
 }
 
@@ -176,15 +178,14 @@ pub fn plan_net(mut req: Request, scope: &Scope) -> Result<NetPlan, Refusal> {
     if req.dest.is_navigation() && scope.hosts(&req.url) {
         return Ok(NetPlan { request: req, credentials: true });
     }
-    let initiator = req.initiator.clone().or_else(|| req.referer.clone());
-    let credentials = match classify(initiator.as_ref(), scope) {
-        Initiator::Own => true,
-        Initiator::Foreign => false,
-        Initiator::Unknown => match scope.primary_url() {
-            // Attributed to the process's own site (its origin is what the
-            // renderer can speak for).
+    let credentials = match classify(req.client(), scope) {
+        Party::Own => true,
+        Party::Foreign => false,
+        Party::Unknown => match scope.primary_url() {
+            // Attributed to the process's own site, for credentials; it stays
+            // cross-site for SameSite and `Origin`.
             Some(primary) => {
-                req.initiator = Some(primary);
+                req.set_client(net::Initiator::Opaque(Some(primary)));
                 true
             }
             None => false,
@@ -208,21 +209,21 @@ fn no_credentials(req: &mut Request) {
 
 /// Apply the policy to a WebSocket handshake: the initiator to use and
 /// whether cookies are allowed.
-pub fn plan_websocket(url: &Url, protocols: &[String], initiator: Option<&Url>, scope: &Scope) -> Result<(Option<Url>, bool), Refusal> {
+pub fn plan_websocket(url: &Url, protocols: &[String], client: &net::Initiator, scope: &Scope) -> Result<(net::Initiator, bool), Refusal> {
     if !matches!(url.scheme.as_str(), "ws" | "wss") || !url.has_host || url.host.is_empty() || !url_ok(url) {
         return Err(Refusal("scheme not allowed"));
     }
-    if protocols.len() > MAX_PROTOCOLS || protocols.iter().any(|p| p.len() > MAX_PROTOCOL) || initiator.is_some_and(|i| !url_ok(i)) {
+    if protocols.len() > MAX_PROTOCOLS || protocols.iter().any(|p| p.len() > MAX_PROTOCOL) || client.creator().is_some_and(|i| !url_ok(i)) {
         return Err(Refusal("handshake too large"));
     }
     if !scope.restrict {
-        return Ok((initiator.cloned(), true));
+        return Ok((client.clone(), true));
     }
-    Ok(match classify(initiator, scope) {
-        Initiator::Own => (initiator.cloned(), true),
-        Initiator::Foreign => return Err(Refusal("foreign WebSocket initiator")),
-        Initiator::Unknown => match scope.primary_url() {
-            Some(primary) => (Some(primary), true),
+    Ok(match classify(client, scope) {
+        Party::Own => (client.clone(), true),
+        Party::Foreign => return Err(Refusal("foreign WebSocket initiator")),
+        Party::Unknown => match scope.primary_url() {
+            Some(primary) => (net::Initiator::Opaque(Some(primary)), true),
             None => return Err(Refusal("no WebSocket site")),
         },
     })
@@ -288,7 +289,7 @@ mod tests {
 
     fn req(url: &str, dest: Destination, initiator: Option<&str>) -> Request {
         let mut r = Request::get(u(url)).with_dest(dest);
-        r.initiator = initiator.map(u);
+        if let Some(initiator) = initiator { r.set_client(net::Initiator::of(&u(initiator))); }
         r
     }
 
@@ -298,10 +299,10 @@ mod tests {
         let plan = plan_net(req("https://cdn.other.test/x.png", Destination::Image, Some("https://www.a.test/")), &s).unwrap();
         assert!(plan.credentials);
         assert_eq!(plan.request.cache, CacheMode::Default);
-        assert_eq!(plan.request.initiator.unwrap().host, "www.a.test");
+        assert_eq!(plan.request.client().creator().unwrap().host, "www.a.test");
         // The referer stands in for a missing initiator.
         let mut r = req("https://a.test/x", Destination::Empty, None);
-        r.referer = Some(u("https://a.test/page"));
+        r = r.with_referer(u("https://a.test/page"));
         assert!(plan_net(r, &s).unwrap().credentials);
     }
 
@@ -314,10 +315,10 @@ mod tests {
         assert!(!plan.credentials);
         assert_eq!(plan.request.credentials, CredentialsMode::Omit, "CORS then evaluates a credentialless request");
         assert_eq!(plan.request.cache, CacheMode::NoStore);
-        assert_eq!(plan.request.initiator.unwrap().host, "b.test", "the initiator is kept for CORS and Sec-Fetch-Site");
+        assert_eq!(plan.request.client().creator().unwrap().host, "b.test", "the initiator is kept for CORS and Sec-Fetch-Site");
         // The same for a legacy request that names the foreign site as referer.
         let mut r = req("https://a.test/x.png", Destination::Image, None);
-        r.referer = Some(u("https://b.test/"));
+        r = r.with_referer(u("https://b.test/"));
         assert!(!plan_net(r, &s).unwrap().credentials);
     }
 
@@ -326,18 +327,19 @@ mod tests {
         let s = scope(&["https://a.test", "https://c.test"]);
         let plan = plan_net(req("https://other.test/x.js", Destination::Script, None), &s).unwrap();
         assert!(plan.credentials);
-        assert_eq!(plan.request.initiator.unwrap().to_string(), "https://a.test/");
+        // Attributed for credentials only: still cross-site, `Origin: null`.
+        assert_eq!(*plan.request.client(), net::Initiator::Opaque(Some(u("https://a.test/"))));
         // Navigations to a site of the process keep their absent initiator.
         let plan = plan_net(req("https://c.test/p", Destination::Document, None), &s).unwrap();
-        assert!(plan.request.initiator.is_none() && plan.credentials);
+        assert!(*plan.request.client() == net::Initiator::default() && plan.credentials);
         // A navigation elsewhere is attributed like any other request.
         let plan = plan_net(req("https://other.test/p", Destination::IFrame, None), &s).unwrap();
-        assert_eq!(plan.request.initiator.unwrap().host, "a.test");
+        assert_eq!(plan.request.client().creator().unwrap().host, "a.test");
         // Without a web site (internal or file process) nothing carries credentials.
         for key in ["internal:", "file://"] {
             let plan = plan_net(req("https://other.test/x", Destination::Image, None), &scope(&[key])).unwrap();
             assert!(!plan.credentials, "{key}");
-            assert!(plan.request.initiator.is_none());
+            assert!(plan.request.client().creator().is_none());
         }
         assert!(!plan_net(req("https://other.test/x", Destination::Image, None), &scope(&[])).unwrap().credentials);
     }
@@ -347,7 +349,7 @@ mod tests {
         let s = scope(&["https://a.test"]);
         let plan = plan_net(req("https://x.test/i.png", Destination::Image, Some("about:blank")), &s).unwrap();
         assert!(plan.credentials);
-        assert_eq!(plan.request.initiator.unwrap().host, "a.test");
+        assert_eq!(plan.request.client().creator().unwrap().host, "a.test");
         let plan = plan_net(req("https://x.test/i.png", Destination::Image, Some("data:text/html,x")), &scope(&[])).unwrap();
         assert!(!plan.credentials);
     }
@@ -358,9 +360,18 @@ mod tests {
         let s = scope(&["https://b.test"]);
         let plan = plan_net(req("https://b.test/landing", Destination::Document, Some("https://a.test/")), &s).unwrap();
         assert!(plan.credentials);
-        assert_eq!(plan.request.initiator.unwrap().host, "a.test");
+        assert_eq!(plan.request.client().creator().unwrap().host, "a.test");
         // Subresources of that page still need an own initiator.
         assert!(!plan_net(req("https://b.test/x.css", Destination::Style, Some("https://a.test/")), &s).unwrap().credentials);
+    }
+
+    #[test]
+    #[ignore = "needs the browser to replace a renderer's navigation with the one it issued"]
+    fn a_renderer_cannot_claim_a_navigation_is_the_browsers() {
+        let s = scope(&["https://b.test"]);
+        let mut r = req("https://b.test/p", Destination::Document, None);
+        r.set_client(net::Initiator::Browser);
+        assert_ne!(*plan_net(r, &s).unwrap().request.client(), net::Initiator::Browser);
     }
 
     #[test]
@@ -428,18 +439,18 @@ mod tests {
     fn websockets_follow_the_initiator_rule() {
         let s = scope(&["https://a.test"]);
         let ws = u("wss://a.test/socket");
-        let (init, cookies) = plan_websocket(&ws, &[], Some(&u("https://a.test/")), &s).unwrap();
-        assert!(cookies && init.unwrap().host == "a.test");
-        assert!(plan_websocket(&ws, &[], Some(&u("https://b.test/")), &s).is_err());
-        let (init, cookies) = plan_websocket(&ws, &[], None, &s).unwrap();
-        assert!(cookies && init.unwrap().to_string() == "https://a.test/");
-        assert!(plan_websocket(&ws, &[], None, &scope(&["file://"])).is_err());
+        let (init, cookies) = plan_websocket(&ws, &[], &net::Initiator::of(&u("https://a.test/")), &s).unwrap();
+        assert!(cookies && init.creator().unwrap().host == "a.test");
+        assert!(plan_websocket(&ws, &[], &net::Initiator::of(&u("https://b.test/")), &s).is_err());
+        let (init, cookies) = plan_websocket(&ws, &[], &net::Initiator::default(), &s).unwrap();
+        assert!(cookies && init == net::Initiator::Opaque(Some(u("https://a.test/"))));
+        assert!(plan_websocket(&ws, &[], &net::Initiator::default(), &scope(&["file://"])).is_err());
         // Schemes and sizes.
-        assert!(plan_websocket(&u("https://a.test/"), &[], None, &s).is_err());
-        assert!(plan_websocket(&u("file:///x"), &[], None, &s).is_err());
+        assert!(plan_websocket(&u("https://a.test/"), &[], &net::Initiator::default(), &s).is_err());
+        assert!(plan_websocket(&u("file:///x"), &[], &net::Initiator::default(), &s).is_err());
         let many: Vec<String> = (0..=MAX_PROTOCOLS).map(|i| format!("p{i}")).collect();
-        assert!(plan_websocket(&ws, &many, None, &s).is_err());
-        assert!(plan_websocket(&ws, &["x".repeat(MAX_PROTOCOL + 1)], None, &s).is_err());
+        assert!(plan_websocket(&ws, &many, &net::Initiator::default(), &s).is_err());
+        assert!(plan_websocket(&ws, &["x".repeat(MAX_PROTOCOL + 1)], &net::Initiator::default(), &s).is_err());
     }
 
     #[test]

@@ -374,7 +374,7 @@ mod image_preload {
             if req.url.path == "/favicon.ico" {
                 return Err(FetchError::Http(404));
             }
-            let initiator = req.initiator.as_ref().or(req.referer.as_ref());
+            let initiator = req.referer.as_ref();
             self.requests.lock().unwrap().push((req.url.to_string(), req.dest, initiator.cloned()));
             if let Some((started, open, signal)) = &self.burst {
                 started.send(()).unwrap();
@@ -393,7 +393,7 @@ mod image_preload {
             let mime = if req.url.path == "/refused" { "application/json" } else { "image/png" };
             let headers = vec![("content-type".into(), mime.into()), ("x-content-type-options".into(), "nosniff".into())];
             let url_list = vec![req.url.clone()];
-            let meta = orb::Meta { mode: req.mode, dest: req.dest, initiator, url_list: &url_list, status: 200, headers: &headers };
+            let meta = orb::Meta { mode: req.mode, dest: req.dest, client: req.client(), url_list: &url_list, status: 200, headers: &headers };
             let bytes = if req.url.path == "/bad" { &b"bad image"[..] } else { PNG };
             let body = match orb::gate(&meta, Box::new(std::io::Cursor::new(bytes)), false) {
                 Ok(passed) => passed.body,
@@ -411,7 +411,7 @@ mod image_preload {
         }
 
         fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
-        fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
             panic!("unexpected socket")
         }
     }

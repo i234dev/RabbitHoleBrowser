@@ -29,7 +29,7 @@ use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::gfx::{Color, Image, Rect};
 use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
 use rabbithole_engine::layout::{display_list::StickyAnchor, StickyPatch};
-use rabbithole_engine::net::{
+use rabbithole_engine::net::{Initiator, 
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
     Request, RequestHeaderValue, RequestMode, Url,
 };
@@ -224,6 +224,29 @@ impl Decode for NavigationRedirectContext {
     }
 }
 
+impl Encode for Initiator {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Initiator::Browser => w.u8(0),
+            Initiator::Page(url) => { w.u8(1); url.encode(w); }
+            Initiator::Opaque(from) => { w.u8(2); from.encode(w); }
+        }
+    }
+}
+impl Decode for Initiator {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.u8()? {
+            0 => Initiator::Browser,
+            1 => match Initiator::of(&Url::decode(r)?) {
+                page @ Initiator::Page(_) => page,
+                _ => return Err(WireError::Invalid("initiator origin")),
+            },
+            2 => Initiator::Opaque(Option::<Url>::decode(r)?),
+            _ => return Err(WireError::Invalid("initiator tag")),
+        })
+    }
+}
+
 impl Encode for Request {
     fn encode(&self, w: &mut Writer) {
         self.method.encode(w);
@@ -231,7 +254,7 @@ impl Encode for Request {
         self.body.encode(w);
         self.headers.encode(w);
         self.referer.encode(w);
-        self.initiator.encode(w);
+        self.client().encode(w);
         self.navigation_redirect.encode(w);
         self.follow_redirects.encode(w);
         self.dest.encode(w);
@@ -242,7 +265,6 @@ impl Encode for Request {
         self.cache.encode(w);
         self.priority.encode(w);
         self.user_activation.encode(w);
-        self.opaque_client.encode(w);
         self.script_encoding.is_some().encode(w);
         if let Some(name) = self.script_encoding {
             w.byte_vec(name.as_bytes());
@@ -251,34 +273,24 @@ impl Encode for Request {
 }
 impl Decode for Request {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        let mut req = Request {
-            method: String::decode(r)?,
-            url: Url::decode(r)?,
-            body: Option::<Body>::decode(r)?,
-            headers: Vec::<(String, RequestHeaderValue)>::decode(r)?,
-            referer: Option::<Url>::decode(r)?,
-            initiator: Option::<Url>::decode(r)?,
-            navigation_redirect: Option::<NavigationRedirectContext>::decode(r)?,
-            follow_redirects: bool::decode(r)?,
-            dest: Destination::decode(r)?,
-            script_encoding: None,
-            mode: Option::<RequestMode>::decode(r)?,
-            credentials: CredentialsMode::decode(r)?,
-            redirect: RedirectMode::decode(r)?,
-            referrer_policy: ReferrerPolicy::decode(r)?,
-            cache: CacheMode::decode(r)?,
-            priority: Option::<Priority>::decode(r)?,
-            user_activation: bool::decode(r)?,
-            opaque_client: bool::decode(r)?,
-            redirect_check: None,
-            redirect_handoff: None,
-            cancel: None,
-            metadata_dest: None,
-            metadata_mode: None,
-            // Resource Timing labelling only; it never crosses the process boundary.
-            beacon: false,
-            render_blocking: false,
-        };
+        let (method, url) = (String::decode(r)?, Url::decode(r)?);
+        let mut req = Request::new(&method, url);
+        req.body = Option::<Body>::decode(r)?;
+        req.headers = Vec::<(String, RequestHeaderValue)>::decode(r)?;
+        req.referer = Option::<Url>::decode(r)?;
+        req.set_client(Initiator::decode(r)?);
+        req.navigation_redirect = Option::<NavigationRedirectContext>::decode(r)?;
+        req.follow_redirects = bool::decode(r)?;
+        req.dest = Destination::decode(r)?;
+        req.mode = Option::<RequestMode>::decode(r)?;
+        req.credentials = CredentialsMode::decode(r)?;
+        req.redirect = RedirectMode::decode(r)?;
+        req.referrer_policy = ReferrerPolicy::decode(r)?;
+        req.cache = CacheMode::decode(r)?;
+        req.priority = Option::<Priority>::decode(r)?;
+        req.user_activation = bool::decode(r)?;
+        // `beacon` and `render_blocking` label Resource Timing only; neither
+        // crosses the process boundary.
         if bool::decode(r)? {
             // Match borrowed bytes against the fixed table. Never allocate
             // or intern a renderer-supplied label, or accept a non-script hint.
@@ -1771,7 +1783,7 @@ mod tests {
             .with_referrer_policy(ReferrerPolicy::UnsafeUrl)
             .with_cache_mode(CacheMode::ForceCache)
             .with_priority(Priority::Lowest);
-        r.initiator = Some(url("https://origin.test/"));
+        r.set_client(Initiator::of(&url("https://origin.test/")));
         r.navigation_redirect = Some(NavigationRedirectContext::from_parts("same-site", true));
         r.follow_redirects = false;
         r
@@ -2200,6 +2212,18 @@ mod tests {
     fn download_does_not_cross() {
         assert!(!crosses_process(&FromContent::Download(DownloadEvent::Done { id: 1, error: None })));
         assert!(crosses_process(&FromContent::VideoReady));
+    }
+
+    #[test]
+    fn initiators_cross_tagged_and_unknown_tags_are_refused() {
+        let origin = Initiator::of(&url("https://origin.test/"));
+        for value in [Initiator::Browser, origin, Initiator::default(), Initiator::Opaque(Some(url("file:///a.html")))] {
+            assert_eq!(from_bytes::<Initiator>(&to_bytes(&value)).unwrap(), value);
+        }
+        let unset = Request::get(url("https://a.test/"));
+        assert_eq!(from_bytes::<Request>(&to_bytes(&unset)).unwrap().client(), unset.client());
+        assert_eq!(from_bytes::<Initiator>(&[3]).unwrap_err(), WireError::Invalid("initiator tag"));
+        assert_eq!(from_bytes::<Initiator>(&to_bytes(&Initiator::Page(url("data:text/html,x")))).unwrap_err(), WireError::Invalid("initiator origin"));
     }
 
     #[test]
