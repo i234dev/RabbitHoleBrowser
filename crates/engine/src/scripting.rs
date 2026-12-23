@@ -1651,10 +1651,12 @@ impl HostEnv for EngineEnv<'_> {
         self.navigate_form_request(form, submitter, request);
     }
     fn cookies(&mut self) -> String {
-        self.engine.loader.fetcher.script_cookies(&self.page.url)
+        let url = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.script_cookies(url.as_ref().unwrap_or(&self.page.url))
     }
     fn set_cookie(&mut self, value: &str) {
-        self.engine.loader.fetcher.store_script_cookie(&self.page.url, value);
+        let url = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.store_script_cookie(url.as_ref().unwrap_or(&self.page.url), value);
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
         let origin = crate::frames::storage_origin(self.page)?;
@@ -1763,11 +1765,9 @@ impl HostEnv for EngineEnv<'_> {
         fill_random(buf)
     }
     fn open_window(&mut self, url: Url, noreferrer: bool) {
-        if !self.engine.has_remote_parent() {
-            let policy = if noreferrer { ReferrerPolicy::NoReferrer } else { self.page.referrer_policy };
-            let request = Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(policy);
-            self.page.script.new_windows.push(request);
-        }
+        let policy = if noreferrer { ReferrerPolicy::NoReferrer } else { self.page.referrer_policy };
+        let request = Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(policy);
+        self.page.script.new_windows.push(request);
     }
     fn image_src_changed(&mut self, node: NodeId) -> bool {
         self.page.image_state.script_changed(node);

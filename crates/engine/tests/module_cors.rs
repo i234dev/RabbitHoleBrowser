@@ -409,13 +409,19 @@ fn errors_of_a_no_cors_script_of_another_origin_are_muted() {
         body.push_str(&format!("<script {attr} src='{src}'></script>"));
     }
     body.push_str(&format!("<script>const s = document.createElement('script'); s.src = '{base}/e.js?none&throw'; document.body.append(s);</script>"));
+    // A sandboxed document's origin is nobody's: the server it came from is
+    // another origin for it too.
+    body.push_str("<script>window.boxed = []; onmessage = e => boxed.push(e.data);</script><iframe sandbox='allow-scripts' src='/boxed'></iframe>");
     let page_server = serve(move |path, _| match path {
         "/own.js" => ("text/javascript", String::new(), "throw new TypeError('secret');".into()),
+        "/boxed" => ("text/html", String::new(), "<!doctype html><body><script>onerror = (message, file, line) => parent.postMessage([message, file, line].join('|'), '*');</script>\
+            <script src='/own.js'></script>".into()),
         _ => ("text/html", String::new(), body.clone()),
     });
     let mut engine = engine();
     let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
-    wait(&engine, &mut page, "seen.length === 6");
+    wait(&engine, &mut page, "seen.length === 6 && boxed.length === 1");
+    assert_eq!(eval(&engine, &mut page, "boxed[0]"), "Script error.||0");
     let muted = eval(&engine, &mut page, "seen.filter(s => s === 'Script error.||0|0|none').length");
     assert_eq!(muted, "4", "{}", eval(&engine, &mut page, "seen.join(' ; ')"));
     // The others say where they failed.
@@ -459,8 +465,9 @@ fn errors_stay_muted_through_redirects_between_origins() {
     assert_eq!(got.matches("secret").count(), 2, "{got}");
 }
 
-/// A data: worker's origin is opaque: its imports and fetches are not its
-/// creator's requests.
+/// A data: worker's origin is opaque: its fetches and `import()`s are not its
+/// creator's requests. The static imports of its own module script are, as
+/// HTML fetches that graph for the creator.
 #[test]
 fn a_data_worker_asks_as_an_opaque_origin() {
     let page_server = own("<!doctype html><body><script>window.got = []; \
@@ -473,9 +480,52 @@ fn a_data_worker_asks_as_an_opaque_origin() {
     engine.tick(&mut login);
     let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
     wait(&engine, &mut page, "got.length === 2");
-    assert_eq!(eval(&engine, &mut page, "got.sort().join()"), "fetch refused,module refused");
-    for path in ["/m.js?import", "/data"] {
-        let head = head_of(&page_server, path);
-        assert!(head.contains("origin: null") && !head.contains("cookie:"), "{head}");
+    assert_eq!(eval(&engine, &mut page, "got.sort().join()"), "fetch refused,module read");
+    let head = head_of(&page_server, "/data");
+    assert!(head.contains("origin: null") && !head.contains("cookie:"), "{head}");
+    let head = head_of(&page_server, "/m.js?import");
+    assert!(!head.contains("origin: null") && head.contains("lax=l"), "{head}");
+}
+
+#[test]
+fn only_the_static_imports_of_a_data_worker_are_its_creators() {
+    // Each worker has a static import with its own static import, and a
+    // dynamic one with one. The nested worker's creator is a data: worker.
+    let body = "<!doctype html><body><script>window.got = []; \
+        const code = (who, tail) => `import '${location.origin}/static.js?${who}'; \
+            const say = m => ${who === 'shared' ? 'port.postMessage(m)' : 'postMessage(m)'}; ${tail}`; \
+        const dynamic = who => `import('${location.origin}/dynamic.js?${who}').then(() => say('${who} read'), () => say('${who} refused'));`; \
+        const url = text => 'data:text/javascript,' + encodeURIComponent(text); \
+        const d = new Worker(url(code('dedicated', dynamic('dedicated'))), { type: 'module' }); \
+        d.onmessage = e => got.push(e.data); d.onerror = () => got.push('dedicated failed'); \
+        const s = new SharedWorker(url(code('shared', '').replace('const say', 'let port; onconnect = e => { port = e.ports[0]; ' + dynamic('shared') + ' }; const say')), { type: 'module' }); \
+        s.port.onmessage = e => got.push(e.data); s.onerror = () => got.push('shared failed'); \
+        const inner = code('nested', \"postMessage('nested read')\"); \
+        const n = new Worker(url(`const w = new Worker(${JSON.stringify(url(inner))}, { type: 'module' }); \
+            w.onmessage = e => postMessage(e.data); w.onerror = () => postMessage('nested refused');`)); \
+        n.onmessage = e => got.push(e.data);</script>";
+    let page_server = serve(move |path, _| {
+        let (name, who) = path.split_once('?').unwrap_or((path, ""));
+        let script = |text: String| ("text/javascript", String::new(), text);
+        match name {
+            "/static.js" => script(format!("import './static-child.js?{who}';")),
+            "/dynamic.js" => script(format!("import './dynamic-child.js?{who}';")),
+            "/static-child.js" | "/dynamic-child.js" => script(String::new()),
+            _ => ("text/html", String::new(), body.into()),
+        }
+    });
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got.length === 3");
+    assert_eq!(eval(&engine, &mut page, "got.sort().join()"), "dedicated refused,nested refused,shared refused");
+    for who in ["dedicated", "shared"] {
+        for path in ["/static.js", "/static-child.js"] {
+            let head = head_of(&page_server, &format!("{path}?{who}"));
+            assert!(!head.contains("origin: null"), "{head}");
+        }
+        let head = head_of(&page_server, &format!("/dynamic.js?{who}"));
+        assert!(head.contains("origin: null"), "{head}");
     }
+    let head = head_of(&page_server, "/static.js?nested");
+    assert!(head.contains("origin: null"), "{head}");
 }

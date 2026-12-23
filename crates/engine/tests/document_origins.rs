@@ -662,3 +662,61 @@ fn data_workers_stay_opaque_under_a_controlled_and_a_sandboxed_page() {
         assert!(head.contains("origin: null") && head.contains("sec-fetch-site: cross-site"), "{path}: {head}");
     }
 }
+
+/// Cookies and the policy's `'self'` go by a document's origin, also when its
+/// URL is a blank or `srcdoc` one that says nothing of it: its own from the
+/// start, or taken from the caller of `document.open()`.
+#[test]
+fn blank_and_srcdoc_urls_keep_the_origins_cookies_and_self() {
+    let (own, seen) = serve(|path| match path {
+        "/app" => ("text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline'", "<!doctype html><body><iframe></iframe><iframe srcdoc=\"<body>\"></iframe>".to_string()),
+        _ => ("text/plain", String::new()),
+    });
+    let load = || {
+        let mut engine = engine();
+        engine.aux_windows = true;
+        engine.loader.fetcher.cookies = Some(Default::default());
+        let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+        wait(&engine, &mut page, "frames[1].document.body !== null && frames[1].document.URL === 'about:srcdoc'");
+        eval(&engine, &mut page, "document.cookie = 'top=1'");
+        (engine, page)
+    };
+    // The inherited documents' own scripts, and theirs after their creator
+    // opens them.
+    let (engine, mut a) = load();
+    eval(&engine, &mut a, "window.targets = [frames[0].document, frames[1].document, window.open().document]; window.got = []; \
+        targets.forEach((d, i) => { const s = d.createElement('script'); \
+            s.textContent = `(window.opener || parent).got.push(document.cookie.startsWith('top=1')); document.cookie = 'k${i}=v'`; d.body.append(s); })");
+    wait(&engine, &mut a, "got.join() === 'true,true,true'");
+    assert_eq!(eval(&engine, &mut a, "document.cookie"), "top=1; k0=v; k1=v; k2=v");
+    // Nor does a `<base>` of another origin move their `'self'` there.
+    let other = own.replace("127.0.0.1", "localhost");
+    eval(&engine, &mut a, &"window.based = []; targets.slice(0, 2).forEach(d => { const b = d.createElement('base'); b.href = 'OTHER/'; d.head.append(b); \
+        const s = d.createElement('script'); s.textContent = `fetch('OTHER/based').then(() => parent.based.push('read'), () => parent.based.push('refused'))`; d.body.append(s); })".replace("OTHER", &other));
+    wait(&engine, &mut a, "based.length === 2");
+    assert_eq!(eval(&engine, &mut a, "based.join()"), "refused,refused");
+    eval(&engine, &mut a, "targets.forEach(d => { d.open(); d.write('<script>(window.opener || parent).document.title += document.cookie.split(\"; \").length + \",\";</scr' + 'ipt>'); d.close(); })");
+    wait(&engine, &mut a, "document.title === '4,4,4,'");
+
+    // The other way round: the inherited document is the caller, and the
+    // opened document takes its URL.
+    for caller in ["frames[0]", "frames[1]", "window.open()"] {
+        let (engine, mut a) = load();
+        eval(&engine, &mut a, &format!("window.caller = {caller}; const d = caller.document; const s = d.createElement('script'); \
+            s.textContent = '(window.opener || parent).document.open()'; d.body.append(s)"));
+        wait(&engine, &mut a, "document.URL.startsWith('about:')");
+        eval(&engine, &mut a, "document.write('<body><p>written</p>'); document.close()");
+        assert_eq!(eval(&engine, &mut a, "origin"), own, "{caller}");
+        assert_eq!(eval(&engine, &mut a, "document.cookie"), "top=1", "{caller}");
+        eval(&engine, &mut a, "document.cookie = 'after=1'; window.got = null; fetch('/sent').then(r => got = r.status)");
+        wait(&engine, &mut a, "got === 200");
+        let sent = seen.lock().unwrap().iter().rev().find(|(path, _)| path == "/sent").unwrap().1.clone();
+        assert!(sent.contains("cookie: top=1; after=1\r\n"), "{caller}: {sent}");
+        // 'self' is still the origin, for elements and for scripts' requests.
+        let name = caller.replace(['[', ']', '(', ')', '.'], "");
+        eval(&engine, &mut a, &format!("window.shown = null; const i = document.createElement('img'); i.src = '/img-{name}'; i.onload = i.onerror = () => shown = 'done'; document.body.append(i)"));
+        wait(&engine, &mut a, "shown !== null");
+        assert!(seen.lock().unwrap().iter().any(|(path, _)| *path == format!("/img-{name}")), "{caller}: the image was not requested");
+        seen.lock().unwrap().clear();
+    }
+}

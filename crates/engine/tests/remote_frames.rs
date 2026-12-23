@@ -477,6 +477,17 @@ fn remote_frames_reject_untrusted_clone_handles_and_wrong_parent_origin() {
     ] {
         child.deliver_remote_message(&mut page, message(packet), OWNER.into());
     }
+    // A view over anything but a buffer would be read as a length.
+    check(&child, &mut page, "var errors=0;addEventListener('messageerror',()=>errors++);true");
+    for packet in [
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"Uint8Array\",\"id\":0,\"b\":1000000000,\"o\":0}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"Uint8Array\",\"id\":0,\"b\":{\"t\":\"a\",\"id\":1,\"v\":[],\"l\":0},\"o\":0}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"constructor\",\"id\":0,\"v\":[]}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ck\",\"id\":0,\"v\":{}}","ports":[]}"#,
+    ] {
+        child.deliver_remote_message(&mut page, message(packet), OWNER.into());
+    }
+    check(&child, &mut page, "count===0 && errors===4");
     let valid = message(r#"{"t":"msg","d":"42","ports":[]}"#);
     child.deliver_remote_message(&mut page, valid.clone(), "https://other.test".into());
     check(&child, &mut page, "count===0");
@@ -512,6 +523,30 @@ fn remote_frames_forbid_sandbox_forms_popups_and_ancestor_navigation() {
         assert!(outcome.navigation.is_none() && outcome.new_windows.is_empty());
         let tick = child.tick(&mut page);
         assert!(tick.navigation.is_none() && tick.new_windows.is_empty());
+    }
+}
+
+#[test]
+fn a_remote_frame_asks_for_popups_only_if_they_leave_its_sandbox() {
+    for (sandbox, asks) in [
+        ("", true),
+        ("sandbox='allow-scripts allow-same-origin'", false),
+        ("sandbox='allow-scripts allow-same-origin allow-popups'", false),
+        ("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", true),
+    ] {
+        let (mut owner, _) = isolated(OWNER);
+        let mut page = owner.load_html(&format!("<iframe {sandbox} src='https://child.test'></iframe>"), url(OWNER), VIEW);
+        let frame = first(&owner, &mut page);
+        assert_eq!(frame.popups_disabled, !asks, "{sandbox}");
+        let (mut child, _) = isolated(CHILD);
+        child.set_remote_parent(frame.ancestors, false, false);
+        if !frame.popups_disabled { child.allow_remote_popups(); }
+        let mut page = child.load_html("<iframe src='https://other.test'></iframe>", url(CHILD), VIEW);
+        // What the frame's own frame may do follows from it.
+        assert_eq!(first(&child, &mut page).popups_disabled, !asks, "{sandbox}");
+        let (value, outcome) = child.eval_with_outcome(&mut page, "window.open('/popup','_blank')===null");
+        assert_eq!(value, "true");
+        assert_eq!(outcome.new_windows.len(), usize::from(asks), "{sandbox}");
     }
 }
 

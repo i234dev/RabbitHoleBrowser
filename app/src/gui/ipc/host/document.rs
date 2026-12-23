@@ -3,6 +3,7 @@
 //! A renderer's word on who it is or where it is gets held against this.
 
 use super::*;
+use crate::gui::content::KeyInput;
 use crate::profile::EntrySource;
 use rabbithole_engine::net::{CacheMode, Destination, Initiator};
 
@@ -22,6 +23,15 @@ pub(super) struct DocumentState {
     /// Who asked for the committed document.
     source: Option<EntrySource>,
     input: Option<Instant>,
+    /// A press or a key that has not opened a tab yet.
+    tab_input: Option<Instant>,
+}
+
+/// Keys that are no user activation: Escape and the bare modifier and lock
+/// keys, by the names the window system's keys are given.
+fn is_passive_key(key: &str) -> bool {
+    matches!(key, "Escape" | "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "Super" | "Hyper"
+        | "CapsLock" | "NumLock" | "ScrollLock" | "Fn" | "FnLock" | "Symbol" | "SymbolLock")
 }
 
 fn same_target(a: &Url, b: &Url) -> bool {
@@ -48,6 +58,18 @@ impl DocumentState {
                 Some(url) => Request::get(url).from_client(client.clone()),
                 None => return,
             },
+            // A new tab takes a press: a finger may be scrolling (a tap sends
+            // PointerDown too), and a long press sends the right button.
+            ToContent::PointerDown { button: 0 | 1, .. } => {
+                self.input = Some(Instant::now());
+                self.tab_input = self.input;
+                return;
+            }
+            ToContent::Key(KeyInput { pressed: true, key, .. }) if !is_passive_key(key) => {
+                self.input = Some(Instant::now());
+                self.tab_input = self.input;
+                return;
+            }
             ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } => {
                 self.input = Some(Instant::now());
                 return;
@@ -57,6 +79,22 @@ impl DocumentState {
         self.issued = Some(issued);
         self.loading = None;
         self.delivered = None;
+    }
+
+    /// Spend the input a new tab needs.
+    pub(super) fn take_tab_input(&mut self) -> bool {
+        self.tab_input.take().is_some_and(|at| at.elapsed() < ACTIVATION)
+    }
+
+    /// `rebuild` for a frame in this process: the client and referrer are its
+    /// committed document's, whatever it claims.
+    pub(super) fn rebuild_frame(&self, source: &Request, scope: &Scope) -> Request {
+        let mut request = self.rebuild(source, scope);
+        let own = self.committed.as_ref().map_or_else(Initiator::default, Initiator::of);
+        let opaque = matches!(request.client(), Initiator::Opaque(_));
+        request.set_client(if opaque { Initiator::Opaque(own.creator().cloned()) } else { own });
+        request.referer = request.referer.and_then(|_| self.committed.clone().filter(Url::is_http));
+        request
     }
 
     pub(super) fn delivered(&mut self, url: &Url) {

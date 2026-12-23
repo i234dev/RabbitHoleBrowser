@@ -13,10 +13,30 @@
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
-  const S = Symbol('messaging');
   const C = g.__rhClone;
+  // Bound before any page script: ports, queues and packets (which hold the
+  // encoded form of messages) are kept where no page function can reach them.
+  const uncurry = Function.prototype.bind.bind(Function.prototype.call);
+  const defineSlot = Object.defineProperty;
+  const append = (a, value) => defineSlot(a, a.length, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+  const shift = uncurry(Array.prototype.shift);
+  const mapGet = uncurry(Map.prototype.get), mapSet = uncurry(Map.prototype.set), mapDelete = uncurry(Map.prototype.delete);
+  const mapForEach = uncurry(Map.prototype.forEach);
+  const setAdd = uncurry(Set.prototype.add), setDelete = uncurry(Set.prototype.delete), setForEach = uncurry(Set.prototype.forEach);
+  const setHas = uncurry(Set.prototype.has);
+  const weakGet = uncurry(WeakMap.prototype.get), weakPut = uncurry(WeakMap.prototype.set), weakHas = uncurry(WeakMap.prototype.has);
+  const dispatchEvent = uncurry(g.EventTarget.prototype.dispatchEvent);
+  const MessageEventC = g.MessageEvent;
+  const emit = (target, type, init) => dispatchEvent(target, N.trustEvent(new MessageEventC(type, init)));
+  const emitError = (target, init) => dispatchEvent(target, new MessageEventC('messageerror', init));
+  // Internal slots of ports, channels, broadcast channels and workers.
+  const slots = new WeakMap();
+  const slot = (o) => {
+    const state = weakGet(slots, o);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    return state;
+  };
   if (g.__rhStreams && g.__rhStreams.installTransfer) g.__rhStreams.installTransfer(C);
-  const knownPorts = new WeakSet();
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
   // Message, close and broadcast deliveries are host tasks: they keep
@@ -35,7 +55,7 @@
   class MessagePort extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
     postMessage(message, transfer) {
-      const closed = this[S].closed;
+      const closed = slot(this).closed;
       const packet = C.pack(message, transfer, this);
       if (!closed) enqueuePeer(this, packet);
     }
@@ -43,28 +63,33 @@
     close() { disconnectPort(this); }
   }
   function disconnectPort(port) {
-    const st = port[S], peer = st.entangled;
+    const st = slot(port), peer = st.entangled;
     st.closed = st.detached = true;
     st.entangled = null;
     if (peer) {
-      peer[S].entangled = null;
-      if (peer[S].onClose) flush(peer);
+      slot(peer).entangled = null;
+      if (slot(peer).onClose) flush(peer);
     }
   }
   C.disconnectPort = disconnectPort;
-  const startPort = (port) => { port[S].started = true; flush(port); };
+  const startPort = (port) => { slot(port).started = true; flush(port); };
   tag(MessagePort, 'MessagePort');
   N.installHandlers(MessagePort.prototype, ['message', 'messageerror']);
   // Setting onmessage implicitly starts the port.
   const onmsg = Object.getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage');
   Object.defineProperty(MessagePort.prototype, 'onmessage', { get: onmsg.get, set(v) { onmsg.set.call(this, v); startPort(this); }, configurable: true, enumerable: true });
-  function newPort() { const p = Object.create(MessagePort.prototype); knownPorts.add(p); hidden(p, S, { entangled: null, queue: [], started: false, closed: false, scheduled: false }); return p; }
-  C.isPort = value => knownPorts.has(value);
-  C.portDetached = port => !!port[S].detached;
+  const portPrototype = MessagePort.prototype;
+  function newPort() {
+    const p = Object.create(portPrototype);
+    weakPut(slots, p, { __proto__: null, port: true, entangled: null, queue: [], started: false, closed: false, detached: false, scheduled: false, onClose: null, forward: null });
+    return p;
+  }
+  C.isPort = value => weakGet(slots, value)?.port === true;
+  C.portDetached = port => !!slot(port).detached;
   C.movePort = port => {
-    const old = port[S], copy = newPort(), state = copy[S];
+    const old = slot(port), copy = newPort(), state = slot(copy);
     state.entangled = old.entangled;
-    if (state.entangled) state.entangled[S].entangled = copy;
+    if (state.entangled) slot(state.entangled).entangled = copy;
     state.queue = old.queue;
     state.closed = old.closed;
     old.queue = [];
@@ -73,22 +98,23 @@
     return copy;
   };
   function enqueuePeer(port, packet) {
-    const target = port[S].entangled;
+    const target = slot(port).entangled;
     if (!target) return;
-    target[S].queue.push(packet);
-    if (target[S].started) flush(target);
+    append(slot(target).queue, packet);
+    if (slot(target).started) flush(target);
   }
   // A realm bridge relays the serialized graph unchanged. Only the receiving
   // event materializes its objects; event.ports lists MessagePorts exclusively.
   C.enqueuePeer = enqueuePeer;
   C.forwardPort = (port, forward, onClose) => {
-    if (onClose) port[S].onClose = onClose;
-    port[S].forward = forward;
-    port[S].started = true;
+    const st = slot(port);
+    if (onClose) st.onClose = onClose;
+    st.forward = forward;
+    st.started = true;
     flush(port);
   };
   function flush(port) {
-    const st = port[S];
+    const st = slot(port);
     if (st.scheduled) return;
     if (!st.queue.length) {
       // Finish forwarding messages queued before close(), even if the
@@ -106,13 +132,13 @@
     task(() => {
       st.scheduled = false;
       if (!st.queue.length || !st.started) return;
-      const packet = st.queue.shift();
+      const packet = shift(st.queue);
       if (st.forward) st.forward(packet);
       else {
         let data;
         try { data = C.deserialize(packet.d, packet.ports); }
-        catch (_) { port.dispatchEvent(new g.MessageEvent('messageerror')); flush(port); return; }
-        port.dispatchEvent(N.trustEvent(new g.MessageEvent('message', { data, ports: packet.ports, origin: '' })));
+        catch (_) { emitError(port); flush(port); return; }
+        emit(port, 'message', { __proto__: null, data, ports: packet.ports, origin: '' });
       }
       flush(port);
     });
@@ -120,11 +146,11 @@
   class MessageChannel {
     constructor() {
       const a = newPort(), b = newPort();
-      a[S].entangled = b; b[S].entangled = a;
-      hidden(this, S, { a, b });
+      slot(a).entangled = b; slot(b).entangled = a;
+      weakPut(slots, this, { __proto__: null, a, b });
     }
-    get port1() { return this[S].a; }
-    get port2() { return this[S].b; }
+    get port1() { return slot(this).a; }
+    get port2() { return slot(this).b; }
   }
   C.newChannel = () => new MessageChannel();
   tag(MessageChannel, 'MessageChannel');
@@ -155,7 +181,7 @@
       }
     }
     const { data, ports } = cloneWithPorts(message, list);
-    task(() => g.dispatchEvent(N.trustEvent(new g.MessageEvent('message', { data, origin: origin(), source: g, ports }))));
+    task(() => emit(g, 'message', { __proto__: null, data, origin: origin(), source: g, ports }));
   });
 
   // ------------------------------------------------------- BroadcastChannel
@@ -163,20 +189,21 @@
   // Deliver a broadcast (a serialized message) to this realm's channels of
   // that name, in creation order, each as its own task.
   function broadcastLocal(name, d, sender) {
-    for (const c of channels) {
-      if (c === sender || c[S].closed || c[S].name !== name) continue;
+    setForEach(channels, (c) => {
+      const st = slot(c);
+      if (c === sender || st.closed || st.name !== name) return;
       task(() => {
-        if (c[S].closed) return;
+        if (st.closed) return;
         let data, failed = false;
         try { data = C.deserialize(d, []); } catch (e) { failed = true; }
-        if (failed) { c.dispatchEvent(new g.MessageEvent('messageerror', { origin: origin() })); return; }
-        const event = N.trustEvent(new g.MessageEvent('message', { data, origin: origin() }));
+        if (failed) { emitError(c, { __proto__: null, origin: origin() }); return; }
+        const event = N.trustEvent(new MessageEventC('message', { __proto__: null, data, origin: origin() }));
         // MessageEventInit defaults undefined to null. The broadcast
         // algorithm initializes data with the deserialized value itself.
-        if (data === undefined) Object.defineProperty(event, 'data', { value: data, configurable: true, enumerable: true });
-        c.dispatchEvent(event);
+        if (data === undefined) defineSlot(event, 'data', { __proto__: null, value: data, configurable: true, enumerable: true });
+        dispatchEvent(c, event);
       });
-    }
+    });
   }
   // Relay a broadcast to the other realms: dedicated workers created here
   // (except the one it came from) and, when `up`, this worker's owner.
@@ -185,18 +212,18 @@
     // A worker that has called close() sends nothing.
     if (info && info.closing) return;
     // Aliases of one shared worker (one object per connection) count once.
-    const fromKey = fromId === null ? null : (workerObjects.get(fromId) || {})[S]?.key;
+    const fromKey = fromId === null || !mapGet(workerObjects, fromId) ? null : slot(mapGet(workerObjects, fromId)).key;
     const sent = new Set();
-    for (const [id, w] of workerObjects) {
-      const st = w[S];
-      if (id === fromId || st.terminated) continue;
+    mapForEach(workerObjects, (w, id) => {
+      const st = slot(w);
+      if (id === fromId || st.terminated) return;
       if (st.key !== undefined) {
-        if (st.key === fromKey || sent.has(st.key)) continue;
-        sent.add(st.key);
-      } else if (!(w instanceof Worker)) continue;
+        if (st.key === fromKey || setHas(sent, st.key)) return;
+        setAdd(sent, st.key);
+      } else if (!st.dedicated) return;
       send(id, { t: 'bc', name, d });
-    }
-    if (up && info) N.workerPost(JSON.stringify({ t: 'bc', name, d }));
+    });
+    if (up && info) N.workerPost(C.encodeRecord({ t: 'bc', name, d }));
   }
   // From a child worker: deliver here, then on to the others.
   C.broadcastFromChild = (id, m) => { broadcastLocal(m.name, m.d, null); broadcastRelay(m.name, m.d, id, true); };
@@ -206,21 +233,21 @@
     constructor(name) {
       super();
       if (arguments.length < 1) throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.");
-      hidden(this, S, { name: String(name), closed: false });
-      channels.add(this);
+      weakPut(slots, this, { __proto__: null, name: String(name), closed: false });
+      setAdd(channels, this);
     }
-    get name() { return this[S].name; }
+    get name() { return slot(this).name; }
     postMessage(message) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.");
-      if (this[S].closed) throw domError("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", 'InvalidStateError');
-      const name = this[S].name;
+      if (slot(this).closed) throw domError("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", 'InvalidStateError');
+      const name = slot(this).name;
       const { d } = C.pack(message);
       broadcastLocal(name, d, this);
       // Other agents: this realm's dedicated workers and, from a worker,
       // its owner (and through it the owner's other workers).
       broadcastRelay(name, d, null, true);
     }
-    close() { this[S].closed = true; channels.delete(this); }
+    close() { slot(this).closed = true; setDelete(channels, this); }
   }
   tag(BroadcastChannel, 'BroadcastChannel');
   N.installHandlers(BroadcastChannel.prototype, ['message', 'messageerror']);
@@ -232,32 +259,35 @@
   const workerObjects = new Map();
   const workerBridges = new Map();
   let nextWorkerBridge = 0;
-  const send = (id, msg) => N.workerSend(id, JSON.stringify(msg));
+  const send = (id, msg) => N.workerSend(id, C.encodeRecord(msg));
   function bridgeTo(id, port, b) {
-    workerBridges.set(b, port);
+    mapSet(workerBridges, b, port);
     C.forwardPort(port, packet => send(id, { t: 'port', b, ...workerPacket(id, packet) }));
   }
   function workerPacket(id, packet) {
-    const ports = packet.ports.map(port => {
+    const ports = [];
+    for (let i = 0; i < packet.ports.length; i++) {
       const b = 'o' + nextWorkerBridge++;
-      bridgeTo(id, port, b);
-      return b;
-    });
+      bridgeTo(id, packet.ports[i], b);
+      append(ports, b);
+    }
     return { d: packet.d, ports };
   }
   function incomingWorkerPorts(id, bridges) {
-    return (bridges || []).map((b) => {
+    const ports = [];
+    for (let i = 0; bridges && i < bridges.length; i++) {
       const ch = new MessageChannel();
-      bridgeTo(id, ch.port2, b);
-      return ch.port1;
-    });
+      bridgeTo(id, slot(ch).b, bridges[i]);
+      append(ports, slot(ch).a);
+    }
+    return ports;
   }
   function baseURL() { return (g.document && g.document.baseURI) || g.location.href; }
   N.registerProto('__worker_deliver', function deliver(id, text) {
     let m;
-    try { m = JSON.parse(text); } catch (e) { return; }
+    try { m = C.decodeRecord(text); } catch (e) { return; }
     if (m.t === 'port') {
-      const p = workerBridges.get(m.b);
+      const p = mapGet(workerBridges, m.b);
       if (p) {
         const ports = incomingWorkerPorts(id, m.ports);
         C.enqueuePeer(p, { d: m.d, ports });
@@ -265,20 +295,20 @@
       return;
     }
     if (m.t === 'bc') { C.broadcastFromChild(id, m); return; }
-    const w = workerObjects.get(id);
-    if (!w || w[S].terminated) return;
+    const w = mapGet(workerObjects, id);
+    if (!w || slot(w).terminated) return;
     if (m.t === 'error') {
       // A worker that failed to load (fetch, MIME type, parse, link) gets a
       // plain event; an exception thrown by running it is an ErrorEvent.
       const ev = m.plain ? new g.Event('error') : new g.ErrorEvent('error', { message: m.message, filename: m.filename, cancelable: true });
-      w.dispatchEvent(N.trustEvent(ev));
+      dispatchEvent(w, N.trustEvent(ev));
       return;
     }
     if (m.t === 'msg') {
       let data;
       const ports = incomingWorkerPorts(id, m.ports);
-      try { data = C.deserialize(m.d, ports); } catch (e) { w.dispatchEvent(new g.MessageEvent('messageerror', {})); return; }
-      w.dispatchEvent(N.trustEvent(new g.MessageEvent('message', { data, ports })));
+      try { data = C.deserialize(m.d, ports); } catch (e) { emitError(w, {}); return; }
+      emit(w, 'message', { __proto__: null, data, ports });
     }
   });
   // WorkerOptions (and SharedWorkerOptions): a dictionary, with its
@@ -305,19 +335,19 @@
       let u;
       try { u = new URL(urlString, baseURL()); } catch (e) { throw domError(`Failed to construct 'Worker': The URL '${url}' is invalid.`, 'SyntaxError'); }
       const id = N.workerStart(u.href, o.name, null, o.type === 'module');
-      hidden(this, S, { id, terminated: false });
-      workerObjects.set(id, this);
+      weakPut(slots, this, { __proto__: null, id, terminated: false, key: undefined, dedicated: true });
+      mapSet(workerObjects, id, this);
     }
     postMessage(message, transfer) {
-      const st = this[S];
+      const st = slot(this);
       if (st.terminated) return;
       send(st.id, { t: 'msg', ...workerPacket(st.id, C.pack(message, transfer)) });
     }
     terminate() {
-      const st = this[S];
+      const st = slot(this);
       if (st.terminated) return;
       st.terminated = true;
-      workerObjects.delete(st.id);
+      mapDelete(workerObjects, st.id);
       N.workerTerminate(st.id);
     }
   }
@@ -340,13 +370,13 @@
       const key = u + '\n' + o.name + '\u0001' + [o.type, o.credentials, o.extendedLifetime].join(',');
       const id = N.workerStart(u, o.name, key, o.type === 'module');
       const ch = new MessageChannel();
-      hidden(this, S, { port: ch.port1, id, terminated: false, key });
-      workerObjects.set(id, this);
+      weakPut(slots, this, { __proto__: null, port: undefined, client: slot(ch).a, id, terminated: false, key, dedicated: false });
+      mapSet(workerObjects, id, this);
       const b = 'o' + nextWorkerBridge++;
-      bridgeTo(id, ch.port2, b);
+      bridgeTo(id, slot(ch).b, b);
       send(id, { t: 'connect', b });
     }
-    get port() { return this[S].port; }
+    get port() { return slot(this).client; }
   }
   Object.defineProperty(SharedWorker, 'length', { value: 1, configurable: true });
   tag(SharedWorker, 'SharedWorker');
@@ -370,4 +400,6 @@
   tag(Worklet, 'Worklet');
   define('Worklet', Worklet);
   if (g.CSS) for (const k of ['paintWorklet', 'layoutWorklet', 'animationWorklet']) hidden(g.CSS, k, Object.create(Worklet.prototype));
+  // Every interface the clone code tells apart exists now.
+  C.init();
 })();

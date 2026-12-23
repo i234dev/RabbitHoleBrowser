@@ -897,6 +897,8 @@ pub(crate) struct PendingFetchRead {
     resolve: Value,
     reject: Value,
     result: std::sync::mpsc::Receiver<Result<Vec<u8>, rabbithole_net::fetch::FetchError>>,
+    /// Set for a Cache.put read, which gathers the body natively.
+    capture: Option<Box<CacheCapture>>,
 }
 
 #[derive(Clone)]
@@ -1039,6 +1041,102 @@ fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, m
     Value::Object(o)
 }
 
+/// The engine's record of a Response: its internal slots. Properties a script
+/// defines on the object never change it.
+pub(crate) struct ResponseRecord {
+    pub url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub ty: String,
+    pub redirected: bool,
+    pub headers: Vec<(String, String)>,
+}
+
+/// The record of `value`, when it is a Response.
+pub(crate) fn response_record(realm: &mut Realm, value: &Value) -> Option<ResponseRecord> {
+    let o = value.as_object().filter(|o| realm.obj(*o).class_name() == Some("Response") && realm.host_data::<BodyData>(*o).is_some())?;
+    let slot = |realm: &Realm, name: &str| realm.obj(o).props.get(&slot_key(name)).map(|p| p.value.clone());
+    let text = |realm: &mut Realm, name: &str| slot(realm, name).and_then(|v| realm.to_rust_string(v).ok()).unwrap_or_default();
+    let url = text(realm, "url");
+    let status_text = text(realm, "statusText");
+    let ty = text(realm, "type");
+    let status = slot(realm, "status").and_then(|v| v.as_number()).unwrap_or(0.0) as u16;
+    let redirected = slot(realm, "redirected").is_some_and(|v| realm.to_boolean(&v));
+    let headers = slot(realm, "headers").and_then(|v| v.as_object()).and_then(|h| realm.host_data::<HeadersData>(h)).map(|d| d.list.clone()).unwrap_or_default();
+    Some(ResponseRecord { url, status, status_text, ty, redirected, headers })
+}
+
+const CACHE_QUOTA: &str = "Cache entry exceeds the storage quota";
+
+/// What Cache.put stores for one Response, read from the object's slots. A
+/// script only ever holds it as an opaque object.
+pub(crate) struct CacheCapture {
+    pub record: ResponseRecord,
+    pub body: Vec<u8>,
+}
+
+/// `cacheCapture(response, fallback)`: a promise for the response's capture.
+/// `fallback` is the body of a Response the script built over its own stream;
+/// it is used only for a response that has neither a native body nor a URL.
+pub(crate) fn cache_capture(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let response = arg(args, 0);
+    let Some(record) = response_record(realm, &response) else {
+        return rejected(realm, "TypeError", "Cache.put requires a Response");
+    };
+    if record.status == 206 {
+        return rejected(realm, "TypeError", "Partial responses cannot be cached.");
+    }
+    if record.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("vary") && value.split(',').any(|v| v.trim() == "*")) {
+        return rejected(realm, "TypeError", "Responses with Vary: * cannot be cached.");
+    }
+    let owner = response.as_object().expect("a recorded response is an object");
+    let data = realm.host_data::<BodyData>(owner).expect("a recorded response has a body record");
+    let (present, used, streamed) = (data.present, data.used, data.network.is_some());
+    if present && used {
+        return rejected(realm, "TypeError", "body stream already read");
+    }
+    if present && streamed {
+        let read = realm.host_data::<BodyData>(owner).and_then(|data| data.network.as_ref())
+            .and_then(|network| network.reader.as_ref()).map(|reader| reader.read());
+        let Some(result) = read else { return rejected(realm, "TypeError", "A streamed body must be consumed through its reader") };
+        realm.host_data_mut::<BodyData>(owner).unwrap().used = true;
+        let promise = queue_fetch_read(realm, owner, result);
+        if let Some(pending) = state().borrow_mut().pending_fetch_reads.last_mut() {
+            pending.capture = Some(Box::new(CacheCapture { record, body: Vec::new() }));
+        }
+        return Ok(Value::Object(promise));
+    }
+    let body = if present {
+        take_body(realm, &response)?
+    } else if record.url.is_empty() && !arg(args, 1).is_undefined() {
+        buffer_source_bytes(realm, &arg(args, 1), "Failed to read the response body")?
+    } else {
+        Vec::new()
+    };
+    let capture = make_cache_capture(realm, CacheCapture { record, body });
+    realm.native_root(capture.clone());
+    resolved(realm, capture)
+}
+
+fn make_cache_capture(realm: &mut Realm, capture: CacheCapture) -> Value {
+    // No prototype: resolving a promise with it looks nothing up on the page.
+    let o = realm.new_object_with_proto(None);
+    realm.set_host_data(o, Box::new(capture));
+    Value::Object(o)
+}
+
+/// A Response holding a stored record (a Cache Storage match) in its own slots.
+pub(crate) fn make_recorded_response(realm: &mut Realm, record: ResponseRecord, body: Vec<u8>) -> Value {
+    let value = make_response(realm, &record.url, record.status, &record.status_text, record.headers, Some(body), &record.ty);
+    let o = value.as_object().unwrap();
+    set_slot(realm, o, "redirected", Value::Bool(record.redirected));
+    if let Some(headers) = realm.obj(o).props.get(&slot_key("headers")).and_then(|p| p.value.as_object()) {
+        // Cached response headers stay writable, as a constructed Response's are.
+        realm.host_data_mut::<HeadersData>(headers).unwrap().guard = HeaderGuard::Response;
+    }
+    value
+}
+
 /// A `basic` Response object for a network response (a service worker's
 /// navigation preload response).
 pub(crate) fn make_network_response(realm: &mut Realm, r: &rabbithole_net::Response) -> Value {
@@ -1174,7 +1272,7 @@ fn queue_fetch_read(
     for value in [Value::Object(owner), resolve.clone(), reject.clone()] {
         crate::host::root_value(realm, &value);
     }
-    state().borrow_mut().pending_fetch_reads.push(PendingFetchRead { owner, resolve, reject, result });
+    state().borrow_mut().pending_fetch_reads.push(PendingFetchRead { owner, resolve, reject, result, capture: None });
     promise
 }
 
@@ -1246,7 +1344,54 @@ fn run_fetch_read_jobs_once(realm: &mut Realm, mut patience: std::time::Duration
         ready
     };
     let ran = !ready.is_empty();
-    for (pending, outcome) in ready {
+    for (mut pending, outcome) in ready {
+        // A read for Cache.put collects the whole body here.
+        if let Some(mut capture) = pending.capture.take() {
+            let settled = match outcome {
+                Ok(bytes) if !bytes.is_empty() && capture.body.len() + bytes.len() > crate::CacheStorageLimits::default().max_origin_bytes => {
+                    if let Some(reader) = take_network_body_reader(realm, pending.owner) {
+                        reader.cancel();
+                    }
+                    Err(CACHE_QUOTA.to_string())
+                }
+                Ok(bytes) if !bytes.is_empty() => {
+                    capture.body.extend_from_slice(&bytes);
+                    let next = realm.host_data::<BodyData>(pending.owner).and_then(|body| body.network.as_ref())
+                        .and_then(|network| network.reader.as_ref()).map(|reader| reader.read());
+                    match next {
+                        Some(result) => {
+                            pending.result = result;
+                            pending.capture = Some(capture);
+                            state().borrow_mut().pending_fetch_reads.push(pending);
+                            continue;
+                        }
+                        None => Err("The response body was cancelled".to_string()),
+                    }
+                }
+                Ok(_) => Ok(capture),
+                Err(message) => Err(message),
+            };
+            drop(take_network_body_reader(realm, pending.owner));
+            match settled {
+                Ok(capture) => {
+                    let capture = make_cache_capture(realm, *capture);
+                    let _ = realm.call(pending.resolve.clone(), Value::Undefined, &[capture]);
+                }
+                Err(message) => {
+                    let error = if message == CACHE_QUOTA {
+                        crate::misc::dom_exception(realm, "QuotaExceededError", &message)
+                    } else {
+                        realm.throw_type_error(&message)
+                    };
+                    let _ = realm.call(pending.reject.clone(), Value::Undefined, &[error]);
+                }
+            }
+            for value in [Value::Object(pending.owner), pending.resolve, pending.reject] {
+                crate::host::unroot_value(realm, &value);
+            }
+            realm.run_jobs();
+            continue;
+        }
         match outcome {
             Ok(bytes) => {
                 let chunk = if bytes.is_empty() {
@@ -1335,22 +1480,7 @@ fn body_json(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 }
 
 pub fn make_array_buffer(realm: &mut Realm, bytes: Vec<u8>) -> Value {
-    let ctor = realm.get_str(Value::Object(realm.global()), "ArrayBuffer").unwrap_or(Value::Undefined);
-    if realm.is_constructor(&ctor) {
-        if let Ok(V::Object(ab)) = realm.construct(ctor, &[Value::Number(bytes.len() as f64)], Value::Undefined).as_ref().map(Value::v) {
-            if let rabbithole_js::ObjectKind::ArrayBuffer(buf) = &realm.obj(ab).kind {
-                // Never replace the storage of agent-shared memory (a page
-                // may have replaced `ArrayBuffer`).
-                if buf.block.is_none() {
-                    *buf.bytes.borrow_mut() = bytes;
-                    return Value::Object(ab);
-                }
-            }
-        }
-    }
-    // Fallback: plain array of bytes.
-    let vals: Vec<Value> = bytes.iter().map(|b| Value::Number(*b as f64)).collect();
-    realm.new_array_value(vals)
+    Value::Object(rabbithole_js::builtins::typed_array::buffer_from_bytes(realm, bytes))
 }
 
 fn body_array_buffer(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1385,7 +1515,7 @@ fn body_blob(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 }
 
 fn body_mime(realm: &mut Realm, body: Value) -> JsResult<String> {
-    let headers = realm.get_str(body, "headers")?;
+    let headers = body.as_object().map_or(Value::Undefined, |o| request_slot(realm, o, "headers"));
     Ok(headers.as_object().and_then(|id| realm.host_data::<HeadersData>(id)).map_or_else(String::new, |data| {
         rabbithole_net::mime::from_content_type_headers(data.list.iter()
             .filter(|(key, _)| key.eq_ignore_ascii_case("content-type")).map(|(_, value)| value.as_str()))
@@ -1521,21 +1651,14 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     let bytes = body.present.then(|| body.bytes.clone());
     let split = body.present && body.network.is_some() && crate::service_worker::is_worker(&state().borrow().service_worker);
     let source = this.as_object().unwrap();
-    let url = realm.get_str(this.clone(), "url")?;
-    let status = realm.get_str(this.clone(), "status")?;
-    let st = realm.get_str(this.clone(), "statusText")?;
-    let headers = realm.get_str(this.clone(), "headers")?;
-    let (list, guard) = headers.as_object().and_then(|h| realm.host_data::<HeadersData>(h))
-        .map(|d| (d.list.clone(), d.guard)).unwrap_or_else(|| (Vec::new(), HeaderGuard::Response));
-    let ty = realm.get_str(this.clone(), "type")?;
-    let redirected = realm.get_str(this, "redirected")?;
-    let url = realm.to_rust_string(url)?;
-    let status = realm.to_number(status)? as u16;
-    let st = realm.to_rust_string(st)?;
-    let ty = realm.to_rust_string(ty)?;
-    let clone = make_response(realm, &url, status, &st, list, bytes, &ty);
+    let Some(ResponseRecord { url, status, status_text, ty, redirected, headers }) = response_record(realm, &this) else {
+        return realm.type_error("Illegal invocation");
+    };
+    let guard = realm.obj(source).props.get(&slot_key("headers")).and_then(|p| p.value.as_object())
+        .and_then(|h| realm.host_data::<HeadersData>(h)).map_or(HeaderGuard::Response, |d| d.guard);
+    let clone = make_response(realm, &url, status, &status_text, headers, bytes, &ty);
     let id = clone.as_object().unwrap();
-    set_slot(realm, id, "redirected", redirected);
+    set_slot(realm, id, "redirected", Value::Bool(redirected));
     set_owner_header_guard(realm, &clone, guard)?;
     if split {
         // respondWith can transfer either side to a different realm.
@@ -1554,7 +1677,8 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
 }
 
 fn set_owner_header_guard(realm: &mut Realm, owner: &Value, guard: HeaderGuard) -> JsResult<()> {
-    let headers = realm.get_str(owner.clone(), "headers")?;
+    // A Request or a Response.
+    let headers = owner.as_object().map_or(Value::Undefined, |o| request_slot(realm, o, "headers"));
     let id = headers_of(realm, &headers)?;
     realm.host_data_mut::<HeadersData>(id).unwrap().guard = guard;
     Ok(())
