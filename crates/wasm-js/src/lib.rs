@@ -601,6 +601,25 @@ fn instance_obj(realm: &mut Realm, inst: Rc<Instance>, proto: Option<ObjectId>) 
     id
 }
 
+// ------------------------------------------------------------------ structured clone
+
+/// The binary of `v` if it is a `WebAssembly.Module`, the one serializable
+/// object of the namespace.
+pub fn module_binary(realm: &Realm, v: &Value) -> Option<Rc<[u8]>> {
+    let id = host::<WModule>(realm, v)?;
+    Some(realm.host_data::<WModule>(id)?.0.module.bytes.clone())
+}
+
+/// The deserialization steps of a `Module` in the running realm, from the
+/// binary of one already compiled in this agent cluster. Not a compilation
+/// by script, so the receiver's Content Security Policy is not consulted.
+pub fn module_from_clone(realm: &mut Realm, bytes: &[u8]) -> JsResult<Value> {
+    match CompiledModule::new(bytes) {
+        Ok(m) => Ok(Value::Object(module_obj(realm, Rc::new(m), None))),
+        Err(_) => Err(realm.throw_type_error("Invalid serialized WebAssembly.Module")),
+    }
+}
+
 // ------------------------------------------------------------------ natives: namespace
 
 fn buffer_source(realm: &mut Realm, v: &Value) -> JsResult<Vec<u8>> {
@@ -725,9 +744,22 @@ fn compile_job(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Val
     settle(realm, r)
 }
 
+/// Web IDL `optional object importObject`: omitted, or an object.
+fn require_import_object(realm: &mut Realm, imports: &Value) -> JsResult<()> {
+    if !imports.is_undefined() && !imports.is_object() {
+        return Err(realm.throw_type_error("WebAssembly: the imports argument must be an object"));
+    }
+    Ok(())
+}
+
 fn wa_instantiate(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let src = arg(args, 0);
     let imports = arg(args, 1);
+    if let Err(e) = require_import_object(realm, &imports) {
+        let (p, _, rej) = realm.new_promise();
+        realm.call(Value::Object(rej), Value::Undefined, &[e])?;
+        return Ok(Value::Object(p));
+    }
     if let Some(id) = host::<WModule>(realm, &src) {
         return Ok(defer(realm, Rc::new(()), vec![Value::Object(id), imports], instantiate_module_job));
     }
@@ -927,6 +959,7 @@ fn module_custom_sections(realm: &mut Realm, _this: Value, args: &[Value]) -> Js
 fn instance_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     require_new(realm, "Instance")?;
     let cm = this_module(realm, &arg(args, 0))?;
+    require_import_object(realm, &arg(args, 1))?;
     let inst = instantiate(realm, &cm, arg(args, 1))?;
     let d = st(realm).protos.instance;
     let p = realm.proto_from_new_target(d);

@@ -4,11 +4,10 @@
 // Evaluated after platform.js, in windows and workers alike.
 (function () {
   'use strict';
-  // Bound now: a page's replacement never sees notification data.
-  const cloneData = globalThis.structuredClone;
   const { setTimeout, clearTimeout, setInterval, clearInterval } = globalThis;
   const g = globalThis;
   const N = g.__rhNative;
+  const { storageClone } = g.__rhClone;
   const S = Symbol('navapi');
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
@@ -414,7 +413,7 @@
           image: o.image === undefined ? '' : url(o.image), icon: o.icon === undefined ? '' : url(o.icon), badge: o.badge === undefined ? '' : url(o.badge),
           timestamp: o.timestamp === undefined ? Date.now() : Math.trunc(Number(o.timestamp)), renotify: !!o.renotify,
           silent: o.silent === undefined || o.silent === null ? null : !!o.silent, requireInteraction: !!o.requireInteraction,
-          data: o.data === undefined ? null : cloneData(o.data), actions: Object.freeze(actions.map((a) => Object.freeze({ action: String(a.action), title: String(a.title), icon: a.icon === undefined ? undefined : url(a.icon) }))), navigate: o.navigate === undefined || o.navigate === null ? '' : url(o.navigate),
+          data: o.data === undefined ? null : storageClone(o.data), actions: Object.freeze(actions.map((a) => Object.freeze({ action: String(a.action), title: String(a.title), icon: a.icon === undefined ? undefined : url(a.icon) }))), navigate: o.navigate === undefined || o.navigate === null ? '' : url(o.navigate),
           shown: false, closed: false, persistent: persistent !== null, record: null,
         });
         if (persistent !== null) { this[S].shown = true; return; }

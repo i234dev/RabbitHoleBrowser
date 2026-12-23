@@ -395,7 +395,7 @@
       let binary = true, data, size;
       if (value instanceof Blob) { data = value; size = value.size; }
       else if (ArrayBuffer.isView(value)) { data = new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice(); size = data.length; }
-      else if (value instanceof ArrayBuffer) { data = new Uint8Array(value.slice(0)); size = data.length; }
+      else if (N.isArrayBuffer(value)) { data = new Uint8Array(value.slice(0)); size = data.length; }
       else { binary = false; data = encoder.encode(string(value)); size = data.length; }
       if (d.readyState !== 'open') return;
       if (size > peers.get(d.pc).sctp.maxMessageSize) throw new TypeError('Message exceeds the negotiated SCTP message size');

@@ -327,6 +327,9 @@ pub struct PageMemory {
     pub detached_image_bytes: usize,
     pub anim_bytes: usize,
     pub display_items: usize,
+    /// Binaries of the WebAssembly modules the process keeps so messages can
+    /// carry them (of every page, like `process_bytes`).
+    pub message_module_bytes: usize,
     pub js_live_objects: usize,
     pub js_slots: usize,
     /// Allocated minus freed by the page's thread, through its own calls
@@ -358,7 +361,7 @@ impl Page {
     }
 
     fn memory_with_images(&mut self, seen: &mut CountedImages) -> PageMemory {
-        let mut m = PageMemory { process_bytes: rabbithole_script::js::alloc::process_bytes_in_use(), ..Default::default() };
+        let mut m = PageMemory { process_bytes: rabbithole_script::js::alloc::process_bytes_in_use(), message_module_bytes: rabbithole_script::message_module_bytes(), ..Default::default() };
         self.add_memory(&mut m, seen, &mut HashSet::new());
         m
     }

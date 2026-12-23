@@ -997,7 +997,7 @@
     appendBuffer(data) {
       const sb = this;
       const b = sb[SBS];
-      if (!(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data) && !(typeof SharedArrayBuffer !== 'undefined' && data instanceof SharedArrayBuffer)) throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
+      if (!N.isArrayBuffer(data) && !ArrayBuffer.isView(data) && !(typeof SharedArrayBuffer !== 'undefined' && data instanceof SharedArrayBuffer)) throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
       checkUsable(sb, 'appendBuffer', true, 'Failed to execute');
       const m = b.ms[MSS];
       if (m.readyState === 'ended') { m.readyState = 'open'; N.msSet(m.id, 'ended', 0); queueTask(() => b.ms.dispatchEvent(new Event('sourceopen'))); }
