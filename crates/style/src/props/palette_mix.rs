@@ -25,8 +25,8 @@ struct Item {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaletteMix {
-    /// The interpolation method as serialized after `in` (`None` for the
-    /// default `oklab`).
+    /// The interpolation method as serialized after `in` (`None` when
+    /// none was given).
     method: Option<String>,
     items: Vec<Item>,
 }
@@ -38,7 +38,7 @@ fn method(words: &[String]) -> Option<Option<String>> {
     let w: Vec<&str> = words.iter().map(String::as_str).collect();
     match w.as_slice() {
         ["in", s] if RECTANGULAR.contains(s) => Some(match *s {
-            "oklab" => None,
+            "oklab" => Some("in oklab".to_string()),
             "xyz" => Some("in xyz-d65".to_string()),
             s => Some(format!("in {s}")),
         }),
@@ -141,7 +141,8 @@ impl PaletteMix {
             }
         };
         let mut out = String::from("palette-mix(");
-        if let Some(m) = &self.method {
+        // (The default `oklab` is written in computed values only.)
+        if let Some(m) = self.method.as_ref().filter(|m| computed || *m != "in oklab") {
             out.push_str(m);
             out.push_str(", ");
         }
