@@ -2,6 +2,8 @@
 //! that may read the response they came from (HTML "origin-clean", Fetch
 //! response tainting). Each case loads a source and tries to read it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::io::{BufRead as _, Write as _};
 use std::time::{Duration, Instant};
 
@@ -1094,4 +1096,186 @@ fn a_video_frame_without_a_mark_is_not_readable() {
     }
     engine.feed_test_video(&mut page, false, "v", 1);
     assert_eq!(engine.eval_in_page(&mut page, "read()"), "'SecurityError'");
+}
+
+/// Cloning pixels runs no function of the page, so a page cannot change or
+/// see what is cloned.
+#[test]
+fn replaced_functions_take_no_part_in_cloning_pixels() {
+    const PAGE: &str = r#"<!doctype html><body><iframe src="/echo.html"></iframe><script>
+    var out = [], done = false;
+    const Pixels = Uint8ClampedArray, Picture = ImageData;
+    const dataOf = Object.getOwnPropertyDescriptor(Picture.prototype, 'data').get;
+    const read = (image) => Array.prototype.join.call(dataOf.call(image), '.');
+    const apply = Reflect.apply;
+    function canvas() { const c = document.createElement('canvas'); c.width = 2; c.height = 1; return c; }
+    function drawn(bitmap) { const x = canvas().getContext('2d'); x.drawImage(bitmap, 0, 0); return read(x.getImageData(0, 0, 2, 1)); }
+    const worker = () => new Worker(URL.createObjectURL(new Blob([`
+      onmessage = (e) => {
+        const [image, bitmap] = e.data, c = new OffscreenCanvas(2, 1), x = c.getContext('2d');
+        x.drawImage(bitmap, 0, 0);
+        postMessage([image.data.join('.'), x.getImageData(0, 0, 2, 1).data.join('.')]);
+      };`], { type: 'text/javascript' })));
+    const answer = (from) => new Promise(resolve => from.onmessage = e => resolve(e.data));
+    const request = (r) => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+    let calls = [];
+    function replace() {
+      // (Counted when pixels, or what a record of them holds, come through.)
+      const from = Array.from;
+      Array.from = function (x) { if (x && (x.BYTES_PER_ELEMENT || typeof x[0] === 'number')) calls.push('Array.from'); return apply(from, this, arguments); };
+      const typed = Object.getPrototypeOf(Pixels.prototype);
+      for (const key of [Symbol.iterator, 'values']) {
+        const real = typed[key];
+        typed[key] = function () { calls.push('typed values'); return apply(real, this, arguments); };
+      }
+      Uint8ClampedArray = class extends Pixels { constructor(...a) { calls.push('Uint8ClampedArray'); super(...a); } };
+      ImageData = function () { calls.push('ImageData'); };
+      for (const key of ['data', 'width', 'height', 'colorSpace']) {
+        const real = Object.getOwnPropertyDescriptor(Picture.prototype, key).get;
+        Object.defineProperty(Picture.prototype, key, { configurable: true, get() { calls.push(key); return apply(real, this, []); } });
+      }
+      for (const C of [Picture, Pixels])
+        Object.defineProperty(C, Symbol.hasInstance, { configurable: true, value() { calls.push('hasInstance'); return false; } });
+    }
+    async function main() {
+      const image = new Picture(new Pixels([10, 20, 30, 255, 40, 50, 60, 255]), 2, 1);
+      const bitmap = await createImageBitmap(image);
+      const frame = document.querySelector('iframe').contentWindow;
+      await new Promise(resolve => { if (frame.ready) resolve(); else document.querySelector('iframe').onload = resolve; });
+      const other = worker();
+      const tainted = await createImageBitmap(await new Promise(resolve => { const i = new Image(); i.onload = () => resolve(i); i.src = 'OTHER/plain.png'; }));
+      const open = indexedDB.open('pixels');
+      open.onupgradeneeded = () => open.result.createObjectStore('s');
+      const db = await request(open);
+      // (Each way once before anything is replaced: the modules it needs load.)
+      for (const replaced of [false, true]) {
+        if (replaced) { replace(); calls = []; }
+        const copy = structuredClone([image, bitmap]);
+        const theirs = answer(other); other.postMessage([image, bitmap]);
+        const framed = answer(window); frame.postMessage([image, bitmap], '*');
+        await request(db.transaction('s', 'readwrite').objectStore('s').put([image, bitmap], 1));
+        const stored = await request(db.transaction('s').objectStore('s').get(1));
+        const results = [await theirs, await framed];
+        const seen = calls.slice();
+        if (!replaced) continue;
+        out.push('clone=' + read(copy[0]) + '/' + drawn(copy[1]), 'worker=' + results[0].join('/'), 'frame=' + results[1].join('/'), 'idb=' + read(stored[0]) + '/' + drawn(stored[1]));
+        out.push('calls=' + [...new Set(seen)].join('+'));
+        try { structuredClone(tainted); out.push('tainted=cloned'); } catch (e) { out.push('tainted=' + e.name); }
+      }
+      done = true;
+    }
+    main().catch(e => { out.push('failed:' + e + ':' + e.stack); done = true; });
+    </script>"#;
+    const ECHO: &str = r#"<!doctype html><script>
+    var ready = true;
+    onmessage = (e) => {
+      const [image, bitmap] = e.data, c = document.createElement('canvas'), x = c.getContext('2d');
+      c.width = 2; c.height = 1; x.drawImage(bitmap, 0, 0);
+      parent.postMessage([image.data.join('.'), x.getImageData(0, 0, 2, 1).data.join('.')], '*');
+    };
+    </script>"#;
+    let other = other_origin();
+    let page = PAGE.replace("OTHER", &other);
+    let origin = serve(move |path, _, _| match path {
+        "/" => ok("text/html", "", page.as_bytes()),
+        "/echo.html" => ok("text/html", "", ECHO.as_bytes()),
+        _ => missing(),
+    });
+    let pixels = "10.20.30.255.40.50.60.255";
+    let got = collect(&format!("{origin}/"));
+    let mut want = vec!["calls=".to_string(), "tainted=DataCloneError".to_string()];
+    want.extend(["clone", "worker", "frame", "idb"].map(|way| format!("{way}={pixels}/{pixels}")));
+    want.sort();
+    assert_eq!(got, want.join(" "));
+}
+
+#[test]
+fn an_image_data_without_its_buffer_is_not_cloned() {
+    let origin = serve(|path, _, _| match path {
+        "/" => ok("text/html", "", b"<!doctype html><script>
+            var out = [], done = false;
+            const image = new ImageData(2, 2);
+            structuredClone(image.data.buffer, { transfer: [image.data.buffer] });
+            try { structuredClone(image); out.push('cloned'); } catch (e) { out.push(e.name); }
+            out.push(Object.prototype.toString.call(structuredClone(Object.create(ImageData.prototype))));
+            done = true;</script>"),
+        _ => missing(),
+    });
+    assert_eq!(collect(&format!("{origin}/")), "DataCloneError [object Object]");
+}
+
+/// An image that could not be fetched is asked for again by the next load of
+/// a document, not by the layouts of this one. One that could not be decoded
+/// is not.
+#[test]
+fn a_reload_asks_again_for_an_image_that_could_not_be_fetched() {
+    let granted = Arc::new(AtomicBool::new(false));
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (grant, log) = (granted.clone(), asked.clone());
+    let other = serve(move |path, _, _| {
+        log.lock().unwrap().push(path.to_string());
+        let grant = grant.load(Ordering::SeqCst);
+        match path {
+            "/cors.png" => ok("image/png", if grant { "Access-Control-Allow-Origin: *\r\n" } else { "" }, PNG),
+            "/late.png" if grant => ok("image/png", "", PNG),
+            "/broken.png" => ok("image/png", "", b"no image"),
+            _ => missing(),
+        }
+    });
+    let page = format!("<!doctype html><img id=a crossorigin src='{other}/cors.png'><img id=b src='{other}/late.png'><img id=c src='{other}/broken.png'>");
+    let origin = serve(move |_, _, _| ok("text/html", "", page.as_bytes()));
+    let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    let mut load = |granted_now: bool, widths: &str| {
+        granted.store(granted_now, Ordering::SeqCst);
+        let mut page = engine.load(&format!("{origin}/"), rabbithole_engine::Viewport { width: 640.0, height: 480.0 }).unwrap();
+        let read = "[...document.images].map(i => i.complete && i.naturalWidth > 0 ? 1 : 0).join('')";
+        let complete = "[...document.images].every(i => i.complete)";
+        let end = Instant::now() + Duration::from_secs(20);
+        while engine.eval_in_page(&mut page, complete) != "true" {
+            assert!(Instant::now() < end, "images did not finish");
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for i in 0..5 {
+            engine.eval_in_page(&mut page, &format!("document.body.style.width = '{}px'; document.body.appendChild(document.createElement('p'))", 300 + i));
+            engine.tick(&mut page);
+        }
+        assert_eq!(engine.eval_in_page(&mut page, read), format!("'{widths}'"));
+        let mut seen = std::mem::take(&mut *asked.lock().unwrap());
+        seen.sort();
+        seen.join(" ")
+    };
+    assert_eq!(load(false, "000"), "/broken.png /cors.png /late.png");
+    // Refused again: asked again, once.
+    assert_eq!(load(false, "000"), "/cors.png /late.png");
+    assert_eq!(load(true, "110"), "/cors.png /late.png");
+}
+
+/// A sandboxed document is one client to the requests of its early markup,
+/// asked for before there is a page: an opaque one. `Origin: null` on the
+/// CORS request, and no same-site cookie on either.
+#[test]
+fn a_sandboxed_frames_markup_images_come_from_an_opaque_client() {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let server = serve_headers(move |path, header, _| {
+        log.lock().unwrap().push(format!("{path} {} {}", header("origin").unwrap_or("-"), header("cookie").unwrap_or("-")));
+        let other = |name: &str| format!("<!doctype html><body><img src='/{name}-plain.png'><img crossorigin src='http://localhost:{}/{name}-cors.png'><script>var out = [], done = false; onload = () => parent.postMessage('{name}', '*')</script>", header("host").unwrap().rsplit(':').next().unwrap());
+        match path {
+            "/sandboxed" => ok("text/html", "", other("sandboxed").as_bytes()),
+            "/open" => ok("text/html", "", other("open").as_bytes()),
+            _ if path.ends_with(".png") => ok("image/png", "Access-Control-Allow-Origin: *\r\n", PNG),
+            _ => ok("text/html", "Set-Cookie: strict=1; SameSite=Strict; Path=/\r\n", b"<!doctype html><body><script>var out = [], done = false; onmessage = e => { out.push(e.data); done = out.length === 2; };</script><iframe sandbox='allow-scripts' src='/sandboxed'></iframe><iframe src='/open'></iframe>"),
+        }
+    });
+    assert_eq!(collect(&format!("{server}/")), "open sandboxed");
+    let mut images: Vec<String> = asked.lock().unwrap().iter().filter(|line| line.contains(".png")).cloned().collect();
+    images.sort();
+    assert_eq!(images, [
+        format!("/open-cors.png {server} -"),
+        "/open-plain.png - strict=1".to_string(),
+        "/sandboxed-cors.png null -".to_string(),
+        "/sandboxed-plain.png - -".to_string(),
+    ]);
 }

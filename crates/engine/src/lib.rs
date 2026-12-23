@@ -118,6 +118,10 @@ pub struct Viewport {
 #[derive(Default)]
 struct Caches {
     images: HashMap<String, Option<Arc<Image>>>,
+    /// The `None` entries of `images` whose request gave no response (a
+    /// network or CORS failure, or an HTTP error): the next navigation asks
+    /// again. What could not be decoded stays.
+    unfetched_images: HashSet<String>,
     /// Insertion order of `images` entries (oldest evicted first).
     image_age: HashMap<String, (u64, std::time::Instant)>,
     image_seq: u64,
@@ -1067,6 +1071,7 @@ impl Loader {
             };
             return Ok(self.load_html(html, url, viewport));
         }
+        self.retry_failed_images();
         let resp = self.fetcher.fetch(&url)?;
         let mut page = self.load_response(resp, viewport);
         inherit_fragment(&mut page.url, &url);
@@ -1076,6 +1081,9 @@ impl Loader {
     /// Navigate with an arbitrary request (form POST, link with referer).
     /// Distinguishes pages from downloads.
     pub fn load_request(&self, req: &Request, viewport: Viewport) -> Result<Loaded, EngineError> {
+        if !matches!(req.dest, Destination::Frame | Destination::IFrame) {
+            self.retry_failed_images();
+        }
         self.load_request_in_site(req, viewport, None)
     }
 
@@ -1232,17 +1240,28 @@ impl Loader {
         // The requests made while loading belong to the new document.
         let resource_timings = ResourceTimings::default();
         report_timings_to(&mut fetcher, &resource_timings);
+        let client = if self.sandbox.opaque_origin {
+            // An opaque origin makes its markup's requests as such, before
+            // there is a page to ask.
+            let creator = match url.scheme.as_str() {
+                "about" => self.client.as_ref().and_then(Initiator::creator).cloned(),
+                _ => initiator.clone().filter(Url::is_http),
+            };
+            Some(Initiator::Opaque(creator))
+        } else {
+            match url.scheme.as_str() {
+                // An about: document's requests are its creator's.
+                "about" => self.client.clone(),
+                "blob" => Some(Initiator::page(&url.origin()).unwrap_or_default()),
+                _ => None,
+            }
+        };
         let bound = Loader {
             fetcher,
             timings: Some(resource_timings.clone()),
             initiator,
             origin: None,
-            // An about: document's requests are its creator's.
-            client: match url.scheme.as_str() {
-                "about" => self.client.clone(),
-                "blob" => Some(Initiator::page(&url.origin()).unwrap_or_default()),
-                _ => None,
-            },
+            client,
             referrer_policy: document_referrer_policy(&doc).or(inherited),
             element_referrer_policies: Arc::new(element_referrer_policies(&doc, &base)),
             ..self.clone()
@@ -1696,7 +1715,7 @@ impl Loader {
             }
             let mut req = self.claim(req);
             if let Some(credentials) = r.cors {
-                req.cors_from(&origin, credentials);
+                req.cors_from(credentials);
             }
             Some((key, (req, r.cors)))
         }).unzip();
@@ -1871,25 +1890,28 @@ impl Loader {
         }
     }
 
-    /// The origin its CORS image requests are made for.
     fn font_client(&self) -> Initiator {
         self.client.clone().or_else(|| self.initiator.as_ref().map(Initiator::of)).unwrap_or_default()
     }
 
     /// Set who `request` is for, over what its referrer suggests.
     pub(crate) fn claim(&self, mut request: Request) -> Request {
-        if self.sandbox.opaque_origin {
+        match &self.client {
             // There is no page to ask yet: see `Loader::sandbox`.
-            request.set_client(Initiator::Opaque(self.initiator.clone().filter(Url::is_http)));
-        } else if let Some(client) = &self.client {
-            request.set_client(client.clone());
+            client if self.sandbox.opaque_origin && !matches!(client, Some(Initiator::Opaque(_))) => {
+                request.set_client(Initiator::Opaque(self.initiator.clone().filter(Url::is_http)));
+            }
+            Some(client) => request.set_client(client.clone()),
+            None => {}
         }
         request
     }
 
+    /// The origin its CORS image requests are made for.
     fn client_origin(&self) -> Option<String> {
-        if self.sandbox.opaque_origin {
-            return Some("null".into());
+        // (The same value its requests carry: a sandboxed document's, too.)
+        if let Some(client @ Initiator::Opaque(_)) = &self.client {
+            return client.origin();
         }
         self.origin.clone().or_else(|| self.initiator.as_ref().map(Url::origin))
     }
@@ -1993,8 +2015,8 @@ impl Loader {
             }
             request = self.claim(request);
             let cors = cors.zip(client.as_ref()).map(|(credentials, origin)| (origin.clone(), credentials));
-            if let Some((origin, credentials)) = &cors {
-                request.cors_from(origin, *credentials);
+            if let Some((_, credentials)) = &cors {
+                request.cors_from(*credentials);
             }
             (request, cors)
         }).collect();
@@ -2078,6 +2100,11 @@ impl Loader {
         let mut caches = self.caches.lock().unwrap();
         drop(hits);
         for (k, img) in decoded {
+            if img.is_none() && jobs.iter().any(|job| job.0 == k && job.2.is_none()) {
+                caches.unfetched_images.insert(k.clone());
+            } else {
+                caches.unfetched_images.remove(&k);
+            }
             if img.is_none() {
                 let doc_type = jobs.iter().find(|job| job.0 == k).and_then(|job| job.2.as_ref()).map(|r| {
                     let mime = r.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -2106,6 +2133,19 @@ impl Loader {
     /// Entries, bytes, entries only the cache holds, and bytes their eviction can free.
     pub fn image_cache_stats(&self) -> (usize, usize, usize, usize) {
         self.caches.lock().unwrap().image_cache_stats()
+    }
+
+    /// Forget the images that could not be fetched, so that a new document
+    /// asks for them again: a navigation or a reload. (The documents already
+    /// shown keep what they have, and do not ask again for their layouts.)
+    pub fn retry_failed_images(&self) {
+        let mut caches = self.caches.lock().unwrap();
+        for key in std::mem::take(&mut caches.unfetched_images) {
+            if matches!(caches.images.get(&key), Some(None)) {
+                caches.images.remove(&key);
+                caches.image_age.remove(&key);
+            }
+        }
     }
 
     /// Forget every cached image and failed fetch (pages keep the ones

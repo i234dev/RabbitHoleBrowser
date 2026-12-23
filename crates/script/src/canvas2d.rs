@@ -356,19 +356,16 @@ pub struct CanvasStore {
     next: u32,
     /// The pixel bytes each realm holds in bitmaps and patterns.
     held: HashMap<u64, Rc<Cell<u64>>>,
-    /// The budget gives way for the running operation: no collection was
-    /// possible, so what is charged may be garbage.
+    /// The budget gives way, up to twice its size, for the running
+    /// operation: no collection was possible, so what is charged may be
+    /// garbage.
     lenient: bool,
-    /// Budgeted bytes added since the last collection seen, and how many
-    /// collections had started by then.
-    grown: u64,
-    collections: i64,
+    /// How each realm's pixels grew since the last collection it saw.
+    growth: HashMap<u64, Growth>,
     /// The most budgeted bytes a realm has held (for tests).
     peak: u64,
-    /// The growth steps passed (for tests), and whether the one since the
-    /// last collection seen has been counted.
+    /// The growth steps passed (for tests).
     requests: u64,
-    requested: bool,
     /// Pixel bytes of `<canvas>` elements of documents that are gone, since a
     /// collection was last asked for on their account.
     orphaned: u64,
@@ -392,6 +389,16 @@ impl Drop for Releases {
             self.dead.borrow_mut().push(self.id);
         }
     }
+}
+
+/// A realm's budgeted bytes added since the last collection it saw, how many
+/// collections had started by then, and whether passing the growth step has
+/// been counted since.
+#[derive(Default)]
+struct Growth {
+    grown: u64,
+    collections: i64,
+    requested: bool,
 }
 
 /// Bytes counted against a realm's budget for as long as this lives.
@@ -440,10 +447,8 @@ impl CanvasStore {
     /// (the one about to be replaced).
     pub(crate) fn room(&self, owner: u64, except: Option<u32>) -> u64 {
         let replaced = except.and_then(|id| self.surfaces.get(&id)).and_then(|s| s.charge.as_ref()).map_or(0, |c| c.bytes);
-        if self.lenient {
-            return u64::MAX;
-        }
-        budget().saturating_sub(self.charged(owner).saturating_sub(replaced))
+        let limit = budget().saturating_mul(if self.lenient { 2 } else { 1 });
+        limit.saturating_sub(self.charged(owner).saturating_sub(replaced))
     }
 
     pub(crate) fn set_lenient(&mut self, lenient: bool) {
@@ -454,21 +459,24 @@ impl CanvasStore {
     /// so far: how far growth is past the point where a collection is due
     /// (0: not yet; 1: ask for one; 2: collect now).
     pub(crate) fn pressure(&mut self, owner: u64, bytes: u64, collections: i64) -> u8 {
-        if collections != self.collections {
-            (self.collections, self.grown, self.requested) = (collections, 0, false);
+        let charged = self.charged(owner);
+        let growth = self.growth.entry(owner).or_default();
+        if collections != growth.collections {
+            *growth = Growth { collections, ..Growth::default() };
         }
-        let due = (self.charged(owner).saturating_sub(self.grown) / 2).max(MIN_GROWTH_BYTES);
-        let grown = self.grown.saturating_add(bytes);
+        let due = (charged.saturating_sub(growth.grown) / 2).max(MIN_GROWTH_BYTES);
+        let grown = growth.grown.saturating_add(bytes);
         let level = u8::from(grown > due) + u8::from(grown > due.saturating_mul(COLLECT_NOW_STEPS));
-        if level == 1 && !std::mem::replace(&mut self.requested, true) {
+        if level == 1 && !std::mem::replace(&mut growth.requested, true) {
             self.requests += 1;
         }
         level
     }
 
     /// Note what an operation added to (or gave back of) the budgeted bytes.
-    pub(crate) fn grew(&mut self, before: u64, now: u64) {
-        self.grown = if now > before { self.grown.saturating_add(now - before) } else { self.grown.saturating_sub(before - now) };
+    pub(crate) fn grew(&mut self, owner: u64, before: u64, now: u64) {
+        let growth = self.growth.entry(owner).or_default();
+        growth.grown = if now > before { growth.grown.saturating_add(now - before) } else { growth.grown.saturating_sub(before - now) };
         self.peak = self.peak.max(now);
     }
 
@@ -551,6 +559,7 @@ pub(crate) fn document_gone(realm: &mut Realm, owner: u64, nodes: &[ObjectId], a
                 st.remove(id);
             }
             st.held.remove(&owner);
+            st.growth.remove(&owner);
             return false;
         }
         st.orphaned += ids.iter().filter_map(|id| st.surfaces.get(id)).map(|s| s.rgba.len() as u64).sum::<u64>();
@@ -1637,5 +1646,39 @@ mod allocation_tests {
         assert_eq!(zeroed_bytes(3 << 20).map(|v| (v.len(), v.iter().all(|&b| b == 0))), Some((3 << 20, true)));
         assert_eq!(zeroed_bytes(isize::MAX as usize), None);
         assert_eq!(zeroed_bytes(usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_budget_that_gave_way_holds_again_when_the_operation_ends() {
+        let owner = u64::MAX;
+        store(|st| {
+            let whole = st.room(owner, None);
+            st.set_lenient(true);
+            assert_eq!(st.room(owner, None), whole * 2);
+        });
+        let operation = || -> Result<(), ()> {
+            let _room = sources::Room;
+            Err(())
+        };
+        assert!(operation().is_err());
+        store(|st| assert_eq!(st.room(owner, None), budget()));
+    }
+
+    #[test]
+    fn each_realm_counts_its_own_growth() {
+        store(|st| {
+            let (one, other) = (u64::MAX - 1, u64::MAX - 2);
+            st.grew(one, 0, MIN_GROWTH_BYTES);
+            assert_eq!(st.pressure(one, 1, 0), 1);
+            assert_eq!(st.pressure(other, 1, 0), 0);
+            // (A collection one realm saw does not clear another's count.)
+            assert_eq!(st.pressure(other, 1, 7), 0);
+            assert_eq!(st.pressure(one, 1, 0), 1);
+        });
     }
 }
