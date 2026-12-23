@@ -1458,3 +1458,13 @@ fn what_overflows_a_clamped_height_does_not_move_what_follows() {
     let tree = fx.layout();
     assert_eq!(fx.rect(&tree, "after"), Rect::new(0.0, 40.0, 100.0, 20.0));
 }
+
+#[test]
+fn the_last_row_of_a_broken_nested_multicol_keeps_the_full_height() {
+    let fx = Fx::new(r#"<div style="columns:4; width:400px; column-gap:0; height:100px; column-fill:auto">
+        <div id=inner style="columns:2; column-gap:4px; column-rule:4px solid; height:300px">
+            <div style="height:220px"></div><div style="height:150px"></div></div></div>"#);
+    let tree = fx.layout();
+    let rules = fx.find(&tree, "inner").col_rules.as_deref().unwrap();
+    assert_eq!(rules.iter().map(|r| r.rect.h).collect::<Vec<_>>(), [100.0, 100.0]);
+}
