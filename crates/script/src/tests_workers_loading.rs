@@ -441,11 +441,12 @@ fn a_module_reaches_data_url_blob_url_and_module_workers() {
 
 #[test]
 fn many_modules_posted_to_a_worker_are_counted_once_each() {
-    // A site of its own: other tests' modules are not in this table.
+    // A registrable domain of its own (a cluster is per site): no other test's
+    // modules are in this table.
     let mut env = MockEnv::new("");
-    env.url = rabbithole_net::Url::parse_absolute("https://count.modules.test/dir/page.html").unwrap();
+    env.url = rabbithole_net::Url::parse_absolute("https://count-modules.test/dir/page.html").unwrap();
     let mut host = ScriptHost::new(&mut env);
-    env.fetches.insert("https://count.modules.test/dir/count.js".into(), (200, "text/javascript".into(), r#"
+    env.fetches.insert("https://count-modules.test/dir/count.js".into(), (200, "text/javascript".into(), r#"
       let n = 0, sum = 0;
       onmessage = e => { sum += new WebAssembly.Instance(e.data).exports.f(); if (++n === 1000) postMessage(sum); };
     "#.into()));
@@ -468,11 +469,12 @@ fn many_modules_posted_to_a_worker_are_counted_once_each() {
 
 #[test]
 fn a_terminated_worker_lets_go_of_its_agent_cluster() {
+    // Also a registrable domain of its own: its holders are counted.
     let mut env = MockEnv::new("");
-    env.url = rabbithole_net::Url::parse_absolute("https://release.modules.test/dir/page.html").unwrap();
+    env.url = rabbithole_net::Url::parse_absolute("https://release-modules.test/dir/page.html").unwrap();
     let mut host = ScriptHost::new(&mut env);
     for (name, body) in [("d.js", "postMessage('up');"), ("s.js", "onconnect = c => c.ports[0].postMessage('up');")] {
-        env.fetches.insert(format!("https://release.modules.test/dir/{name}"), (200, "text/javascript".into(), body.into()));
+        env.fetches.insert(format!("https://release-modules.test/dir/{name}"), (200, "text/javascript".into(), body.into()));
     }
     let own = host.state.borrow().agent_cluster.clone();
     let before = std::sync::Arc::strong_count(&own);
