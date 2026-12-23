@@ -1380,10 +1380,18 @@ impl HostEnv for EngineEnv<'_> {
         Some(self.page_fetcher())
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
-        Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, &self.page.client(), None))
+        let client = self.page.client();
+        self.open_websocket_for(url, protocols, &client)
+    }
+    fn open_websocket_for(&mut self, url: Url, protocols: Vec<String>, client: &Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, client, None))
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
-        Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), &self.page.client(), None))
+        let client = self.page.client();
+        self.open_event_source_for(url, with_credentials, &client)
+    }
+    fn open_event_source_for(&mut self, url: Url, with_credentials: bool, client: &Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
+        Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), client, None))
     }
     fn image_pixels(&mut self, node: NodeId, honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
         let img = self.canvas_image(node, honor_orientation)?;
@@ -3780,7 +3788,13 @@ impl EngineEnv<'_> {
             return;
         }
         let own = self.page.client();
-        if matches!(own, Initiator::Opaque(_)) || !matches!(req.client(), Initiator::Page(_)) {
+        // A named opaque client (a `data:` worker's) stays opaque.
+        let kept = match req.client() {
+            Initiator::Page(_) => true,
+            Initiator::Opaque(_) => req.has_named_client(),
+            Initiator::Browser => false,
+        };
+        if matches!(own, Initiator::Opaque(_)) || !kept {
             req.set_client(own);
         }
     }
