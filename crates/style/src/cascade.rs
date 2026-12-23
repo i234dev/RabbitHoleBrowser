@@ -2454,7 +2454,7 @@ fn apply_declarations(
     // metric at value × computed size (em lengths above used the computed
     // size).
     style.font_size_unadjusted = None;
-    if let Some((metric, Some(value))) = style.font_size_adjust {
+    if let Some((metric, value)) = style.font_size_adjust {
         let (ch, ex, ic) = crate::values::font_units(&style);
         let aspect = match metric {
             FontSizeAdjust::ExHeight => Some(ex),
@@ -2463,9 +2463,16 @@ fn apply_declarations(
             FontSizeAdjust::CapHeight => crate::values::font_cap_height(&style),
         };
         if let Some(a) = aspect.filter(|a| *a > 0.0) {
-            let computed = style.font_size;
-            style.font_size_unadjusted = Some(computed);
-            style.font_size = (computed * value / a).max(0.0);
+            match value {
+                Some(value) => {
+                    let computed = style.font_size;
+                    style.font_size_unadjusted = Some(computed);
+                    style.font_size = (computed * value / a).max(0.0);
+                }
+                // `from-font` computes to the first font's own ratio,
+                // which descendants inherit (the size stays).
+                None => style.font_size_adjust = Some((metric, Some(a))),
+            }
         }
     }
     style.resolve_spacing_pct();
@@ -5555,6 +5562,9 @@ fn css_generic_font_family(component: &[Token]) -> Option<String> {
 
 struct FontShorthand {
     style: Option<FontStyle>,
+    /// `oblique` was given, with its angle if one followed.
+    oblique: bool,
+    oblique_angle: Option<Vec<Token>>,
     small_caps: bool,
     weight: Option<Vec<Token>>,
     /// Width keyword (`font-stretch`), in percent.
@@ -5582,6 +5592,8 @@ fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
         if values::ident(c).is_some_and(|k| matches!(k.as_str(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar")) {
             return Some(FontShorthand {
                 style: None,
+                oblique: false,
+                oblique_angle: None,
                 small_caps: false,
                 weight: None,
                 stretch: None,
@@ -5591,20 +5603,40 @@ fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
             });
         }
     }
-    let mut out = FontShorthand { style: None, small_caps: false, weight: None, stretch: None, size: None, line_height: None, family: Vec::new() };
+    let mut out = FontShorthand { style: None, oblique: false, oblique_angle: None, small_caps: false, weight: None, stretch: None, size: None, line_height: None, family: Vec::new() };
     let mut i = 0;
+    let mut slots = 0;
     while i < comps.len() {
         let c = comps[i];
-        if is_size_component(c) {
+        // (A calculation of a number is a weight, not a size.)
+        let math_number = matches!(c, [Token::Function(_), ..]) && values::number(c).is_some();
+        if !math_number && is_size_component(c) {
             break;
         }
         // Four optional slots: style, variant, weight and width. `normal`
         // can occupy any remaining slot, but repeated non-normal fields
         // cannot be rescued by a later zero size.
-        if i == 4 { return None; }
+        if slots == 4 { return None; }
+        slots += 1;
         if let Some(kw) = values::ident(c) {
             match kw.as_str() {
-                "italic" | "oblique" if out.style.is_none() => out.style = Some(FontStyle::Italic),
+                "italic" if out.style.is_none() => out.style = Some(FontStyle::Italic),
+                "oblique" if out.style.is_none() => {
+                    out.style = Some(FontStyle::Italic);
+                    out.oblique = true;
+                    // `oblique <angle [-90deg, 90deg]>?` (math clamps).
+                    if let Some(a) = comps.get(i + 1) {
+                        if matches!(a, [Token::Dimension(..)] | [Token::Function(_), ..]) {
+                            if let Some(d) = props::angle_degrees(a) {
+                                if matches!(a, [Token::Dimension(..)]) && d.abs() > 90.0 {
+                                    return None;
+                                }
+                                out.oblique_angle = Some(a.to_vec());
+                                i += 1;
+                            }
+                        }
+                    }
+                }
                 "normal" => {}
                 "bold" | "bolder" | "lighter" if out.weight.is_none() => out.weight = Some(c.to_vec()),
                 "small-caps" if !out.small_caps => out.small_caps = true,
@@ -5616,7 +5648,7 @@ fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
                 _ => return None,
             }
         } else if let Some(n) = values::number(c) {
-            if out.weight.is_none() && (1.0..=1000.0).contains(&n) {
+            if out.weight.is_none() && (math_number || (1.0..=1000.0).contains(&n)) {
                 out.weight = Some(c.to_vec());
             } else {
                 return None;
@@ -6536,6 +6568,12 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 if style.rare.is_some() {
                     clear_font_oblique(style);
                 }
+                if f.oblique {
+                    let keyword = [Token::Ident("oblique".to_string())];
+                    let mut parts: Vec<&[Token]> = vec![&keyword];
+                    parts.extend(f.oblique_angle.as_deref());
+                    apply_font_style_rare(&parts, style);
+                }
                 style.font_stretch = f.stretch.map_or(100.0, values::keyword_stretch_exact);
                 style.set_font_weight(f.weight.as_deref().and_then(|w| weight_of(w, parent)).unwrap_or(400.0));
                 style.line_height = match &f.line_height {
@@ -6876,10 +6914,11 @@ fn apply_font_style_rare(comps: &[&[Token]], style: &mut ComputedStyle) {
             Some("oblique") => Some(Some(None)),
             _ => return,
         },
-        [c, a] if values::is_ident(c, "oblique") => match props::angle(a) {
-            // (Literal angles out of range are invalid; math clamps.)
-            Some(r) if matches!(a, [Token::Dimension(..)]) && r.to_degrees().abs() > 90.0 + 1e-3 => return,
-            Some(r) => Some(Some(Some(r.to_degrees().clamp(-90.0, 90.0)))),
+        [c, a] if values::is_ident(c, "oblique") => match props::angle_degrees(a) {
+            // (Literal angles out of range are invalid; math clamps.
+            // Degrees are kept without a round trip through radians.)
+            Some(d) if matches!(a, [Token::Dimension(..)]) && d.abs() > 90.0 => return,
+            Some(d) => Some(Some(Some(d.clamp(-90.0, 90.0)))),
             None => return,
         },
         _ => return,
@@ -7061,6 +7100,14 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if let Some(valid) = keyword_only_valid(name, value) {
         return Some(valid);
+    }
+    // The probe below cannot see an invalid value of these.
+    if name == "font" {
+        return Some(crate::specified_math::pending_substitution(value) || parse_font_shorthand(value).is_some());
+    }
+    if matches!(name, "font-stretch" | "font-width") {
+        return Some(crate::specified_math::pending_substitution(value)
+            || matches!(values::components(value).as_slice(), [c] if values::font_stretch_value(c).is_some()));
     }
     if matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis") {
         return Some(crate::specified_math::pending_substitution(value)

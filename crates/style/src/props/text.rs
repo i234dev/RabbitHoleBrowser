@@ -674,11 +674,12 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                         return true;
                     }
                     metric = Some(m);
-                } else if let Some(n) = values::number(c).filter(|n| *n >= 0.0) {
+                } else if let Some(n) = values::number(c).filter(|n| *n >= 0.0 || matches!(c, [Token::Function(_), ..])) {
                     if value.is_some() {
                         return true;
                     }
-                    value = Some(Some(n));
+                    // (A negative calculation clamps; a literal is invalid.)
+                    value = Some(Some(n.max(0.0)));
                 } else {
                     return true;
                 }

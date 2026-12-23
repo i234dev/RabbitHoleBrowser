@@ -2755,3 +2755,40 @@ fn a_var_cycle_through_registered_properties_leaves_initial_values() {
     let div = style_of(&doc, &t, "div");
     assert_eq!((div.width, div.height), (Length::Px(1.0), Length::Px(2.0)));
 }
+
+#[test]
+fn font_shorthand_takes_oblique_angles_and_number_calculations() {
+    use crate::cascade::supports_declaration as check;
+    let ok = |n: &str, v: &str| check(n, &rabbithole_css::Tokenizer::tokenize(v));
+    for v in ["oblique 45deg 24px serif", "calc(200 + 300) oblique 24px serif", "oblique calc(900 + 300) 24px serif", "calc(24px) serif"] {
+        assert_eq!(ok("font", v), Some(true), "{v}");
+    }
+    for v in ["oblique 100deg 24px serif", "0.9 24px serif", "1700.5 24px serif", "-webkit-control"] {
+        assert_eq!(ok("font", v), Some(false), "{v}");
+    }
+    for v in ["wider", "100% 110%", "condensed expanded", "calc(100)", "calc(100px)", "-1%"] {
+        assert_eq!(ok("font-stretch", v), Some(false), "{v}");
+    }
+    assert_eq!(ok("font-stretch", "calc(50%*2 - 20%)"), Some(true));
+
+    let initial = ComputedStyle::initial();
+    let apply = |v: &str| {
+        let d = rabbithole_css::Declaration { name: "font".into(), value: rabbithole_css::Tokenizer::tokenize(v), important: false };
+        crate::cascade::apply_over(&initial, &initial, std::slice::from_ref(&d), 16.0, (800.0, 600.0))
+    };
+    let s = apply("calc(200 + 300) oblique 45deg 24px serif");
+    assert_eq!(s.computed_font_weight(), 500.0);
+    assert_eq!(s.font_size, 24.0);
+    assert_eq!(s.rare.as_ref().and_then(|r| r.font_oblique()), Some(Some(45.0)));
+    let s = apply("oblique 24px serif");
+    assert_eq!(s.rare.as_ref().and_then(|r| r.font_oblique()), Some(None));
+}
+
+#[test]
+fn font_size_adjust_computes_from_font_and_clamps_calculations() {
+    let (doc, t) = styled("<p>x</p><div>y</div>", "p { font-size-adjust: from-font } div { font-size-adjust: cap-height calc(-0.5) }");
+    let p = style_of(&doc, &t, "p");
+    assert!(matches!(p.font_size_adjust, Some((FontSizeAdjust::ExHeight, Some(v))) if v > 0.0));
+    let d = style_of(&doc, &t, "div");
+    assert_eq!(d.font_size_adjust, Some((FontSizeAdjust::CapHeight, Some(0.0))));
+}

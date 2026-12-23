@@ -343,6 +343,10 @@ fn font_head_split(parts: &[&[rabbithole_css::Token]]) -> Option<(Vec<String>, O
                 let angle = parts.get(i + 1).filter(|a| matches!(a, [Token::Dimension(_, u)] if ["deg", "rad", "grad", "turn"].contains(&u.to_ascii_lowercase().as_str())) || (math(a) && rabbithole_style::props::angle(a).is_some()));
                 match angle {
                     Some(a) => {
+                        // (Only calculations clamp an angle out of range.)
+                        if !math(a) && rabbithole_style::props::angle_degrees(a).is_some_and(|d| d.abs() > 90.0) {
+                            return None;
+                        }
                         style = Some(format!("{} {}", css(c), css(a)));
                         i += 1;
                     }
@@ -354,7 +358,7 @@ fn font_head_split(parts: &[&[rabbithole_css::Token]]) -> Option<(Vec<String>, O
             Some("ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed" | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded") if stretch.is_none() => stretch = Some(css(c)),
             None if weight.is_none() && (matches!(c, [Token::Number(..)]) || (math(c) && number(c).is_some())) => {
                 let n = number(c)?;
-                if !(1.0..=1000.0).contains(&n) {
+                if !math(c) && !(1.0..=1000.0).contains(&n) {
                     return None;
                 }
                 weight = Some(css(c));
