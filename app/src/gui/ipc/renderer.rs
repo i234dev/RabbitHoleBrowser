@@ -979,11 +979,11 @@ impl ContextBackend for RemoteContexts {
     fn acknowledge(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
         matches!(self.0.call(tab, epoch, RpcCall::Acknowledge { id, ticket }), RpcReply::Bool(true))
     }
-    fn prepare_blank(&self, id: u64, tab: u64, epoch: u64, seed: BlankOrigin) -> bool {
-        matches!(self.0.call(tab, epoch, RpcCall::PrepareBlank { id, seed }), RpcReply::Bool(true))
+    fn prepare_blank(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
+        matches!(self.0.call(tab, epoch, RpcCall::PrepareBlank { id, ticket }), RpcReply::Bool(true))
     }
-    fn allow_javascript(&self, id: u64, tab: u64, epoch: u64, expected: &str) -> bool {
-        matches!(self.0.call(tab, epoch, RpcCall::AllowJavascript { id, key: expected.to_string() }), RpcReply::Bool(true))
+    fn allow_javascript(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
+        matches!(self.0.call(tab, epoch, RpcCall::AllowJavascript { id, ticket }), RpcReply::Bool(true))
     }
     fn host(&self, _id: u64, tab: u64, epoch: u64) -> Arc<dyn WindowHost> {
         Arc::new(RemoteWindowHost { rpc: self.0.clone(), tab, epoch })

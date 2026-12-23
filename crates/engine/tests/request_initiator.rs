@@ -204,7 +204,7 @@ fn a_popup_of_a_sandboxed_opener_is_cross_site() {
 }
 
 #[test]
-#[ignore = "needs Loader::sandbox: un-ignore in the merge of rel081-int b553591ae"]
+#[ignore = "needs Loader::sandbox: un-ignore in the merge of rel081-sec"]
 fn parsed_subresources_of_a_sandboxed_frame_are_cross_site() {
     let server = Server::start(|path, _| match path {
         "/parent" => "<iframe sandbox=allow-scripts src=/child></iframe>".into(),

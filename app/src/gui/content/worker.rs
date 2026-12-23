@@ -1304,18 +1304,18 @@ impl Worker {
             ToContent::ContextNavigate { id, ticket, request, replace, blank, javascript_origin } => {
                 let Some(binding) = self.config.window_context.clone().filter(|binding| binding.id == id) else { return };
                 if !binding.acknowledge(ticket) { return; }
-                if let Some(seed) = blank {
+                if blank.is_some() {
                     self.generation += 1;
                     self.service_worker_navigation = None;
                     self.navigation_client = None;
                     self.pending = None;
-                    if !binding.prepare_blank(seed) { return; }
+                    if !binding.prepare_blank(ticket) { return; }
                     self.show_html("<!doctype html><html><head></head><body></body></html>", request.url, !replace);
                 } else {
                     // The owner already checked scheme/familiarity and bounded
                     // this command. Avoid moving large URLs into the UI queue.
                     if request.url.scheme == "javascript" {
-                        if javascript_origin.as_ref().is_some_and(|key| binding.allow_javascript(key)) { self.handle(ToContent::JavascriptUrl(request.url)); }
+                        if javascript_origin.is_some() && binding.allow_javascript(ticket) { self.handle(ToContent::JavascriptUrl(request.url)); }
                     }
                     else { self.send(FromContent::Loading(Some("Loading"))); self.navigate(request, !replace); }
                 }

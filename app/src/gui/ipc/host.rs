@@ -2653,8 +2653,13 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
             RpcReply::None
         }
         RpcCall::Acknowledge { id, ticket } => RpcReply::Bool(id == binding.id && binding.acknowledge(ticket)),
-        RpcCall::PrepareBlank { id, seed } => RpcReply::Bool(id == binding.id && binding.prepare_blank(seed)),
-        RpcCall::AllowJavascript { id, key } => RpcReply::Bool(id == binding.id && binding.allow_javascript(&key)),
+        RpcCall::PrepareBlank { id, ticket } => {
+            // The blank a process installs must be of a site it hosts.
+            let origin = binding.registry().and_then(|registry| registry.prepared_origin(id, ticket));
+            let hosted = origin.is_some_and(|origin| policy::allow_document_origin(&origin, scope));
+            RpcReply::Bool(id == binding.id && hosted && binding.prepare_blank(ticket))
+        }
+        RpcCall::AllowJavascript { id, ticket } => RpcReply::Bool(id == binding.id && binding.allow_javascript(ticket)),
         // Answered in `run_call`.
         _ => RpcReply::None,
     }
