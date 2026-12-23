@@ -283,10 +283,32 @@
     for (const e of entries) {
       let i = lowerBoundIdx(idx.records, e.key);
       while (i < idx.records.length && cmp(idx.records[i].key, e.key) === 0 && cmp(idx.records[i].primaryKey, e.primaryKey) < 0) i++;
-      idx.records.splice(i, 0, e);
+      insertAt(idx.records, i, e);
     }
   }
-  function indexRemovePrimary(idx, primaryKey) { idx.records = idx.records.filter((r) => cmp(r.primaryKey, primaryKey) !== 0); }
+  function indexRemovePrimary(idx, primaryKey) {
+    const out = [];
+    for (let i = 0; i < idx.records.length; i++) if (cmp(idx.records[i].primaryKey, primaryKey) !== 0) out[out.length] = idx.records[i];
+    idx.records = out;
+  }
+  // Stored records never pass through a page's array methods: these use
+  // indexed access only.
+  function insertAt(list, at, item) {
+    for (let i = list.length; i > at; i--) list[i] = list[i - 1];
+    list[at] = item;
+  }
+  function removeItem(list, item) {
+    let at = 0;
+    while (at < list.length && list[at] !== item) at++;
+    if (at === list.length) return;
+    for (; at + 1 < list.length; at++) list[at] = list[at + 1];
+    list.length = at;
+  }
+  function copyRange(list, from, to) {
+    const out = [];
+    for (let i = from; i < to && i < list.length; i++) out[out.length] = list[i];
+    return out;
+  }
 
   // ---------------------------------------------------------- requests
   class IDBRequest extends EventTarget {
@@ -798,13 +820,16 @@
     let l = list;
     if (direction === 'nextunique' || direction === 'prevunique') {
       const out = [];
-      for (const e of l) if (!out.length || cmp(out[out.length - 1].key, e.key) !== 0) out.push(e);
+      for (let i = 0; i < l.length; i++) if (!out.length || cmp(out[out.length - 1].key, l[i].key) !== 0) out[out.length] = l[i];
       l = out;
     }
-    return direction === 'prev' || direction === 'prevunique' ? l.slice().reverse() : l;
+    if (direction !== 'prev' && direction !== 'prevunique') return l;
+    const reversed = [];
+    for (let i = l.length - 1; i >= 0; i--) reversed[reversed.length] = l[i];
+    return reversed;
   }
   function recordsIn(list, r, field = 'key') {
-    if (!r) return list.slice();
+    if (!r) return copyRange(list, 0, list.length);
     const st = r[S];
     let i = st.lower === undefined ? 0 : lowerBoundIdx(list, st.lower, field);
     const out = [];
@@ -812,7 +837,7 @@
       const k = list[i][field];
       if (st.lower !== undefined && st.lowerOpen && cmp(k, st.lower) === 0) continue;
       if (st.upper !== undefined) { const c = cmp(k, st.upper); if (c > 0 || (c === 0 && st.upperOpen)) break; }
-      out.push(list[i]);
+      out[out.length] = list[i];
     }
     return out;
   }
@@ -822,8 +847,9 @@
   function deleteRange(store, r) {
     const s = storeData(store);
     const matches = recordsIn(s.records, r);
-    for (const rec of matches) {
-      s.records.splice(s.records.indexOf(rec), 1);
+    for (let n = 0; n < matches.length; n++) {
+      const rec = matches[n];
+      removeItem(s.records, rec);
       for (const idx of activeIndexes(s)) indexRemovePrimary(idx, rec.key);
     }
     if (matches.length) markStoreDirty(store);
@@ -852,7 +878,7 @@
       }
     }
     if (exists) { s.records[i] = { key, value }; for (const idx of activeIndexes(s)) indexRemovePrimary(idx, key); }
-    else s.records.splice(i, 0, { key, value });
+    else insertAt(s.records, i, { key, value });
     for (const [idx, entries] of indexes) indexInsert(idx, entries);
     s.gen = generator;
     markStoreDirty(store);
@@ -976,7 +1002,8 @@
       const handle = storeIndex(this, name, idx);
       // The index is populated once the requests queued before it have run.
       schedule(this[S].tx, null, () => {
-        for (const rec of s.records) {
+        for (let n = 0; n < s.records.length; n++) {
+        const rec = s.records[n];
           const entries = indexEntries(idx, rec.value, rec.key);
           if (idx.unique) for (const e of entries) {
             const j = lowerBoundIdx(idx.records, e.key);
@@ -1012,7 +1039,7 @@
     for (let i = 0; i < list.length; i++) out[i] = convert(list[i]);
     return out;
   };
-  const limit = (l, count) => (count === undefined || count === 0 ? l : l.slice(0, count >>> 0));
+  const limit = (l, count) => (count === undefined || count === 0 ? l : copyRange(l, 0, count >>> 0));
 
   class IDBIndex {
     constructor() { ILLEGAL(); }
