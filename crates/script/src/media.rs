@@ -9,7 +9,7 @@ use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_media::mse::{MseHandle, SourceBufferState};
 use rabbithole_media::player::{Player, PlayerSource, Status};
 use rabbithole_media::source::{ByteFetcher, FetchStream};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -26,8 +26,9 @@ pub struct MediaState {
     voices: HashMap<u32, rabbithole_media::AudioSink>,
     /// Players that received a response script may not read.
     unreadable: HashMap<u32, Arc<AtomicBool>>,
-    /// Videos whose last picture came from such a player.
-    unreadable_videos: HashSet<NodeId>,
+    /// The player of each video's last picture: its flag as it is now, for
+    /// pictures of the same player are also shown without `mediaFrame`.
+    picture_flags: HashMap<NodeId, Arc<AtomicBool>>,
     /// Last video frame serial painted per player.
     frame_serials: HashMap<u32, u64>,
     /// What the page asked of each player (audibility).
@@ -134,9 +135,22 @@ fn media_set_ui(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     Ok(Value::Undefined)
 }
 
+impl MediaState {
+    /// The video element at `node` now shows the player `id`'s pictures.
+    fn note_picture(&mut self, node: NodeId, id: u32) {
+        // (Without a flag nothing is known about the player: unreadable.)
+        let flag = self.unreadable.get(&id).cloned().unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+        self.picture_flags.insert(node, flag);
+    }
+
+    fn picture_readable(&self, node: NodeId) -> bool {
+        !self.picture_flags.get(&node).is_some_and(|u| u.load(Ordering::Relaxed))
+    }
+}
+
 /// Whether the video element's picture may be read back.
 pub(crate) fn video_readable(node: NodeId) -> bool {
-    with_media(|m| !m.unreadable_videos.contains(&node))
+    with_media(|m| m.picture_readable(node))
 }
 
 /// `mediaFrame(id, el)`: paint the player's current video picture into
@@ -161,13 +175,7 @@ fn media_frame(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     });
     // (Follows the picture: it is set as each one is taken.)
     if f.is_some() && n.doc == 0 {
-        with_media(|m| {
-            if m.unreadable.get(&id).is_none_or(|u| u.load(Ordering::Relaxed)) {
-                m.unreadable_videos.insert(n.node);
-            } else {
-                m.unreadable_videos.remove(&n.node);
-            }
-        });
+        with_media(|m| m.note_picture(n.node, id));
     }
     let Some((reader, frame)) = f else { return Ok(Value::Bool(false)) };
     use rabbithole_media::perf::{add, Counter};
@@ -943,5 +951,29 @@ impl HostState {
     /// Live media players (the event loop polls them).
     pub fn media_active(&self) -> bool {
         !self.media.players.is_empty() || !self.media.voices.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A later response of the same player (a range request redirected to
+    /// another origin) can bring pictures that are shown without another
+    /// `mediaFrame` (`resync_videos`): the element answers for its player
+    /// as it is now.
+    #[test]
+    fn a_response_after_the_last_picture_makes_the_video_unreadable() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let node: NodeId = 7;
+        let mut m = MediaState::default();
+        m.unreadable.insert(1, flag.clone());
+        m.note_picture(node, 1);
+        assert!(m.picture_readable(node));
+        flag.store(true, Ordering::Relaxed);
+        assert!(!m.picture_readable(node));
+        // (The player is destroyed; its picture stays on the element.)
+        m.unreadable.remove(&1);
+        assert!(!m.picture_readable(node));
     }
 }
