@@ -730,6 +730,7 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/consent-owner" => CONSENT_OWNER.into(),
         "/consent-ui" => CONSENT_UI.into(),
         "/channel-owner" => CHANNEL_OWNER.into(),
+        "/frame-calls" => FRAME_CALLS.into(),
         "/channel-child" => CHANNEL_CHILD.into(),
         "/peer-owner" => PEER_OWNER.into(),
         "/peer-input" => PEER_INPUT.into(),
@@ -1218,6 +1219,26 @@ fn check_frame_channels(multiprocess: &str) {
         report
     });
 }
+
+#[test]
+fn desktop_scripted_calls_into_a_frame_accept_platform_objects() {
+    // Each mode, with the frame in a realm with its own heap.
+    for multiprocess in ["0", "1"] {
+        loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let script = dir.join("script");
+            let expected = ["object/object"; 5].join(",");
+            let steps = format!("open $A/frame-calls\nwait-load 20\nwait-eval window.got {expected}\n");
+            fs::write(&script, sites(&steps, port)).unwrap();
+            cmd.env("RABBITHOLE_SHARED_REALMS", "0").arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {}));
+    }
+}
+
+const FRAME_CALLS: &str = concat!(
+    "<!doctype html><iframe srcdoc=\"<script>function take(v) { return typeof v; } function make(k) { return make.all[k](); }",
+    " make.all = [() => new URL('https://example.test/'), () => new Response(), () => new FormData(), () => Promise.resolve(1), () => new WeakMap()];</script>\"></iframe>",
+    "<script>onload = () => { const values = [new URL('https://example.test/'), new Response(), new FormData(), Promise.resolve(1), new WeakMap()];",
+    " window.got = values.map((v, k) => { try { return frames[0].take(v) + '/' + typeof frames[0].make(k); } catch (e) { return e.name; } }).join(); };</script>");
 
 #[test]
 fn desktop_consent_frame_is_revealed_above_the_owner_mask() {
