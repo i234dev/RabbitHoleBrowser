@@ -13,8 +13,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// "Close to the viewport" (§4.1 leaves it to the UA): within this many
-/// viewport heights of it.
-const MARGIN: f32 = 1.5;
+/// viewport heights of it. The GUI rasterizes tiles up to two viewport
+/// heights ahead of the scroll position, so the margin has to reach past
+/// that or those tiles would be painted blank.
+const MARGIN: f32 = 3.0;
 
 /// The relevancy state of a page.
 #[derive(Debug, Default)]
@@ -25,8 +27,11 @@ pub(crate) struct ContentRelevancy {
     pub(crate) events: Vec<(NodeId, bool)>,
     /// What the last determination looked at.
     checked: Option<Inputs>,
-    /// Elements made relevant to be scrolled to, until the next one.
-    revealed: Vec<NodeId>,
+    /// The lowercase text being searched for: elements containing it are
+    /// relevant.
+    search: Option<String>,
+    /// The whole page is being captured or printed.
+    all: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,23 +66,36 @@ impl Engine {
             return false;
         }
         let mut changed = false;
-        // Contents that appear can move other elements into or out of range.
+        // Contents that appear can move other elements into or out of
+        // range. An element changes at most once per determination, so
+        // that this always settles.
+        let mut flipped = HashSet::new();
         for _ in 0..4 {
             self.flush_layout(page);
-            let mut found = Vec::new();
-            collect(&page.layout.root, &mut found);
+            // Keep what the reader is looking at in place before judging
+            // what is near it.
+            if changed {
+                self.scroll_anchoring(page);
+            }
             let view = Rect::new(page.page_scroll.0, page.page_scroll.1, page.viewport.width, page.viewport.height);
+            let mut found = Vec::new();
+            collect(&page.layout.root, false, &mut found);
             let margin = view.h * MARGIN;
             let mut relevant = HashSet::new();
             let mut states = HashMap::new();
-            for node in found {
+            for (node, rect, moved) in found {
                 if !page.doc.is_connected(node) || states.contains_key(&node) {
                     continue;
                 }
-                let near = page.layout.box_in_document(&page.doc, node).is_some_and(|(_, r)| {
+                // (Transforms and turned writing modes need the slower path.)
+                let rect = if moved { page.layout.box_in_document(&page.doc, node).map(|(_, r)| r) } else { Some(rect) };
+                let near = rect.is_some_and(|r| {
                     r.bottom() >= view.y - margin && r.y <= view.bottom() + margin && r.right() >= view.x - margin && r.x <= view.right() + margin
                 });
-                let is_relevant = near || user_relevant(page, node);
+                let mut is_relevant = near || self.render_skipped_contents || user_relevant(page, node);
+                if flipped.contains(&node) {
+                    is_relevant = page.state.content_relevant.contains(&node);
+                }
                 if is_relevant {
                     relevant.insert(node);
                 }
@@ -94,6 +112,11 @@ impl Engine {
             order.sort_unstable();
             for node in order {
                 let now = states[&node];
+                // The size it had while shown stands in for it while it is
+                // skipped (CSS Sizing 4 §6.3).
+                if now && page.state.content_relevant.contains(&node) {
+                    remember_size(page, node);
+                }
                 if page.content.skipped.insert(node, now) != Some(now) {
                     page.content.events.retain(|&(n, _)| n != node);
                     page.content.events.push((node, now));
@@ -103,8 +126,8 @@ impl Engine {
             if *page.state.content_relevant == relevant {
                 break;
             }
+            flipped.extend(page.state.content_relevant.symmetric_difference(&relevant).copied());
             page.state.content_relevant = Arc::new(relevant);
-            page.incr.invalidate_layout();
             changed = true;
         }
         self.flush_layout(page);
@@ -112,53 +135,91 @@ impl Engine {
         changed
     }
 
-    /// A script asks for the geometry of `node` in skipped contents: lay
-    /// them out until relevancy is next determined (§4.3).
-    pub(crate) fn lay_out_skipped(&self, page: &mut Page, node: NodeId) {
-        if self.unskip_ancestors(page, node).is_empty() {
-            return;
+    /// Case-insensitive find in page (see [`Page::find_text`]) that also
+    /// finds text in skipped `content-visibility: auto` contents, which are
+    /// laid out for as long as the query matches them (CSS Contain 2 §4).
+    /// An empty query ends the search.
+    pub fn find_in_page(&self, page: &mut Page, query: &str) -> Vec<Rect> {
+        let search = (!query.trim().is_empty()).then(|| query.to_lowercase());
+        if page.incr.has_content_auto && page.content.search != search {
+            page.content.search = search;
+            page.content.checked = None;
+            self.flush_display_list(page);
         }
-        self.flush_layout(page);
-        page.content.checked = Some(inputs(page));
+        page.find_text(&page.fonts, query)
     }
 
-    /// Make the skipping ancestors of `node` relevant before it is scrolled
-    /// to (fragment navigation, `scrollIntoView`), so that it has a box.
-    pub(crate) fn reveal_skipped(&self, page: &mut Page, node: NodeId) {
+    /// Lay out everything, skipped contents included, while the whole page
+    /// is printed or captured; `false` goes back to normal.
+    pub fn render_whole_page(&self, page: &mut Page, on: bool) {
+        if page.incr.has_content_auto && page.content.all != on {
+            page.content.all = on;
+            page.content.checked = None;
+            self.flush_display_list(page);
+        }
+    }
+
+    /// The geometry of `node`, in skipped contents, is asked for (by a
+    /// script, or to scroll to it): lay them out until relevancy is next
+    /// determined (§4.3).
+    pub(crate) fn lay_out_skipped(&self, page: &mut Page, node: NodeId) {
         if !page.incr.has_content_auto {
             return;
         }
-        let revealed = self.unskip_ancestors(page, node);
-        if revealed.is_empty() {
-            return;
-        }
-        page.content.revealed = revealed;
-        self.flush_layout(page);
-    }
-
-    fn unskip_ancestors(&self, page: &mut Page, node: NodeId) -> Vec<NodeId> {
         let mut relevant = (*page.state.content_relevant).clone();
-        let mut revealed = Vec::new();
+        let mut added = false;
         let mut cur = page.doc.flat_parent(node);
         while let Some(a) = cur {
-            if page.styles.get(a).is_some_and(|s| s.content_visibility_auto) && relevant.insert(a) {
-                revealed.push(a);
+            if page.styles.get(a).is_some_and(|s| s.content_visibility_auto) {
+                added |= relevant.insert(a);
             }
             cur = page.doc.flat_parent(a);
         }
-        if !revealed.is_empty() {
+        if added {
             page.state.content_relevant = Arc::new(relevant);
-            page.incr.invalidate_layout();
+            self.flush_layout(page);
+            page.content.checked = Some(inputs(page));
         }
-        revealed
+    }
+
+    /// [`Page::fragment_scroll`] to a target that may be in skipped contents.
+    pub fn fragment_scroll(&self, page: &mut Page, fragment: &str) -> Option<f32> {
+        if page.incr.has_content_auto {
+            let id = rabbithole_net::percent_decode(fragment.trim_start_matches('#'));
+            if let Some(target) = page.anchor_node(&id) {
+                self.lay_out_skipped(page, target);
+            }
+        }
+        page.fragment_scroll(fragment)
     }
 }
 
-/// Focused, selected, targeted, revealed or in the top layer (§4.1).
+/// Record the size of `node` as it is laid out now for
+/// `contain-intrinsic-size: auto`.
+pub(crate) fn remember_size(page: &mut Page, node: NodeId) {
+    let Some(style) = page.styles.get(node) else { return };
+    let (auto_w, auto_h) = (style.contain_intrinsic_width_auto, style.contain_intrinsic_height_auto);
+    if !(auto_w || auto_h) || style.content_visibility_hidden {
+        return;
+    }
+    let Some(b) = page.layout.box_of(&page.doc, node) else { return };
+    let (mut w, mut h) = (b.content_rect.w, b.content_rect.h);
+    // (The element's own style is physical.)
+    if b.style.layout_transposed || page.layout.box_turned(&page.doc, node) {
+        std::mem::swap(&mut w, &mut h);
+    }
+    page.doc.remembered_sizes.insert(node, (auto_w.then_some(w), auto_h.then_some(h)));
+}
+
+/// Focused, selected, targeted, searched for, being captured or
+/// in the top layer (§4.1).
 fn user_relevant(page: &Page, node: NodeId) -> bool {
     let doc = &page.doc;
     let contains = |inner: NodeId| std::iter::successors(Some(inner), |&n| doc.flat_parent(n)).any(|n| n == node);
-    if page.state.focused.is_some_and(contains) || doc.top_layer.iter().any(|&t| contains(t)) || page.content.revealed.contains(&node) {
+    if page.content.all || page.content.search.as_deref().is_some_and(|q| doc.text_content(node).to_lowercase().contains(q)) {
+        return true;
+    }
+    if page.state.focused.is_some_and(contains) || doc.top_layer.iter().any(|&t| contains(t)) {
         return true;
     }
     if page.state.target_id.as_deref().and_then(|id| doc.element_by_id(id)).is_some_and(contains) {
@@ -179,13 +240,17 @@ fn selected(doc: &Document, node: NodeId, start: BoundaryPoint, end: BoundaryPoi
     doc.compare_points(start, after) == Ordering::Less && doc.compare_points(end, before) == Ordering::Greater
 }
 
-fn collect(b: &LayoutBox, out: &mut Vec<NodeId>) {
+/// The `content-visibility: auto` boxes: element, border box and whether a
+/// transform or turned writing mode above moves it.
+fn collect(b: &LayoutBox, moved: bool, out: &mut Vec<(NodeId, Rect, bool)>) {
+    let moved = moved || b.moves_contents();
     if b.style.content_visibility_auto && b.pseudo.is_none() {
         if let Some(node) = b.node {
-            out.push(node);
+            // (A fixed box is in the viewport's coordinates.)
+            out.push((node, b.rect, moved || b.fixed));
         }
     }
     for c in &b.children {
-        collect(c, out);
+        collect(c, moved, out);
     }
 }

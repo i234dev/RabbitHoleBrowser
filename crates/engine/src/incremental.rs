@@ -1253,7 +1253,7 @@ impl Engine {
         }
     }
 
-    fn scroll_anchoring(&self, page: &mut Page) {
+    pub(crate) fn scroll_anchoring(&self, page: &mut Page) {
         let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
         if page.page_scroll.1 <= 0.0 && page.scroll_offsets.is_empty() {
             page.incr.abspos_toggled = false;

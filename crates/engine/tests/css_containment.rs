@@ -90,3 +90,128 @@ fn skipped_contents_have_geometry_when_asked_and_no_inner_text() {
     let js = "const r = one.getBoundingClientRect(); [r.width, r.y, one.getBoundingClientRect().height, h.innerText + '.', i.innerText].join()";
     assert_eq!(eval(&e, &mut page, js), "12,3000,34,.,yes");
 }
+
+const AUTO: &str = "<!doctype html><style>.a { content-visibility: auto }</style><div id=c><p>top</p><div style='height: 5000px'></div><div class=a id=a><p>far needle</p></div></div>";
+
+#[test]
+fn text_skipped_far_from_view_is_found_selected_and_left_out_of_inner_text() {
+    let (e, mut page) = load(AUTO);
+    e.update_rendering(&mut page);
+    // Chrome 159: innerText leaves skipped text out, a selection does not.
+    assert_eq!(eval(&e, &mut page, "c.innerText.trim() + '|' + a.innerText"), "top|");
+    let fonts = page.fonts.clone();
+    page.select_all();
+    e.flush_display_list(&mut page);
+    assert!(page.selection_text(&fonts).contains("far needle"), "{}", page.selection_text(&fonts));
+    eval(&e, &mut page, "getSelection().removeAllRanges(); ''");
+    e.update_rendering(&mut page);
+    let found = e.find_in_page(&mut page, "NEEDLE");
+    assert_eq!(found.len(), 1);
+    // Going to the match: it stays laid out where it was found.
+    e.set_page_scroll(&mut page, 0.0, found[0].y - 100.0);
+    e.update_rendering(&mut page);
+    assert_eq!(e.find_in_page(&mut page, "needle"), found);
+    assert_eq!(e.find_in_page(&mut page, "").len(), 0);
+}
+
+#[test]
+fn the_embedder_scrolls_to_a_fragment_in_skipped_contents() {
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } .a { content-visibility: auto; contain-intrinsic-size: 100px }</style><div style='height: 5000px'></div><div class=a><div style='height: 30px'></div><div id=t>target</div></div><div style='height: 3000px'></div>");
+    e.flush_display_list(&mut page);
+    assert_eq!(e.fragment_scroll(&mut page, "#t"), Some(5030.0));
+}
+
+#[test]
+fn an_embedder_reading_the_whole_page_skips_nothing() {
+    let mut e = Engine::new_bundled_fonts_only();
+    e.render_skipped_contents = true;
+    let mut page = e.load_html(AUTO, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    e.flush_display_list(&mut page);
+    assert_eq!(page.find_text(&page.fonts, "needle").len(), 1);
+}
+
+#[test]
+fn skipped_contents_are_rendered_while_printing() {
+    let (e, mut page) = load(AUTO);
+    e.flush_display_list(&mut page);
+    assert_eq!(page.find_text(&page.fonts, "needle").len(), 0);
+    e.render_whole_page(&mut page, true);
+    assert_eq!(page.find_text(&page.fonts, "needle").len(), 1);
+    e.render_whole_page(&mut page, false);
+    assert_eq!(page.find_text(&page.fonts, "needle").len(), 0);
+}
+
+fn sections() -> String {
+    let mut html = String::from("<!doctype html><style>body { margin: 0 } .a { content-visibility: auto; contain-intrinsic-size: auto 100px }</style>");
+    for i in 0..200 {
+        html += &format!("<div class=a><div style='height: {}px'>section {i}</div></div>", 80 + i * 37 % 240);
+    }
+    html
+}
+
+/// The text at the top of the viewport and its offset from it.
+fn top_of_view(page: &Page) -> (String, f32) {
+    let run = page.text_runs().into_iter().filter(|r| r.rect.y >= page.page_scroll.1).min_by(|a, b| a.rect.y.total_cmp(&b.rect.y));
+    run.map(|r| (r.text.to_string(), r.rect.y - page.page_scroll.1)).unwrap_or_default()
+}
+
+#[test]
+fn scrolling_through_many_skipped_sections_neither_jumps_nor_oscillates() {
+    // (Without scripts nothing else records the remembered sizes.)
+    let mut e = Engine::new_bundled_fonts_only();
+    let mut page = e.load_html(&sections(), Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    e.flush_display_list(&mut page);
+    for down in [true, false] {
+        for _ in 0..80 {
+            // One step: what was 300px further is now where it was.
+            let step = if down { 300.0 } else { -300.0 };
+            let target = (page.page_scroll.1 + step).clamp(0.0, (page.content_height() - 600.0).max(0.0));
+            let moved = target - page.page_scroll.1;
+            let before = page.text_runs().into_iter().find(|r| r.rect.y - page.page_scroll.1 - moved >= 0.0).map(|r| (r.text.to_string(), r.rect.y - target));
+            e.set_page_scroll(&mut page, 0.0, target);
+            e.flush_display_list(&mut page);
+            if let Some((text, offset)) = before {
+                let now = page.text_runs().into_iter().find(|r| *r.text == *text).map(|r| r.rect.y - page.page_scroll.1);
+                assert!(now.is_some_and(|y| (y - offset).abs() < 1.0), "{text} at {offset} moved to {now:?} ({down}, {})", top_of_view(&page).0);
+            }
+            // Settled: another frame changes nothing.
+            let (scroll, height) = (page.page_scroll, page.content_height());
+            e.update_rendering(&mut page);
+            e.flush_display_list(&mut page);
+            assert_eq!((page.page_scroll, page.content_height()), (scroll, height));
+        }
+    }
+}
+
+#[test]
+fn skipping_starts_beyond_what_the_compositor_rasterizes_ahead() {
+    // Two viewports below a 600px one, where tiles are already painted.
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 }</style><div style='height: 1750px'></div><div style='content-visibility: auto'>tile</div>");
+    e.flush_display_list(&mut page);
+    assert_eq!(page.find_text(&page.fonts, "tile").len(), 1);
+}
+
+#[test]
+fn inner_text_of_visible_auto_contents_is_there_before_the_first_frame() {
+    let (e, mut page) = load("<!doctype html><div id=a style='content-visibility: auto'>near</div><script>window.read = a.innerText</script>");
+    assert_eq!(eval(&e, &mut page, "read"), "near");
+}
+
+#[test]
+fn a_shown_element_keeps_its_size_when_it_is_skipped_again_without_scripts() {
+    let mut e = Engine::new_bundled_fonts_only();
+    let mut page = e.load_html("<!doctype html><style>body { margin: 0 }</style><div style='content-visibility: auto; contain-intrinsic-size: auto 100px'><div style='height: 300px'></div></div><p style='margin: 0'>after</p><div style='height: 9000px'></div>", Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    e.flush_display_list(&mut page);
+    let shown = page.find_text(&page.fonts, "after")[0].y;
+    e.set_page_scroll(&mut page, 0.0, 6000.0);
+    e.flush_display_list(&mut page);
+    assert_eq!(page.find_text(&page.fonts, "after")[0].y, shown);
+}
+
+#[test]
+fn inner_text_of_an_auto_element_just_inserted_in_view_is_there() {
+    let (e, mut page) = load("<!doctype html><body><div style='content-visibility: auto'>first</div></body>");
+    e.flush_display_list(&mut page);
+    let js = "var d = document.createElement('div'); d.style.contentVisibility = 'auto'; d.textContent = 'new'; document.body.prepend(d); d.innerText";
+    assert_eq!(eval(&e, &mut page, js), "new");
+}

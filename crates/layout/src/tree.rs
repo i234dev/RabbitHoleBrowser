@@ -903,6 +903,12 @@ impl LayoutBox {
         (clamp_scroll(offset.0, end.0), clamp_scroll(offset.1, end.1))
     }
 
+    /// Do its `rect` and those below differ from where they are painted
+    /// (a transform, or a turned writing mode)?
+    pub fn moves_contents(&self) -> bool {
+        self.wm_transform.is_some() || self.style.has_transform()
+    }
+
     /// CSS overflow permissions for wheel, keyboard and touch input.
     /// The caller still needs to check how much the content overflows.
     pub fn user_scroll_axes(&self) -> (bool, bool) {

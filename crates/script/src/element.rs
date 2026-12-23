@@ -1083,6 +1083,9 @@ fn e_outer_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 
 fn e_inner_text_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "innerText")?;
+    if n.doc == 0 {
+        with_env(|env| env.settle_content_relevancy());
+    }
     Ok(Value::str(&crate::inner_text::inner_text(n)))
 }
 
@@ -1924,7 +1927,6 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         _ => {}
     }
     with_scroll_behavior(behavior, || {
-        with_env(|env| env.reveal_skipped(n.node));
         with_env(|env| env.scroll_preview(true));
         scroll_into_view(n, &block, &inline, ancestors);
         with_env(|env| env.scroll_preview(false));

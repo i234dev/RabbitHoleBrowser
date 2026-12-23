@@ -1766,10 +1766,9 @@ impl HostEnv for EngineEnv<'_> {
     fn set_scroll_relative(&mut self, by: bool) {
         self.page.scroll_by = by;
     }
-    fn reveal_skipped(&mut self, node: NodeId) {
+    fn settle_content_relevancy(&mut self) {
         if self.page.incr.has_content_auto {
             self.ensure_layout();
-            self.engine.reveal_skipped(self.page, node);
         }
     }
     fn scroll_preview(&mut self, on: bool) {
@@ -3804,7 +3803,7 @@ impl Engine {
             }
         }
         self.sync_frames(page);
-        if let Some(y) = page.fragment_scroll(url.fragment.as_deref().unwrap_or("")) {
+        if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
             self.set_instant_page_scroll(page, 0.0, y);
         }
         Some(ScriptOutcome::default())

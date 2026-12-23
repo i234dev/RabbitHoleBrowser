@@ -2685,6 +2685,10 @@ impl Loader {
 
 /// Owns the fonts and builds/paints pages. Single-threaded.
 pub struct Engine {
+    /// Lay out the contents of `content-visibility: auto` elements wherever
+    /// they are: for embedders that read the whole page rather than show a
+    /// viewport of it (agents, text and capture commands).
+    pub render_skipped_contents: bool,
     pub indexed_db: rabbithole_script::IndexedDbRegistry,
     /// Registrations survive document navigation within this Engine; no disk persistence yet.
     pub service_workers: rabbithole_script::ServiceWorkerRegistry,
@@ -2998,6 +3002,7 @@ impl Engine {
         fonts.load_system_fonts();
         let fonts = Rc::new(fonts);
         Engine {
+            render_skipped_contents: false,
             service_workers: Default::default(),
             fonts,
             loader: Loader::new(),
@@ -3028,6 +3033,7 @@ impl Engine {
         rabbithole_style::install_supports_validator();
         let fonts = Rc::new(FontContext::new());
         Engine {
+            render_skipped_contents: false,
             service_workers: Default::default(),
             fonts,
             loader: Loader::new(),
