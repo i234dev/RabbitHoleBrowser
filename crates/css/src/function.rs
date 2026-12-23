@@ -222,6 +222,11 @@ impl Syntax {
     /// The `syntax` of a registered custom property (the text of its
     /// string: `*`, or `|`-separated components).
     pub fn parse_string(text: &str) -> Option<Self> {
+        // A data type name is written as is: no escapes (CSS Properties and
+        // Values API 5.4).
+        if text.split('<').skip(1).any(|t| t.split('>').next().is_some_and(|name| name.contains('\\'))) {
+            return None;
+        }
         let tokens = crate::Tokenizer::tokenize(text);
         let tokens = trim(&tokens);
         if tokens == [Token::Delim('*')] {

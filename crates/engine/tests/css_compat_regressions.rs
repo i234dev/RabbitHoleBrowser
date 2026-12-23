@@ -3752,3 +3752,10 @@ fn registered_custom_properties_are_typed_only_when_computed() {
     let js = "const c = d.computedStyleMap(), kind = v => v.constructor.name; const out = [c.getAll('--l').map(String).join(), kind(c.get('--u'))]; d.style.setProperty('--l', 'none'); out.push(kind(c.get('--l')), kind(d.attributeStyleMap.get('--l'))); out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "1px,2px|CSSStyleValue|CSSKeywordValue|CSSUnparsedValue");
 }
+
+#[test]
+fn a_registered_data_type_name_takes_no_escapes() {
+    let (e, mut page) = load("<!doctype html><div></div>");
+    let js = r"let thrown = 'no'; try { CSS.registerProperty({name: '--e', syntax: '<\\6c ength>', inherits: false, initialValue: '10px'}); } catch (x) { thrown = x.name; } thrown";
+    assert_eq!(eval(&e, &mut page, js), "SyntaxError");
+}
