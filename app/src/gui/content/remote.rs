@@ -23,6 +23,7 @@ struct Placement {
     ancestors: Vec<String>,
     frame_policy: Vec<String>,
     containers: Vec<rabbithole_engine::FrameContainer>,
+    fullscreen: bool,
 }
 
 impl From<&RemoteFrame> for Placement {
@@ -31,7 +32,7 @@ impl From<&RemoteFrame> for Placement {
             id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip, anchor: frame.anchor,
             interactive: frame.interactive, warped: frame.warped, scripts_disabled: frame.scripts_disabled,
             forms_disabled: frame.forms_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
-            containers: frame.containers.clone(),
+            containers: frame.containers.clone(), fullscreen: frame.fullscreen,
         }
     }
 }

@@ -396,3 +396,22 @@ fn the_owners_header_is_the_one_the_browser_delivered() {
     record.commit(&url(CHILD));
     assert_eq!(record.sender(), owner(None));
 }
+
+#[test]
+fn only_a_granted_document_may_cover_the_screen() {
+    let tab = delegating(owner(None), "", true);
+    assert!(!tab.may_fullscreen(), "nothing before a response");
+    respond(&tab, CHILD, &[]);
+    assert!(tab.may_fullscreen());
+    respond(&tab, CHILD, &[("Permissions-Policy".into(), "fullscreen=()".into())]);
+    assert!(!tab.may_fullscreen());
+    let tab = delegating(owner(None), "fullscreen", false);
+    respond(&tab, CHILD, &[]);
+    assert!(tab.may_fullscreen());
+    respond(&tab, FOREIGN, &[]);
+    assert!(!tab.may_fullscreen(), "another site");
+    for refused in [delegating(owner(Some("fullscreen=()")), "fullscreen *", true), delegating(Sender::default(), "fullscreen *", true)] {
+        respond(&refused, CHILD, &[]);
+        assert!(!refused.may_fullscreen());
+    }
+}

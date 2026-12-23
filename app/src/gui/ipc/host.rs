@@ -1475,6 +1475,12 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 FromContent::State(mut state) => {
                     // The blocker runs here: the count is the browser's.
                     state.blocked = entry.blocked_here();
+                    // So is the permission of an embedded document to cover
+                    // the screen: its renderer only asks.
+                    if entry.embedded.as_ref().is_some_and(|embedded| !embedded.may_fullscreen()) {
+                        state.fullscreen = false;
+                        state.orientation = Default::default();
+                    }
                     *lock(&entry.last_state) = state;
                     (entry.sink)(tab, epoch, FromContent::State(state));
                 }
@@ -4463,8 +4469,12 @@ pub(crate) mod tests {
     }
 
     fn add_tab_with(process: &Arc<Process>, tab: u64, epoch: u64, sink: Sink) -> Arc<TabEntry> {
+        add_entry(process, tab, epoch, sink, None)
+    }
+
+    fn add_entry(process: &Arc<Process>, tab: u64, epoch: u64, sink: Sink, embedded: Option<frame_gate::EmbeddedTab>) -> Arc<TabEntry> {
         let entry = Arc::new(TabEntry {
-            embedded: None,
+            embedded,
             sink,
             binding: None,
             host: None,
@@ -5999,6 +6009,25 @@ pub(crate) mod tests {
         lock(&entry.settings).block_trackers = false;
         assert!(tab_fetcher.request(&script(&page)).is_ok());
         assert_eq!(entry.blocked_here(), 1);
+    }
+
+    #[test]
+    fn an_embedded_renderer_cannot_claim_fullscreen_it_was_not_given() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (sink, states) = sink();
+        let params = crate::gui::ipc::embedding::Embedding {
+            name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            scripts_disabled: false, forms_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+        };
+        add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
+        let raw = Raw::new(end);
+        let claimed = PageState { editing: true, fullscreen: true, orientation: crate::gui::content::OrientationLock::Landscape, ..PageState::default() };
+        raw.send(&ToBrowser::FromTab { tab: 1, epoch: 1, msg: FromContent::State(claimed) });
+        let Some(FromContent::State(s)) = until(&states, 10, |m| matches!(m, FromContent::State(_))) else { panic!("a state") };
+        assert!(s.editing);
+        assert!(!s.fullscreen);
+        assert_eq!(s.orientation, Default::default());
     }
 
     #[test]

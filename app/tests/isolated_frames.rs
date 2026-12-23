@@ -808,6 +808,7 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             parent.postMessage('landed','$A');
             </script>"#.into(),
         "/again" => AGAIN.into(),
+        path if path.starts_with("/fs-") => fullscreen_route(path).unwrap(),
         path if path.starts_with("/policy-") => {
             let (extra, body) = policy_route(path).unwrap();
             headers = extra;
@@ -869,6 +870,36 @@ fn policy_route(path: &str) -> Option<(&'static str, String)> {
         "mid" => probe(r#"<iframe allow="camera; autoplay; microphone" src="$C/policy-leaf"></iframe><iframe src="$C/policy-bare"></iframe>"#),
         _ => probe(""),
     }
+}
+
+/// A framed player: a click asks for fullscreen. Tells the top whether it is
+/// fullscreen, how wide it is, and when it is refused.
+const PLAYER: &str = r#"<!doctype html><body style="margin:0"><button style="display:block;width:300px;height:150px">play</button><script>
+var name = location.pathname.slice('/fs-'.length);
+var tell = (what, value) => top.postMessage([name, what, String(value)], '*');
+document.querySelector('button').addEventListener('click', () => document.documentElement.requestFullscreen().catch(() => {}));
+document.addEventListener('fullscreenchange', () => tell('full', document.fullscreenElement !== null));
+document.addEventListener('fullscreenerror', () => tell('refused', true));
+addEventListener('resize', () => tell('width', innerWidth));
+addEventListener('message', e => { if (e.data === 'move') location.href = '$C/fs-next'; });
+tell('ready', true);
+</script>"#;
+
+const PLAYER_OWNER: &str = r#"<!doctype html><style>body{margin:0}iframe{display:block;width:300px;height:150px;border:0}</style>
+<script>
+window.seen = {};
+addEventListener('message', e => { seen[e.data[0] + '.' + e.data[1]] = e.data[2]; });
+window.full = () => document.fullscreenElement ? document.fullscreenElement.id : 'none';
+</script><body>"#;
+
+fn fullscreen_route(path: &str) -> Option<String> {
+    Some(match path.strip_prefix("/fs-")? {
+        "owner" => format!(r#"{PLAYER_OWNER}<iframe id="granted" allow="autoplay; fullscreen" allowfullscreen src="$B/fs-granted"></iframe>
+            <iframe id="denied" src="$B/fs-denied"></iframe>"#),
+        "nested" => format!(r#"{PLAYER_OWNER}<iframe id="mid" allowfullscreen src="$B/fs-mid"></iframe>"#),
+        "mid" => r#"<!doctype html><body style="margin:0"><iframe allowfullscreen style="border:0;width:300px;height:150px" src="$C/fs-leaf"></iframe>"#.into(),
+        _ => PLAYER.into(),
+    })
 }
 
 fn video_document(clip: &str, mime: &str) -> String {
@@ -2014,5 +2045,50 @@ wait-load 20
 wait-eval window.reports.length 1
 expect-frames 1
 expect-eval window.reports.join() header:autoplay"#;
+    loopback_session(script, 12, |_| {});
+}
+
+/// A player in another process goes fullscreen through the browser: only a
+/// granted one, at every level, and the frame element does not outlive it.
+#[test]
+fn desktop_isolated_frames_fullscreen_only_when_delegated() {
+    let script = r#"open $A/fs-owner
+wait-load 20
+wait-eval window.seen['granted.ready']+window.seen['denied.ready'] truetrue
+expect-frames 2
+shot before
+click 60 225
+wait-eval window.seen['denied.refused'] true
+expect-eval window.full() none
+click 60 75
+wait-eval window.full() granted
+wait-eval window.seen['granted.full'] true
+wait-eval Number(window.seen['granted.width'])===innerWidth true
+key Escape
+wait-eval window.seen['granted.full'] false
+wait-eval window.full() none
+shot again
+click 60 75
+wait-eval window.full()+window.seen['granted.full'] grantedtrue
+eval document.exitFullscreen();true
+wait-eval window.full() none
+wait-eval window.seen['granted.full'] false
+shot third
+click 60 75
+wait-eval window.full()+window.seen['granted.full'] grantedtrue
+eval document.getElementById('granted').contentWindow.postMessage('move','$B');true
+wait-eval window.seen['next.ready'] true
+wait-eval window.full() none
+open $A/fs-nested
+wait-load 20
+wait-eval window.seen['leaf.ready'] true
+expect-frames 2
+shot nested
+click 60 75
+wait-eval window.full() mid
+wait-eval window.seen['leaf.full'] true
+wait-eval Number(window.seen['leaf.width'])===innerWidth true
+eval document.exitFullscreen();true
+wait-eval window.seen['leaf.full'] false"#;
     loopback_session(script, 12, |_| {});
 }

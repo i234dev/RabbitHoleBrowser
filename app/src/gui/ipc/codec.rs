@@ -1471,6 +1471,8 @@ impl Encode for ToContent {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::FrameGrant(features) => { w.tag(47); features.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::RemoteFullscreen { id, navigation, on } => { w.tag(48); id.encode(w); navigation.encode(w); on.encode(w); }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::Throttle(on) => { w.tag(42); on.encode(w); }
             ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => {
                 w.tag(43);
@@ -1609,6 +1611,8 @@ impl Decode for ToContent {
                 if features & !rabbithole_engine::ALL_FEATURES != 0 { return Err(WireError::Invalid("frame features")); }
                 ToContent::FrameGrant(features)
             }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            48 => ToContent::RemoteFullscreen { id: u64::decode(r)?, navigation: u64::decode(r)?, on: bool::decode(r)? },
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1804,6 +1808,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteSiblings { .. } => 46,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FrameGrant(_) => 47,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteFullscreen { .. } => 48,
             T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
             #[cfg(test)] T::RepaintEveryScroll => 255,
@@ -1811,7 +1816,7 @@ mod tests {
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 48 } else { 43 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 49 } else { 43 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1900,6 +1905,8 @@ mod tests {
             },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::FrameGrant(rabbithole_engine::ALL_FEATURES),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            T::RemoteFullscreen { id: 8, navigation: 12, on: true },
         ]
     }
 

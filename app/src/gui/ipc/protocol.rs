@@ -1282,6 +1282,7 @@ mod tests {
             origin_sandboxed: false,
             frame_policy: Vec::new(),
             containers: Vec::new(),
+            fullscreen: false,
         };
         let placement = RemoteFrame {
             id: 12,

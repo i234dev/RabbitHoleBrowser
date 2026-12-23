@@ -348,6 +348,7 @@ impl Encode for Snapshot {
             frame.forms_disabled.encode(w);
             frame.origin_sandboxed.encode(w);
             frame.frame_policy.encode(w);
+            frame.fullscreen.encode(w);
             w.len(frame.containers.len());
             for container in &frame.containers {
                 container.allow.encode(w);
@@ -422,10 +423,11 @@ impl Decode for Snapshot {
             let count = r.len(8)?;
             if count > 16 { return Err(WireError::Invalid("remote frame policies")); }
             let frame_policy = (0..count).map(|_| read_text(r, 4096)).collect::<Result<Vec<_>, _>>()?;
+            let fullscreen = bool::decode(r)?;
             let count = r.len(3)?;
             if count > ancestors.len() { return Err(WireError::Invalid("remote frame containers")); }
             let containers = (0..count).map(|_| read_container(r)).collect::<Result<Vec<_>, _>>()?;
-            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy, containers };
+            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy, containers, fullscreen };
             if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
             frames.push(frame);
         }

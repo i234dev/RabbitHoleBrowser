@@ -6,6 +6,7 @@ use super::{lock, policy::{NetPlan, Scope}, FetchError, Request, ToContent, Url}
 use crate::gui::ipc::embedding::{self, Embedding, Sender};
 use rabbithole_engine::{FeatureSet, ALL_FEATURES};
 use rabbithole_engine::net::{cors, mime::is_http_token, Destination, RedirectHandoff, RequestMode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn denied() -> FetchError {
@@ -47,6 +48,7 @@ pub(super) struct EmbeddedTab {
     grant: Mutex<Grant>,
     /// The permissions policy of the approved document. Nothing until then.
     document: Mutex<Sender>,
+    fullscreen: AtomicBool,
 }
 
 /// The joined `Permissions-Policy` header, as the engine reads it.
@@ -88,7 +90,7 @@ impl DocumentPolicy {
 
 impl EmbeddedTab {
     pub(super) fn new(params: Embedding) -> Self {
-        Self { params, grant: Mutex::default(), document: Mutex::default() }
+        Self { params, grant: Mutex::default(), document: Mutex::default(), fullscreen: AtomicBool::new(false) }
     }
 
     pub(super) fn top(&self) -> Option<Url> {
@@ -131,13 +133,22 @@ impl EmbeddedTab {
         lock(&self.document).clone()
     }
 
+    /// May the approved document cover the screen?
+    pub(super) fn may_fullscreen(&self) -> bool {
+        self.fullscreen.load(Ordering::Relaxed)
+    }
+
     /// Decide what the frames above give the document at `url`, from the
     /// browser's record of the owner and its report of the frame elements.
     fn delegate(&self, url: &Url, headers: &[(String, String)]) -> FeatureSet {
         let delegation = &self.params.delegation;
         let granted = rabbithole_engine::delegated_features(delegation.owner.granted, delegation.owner.header.as_deref(),
             &delegation.containers, &self.params.ancestors, &url.origin());
-        *lock(&self.document) = Sender { granted, header: policy_header(headers) };
+        let header = policy_header(headers);
+        let own = rabbithole_engine::own_features(granted, header.as_deref(), &url.origin());
+        let fullscreen = rabbithole_engine::feature_bit("fullscreen").is_some_and(|(bit, _)| own & bit != 0);
+        self.fullscreen.store(fullscreen, Ordering::Relaxed);
+        *lock(&self.document) = Sender { granted, header };
         granted
     }
 

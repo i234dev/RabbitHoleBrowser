@@ -1126,6 +1126,17 @@ impl ScriptHost {
         })
     }
 
+    /// Make the frame element `node` fullscreen, or end that, on behalf of
+    /// the document in it, with the events of the fullscreen steps.
+    pub fn frame_fullscreen(&mut self, env: &mut dyn HostEnv, node: NodeId, on: bool) {
+        self.enter(env, |realm| {
+            let Some(f) = state().borrow().factories.get("frameFullscreen").cloned() else { return };
+            let element = host::wrap(realm, host::NodeRef::main(node));
+            host::call_logged(realm, &f, Value::Undefined, &[element, Value::Bool(on)], "fullscreen");
+            shadow::flush(realm);
+        })
+    }
+
     /// Run a request from a same-origin ancestor's realm in this realm
     /// (see [`FrameCall`]). Microtasks it queues run at the caller's next
     /// microtask checkpoint ([`HostEnv::frame_checkpoint`]).

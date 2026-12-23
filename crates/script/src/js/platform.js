@@ -536,6 +536,21 @@
     const on = fsTop(g.document) !== null;
     if (on !== fsEscapeOn) { fsEscapeOn = on; (on ? g.addEventListener : g.removeEventListener).call(g, 'keydown', fsEscape, true); }
   }
+  // The engine's side of a frame's fullscreen: its element follows the
+  // document in it (which lives in another process, or has gone away).
+  N.setFactory('frameFullscreen', (el, on) => {
+    let doc = el.ownerDocument;
+    if (on) {
+      if (el.isConnected && fsTop(doc) !== el) { N.fullscreenState(el, true); fsPending.push(['fullscreenchange', el, doc]); fsTrack(doc); }
+      return;
+    }
+    while (el && fsList(doc).includes(el)) {
+      N.fullscreenState(el, false); fsPending.push(['fullscreenchange', el, doc]); fsTrack(doc);
+      if (fsList(doc).length) break;
+      let w = doc.defaultView;
+      try { el = w && w.frameElement; doc = el && el.ownerDocument; } catch (_) { el = null; }
+    }
+  });
   method(g.Document, 'webkitExitFullscreen', function () { return this.exitFullscreen(); }, true);
   method(g.Element, 'webkitRequestFullscreen', function () { return this.requestFullscreen(); }, true);
   // Video elements: the older WebKit video fullscreen API.

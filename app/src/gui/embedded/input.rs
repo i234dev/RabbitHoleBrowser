@@ -404,6 +404,14 @@ impl Tree {
     /// True consumes the event, including stale input. Only lifecycle
     /// notifications are broadcast. Tab actions stay with the root.
     pub(in crate::gui) fn route(&self, msg: &ToContent, scroll: Point, root: Option<&ContentHandle>) -> bool {
+        // Leaving another process's fullscreen never depends on it: the
+        // browser takes Escape and unfullscreens the whole page.
+        if let ToContent::Key(key) = msg {
+            if key.key == "Escape" && self.covering().is_some() {
+                if key.pressed { self.exit_fullscreen(root); }
+                return true;
+            }
+        }
         match msg {
             ToContent::SetActive(_) | ToContent::Settings(_) | ToContent::TrimMemory
             | ToContent::Settle | ToContent::MemReport(_) => {

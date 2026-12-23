@@ -178,6 +178,10 @@ pub enum ToContent {
     /// got from the frames above; sent before its response.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     FrameGrant(rabbithole_engine::FeatureSet),
+    /// The document in this remote frame is (or no longer is) fullscreen:
+    /// its element here follows.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    RemoteFullscreen { id: u64, navigation: u64, on: bool },
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -701,6 +705,16 @@ impl ContentHandle {
     pub fn busy_since(&self) -> Option<u64> {
         let since = self.busy.load(Ordering::Relaxed);
         (since != 0).then_some(since)
+    }
+}
+
+#[cfg(test)]
+impl ContentHandle {
+    /// A handle nothing serves: the test reads what was sent to it.
+    pub(in crate::gui) fn detached(tab_id: u64, epoch: u64, site: Option<String>) -> (ContentHandle, impl Fn() -> Vec<ToContent>) {
+        let (tx, rx) = channel();
+        let handle = ContentHandle { tab_id, epoch, recovery_url: None, tx, busy: Arc::default(), window_context: None, renderer_pid: None, site, admission_rejected: false };
+        (handle, move || rx.try_iter().filter_map(|m| match m { Inbox::Ui(msg) => Some(msg), _ => None }).collect())
     }
 }
 

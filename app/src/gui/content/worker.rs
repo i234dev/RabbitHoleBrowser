@@ -1277,6 +1277,14 @@ impl Worker {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::FrameGrant(features) => self.engine.set_remote_grant(features),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::RemoteFullscreen { id, navigation, on } => {
+                let Some(page) = self.page.as_mut() else { return };
+                if self.engine.set_remote_frame_fullscreen(page, id, navigation, on) {
+                    self.dirty = true;
+                    self.after_script_activity();
+                }
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteSiblings { origin, peers } => self.engine.set_remote_siblings(origin, peers),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteMessage { message, origin } => {

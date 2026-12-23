@@ -24,6 +24,7 @@ fn frame(id: u64) -> RemoteFrame {
         origin_sandboxed: false,
         frame_policy: Vec::new(),
         containers: Vec::new(),
+        fullscreen: false,
     }
 }
 
@@ -468,12 +469,13 @@ fn frame_containers_round_trip_within_bounds_and_the_sender_is_never_on_the_wire
         allow: Some("autoplay; fullscreen".into()), allowfullscreen: true,
         declared_origin: TOP.into(), header: Some("camera=()".into()),
     };
-    let with = |containers: Vec<FrameContainer>| RemoteFrame { containers, ..frame(1) };
+    let with = |containers: Vec<FrameContainer>| RemoteFrame { containers, fullscreen: true, ..frame(1) };
     let mut sent = snapshot(vec![with(vec![good.clone(), FrameContainer { declared_origin: "null".into(), ..Default::default() }])]);
     // A renderer's idea of what it holds is not transported.
     sent.sender = Sender { granted: u64::MAX, header: Some("camera=*".into()) };
     let got = from_bytes::<Snapshot>(&to_bytes(&sent)).unwrap();
     assert_eq!(got.frames[0].containers, sent.frames[0].containers);
+    assert!(got.frames[0].fullscreen);
     assert_eq!(got.sender, Sender::default());
     for bad in [
         vec![good.clone(); 3],

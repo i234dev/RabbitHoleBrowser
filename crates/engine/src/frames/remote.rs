@@ -282,6 +282,8 @@ pub struct RemoteFrame {
     /// The frame elements from this one up to the owner's root, nearest
     /// first: the browser decides the permissions policy from them.
     pub containers: Vec<FrameContainer>,
+    /// The frame element is fullscreen in the owner.
+    pub fullscreen: bool,
 }
 
 /// The child addresses an ancestor with (0, 0). In an ancestor's renderer,
@@ -758,7 +760,61 @@ impl Engine {
         out.relayout = true;
     }
 
+    /// The document in frame `i` is about to go: its element does not stay
+    /// fullscreen for the next one.
+    pub(super) fn leave_frame_fullscreen(&self, page: &mut Page, i: usize) {
+        let frame = &mut page.frames.children[i];
+        if std::mem::take(&mut frame.implied_fullscreen) || frame.page.as_ref().is_some_and(|p| p.fullscreen_active()) {
+            let node = frame.node;
+            self.set_element_fullscreen(page, node, false);
+        }
+    }
+
+    fn set_element_fullscreen(&self, page: &mut Page, node: NodeId, on: bool) {
+        if !on && !page.doc.is_fullscreen(node) { return; }
+        if self.scripting { self.ensure_script_host(page); }
+        if let Some(mut host) = page.script.host.take() {
+            let mut env = crate::scripting::EngineEnv { engine: self, page };
+            host.realm().begin_task();
+            host.frame_fullscreen(&mut env, node, on);
+            host.run_jobs(&mut env);
+            host.realm().set_deadline(None);
+            page.script.host = Some(host);
+        } else if !on || page.doc.is_connected(node) {
+            page.doc.set_fullscreen(node, on);
+        }
+        self.restyle(page);
+    }
+
+    /// The browser shows (or no longer shows) a frame of another process
+    /// fullscreen: the frame element and the containers of its local
+    /// ancestors follow. Returns false for a frame that is gone.
+    pub fn set_remote_frame_fullscreen(&self, page: &mut Page, id: u64, navigation: u64, on: bool) -> bool {
+        self.remote_frame_fullscreen(page, id, navigation, on).is_some()
+    }
+
+    /// Returns whether the container of `page` is to follow too.
+    fn remote_frame_fullscreen(&self, page: &mut Page, id: u64, navigation: u64, on: bool) -> Option<bool> {
+        let found = page.frames.children.iter().position(|c| c.id == id && c.remote_navigation() == Some(navigation));
+        let (i, follow) = match found {
+            Some(i) => (i, true),
+            None => {
+                let i = page.frames.children.iter().position(|c| c.page.as_ref().is_some_and(|p| find_frame_page(p, id)))?;
+                let follow = self.with_child(page, i, |child| self.remote_frame_fullscreen(child, id, navigation, on)).flatten()?;
+                (i, follow)
+            }
+        };
+        if !follow { return Some(false); }
+        let node = page.frames.children[i].node;
+        self.set_element_fullscreen(page, node, on);
+        page.frames.children[i].implied_fullscreen = on && page.doc.is_fullscreen(node);
+        // Leaving: the containers above go only while nothing else of this
+        // document stays fullscreen.
+        Some(on || page.doc.fullscreen.is_empty())
+    }
+
     pub(super) fn discard_frame_document(&self, page: &mut Page, i: usize) {
+        self.leave_frame_fullscreen(page, i);
         let frame = &mut page.frames.children[i];
         let id = frame.id;
         frame.pending = None;
@@ -897,6 +953,7 @@ impl Page {
                     rect, clip, anchor, interactive, warped, ancestors: ancestor_origins_of(self),
                     scripts_disabled: remote.scripts_disabled, forms_disabled: remote.forms_disabled, origin_sandboxed: remote.origin_sandboxed,
                     containers: self.frame_containers(frame.node, outer),
+                    fullscreen: self.doc.is_fullscreen(frame.node),
                 });
             } else if let Some(local) = &frame.page {
                 // Only the renderer root's scroll is controlled by the
