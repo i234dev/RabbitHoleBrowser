@@ -985,6 +985,7 @@ mod tests {
         assert!(result.unwrap_err().contains("Content Security Policy"));
         let violations = host.set_worker_graph_csp(None);
         assert_eq!(violations.len(), 1);
-        assert_eq!(violations[0].1, target);
+        // The report names what was asked for, not where the redirect led.
+        assert_eq!(violations[0].1, request.url);
     }
 }
