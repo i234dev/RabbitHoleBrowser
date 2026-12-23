@@ -1,0 +1,191 @@
+//! What the browser itself knows about each tab's document: what it asked the
+//! tab to load, what committed there, and whether the user touched it lately.
+//! A renderer's word on who it is or where it is gets held against this.
+
+use super::*;
+use crate::profile::EntrySource;
+use rabbithole_engine::net::{CacheMode, Destination, Initiator};
+
+/// How long input counts as a user activation.
+const ACTIVATION: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(super) struct DocumentState {
+    /// The committed document's URL, as the browser accepted it.
+    committed: Option<Url>,
+    /// The load the browser last sent the tab and has not seen commit.
+    issued: Option<Request>,
+    /// The top-level request the browser ran for the tab since.
+    loading: Option<Request>,
+    /// Where the response it delivered came from.
+    delivered: Option<Url>,
+    /// Who asked for the committed document.
+    source: Option<EntrySource>,
+    input: Option<Instant>,
+}
+
+fn same_target(a: &Url, b: &Url) -> bool {
+    a.without_fragment().to_string() == b.without_fragment().to_string()
+}
+
+fn form_body(request: &Request) -> bool {
+    request.body.as_ref().is_some_and(|body| {
+        let kind = body.content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        matches!(kind.as_str(), "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain")
+    })
+}
+
+impl DocumentState {
+    /// A message the browser sends the tab.
+    pub(super) fn sent(&mut self, msg: &ToContent) {
+        let own = |url: Url| Request::get(url).from_client(Initiator::Browser);
+        let issued = match msg {
+            ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } if request.url.scheme != "javascript" => request.clone(),
+            ToContent::LoadHtml { url, .. } => own(url.clone()),
+            // Documents the renderer writes itself when asked to.
+            ToContent::ShowText => own(crate::gui::about_page("text")),
+            ToContent::ShowReader { source, .. } => match Url::parse(&crate::gui::reader_page::address(source)) {
+                Some(url) => own(url),
+                None => return,
+            },
+            ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } => {
+                self.input = Some(Instant::now());
+                return;
+            }
+            _ => return,
+        };
+        self.issued = Some(issued);
+        self.loading = None;
+        self.delivered = None;
+    }
+
+    pub(super) fn delivered(&mut self, url: &Url) {
+        self.delivered = Some(url.clone());
+    }
+
+    /// May the renderer speak for `url`: the committed origin, or a site its
+    /// process is for.
+    fn believes(&self, url: &Url, scope: &Scope) -> bool {
+        let origin = url.origin();
+        self.committed.as_ref().is_some_and(|c| origin != "null" && c.origin() == origin)
+            || (scope.restrict && scope.hosts(url))
+    }
+
+    /// The request the browser makes for what the renderer's `source` asks of
+    /// its own document: method, address and form, and nothing it could not
+    /// have known for itself.
+    pub(super) fn rebuild(&self, source: &Request, scope: &Scope) -> Request {
+        let post = source.method == "POST" && form_body(source);
+        let mut request = Request::new(if post { "POST" } else { "GET" }, source.url.clone());
+        if post {
+            request.body = source.body.clone();
+        }
+        if matches!(source.cache, CacheMode::Reload | CacheMode::NoCache) {
+            request.cache = source.cache;
+        }
+        request.referrer_policy = source.referrer_policy;
+        let own = self.committed.as_ref().map_or_else(Initiator::default, |url| {
+            if Initiator::is_browser_page(url) { Initiator::Browser } else { Initiator::of(url) }
+        });
+        request.set_client(match source.client() {
+            Initiator::Page(url) if self.believes(url, scope) => source.client().clone(),
+            Initiator::Opaque(from) => Initiator::Opaque(from.clone().filter(|url| self.believes(url, scope)).or_else(|| own.creator().cloned())),
+            _ => own,
+        });
+        request.referer = source.referer.as_ref().and_then(|claimed| {
+            Some(claimed.clone()).filter(|url| self.believes(url, scope)).or_else(|| self.committed.clone().filter(Url::is_http))
+        });
+        let touched = self.input.is_some_and(|at| at.elapsed() < ACTIVATION);
+        request.user_activation = source.user_activation && touched;
+        request
+    }
+
+    /// The top-level request to run for the renderer's `source`: the one the
+    /// browser sent the tab when it is that navigation, else a rebuilt one.
+    pub(super) fn fetch_for(&mut self, source: &Request, scope: &Scope) -> Request {
+        let issued = self.issued.as_ref().filter(|issued| issued.method == source.method && same_target(&issued.url, &source.url));
+        let mut request = match issued {
+            Some(issued) => {
+                let mut request = issued.clone();
+                if matches!(source.cache, CacheMode::Reload | CacheMode::NoCache) {
+                    request.cache = source.cache;
+                }
+                request
+            }
+            None => self.rebuild(source, scope),
+        };
+        request.dest = Destination::Document;
+        self.loading = Some(request.clone());
+        request
+    }
+
+    /// Whether the tab may show `url` as its document.
+    pub(super) fn may_show(&self, url: &Url, scope: &Scope) -> bool {
+        let named = self.issued.iter().chain(&self.loading).map(|r| &r.url).chain(&self.delivered).any(|u| same_target(u, url));
+        let shown = self.committed.as_ref().is_some_and(|c| same_target(c, url));
+        match url.scheme.as_str() {
+            "about" => named || shown || url.path == "blank",
+            "http" | "https" | "blob" => {
+                !scope.restrict || named || self.believes(url, scope)
+                    || self.issued.as_ref().is_some_and(|r| r.url.origin() == url.origin())
+            }
+            "file" => named || shown || policy::allow_file(scope),
+            // Content the document made itself, with an origin of its own.
+            "data" => true,
+            _ => named || shown,
+        }
+    }
+
+    /// A window's address and origin as the renderer reports them.
+    pub(super) fn claims_hold(&self, url: &Url, origin: &str, scope: &Scope) -> bool {
+        let blank = url.scheme == "about" && url.path == "blank";
+        // A blank document takes the origin the browser gave it.
+        blank || self.may_show(url, scope)
+            && (origin == "null" || origin == url.origin() || matches!(url.scheme.as_str(), "about" | "file"))
+    }
+
+    /// The renderer reports `url` committed: who asked for it, by the
+    /// browser's record, or None when the tab was never given that address.
+    pub(super) fn commit(&mut self, url: &Url, scope: &Scope) -> Option<EntrySource> {
+        if !self.may_show(url, scope) {
+            return None;
+        }
+        let issued = self.issued.take().filter(|r| same_target(&r.url, url));
+        let fetched = self.loading.take().filter(|r| same_target(self.delivered.as_ref().unwrap_or(&r.url), url));
+        let source = match fetched.or(issued) {
+            Some(request) => EntrySource::of(&request),
+            // Nothing was asked for: the same document keeps its source, any
+            // other descends from the one before it and is never the user's.
+            None => match &self.committed {
+                Some(c) if same_target(c, url) => self.source.clone(),
+                Some(c) if c.is_http() => Some(EntrySource { client: Initiator::of(c), referrer: None }),
+                _ => None,
+            }
+            .unwrap_or(EntrySource { client: Initiator::default(), referrer: None }),
+        };
+        self.delivered = None;
+        self.committed = Some(url.clone());
+        self.source = Some(source.clone());
+        Some(source)
+    }
+
+    /// An embedded document's commit, approved elsewhere.
+    pub(super) fn committed_embedded(&mut self, url: &Url) {
+        self.committed = Some(url.clone());
+    }
+
+    /// The document moved itself to `url` without loading: same origin only.
+    pub(super) fn moved(&mut self, url: &Url, scope: &Scope) -> bool {
+        let allowed = match &self.committed {
+            Some(c) => {
+                let origin = c.origin();
+                origin == url.origin() && (origin != "null" || same_target(c, url))
+            }
+            None => self.may_show(url, scope),
+        };
+        if allowed {
+            self.committed = Some(url.clone());
+        }
+        allowed
+    }
+}

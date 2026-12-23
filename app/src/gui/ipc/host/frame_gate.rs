@@ -286,6 +286,7 @@ impl Boundary {
             Some(child) => child.approve(url, headers).map(Some),
             None => {
                 lock(&entry.policy).delivered(url, headers);
+                lock(&entry.document).delivered(url);
                 Ok(None)
             }
         }
