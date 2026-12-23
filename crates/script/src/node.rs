@@ -1424,12 +1424,18 @@ fn script_integrity(n: NodeRef) -> Option<ScriptIntegrity> {
     })
 }
 
-/// Subresource Integrity for a script element's response (SRI §3.3.5):
-/// with hashes in its metadata, the response must be CORS-same-origin (same
-/// origin, or allowed by Access-Control-Allow-Origin for a `crossorigin`
-/// element) and match them.
+/// Subresource Integrity for a script element's response, for inserted
+/// scripts.
 fn integrity_ok(integrity: Option<&ScriptIntegrity>, resp: &rabbithole_net::Response) -> bool {
     let Some((metadata, crossorigin)) = integrity else { return true };
+    script_integrity_allows(metadata, crossorigin.is_some(), &with_env(|env| env.security_origin()), resp)
+}
+
+/// Whether a script element's integrity `metadata` lets `resp` run in a
+/// document of origin `origin` (SRI §3.3.5): with hashes in it, the response
+/// must be CORS-same-origin (same origin, or allowed by
+/// Access-Control-Allow-Origin for a `crossorigin` element) and match them.
+pub fn script_integrity_allows(metadata: &str, crossorigin: bool, origin: &str, resp: &rabbithole_net::Response) -> bool {
     let known = metadata.split_ascii_whitespace().any(|item| {
         let alg = item.split('-').next().unwrap_or("");
         ["sha256", "sha384", "sha512"].iter().any(|a| alg.eq_ignore_ascii_case(a))
@@ -1437,9 +1443,8 @@ fn integrity_ok(integrity: Option<&ScriptIntegrity>, resp: &rabbithole_net::Resp
     if !known {
         return true;
     }
-    let origin = with_env(|env| env.security_origin());
     // (A CORS request that was not allowed has already failed.)
-    if resp.url.scheme != "data" && resp.url.origin() != origin && crossorigin.is_none() {
+    if resp.url.scheme != "data" && resp.url.origin() != origin && !crossorigin {
         return false;
     }
     crate::webcrypto::integrity_matches(metadata, &resp.body)

@@ -55,6 +55,7 @@ fn main() {
             render_blocking: false,
             fetched: false,
             failed: false,
+            integrity: None,
         });
     }
     let t1b = std::time::Instant::now();
