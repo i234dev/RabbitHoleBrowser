@@ -182,6 +182,8 @@ pub struct Tab {
     pub pending: Option<Url>,
     /// The document that asked for `pending`; `None` for a restored session.
     pending_from: Option<Url>,
+    /// The request the document that opened this popup made for it.
+    pending_request: Option<Request>,
     /// Network id of the last request when the current document loaded.
     pub load_net_id: u64,
     pub status: u16,
@@ -209,6 +211,7 @@ impl Tab {
             opener: None,
             pending: None,
             pending_from: None,
+            pending_request: None,
             load_net_id: 0,
             status: 0,
             before_frame: None,
@@ -443,7 +446,7 @@ impl Agent {
             // Script and meta-refresh redirects are checked before loading too.
             self.check_navigation(&req.url, from.as_ref()).map_err(|e| format!("Navigation blocked: {e}"))?;
             let loaded = match req.url.scheme.as_str() {
-                "about" if req.url.path == "blank" => Ok(Loaded::Page(self.engine.loader.load_html("", req.url.clone(), vp))),
+                "about" if req.url.is_blank_document() => Ok(Loaded::Page(self.engine.loader.load_html("", req.url.clone(), vp))),
                 _ => self.engine.loader.load_request(&req, vp),
             };
             let loaded = match loaded {
@@ -562,7 +565,7 @@ impl Agent {
         }
     }
 
-    fn collect_side_effects(&mut self, ti: usize, from: &Url, dialogs: &[rabbithole_engine::Dialog], windows: &[Url]) {
+    fn collect_side_effects(&mut self, ti: usize, from: &Url, dialogs: &[rabbithole_engine::Dialog], windows: &[Request]) {
         let policy = self.tabs[ti].dialog_policy.clone();
         for d in dialogs {
             let answer = match d.kind {
@@ -582,12 +585,14 @@ impl Agent {
             };
             self.tabs[ti].events.push(format!("Dialog {}(\"{}\") → {answer}", d.kind, esc(&clip_text(&d.message, 200))));
         }
-        for u in windows {
+        for request in windows {
+            let u = &request.url;
             let opener = self.tabs[ti].id;
             let ctx = self.tabs[ti].ctx;
             let ni = self.new_tab(ctx);
             self.tabs[ni].pending = Some(u.clone());
             self.tabs[ni].pending_from = Some(from.clone());
+            self.tabs[ni].pending_request = Some(request.clone());
             self.tabs[ni].opener = Some(opener);
             let id = self.tabs[ni].id;
             self.tabs[ti].events.push(format!("New tab t{id} opened: {} (switch with tabs action=switch id={id})", short_url(&u.to_string())));
@@ -638,8 +643,9 @@ impl Agent {
     pub fn ensure_loaded(&mut self, ti: usize) -> Result<(), String> {
         if let Some(u) = self.tabs[ti].pending.take() {
             let from = self.tabs[ti].pending_from.take();
-            let client = from.as_ref().map_or(Initiator::Browser, Initiator::of);
-            self.navigate_request(ti, Request::get(u).from_client(client), true, true, false, 6, from)?;
+            let request = self.tabs[ti].pending_request.take().filter(|r| r.url == u)
+                .unwrap_or_else(|| { let client = from.as_ref().map_or(Initiator::Browser, Initiator::of); Request::get(u).from_client(client) });
+            self.navigate_request(ti, request, true, true, false, 6, from)?;
         }
         self.load_frames(ti);
         Ok(())

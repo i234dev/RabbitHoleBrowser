@@ -300,7 +300,7 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
         if let Some(id) = with_env(|env| env.open_aux_window(request)) {
             return if noopener { Ok(Value::Null) } else { crate::frames::window_for(realm, Some(id)) };
         }
-        if let Some(url) = url { with_env(|env| env.open_window(url)); }
+        if let Some(url) = url { with_env(|env| env.open_window(url, noreferrer)); }
         return Ok(Value::Null);
     };
     let request = with_env(|env| WindowOpenRequest {

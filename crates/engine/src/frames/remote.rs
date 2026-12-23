@@ -457,7 +457,7 @@ impl Engine {
 
     pub(super) fn frame_target_supported(&self, owner: &Page, target: &Url) -> bool {
         self.frame_isolation.is_none() || target.is_http() || match target.scheme.as_str() {
-            "about" => matches!(target.path.as_str(), "blank" | "srcdoc"),
+            "about" => target.is_inherited_document(),
             "blob" => target.origin() != "null" && target.origin() == origin_of(owner),
             _ => false,
         }

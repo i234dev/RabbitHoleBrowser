@@ -318,6 +318,10 @@ pub trait HostEnv {
     fn fetch_background_stream(&mut self, _req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         None
     }
+    /// Who this environment's requests are made for.
+    fn client(&mut self) -> rabbithole_net::Initiator {
+        rabbithole_net::Initiator::of(&self.document_url())
+    }
     /// Open a WebSocket (`new WebSocket(url, protocols)`); the bindings
     /// poll it from the event loop. `None` (default) = unsupported.
     fn open_websocket(&mut self, _url: Url, _protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
@@ -326,6 +330,14 @@ pub trait HostEnv {
     /// Open an EventSource (`new EventSource(url, {withCredentials})`);
     /// polled like WebSockets. `None` (default) = unsupported.
     fn open_event_source(&mut self, _url: Url, _with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
+        None
+    }
+    /// [`HostEnv::open_websocket`] for a client other than the document.
+    fn open_websocket_for(&mut self, _url: Url, _protocols: Vec<String>, _client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        None
+    }
+    /// [`HostEnv::open_event_source`] for a client other than the document.
+    fn open_event_source_for(&mut self, _url: Url, _with_credentials: bool, _client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
         None
     }
     /// The page's fetcher for media resources (range requests with the
@@ -470,7 +482,7 @@ pub trait HostEnv {
     /// contents on error, since the source may have written a partial result.
     fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()>;
     /// `window.open` / `target=_blank`.
-    fn open_window(&mut self, url: Url);
+    fn open_window(&mut self, url: Url, noreferrer: bool);
     /// Interaction state visible to DOM selector queries in an active document.
     fn selector_state(&mut self, _frame: Option<u64>) -> rabbithole_css::MatchState {
         rabbithole_css::MatchState::default()

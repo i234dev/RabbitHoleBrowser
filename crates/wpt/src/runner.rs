@@ -158,7 +158,7 @@ fn apply_click_navigation(engine: &Engine, page: &mut Page, up: PointerUp) {
     if up.outcome.navigation.is_some() {
         return;
     }
-    if let ClickAction::Navigate { url, new_tab: false } = up.action {
+    if let ClickAction::Navigate { url, new_tab: false, .. } = up.action {
         let current = page.location_url();
         if current.without_fragment() == url.without_fragment() && (current.fragment.is_some() || url.fragment.is_some()) {
             let push = current != url;

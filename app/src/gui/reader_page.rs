@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 
-use rabbithole_engine::net::Url;
+use rabbithole_engine::net::{Initiator, Url};
 use rabbithole_engine::reader::{self, Article};
 use rabbithole_engine::Page;
 
@@ -60,10 +60,11 @@ pub fn address(source: &Url) -> String {
     format!("about:reader?url={}", percent_encode(&source.to_string()))
 }
 
-/// The original page's URL from an `about:reader?url=...` address.
-pub fn source_of(about: &Url) -> Option<Url> {
+/// The original page's URL from an `about:reader?url=...` address that
+/// `client` asked for. Only the user reads a local file this way.
+pub fn source_of(about: &Url, client: &Initiator) -> Option<Url> {
     let v = super::pages::query_value(about.query.as_deref(), "url")?;
-    Url::parse(&v).filter(|u| matches!(u.scheme.as_str(), "http" | "https" | "file"))
+    Url::parse(&v).filter(|u| matches!(u.scheme.as_str(), "http" | "https") || (u.scheme == "file" && *client == Initiator::Browser))
 }
 
 const CSS_LIGHT: &str =
@@ -195,11 +196,14 @@ mod tests {
             (about.scheme.as_str(), about.path.as_str()),
             ("about", "reader")
         );
-        assert_eq!(source_of(&about).unwrap().to_string(), src.to_string());
+        assert_eq!(source_of(&about, &Initiator::Browser).unwrap().to_string(), src.to_string());
         assert!(
-            source_of(&Url::parse("about:reader?url=javascript%3Aalert(1)").unwrap()).is_none()
+            source_of(&Url::parse("about:reader?url=javascript%3Aalert(1)").unwrap(), &Initiator::Browser).is_none()
         );
-        assert!(source_of(&Url::parse("about:reader").unwrap()).is_none());
+        assert!(source_of(&Url::parse("about:reader").unwrap(), &Initiator::Browser).is_none());
+        let local = Url::parse(&address(&Url::parse("file:///a.html").unwrap())).unwrap();
+        assert!(source_of(&local, &Initiator::Browser).is_some());
+        assert!(source_of(&local, &Initiator::default()).is_none());
     }
 
     #[test]

@@ -132,12 +132,35 @@ impl WorkerEnv<'_> {
         if !self.detached {
             return None;
         }
-        let fetcher = self.outer.detached_fetcher()?;
-        // A navigation the worker passes on keeps who started it.
-        if req.mode != Some(rabbithole_net::RequestMode::Navigate) {
-            req.set_client(rabbithole_net::Initiator::of(&self.url));
+        self.name_client(req);
+        self.outer.detached_fetcher()
+    }
+}
+
+impl WorkerEnv<'_> {
+    /// A service worker's client is its own, whatever document runs it. A
+    /// `data:` worker is an opaque client of its own, one that descends
+    /// from the web page running it (which decides what counts as mixed
+    /// content). Any other worker shares its owner's.
+    fn own_client(&mut self) -> Option<rabbithole_net::Initiator> {
+        if self.detached {
+            return Some(rabbithole_net::Initiator::of(&self.url));
         }
-        Some(fetcher)
+        if self.url.scheme != "data" {
+            return None;
+        }
+        let creator = self.outer.client().creator().filter(|url| matches!(url.scheme.as_str(), "http" | "https")).cloned();
+        Some(rabbithole_net::Initiator::Opaque(creator))
+    }
+
+    fn name_client(&mut self, req: &mut Request) {
+        // A navigation a service worker passes on keeps who started it.
+        if self.detached && req.mode == Some(rabbithole_net::RequestMode::Navigate) {
+            return;
+        }
+        if let Some(client) = self.own_client() {
+            req.set_client(client);
+        }
     }
 }
 
@@ -149,6 +172,12 @@ impl HostEnv for WorkerEnv<'_> {
         self.service_worker.as_ref().and_then(|s| s.registry()).or_else(|| self.outer.service_worker_registry())
     }
     fn service_worker_scope(&self) -> Option<crate::ServiceWorkerScope> { self.service_worker.clone() }
+    fn client(&mut self) -> rabbithole_net::Initiator {
+        match self.own_client() {
+            Some(client) => client,
+            None => self.outer.client(),
+        }
+    }
     fn doc(&mut self) -> &mut Document {
         self.doc
     }
@@ -174,20 +203,24 @@ impl HostEnv for WorkerEnv<'_> {
     }
     fn set_scroll(&mut self, _x: f32, _y: f32) {}
     fn request_fetcher(&mut self, req: &mut Request) -> Option<rabbithole_net::Fetcher> {
-        if self.detached { None } else { self.outer.request_fetcher(req) }
+        if self.detached {
+            return None;
+        }
+        self.name_client(req);
+        self.outer.request_fetcher(req)
     }
     fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         self.outer.detached_fetcher()
     }
     fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
-        let Some(fetcher) = self.detached(&mut req) else { return self.outer.fetch(req) };
+        let Some(fetcher) = self.detached(&mut req) else { self.name_client(&mut req); return self.outer.fetch(req) };
         let started = std::time::Instant::now();
         let response = fetcher.request(&req).map_err(|e| e.to_string());
         crate::exclude_from_watchdog(started.elapsed());
         response
     }
     fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
-        let Some(fetcher) = self.detached(&mut req) else { return self.outer.fetch_background(req) };
+        let Some(fetcher) = self.detached(&mut req) else { self.name_client(&mut req); return self.outer.fetch_background(req) };
         if !req.url.is_http() {
             return None;
         }
@@ -198,7 +231,7 @@ impl HostEnv for WorkerEnv<'_> {
         Some(rx)
     }
     fn fetch_background_xhr(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
-        let Some(fetcher) = self.detached(&mut req) else { return self.outer.fetch_background_xhr(req) };
+        let Some(fetcher) = self.detached(&mut req) else { self.name_client(&mut req); return self.outer.fetch_background_xhr(req) };
         if !req.url.is_http() {
             return None;
         }
@@ -210,21 +243,33 @@ impl HostEnv for WorkerEnv<'_> {
         Some(rx)
     }
     fn fetch_background_stream(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
-        let Some(fetcher) = self.detached(&mut req) else { return self.outer.fetch_background_stream(req) };
+        let Some(fetcher) = self.detached(&mut req) else { self.name_client(&mut req); return self.outer.fetch_background_stream(req) };
         req.url.is_http().then(|| fetcher.fetch_api_stream_async(req))
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
         if let Some(fetcher) = self.detached.then(|| self.outer.detached_fetcher()).flatten() {
             return Some(rabbithole_net::WebSocket::connect(&fetcher, &url, &protocols, &rabbithole_net::Initiator::of(&self.url), None));
         }
-        self.outer.open_websocket(url, protocols)
+        match self.own_client() {
+            Some(client) => self.outer.open_websocket_for(url, protocols, &client),
+            None => self.outer.open_websocket(url, protocols),
+        }
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
         if let Some(fetcher) = self.detached.then(|| self.outer.detached_fetcher()).flatten() {
             let client = rabbithole_net::Initiator::of(&self.url);
             return Some(rabbithole_net::EventSource::connect(&fetcher, &url, with_credentials, Some(&self.url), &client, None));
         }
-        self.outer.open_event_source(url, with_credentials)
+        match self.own_client() {
+            Some(client) => self.outer.open_event_source_for(url, with_credentials, &client),
+            None => self.outer.open_event_source(url, with_credentials),
+        }
+    }
+    fn open_websocket_for(&mut self, url: Url, protocols: Vec<String>, client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        self.outer.open_websocket_for(url, protocols, client)
+    }
+    fn open_event_source_for(&mut self, url: Url, with_credentials: bool, client: &rabbithole_net::Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
+        self.outer.open_event_source_for(url, with_credentials, client)
     }
     fn navigate(&mut self, _url: Url, _replace: bool) {}
     fn cookies(&mut self) -> String {
@@ -268,7 +313,7 @@ impl HostEnv for WorkerEnv<'_> {
     fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         self.outer.random_bytes(buf)
     }
-    fn open_window(&mut self, _url: Url) {}
+    fn open_window(&mut self, _url: Url, _: bool) {}
     fn focus_node(&mut self, _node: Option<NodeId>) {}
     fn submit_form(&mut self, _form: NodeId, _submitter: Option<NodeId>) {}
     fn font_context(&mut self) -> Option<Rc<rabbithole_gfx::FontContext>> {
@@ -882,4 +927,46 @@ fn worker_info(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Val
     realm.set_str(Value::Object(o), "module", Value::Bool(module))?;
     realm.set_str(Value::Object(o), "closing", Value::Bool(closing))?;
     Ok(Value::Object(o))
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+    use crate::tests::MockEnv;
+    use rabbithole_net::Initiator;
+
+    /// A `data:` worker's sockets are opaque, and still those of the page
+    /// that runs it, also when that page's document URL is `about:srcdoc`.
+    #[test]
+    fn a_data_workers_sockets_descend_from_the_page_running_it() {
+        let parent = Url::parse_absolute("https://example.test/").unwrap();
+        let mut outer = MockEnv::new("");
+        outer.url = Url::parse_absolute("about:srcdoc").unwrap();
+        outer.client = Some(Initiator::Page(parent.clone()));
+        let mut doc = rabbithole_html::parse("");
+        let url = Url::parse_absolute("data:text/javascript,1").unwrap();
+        let mut worker = WorkerEnv { outer: &mut outer, doc: &mut doc, url, errors: Default::default(), service_worker: None, detached: false };
+        let socket = Url::parse_absolute("ws://insecure.test/").unwrap();
+        assert!(worker.open_websocket(socket.clone(), Vec::new()).is_none());
+        assert!(worker.open_event_source(socket, false).is_none());
+        drop(worker);
+        assert_eq!(outer.opened_for, Some(Initiator::Opaque(Some(parent))));
+    }
+
+    /// Nor does a service worker without a fetcher of its own ask as the
+    /// document that runs it.
+    #[test]
+    fn a_service_workers_client_is_its_own_without_a_fetcher() {
+        let mut outer = MockEnv::new("");
+        outer.url = Url::parse_absolute("https://page.test/").unwrap();
+        let mut doc = rabbithole_html::parse("");
+        let url = Url::parse_absolute("https://worker.test/sw.js").unwrap();
+        let mut worker = WorkerEnv { outer: &mut outer, doc: &mut doc, url: url.clone(), errors: Default::default(), service_worker: None, detached: true };
+        let mut request = Request::get(Url::parse_absolute("https://worker.test/data").unwrap());
+        assert!(worker.detached(&mut request).is_none());
+        assert_eq!(request.client(), &Initiator::of(&url));
+        assert!(worker.open_websocket(Url::parse_absolute("wss://worker.test/").unwrap(), Vec::new()).is_none());
+        drop(worker);
+        assert_eq!(outer.opened_for, Some(Initiator::of(&url)));
+    }
 }
