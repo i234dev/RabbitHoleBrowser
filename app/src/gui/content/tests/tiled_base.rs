@@ -268,8 +268,20 @@ fn a_change_of_the_page_while_the_background_rasters_never_shows_old_pixels() {
         Step::Eval("for (const d of document.querySelectorAll('p')) d.textContent='again'"),
     ];
     for (tab, dev) in [(1190, DEV1), (1200, DEV2)] {
-        // (Not 1500: that is half a device pixel at 2.625, where the row shown depends on where the canvas
-        // starts, and the two modes rest with different margins.)
-        both(tab, "change during prepaint", &text_page(), dev, &[Step::Burst(BURST), Step::Scroll(1500.1), Step::Burst(BURST), Step::Scroll(0.0)]);
+        both(tab, "change during prepaint", &text_page(), dev, &[Step::Burst(BURST), Step::Scroll(1500.0), Step::Burst(BURST), Step::Scroll(0.0)]);
+    }
+}
+
+/// 1500 and 900 CSS px are half a device pixel at 2.625: whichever row a
+/// canvas starts on, the same page row is shown.
+#[test]
+fn the_row_shown_does_not_depend_on_where_the_canvas_starts() {
+    let s = 2.625;
+    for scroll in [900.0, 1500.0, 700.0] {
+        let shown = (scroll * s as f32).round();
+        for row in 0..4000 {
+            let offset = super::super::frame::canvas_offset(row as f32 / s, scroll, s);
+            assert_eq!(row as f32 - offset, shown, "canvas from row {row} at scroll {scroll}");
+        }
     }
 }

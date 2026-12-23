@@ -289,8 +289,7 @@ fn blurred_header_page() -> String {
 
 #[test]
 fn a_sticky_blurred_header_travels_beside_the_tiles_not_as_a_canvas() {
-    // (1001.6, not 1001.5: the two transports rest with different margins, and at 1001.5 the blurred header
-    // then rounds some pixels one level apart at scale 2.625.)
+    // (1001.6: at 1001.5 the two differ, see `the_blurred_header_does_not_depend_on_where_the_canvas_starts`.)
     let steps = [Step::Scroll(137.3), Step::Scroll(421.7), Step::Scroll(1000.9), Step::Scroll(1001.6), Step::Scroll(50.5), Step::Scroll(0.0)];
     for (tab, dev) in [(1410, DEV1), (1420, DEV2)] {
         let shots = both(tab, "blurred header", &blurred_header_page(), dev, &steps);
@@ -302,6 +301,14 @@ fn a_sticky_blurred_header_travels_beside_the_tiles_not_as_a_canvas() {
             assert!(layer_kib <= 4 * header_kib + 256, "scale {}: step {i}: layers hold {layer_kib} KiB", dev.2);
         }
     }
+}
+
+/// The two transports rest with different margins, so their canvases start on
+/// different rows, and some pixels of the blurred header come out one level apart.
+#[test]
+#[ignore = "open: a backdrop blur over the page depends by one level on where the canvas starts"]
+fn the_blurred_header_does_not_depend_on_where_the_canvas_starts() {
+    both(1430, "blurred header at 1001.5", &blurred_header_page(), DEV2, &[Step::Scroll(1001.5)]);
 }
 
 fn canvas_empty(f: &Frame) -> bool {

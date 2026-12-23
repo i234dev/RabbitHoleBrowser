@@ -5138,7 +5138,7 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
     if background.a > 0 {
         below.fill_rect(Rect::new(0.0, 0.0, w as f32, height as f32), background);
     }
-    let at = (((origin.0 - scroll.0) * s).round(), ((origin.1 - scroll.1) * s).round());
+    let at = (((origin.0 - scroll.0) * s).round(), super::frame::canvas_offset(origin.1, scroll.1, s));
     // (The canvas is as wide as the viewport and starts at its left.)
     let dy = at.1 as i64;
     let width = w as usize;
@@ -5180,7 +5180,7 @@ fn viewport_below_tiles(tf: &super::tiles::TiledFrame, background: Color, origin
     if background.a > 0 {
         below.fill_rect(Rect::new(0.0, 0.0, w as f32, height as f32), background);
     }
-    let at = (((origin.0 - scroll.0) * s).round(), ((origin.1 - scroll.1) * s).round());
+    let at = (((origin.0 - scroll.0) * s).round(), super::frame::canvas_offset(origin.1, scroll.1, s));
     // (The canvas is as wide as the viewport and starts at its left.)
     tf.blit(0, &mut below, 0, at.1 as i32, (0, 0, w as i32, tf.tree.layers[0].size_dev.1 as i32));
     let area = Rect::new(0.0, 0.0, w as f32, height as f32);
