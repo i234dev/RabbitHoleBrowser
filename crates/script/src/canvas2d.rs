@@ -356,8 +356,9 @@ pub struct CanvasStore {
     next: u32,
     /// The pixel bytes each realm holds in bitmaps and patterns.
     held: HashMap<u64, Rc<Cell<u64>>>,
-    /// The budget gives way for the running operation: no collection was
-    /// possible, so what is charged may be garbage.
+    /// The budget gives way, up to twice its size, for the running
+    /// operation: no collection was possible, so what is charged may be
+    /// garbage.
     lenient: bool,
     /// Budgeted bytes added since the last collection seen, and how many
     /// collections had started by then.
@@ -440,10 +441,8 @@ impl CanvasStore {
     /// (the one about to be replaced).
     pub(crate) fn room(&self, owner: u64, except: Option<u32>) -> u64 {
         let replaced = except.and_then(|id| self.surfaces.get(&id)).and_then(|s| s.charge.as_ref()).map_or(0, |c| c.bytes);
-        if self.lenient {
-            return u64::MAX;
-        }
-        budget().saturating_sub(self.charged(owner).saturating_sub(replaced))
+        let limit = budget().saturating_mul(if self.lenient { 2 } else { 1 });
+        limit.saturating_sub(self.charged(owner).saturating_sub(replaced))
     }
 
     pub(crate) fn set_lenient(&mut self, lenient: bool) {

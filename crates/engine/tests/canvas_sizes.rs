@@ -223,16 +223,21 @@ fn a_resized_canvas_releases_its_pixels_at_once() {
 }
 
 /// No collection is possible while a native runs the callback: temporaries
-/// made there must still be had.
+/// made there must still be had, up to twice the budget. (There was no such
+/// ceiling before, and this test made more.) Each case starts from an empty
+/// budget: `settle` lets the last case's garbage be collected, which its own
+/// canvas, outside a callback, asks for.
 #[test]
 fn temporaries_inside_native_callbacks_are_not_refused() {
     let cases = r#"
-    map: () => Array.from({ length: 12 }).map(() => { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); return x.getImageData(0, 0, 1, 1).data[3] === 255; }).filter(Boolean).length,
-    forEach: () => { let read = 0; Array.from({ length: 12 }).forEach(() => { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; }); return read; },
-    sort: () => { let read = 0, n = 0; [3, 1, 2, 5, 4, 7, 6, 9, 8].sort((a, b) => { if (n++ < 12) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return a - b; }); return read; },
-    after: () => { let read = 0; for (let i = 0; i < 6; i++) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return read; },
+    map: () => Array.from({ length: 8 }).map(() => { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); return x.getImageData(0, 0, 1, 1).data[3] === 255; }).filter(Boolean).length,
+    forEach: async () => { await settle(); let read = 0; Array.from({ length: 8 }).forEach(() => { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; }); return read; },
+    sort: async () => { await settle(); let read = 0, n = 0; [3, 1, 2, 5, 4, 7, 6, 9, 8].sort((a, b) => { if (n++ < 8) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return a - b; }); return read; },
+    after: async () => { await settle(); let read = 0; for (let i = 0; i < 6; i++) { const x = new OffscreenCanvas(4096, 4096).getContext('2d'); x.fillRect(0, 0, 1, 1); read += x.getImageData(0, 0, 1, 1).data[3] === 255; } return read; },
 "#;
-    assert_eq!(run(&page(cases)), ["map:12", "forEach:12", "sort:12", "after:6"]);
+    let settle = "async function settle() { await new Promise(r => setTimeout(r, 0)); const c = new OffscreenCanvas(10, 10); c.getContext('2d'); c.width = 0; }\n";
+    let source = page(cases).replacen("async function main", &format!("{settle}async function main"), 1);
+    assert_eq!(run(&source), ["map:8", "forEach:8", "sort:8", "after:6"]);
 }
 
 /// Several GiB of bitmaps, canvases and patterns, made and dropped one after
@@ -381,3 +386,30 @@ const NAVIGATED_FRAME: &str = r#"
       return drawn;
     },
 "#;
+
+/// Where no collection is possible the budget gives way, but not without end:
+/// a callback that keeps what it makes is refused at twice the budget, with
+/// an exception, and the page goes on.
+#[test]
+fn a_callback_that_keeps_its_canvases_is_refused_at_twice_the_budget() {
+    let cases = r#"
+    kept: () => {
+      const bitmaps = [], refused = [];
+      Array.from({ length: 16 }).forEach(() => {
+        try { const c = new OffscreenCanvas(4096, 4096); c.getContext('2d'); bitmaps.push(c.transferToImageBitmap()); } catch (e) { refused.push(e.name); }
+      });
+      window.bitmaps = bitmaps;
+      return bitmaps.length + '/' + [...new Set(refused)].join('+');
+    },
+    after: () => { window.bitmaps.forEach(b => b.close()); const c = new OffscreenCanvas(4096, 4096).getContext('2d'); c.fillRect(0, 0, 1, 1); return c.getImageData(0, 0, 1, 1).data[3]; },
+"#;
+    rabbithole_script::take_canvas_peak();
+    let got = run(&page(cases));
+    let peak = rabbithole_script::take_canvas_peak();
+    let (kept, refused) = got[0].strip_prefix("kept:").and_then(|k| k.split_once('/')).unwrap_or_else(|| panic!("{got:?}"));
+    // (Each turn's canvas stays too: fewer than the eight that twice the
+    // budget would hold.)
+    assert!((1..8).contains(&kept.parse::<u32>().unwrap()) && refused == "InvalidStateError", "{got:?}");
+    assert!(peak <= 2 * BUDGET_BYTES, "{} MiB held", peak >> 20);
+    assert_eq!(got[1], "after:255");
+}
