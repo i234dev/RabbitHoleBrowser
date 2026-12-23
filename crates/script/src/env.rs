@@ -334,6 +334,12 @@ pub trait HostEnv {
     fn image_pixels(&mut self, _node: NodeId, _honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
+    /// HTML "origin-clean": whether the pixels [`HostEnv::image_pixels`]
+    /// gives for `node` may be read back by the document. `credentials` is
+    /// the element's CORS setting (`None` without `crossorigin`).
+    fn image_readable(&mut self, _node: NodeId, _credentials: Option<bool>) -> bool {
+        false
+    }
     /// The decoded source together with its intrinsic dimensions. A host
     /// that only supplies pixels has one pixel per source coordinate.
     fn canvas_image(&mut self, node: NodeId, honor_orientation: bool) -> Option<std::sync::Arc<rabbithole_gfx::Image>> {

@@ -444,6 +444,16 @@ fn preload_choice(doc: &Document, n: NodeId, vp: Viewport, dpr: f32, scripting: 
     Some(ImageChoice { url: non_empty(doc, n, "href")?.to_owned(), density: 1.0 })
 }
 
+/// The CORS setting of an image element's request (HTML "CORS settings
+/// attribute"): `None` without `crossorigin`, else whether it sends
+/// credentials.
+pub(crate) fn cors_credentials(doc: &Document, n: NodeId) -> Option<bool> {
+    if !doc.is_element(n, "img") {
+        return None;
+    }
+    doc.attr(n, "crossorigin").map(|value| value.eq_ignore_ascii_case("use-credentials"))
+}
+
 /// Choose what an image-bearing element (`img`, `input type=image`,
 /// `video poster`) should display for the viewport and pixel ratio.
 pub fn select_image(doc: &Document, n: NodeId, vp: Viewport, dpr: f32, scripting: bool, layout_width: Option<f32>) -> Option<ImageChoice> {
@@ -648,6 +658,8 @@ const IMAGE_FETCH_LIMIT: usize = 6;
 struct ImageBatch {
     loader: crate::Loader,
     hints: HashMap<String, (f32, f32)>,
+    /// URLs asked for with CORS, and whether with credentials.
+    cors: HashMap<String, bool>,
 }
 
 /// Keep the decoded image alive until the page handles the notification.
@@ -690,6 +702,8 @@ struct DetachedImage {
     source: Arc<rabbithole_gfx::image::ImageSource>,
     natural: (u32, u32),
     decoded: std::sync::Weak<Image>,
+    /// The response's answer to who may read the pixels.
+    access: Option<Arc<rabbithole_gfx::ImageAccess>>,
 }
 
 /// Per-page image bookkeeping (lives in [`Page`]).
@@ -833,7 +847,7 @@ impl ImageState {
             let worker = std::thread::Builder::new().spawn(move || {
                 // Release the queue lock before any network or decode work.
                 while let Some((url, batch)) = queue.upgrade().and_then(|q| q.lock().unwrap().next()) {
-                    let ready = batch.loader.fetch_image_on_worker(&url, &batch.hints);
+                    let ready = batch.loader.fetch_image_on_worker(&url, &batch.cors, &batch.hints);
                     if tx.send(ready).is_err() {
                         break;
                     }
@@ -1008,6 +1022,7 @@ impl Page {
             source: source.clone(),
             natural: (img.natural_width, img.natural_height),
             decoded: Arc::downgrade(img),
+            access: img.access.clone(),
         });
         self.images.remove(&n);
     }
@@ -1035,7 +1050,10 @@ impl Page {
                 }
             }
             full.map(|img| Arc::new((**img).clone().with_natural_size(saved.natural.0, saved.natural.1)))
-        }).or_else(|| saved.source.decode(saved.natural.0, saved.natural.1).map(Arc::new));
+        }).or_else(|| saved.source.decode(saved.natural.0, saved.natural.1).map(|image| match &saved.access {
+            Some(access) => image.with_access(access.clone()),
+            None => image,
+        }).map(Arc::new));
         if let Some(img) = decoded {
             self.images.insert(n, img);
             self.image_state.detached.remove(&n);
@@ -1233,6 +1251,8 @@ impl Engine {
         let forced = std::mem::take(&mut page.image_state.forced);
         let mut changed = false;
         let mut to_fetch: Vec<Url> = Vec::new();
+        let mut cors_urls: HashMap<String, bool> = HashMap::new();
+        let cors_loader = self.loader.bound_to_frames_of(page);
         // Elements waiting for each URL fetched now (their boxes give the
         // display size hints).
         let mut fetch_nodes: Vec<(NodeId, String)> = Vec::new();
@@ -1338,7 +1358,8 @@ impl Engine {
                 changed |= install(page, n, Some(None), request, false);
                 continue;
             }
-            match self.loader.cached_image(&request.url) {
+            let cors = cors_credentials(&page.doc, n);
+            match cors_loader.cached_image_for(&request.url, cors) {
                 Some(None) if environment_update => {
                     request.status = Status::Failed;
                     page.image_state.environment_reqs.insert(n, request);
@@ -1348,6 +1369,9 @@ impl Engine {
                     changed |= install(page, n, Some(result), request, document);
                 }
                 None => {
+                    if let Some(credentials) = cors {
+                        cors_urls.insert(request.url.clone(), credentials);
+                    }
                     if !page.image_state.in_flight.contains(&request.url) && !to_fetch.iter().any(|u| u.to_string() == request.url) {
                         to_fetch.push(url);
                     }
@@ -1433,7 +1457,7 @@ impl Engine {
                 }
             }
             let loader = self.loader.bound_to(page);
-            page.image_state.enqueue(to_fetch, ImageBatch { loader, hints });
+            page.image_state.enqueue(to_fetch, ImageBatch { loader, hints, cors: cors_urls });
         }
         changed
     }
@@ -1509,13 +1533,31 @@ impl Engine {
             .map(|(&node, request)| (node, request.clone()))
             .collect();
         let mut changed = bg_changed || variants;
+        // A CORS request that joined one already on its way asks again.
+        let cors_loader = self.loader.bound_to_frames_of(page);
+        let mut again: Vec<Url> = Vec::new();
+        let mut again_cors = HashMap::new();
         for (node, request) in ready {
+            let cached = self.loader.cached_image(&request.url);
+            if let Some(credentials) = cors_credentials(&page.doc, node).filter(|&c| cors_loader.needs_cors_request(cached.as_ref().and_then(|i| i.as_deref()), Some(c))) {
+                if let Some(url) = Url::parse_absolute(&request.url) {
+                    if page.image_state.in_flight.insert(request.url.clone()) {
+                        again.push(url);
+                    }
+                    again_cors.insert(request.url.clone(), credentials);
+                    continue;
+                }
+            }
             let document = self.loader.is_document_resource(&request.url);
             let removed = request.removed && self.can_drop_image_pixels(page) && !page.doc.is_connected(node);
-            changed |= install(page, node, self.loader.cached_image(&request.url), request, document);
+            changed |= install(page, node, cached, request, document);
             if removed {
                 page.discard_detached_pixels(node);
             }
+        }
+        if !again.is_empty() {
+            let loader = self.loader.bound_to(page);
+            page.image_state.enqueue(again, ImageBatch { loader, hints: HashMap::new(), cors: again_cors });
         }
         let ready: Vec<_> = page.image_state.environment_reqs.iter()
             .filter(|(_, req)| req.status == Status::Loading && done.contains_key(&req.url))
@@ -2026,7 +2068,7 @@ mod tests {
     fn failed_image_worker_start_releases_waiters_only_if_no_worker_remains() {
         let (tx, rx) = channel();
         let mut queue = ImageQueue { workers: 2, ..ImageQueue::default() };
-        let batch = Arc::new(ImageBatch { loader: crate::Loader::default(), hints: HashMap::new() });
+        let batch = Arc::new(ImageBatch { loader: crate::Loader::default(), hints: HashMap::new(), cors: HashMap::new() });
         let urls = ["https://example.test/a.png", "https://example.test/b.png"];
         for url in urls {
             queue.waiting.push_back((Url::parse_absolute(url).unwrap(), batch.clone()));

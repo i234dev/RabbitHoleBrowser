@@ -989,29 +989,18 @@
     });
   }
   // HTML "origin-clean": whether a CanvasImageSource's pixels may be read
-  // back by this origin. Images and videos from another origin are not
-  // (unless requested with CORS); canvases and bitmaps carry their flag.
-  function sameOriginURL(u) {
-    if (!u) return true;
-    try {
-      const url = new URL(u, g.location && g.location.href);
-      if (url.protocol === 'data:' || url.protocol === 'blob:' || url.protocol === 'about:') return true;
-      return url.origin === g.location.origin;
-    } catch (e) { return true; }
-  }
+  // back by this origin. The host decides for images and videos, from the
+  // responses the pixels came from (ask once they are loaded); canvases and
+  // bitmaps carry their flag.
   function sourceOriginClean(image) {
     if (isA(image, HTMLCanvasElement)) return surfaceOf(image).originClean !== false;
     if (image instanceof OffscreenCanvas) return image[S].surface.originClean !== false;
     if (image instanceof ImageBitmap) return image[S].originClean !== false;
     if (isA(image, HTMLImageElement) || isA(image, HTMLVideoElement)) {
-      if (image.hasAttribute('crossorigin')) return true;
-      return sameOriginURL(image.currentSrc || image.src);
+      return N.imageReadable(image, image.getAttribute('crossorigin'));
     }
-    if (g.SVGImageElement && isA(image, g.SVGImageElement)) {
-      const href = image.href && image.href.baseVal;
-      return sameOriginURL(href);
-    }
-    return true;
+    // Pixels the script brought itself; anything else is unknown.
+    return image instanceof ImageData || image instanceof g.Blob;
   }
   // The color space of a CanvasImageSource's pixels.
   function sourceSpace(image) {
@@ -1066,6 +1055,8 @@
   }
 
   define('canvasSourcePixels', sourcePixels);
+  define('canvasSourceClean', sourceOriginClean);
+  hooks.checkCapture = (canvas) => checkReadable(surfaceOf(canvas), 'captureStream');
 
   class TextMetrics { constructor() { ILLEGAL(); } }
   for (const k of ['width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight', 'fontBoundingBoxAscent', 'fontBoundingBoxDescent', 'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'emHeightAscent', 'emHeightDescent', 'hangingBaseline', 'alphabeticBaseline', 'ideographicBaseline']) defineProperty(TextMetrics.prototype, k, { get() { return this[S][k]; }, configurable: true, enumerable: true });
@@ -1295,9 +1286,7 @@
     if (rw === 0 || rh === 0) return Promise.reject(domError(`The resize ${rw === 0 ? 'width' : 'height'} is 0.`, 'InvalidStateError'));
     if (source instanceof ImageBitmap && source[S].closed) return Promise.reject(domError('The image source is detached.', 'InvalidStateError'));
     if (source === null || source === undefined || typeof source !== 'object') return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'."));
-    let clean = true;
-    try { clean = source instanceof g.Blob || source instanceof ImageData || sourceOriginClean(source); } catch (e) {}
-    const build = (px, space) => {
+    const build = (px, space, clean) => {
       let [sx, sy, sw, sh] = crop || [0, 0, px.width, px.height];
       if (sw < 0) { sx += sw; sw = -sw; }
       if (sh < 0) { sy += sh; sh = -sh; }
@@ -1344,7 +1333,12 @@
       } finally { N.canvasFree(id); }
     };
     return new Promise((resolve, reject) => {
-      const finish = (px, space) => setTimeout(() => { try { resolve(build(px, space)); } catch (e) { reject(e); } }, 0);
+      // (The answer belongs to the pixels taken now: the source may show
+      // something else when the bitmap is made.)
+      const finish = (px, space) => {
+        const clean = sourceOriginClean(source);
+        setTimeout(() => { try { resolve(build(px, space, clean)); } catch (e) { reject(e); } }, 0);
+      };
       try {
         if (source instanceof g.Blob) {
           source.arrayBuffer().then((buf) => {
@@ -1370,11 +1364,13 @@
     get canvas() { return this[S].canvas; }
     transferFromImageBitmap(bm) {
       const isEl = isA(this[S].canvas, HTMLCanvasElement);
-      if (bm === null) { const s = isEl ? surfaceOf(this[S].canvas) : this[S].surface; N.canvasResize(s.id, s.width, s.height); markDirty(s); return; }
+      if (bm === null) { const s = isEl ? surfaceOf(this[S].canvas) : this[S].surface; s.originClean = true; N.canvasResize(s.id, s.width, s.height); markDirty(s); return; }
       if (bm[S].closed) throw domError("Failed to execute 'transferFromImageBitmap': The input ImageBitmap has been detached", 'InvalidStateError');
       if (isEl) { this[S].canvas.width = bm.width; this[S].canvas.height = bm.height; }
       const t = isEl ? surfaceOf(this[S].canvas) : this[S].surface;
       N.canvasPutImageData(t.id, bm[S].data, bm.width, bm.height, 0, 0, 0, 0, bm.width, bm.height);
+      // The bitmap's origin goes with its pixels.
+      t.originClean = bm[S].originClean !== false;
       bm.close();
       markDirty(t);
     }

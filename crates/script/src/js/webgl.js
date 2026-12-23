@@ -791,6 +791,8 @@
   function uploadSource(s, sub, target, level, internal, x, y, z, width, height, depth, format, type, source, border = 0) {
     const bitmap = source instanceof g.ImageBitmap;
     const image = N.canvasSourcePixels(source); if (!image) { flag(s, GL.INVALID_VALUE); return; }
+    // A texture can be read back: nothing of another origin goes in.
+    if (!(source instanceof g.ImageData) && !N.canvasSourceClean(source)) throw new g.DOMException('The image source is cross-origin and may not be loaded into a texture.', 'SecurityError');
     if (source.colorSpace && source.colorSpace !== 'srgb' && s.unpackColorspace !== GL.NONE) { flag(s, GL.INVALID_OPERATION); return; }
     if (border !== 0) { flag(s, GL.INVALID_VALUE); return; }
     const w = width === null ? image.width : width, h = height === null ? image.height : height;

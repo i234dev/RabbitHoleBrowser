@@ -1390,6 +1390,14 @@ impl HostEnv for EngineEnv<'_> {
         }
         Some(img)
     }
+    fn image_readable(&mut self, node: NodeId, credentials: Option<bool>) -> bool {
+        let origin = self.security_origin();
+        // (A dropped decode comes back first.) A video's frames answer for
+        // their player (`media::video_readable`); any other picture for the
+        // response it was decoded from, and unknown is not readable.
+        let Some(image) = self.engine.full_image_for_script(self.page, node) else { return false };
+        image.video_frame || image.access.as_ref().is_some_and(|a| a.readable_by(&origin, credentials))
+    }
     fn set_canvas_surface(&mut self, node: NodeId, surface: u32, width: u32, height: u32) -> bool {
         crate::present::canvas_surface_shown(self.page, node, surface, width, height);
         true

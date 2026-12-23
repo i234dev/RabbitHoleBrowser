@@ -4,11 +4,13 @@
 
 use crate::env::with_env;
 use crate::host::*;
+use rabbithole_dom::NodeId;
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_media::mse::{MseHandle, SourceBufferState};
 use rabbithole_media::player::{Player, PlayerSource, Status};
 use rabbithole_media::source::{ByteFetcher, FetchStream};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -22,6 +24,10 @@ pub struct MediaState {
     pending: Vec<(NodeRef, &'static str)>,
     /// Web Audio voices.
     voices: HashMap<u32, rabbithole_media::AudioSink>,
+    /// Players that received a response script may not read.
+    unreadable: HashMap<u32, Arc<AtomicBool>>,
+    /// Videos whose last picture came from such a player.
+    unreadable_videos: HashSet<NodeId>,
     /// Last video frame serial painted per player.
     frame_serials: HashMap<u32, u64>,
     /// What the page asked of each player (audibility).
@@ -128,6 +134,11 @@ fn media_set_ui(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     Ok(Value::Undefined)
 }
 
+/// Whether the video element's picture may be read back.
+pub(crate) fn video_readable(node: NodeId) -> bool {
+    with_media(|m| !m.unreadable_videos.contains(&node))
+}
+
 /// `mediaFrame(id, el)`: paint the player's current video picture into
 /// the element when it changed. Returns whether it did (2: the video is
 /// far off screen and nothing was taken).
@@ -148,6 +159,16 @@ fn media_frame(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         }
         f.map(|(_, frame)| (p.video_reader(), frame))
     });
+    // (Follows the picture: it is set as each one is taken.)
+    if f.is_some() && n.doc == 0 {
+        with_media(|m| {
+            if m.unreadable.get(&id).is_none_or(|u| u.load(Ordering::Relaxed)) {
+                m.unreadable_videos.insert(n.node);
+            } else {
+                m.unreadable_videos.remove(&n.node);
+            }
+        });
+    }
     let Some((reader, frame)) = f else { return Ok(Value::Bool(false)) };
     use rabbithole_media::perf::{add, Counter};
     add(Counter::Handoffs, 1);
@@ -267,6 +288,10 @@ struct NetFetcher {
     fetcher: rabbithole_net::Fetcher,
     referer: rabbithole_net::Url,
     dest: rabbithole_net::Destination,
+    /// The document's origin, and the element's CORS setting.
+    origin: String,
+    credentials: Option<bool>,
+    unreadable: Arc<AtomicBool>,
 }
 
 impl ByteFetcher for NetFetcher {
@@ -276,7 +301,21 @@ impl ByteFetcher for NetFetcher {
         if req.url.is_http() {
             req = req.with_header("Range", &format!("bytes={start}-")).with_header("Accept", "*/*");
         }
-        let resp = self.fetcher.request_stream(&req).map_err(|e| e.to_string())?;
+        if let Some(credentials) = self.credentials {
+            if req.url.is_http() {
+                req = req.with_header("Origin", &self.origin);
+                if !credentials {
+                    req.credentials = rabbithole_net::CredentialsMode::SameOrigin;
+                }
+            }
+        }
+        let (resp, urls) = self.fetcher.request_stream_with_url_list(&req).map_err(|e| e.to_string())?;
+        // HTML "origin-clean": one response of another origin without CORS
+        // approval, and the pictures cannot be read back.
+        let cross_origin = urls.iter().chain([&resp.url]).any(|u| !matches!(u.scheme.as_str(), "data" | "blob") && (self.origin == "null" || u.origin() != self.origin));
+        if cross_origin && !self.credentials.is_some_and(|c| rabbithole_net::cors::cors_check(&resp.headers, &self.origin, c).is_ok()) {
+            self.unreadable.store(true, Ordering::Relaxed);
+        }
         if resp.status >= 400 {
             return Err(format!("HTTP {}", resp.status));
         }
@@ -308,6 +347,12 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     let url = arg_str(realm, args, 0)?;
     let video_element = arg_str(realm, args, 2)? != "audio";
     let ms = arg(args, 1);
+    let crossorigin = arg(args, 3);
+    let credentials = match crossorigin {
+        Value::Undefined | Value::Null => None,
+        value => Some(realm.to_string(value)?.to_rust_string().eq_ignore_ascii_case("use-credentials")),
+    };
+    let unreadable = Arc::new(AtomicBool::new(false));
     let source = if !matches!(ms, Value::Undefined | Value::Null) {
         let ms = realm.to_number(ms)? as u32;
         match with_media(|m| m.sources.get(&ms).cloned()) {
@@ -332,12 +377,14 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         };
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
         let dest = if video_element { rabbithole_net::Destination::Video } else { rabbithole_net::Destination::Audio };
-        PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, dest }) as Arc<dyn ByteFetcher> }
+        let origin = with_env(|env| env.security_origin());
+        PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, dest, origin, credentials, unreadable: unreadable.clone() }) as Arc<dyn ByteFetcher> }
     };
     let player = Player::for_element(source, video_element);
     let id = with_media(|m| {
         m.next += 1;
         m.players.insert(m.next, player);
+        m.unreadable.insert(m.next, unreadable);
         m.next
     });
     Ok(Value::Number(id as f64))
@@ -348,6 +395,7 @@ fn media_destroy(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
     let p = with_media(|m| {
         m.frame_serials.remove(&id);
         m.flags.remove(&id);
+        m.unreadable.remove(&id);
         m.players.remove(&id)
     });
     drop(p);
