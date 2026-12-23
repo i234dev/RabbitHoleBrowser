@@ -1026,16 +1026,27 @@ impl Loader {
             "about" | "rabbithole" if self.fetcher.local_files != LocalFiles::Refused => LocalFiles::Document,
             _ => LocalFiles::Refused,
         };
+        let client = if self.sandbox.opaque_origin {
+            // An opaque origin makes its markup's requests as such, before
+            // there is a page to ask.
+            let creator = match url.scheme.as_str() {
+                "about" => self.client.as_ref().and_then(Initiator::creator).cloned(),
+                _ => initiator.clone().filter(Url::is_http),
+            };
+            Some(Initiator::Opaque(creator))
+        } else {
+            match url.scheme.as_str() {
+                // An about: document's requests are its creator's.
+                "about" => self.client.clone(),
+                "blob" => Some(Initiator::page(&url.origin()).unwrap_or_default()),
+                _ => None,
+            }
+        };
         let bound = Loader {
             fetcher,
             initiator,
             origin: None,
-            // An about: document's requests are its creator's.
-            client: match url.scheme.as_str() {
-                "about" => self.client.clone(),
-                "blob" => Some(Initiator::page(&url.origin()).unwrap_or_default()),
-                _ => None,
-            },
+            client,
             referrer_policy: document_referrer_policy(&doc).or(inherited),
             element_referrer_policies: Arc::new(element_referrer_policies(&doc, &base)),
             ..self.clone()
@@ -1625,7 +1636,6 @@ impl Loader {
         }
     }
 
-    /// The origin its CORS image requests are made for.
     fn font_client(&self) -> Initiator {
         self.client.clone().or_else(|| self.initiator.as_ref().map(Initiator::of)).unwrap_or_default()
     }
@@ -1638,9 +1648,11 @@ impl Loader {
         request
     }
 
+    /// The origin its CORS image requests are made for.
     fn client_origin(&self) -> Option<String> {
-        if self.sandbox.opaque_origin {
-            return Some("null".into());
+        // (The same value its requests carry: a sandboxed document's, too.)
+        if let Some(client @ Initiator::Opaque(_)) = &self.client {
+            return client.origin();
         }
         self.origin.clone().or_else(|| self.initiator.as_ref().map(Url::origin))
     }

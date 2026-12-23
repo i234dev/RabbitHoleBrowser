@@ -1248,3 +1248,31 @@ fn a_reload_asks_again_for_an_image_that_could_not_be_fetched() {
     assert_eq!(load(false, "000"), "/cors.png /late.png");
     assert_eq!(load(true, "110"), "/cors.png /late.png");
 }
+
+/// A sandboxed document is one client to the requests of its early markup,
+/// asked for before there is a page: an opaque one. `Origin: null` on the
+/// CORS request, and no same-site cookie on either.
+#[test]
+fn a_sandboxed_frames_markup_images_come_from_an_opaque_client() {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let server = serve_headers(move |path, header, _| {
+        log.lock().unwrap().push(format!("{path} {} {}", header("origin").unwrap_or("-"), header("cookie").unwrap_or("-")));
+        let other = |name: &str| format!("<!doctype html><body><img src='/{name}-plain.png'><img crossorigin src='http://localhost:{}/{name}-cors.png'><script>var out = [], done = false; onload = () => parent.postMessage('{name}', '*')</script>", header("host").unwrap().rsplit(':').next().unwrap());
+        match path {
+            "/sandboxed" => ok("text/html", "", other("sandboxed").as_bytes()),
+            "/open" => ok("text/html", "", other("open").as_bytes()),
+            _ if path.ends_with(".png") => ok("image/png", "Access-Control-Allow-Origin: *\r\n", PNG),
+            _ => ok("text/html", "Set-Cookie: strict=1; SameSite=Strict; Path=/\r\n", b"<!doctype html><body><script>var out = [], done = false; onmessage = e => { out.push(e.data); done = out.length === 2; };</script><iframe sandbox='allow-scripts' src='/sandboxed'></iframe><iframe src='/open'></iframe>"),
+        }
+    });
+    assert_eq!(collect(&format!("{server}/")), "open sandboxed");
+    let mut images: Vec<String> = asked.lock().unwrap().iter().filter(|line| line.contains(".png")).cloned().collect();
+    images.sort();
+    assert_eq!(images, [
+        format!("/open-cors.png {server} -"),
+        "/open-plain.png - strict=1".to_string(),
+        "/sandboxed-cors.png null -".to_string(),
+        "/sandboxed-plain.png - -".to_string(),
+    ]);
+}
