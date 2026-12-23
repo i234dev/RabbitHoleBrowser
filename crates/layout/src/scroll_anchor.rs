@@ -52,7 +52,7 @@ impl LayoutTree {
         let (node, rect, text) = priority
             .and_then(|p| self.priority_candidate(doc, styles, p, view))
             .map(|(n, r)| (n, r, None))
-            .or_else(|| find(root, view, true))?;
+            .or_else(|| find(root, view, true, &|t| opted_out(doc, styles, t, None)))?;
         Some(ScrollAnchor { node, rect, offset: scroll, scroller: None, text, path: path_of(doc, styles, node, None) })
     }
 
@@ -69,11 +69,12 @@ impl LayoutTree {
         // (Layout has already moved the contents by the offset.)
         let view = optimal_region(p, pad);
         let priority = priority.filter(|&n| std::iter::successors(doc.flat_parent(n), |&a| doc.flat_parent(a)).any(|a| a == scroller));
+        let skip = |t: NodeId| opted_out(doc, styles, t, Some(scroller));
         let (node, mut rect, text) = priority
             .and_then(|n| self.priority_candidate(doc, styles, n, view))
             .map(|(n, r)| (n, r, None))
-            .or_else(|| find(s, view, s.style.establishes_abs_containing_block()))
-            .or_else(|| first_text(s, view).map(|(t, r)| (scroller, r, Some(t))))?;
+            .or_else(|| find(s, view, s.style.establishes_abs_containing_block(), &skip))
+            .or_else(|| first_text(s, view, &skip).map(|(t, r)| (scroller, r, Some(t))))?;
         rect.x -= s.content_rect.x - offset.0;
         rect.y -= s.content_rect.y - offset.1;
         Some(ScrollAnchor { node, rect, offset, scroller: Some(scroller), text, path: path_of(doc, styles, node, Some(scroller)) })
@@ -209,12 +210,21 @@ fn text_fragments(b: &LayoutBox, out: &mut Vec<(NodeId, Rect)>) {
     }
 }
 
-/// The first text node of `b`'s lines whose start is fully in view.
-fn first_text(b: &LayoutBox, view: Rect) -> Option<(NodeId, Rect)> {
+/// Is text node `t` in an `overflow-anchor: none` element inside `scroller`
+/// (`None`: the viewport)? Inline elements have no box for [`find`] to skip.
+fn opted_out(doc: &Document, styles: &StyledTree, t: NodeId, scroller: Option<NodeId>) -> bool {
+    std::iter::successors(doc.flat_parent(t), |&a| doc.flat_parent(a))
+        .take_while(|&a| Some(a) != scroller)
+        .any(|a| styles.get(a).is_some_and(|s| s.overflow_anchor_none))
+}
+
+/// The first text node of `b`'s lines whose start is fully in view, but
+/// those `skip` names.
+fn first_text(b: &LayoutBox, view: Rect, skip: &dyn Fn(NodeId) -> bool) -> Option<(NodeId, Rect)> {
     let mut all = Vec::new();
     text_fragments(b, &mut all);
     let mut seen = std::collections::HashSet::new();
-    all.into_iter().find(|&(t, r)| seen.insert(t) && r.y >= view.y && r.bottom() <= view.bottom() && overlaps(r, view))
+    all.into_iter().find(|&(t, r)| seen.insert(t) && r.y >= view.y && r.bottom() <= view.bottom() && overlaps(r, view) && !skip(t))
 }
 
 /// Where the first fragment of text node `t` in `b`'s lines is.
@@ -224,7 +234,7 @@ fn text_rect(b: &LayoutBox, t: NodeId) -> Option<Rect> {
     all.into_iter().find(|&(node, _)| node == t).map(|(_, r)| r)
 }
 
-fn find(parent: &LayoutBox, view: Rect, contained: bool) -> Option<(NodeId, Rect, Option<NodeId>)> {
+fn find(parent: &LayoutBox, view: Rect, contained: bool, skip: &dyn Fn(NodeId) -> bool) -> Option<(NodeId, Rect, Option<NodeId>)> {
     for c in &parent.children {
         if excluded(c, contained) {
             continue;
@@ -234,11 +244,11 @@ fn find(parent: &LayoutBox, view: Rect, contained: bool) -> Option<(NodeId, Rect
             // Anonymous boxes (block-in-inline splits, line wrappers,
             // table parts) are transparent.
             if r.w > 0.0 && r.h > 0.0 && overlaps(r, view) {
-                if let Some(found) = find(c, view, contained) {
+                if let Some(found) = find(c, view, contained, skip) {
                     return Some(found);
                 }
                 // Text of the parent that an anonymous box holds.
-                if let (Some(p), Some((t, at))) = (parent.node, first_text(c, view)) {
+                if let (Some(p), Some((t, at))) = (parent.node, first_text(c, view, skip)) {
                     return Some((p, at, Some(t)));
                 }
             }
@@ -248,7 +258,7 @@ fn find(parent: &LayoutBox, view: Rect, contained: bool) -> Option<(NodeId, Rect
         if r.w <= 0.0 || r.h <= 0.0 {
             // An empty box may still have visible overflow or floats.
             if !c.scroll_container {
-                if let Some(found) = find(c, view, inside) {
+                if let Some(found) = find(c, view, inside, skip) {
                     return Some(found);
                 }
             }
@@ -261,11 +271,11 @@ fn find(parent: &LayoutBox, view: Rect, contained: bool) -> Option<(NodeId, Rect
             return Some((node, r, None));
         }
         if !c.scroll_container {
-            if let Some(found) = find(c, view, inside) {
+            if let Some(found) = find(c, view, inside, skip) {
                 return Some(found);
             }
             // A partly visible block with no box to choose: its text.
-            if let Some((t, at)) = first_text(c, view) {
+            if let Some((t, at)) = first_text(c, view, skip) {
                 return Some((node, at, Some(t)));
             }
         }

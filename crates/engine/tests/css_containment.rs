@@ -421,3 +421,15 @@ fn a_held_animation_that_is_seeked_back_keeps_being_sampled() {
     let after: f32 = eval(&e, &mut page, opacity).parse().unwrap();
     assert!(after > before, "{before} then {after}");
 }
+
+#[test]
+fn hidden_contents_do_not_intersect_for_an_observer() {
+    let (e, mut page) = load("<!doctype html><style>div { width: 100px; height: 100px }</style><div id=c><div id=t></div></div><script>window.log = []; new IntersectionObserver(es => es.forEach(x => log.push(x.isIntersecting))).observe(document.getElementById('t'));</script>");
+    frames(&e, &mut page);
+    eval(&e, &mut page, "document.getElementById('c').style.contentVisibility = 'hidden'; ''");
+    frames(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "log.join()"), "true,false");
+    eval(&e, &mut page, "document.getElementById('c').style.contentVisibility = ''; ''");
+    frames(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "log.join()"), "true,false,true");
+}

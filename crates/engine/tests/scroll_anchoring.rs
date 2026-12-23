@@ -67,3 +67,17 @@ fn text_that_rewraps_above_keeps_the_text_in_view_in_place() {
     let js = "document.scrollingElement.scrollTop = 150; b.previousSibling.nodeValue = 'abcd efg '; String(document.scrollingElement.scrollTop)";
     assert_eq!(eval(&e, &mut page, js), "250");
 }
+
+#[test]
+fn text_in_an_inline_that_opts_out_is_not_an_anchor() {
+    let (e, mut page) = load("<!doctype html><style>#x { margin-bottom: 50px } #no { overflow-anchor: none } #z { margin-bottom: 300vh }</style><span>out of view</span><div id=x></div><span id=no>excluded <span>nested</span></span><div id=z></div>");
+    let js = "scrollTo(0, 50); document.getElementById('x').style.marginBottom = '100px'; String(document.scrollingElement.scrollTop)";
+    assert_eq!(eval(&e, &mut page, js), "50");
+}
+
+#[test]
+fn sticky_offsets_agree_with_the_anchored_scroll_position() {
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } #s { position: relative; overflow: scroll; width: 200px; height: 200px } #z { width: 2000px; height: 2000px } .t { position: sticky; top: 50px; width: 100px; height: 100px }</style><div id=s><div id=z></div></div>");
+    let js = "const s = document.getElementById('s'); s.scrollTop = 100; const t = document.createElement('div'); t.className = 't'; s.insertBefore(t, s.firstChild); const o = t.offsetTop; String(o - s.scrollTop)";
+    assert_eq!(eval(&e, &mut page, js), "50");
+}

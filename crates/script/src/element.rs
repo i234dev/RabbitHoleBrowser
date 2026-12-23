@@ -1585,6 +1585,11 @@ fn offset_position(n: NodeRef) -> (f32, f32) {
     // A missing box must stay at zero even inside a scrolled or positioned
     // container. A real box with zero width and height still has a position.
     let frame = frame_id_of(n.doc);
+    // A sticky box is where the scroll position puts it: apply a pending
+    // scroll anchoring adjustment first, as reading that position does.
+    if n.doc == 0 && with_env(|env| env.computed_style(n.node)).is_some_and(|s| s.position == rabbithole_style::Position::Sticky) {
+        with_env(|env| env.scroll_settled());
+    }
     let Some(r) = node_layout_rect(n, frame) else { return (0.0, 0.0) };
     let parent = offset_parent_of(n);
     let (ox, oy) = offset_origin(n, parent);

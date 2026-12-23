@@ -308,6 +308,8 @@
     const rootIsDoc = root !== null && isDocumentNode(root);
     const rootEl = root !== null && !rootIsDoc ? root : null;
     if (rootEl && !rootEl.isConnected) return noIntersection();
+    // (Skipped contents have geometry only for scripts that ask.)
+    if (N.inSkippedContents(target)) return noIntersection();
     const first = target.getClientRects();
     const r0 = target.getBoundingClientRect();
     if (first.length === 0 && r0.width === 0 && r0.height === 0) return noIntersection();
