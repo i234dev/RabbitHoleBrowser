@@ -27,6 +27,8 @@ pub(crate) fn embedding_headers(headers: &[(String, String)]) -> (Vec<(String, b
 /// discovering any subresources in a child renderer.
 pub fn allows_embedded_headers(url: &Url, headers: &[(String, String)], ancestors: &[String]) -> bool {
     if !url.is_http() || ancestors.is_empty() || ancestors.len() > MAX_DEPTH as usize { return false; }
+    // An opaque origin of its own has no place in a site's renderer.
+    if super::response_sandbox(headers, url).opaque_origin { return false; }
     let (csp, xfo) = embedding_headers(headers);
     !frame_response_blocked(&csp, xfo.as_deref(), url, ancestors).0
 }
@@ -671,7 +673,7 @@ impl Engine {
     pub fn allows_remote_response(&self, loaded: &crate::LoadedPage) -> bool {
         let Some(state) = &self.frame_isolation else { return true };
         let Some(parent) = &state.parent else { return true };
-        !parent.origin_sandboxed && !parent.ancestors.is_empty()
+        !parent.origin_sandboxed && !loaded.sandbox.opaque_origin && !parent.ancestors.is_empty()
             && parent.ancestors.len() <= MAX_DEPTH as usize
             && loaded.url.is_http() && rabbithole_net::site_key(&loaded.url) == state.site
             && !frame_response_blocked(&loaded.csp_headers, loaded.x_frame_options.as_deref(), &loaded.url, &parent.ancestors).0

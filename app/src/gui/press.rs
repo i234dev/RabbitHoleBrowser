@@ -276,7 +276,7 @@ mod tests {
         // A crash replaces the content thread: the new epoch speaks now.
         let e = epoch(&app);
         app.begin_button_press(BUTTON);
-        app.on_content(None, id, e, FromContent::Committed { url: rabbithole_engine::net::Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default() });
+        app.on_content(None, id, e, FromContent::Committed { url: rabbithole_engine::net::Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
         assert!(app.button_press.is_none(), "the page navigated");
     }
 

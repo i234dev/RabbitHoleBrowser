@@ -1662,7 +1662,7 @@ impl App {
     /// its http(s) origin, opaque for anything else.
     pub(crate) fn page_on_screen(&self) -> Initiator {
         let page = self.tabs.get(self.active)
-            .filter(|tab| !matches!(tab.source_at(tab.index).client, Initiator::Opaque(_)))
+            .filter(|tab| !tab.opaque && !matches!(tab.source_at(tab.index).client, Initiator::Opaque(_)))
             .and_then(|tab| tab.current_url.as_ref())
             .filter(|url| url.is_http())
             .and_then(|url| Url::parse_absolute(&url.origin()));
@@ -2382,7 +2382,11 @@ impl App {
         let idx = self.active;
         let mut req = Request::get(link);
         match self.tabs.get(idx).and_then(|t| t.current_url.clone()) {
-            Some(r) if r.is_http() => req = req.with_referer(r),
+            Some(r) if r.is_http() => {
+                let client = Initiator::of(&r);
+                req = req.with_referer(r);
+                if self.tabs[idx].opaque { req.set_client(Initiator::Opaque(client.creator().cloned())); }
+            }
             // The browser's own pages (bookmarks, the home page) act for the user.
             Some(r) if !Initiator::is_browser_page(&r) => req.set_client(Initiator::of(&r)),
             _ => req.set_client(Initiator::Browser),
@@ -2713,14 +2717,15 @@ impl App {
                     self.apply_restore_scroll(idx, false);
                 }
             }
-            FromContent::Committed { url, title, push_history, source } => {
+            FromContent::Committed { url, title, push_history, source, opaque } => {
                 if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
                     self.clear_button_press();
                 }
                 if self.commit_needs_swap(idx, &url, push_history, &source) {
                     return;
                 }
-                self.on_committed(idx, url, title, push_history, source)
+                self.on_committed(idx, url, title, push_history, source);
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) { tab.opaque = opaque; }
             }
             FromContent::Loading(phase) => {
                 let tab = &mut self.tabs[idx];
