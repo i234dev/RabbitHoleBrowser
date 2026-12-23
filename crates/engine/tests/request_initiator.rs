@@ -214,10 +214,10 @@ fn parsed_subresources_of_a_sandboxed_frame_are_cross_site() {
     let mut page = engine.load(&server.url("/parent"), VIEW).unwrap();
     for path in ["/css", "/js", "/parsed"] {
         let seen = server.wait(&mut engine, &mut page, path);
-        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("", "cross-site"), "{path}");
+        assert_eq!((seen.cookie.as_str(), seen.site.as_str()), ("n=1", "cross-site"), "{path}");
     }
     let child = server.saw("/child");
-    assert_eq!((child.cookie.as_str(), child.site.as_str()), ("s=1; l=1", "same-origin"));
+    assert_eq!((child.cookie.as_str(), child.site.as_str()), ("s=1; l=1; n=1", "same-origin"));
 }
 
 #[test]
