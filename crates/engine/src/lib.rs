@@ -3149,6 +3149,7 @@ impl Engine {
                         // A popup inherits from the document that opened it.
                         page.local_files &= info.opener.is_none() && info.origin == "null";
                         page.frame_origin = Some(info.origin);
+                        page.file_origin |= info.file_origin;
                         page.inherit_about_base(info.base_url);
                     }
                 }

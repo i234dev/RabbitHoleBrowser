@@ -195,3 +195,48 @@ fn single_process_file_documents_keep_their_storage() {
 fn renderer_process_file_documents_keep_their_storage() {
     file_storage("1");
 }
+
+/// An about:blank popup of a `file:` page is a document of that page's
+/// creator, so it has the area `file:` documents share; other popups do not.
+fn file_popup(multiprocess: &str) {
+    let port = serve();
+    let dir = scratch_dir("document-urls-popup");
+    fs::write(dir.0.join("a.html"), "<!doctype html><title>file</title>").unwrap();
+    let path = dir.0.join("a.html").to_string_lossy().replace('\\', "/");
+    let a = format!("file://{}{path}", if path.starts_with('/') { "" } else { "/" });
+    let read = "(() => { try { return String(localStorage.getItem('k')); } catch (e) { return e.name; } })()";
+    session_in(&dir.0, multiprocess, &format!("open {a}\n\
+wait-load 20\n\
+expect-eval (localStorage.setItem('k', 'kept'), localStorage.getItem('k')) kept\n\
+eval void window.open()\n\
+expect-eval 1 1\n\
+expect-tabs 2\n\
+tab 1\n\
+wait-load 20\n\
+wait-eval {read} kept\n\
+tab 0\n\
+eval void window.open('about:blank')\n\
+expect-eval 1 1\n\
+expect-tabs 3\n\
+tab 2\n\
+wait-load 20\n\
+wait-eval {read} kept\n\
+open http://127.0.0.1:{port}/app\n\
+wait-load 20\n\
+wait-eval {read} null\n\
+eval void window.open()\n\
+expect-eval 1 1\n\
+tab 3\n\
+wait-load 20\n\
+wait-eval {read} null\n"));
+}
+
+#[test]
+fn single_process_popups_of_file_documents_share_their_storage() {
+    file_popup("0");
+}
+
+#[test]
+fn renderer_process_popups_of_file_documents_share_their_storage() {
+    file_popup("1");
+}
