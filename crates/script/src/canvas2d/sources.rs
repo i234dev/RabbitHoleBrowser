@@ -907,8 +907,24 @@ fn bitmap_transfer(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Valu
     Ok(Value::Bool(true))
 }
 
-/// `canvasBitmapClone(bitmap)` → { width, height, data, colorSpace } for
-/// structured cloning, `"closed"`, or `"tainted"` (not serializable).
+/// The record a clone of an ImageData or ImageBitmap carries: `{ w, h, d,
+/// cs }`, with the pixels in a plain array made here.
+fn clone_record(realm: &mut Realm, width: u32, height: u32, rgba: &[u8], space: Value) -> JsResult<Value> {
+    let mut values = Vec::new();
+    if values.try_reserve_exact(rgba.len()).is_err() {
+        return Err(realm.throw_range_error("The pixel data could not be allocated."));
+    }
+    values.extend(rgba.iter().map(|&b| Value::Number(b as f64)));
+    let data = realm.new_array_value(values);
+    Ok(object_from(realm, vec![("w", Value::Number(width as f64)), ("h", Value::Number(height as f64)), ("d", data), ("cs", space)]))
+}
+
+fn not_cloned(realm: &mut Realm, message: &str) -> Value {
+    crate::misc::dom_exception(realm, "DataCloneError", message)
+}
+
+/// `canvasBitmapClone(bitmap)` → the record of an ImageBitmap, `"closed"`,
+/// `"tainted"` (not serializable), or `null` for what is not one.
 fn bitmap_clone(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let pixels = match held(realm, &arg(args, 0)) {
         Some(Held::Bitmap(b)) if b.closed => return Ok(Value::str("closed")),
@@ -916,9 +932,78 @@ fn bitmap_clone(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
         Some(Held::Bitmap(b)) => b.pixels.clone(),
         _ => return Ok(Value::Null),
     };
-    let Some(bytes) = copied(&pixels.rgba) else { return Err(realm.throw_range_error("The ImageBitmap could not be allocated.")) };
-    let data = crate::fetch::make_array_buffer(realm, bytes);
-    Ok(object_from(realm, vec![("width", Value::Number(pixels.width as f64)), ("height", Value::Number(pixels.height as f64)), ("data", data), ("colorSpace", Value::str(pixels.space.name()))]))
+    clone_record(realm, pixels.width, pixels.height, &pixels.rgba, Value::str(pixels.space.name()))
+}
+
+/// `canvasImageDataClone(o)` → the record of an ImageData (what it was made
+/// with), or `null` for what is not one.
+fn image_data_clone(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let v = arg(args, 0);
+    if !matches!(held(realm, &v), Some(Held::ImageData)) {
+        return Ok(Value::Null);
+    }
+    let Some(holder) = object(realm, &v).and_then(|o| realm.slot(o)).map(Value::Object) else { return Ok(Value::Null) };
+    let data = dict_value(realm, &holder, "data")?;
+    let width = dict_value(realm, &holder, "width")?;
+    let width = realm.to_number(width)? as u32;
+    let height = dict_value(realm, &holder, "height")?;
+    let height = realm.to_number(height)? as u32;
+    let space = dict_value(realm, &holder, "colorSpace")?;
+    // (A buffer that was transferred away has no bytes left to read.)
+    let length = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
+    let Some(rgba) = pixel_bytes(realm, &data).ok().filter(|rgba| Some(rgba.len()) == length) else {
+        return Err(not_cloned(realm, "An ImageData whose buffer is detached could not be cloned."));
+    };
+    clone_record(realm, width, height, &rgba, space)
+}
+
+/// The pixels of a clone record: its `d`, a plain array or a
+/// Uint8ClampedArray, of exactly `w` by `h` pixels.
+fn record_pixels(realm: &mut Realm, record: &Value) -> JsResult<Option<(u32, u32, Vec<u8>)>> {
+    let width = dict_value(realm, record, "w")?;
+    let width = realm.to_number(width)? as u32;
+    let height = dict_value(realm, record, "h")?;
+    let height = realm.to_number(height)? as u32;
+    let data = dict_value(realm, record, "d")?;
+    let len = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).filter(|&n| n > 0);
+    let array = match data.as_object().map(|id| &realm.obj(id).kind) {
+        Some(ObjectKind::Array { elements, length }) if Some(*length as usize) == len && elements.len() == *length as usize => {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(elements.len()).ok().map(|()| {
+                bytes.extend(elements.iter().map(|v| match v.v() {
+                    V::Number(n) => n.round_ties_even() as u8,
+                    _ => 0,
+                }));
+                bytes
+            })
+        }
+        Some(ObjectKind::TypedArray(_)) => Some(pixel_bytes(realm, &data)?),
+        _ => None,
+    };
+    Ok(array.filter(|bytes| Some(bytes.len()) == len).map(|bytes| (width, height, bytes)))
+}
+
+const MISMATCH: &str = "The pixels of a clone do not match its size.";
+
+/// `canvasRecordBytes(record)` → the pixels of a clone record as an
+/// ArrayBuffer.
+fn record_bytes(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some((_, _, bytes)) = record_pixels(realm, &arg(args, 0))? else { return Err(not_cloned(realm, MISMATCH)) };
+    Ok(crate::fetch::make_array_buffer(realm, bytes))
+}
+
+/// `canvasBitmapRestore(bitmap, record)`: `bitmap` is the ImageBitmap the
+/// record was made from (origin-clean: no other is serialized).
+fn bitmap_restore(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let record = arg(args, 1);
+    let Some((width, height, bytes)) = record_pixels(realm, &record)? else { return Err(not_cloned(realm, MISMATCH)) };
+    let space = dict_value(realm, &record, "cs")?;
+    let space = Space::parse(&realm.to_string(space)?.to_rust_string());
+    let pixels = Pixels { width, height, rgba: Rc::new(bytes), space, tainted: false, page: false };
+    if !hold_bitmap(realm, &arg(args, 0), pixels, false, args) {
+        return Err(not_cloned(realm, "The ImageBitmap could not be allocated."));
+    }
+    Ok(Value::Undefined)
 }
 
 // ----------------------------------------------------------- presentation
@@ -979,6 +1064,9 @@ pub(super) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "canvasBitmapFrom", 2, bitmap_from);
     realm.define_method(o, "canvasBitmapTransfer", 2, bitmap_transfer);
     realm.define_method(o, "canvasBitmapClone", 1, bitmap_clone);
+    realm.define_method(o, "canvasBitmapRestore", 2, bitmap_restore);
+    realm.define_method(o, "canvasImageDataClone", 1, image_data_clone);
+    realm.define_method(o, "canvasRecordBytes", 1, record_bytes);
     realm.define_method(o, "canvasPresent", 2, present);
 }
 
@@ -992,5 +1080,39 @@ mod resampled_tests {
         let p = Pixels { width, height, rgba: Rc::new(vec![255; width as usize * height as usize * 4]), space: Space::default(), tainted: false, page: false };
         let out = resampled(p, Some(&Natural { width: 1, height: 1, vector: true }));
         assert_eq!(*out.rgba, [255; 4]);
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    fn read(realm: &mut Realm, record: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let record = realm.eval(record, "record").unwrap();
+        record_pixels(realm, &record).unwrap()
+    }
+
+    #[test]
+    fn a_record_gives_pixels_only_of_its_own_size() {
+        let mut realm = Realm::new();
+        let pixels = Some((2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(read(&mut realm, "({ w: 2, h: 1, d: [1, 2, 3, 4, 5, 6, 7, 8] })"), pixels);
+        assert_eq!(read(&mut realm, "({ w: 2, h: 1, d: new Uint8ClampedArray([1, 2, 3, 4, 5, 6, 7, 8]) })"), pixels);
+        // A view gives its own bytes, none of the buffer around it.
+        let view = "({ w: 1, h: 1, d: new Uint8ClampedArray(new Uint8ClampedArray([9, 9, 9, 9, 1, 2, 3, 4, 9]).buffer, 4, 4) })";
+        assert_eq!(read(&mut realm, view), Some((1, 1, vec![1, 2, 3, 4])));
+        for wrong in [
+            "({ w: 2, h: 1, d: [1, 2, 3, 4] })",
+            "({ w: 1, h: 1, d: [1, 2, 3, 4, 5, 6, 7, 8] })",
+            "({ w: 2, h: 1, d: new Uint8ClampedArray(4) })",
+            "({ w: 1, h: 1, d: new Uint8ClampedArray(8) })",
+            "({ w: 4294967295, h: 4294967295, d: new Uint8ClampedArray(4) })",
+            "({ w: 0, h: 0, d: [] })",
+            "({ w: 1, h: 1 })",
+            "({ w: 1, h: 1, d: 'abcd' })",
+            "({ w: 1, h: 1, d: { length: 4 } })",
+        ] {
+            assert_eq!(read(&mut realm, wrong), None, "{wrong}");
+        }
     }
 }

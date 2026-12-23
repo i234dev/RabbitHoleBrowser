@@ -1091,3 +1091,109 @@ fn a_video_frame_without_a_mark_is_not_readable() {
     engine.feed_test_video(&mut page, false, "v", 1);
     assert_eq!(engine.eval_in_page(&mut page, "read()"), "'SecurityError'");
 }
+
+/// Cloning pixels runs no function of the page, so a page cannot change or
+/// see what is cloned.
+#[test]
+fn replaced_functions_take_no_part_in_cloning_pixels() {
+    const PAGE: &str = r#"<!doctype html><body><iframe src="/echo.html"></iframe><script>
+    var out = [], done = false;
+    const Pixels = Uint8ClampedArray, Picture = ImageData;
+    const dataOf = Object.getOwnPropertyDescriptor(Picture.prototype, 'data').get;
+    const read = (image) => Array.prototype.join.call(dataOf.call(image), '.');
+    const apply = Reflect.apply;
+    function canvas() { const c = document.createElement('canvas'); c.width = 2; c.height = 1; return c; }
+    function drawn(bitmap) { const x = canvas().getContext('2d'); x.drawImage(bitmap, 0, 0); return read(x.getImageData(0, 0, 2, 1)); }
+    const worker = () => new Worker(URL.createObjectURL(new Blob([`
+      onmessage = (e) => {
+        const [image, bitmap] = e.data, c = new OffscreenCanvas(2, 1), x = c.getContext('2d');
+        x.drawImage(bitmap, 0, 0);
+        postMessage([image.data.join('.'), x.getImageData(0, 0, 2, 1).data.join('.')]);
+      };`], { type: 'text/javascript' })));
+    const answer = (from) => new Promise(resolve => from.onmessage = e => resolve(e.data));
+    const request = (r) => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+    let calls = [];
+    function replace() {
+      // (Counted when pixels, or what a record of them holds, come through.)
+      const from = Array.from;
+      Array.from = function (x) { if (x && (x.BYTES_PER_ELEMENT || typeof x[0] === 'number')) calls.push('Array.from'); return apply(from, this, arguments); };
+      const typed = Object.getPrototypeOf(Pixels.prototype);
+      for (const key of [Symbol.iterator, 'values']) {
+        const real = typed[key];
+        typed[key] = function () { calls.push('typed values'); return apply(real, this, arguments); };
+      }
+      Uint8ClampedArray = class extends Pixels { constructor(...a) { calls.push('Uint8ClampedArray'); super(...a); } };
+      ImageData = function () { calls.push('ImageData'); };
+      for (const key of ['data', 'width', 'height', 'colorSpace']) {
+        const real = Object.getOwnPropertyDescriptor(Picture.prototype, key).get;
+        Object.defineProperty(Picture.prototype, key, { configurable: true, get() { calls.push(key); return apply(real, this, []); } });
+      }
+      for (const C of [Picture, Pixels])
+        Object.defineProperty(C, Symbol.hasInstance, { configurable: true, value() { calls.push('hasInstance'); return false; } });
+    }
+    async function main() {
+      const image = new Picture(new Pixels([10, 20, 30, 255, 40, 50, 60, 255]), 2, 1);
+      const bitmap = await createImageBitmap(image);
+      const frame = document.querySelector('iframe').contentWindow;
+      await new Promise(resolve => { if (frame.ready) resolve(); else document.querySelector('iframe').onload = resolve; });
+      const other = worker();
+      const tainted = await createImageBitmap(await new Promise(resolve => { const i = new Image(); i.onload = () => resolve(i); i.src = 'OTHER/plain.png'; }));
+      const open = indexedDB.open('pixels');
+      open.onupgradeneeded = () => open.result.createObjectStore('s');
+      const db = await request(open);
+      // (Each way once before anything is replaced: the modules it needs load.)
+      for (const replaced of [false, true]) {
+        if (replaced) { replace(); calls = []; }
+        const copy = structuredClone([image, bitmap]);
+        const theirs = answer(other); other.postMessage([image, bitmap]);
+        const framed = answer(window); frame.postMessage([image, bitmap], '*');
+        await request(db.transaction('s', 'readwrite').objectStore('s').put([image, bitmap], 1));
+        const stored = await request(db.transaction('s').objectStore('s').get(1));
+        const results = [await theirs, await framed];
+        const seen = calls.slice();
+        if (!replaced) continue;
+        out.push('clone=' + read(copy[0]) + '/' + drawn(copy[1]), 'worker=' + results[0].join('/'), 'frame=' + results[1].join('/'), 'idb=' + read(stored[0]) + '/' + drawn(stored[1]));
+        out.push('calls=' + [...new Set(seen)].join('+'));
+        try { structuredClone(tainted); out.push('tainted=cloned'); } catch (e) { out.push('tainted=' + e.name); }
+      }
+      done = true;
+    }
+    main().catch(e => { out.push('failed:' + e + ':' + e.stack); done = true; });
+    </script>"#;
+    const ECHO: &str = r#"<!doctype html><script>
+    var ready = true;
+    onmessage = (e) => {
+      const [image, bitmap] = e.data, c = document.createElement('canvas'), x = c.getContext('2d');
+      c.width = 2; c.height = 1; x.drawImage(bitmap, 0, 0);
+      parent.postMessage([image.data.join('.'), x.getImageData(0, 0, 2, 1).data.join('.')], '*');
+    };
+    </script>"#;
+    let other = other_origin();
+    let page = PAGE.replace("OTHER", &other);
+    let origin = serve(move |path, _, _| match path {
+        "/" => ok("text/html", "", page.as_bytes()),
+        "/echo.html" => ok("text/html", "", ECHO.as_bytes()),
+        _ => missing(),
+    });
+    let pixels = "10.20.30.255.40.50.60.255";
+    let got = collect(&format!("{origin}/"));
+    let mut want = vec!["calls=".to_string(), "tainted=DataCloneError".to_string()];
+    want.extend(["clone", "worker", "frame", "idb"].map(|way| format!("{way}={pixels}/{pixels}")));
+    want.sort();
+    assert_eq!(got, want.join(" "));
+}
+
+#[test]
+fn an_image_data_without_its_buffer_is_not_cloned() {
+    let origin = serve(|path, _, _| match path {
+        "/" => ok("text/html", "", b"<!doctype html><script>
+            var out = [], done = false;
+            const image = new ImageData(2, 2);
+            structuredClone(image.data.buffer, { transfer: [image.data.buffer] });
+            try { structuredClone(image); out.push('cloned'); } catch (e) { out.push(e.name); }
+            out.push(Object.prototype.toString.call(structuredClone(Object.create(ImageData.prototype))));
+            done = true;</script>"),
+        _ => missing(),
+    });
+    assert_eq!(collect(&format!("{origin}/")), "DataCloneError [object Object]");
+}
