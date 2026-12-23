@@ -204,7 +204,7 @@ fn rasterize_parts<'a>(
     }
     let width = (x1 - x0) as usize;
     let height = (y1 - y0) as usize;
-    let mut data = vec![0u8; width * height];
+    let Some(mut data) = try_zeroed(width * height) else { return Mask::empty() };
     edges.sort_by(|a, b| a.y0.partial_cmp(&b.y0).unwrap_or(std::cmp::Ordering::Equal));
 
     // Per-row accumulation: `acc` holds coverage deltas (difference array)
@@ -538,7 +538,7 @@ impl RoundedBox {
         let _ = r;
         let w = (x1 - x0) as usize;
         let h = (y1 - y0) as usize;
-        let mut data = vec![0u8; w * h];
+        let Some(mut data) = try_zeroed(w * h) else { return Mask::empty() };
         let rd = &g.radii;
         // Vertical extent of the corner bands.
         let top_band = g.y + rd[0].1.max(rd[1].1);
@@ -611,6 +611,15 @@ pub fn span(p: f32, a: f32, b: f32) -> f32 {
     (b.min(p + 1.0) - a.max(p)).clamp(0.0, 1.0)
 }
 
+/// `len` zero bytes, or None when the memory is not to be had: what would
+/// have been painted through them is then left out, not the process ended.
+fn try_zeroed(len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).ok()?;
+    out.resize(len, 0);
+    Some(out)
+}
+
 /// Separable box blur of an 8-bit mask, applied `passes` times (3 passes ≈
 /// gaussian). `radius` is the half-width of the box in pixels.
 pub fn box_blur(data: &mut [u8], width: usize, height: usize, radius: usize, passes: usize) {
@@ -624,7 +633,10 @@ pub fn box_blur(data: &mut [u8], width: usize, height: usize, radius: usize, pas
         data[..width * height].fill(0);
         return;
     }
-    let mut tmp = vec![0u8; width * height];
+    let Some(mut tmp) = try_zeroed(width * height) else {
+        data[..width * height].fill(0);
+        return;
+    };
     let mut sums = vec![0u64; width];
     if win <= 4095 {
         // For sum <= 255*win the rounded-up reciprocal adds strictly

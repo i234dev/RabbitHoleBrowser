@@ -103,14 +103,42 @@ impl Drop for WorkerScriptFetch {
     }
 }
 
-/// The environment of a worker realm: no document of its own (an empty
-/// one), the script URL as base, everything else from the owner.
+/// A request of a service worker, made with `fetcher` (see
+/// [`HostEnv::detached_fetcher`]).
+pub(crate) fn detached_request(env: &mut dyn HostEnv, req: Request) -> Result<Response, String> {
+    let Some(fetcher) = env.detached_fetcher() else { return env.fetch(req) };
+    let started = std::time::Instant::now();
+    let response = fetcher.request(&req).map_err(|e| e.to_string());
+    crate::exclude_from_watchdog(started.elapsed());
+    response
+}
+
 pub(crate) struct WorkerEnv<'a> {
     pub(crate) outer: &'a mut dyn HostEnv,
     pub(crate) doc: &'a mut Document,
     pub(crate) url: Url,
     pub(crate) errors: Rc<RefCell<Vec<String>>>,
     pub(crate) service_worker: Option<crate::ServiceWorkerScope>,
+    /// A service worker's environment: its requests are its own, whichever
+    /// document happens to be running it.
+    pub(crate) detached: bool,
+}
+
+impl WorkerEnv<'_> {
+    /// Who a service worker's request is for, and the fetcher to make it
+    /// with. None: a dedicated or shared worker, which belongs to the
+    /// document running it.
+    fn detached(&mut self, req: &mut Request) -> Option<rabbithole_net::Fetcher> {
+        if !self.detached {
+            return None;
+        }
+        let fetcher = self.outer.detached_fetcher()?;
+        // A navigation the worker passes on keeps who started it.
+        if req.mode != Some(rabbithole_net::RequestMode::Navigate) {
+            req.set_client(rabbithole_net::Initiator::of(&self.url));
+        }
+        Some(fetcher)
+    }
 }
 
 impl HostEnv for WorkerEnv<'_> {
@@ -145,22 +173,54 @@ impl HostEnv for WorkerEnv<'_> {
         (0.0, 0.0)
     }
     fn set_scroll(&mut self, _x: f32, _y: f32) {}
-    fn fetch(&mut self, req: Request) -> Result<Response, String> {
-        self.outer.fetch(req)
+    fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
+        self.outer.detached_fetcher()
     }
-    fn fetch_background(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
-        self.outer.fetch_background(req)
+    fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
+        let Some(fetcher) = self.detached(&mut req) else { return self.outer.fetch(req) };
+        let started = std::time::Instant::now();
+        let response = fetcher.request(&req).map_err(|e| e.to_string());
+        crate::exclude_from_watchdog(started.elapsed());
+        response
     }
-    fn fetch_background_xhr(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
-        self.outer.fetch_background_xhr(req)
+    fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+        let Some(fetcher) = self.detached(&mut req) else { return self.outer.fetch_background(req) };
+        if !req.url.is_http() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(fetcher.request(&req).map_err(|e| e.to_string()));
+        });
+        Some(rx)
     }
-    fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
-        self.outer.fetch_background_stream(req)
+    fn fetch_background_xhr(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
+        let Some(fetcher) = self.detached(&mut req) else { return self.outer.fetch_background_xhr(req) };
+        if !req.url.is_http() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = fetcher.request(&req).map_err(|e| e.to_string());
+            let _ = tx.send((std::time::Instant::now(), result));
+        });
+        Some(rx)
+    }
+    fn fetch_background_stream(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
+        let Some(fetcher) = self.detached(&mut req) else { return self.outer.fetch_background_stream(req) };
+        req.url.is_http().then(|| fetcher.fetch_api_stream_async(req))
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
+        if let Some(fetcher) = self.detached.then(|| self.outer.detached_fetcher()).flatten() {
+            return Some(rabbithole_net::WebSocket::connect(&fetcher, &url, &protocols, &rabbithole_net::Initiator::of(&self.url), None));
+        }
         self.outer.open_websocket(url, protocols)
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
+        if let Some(fetcher) = self.detached.then(|| self.outer.detached_fetcher()).flatten() {
+            let client = rabbithole_net::Initiator::of(&self.url);
+            return Some(rabbithole_net::EventSource::connect(&fetcher, &url, with_credentials, Some(&self.url), &client, None));
+        }
         self.outer.open_event_source(url, with_credentials)
     }
     fn navigate(&mut self, _url: Url, _replace: bool) {}
@@ -467,7 +527,7 @@ impl ScriptHost {
                 let mut out = Vec::new();
                 let closing;
                 {
-                    let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut w.doc, url: w.url.clone(), errors: w.errors.clone(), service_worker: None };
+                    let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut w.doc, url: w.url.clone(), errors: w.errors.clone(), service_worker: None, detached: false };
                     let host = &mut w.host;
                     for text in inbox {
                         host.enter(&mut wenv, |realm| {
@@ -704,7 +764,7 @@ impl ScriptHost {
         let mut doc = Document::new();
         let loaded;
         let host = {
-            let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut doc, url: url.clone(), errors: errors.clone(), service_worker: None };
+            let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut doc, url: url.clone(), errors: errors.clone(), service_worker: None, detached: false };
             let mut host = Box::new(ScriptHost::new_worker(&mut wenv, &name, shared.is_some(), id));
             let graph_csp = (module && !creator_csp.is_empty()).then(|| creator_csp.clone());
             let graph_checked = graph_csp.is_some();

@@ -1433,6 +1433,13 @@ impl HostEnv for EngineEnv<'_> {
         rabbithole_script::exclude_from_watchdog(t.elapsed());
         r
     }
+    fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
+        // Not this page's fetcher: no local files, no timing observer.
+        let mut fetcher = self.engine.loader.fetcher.clone();
+        fetcher.local_files = crate::page_files(false);
+        fetcher.timing = None;
+        Some(fetcher)
+    }
     fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         self.stamp_client(&mut req);
         if !req.url.is_http() {
@@ -1486,13 +1493,17 @@ impl HostEnv for EngineEnv<'_> {
         }
         Some(img)
     }
-    fn image_readable(&mut self, node: NodeId, credentials: Option<bool>) -> bool {
+    fn image_readable(&mut self, node: NodeId, credentials: Option<bool>, video: Option<bool>) -> bool {
         let origin = self.security_origin();
-        // (A dropped decode comes back first.) A video's frames answer for
-        // their player (`media::video_readable`); any other picture for the
-        // response it was decoded from, and unknown is not readable.
+        // (A dropped decode comes back first.) A video's frame answers for
+        // its player (`video`), and without that answer is not readable; any
+        // other picture answers for the response it was decoded from, and
+        // unknown is not readable either.
         let Some(image) = self.engine.full_image_for_script(self.page, node) else { return false };
-        image.video_frame || image.access.as_ref().is_some_and(|a| a.readable_by(&origin, credentials))
+        if image.video_frame {
+            return video == Some(true);
+        }
+        video != Some(false) && image.access.as_ref().is_some_and(|a| a.readable_by(&origin, credentials))
     }
     fn set_canvas_surface(&mut self, node: NodeId, surface: u32, width: u32, height: u32) -> bool {
         crate::present::canvas_surface_shown(self.page, node, surface, width, height);
@@ -1507,6 +1518,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn video_layered(&mut self, node: NodeId, width: u32, height: u32, reader: &rabbithole_script::VideoReader) -> bool {
         self.page.video_layered(node, (width, height), reader)
+    }
+    fn reset_video_picture(&mut self, node: NodeId) {
+        self.page.reset_video_picture(node);
     }
     fn video_near_viewport(&mut self, node: NodeId) -> bool {
         self.page.video_near_viewport(node)
@@ -1597,6 +1611,10 @@ impl HostEnv for EngineEnv<'_> {
             _ => return false,
         };
         let href = url.to_string();
+        // The document keeps its origin, which until now its URL may have given.
+        if page.frame_origin.is_none() && url.origin() != page.url.origin() {
+            page.frame_origin = Some(crate::frames::page_origin(page));
+        }
         page.url = url.clone();
         if url.scheme != "about" {
             page.base_url = url.clone();

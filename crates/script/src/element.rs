@@ -121,6 +121,7 @@ fn set_attribute_inner(realm: &mut Realm, n: NodeRef, name: &str, value: Option<
         crate::aria::attribute_changed(n, &name);
     }
     crate::shadow::on_attribute(n, &name, old.clone(), value);
+    crate::canvas2d::attribute_changed(realm, n, &name);
     if value.is_some() && name == "async" && n.doc == 0 {
         // An added `async` attribute clears "force async".
         if let Some(flag) = state().borrow_mut().force_async_scripts.get_mut(&n.node) {
@@ -401,6 +402,7 @@ fn e_set_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         crate::aria::attribute_changed(n, &name);
     }
     crate::shadow::on_attribute(n, &name, old.clone(), Some(&value));
+    crate::canvas2d::attribute_changed(realm, n, &name);
     node::record_attribute(realm, n, &name, old);
     if n.doc == 0 {
         mark_dirty();
@@ -5085,6 +5087,7 @@ fn e_remove_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
             crate::aria::attribute_changed(n, &k);
         }
         crate::shadow::on_attribute(n, &k, old.clone(), None);
+        crate::canvas2d::attribute_changed(realm, n, &k);
         node::record_attribute(realm, n, &k, old);
         if n.doc == 0 {
             mark_dirty();

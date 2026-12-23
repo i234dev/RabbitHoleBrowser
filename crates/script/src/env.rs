@@ -93,6 +93,11 @@ pub trait HostEnv {
     /// The origin as the embedder tells origins apart: unlike
     /// [`HostEnv::security_origin`], two opaque origins may differ.
     fn origin_identity(&self) -> String { self.security_origin() }
+    /// The fetcher for a service worker's own requests: what it fetches is
+    /// made for the worker, not for this document, and listed in no
+    /// document's resource timing. None: an environment with no network of
+    /// its own to offer.
+    fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> { None }
     /// Frame `id` exists with a document this realm may not access.
     fn frame_cross_origin(&mut self, _id: u64) -> bool { false }
     /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).
@@ -356,7 +361,7 @@ pub trait HostEnv {
     /// HTML "origin-clean": whether the pixels [`HostEnv::image_pixels`]
     /// gives for `node` may be read back by the document. `credentials` is
     /// the element's CORS setting (`None` without `crossorigin`).
-    fn image_readable(&mut self, _node: NodeId, _credentials: Option<bool>) -> bool {
+    fn image_readable(&mut self, _node: NodeId, _credentials: Option<bool>, _video: Option<bool>) -> bool {
         false
     }
     /// The decoded source together with its intrinsic dimensions. A host
@@ -383,6 +388,9 @@ pub trait HostEnv {
         self.set_video_image(node, width, height, rgba, reader);
     }
     fn trace_video_frame(&mut self, _node: NodeId, _timing: crate::FrameTiming) {}
+    /// Drop the video frame `node` shows, if it shows one (its poster, if it
+    /// has one, shows again).
+    fn reset_video_picture(&mut self, _node: NodeId) {}
     /// The embedder composites pictures of this size for the video `node`
     /// itself: the page needs no copy of them.
     /// `reader` is the player the picture comes from: a layer built for

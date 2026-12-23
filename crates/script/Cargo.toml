@@ -10,6 +10,9 @@ authors.workspace = true
 [features]
 # Baseline JavaScript compiler (off at run time unless enabled).
 jit = ["rabbithole-js/jit"]
+# Test switch: canvas natives collect garbage at every allocation when
+# RH_CANVAS_COLLECT=1. No release enables it.
+canvas-collect-switch = []
 
 [dependencies]
 rabbithole-tls.workspace = true

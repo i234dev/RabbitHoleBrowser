@@ -2,6 +2,7 @@
 //! stacking order, transforms, opacity layers, fixed positioning and the
 //! sticky offset applied at paint time.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use crate::background::{self, box_radii, BoxGeometry};
 use crate::tree::{BoxKind, DecorationInfo, Flow, Formatting, Fragment, FragmentKind, LayoutBox, LayoutTree, TablePaint};
@@ -2030,6 +2031,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         style.background_image = None;
         let geom = BoxGeometry { border: b.rect, padding: b.padding_rect(), content: b.content_rect, radii: [(0.0, 0.0); 4], border_width: style.border_width, scrolled: None };
         let vp = Rect::new(self.ctx.page_scroll.0, self.ctx.page_scroll.1, self.ctx.viewport_width, self.ctx.viewport_height);
+        // (Mask images are asked for with CORS and kept under keys of their
+        // own.)
+        let mut images = HashMap::new();
+        for layer in b.style.mask_layers.iter() {
+            layer.image.for_each_url(&mut |u| {
+                if let Some(image) = self.ctx.background_images.get(&format!("{}{u}", crate::MASK_IMAGE_KEY_PREFIX)) {
+                    images.insert(u.clone(), image.clone());
+                }
+            });
+        }
         // Layers combined by other operators than `add`, read by their
         // luminance, or referencing an SVG `<mask>`, are rendered one by one.
         let layers = &b.style.mask_layers;
@@ -2045,14 +2056,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     let mut one = style.clone();
                     one.background_layers = vec![l.clone()];
                     let mut tmp = DisplayList::default();
-                    background::paint_backgrounds(&mut tmp, &geom, &one, self.ctx.background_images, vp);
+                    background::paint_backgrounds(&mut tmp, &geom, &one, &images, vp);
                     (tmp.items, l.mask_composite, l.mask_mode == 2)
                 }
             }).collect();
             return Some(vec![DisplayItem::MaskComposite(parts)]);
         }
         let mut tmp = DisplayList::default();
-        background::paint_backgrounds(&mut tmp, &geom, &style, self.ctx.background_images, vp);
+        background::paint_backgrounds(&mut tmp, &geom, &style, &images, vp);
         Some(tmp.items)
     }
 

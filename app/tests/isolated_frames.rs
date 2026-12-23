@@ -1300,12 +1300,12 @@ fn check_frame_channels(multiprocess: &str) {
 fn desktop_cors_images_keep_their_answer_across_processes() {
     let script = r#"open $A/canvas-owner
 wait-load 20
-wait-eval window.answers read/SecurityError
-expect-eval window.answers read/SecurityError"#;
+wait-eval window.answers read/error
+expect-eval window.answers read/error"#;
     let (report, _, requests) = loopback_session(script, 12, |_| {});
     assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
-    // The refused one is asked for again, without CORS, to be shown.
-    assert_eq!(requests.iter().filter(|r| r.path == "/canvas-refused.svg").count(), 2);
+    // The refused one is a load error: nothing is asked for again.
+    assert_eq!(requests.iter().filter(|r| r.path == "/canvas-refused.svg").count(), 1);
 }
 
 #[test]

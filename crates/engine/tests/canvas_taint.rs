@@ -6,6 +6,8 @@ use std::io::{BufRead as _, Write as _};
 use std::time::{Duration, Instant};
 
 const PNG: &[u8] = include_bytes!("fixtures/images/red_20x10.png");
+const GREEN_MP4: &[u8] = include_bytes!("../../media/tests/fixtures/green-h264-frag.mp4");
+const BLUE_WEBM: &[u8] = include_bytes!("../../media/tests/fixtures/blue-vp9.webm");
 const WEBM: &[u8] = include_bytes!("../../media/tests/fixtures/red-av1.webm");
 
 type Reply = (&'static str, String, Vec<u8>);
@@ -94,6 +96,8 @@ fn run(cases: &str) -> String {
             "/frame.html" => ok("text/html", "", page.split("<script>main(").next().unwrap().as_bytes()),
             "/own.png" => ok("image/png", "", PNG),
             "/own.webm" => ok("video/webm", "", WEBM),
+            "/blue.webm" => ok("video/webm", "", BLUE_WEBM),
+            "/green.mp4" => ok("video/mp4", "", GREEN_MP4),
             "/own.svg" => ok("image/svg+xml", "", &svg("<rect width='20' height='10'/>")),
             "/references.svg" => ok("image/svg+xml", "", &svg(&format!("<image href='{elsewhere}/plain.png' width='20' height='10'/><foreignObject width='20' height='10'><img xmlns='http://www.w3.org/1999/xhtml' src='{elsewhere}/plain.png'/></foreignObject>"))),
             "/away.png" => found(format!("{elsewhere}/plain.png?away")),
@@ -221,7 +225,7 @@ async function main(cases) {
     try {
       const value = await source();
       out.push(name + ':' + (typeof value === 'string' ? value : await verdict(value)));
-    } catch (e) { out.push(name + ':failed(' + e.message + ')'); }
+    } catch (e) { out.push(name + ':failed(' + e.message.replaceAll(' ', '-') + ')'); }
   }
   done = true;
 }
@@ -263,7 +267,7 @@ fn images_of_another_origin_cannot_however_they_are_reached() {
         deniedAfterRedirect: () => image('/away.png?c', 'anonymous'),
         wildcardWithCredentials: () => image('OTHER/cors.png?w', 'use-credentials'),
         originWithoutCredentials: () => image('OTHER/listed.png', 'use-credentials')"#,
-        "plain:no attached:no srcset:no picture:no svg:no redirected:no andBack:no denied:no deniedAfterRedirect:no wildcardWithCredentials:no originWithoutCredentials:no");
+        "plain:no attached:no srcset:no picture:no svg:no redirected:no andBack:no denied:failed(load-error) deniedAfterRedirect:failed(load-error) wildcardWithCredentials:failed(load-error) originWithoutCredentials:failed(load-error)");
 }
 
 /// What one request was allowed to read is not allowed to another with a
@@ -294,7 +298,7 @@ fn video_frames_and_posters_follow_their_responses() {
         redirected: () => video('/away.webm'),
         denied: () => video('OTHER/plain.webm?c', 'anonymous'),
         blob: async () => video(URL.createObjectURL(await (await fetch('/own.webm')).blob()))"#,
-        "own:read plain:no redirected:no denied:no blob:read");
+        "own:read plain:no redirected:no denied:failed(media-error) blob:read");
 }
 
 /// Per source: the frame's image drawn by the parent and by the frame, the
@@ -589,7 +593,7 @@ fn a_redirect_that_grants_nothing_fails_the_cors_request() {
     expect(r#"
         bare: () => image('OTHER/bare?to=OTHER/cors.png', 'anonymous'),
         granted: () => image('OTHER/bounce?to=OTHER/cors.png?g', 'anonymous')"#,
-        "bare:no granted:read");
+        "bare:failed(load-error) granted:read");
 }
 
 /// A sandboxed document's markup image, asked for early, can be read when
@@ -700,10 +704,10 @@ fn bitmaps_of_a_same_origin_frame_keep_their_answer() {
         "frameBitmaps:TypeError,TypeError");
 }
 
-/// The second request, made when a CORS request is refused, carries no
-/// cookie and no `Origin`, and what it brings is not read.
+/// A refused CORS request is a load error: it is made once, without the
+/// cookie, and nothing is asked for again without CORS.
 #[test]
-fn a_refused_cors_request_is_retried_without_cookies() {
+fn a_refused_cors_request_is_made_once_and_fails() {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = asked.clone();
     // Another origin of the same site (another port): cookies reach it.
@@ -711,10 +715,383 @@ fn a_refused_cors_request_is_retried_without_cookies() {
         log.lock().unwrap().push(format!("{path} cookie={} origin={}", header("cookie").unwrap_or("-"), header("origin").map_or("-", |_| "sent")));
         ok("image/png", "", PNG)
     });
-    let page = format!("<!doctype html><body><script>{LIBRARY}</script><script>main({{control: () => image('{other}/plain.png').then(() => 'ok'), refused: async () => {{ const i = await image('{other}/refused.png', 'anonymous'), c = canvas(); c.getContext('2d').drawImage(i, 0, 0); return may(() => c.toDataURL()); }}}})</script>");
+    let page = format!("<!doctype html><body><script>{LIBRARY}</script><script>main({{control: () => image('{other}/plain.png').then(() => 'ok'), refused: async () => {{ const i = new Image(); i.crossOrigin = 'anonymous'; const answer = new Promise(r => {{ i.onload = () => r('load'); i.onerror = () => r('error'); }}); i.src = '{other}/refused.png'; return [await answer, i.naturalWidth, performance.getEntriesByName(i.src).length].join(); }}}})</script>");
     let origin = serve(move |_, _, _| ok("text/html", "Set-Cookie: seen=1; Path=/\r\n", page.as_bytes()));
-    assert_eq!(collect(&format!("{origin}/")), "control:ok refused:no");
+    assert_eq!(collect(&format!("{origin}/")), "control:ok refused:error,0,1");
     let asked = asked.lock().unwrap().join(", ");
     assert!(asked.contains("/plain.png cookie=seen=1"), "{asked}");
-    assert!(asked.contains("/refused.png cookie=- origin=sent, /refused.png cookie=- origin=-"), "{asked}");
+    assert!(asked.contains("/refused.png cookie=- origin=sent"), "{asked}");
+    assert_eq!(asked.matches("/refused.png").count(), 1, "{asked}");
+}
+
+/// `transferToImageBitmap` hands the drawing over and leaves a new, blank
+/// bitmap of the canvas's current size, for a WebGL canvas too.
+#[test]
+fn a_transfer_from_a_webgl_canvas_leaves_it_blank() {
+    expect(r#"
+        blank: async () => {
+          const off = new OffscreenCanvas(4, 4), gl = off.getContext('webgl', { preserveDrawingBuffer: true });
+          const pixel = bitmap => { const c = canvas(), x = c.getContext('2d'); x.drawImage(bitmap, 0, 0); return x.getImageData(1, 1, 1, 1).data; };
+          const red = () => { gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); };
+          red();
+          const first = off.transferToImageBitmap(), left = new Uint8Array(4);
+          gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, left);
+          const second = off.transferToImageBitmap();
+          return [pixel(first)[0], pixel(first)[3], left[0], left[3], pixel(second)[0], pixel(second)[3]].join(',');
+        },
+        resized: async () => {
+          const off = new OffscreenCanvas(4, 4), gl = off.getContext('webgl');
+          off.width = 8; off.height = 6;
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          const first = off.transferToImageBitmap(), second = off.transferToImageBitmap();
+          return [first.width, first.height, second.width, second.height, off.width, gl.drawingBufferWidth].join(',');
+        }"#,
+        "blank:255,255,0,0,0,0 resized:8,6,8,6,8,8");
+}
+
+/// A canvas adopted into the document of another realm keeps its pixels and
+/// their answer; the slot it has is never replaced by another. (A method
+/// borrowed from the other realm fails with a TypeError, as it did before.)
+#[test]
+fn a_canvas_adopted_into_a_frame_keeps_its_surface() {
+    expect(r#"
+        moved: async () => {
+          const frame = document.createElement('iframe');
+          const ready = loaded(frame); frame.src = '/frame.html'; document.body.appendChild(frame); await ready;
+          const doc = frame.contentDocument, W = frame.contentWindow;
+          const own = canvas(), ownContext = own.getContext('2d'); ownContext.fillRect(0, 0, 20, 10);
+          const theirs = canvas(); theirs.getContext('2d').drawImage(await image('OTHER/plain.png?moved'), 0, 0);
+          doc.body.appendChild(doc.adoptNode(own)); doc.body.appendChild(doc.adoptNode(theirs));
+          const answer = f => { try { return String(f()); } catch (e) { return e.name; } };
+          const alpha = c => { const d = canvas(); d.getContext('2d').drawImage(c, 0, 0); return d.getContext('2d').getImageData(1, 1, 1, 1).data[3]; };
+          // And one made there, adopted here.
+          const born = doc.createElement('canvas'); born.width = 20; born.height = 10; doc.body.appendChild(born);
+          born.getContext('2d').fillRect(0, 0, 20, 10);
+          document.body.appendChild(document.adoptNode(born));
+          return [
+            answer(() => born.getContext('2d').getImageData(1, 1, 1, 1).data[3]),
+            answer(() => alpha(born)),
+            answer(() => HTMLCanvasElement.prototype.toDataURL.call(born).length > 22),
+            answer(() => W.HTMLCanvasElement.prototype.toDataURL.call(born).length > 22),
+            answer(() => born.getContext('2d').getImageData(1, 1, 1, 1).data[3]),
+            answer(() => ownContext.getImageData(1, 1, 1, 1).data[3]),
+            answer(() => own.toDataURL().length > 22),
+            answer(() => W.HTMLCanvasElement.prototype.toDataURL.call(own).length > 22),
+            answer(() => alpha(own)),
+            answer(() => theirs.toDataURL()),
+            answer(() => W.HTMLCanvasElement.prototype.toDataURL.call(theirs)),
+            answer(() => alpha(theirs)),
+          ].join(',');
+        }"#,
+        "moved:255,255,TypeError,true,255,255,true,TypeError,255,SecurityError,TypeError,SecurityError");
+}
+
+/// Texture uploads of every kind of source, whole (WebGL 1 and 2) and cropped
+/// (only WebGL 2 has the parameters), by the pixels that arrive: each channel
+/// of the pixel read as 1 (bright) or 0. The pictures are red, green / blue,
+/// white; the video is red.
+#[test]
+fn texture_uploads_of_every_source_arrive_whole_and_cropped() {
+    expect(r#"
+        uploads: async () => {
+          const picture = canvas(); picture.width = 2; picture.height = 2;
+          const x = picture.getContext('2d');
+          ['#f00', '#0f0', '#00f', '#fff'].forEach((color, i) => { x.fillStyle = color; x.fillRect(i % 2, i >> 1, 1, 1); });
+          const off = new OffscreenCanvas(2, 2); off.getContext('2d').drawImage(picture, 0, 0);
+          const sources = {
+            canvas: picture, offscreen: off, bitmap: await createImageBitmap(picture),
+            img: await image(picture.toDataURL()), data: x.getImageData(0, 0, 2, 2), video: await video('/own.webm'),
+          };
+          const read = (gl, texture, px, py) => {
+            const frame = gl.createFramebuffer(), p = new Uint8Array(4);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+            gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+            return Array.from(p.subarray(0, 3), c => c > 128 ? 1 : 0).join('');
+          };
+          const upload = (version, fill) => {
+            const gl = canvas().getContext(version), texture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            const at = fill(gl) || [0, 0];
+            const error = gl.getError();
+            return error ? 'error' + error : read(gl, texture, ...at);
+          };
+          return Object.entries(sources).map(([name, s]) => {
+            const answers = [];
+            for (const version of ['webgl', 'webgl2']) {
+              answers.push(upload(version, gl => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, s); return name === 'video' ? [0, 0] : [1, 1]; }));
+              answers.push(upload(version, gl => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, s); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, s); return name === 'video' ? [0, 0] : [0, 1]; }));
+            }
+            // Cropped: the right or the lower part of the source.
+            const skip = (gl, px, py) => { gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, px); gl.pixelStorei(gl.UNPACK_SKIP_ROWS, py); };
+            const one = (gl, px, py) => { skip(gl, px, py); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, s); };
+            // (An ImageBitmap ignores the unpack flags only for flip and alpha.)
+            answers.push(upload('webgl2', gl => one(gl, 1, 0)), upload('webgl2', gl => one(gl, 0, 1)), upload('webgl2', gl => one(gl, 1, 1)));
+            answers.push(upload('webgl2', gl => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); skip(gl, 1, 1); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, s); }));
+            return name + '=' + answers.join('.');
+          }).join(',');
+        }"#,
+        "uploads:canvas=111.001.111.001.010.001.111.111,offscreen=111.001.111.001.010.001.111.111,bitmap=111.001.111.001.010.001.111.111,img=111.001.111.001.010.001.111.111,data=111.001.111.001.010.001.111.111,video=100.100.100.100.100.100.100.100");
+}
+
+/// Only a real `ImageData` hands the page's own pixels to a canvas, a bitmap
+/// or a texture: an object that merely looks like one is not a source.
+#[test]
+fn only_an_image_data_brings_pixels() {
+    expect(r#"
+        data: async () => {
+          const red = () => { const d = new ImageData(20, 10); for (let i = 0; i < d.data.length; i += 4) d.data.set([255, 0, 0, 255], i); return d; };
+          const x = canvas().getContext('2d'), gl = canvas().getContext('webgl');
+          gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+          const out = [], plain = { width: 20, height: 10, data: red().data, colorSpace: 'srgb' };
+          for (const source of [plain, Object.create(ImageData.prototype, { width: { value: 20 }, height: { value: 10 }, data: { value: red().data } })]) {
+            for (const use of [() => x.drawImage(source, 0, 0), () => x.createPattern(source, 'repeat'), () => createImageBitmap(source), () => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)]) {
+              try { await use(); out.push('used'); } catch (e) { out.push(e.name); }
+            }
+          }
+          const alpha = async source => { const c = canvas().getContext('2d'); c.drawImage(await createImageBitmap(source), 0, 0); return c.getImageData(1, 1, 1, 1).data[0]; };
+          const blob = await new Promise(r => { const c = canvas(); c.getContext('2d').putImageData(red(), 0, 0); c.toBlob(r); });
+          const frame = document.createElement('iframe'), ready = loaded(frame); frame.src = '/frame.html'; document.body.appendChild(frame); await ready;
+          const theirs = new frame.contentWindow.ImageData(20, 10); theirs.data.fill(255);
+          out.push(await alpha(red()), await alpha(structuredClone(red())), await alpha(blob), await alpha(theirs));
+          return out.join(',');
+        }"#,
+        "data:TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,255,255,255,255");
+}
+
+/// A WebGL canvas that is in no document is read with its current pixels by
+/// each of what takes a canvas as its source.
+#[test]
+fn a_webgl_canvas_out_of_sight_is_read_by_every_reader() {
+    expect(r#"
+        unseen: async () => {
+          const made = () => { const c = canvas(), gl = c.getContext('webgl'); gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); return c; };
+          const green = draw => { const c = canvas(), x = c.getContext('2d'); draw(x); return x.getImageData(1, 1, 1, 1).data[1]; };
+          const bitmap = await createImageBitmap(made());
+          const off = new OffscreenCanvas(20, 10), gl = off.getContext('webgl'); gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+          const given = off.transferToImageBitmap();
+          return [
+            green(x => x.drawImage(made(), 0, 0)),
+            green(x => x.drawImage(bitmap, 0, 0)),
+            green(x => { x.fillStyle = x.createPattern(made(), 'repeat'); x.fillRect(0, 0, 20, 10); }),
+            green(x => x.drawImage(given, 0, 0)),
+          ].join(',');
+        }"#,
+        "unseen:255,255,255,255");
+}
+
+/// A page that swaps what its canvas objects hold, wherever it can reach it
+/// (which canvas a context draws on, its kind, its size), reads nothing of
+/// another origin.
+#[test]
+fn hostile_swaps_name_no_other_pixels() {
+    safe("swap", r#"
+        const taintedCanvas = canvas(), tainted = taintedCanvas.getContext('2d'); tainted.drawImage(await image('OTHER/plain.png?swap'), 0, 0);
+        const cleanCanvas = canvas(), clean = cleanCanvas.getContext('2d');
+        const mine = walk(tainted).concat(walk(taintedCanvas)), other = walk(clean).concat(walk(cleanCanvas));
+        const leaked = () => {
+          for (const x of [tainted, clean]) try { if (red(x.getImageData(0, 0, 20, 10).data)) return true; } catch (e) {}
+          for (const c of [taintedCanvas, cleanCanvas]) { try { c.toDataURL(); if (read(c)) return true; } catch (e) {} }
+          return false;
+        };
+        let swaps = 0;
+        for (const key of ['owner', 'canvas', 'surface', 'mode', 'type', 'ctx', 'el', 'width', 'height', 'generation']) {
+          for (const a of mine) for (const b of other) {
+            const hasA = Object.getOwnPropertyDescriptor(a, key), hasB = Object.getOwnPropertyDescriptor(b, key);
+            if (!hasA || !hasB || !hasA.writable || !hasB.writable) continue;
+            swaps++;
+            a[key] = hasB.value; b[key] = hasA.value;
+            if (leaked()) return 'leak ' + key;
+            a[key] = hasA.value; b[key] = hasB.value;
+            b[key] = hasA.value;
+            if (leaked()) return 'leak ' + key;
+            b[key] = hasB.value;
+          }
+        }
+        // (Nothing to swap would test nothing.)
+        return swaps ? 'safe' : 'nothing to swap';"#);
+}
+
+/// In a worker too, a tainted bitmap cannot arrive, a look-alike is no
+/// source and replaced globals change no answer.
+#[test]
+fn hostile_workers_receive_no_tainted_pixels() {
+    safe("worker", r#"
+        const tainted = await createImageBitmap(await image('OTHER/plain.png?worker')), clean = await createImageBitmap(new ImageData(20, 10));
+        const code = `onmessage = async e => {
+          const out = [], c = new OffscreenCanvas(20, 10), x = c.getContext('2d');
+          self.Uint8ClampedArray = class extends Uint8ClampedArray {}; self.ImageData = function () {};
+          x.drawImage(e.data, 0, 0); out.push(Object.getOwnPropertySymbols(e.data).length, x.getImageData(1, 1, 1, 1).data[3]);
+          try { x.drawImage({ width: 1, height: 1, data: new Uint8Array(4) }, 0, 0); out.push('used'); } catch (error) { out.push(error.name); }
+          postMessage(out.join('/'));
+        };`;
+        const worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+        const out = [];
+        for (const send of [() => worker.postMessage(tainted), () => worker.postMessage(tainted, [tainted]), () => worker.postMessage({ a: [tainted] })]) {
+          try { send(); out.push('sent'); } catch (e) { out.push(e.name); }
+        }
+        const answer = new Promise(r => worker.onmessage = e => r(e.data));
+        worker.postMessage(clean);
+        out.push(await answer);
+        const want = 'DataCloneError,DataCloneError,DataCloneError,0/0/TypeError';
+        return out.join(',') === want ? 'safe' : out.join(',');"#);
+}
+
+/// A network broker's answer of status 0 (an opaque one) to a CORS image
+/// request grants nothing, whatever it brings.
+#[test]
+fn a_status_zero_answer_grants_nothing() {
+    use rabbithole_net::{BrokeredResponse, BrokeredSocket, FetchError, NetworkBroker, RedirectCheck, Request, Response, ResponseType, Url};
+    struct Broker(u16);
+    impl NetworkBroker for Broker {
+        fn run(&self, request: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
+            Ok(BrokeredResponse {
+                url: request.url.clone(), status: self.0, reason: None, headers: vec![("content-type".into(), "image/png".into())],
+                content_length: None, kind: ResponseType::Cors, url_list: vec![request.url.clone()], raw_head: None, abort: None,
+                body: Box::new(std::io::Cursor::new(PNG)),
+            })
+        }
+        fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> { panic!("unexpected socket") }
+    }
+    let verdict = |status| {
+        let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
+        engine.scripting = true;
+        engine.loader.fetcher.network_broker = Some(std::sync::Arc::new(Broker(status)));
+        let source = "<script>var out = 'none'; const i = new Image(); i.crossOrigin = 'anonymous'; i.onload = () => { const c = document.createElement('canvas'); c.getContext('2d').drawImage(i, 0, 0); try { c.toDataURL(); out = 'read'; } catch (e) { out = 'no'; } }; i.onerror = () => out = 'error'; i.src = 'https://images.test/a.png';</script>";
+        let mut page = engine.load_html(source, Url::parse_absolute("https://owner.test/").unwrap(), rabbithole_engine::Viewport { width: 640.0, height: 480.0 });
+        let end = Instant::now() + Duration::from_secs(20);
+        while engine.eval_in_page(&mut page, "out") == "'none'" {
+            assert!(Instant::now() < end, "no answer");
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        engine.eval_in_page(&mut page, "out")
+    };
+    assert_eq!((verdict(200), verdict(0)), ("'read'".to_string(), "'no'".to_string()));
+}
+
+/// A page that replaces `ImageData` and the accessors of its prototype changes
+/// neither what a clone of a bitmap holds, nor what a real `ImageData` or a
+/// decoded Blob puts into a bitmap: those are read as they were made.
+#[test]
+fn replaced_image_data_accessors_change_no_pixels() {
+    expect(r#"
+        replaced: async () => {
+          const data = new ImageData(20, 10); for (let i = 0; i < data.data.length; i += 4) data.data.set([255, 0, 0, 255], i);
+          const clean = await createImageBitmap(data), tainted = await createImageBitmap(await image('OTHER/plain.png?replaced'));
+          const blob = await new Promise(r => { const c = canvas(); c.getContext('2d').putImageData(data, 0, 0); c.toBlob(r); });
+          const Real = ImageData, dataOf = Object.getOwnPropertyDescriptor(Real.prototype, 'data').get;
+          for (const [name, value] of [['width', 1], ['height', 1], ['data', new Uint8ClampedArray(4)], ['colorSpace', 'display-p3']]) Object.defineProperty(Real.prototype, name, { get: () => value, configurable: true });
+          window.ImageData = function () { throw new Error('replaced'); };
+          const at = bitmap => { const x = canvas().getContext('2d'); x.drawImage(bitmap, 0, 0); return bitmap.width + 'x' + bitmap.height + ':' + dataOf.call(x.getImageData(15, 7, 1, 1)).join('.'); };
+          const out = [];
+          for (const make of [() => structuredClone(clean), () => createImageBitmap(data), () => createImageBitmap(blob), () => structuredClone(tainted), () => data]) {
+            try { out.push(at(await make())); } catch (e) { out.push(e.name); }
+          }
+          // (The pixels are read from the array at each use, as long as it is.)
+          structuredClone(0, { transfer: [dataOf.call(data).buffer] });
+          try { await createImageBitmap(data); out.push('made'); } catch (e) { out.push(e.name); }
+          return out.join(',');
+        }"#,
+        "replaced:20x10:255.0.0.255,20x10:255.0.0.255,20x10:255.0.0.255,DataCloneError,1x1:255.0.0.255,TypeError");
+}
+
+/// The foreign video is red and the document's own are not. Between a change
+/// of source and the new first picture the old picture may still be drawn,
+/// but never as readable.
+#[test]
+fn a_new_source_never_makes_the_old_picture_readable() {
+    let cases = r#"
+      src: () => swaps(async (v) => { v.src = '/blue.webm'; }),
+      object: () => swaps(async (v) => {
+        const data = await (await fetch('/green.mp4')).arrayBuffer(), media = new MediaSource();
+        media.onsourceopen = () => { const b = media.addSourceBuffer('video/mp4; codecs="avc1.42E01E"'); b.onupdateend = () => media.endOfStream(); b.appendBuffer(data); };
+        v.removeAttribute('src'); v.srcObject = media;
+      }),
+      reload: () => swaps(async (v) => { v.setAttribute('src', '/blue.webm'); v.load(); }),
+      refused: () => swaps(async (v) => {
+        const failed = new Promise(resolve => v.onerror = resolve);
+        v.crossOrigin = 'anonymous'; v.src = 'OTHER/plain.webm?refused'; await failed;
+        probe(v); v.onerror = null; v.removeAttribute('crossorigin'); v.src = '/blue.webm';
+      })
+    "#;
+    let library = r#"
+      const seen = new Set(), pending = [];
+      function look(draw) {
+        const c = canvas(); try { draw(c); } catch (e) { return seen.add(e.name === 'SecurityError' ? 'no' : 'none'); }
+        let p;
+        try { p = c.getContext('2d').getImageData(10, 5, 1, 1).data; } catch (e) { return seen.add(e.name === 'SecurityError' ? 'no' : e.name); }
+        seen.add(!p[3] ? 'none' : p[0] > 200 ? 'RED' : 'own');
+      }
+      let current = null;
+      function probe(v) {
+        if (v !== current) return;
+        look(c => c.getContext('2d').drawImage(v, 0, 0));
+        look(c => { const x = c.getContext('2d'); const p = x.createPattern(v, 'repeat'); if (p) { x.fillStyle = p; x.fillRect(0, 0, 20, 10); } });
+        const gl = canvas().getContext('webgl');
+        gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+        try {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+          const p = new Uint8Array(4);
+          gl.readPixels(v.videoWidth >> 1, v.videoHeight >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+          seen.add(!p[3] ? 'none' : p[0] > 200 ? 'RED' : 'own');
+        } catch (e) { seen.add(e.name === 'SecurityError' ? 'no' : 'none'); }
+              pending.push(createImageBitmap(v).then(b => look(c => c.getContext('2d').drawImage(b, 0, 0)), () => seen.add('none')));
+      }
+      async function swaps(change) {
+        const v = await video('OTHER/plain.webm');
+        current = v; seen.clear(); probe(v);
+        await Promise.all(pending.splice(0));
+        const before = [...seen].join('+');
+        seen.clear();
+        for (const type of ['emptied', 'loadstart', 'loadedmetadata']) v.addEventListener(type, () => probe(v));
+        const arrived = new Promise(resolve => v.addEventListener('loadeddata', resolve, { once: true }));
+        await change(v);
+        probe(v);
+        const timer = setInterval(() => probe(v), 1);
+        v.play();
+        await arrived; clearInterval(timer);
+        await Promise.all(pending.splice(0));
+        const after = canvas(); after.getContext('2d').drawImage(v, 0, 0);
+        const p = after.getContext('2d').getImageData(10, 5, 1, 1).data;
+        return before + ',' + (seen.has('RED') ? [...seen].join('+') : 'safe') + ',' + (p[0] < 100 ? 'own' : 'other');
+      }
+    "#;
+    rabbithole_script::set_autoplay_allowed(true);
+    expect(&format!("...(() => {{ {library} return {{ {cases} }}; }})()"),
+        "object:no,safe,own refused:no,safe,own reload:no,safe,own src:no,safe,own");
+}
+
+/// A video frame is readable only when its player says so: one that no player
+/// answers for is not, while the document's own poster stays readable.
+#[test]
+fn a_video_frame_without_a_mark_is_not_readable() {
+    let origin = serve(|path, _, _| match path {
+        "/" => ok("text/html", "", b"<!doctype html><video id=v muted poster=/own.png></video><script>
+            function read() {
+              const c = document.createElement('canvas'), x = c.getContext('2d'), v = document.getElementById('v');
+              // (What a video without a player holds is drawn only by a page
+              // that says it has data; what may be read is not up to it.)
+              Object.defineProperty(v, 'readyState', { value: 2, configurable: true });
+              x.drawImage(v, 0, 0);
+              try { return x.getImageData(0, 0, 20, 10).data.some(b => b) ? 'read' : 'nothing'; } catch (e) { return e.name; }
+            }</script>"),
+        "/own.png" => ok("image/png", "", PNG),
+        _ => missing(),
+    });
+    let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let mut page = engine.load(&format!("{origin}/"), rabbithole_engine::Viewport { width: 640.0, height: 480.0 }).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while engine.eval_in_page(&mut page, "read()") != "'read'" {
+        assert!(Instant::now() < end, "no poster: {}", engine.eval_in_page(&mut page, "read()"));
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    engine.feed_test_video(&mut page, false, "v", 1);
+    assert_eq!(engine.eval_in_page(&mut page, "read()"), "'SecurityError'");
 }

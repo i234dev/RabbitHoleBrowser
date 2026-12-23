@@ -70,6 +70,10 @@ fn serve(route: impl Fn(&str) -> (&'static str, String) + Send + Sync + 'static)
                 let path = head.split(' ').nth(1).unwrap_or("").to_string();
                 log.lock().unwrap().push((path.clone(), head.to_ascii_lowercase()));
                 let (kind, body) = route(&path);
+                if kind == "redirect" {
+                    let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: {body}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}", body.len());
             });
         }
@@ -430,4 +434,139 @@ fn an_object_url_frame_inside_srcdoc_inherits_origin_and_policies() {
     let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
     wait(&engine, &mut page, "window.got !== null");
     assert_eq!(eval(&engine, &mut page, "got"), format!("{own},secret,no-eval,false,true"));
+}
+
+#[test]
+fn document_open_from_an_inherited_frame_keeps_the_origins() {
+    let (own, _) = serve(|path| match path {
+        "/blank" => ("text/html", "<!doctype html><body><iframe></iframe>".to_string()),
+        _ => ("text/html", "<!doctype html><body><iframe srcdoc=\"<body>\"></iframe>".to_string()),
+    });
+    let report = "(async () => { window.got = [origin, localStorage.getItem('k'), sessionStorage.getItem('k'), \
+        await (await fetch(window.made)).text(), URL.createObjectURL(new Blob([])).startsWith('blob:' + origin)].join(); })()";
+    for path in ["/blank", "/srcdoc"] {
+        let mut engine = engine();
+        let mut a = engine.load(&format!("{own}{path}"), VIEWPORT).unwrap();
+        wait(&engine, &mut a, "document.querySelector('iframe').contentDocument.body !== null");
+        eval(&engine, &mut a, "localStorage.setItem('k', 'l'); sessionStorage.setItem('k', 's'); window.made = URL.createObjectURL(new Blob(['b'])); \
+            const d = document.querySelector('iframe').contentDocument; const s = d.createElement('script'); \
+            s.textContent = 'parent.document.open()'; d.body.append(s)");
+        wait(&engine, &mut a, "document.querySelector('iframe') === null");
+        assert_ne!(eval(&engine, &mut a, "document.URL"), format!("{own}{path}"), "the frame is the caller");
+        eval(&engine, &mut a, "document.write('<body><p>written</p>'); document.close()");
+        eval(&engine, &mut a, report);
+        wait(&engine, &mut a, "window.got !== undefined");
+        assert_eq!(eval(&engine, &mut a, "got"), format!("{own},l,s,b,true"), "{path}");
+        assert_eq!(eval(&engine, &mut a, "document.body.textContent"), "written", "{path}");
+    }
+}
+
+/// The reverse direction: a frame's document keeps its creator's origin when
+/// the creator opens it.
+#[test]
+fn document_open_of_an_inherited_frame_by_its_creator_keeps_the_origin() {
+    let (own, _) = serve(|_| ("text/html", "<!doctype html><body><iframe></iframe><iframe srcdoc=\"<body>\"></iframe>".to_string()));
+    let mut engine = engine();
+    let mut a = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut a, "frames[1].document.body !== null && frames[1].document.URL === 'about:srcdoc'");
+    eval(&engine, &mut a, "localStorage.setItem('k', 'l'); for (const f of document.querySelectorAll('iframe')) { \
+        const d = f.contentDocument; d.open(); d.write('<script>parent.document.title += [origin, localStorage.getItem(\"k\")].join() + \";\"</scr' + 'ipt>'); d.close(); }");
+    wait(&engine, &mut a, "document.title.split(';').length === 3");
+    assert_eq!(eval(&engine, &mut a, "document.title"), format!("{own},l;{own},l;"));
+}
+
+/// A service worker's script and import requests are made for the client that
+/// registered it: whichever document runs the job, they carry that client's
+/// origin and are listed in no document's resource timing.
+#[test]
+fn service_worker_job_requests_belong_to_the_registering_client() {
+    let (other, seen) = serve(|path| match path {
+        "/frame" => ("text/html", "<!doctype html><body><script>(async () => { \
+            await navigator.serviceWorker.register('/module.js', {type: 'module', scope: '/module/'}); \
+            await navigator.serviceWorker.register('/sw.js'); await navigator.serviceWorker.ready; \
+            parent.postMessage(performance.getEntriesByType('resource').map(e => e.name).join(), '*'); })();</script>".to_string()),
+        "/sw.js" => ("text/javascript", "importScripts('/first.js'); oninstall = () => importScripts('/installed.js');".to_string()),
+        "/module.js" => ("text/javascript", "import './static.js';".to_string()),
+        _ => ("text/javascript", String::new()),
+    });
+    let frame = format!("{other}/frame");
+    let (own, _) = serve(move |_| ("text/html", format!("<!doctype html><body><script>window.got = null; onmessage = e => got = e.data;</script><iframe src=\"{frame}\"></iframe>")));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got !== null");
+    let entries = eval(&engine, &mut page, "got + ',' + performance.getEntriesByType('resource').map(e => e.name).join()");
+    assert!(!entries.contains(".js"), "{entries}");
+    let seen = seen.lock().unwrap();
+    for script in ["/sw.js", "/first.js", "/installed.js", "/module.js", "/static.js"] {
+        let (_, head) = seen.iter().find(|(path, _)| path == script).unwrap_or_else(|| panic!("{script} was not requested"));
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("sec-fetch-site: same-origin"), "{script}: {head}");
+        assert!(!head.contains(&own.to_ascii_lowercase()), "{script}: {head}");
+    }
+}
+
+/// Wait until the server has been asked for `path`; its header block.
+fn requested(engine: &Engine, page: &mut Page, seen: &Seen, path: &str) -> String {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some((_, head)) = seen.lock().unwrap().iter().find(|(p, _)| p == path) {
+            return head.clone();
+        }
+        assert!(Instant::now() < end, "{path} was not requested; console={:?}", page.take_console());
+        engine.tick(page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// What a service worker requests while it handles events is its own, when a
+/// document of another origin is the one running it.
+#[test]
+fn service_worker_event_requests_belong_to_the_worker() {
+    let (other, seen) = serve(|path| match path {
+        "/frame" => ("text/html", "<!doctype html><body><script>navigator.serviceWorker.register('/sw.js').then(() => parent.postMessage('registered', '*'));</script>".to_string()),
+        "/sw.js" => ("text/javascript", "oninstall = e => e.waitUntil(new Promise(done => setTimeout(done, 500)).then(() => { \
+            new WebSocket(location.origin.replace('http', 'ws') + '/socket'); new EventSource('/events'); return fetch('/own-data'); }));".to_string()),
+        _ => ("text/plain", String::new()),
+    });
+    let frame = format!("{other}/frame");
+    let (own, _) = serve(move |_| ("text/html", format!("<!doctype html><body><script>onmessage = () => document.querySelector('iframe').remove();</script><iframe src=\"{frame}\"></iframe>")));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "document.querySelector('iframe') === null");
+    let socket = requested(&engine, &mut page, &seen, "/socket");
+    assert!(socket.contains(&format!("origin: {other}")), "{socket}");
+    for path in ["/events", "/own-data"] {
+        let data = requested(&engine, &mut page, &seen, path);
+        assert!(data.contains("sec-fetch-site: same-origin"), "{path}: {data}");
+    }
+}
+
+/// A module worker's imports are requested for the worker, whatever URL the
+/// importing module has: one it was redirected to, or a data: URL.
+#[test]
+fn service_worker_imports_keep_the_workers_origin() {
+    let (far, far_seen) = serve(|path| match path {
+        "/far.js" => ("text/javascript", "import './deeper.js';".to_string()),
+        _ => ("text/javascript", String::new()),
+    });
+    let (hop, via, deeper) = (format!("{far}/far.js"), format!("{far}/through-data.js"), format!("{far}/deeper.js"));
+    let (own, _) = serve(move |path| match path {
+        "/app" => ("text/html", "<!doctype html><body><script>window.got = null; \
+            navigator.serviceWorker.register('/module.js', {type: 'module'}).then(() => got = 'ok', e => got = String(e));</script>".to_string()),
+        "/module.js" => ("text/javascript", format!("import './hop.js'; import 'data:text/javascript,import \"{via}\"';")),
+        "/hop.js" => ("redirect", hop.clone()),
+        // (A relative import of the redirected module is asked of this server.)
+        "/deeper.js" => ("text/javascript", format!("import '{deeper}';")),
+        _ => ("text/plain", String::new()),
+    });
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{own}/app"), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "got !== null");
+    assert_eq!(eval(&engine, &mut page, "got"), "ok");
+    for path in ["/far.js", "/deeper.js", "/through-data.js"] {
+        let head = requested(&engine, &mut page, &far_seen, path);
+        // Another origin to the worker: asked for the importing module's own
+        // origin, it would read `same-origin`.
+        assert!(head.contains("sec-fetch-site: same-site"), "{path}: {head}");
+    }
 }
