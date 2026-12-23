@@ -319,7 +319,7 @@ pub struct Player {
     picture_after: Option<std::time::Instant>,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static PICTURE_DELAY: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
